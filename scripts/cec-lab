@@ -1226,7 +1226,7 @@ class Run:
             self._select_p7_node(p7_node_selection, p7_node_selection_sha256)
             self.require_active_profile()
         if s06_node_build_id is not None or s06_node_build is not None:
-            self._select_s06_node(s06_node_build_id, s06_node_build)
+            self._select_s06_node_build(s06_node_build_id, s06_node_build)
             self.require_active_profile()
         if context is not None:
             context.bind(self)
@@ -1265,6 +1265,41 @@ class Run:
                 and self._dpos_s06 is True and self._context is None and self.runtime_selection is None
                 and self._s28_node_selection is None and self._p7_node_selection is None
                 and self._nam_supply_controller is None, "S06_NODE_CORRECTION_SCOPE")
+        self._select_s06_node_artifacts(build_id, build, self._s06_original_context())
+
+    def _s06_capacity_context(self):
+        root = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02")
+        require(ROOT == root.parents[4] and self.path == root / "native", "S06_CAPACITY_CORRECTION_SCOPE")
+        candidate_path = root / "results/bob-move-prove-candidate.json"
+        candidate = read_json(candidate_path)
+        require(type(candidate) is dict
+                and all(type(candidate.get(key)) is str and re.fullmatch(r"[0-9a-f]{64}", candidate[key])
+                        for key in ("candidate_sha256", "transaction")), "S06_NODE_RETAINED_CANDIDATE")
+        return {"scope": "S06 run-02 financial completion capacity correction", "root": str(root),
+                "native_manifest_sha256": self.manifest_hash, "run_id": self.manifest["run_id"],
+                "original_runtime_sha256": digest(root / "runtime.json"),
+                "original_generator_sha256": self.manifest["binaries"]["generator"]["sha256"],
+                "original_driver_sha256": self.manifest["binaries"]["driver"]["sha256"],
+                "original_node_sha256": self.manifest["binaries"]["node"]["sha256"],
+                "engine_genesis_sha256": digest(immutable_file(self.path, "engine-genesis.json")),
+                "local_authorization_sha256": digest(immutable_file(self.path, "pndr-local-authorization.json")),
+                "retained_candidate_file_sha256": digest(candidate_path),
+                "retained_candidate_sha256": candidate["candidate_sha256"],
+                "retained_transaction": candidate["transaction"]}
+
+    def _select_s06_node_build(self, build_id, build):
+        provenance = build.get("provenance") if type(build) is dict else None
+        scope = provenance.get("scope") if type(provenance) is dict else None
+        if scope == "S06 run-02 financial completion capacity correction":
+            require(self._dpos_s06 is True and self._context is None and self.runtime_selection is None
+                    and self._s28_node_selection is None and self._p7_node_selection is None
+                    and self._nam_supply_controller is None, "S06_CAPACITY_CORRECTION_SCOPE")
+            self._select_s06_node_artifacts(build_id, build, self._s06_capacity_context())
+        else:
+            self._select_s06_node(build_id, build)
+
+    def _select_s06_node_artifacts(self, build_id, build, expected):
+        """Shared immutable image checks, after an exact correction scope is selected."""
         require(type(build_id) is str and re.fullmatch(r"[0-9a-f]{64}", build_id)
                 and type(build) is dict and set(build) == {"schema", "roles", "provenance"}
                 and build["schema"] == "cec-artifact-build-v1"
@@ -1276,7 +1311,7 @@ class Run:
                 and re.fullmatch(r"[0-9a-f]{40}", provenance["source_revision"])
                 and type(provenance.get("features")) is list
                 and "pndr-local-network-candidate" in provenance["features"]
-                and all(provenance.get(key) == value for key, value in self._s06_original_context().items()),
+                and all(provenance.get(key) == value for key, value in expected.items()),
                 "S06_NODE_CORRECTION_PROVENANCE")
         sources = provenance.get("source_expected")
         mandatory = {"C/scripts/cec-lab", "C/scripts/cec_artifacts.py", "C/Cargo.lock",
@@ -1284,6 +1319,10 @@ class Run:
                      "C/crates/cec-ledger/src/state_view.rs", "C/crates/cec-ledger/src/staking/accountant.rs",
                      "C/crates/cec-ledger/src/staking/rewards.rs", "C/crates/cec-ledger/src/staking/scheduler.rs",
                      "C/crates/cec-ledger/src/staking/mod.rs", "C/crates/cec-ledger/src/staking/codec.rs"}
+        if expected["scope"] == "S06 run-02 financial completion capacity correction":
+            mandatory.update({"C/crates/cec-store/src/financial_handover.rs",
+                              "C/crates/cec-store/src/writer.rs", "C/crates/cec-core/src/handover.rs",
+                              "C/crates/cec-core/src/protocol_handover.rs", "C/crates/cec-node/src/dpos_p5.rs"})
         require(type(sources) is dict and mandatory <= sources.keys() and len(sources) <= 256,
                 "S06_NODE_SOURCE_SCHEMA")
         for name, expected in sources.items():
@@ -1323,9 +1362,12 @@ class Run:
 
     def _check_s06_node(self):
         selected = self._s06_node_selection
+        expected = (self._s06_capacity_context()
+                    if selected["build"]["provenance"]["scope"] == "S06 run-02 financial completion capacity correction"
+                    else self._s06_original_context())
         require(digest(self.path / "manifest.json") == self.manifest_hash
                 and all(selected["build"]["provenance"].get(key) == value
-                        for key, value in self._s06_original_context().items()), "S06_NODE_ORIGINAL_CONTEXT_CHANGED")
+                        for key, value in expected.items()), "S06_NODE_ORIGINAL_CONTEXT_CHANGED")
         for role, path in selected["objects"].items():
             require(self._s06_image(Path(path)) == selected["images"][role], "S06_NODE_OBJECT_CHANGED")
         original = self.manifest["binaries"]["driver"]

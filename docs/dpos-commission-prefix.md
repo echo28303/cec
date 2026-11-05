@@ -170,6 +170,15 @@ work. The core completion API requires caller-authenticated completion; the
 guarded writer derives that classification from the checked owner operation and
 the current accountant. A public caller flag does not authorize capture or money.
 
+The exact S06 native profile keeps these twelve local and forty-eight global
+terminal envelopes and adds every accepted entry, move and exit dependency.
+Its reviewed mixed-state budget is 1 MiB per signer and 4 MiB globally, with
+6 MiB reports and corresponding manifest, completion and journal reservations.
+Earlier profiles retain the 512 KiB/2 MiB dependency and 4 MiB report limits.
+This capacity selection changes no money, fee, maturity, candidate-count or
+handover-count rule and never turns financial readiness into a native consensus
+gate. See [financial capacity](dpos-financial-handover.md#finite-capacity-and-versions).
+
 
 ## P9 original-owner native join
 

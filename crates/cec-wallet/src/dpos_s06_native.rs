@@ -310,6 +310,17 @@ impl Run {
             request.owner != 0 || !self.root.join("operator-offline.json").exists(),
             "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
         )?;
+        let continued_submit = std::env::var("CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT").ok();
+        if let Some(correction) = &continued_submit {
+            hash(correction)?;
+            need(
+                self.root == Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT)
+                    && request.owner == 1
+                    && request.label == "bob-move-submit"
+                    && matches!(&request.operation, Staking::Submit { .. }),
+                "S06_EXACT_ORIGINAL_MOVE_CONTINUATION",
+            )?;
+        }
         if matches!(&request.operation, Staking::Deposit { .. }) {
             need(
                 self.root.join("recovery-kit-check.json").is_file(),
@@ -319,7 +330,11 @@ impl Run {
         let output = self
             .root
             .join("results")
-            .join(format!("{}.json", request.label));
+            .join(if let Some(correction) = &continued_submit {
+                format!("{}-continuation-{correction}.json", request.label)
+            } else {
+                format!("{}.json", request.label)
+            });
         if output.exists() {
             return Ok(());
         }
@@ -334,6 +349,10 @@ impl Run {
         };
         let deadline = fees::phase_deadline()?;
         let original_confirmation = matches!(&request.operation, Staking::Confirm { .. });
+        let submitted_plan = match &request.operation {
+            Staking::Submit { plan } => Some(plan.clone()),
+            _ => None,
+        };
         let deposit_absence = if let Staking::Deposit {
             fee,
             pool,
@@ -381,6 +400,10 @@ impl Run {
                     "S06_RETAINED_COMMAND_PARENT",
                 )?;
                 let was_retained = retained_path.exists();
+                need(
+                    continued_submit.is_none() || was_retained,
+                    "S06_ORIGINAL_SUBMIT_ALREADY_RETAINED",
+                )?;
                 let original = if was_retained {
                     let local = String::from_utf8(read(&retained_path, 32)?)
                         .map_err(|_| "S06_RETAINED_ID")?;
@@ -473,6 +496,74 @@ impl Run {
                     )?;
                     retained
                 };
+                if let Some(correction) = &continued_submit {
+                    need(was_retained, "S06_ORIGINAL_SUBMIT_ALREADY_RETAINED")?;
+                    let candidate: Value = ck(
+                        serde_json::from_slice(&read(
+                            &self.root.join("results/bob-move-prove-candidate.json"),
+                            1024 * 1024,
+                        )?),
+                        "S06_ORIGINAL_MOVE_CANDIDATE",
+                    )?;
+                    let tx = candidate["transaction"].as_str().ok_or("S06_ORIGINAL_MOVE_TX")?;
+                    let candidate_hash = candidate["candidate_sha256"].as_str()
+                        .ok_or("S06_ORIGINAL_MOVE_CANDIDATE_HASH")?;
+                    hash(tx)?;
+                    hash(candidate_hash)?;
+                    let response = ck(
+                        client.continue_original_staking_submission(
+                            &retained, correction,
+                            submitted_plan.as_deref().ok_or("S06_ORIGINAL_MOVE_PLAN")?,
+                            tx, candidate_hash,
+                        ),
+                        "S06_CONTINUE_ORIGINAL_SUBMISSION",
+                    )?;
+                    need(
+                        !matches!(response.status, ResponseStatus::Refused | ResponseStatus::Deferred),
+                        "S06_CONTINUED_SUBMISSION_NOT_RELEASED",
+                    )?;
+                    // The old submission reply already exists. Waiting for it
+                    // would stop this actor before its continued worker runs.
+                    // These unsigned node observations only keep the original
+                    // invocation alive; signed replay and Confirm below still
+                    // establish inclusion and private effects independently.
+                    let end = deadline.min(Instant::now() + Duration::from_secs(240));
+                    loop {
+                        need(
+                            !actor.is_finished() && Instant::now() < end,
+                            "S06_ORIGINAL_MOVE_CONTINUATION_INCLUSION_UNCERTAIN",
+                        )?;
+                        let mut heights = Vec::new();
+                        for node in [1, 2, 3] {
+                            let address = ck(
+                                self.manifest["validators"][node]["api_address"]
+                                    .as_str().ok_or("S06_MOVE_API")?.parse(),
+                                "S06_MOVE_API",
+                            )?;
+                            if let Ok(reply) = cec_api::http::post_blocking(
+                                address,
+                                &cec_api::Request::GetPaymentStatus { tx_id_hex: tx.into() },
+                                65536,
+                                Duration::from_secs(2).min(end.saturating_duration_since(Instant::now())),
+                            ) {
+                                if let Ok(value) = reply.into_result() {
+                                    if value["status"] == "CHECKPOINTED" {
+                                        if let Some(height) = value["checkpoint_height"].as_u64() {
+                                            heights.push(height);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if heights.len() == 3 && heights.iter().all(|height| *height == heights[0]) {
+                            save(&output, &json!({"response":response,
+                                "transaction":tx,"observed_checkpoint_height":heights[0],
+                                "scope":"progress only; signed history and original Confirm still required"}))?;
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
                 let mut response = if history_refused {
                     continue_refused_deposit(
                         client,

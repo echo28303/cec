@@ -1,11 +1,36 @@
 //! Stable-slot subset-removal core-development handover through the ordinary guarded writer.
 //! These records are safety knowledge. They never authorize a ledger mutation.
 use super::*;
-use cec_core::handover::{Completion, InstallAck, Manifest, Report as FinancialReport, Transition};
+use cec_core::handover::{
+    Capacity, Completion, InstallAck, Manifest, Report as FinancialReport, Transition,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
 const LOCAL_DEPENDENCY_BYTES: usize = 512 * 1024;
+#[cfg(test)]
 const GLOBAL_DEPENDENCY_BYTES: usize = 4 * LOCAL_DEPENDENCY_BYTES;
+
+/// Capacity belongs to the admitted descriptor, never a claimed peer context.
+fn handover_capacity(ledger: &Ledger) -> Capacity {
+    if ledger.descriptor().dpos_s06_local() {
+        Capacity::DposS06Local
+    } else {
+        Capacity::Legacy
+    }
+}
+/// Creation, replay and optional admission reserve against the same finite
+/// journal resource. Derived credit never changes a retained record's bytes.
+pub(super) fn check_journal_headroom(
+    journal: u64,
+    credit: u64,
+    maximum: u64,
+) -> Result<(), StoreError> {
+    if journal.checked_add(credit).is_none_or(|n| n > maximum) {
+        return Err(StoreError::Busy);
+    }
+    Ok(())
+}
 const P8_LOCAL_COMPLETIONS: usize = 3 * cec_core::handover::SIGNERS;
 const P8_GLOBAL_COMPLETIONS: usize = P8_LOCAL_COMPLETIONS * cec_core::handover::SIGNERS;
 
@@ -26,12 +51,12 @@ pub(super) struct FinancialState {
     pub(super) outbox: BTreeMap<u64, AuthorityTag>,
 }
 impl FinancialState {
-    fn installed_root(&self) -> Result<Option<Id>, StoreError> {
+    fn installed_root(&self, capacity: Capacity) -> Result<Option<Id>, StoreError> {
         let mut latest = None;
         for manifest in self.installs.values() {
             let height = manifest.transition()?.target.tag.effective_height;
             if latest.is_none_or(|(prior, _)| height > prior) {
-                latest = Some((height, manifest.root()?));
+                latest = Some((height, manifest.root_with_capacity(capacity)?));
             }
         }
         Ok(latest.map(|(_, root)| root))
@@ -1040,7 +1065,7 @@ impl State {
             }
             historical_roster(&self.ledger, Some(intent.authority))?;
         }
-        if sum > GLOBAL_DEPENDENCY_BYTES {
+        if sum > handover_capacity(&self.ledger).global_dependency_bytes() {
             return Err(StoreError::Limit);
         }
         Ok(checked)
@@ -1164,9 +1189,10 @@ impl State {
         records: &mut Vec<Record>,
     ) -> Result<Option<Outcome>, StoreError> {
         self.require_handover()?;
+        let capacity = handover_capacity(&self.ledger);
         match event {
             Event::FinancialSeal(raw) => {
-                let report = FinancialReport::decode(raw)?;
+                let report = FinancialReport::decode_with_capacity(raw, capacity)?;
                 let id = report.transition.id()?;
                 if report.signature != [0; 64]
                     || report.signer != self.signer
@@ -1177,9 +1203,12 @@ impl State {
                     return Err(StoreError::Integrity);
                 }
                 self.transition_rosters(&report.transition)?;
-                let projection = self
-                    .local
-                    .seal_handover(&report.transition, self.signer, seq)?;
+                let projection = self.local.seal_handover_with_capacity(
+                    &report.transition,
+                    self.signer,
+                    seq,
+                    capacity,
+                )?;
                 if projection != report.projection
                     || self.projection_dependencies(&projection)? != report.dependencies
                 {
@@ -1190,20 +1219,21 @@ impl State {
                 self.retire_obsolete_pending();
             }
             Event::FinancialReport(raw) => {
-                let report = FinancialReport::decode(raw)?;
+                let report = FinancialReport::decode_with_capacity(raw, capacity)?;
                 let id = report.transition.id()?;
                 let seal = self
                     .financial
                     .seals
                     .get(&id)
                     .ok_or(StoreError::HistoryUnavailable)?;
-                if report.statement()? != seal.statement()?
+                if report.statement_with_capacity(capacity)?
+                    != seal.statement_with_capacity(capacity)?
                     || self.financial.reports.contains_key(&id)
                 {
                     return Err(StoreError::Integrity);
                 }
                 let (old, target) = self.transition_rosters(&report.transition)?;
-                report.verify(&old, &target)?;
+                report.verify_with_capacity(&old, &target, capacity)?;
                 self.financial.reports.insert(id, report);
                 records.push(Record::new(
                     "meta",
@@ -1212,11 +1242,11 @@ impl State {
                 ));
             }
             Event::FinancialInstall(raw) => {
-                let manifest = Manifest::decode(raw)?;
+                let manifest = Manifest::decode_with_capacity(raw, capacity)?;
                 let transition = manifest.transition()?;
                 let id = transition.id()?;
                 let (old, target) = self.transition_rosters(transition)?;
-                manifest.verify(&old, &target)?;
+                manifest.verify_with_capacity(&old, &target, capacity)?;
                 let own = self
                     .financial
                     .reports
@@ -1233,7 +1263,8 @@ impl State {
                         self.merge_dependency(tx, dependency)?;
                     }
                 }
-                self.local.install_handover(&manifest, self.signer)?;
+                self.local
+                    .install_handover_with_capacity(&manifest, self.signer, capacity)?;
                 self.financial.installs.insert(id, manifest);
                 records.push(Record::new(
                     "meta",
@@ -1254,15 +1285,15 @@ impl State {
                     return Err(StoreError::Integrity);
                 }
                 let (old, target) = self.transition_rosters(&ack.transition)?;
-                ack.verify(manifest, &old, &target)?;
+                ack.verify_with_capacity(manifest, &old, &target, capacity)?;
                 self.financial.acks.insert(id, ack);
                 records.push(Record::new("meta", financial_key(b"ack", id), raw.clone()));
             }
             Event::FinancialRelease(raw) => {
-                let completion = Completion::decode(raw)?;
+                let completion = Completion::decode_with_capacity(raw, capacity)?;
                 let id = completion.manifest.transition()?.id()?;
                 let (old, target) = self.transition_rosters(completion.manifest.transition()?)?;
-                completion.verify(&old, &target)?;
+                completion.verify_with_capacity(&old, &target, capacity)?;
                 if self.financial.installs.get(&id) != Some(&completion.manifest)
                     || self.financial.acks.get(&id)
                         != completion.acks.iter().find(|ack| ack.signer == self.signer)
@@ -1270,7 +1301,8 @@ impl State {
                 {
                     return Err(StoreError::Integrity);
                 }
-                self.local.release_handover(&completion)?;
+                self.local
+                    .release_handover_with_capacity(&completion, capacity)?;
                 self.financial.releases.insert(id, completion);
                 records.push(Record::new(
                     "meta",
@@ -1369,6 +1401,7 @@ impl Inner {
             return Ok(());
         }
         next.check_financial_completion_horizon()?;
+        let capacity = handover_capacity(&next.ledger);
         let mut global = 0usize;
         let mut local = 0usize;
         for (tx, dependency) in &next.financial.dependencies {
@@ -1392,8 +1425,8 @@ impl Inner {
                 local = local.checked_add(len).ok_or(StoreError::Limit)?;
             }
         }
-        if global > GLOBAL_DEPENDENCY_BYTES
-            || local > LOCAL_DEPENDENCY_BYTES
+        if global > capacity.global_dependency_bytes()
+            || local > capacity.local_dependency_bytes()
             || next.financial.authored.len() > cec_core::handover::MAX_LOCAL_PAYMENTS
             || next.financial.dependencies.len() > cec_core::handover::MAX_PAYMENTS
         {
@@ -1431,7 +1464,7 @@ impl Inner {
                         + 128,
                 )
                 .ok_or(StoreError::Limit)?;
-            check_p8_dependency_capacity(
+            check_p8_dependency_capacity_with_capacity(
                 next.financial.authored.len(),
                 next.financial.dependencies.len(),
                 local,
@@ -1439,18 +1472,15 @@ impl Inner {
                 dependency,
                 next.financial.new_optional,
                 exit_remaining,
+                capacity,
             )?;
         }
         let _ = event;
-        let headroom = next.financial.credit;
-        if self
-            .guard
-            .projected_len(records)?
-            .checked_add(headroom)
-            .is_none_or(|n| n > self.resources.max_journal_bytes)
-        {
-            return Err(StoreError::Busy);
-        }
+        check_journal_headroom(
+            self.guard.projected_len(records)?,
+            next.financial.credit,
+            self.resources.max_journal_bytes,
+        )?;
         Ok(())
     }
     pub(super) fn sign_continuation(
@@ -1526,9 +1556,10 @@ impl Inner {
 /// progress consumes its reserved credit even while financial signing is paused.
 pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<u64, StoreError> {
     let h = |n: usize| u64::try_from(n).map_err(|_| StoreError::Limit);
-    let report = h(cec_core::handover::MAX_REPORT_BYTES)?;
-    let manifest = h(cec_core::handover::MAX_MANIFEST_BYTES)?;
-    let completion = h(cec_core::handover::MAX_COMPLETION_BYTES)?;
+    let capacity = handover_capacity(ledger);
+    let report = h(capacity.max_report_bytes())?;
+    let manifest = h(capacity.max_manifest_bytes())?;
+    let completion = h(capacity.max_completion_bytes())?;
     let per_transition = report
         .checked_mul(4)
         .and_then(|n| n.checked_add(manifest * 2))
@@ -1539,7 +1570,7 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         ledger.height().checked_add(1).ok_or(StoreError::Limit)?,
     )?)?)?;
     let candidates = h(cec_core::handover::MAX_PAYMENTS)?;
-    let phase_work = (GLOBAL_DEPENDENCY_BYTES as u64)
+    let phase_work = h(capacity.global_dependency_bytes())?
         .checked_mul(16)
         .and_then(|n| n.checked_add(candidates * (cert * 16 + 64 * 1024)))
         .ok_or(StoreError::Limit)?;
@@ -1619,7 +1650,10 @@ impl DurableWriter {
     pub fn financial_handover_status(&self) -> Result<FinancialHandoverStatus, StoreError> {
         let g = self.lock()?;
         g.state.require_handover()?;
-        let installed = g.state.financial.installed_root()?;
+        let installed = g
+            .state
+            .financial
+            .installed_root(handover_capacity(&g.state.ledger))?;
         Ok(FinancialHandoverStatus {
             effective: g.state.local.authority_tag(),
             financial: g.state.local.financial_authority_tag(),
@@ -1640,6 +1674,7 @@ impl DurableWriter {
     }
     pub fn seal_financial(&self, transition: &Transition) -> Result<FinancialReport, StoreError> {
         let mut g = self.lock()?;
+        let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed {
             return Err(StoreError::SigningHalted);
@@ -1659,7 +1694,8 @@ impl DurableWriter {
                 .checked_add(1)
                 .ok_or(StoreError::Limit)?;
             let mut local = g.state.local.clone();
-            let projection = local.seal_handover(transition, g.state.signer, cut)?;
+            let projection =
+                local.seal_handover_with_capacity(transition, g.state.signer, cut, capacity)?;
             let dependencies = g.state.projection_dependencies(&projection)?;
             let report = FinancialReport {
                 transition: transition.clone(),
@@ -1669,25 +1705,37 @@ impl DurableWriter {
                 dependencies,
                 signature: [0; 64],
             };
-            g.persist(&self.crypto, Event::FinancialSeal(report.encode()?), None)?;
+            g.persist(
+                &self.crypto,
+                Event::FinancialSeal(report.encode_with_capacity(capacity)?),
+                None,
+            )?;
         }
         let raw = g
             .store
             .get("meta", &financial_key(b"seal", id))?
             .ok_or(StoreError::HistoryUnavailable)?;
-        let mut report = FinancialReport::decode(&raw)?;
+        let mut report = FinancialReport::decode_with_capacity(&raw, capacity)?;
         if g.state.financial.seals.get(&id) != Some(&report) {
             g.failed = true;
             return Err(StoreError::Integrity);
         }
-        report.signature = g.key.sign(&report.statement()?).to_bytes();
-        g.persist(&self.crypto, Event::FinancialReport(report.encode()?), None)?;
+        report.signature = g
+            .key
+            .sign(&report.statement_with_capacity(capacity)?)
+            .to_bytes();
+        g.persist(
+            &self.crypto,
+            Event::FinancialReport(report.encode_with_capacity(capacity)?),
+            None,
+        )?;
         #[cfg(test)]
         g.hit(crate::tests::Point::BeforeReturn)?;
         Ok(report)
     }
     pub fn install_financial(&self, manifest: &Manifest) -> Result<InstallAck, StoreError> {
         let mut g = self.lock()?;
+        let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed {
             return Err(StoreError::SigningHalted);
@@ -1704,7 +1752,7 @@ impl DurableWriter {
         } else {
             g.persist(
                 &self.crypto,
-                Event::FinancialInstall(manifest.encode()?),
+                Event::FinancialInstall(manifest.encode_with_capacity(capacity)?),
                 None,
             )?;
         }
@@ -1715,13 +1763,13 @@ impl DurableWriter {
             .store
             .get("meta", &financial_key(b"install", id))?
             .ok_or(StoreError::HistoryUnavailable)?;
-        if raw != manifest.encode()? {
+        if raw != manifest.encode_with_capacity(capacity)? {
             g.failed = true;
             return Err(StoreError::Integrity);
         }
         let mut ack = InstallAck {
             transition: transition.clone(),
-            manifest_root: manifest.root()?,
+            manifest_root: manifest.root_with_capacity(capacity)?,
             signer: g.state.signer,
             signature: [0; 64],
         };
@@ -1733,6 +1781,7 @@ impl DurableWriter {
     }
     pub fn release_financial(&self, completion: &Completion) -> Result<(), StoreError> {
         let mut g = self.lock()?;
+        let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed {
             return Err(StoreError::SigningHalted);
@@ -1747,7 +1796,7 @@ impl DurableWriter {
         }
         g.persist(
             &self.crypto,
-            Event::FinancialRelease(completion.encode()?),
+            Event::FinancialRelease(completion.encode_with_capacity(capacity)?),
             None,
         )?;
         Ok(())
@@ -1849,11 +1898,14 @@ mod status_tests {
         let late = manifest(242, 482);
         let expected = late.root().unwrap();
         let mut state = FinancialState::default();
-        assert_eq!(state.installed_root().unwrap(), None);
+        assert_eq!(state.installed_root(Capacity::Legacy).unwrap(), None);
         // Transition IDs are hashes, with no chronological ordering guarantee.
         state.installs.insert([255; 32], early);
         state.installs.insert([0; 32], late);
-        assert_eq!(state.installed_root().unwrap(), Some(expected));
+        assert_eq!(
+            state.installed_root(Capacity::Legacy).unwrap(),
+            Some(expected)
+        );
     }
 }
 
@@ -2649,6 +2701,7 @@ fn exit_note_reserve(
     u64::try_from(reserved).map_err(|_| StoreError::Integrity)
 }
 
+#[cfg(test)]
 fn check_p8_dependency_capacity(
     authored: usize,
     dependencies: usize,
@@ -2657,6 +2710,27 @@ fn check_p8_dependency_capacity(
     per: usize,
     optional: bool,
     exit_remaining: usize,
+) -> Result<(), StoreError> {
+    check_p8_dependency_capacity_with_capacity(
+        authored,
+        dependencies,
+        local,
+        global,
+        per,
+        optional,
+        exit_remaining,
+        Capacity::Legacy,
+    )
+}
+fn check_p8_dependency_capacity_with_capacity(
+    authored: usize,
+    dependencies: usize,
+    local: usize,
+    global: usize,
+    per: usize,
+    optional: bool,
+    exit_remaining: usize,
+    capacity: Capacity,
 ) -> Result<(), StoreError> {
     let local_slots = exit_remaining
         .checked_add(if optional { P8_LOCAL_COMPLETIONS } else { 0 })
@@ -2673,11 +2747,11 @@ fn check_p8_dependency_capacity(
         || local_slots
             .checked_mul(per)
             .and_then(|n| local.checked_add(n))
-            .is_none_or(|n| n > LOCAL_DEPENDENCY_BYTES)
+            .is_none_or(|n| n > capacity.local_dependency_bytes())
         || global_slots
             .checked_mul(per)
             .and_then(|n| global.checked_add(n))
-            .is_none_or(|n| n > GLOBAL_DEPENDENCY_BYTES)
+            .is_none_or(|n| n > capacity.global_dependency_bytes())
     {
         return Err(StoreError::Busy);
     }
@@ -2686,6 +2760,227 @@ fn check_p8_dependency_capacity(
 #[cfg(test)]
 mod p8_capacity_tests {
     use super::*;
+    #[test]
+    fn s06_dependency_budget_keeps_terminal_lanes_and_exact_limits() {
+        let capacity = Capacity::DposS06Local;
+        let per = 17526;
+        let debt = 32;
+        let local_slots = debt + P8_LOCAL_COMPLETIONS;
+        let global_slots = debt + P8_GLOBAL_COMPLETIONS;
+        assert_eq!((P8_LOCAL_COMPLETIONS, P8_GLOBAL_COMPLETIONS), (12, 48));
+        assert_eq!(
+            (
+                capacity.local_dependency_bytes(),
+                capacity.global_dependency_bytes()
+            ),
+            (1024 * 1024, 4 * 1024 * 1024)
+        );
+        let a = cec_core::handover::MAX_LOCAL_PAYMENTS - local_slots;
+        let d = cec_core::handover::MAX_PAYMENTS - global_slots;
+        let l = capacity.local_dependency_bytes() - local_slots * per;
+        let g = capacity.global_dependency_bytes() - global_slots * per;
+        let check = |a, d, l, g| {
+            check_p8_dependency_capacity_with_capacity(a, d, l, g, per, true, debt, capacity)
+        };
+        assert!(check(a, d, l, g).is_ok());
+        for (a, d, l, g) in [
+            (a + 1, d, l, g),
+            (a, d + 1, l, g),
+            (a, d, l + 1, g),
+            (a, d, l, g + 1),
+        ] {
+            assert!(check(a, d, l, g).is_err());
+        }
+        assert!(check_p8_dependency_capacity(a, d, l, g, per, true, debt).is_err());
+        // No allocation or saturating subtraction may hide overflow.
+        assert!(check(0, 0, usize::MAX, 0).is_err());
+        assert!(
+            check_p8_dependency_capacity_with_capacity(0, 0, 0, 0, per, true, usize::MAX, capacity)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn s06_control_budget_reserves_report_framing_and_journal_delta() {
+        let legacy = Capacity::Legacy;
+        let s06 = Capacity::DposS06Local;
+        // Current public maxima: 256 facts with three nullifiers and largest
+        // authority, 16384 restrictions, 6912 historical intents, 256 bindings.
+        let projection = b"CEC-HANDOVER-SAFETY-v3\0".len()
+            + 8
+            + 8
+            + 1
+            + 4 * 4
+            + 256 * (32 + 1 + 3 * 32 + 1 + 41 + 1)
+            + 256 * 64 * 75
+            + 256 * 3 * 9 * 73
+            + 256 * 129;
+        let transition = b"CEC-HANDOVER-TRANSITION-v2\0".len() + 96 + 2 * (40 + 4 * 40) + 32;
+        let framing =
+            b"CEC-HANDOVER-REPORT-v2\0".len() + 4 + transition + 4 + 8 + 4 + 4 + 256 * 4 + 64;
+        assert_eq!(
+            projection + framing + s06.global_dependency_bytes(),
+            6006482
+        );
+        assert!(projection + framing + s06.global_dependency_bytes() <= s06.max_report_bytes());
+        assert_eq!(legacy.max_report_bytes(), 4 * 1024 * 1024);
+        assert_eq!(s06.max_report_bytes(), 6 * 1024 * 1024);
+        // A manifest/completion appears as both row and event in one batch.
+        assert!(2 * s06.max_completion_bytes() + 64 * 1024 < codec::MAX_RECORD_BYTES);
+        let controls = |c: Capacity| {
+            8 * (4 * c.max_report_bytes()
+                + 2 * c.max_manifest_bytes()
+                + 2 * c.max_completion_bytes())
+                + 16 * c.global_dependency_bytes()
+        };
+        assert_eq!(controls(s06) - controls(legacy), 352 * 1024 * 1024);
+        let journal = 97320359;
+        let credit = 43112422035 + (controls(s06) - controls(legacy)) as u64;
+        assert!(check_journal_headroom(journal, credit, 64 * 1024 * 1024 * 1024).is_ok());
+        assert!(check_journal_headroom(journal, credit, journal + credit).is_ok());
+        assert!(check_journal_headroom(journal, credit, journal + credit - 1).is_err());
+        assert!(check_journal_headroom(u64::MAX, 1, u64::MAX).is_err());
+    }
+    /// The maintained S06 recovery journey retains both owners' independent
+    /// rights together. These DATA rows test the existing projection's bound;
+    /// they do not authenticate money, proofs or native inclusion.
+    #[test]
+    fn s06_full_recovery_frontier_exceeds_legacy_dependency_budget() {
+        use cec_nam::{
+            dpos::{Action, Class, Exposure, Units},
+            genesis_partition::Role,
+            note::FieldBytes,
+        };
+        let field = |n| {
+            let mut bytes = [0; 32];
+            bytes[0] = n;
+            FieldBytes::new(bytes).unwrap()
+        };
+        let exits = projected_exit_statements();
+        let moves = projected_move_statements(true);
+        let mut rows = Vec::new();
+        // Alice's effective topup remains independently Active; the original
+        // genesis operator right is already Reserved for its full exit.
+        for (source, role, active, principal, id) in [
+            (
+                42,
+                Role::SelfBond,
+                {
+                    let mut active = exits[0].1.inputs[0].clone();
+                    active.role = Role::SelfBond;
+                    active.units = Units::new(7000).unwrap();
+                    active
+                },
+                5,
+                140,
+            ),
+            (41, Role::Delegation, moves[0].1.inputs[0].clone(), 20, 142),
+        ] {
+            let mut deposit = exits[0].1.clone();
+            deposit.action = Action::Deposit;
+            deposit.entitlement = [source; 32];
+            deposit.inputs.clear();
+            deposit.nullifiers.clear();
+            let mut pending = active.clone();
+            pending.role = role;
+            pending.class = Class::PendingEntry;
+            pending.units = Units::from_atoms(principal).unwrap();
+            pending.reservation = deposit.entitlement;
+            pending.exposures = vec![Exposure::new(deposit.entitlement, pending.units)];
+            deposit.outputs = vec![(field(id), pending.clone())];
+            rows.push(([id; 32], deposit));
+            let mut realize = exits[2].1.clone();
+            realize.action = Action::RealizeEntry;
+            realize.inputs = vec![pending];
+            realize.nullifiers = vec![field(id + 1)];
+            realize.outputs = vec![(field(id + 1), active)];
+            rows.push(([id + 1; 32], realize));
+        }
+        let mut operator_exit = exits[0].1.clone();
+        operator_exit.nullifiers = vec![field(145)];
+        operator_exit.inputs[0].role = Role::SelfBond;
+        operator_exit.outputs[0].1.role = Role::SelfBond;
+        operator_exit.outputs[0].1.reservation = field(145).bytes();
+        rows.push(([145; 32], operator_exit));
+        // Bob's proper-half Move is accepted but privately unrealized. The
+        // other half is independently split into Active and Reserved rights.
+        rows.push(moves[0].clone());
+        let mut independent = exits[0].1.clone();
+        let remainder = moves[0].1.outputs[0].1.clone();
+        independent.inputs = vec![remainder.clone()];
+        independent.nullifiers = vec![field(146)];
+        let mut active = remainder.clone();
+        active.units = Units::new(1250).unwrap();
+        let mut reserved = active.clone();
+        reserved.class = Class::Reserved;
+        reserved.reservation = field(146).bytes();
+        independent.outputs = vec![(field(147), active), (field(148), reserved)];
+        rows.push(([146; 32], independent));
+        // The late topup has no E result at the loss: both possible output
+        // branches and their eventual same-pool carry merges stay promised.
+        let mut late = rows[2].1.clone();
+        late.entitlement = [43; 32];
+        late.outputs[0].1.pool = [2; 32];
+        late.outputs[0].1.units = Units::from_atoms(1).unwrap();
+        late.outputs[0].1.reservation = late.entitlement;
+        late.outputs[0].1.exposures =
+            vec![Exposure::new(late.entitlement, late.outputs[0].1.units)];
+        rows.push(([149; 32], late));
+        let applied = |tx: &Id| *tx != [149; 32];
+        let per =
+            cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 1 + 4 * 64) + 128;
+        assert_eq!(per, 17526);
+        for residual in [false, true] {
+            let outputs = moves[1]
+                .1
+                .outputs
+                .iter()
+                .filter(|(_, metadata)| residual || metadata.class == Class::Active)
+                .map(|(_, metadata)| metadata.clone())
+                .collect::<Vec<_>>();
+            let debt = exit_completion_room_with_entries(
+                &rows,
+                &applied,
+                &|_| None,
+                &|_, _| None,
+                &|tx, _| (*tx == moves[0].0).then(|| outputs.clone()),
+                &|_, _| None,
+            )
+            .unwrap();
+            assert_eq!(debt, if residual { 32 } else { 29 });
+            let local = 8;
+            // Even deleting the duplicated third margin cannot fit, before
+            // charging one byte of actual retained dependency history.
+            assert_eq!((debt + local) * per, if residual { 701040 } else { 648462 });
+            assert!(
+                check_p8_dependency_capacity(rows.len(), rows.len(), 0, 0, per, true, debt)
+                    .is_err()
+            );
+            // Preserving all three terminal lanes leaves <16KiB at 768KiB
+            // in the positive-residual branch, below already-retained history.
+            assert_eq!(
+                (debt + P8_LOCAL_COMPLETIONS) * per,
+                if residual { 771144 } else { 718566 }
+            );
+            // The finite S06 budget keeps every terminal lane and enough
+            // historical envelope for twenty old facts, including the actual
+            // outstanding reservation. It does not waive either fact count.
+            assert!(
+                check_p8_dependency_capacity_with_capacity(
+                    20,
+                    20,
+                    256 * 1024,
+                    1024 * 1024,
+                    per,
+                    true,
+                    debt,
+                    Capacity::DposS06Local,
+                )
+                .is_ok()
+            );
+        }
+    }
+
     fn projected_exit_statements() -> Vec<(Id, cec_nam::dpos::Statement)> {
         use cec_nam::{
             dpos::{Action, Class, Metadata, Units, Witness},

@@ -4,8 +4,8 @@
 mod financial_handover;
 #[path = "publication_index.rs"]
 mod publication_index;
-use financial_handover::FinancialState;
 pub use financial_handover::{FinancialCandidateStatus, FinancialHandoverStatus};
+use financial_handover::{FinancialState, check_journal_headroom};
 use publication_index::PublicationIndex;
 
 use crate::{
@@ -1855,13 +1855,12 @@ impl DurableWriter {
             reference.assert_derived_indexes();
         }
 
-        if initialized.ledger.descriptor().financial_handover_enabled()
-            && guard
-                .projected_len(&records)?
-                .checked_add(initialized.financial.credit)
-                .is_none_or(|n| n > resources.max_journal_bytes)
-        {
-            return Err(StoreError::Busy);
+        if initialized.ledger.descriptor().financial_handover_enabled() {
+            check_journal_headroom(
+                guard.projected_len(&records)?,
+                initialized.financial.credit,
+                resources.max_journal_bytes,
+            )?;
         }
         // Bind the key before creating a database. Recovery may finish only this
         // exact interrupted initialization; it cannot reset an already-used key.
@@ -1940,13 +1939,12 @@ impl DurableWriter {
             publications.insert(index, batch, &event)?;
         }
 
-        if state.ledger.descriptor().financial_handover_enabled()
-            && guard
-                .len()?
-                .checked_add(state.financial.credit)
-                .is_none_or(|n| n > resources.max_journal_bytes)
-        {
-            return Err(StoreError::Busy);
+        if state.ledger.descriptor().financial_handover_enabled() {
+            check_journal_headroom(
+                guard.len()?,
+                state.financial.credit,
+                resources.max_journal_bytes,
+            )?;
         }
         Ok(Self {
             inner: Mutex::new(Inner {

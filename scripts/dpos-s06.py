@@ -231,6 +231,7 @@ class Journey(base.Journey):
         self.primary_controller_selection = None
         self.owner_build = owner_build
         self.native_build_id = native_build
+        self.native_correction_scope = None
         if continuation_build is None and controller_build is None:
             need(build['provenance']['controller_sha256'] == sha(Path(__file__)),'S06_EXECUTING_SOURCE')
         elif continuation_build is not None:
@@ -284,22 +285,38 @@ class Journey(base.Journey):
             need(directory == root/'native' and directory.is_dir() and not directory.is_symlink()
                  and directory.resolve() == directory, 'S06_NATIVE_RETAINED_DIRECTORY')
             manifest = read(directory/'manifest.json')
-            candidate = root/'results/alice-topup-prove-candidate.json'
-            retained = read(candidate)
-            expected = dict(scope='S06 run-01 native proposal preview correction',
-                native_manifest_sha256=sha(directory/'manifest.json'),run_id=manifest['run_id'],
-                original_runtime_sha256=sha(root/'runtime.json'),
-                original_generator_sha256=manifest['binaries']['generator']['sha256'],
-                original_driver_sha256=manifest['binaries']['driver']['sha256'],
-                original_node_sha256=manifest['binaries']['node']['sha256'],
-                engine_genesis_sha256=sha(directory/'engine-genesis.json'),
-                local_authorization_sha256=sha(directory/'pndr-local-authorization.json'),
-                retained_candidate_file_sha256=sha(candidate),retained_candidate_sha256=retained['candidate_sha256'],
-                retained_transaction=retained['transaction'])
+            if root == Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02'):
+                need(C == Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source'), 'S06_NATIVE_CAPACITY_SOURCE_ROOT')
+                candidate = root/'results/bob-move-prove-candidate.json'
+                retained = read(candidate)
+                expected = dict(scope='S06 run-02 financial completion capacity correction',root=str(root),
+                    native_manifest_sha256=sha(directory/'manifest.json'),run_id=manifest['run_id'],
+                    original_runtime_sha256=sha(root/'runtime.json'),
+                    original_generator_sha256=manifest['binaries']['generator']['sha256'],
+                    original_driver_sha256=manifest['binaries']['driver']['sha256'],
+                    original_node_sha256=manifest['binaries']['node']['sha256'],
+                    engine_genesis_sha256=sha(directory/'engine-genesis.json'),
+                    local_authorization_sha256=sha(directory/'pndr-local-authorization.json'),
+                    retained_candidate_file_sha256=sha(candidate),retained_candidate_sha256=retained['candidate_sha256'],
+                    retained_transaction=retained['transaction'])
+            else:
+                candidate = root/'results/alice-topup-prove-candidate.json'
+                retained = read(candidate)
+                expected = dict(scope='S06 run-01 native proposal preview correction',
+                    native_manifest_sha256=sha(directory/'manifest.json'),run_id=manifest['run_id'],
+                    original_runtime_sha256=sha(root/'runtime.json'),
+                    original_generator_sha256=manifest['binaries']['generator']['sha256'],
+                    original_driver_sha256=manifest['binaries']['driver']['sha256'],
+                    original_node_sha256=manifest['binaries']['node']['sha256'],
+                    engine_genesis_sha256=sha(directory/'engine-genesis.json'),
+                    local_authorization_sha256=sha(directory/'pndr-local-authorization.json'),
+                    retained_candidate_file_sha256=sha(candidate),retained_candidate_sha256=retained['candidate_sha256'],
+                    retained_transaction=retained['transaction'])
             need(set(native['roles']) == {'node','controller'}
                  and all(native['provenance'].get(key) == value for key,value in expected.items())
                  and build['roles']['driver']['sha256'] == manifest['binaries']['driver']['sha256']
                  and native['roles']['controller']['sha256'] == sha(C/'scripts/cec-lab'), 'S06_EXACT_NATIVE_BUILD')
+            self.native_correction_scope = native['provenance']['scope']
             self.recovery_attempt = None
             self.owner_recovery_artifact_correction = None
             self.recovery_deadline_ns = None
@@ -534,6 +551,8 @@ class Journey(base.Journey):
         self.command(label+'-check',owner,dict(op='check',plan=plan))
         self.handover()
         self.command(label+'-submit',owner,dict(op='submit',plan=plan))
+        if label == 'bob-move' and self.native_correction_scope == 'S06 run-02 financial completion capacity correction':
+            self.continue_original_move_submission(label,owner,plan)
         def included():
             rows = [self.api(i,'get_payment_status',tx_id_hex=tx) for i in (1,2,3)]
             heights = {row.get('checkpoint_height') for row in rows if row.get('status') == 'CHECKPOINTED'}
@@ -544,6 +563,22 @@ class Journey(base.Journey):
         confirmed = self.command(label+'-confirmed',owner,dict(op='confirm',plan=plan))['response']['staking']
         need(confirmed['transaction'] == tx and confirmed['height'] == at,'S06_AUTHENTICATED_EXACT_CONFIRM')
         return confirmed
+
+    def continue_original_move_submission(self,label,owner,plan):
+        root = base.ROOT
+        need(root == ROOTS[1] and owner == 1 and label == 'bob-move'
+             and self.owner_build is not None and self.native_build_id is not None
+             and self.native_correction_scope == 'S06 run-02 financial completion capacity correction',
+             'S06_EXACT_ORIGINAL_MOVE_CONTINUATION')
+        original = root/'requests'/f'{label}-submit.json'
+        need(read(original) == dict(schema='cec-dpos-s06-command-v1',label=label+'-submit',owner=owner,
+                                    operation=dict(op='submit',plan=plan)), 'S06_ORIGINAL_MOVE_APPROVAL_CHANGED')
+        result = root/'results'/f'{label}-submit-continuation-{self.native_build_id}.json'
+        if not result.exists():
+            self.step('command',CEC_DPOS_S06_REQUEST=str(original),
+                      CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT=self.native_build_id)
+        need(read(result)['transaction'] == read(root/'results'/f'{label}-prove-candidate.json')['transaction'],
+             'S06_CONTINUED_EXACT_MOVE_CANDIDATE')
 
     def claim(self,owner,classes,pool=None):
         status = self.status(owner)

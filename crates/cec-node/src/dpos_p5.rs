@@ -7,7 +7,7 @@ use cec_api::{
 };
 use cec_core::{
     Id,
-    handover::{Completion, Manifest},
+    handover::{Capacity, Completion, Manifest},
     wire,
 };
 use cec_store::VoteOutcome;
@@ -40,10 +40,11 @@ impl Staged {
         total: usize,
         offset: usize,
         chunk: &[u8],
+        capacity: Capacity,
     ) -> Result<usize> {
         let maximum = match record {
-            RecordKind::Manifest => cec_core::handover::MAX_MANIFEST_BYTES,
-            RecordKind::Completion => cec_core::handover::MAX_COMPLETION_BYTES,
+            RecordKind::Manifest => capacity.max_manifest_bytes(),
+            RecordKind::Completion => capacity.max_completion_bytes(),
         };
         if total == 0
             || total > maximum
@@ -92,8 +93,16 @@ impl Staged {
         }
         Ok(slot.as_ref().ok_or(Code::Malformed)?.bytes.len())
     }
-    fn complete(&self, record: RecordKind, hash: Id) -> Result<&[u8]> {
-        if self.record != record || self.hash != hash || self.bytes.len() != self.total {
+    fn complete(&self, record: RecordKind, hash: Id, capacity: Capacity) -> Result<&[u8]> {
+        let maximum = match record {
+            RecordKind::Manifest => capacity.max_manifest_bytes(),
+            RecordKind::Completion => capacity.max_completion_bytes(),
+        };
+        if self.record != record
+            || self.hash != hash
+            || self.bytes.len() != self.total
+            || self.total > maximum
+        {
             return Err(Code::Malformed);
         }
         Ok(&self.bytes)
@@ -220,11 +229,18 @@ async fn control_for_profile(
     if authorization != Some(node.metrics_authorization.as_str()) {
         return Err(Code::LocalAuthRequired);
     }
+    // The loaded descriptor has passed admission and the exact profile check.
+    // Neither uploaded bytes nor the requested action can choose this bound.
+    let capacity = if node.descriptor.dpos_s06_local() {
+        Capacity::DposS06Local
+    } else {
+        Capacity::Legacy
+    };
     // This allowlist reaches no swap, recovery, arbitrary signing or store setter.
     // Handover/history traffic deliberately does not call financial readiness.
     let install_action = matches!(&action, Action::Install { .. });
     match action {
-        Action::Status {} => node.read(|node| {
+        Action::Status {} => node.read(move |node| {
             let status = node.writer.financial_handover_status().map_err(error::store)?;
             let tag = |tag: Option<cec_core::certificate::AuthorityTag>| tag.map(|tag| hex::encode(tag.encode()));
             Ok(json!({"consensus_ready":node.ready.load(std::sync::atomic::Ordering::Acquire),
@@ -232,9 +248,9 @@ async fn control_for_profile(
                 "financial_authority_hex":tag(status.financial),"sealed":status.sealed,
                 "installed_root_hex":status.installed.map(hex::encode),"reserved_journal_bytes":status.reserved_journal_bytes,"max_journal_bytes":status.max_journal_bytes,
                 "transport":{"chunk_bytes":CHUNK_BYTES,"staging_slots":1,
-                    "max_report_bytes":cec_core::handover::MAX_REPORT_BYTES,
-                    "max_manifest_bytes":cec_core::handover::MAX_MANIFEST_BYTES,
-                    "max_completion_bytes":cec_core::handover::MAX_COMPLETION_BYTES}}))
+                    "max_report_bytes":capacity.max_report_bytes(),
+                    "max_manifest_bytes":capacity.max_manifest_bytes(),
+                    "max_completion_bytes":capacity.max_completion_bytes()}}))
         }).await,
         Action::CandidateStatus { tx_id_hex } => {
             let tx = cec_api::id(&tx_id_hex)?;
@@ -247,14 +263,14 @@ async fn control_for_profile(
         Action::Upload { record, sha256_hex, total_bytes, offset, chunk_b64 } => {
             let hash = cec_api::id(&sha256_hex)?;
             let chunk = cec_api::decode(&chunk_b64, CHUNK_BYTES)?;
-            let received = Staged::append(&mut *node.p5_stage.lock().map_err(|_|Code::SafetyHalt)?, record, hash, total_bytes as usize, offset as usize, &chunk)?;
+            let received = Staged::append(&mut *node.p5_stage.lock().map_err(|_|Code::SafetyHalt)?, record, hash, total_bytes as usize, offset as usize, &chunk, capacity)?;
             Ok(json!({"received_bytes":received,"complete":received == total_bytes as usize}))
         }
         Action::Seal {} => {
             let writer = node.writer.clone();
             let report = node.blocking(move || {
                 let transition = writer.handover_transition().map_err(error::store)?;
-                writer.seal_financial(&transition).map_err(error::store)?.encode().map_err(error::core)
+                writer.seal_financial(&transition).map_err(error::store)?.encode_with_capacity(capacity).map_err(error::core)
             }).await?;
             Ok(json!({"report_b64":cec_api::encode(&report)}))
         }
@@ -262,15 +278,15 @@ async fn control_for_profile(
             let install = install_action;
             let hash = cec_api::id(&sha256_hex)?;
             let raw = node.p5_stage.lock().map_err(|_|Code::SafetyHalt)?.as_ref().ok_or(Code::Malformed)?
-                .complete(if install {RecordKind::Manifest} else {RecordKind::Completion}, hash)?.to_vec();
+                .complete(if install {RecordKind::Manifest} else {RecordKind::Completion}, hash, capacity)?.to_vec();
             let writer = node.writer.clone();
             node.blocking(move || {
                 if install {
-                    let manifest = Manifest::decode(&raw).map_err(error::core)?;
+                    let manifest = Manifest::decode_with_capacity(&raw, capacity).map_err(error::core)?;
                     let ack = writer.install_financial(&manifest).map_err(error::store)?;
-                    Ok(json!({"ack_b64":cec_api::encode(&ack.encode().map_err(error::core)?),"installed_root_hex":hex::encode(manifest.root().map_err(error::core)?)}))
+                    Ok(json!({"ack_b64":cec_api::encode(&ack.encode().map_err(error::core)?),"installed_root_hex":hex::encode(manifest.root_with_capacity(capacity).map_err(error::core)?)}))
                 } else {
-                    writer.release_financial(&Completion::decode(&raw).map_err(error::core)?).map_err(error::store)?;
+                    writer.release_financial(&Completion::decode_with_capacity(&raw, capacity).map_err(error::core)?).map_err(error::store)?;
                     Ok(json!({"released":true}))
                 }
             }).await
@@ -335,7 +351,8 @@ mod tests {
                 hash,
                 raw.len(),
                 2,
-                &raw[2..]
+                &raw[2..],
+                Capacity::Legacy
             )
             .is_err()
         );
@@ -346,18 +363,28 @@ mod tests {
                 hash,
                 raw.len(),
                 0,
-                &raw[..3]
+                &raw[..3],
+                Capacity::Legacy
             ),
             Ok(3)
         );
         assert!(
             slot.as_ref()
                 .unwrap()
-                .complete(RecordKind::Manifest, hash)
+                .complete(RecordKind::Manifest, hash, Capacity::Legacy)
                 .is_err()
         );
         assert!(
-            Staged::append(&mut slot, RecordKind::Manifest, hash, raw.len(), 1, b"bad").is_err()
+            Staged::append(
+                &mut slot,
+                RecordKind::Manifest,
+                hash,
+                raw.len(),
+                1,
+                b"bad",
+                Capacity::Legacy
+            )
+            .is_err()
         );
         assert_eq!(
             Staged::append(
@@ -366,7 +393,8 @@ mod tests {
                 hash,
                 raw.len(),
                 0,
-                &raw[..3]
+                &raw[..3],
+                Capacity::Legacy
             ),
             Ok(3)
         );
@@ -377,25 +405,35 @@ mod tests {
                 hash,
                 raw.len(),
                 3,
-                &raw[3..]
+                &raw[3..],
+                Capacity::Legacy
             ),
             Ok(raw.len())
         );
         assert_eq!(
             slot.as_ref()
                 .unwrap()
-                .complete(RecordKind::Manifest, hash)
+                .complete(RecordKind::Manifest, hash, Capacity::Legacy)
                 .unwrap(),
             raw
         );
         assert!(
             slot.as_ref()
                 .unwrap()
-                .complete(RecordKind::Completion, hash)
+                .complete(RecordKind::Completion, hash, Capacity::Legacy)
                 .is_err()
         );
         assert!(
-            Staged::append(&mut slot, RecordKind::Manifest, [1; 32], raw.len(), 0, raw).is_err()
+            Staged::append(
+                &mut slot,
+                RecordKind::Manifest,
+                [1; 32],
+                raw.len(),
+                0,
+                raw,
+                Capacity::Legacy
+            )
+            .is_err()
         );
         assert!(slot.is_none());
         assert!(
@@ -405,9 +443,76 @@ mod tests {
                 hash,
                 cec_core::handover::MAX_MANIFEST_BYTES + 1,
                 0,
-                raw
+                raw,
+                Capacity::Legacy
             )
             .is_err()
         );
+    }
+    #[test]
+    fn s06_staging_uses_selected_capacity_and_refuses_legacy_reinterpretation() {
+        for record in [RecordKind::Manifest, RecordKind::Completion] {
+            let maximum = match record {
+                RecordKind::Manifest => Capacity::DposS06Local.max_manifest_bytes(),
+                RecordKind::Completion => Capacity::DposS06Local.max_completion_bytes(),
+            };
+            let legacy = match record {
+                RecordKind::Manifest => Capacity::Legacy.max_manifest_bytes(),
+                RecordKind::Completion => Capacity::Legacy.max_completion_bytes(),
+            };
+            assert!(maximum > legacy);
+            let raw = vec![7u8; legacy + 1];
+            let hash = Sha256::digest(&raw).into();
+            let mut slot = None;
+            assert_eq!(
+                Staged::append(
+                    &mut slot,
+                    record,
+                    hash,
+                    raw.len(),
+                    0,
+                    &raw[..1],
+                    Capacity::Legacy
+                ),
+                Err(Code::Malformed)
+            );
+            assert!(slot.is_none());
+            let mut offset = 0;
+            for chunk in raw.chunks(CHUNK_BYTES) {
+                offset += chunk.len();
+                assert_eq!(
+                    Staged::append(
+                        &mut slot,
+                        record,
+                        hash,
+                        raw.len(),
+                        offset - chunk.len(),
+                        chunk,
+                        Capacity::DposS06Local
+                    ),
+                    Ok(offset)
+                );
+            }
+            let staged = slot.as_ref().unwrap();
+            assert_eq!(
+                staged
+                    .complete(record, hash, Capacity::DposS06Local)
+                    .unwrap(),
+                raw.as_slice()
+            );
+            assert!(staged.complete(record, hash, Capacity::Legacy).is_err());
+            assert_eq!(
+                Staged::append(
+                    &mut slot,
+                    record,
+                    hash,
+                    maximum + 1,
+                    0,
+                    &raw[..1],
+                    Capacity::DposS06Local
+                ),
+                Err(Code::Malformed)
+            );
+        }
     }
 }

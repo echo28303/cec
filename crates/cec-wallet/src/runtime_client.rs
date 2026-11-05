@@ -103,6 +103,89 @@ struct ReceiptRecord {
     response: RuntimeResponse,
 }
 
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StakingSubmissionCorrection {
+    schema: String,
+    correction_id: String,
+    local_request_id: String,
+    socket_path_sha256_hex: String,
+    request_sha256_hex: String,
+    request_record_sha256_hex: String,
+    receipt_sha256_hex: String,
+    plan: String,
+    transaction: String,
+    candidate_sha256: String,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn staking_identity(value: &str) -> bool {
+    cec_api::id(value).is_ok_and(|id| id != [0; 32] && hex::encode(id) == value)
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn staking_submission_observation(
+    response: &RuntimeResponse,
+    plan: &str,
+) -> Result<(String, String, bool)> {
+    if response.status != ResponseStatus::Observed
+        || response.error_code.is_some()
+        || response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+    {
+        return Err(ClientError::Context);
+    }
+    let rows = response
+        .staking
+        .as_ref()
+        .and_then(|v| v["plans"].as_array())
+        .ok_or(ClientError::Context)?;
+    let mut matching = rows.iter().filter(|row| row["plan"].as_str() == Some(plan));
+    let row = matching.next().ok_or(ClientError::Context)?;
+    if matching.next().is_some() {
+        return Err(ClientError::Context);
+    }
+    let transaction = row["tx"]
+        .as_str()
+        .filter(|s| staking_identity(s))
+        .ok_or(ClientError::Context)?;
+    let reply = &row["submission_reply"];
+    let candidate = reply["candidate_sha256"]
+        .as_str()
+        .filter(|s| staking_identity(s))
+        .ok_or(ClientError::Context)?;
+    let status = reply["submission"]["status"]
+        .as_str()
+        .ok_or(ClientError::Context)?;
+    if reply["plan"].as_str() != Some(plan)
+        || reply["transaction"].as_str() != Some(transaction)
+        || reply["submission"]["tx_id_hex"].as_str() != Some(transaction)
+        || !matches!(status, "PENDING_UNKNOWN" | "CHECKPOINTED")
+    {
+        return Err(ClientError::Context);
+    }
+    let confirmed = if row["confirmed"].is_null() {
+        false
+    } else {
+        let at = row["confirmed"].as_array().ok_or(ClientError::Context)?;
+        if at.len() != 2
+            || !at[0].as_u64().is_some_and(|h| h > 0)
+            || !at[1].as_u64().is_some_and(|i| u32::try_from(i).is_ok())
+        {
+            return Err(ClientError::Context);
+        }
+        true
+    };
+    Ok((
+        transaction.into(),
+        candidate.into(),
+        confirmed || status == "CHECKPOINTED",
+    ))
+}
+
 /// Retained command DATA; its constructor grants no backend authority.
 pub struct RetainedCommand {
     record: RequestRecord,
@@ -777,6 +860,221 @@ impl RuntimeClient {
         Ok(response)
     }
 
+    /// One explicitly selected correction may queue the original immutable
+    /// candidate again. The caller validates the native correction build ID;
+    /// the backend retains all current protection and admission checks. A
+    /// durable marker consumes this attempt before IPC, including lost replies.
+    /// Reopening this method thereafter only queries the original plan.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn continue_original_staking_submission(
+        &self,
+        retained: &RetainedCommand,
+        correction_id: &str,
+        expected_plan: &str,
+        expected_transaction: &str,
+        expected_candidate_sha256: &str,
+    ) -> Result<RuntimeResponse> {
+        if ![
+            correction_id,
+            expected_plan,
+            expected_transaction,
+            expected_candidate_sha256,
+        ]
+        .into_iter()
+        .all(staking_identity)
+        {
+            return Err(ClientError::Invalid);
+        }
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Submit { plan },
+        } = &current.record.request.command
+        else {
+            return Err(ClientError::Invalid);
+        };
+        // The caller's independently bound candidate selection must agree with
+        // the original request, not merely with a self-consistent retained pair.
+        if plan != expected_plan {
+            return Err(ClientError::Context);
+        }
+        let request_raw = read_private_file(
+            &self.request_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?;
+        if request_raw != encode(&current.record)? {
+            return Err(ClientError::Context);
+        }
+        let receipt_raw = read_private_file(
+            &self.receipt_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?;
+        let receipt: ReceiptRecord =
+            serde_json::from_slice(&receipt_raw).map_err(|_| ClientError::Invalid)?;
+        let response = &receipt.response;
+        let ack = response
+            .staking
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .ok_or(ClientError::Context)?;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != current.local_request_id()
+            || receipt.request_sha256_hex != current.request_sha256_hex()
+            || !matches!(receipt.phase, ReceiptPhase::ReplyObserved)
+            || response.schema != runtime_ipc::SCHEMA
+            || !matches!(
+                response.status,
+                ResponseStatus::Accepted | ResponseStatus::Observed
+            )
+            || response.error_code.is_some()
+            || response.command_id.is_some()
+            || response.payload.is_some()
+            || response.received_spendability.is_some()
+            || response.contact_payment.is_some()
+            || ack.len() != 2
+            || ack.get("plan").and_then(|v| v.as_str()) != Some(plan.as_str())
+            || ack.get("submission").and_then(|v| v.as_str()) != Some("QUEUED")
+        {
+            return Err(ClientError::Context);
+        }
+        let path = self.state.join(format!(
+            "{}.staking-submission-correction.json",
+            current.local_request_id()
+        ));
+        let marker = match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let saved: StakingSubmissionCorrection =
+                    serde_json::from_slice(&read_private_file(&path, RECORD_BYTES)?)
+                        .map_err(|_| ClientError::Invalid)?;
+                if saved.schema != "cec-wallet-staking-submission-correction-v1"
+                    || saved.correction_id != correction_id
+                    || saved.local_request_id != current.local_request_id()
+                    || saved.socket_path_sha256_hex != self.socket_hash
+                    || saved.request_sha256_hex != current.request_sha256_hex()
+                    || saved.request_record_sha256_hex != hash(&request_raw)
+                    || saved.receipt_sha256_hex != hash(&receipt_raw)
+                    || saved.plan != *plan
+                    || saved.transaction != expected_transaction
+                    || saved.candidate_sha256 != expected_candidate_sha256
+                {
+                    return Err(ClientError::Context);
+                }
+                Some(saved)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(ClientError::Io),
+        };
+        let observed = self.query_original(&current)?;
+        if observed.status == ResponseStatus::Unknown {
+            return Ok(observed);
+        }
+        let (transaction, candidate_sha256, terminal) =
+            staking_submission_observation(&observed, plan)?;
+        if transaction != expected_transaction || candidate_sha256 != expected_candidate_sha256 {
+            return Err(ClientError::Context);
+        }
+        if let Some(saved) = &marker {
+            if saved.transaction != transaction || saved.candidate_sha256 != candidate_sha256 {
+                return Err(ClientError::Context);
+            }
+            return Ok(observed);
+        }
+        if terminal {
+            return Ok(observed);
+        }
+        let checked = runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Check { plan: plan.clone() },
+            },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        let candidate = checked.staking.as_ref().ok_or(ClientError::Context)?;
+        if checked.status != ResponseStatus::Observed
+            || checked.error_code.is_some()
+            || checked.command_id.is_some()
+            || checked.payload.is_some()
+            || checked.received_spendability.is_some()
+            || checked.contact_payment.is_some()
+            || candidate["plan"].as_str() != Some(plan.as_str())
+            || candidate["transaction"].as_str() != Some(expected_transaction)
+            || candidate["candidate_sha256"].as_str() != Some(expected_candidate_sha256)
+        {
+            return Err(ClientError::Context);
+        }
+        if read_private_file(
+            &self.request_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )? != request_raw
+            || read_private_file(
+                &self.receipt_path(current.local_request_id())?,
+                RECORD_BYTES,
+            )? != receipt_raw
+        {
+            return Err(ClientError::Context);
+        }
+        let binding = StakingSubmissionCorrection {
+            schema: "cec-wallet-staking-submission-correction-v1".into(),
+            correction_id: correction_id.into(),
+            local_request_id: current.local_request_id().into(),
+            socket_path_sha256_hex: self.socket_hash.clone(),
+            request_sha256_hex: current.request_sha256_hex().into(),
+            request_record_sha256_hex: hash(&request_raw),
+            receipt_sha256_hex: hash(&receipt_raw),
+            plan: plan.clone(),
+            transaction,
+            candidate_sha256,
+        };
+        let bytes = encode(&binding)?;
+        self.reserve_public_metadata(&path, bytes.len() as u64, 1)?;
+        if let Err(error) = new_file(&path, &bytes) {
+            // Another caller may have consumed the same single attempt. It may
+            // only be observed; never turn a create-new collision into dispatch.
+            if let Ok(existing) = read_private_file(&path, RECORD_BYTES) {
+                if existing == bytes {
+                    let observed = self.query_original(&current)?;
+                    if observed.status == ResponseStatus::Unknown {
+                        return Ok(observed);
+                    }
+                    let (tx, candidate, _) = staking_submission_observation(&observed, plan)?;
+                    return if tx == binding.transaction && candidate == binding.candidate_sha256 {
+                        Ok(observed)
+                    } else {
+                        Err(ClientError::Context)
+                    };
+                }
+                return Err(ClientError::Context);
+            }
+            return Err(error);
+        }
+        let response = runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Submit { plan: plan.clone() },
+            },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        if matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed
+        ) && (response.error_code.is_some()
+            || response.command_id.is_some()
+            || response.payload.is_some()
+            || response.received_spendability.is_some()
+            || response.contact_payment.is_some()
+            || response.staking.as_ref().is_none_or(|v| {
+                v.as_object().is_none_or(|fields| fields.len() != 2)
+                    || v["plan"].as_str() != Some(plan.as_str())
+                    || v["submission"] != "QUEUED"
+            }))
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(response)
+    }
+
     pub fn command_status(&self, command_id: &str) -> Result<RuntimeResponse> {
         runtime_ipc::call(
             &self.socket,
@@ -1445,6 +1743,507 @@ mod tests {
                 .validate_original_staking_deposit_history_refusal(&retained)
                 .is_ok()
         );
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn original_submission_fixture() -> (Fixture, RuntimeClient, RetainedCommand) {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Submit {
+                    plan: "a1".repeat(32),
+                },
+            })
+            .unwrap();
+        let mut response = RuntimeResponse::new(ResponseStatus::Accepted);
+        response.staking = Some(serde_json::json!({"plan":"a1".repeat(32),"submission":"QUEUED"}));
+        let receipt = ReceiptRecord {
+            schema: RECEIPT_SCHEMA.into(),
+            local_request_id: retained.local_request_id().into(),
+            request_sha256_hex: retained.request_sha256_hex().into(),
+            phase: ReceiptPhase::ReplyObserved,
+            response,
+        };
+        new_file(
+            &client.receipt_file(&retained).unwrap(),
+            &encode(&receipt).unwrap(),
+        )
+        .unwrap();
+        (fixture, client, retained)
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn submission_status() -> RuntimeResponse {
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.staking = Some(
+            serde_json::json!({"plans":[{"plan":"a1".repeat(32),"tx":"b2".repeat(32),
+            "confirmed":null,"submission_reply":{"plan":"a1".repeat(32),"transaction":"b2".repeat(32),
+                "candidate_sha256":"c3".repeat(32),"submission":{"tx_id_hex":"b2".repeat(32),"status":"PENDING_UNKNOWN"}}}]}),
+        );
+        response
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn submission_check() -> RuntimeResponse {
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.staking = Some(
+            serde_json::json!({"plan":"a1".repeat(32),"transaction":"b2".repeat(32),
+            "candidate_sha256":"c3".repeat(32),"eligible":true}),
+        );
+        response
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn expect_submission_command(
+        inbox: &runtime_ipc::RuntimeReceivers,
+        kind: &str,
+        response: RuntimeResponse,
+    ) {
+        let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+        match (&message.command, kind) {
+            (
+                TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::Status,
+                },
+                "status",
+            ) => (),
+            (
+                TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::Check { plan },
+                },
+                "check",
+            )
+            | (
+                TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::Submit { plan },
+                },
+                "submit",
+            ) if plan == &"a1".repeat(32) => (),
+            _ => panic!("unexpected submission continuation command"),
+        }
+        message.reply.send(response).unwrap();
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_submission_correction_dispatches_once_and_unknown_reopen_only_queries() {
+        let (fixture, client, retained) = original_submission_fixture();
+        let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt_before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor = std::thread::spawn(move || {
+            expect_submission_command(&inbox, "status", submission_status());
+            expect_submission_command(&inbox, "check", submission_check());
+            expect_submission_command(&inbox, "submit", unknown(None));
+            expect_submission_command(&inbox, "status", submission_status());
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        assert!(
+            client
+                .continue_original_staking_submission(
+                    &retained,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .unwrap()
+                .status
+                == ResponseStatus::Unknown
+        );
+        let reopened = fixture.client();
+        let same = reopened.load(retained.local_request_id()).unwrap();
+        assert!(
+            reopened
+                .continue_original_staking_submission(
+                    &same,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .unwrap()
+                .status
+                == ResponseStatus::Observed
+        );
+        actor.join().unwrap();
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            request_before
+        );
+        assert_eq!(
+            fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+            receipt_before
+        );
+        assert!(matches!(
+            client.deliver_once(&retained),
+            Err(ClientError::AlreadyAttempted)
+        ));
+        assert_eq!(
+            fs::read_dir(&client.state)
+                .unwrap()
+                .filter(|p| p
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".staking-submission-correction.json"))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_submission_correction_rejects_original_or_candidate_binding_changes() {
+        use serde_json::json;
+        let (fixture, client, retained) = original_submission_fixture();
+        for correction in ["", "xyz", &"00".repeat(32), &"D4".repeat(32)] {
+            assert!(
+                client
+                    .continue_original_staking_submission(
+                        &retained,
+                        correction,
+                        &"a1".repeat(32),
+                        &"b2".repeat(32),
+                        &"c3".repeat(32)
+                    )
+                    .is_err()
+            );
+        }
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        let before = fs::read(&receipt_path).unwrap();
+        let good: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        for (pointer, replacement) in [
+            ("/schema", json!("other")),
+            ("/local_request_id", json!("00".repeat(16))),
+            ("/request_sha256_hex", json!("ff".repeat(32))),
+            ("/phase", json!("delivery_attempted_unknown")),
+            ("/response/status", json!("unknown")),
+            ("/response/status", json!("refused")),
+            ("/response/status", json!("deferred")),
+            ("/response/error_code", json!("HISTORY_NOT_READY")),
+            ("/response/staking/plan", json!("e5".repeat(32))),
+            ("/response/staking/submission", json!("PENDING_UNKNOWN")),
+            ("/response/contact_payment", json!({"result":"dismissed"})),
+        ] {
+            let mut changed = good.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            fs::write(&receipt_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(
+                client
+                    .continue_original_staking_submission(
+                        &retained,
+                        &"d4".repeat(32),
+                        &"a1".repeat(32),
+                        &"b2".repeat(32),
+                        &"c3".repeat(32)
+                    )
+                    .is_err(),
+                "{pointer}"
+            );
+        }
+        fs::write(&receipt_path, &before).unwrap();
+        let mut changed = client.load(retained.local_request_id()).unwrap();
+        changed.record.request_sha256_hex = "ff".repeat(32);
+        assert!(
+            client
+                .continue_original_staking_submission(
+                    &changed,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .is_err()
+        );
+        let request_path = client.request_file(&retained).unwrap();
+        let request_before = fs::read(&request_path).unwrap();
+        let mut changed_request: RequestRecord = serde_json::from_slice(&request_before).unwrap();
+        let TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Submit { plan },
+        } = &mut changed_request.request.command
+        else {
+            unreachable!()
+        };
+        *plan = "e5".repeat(32);
+        changed_request.request_sha256_hex = hash(&encode(&changed_request.request).unwrap());
+        fs::write(&request_path, encode(&changed_request).unwrap()).unwrap();
+        assert!(
+            client
+                .continue_original_staking_submission(
+                    &retained,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .is_err()
+        );
+        fs::write(&request_path, &request_before).unwrap();
+        let other = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Confirm {
+                    plan: "a1".repeat(32),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            client.continue_original_staking_submission(
+                &other,
+                &"d4".repeat(32),
+                &"a1".repeat(32),
+                &"b2".repeat(32),
+                &"c3".repeat(32)
+            ),
+            Err(ClientError::Invalid)
+        ));
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor = std::thread::spawn(move || {
+            expect_submission_command(&inbox, "status", submission_status());
+            let mut wrong = submission_check();
+            wrong.staking.as_mut().unwrap()["candidate_sha256"] = json!("e5".repeat(32));
+            expect_submission_command(&inbox, "check", wrong);
+            expect_submission_command(&inbox, "status", submission_status());
+            expect_submission_command(&inbox, "check", submission_check());
+            let mut queued = RuntimeResponse::new(ResponseStatus::Accepted);
+            queued.staking = Some(json!({"plan":"a1".repeat(32),"submission":"QUEUED"}));
+            expect_submission_command(&inbox, "submit", queued);
+            for (pointer, replacement) in [
+                ("/plans/0/plan", json!("e5".repeat(32))),
+                ("/plans/0/tx", json!("e5".repeat(32))),
+                (
+                    "/plans/0/submission_reply/candidate_sha256",
+                    json!("e5".repeat(32)),
+                ),
+            ] {
+                let mut status = submission_status();
+                *status
+                    .staking
+                    .as_mut()
+                    .unwrap()
+                    .pointer_mut(pointer)
+                    .unwrap() = replacement;
+                expect_submission_command(&inbox, "status", status);
+            }
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        assert!(
+            client
+                .continue_original_staking_submission(
+                    &retained,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .continue_original_staking_submission(
+                    &retained,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .unwrap()
+                .status
+                == ResponseStatus::Accepted
+        );
+        assert!(
+            client
+                .continue_original_staking_submission(
+                    &retained,
+                    &"e5".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .is_err()
+        );
+        let mut changed = good;
+        changed["response"]["status"] = json!("observed");
+        fs::write(&receipt_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(
+            client
+                .continue_original_staking_submission(
+                    &retained,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .is_err()
+        );
+        fs::write(&receipt_path, &before).unwrap();
+        for _ in 0..3 {
+            assert!(
+                client
+                    .continue_original_staking_submission(
+                        &retained,
+                        &"d4".repeat(32),
+                        &"a1".repeat(32),
+                        &"b2".repeat(32),
+                        &"c3".repeat(32)
+                    )
+                    .is_err()
+            );
+        }
+        actor.join().unwrap();
+        assert_eq!(fs::read(&receipt_path).unwrap(), before);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_submission_correction_requires_externally_selected_plan_transaction_and_candidate() {
+        let (fixture, client, retained) = original_submission_fixture();
+        let other = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Submit {
+                    plan: "e5".repeat(32),
+                },
+            })
+            .unwrap();
+        let mut response = RuntimeResponse::new(ResponseStatus::Accepted);
+        response.staking = Some(serde_json::json!({"plan":"e5".repeat(32),"submission":"QUEUED"}));
+        let receipt = ReceiptRecord {
+            schema: RECEIPT_SCHEMA.into(),
+            local_request_id: other.local_request_id().into(),
+            request_sha256_hex: other.request_sha256_hex().into(),
+            phase: ReceiptPhase::ReplyObserved,
+            response,
+        };
+        new_file(
+            &client.receipt_file(&other).unwrap(),
+            &encode(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            client
+                .continue_original_staking_submission(
+                    &other,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32)
+                )
+                .is_err()
+        );
+        assert!(!fixture.socket().exists());
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor = std::thread::spawn(move || {
+            for terminal in [false, false, true, true] {
+                let mut response = submission_status();
+                if terminal {
+                    response.staking.as_mut().unwrap()["plans"][0]["submission_reply"]["submission"]
+                        ["status"] = serde_json::json!("CHECKPOINTED");
+                }
+                expect_submission_command(&inbox, "status", response);
+            }
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        for _ in 0..2 {
+            assert!(
+                client
+                    .continue_original_staking_submission(
+                        &retained,
+                        &"d4".repeat(32),
+                        &"a1".repeat(32),
+                        &"e5".repeat(32),
+                        &"c3".repeat(32)
+                    )
+                    .is_err()
+            );
+            assert!(
+                client
+                    .continue_original_staking_submission(
+                        &retained,
+                        &"d4".repeat(32),
+                        &"a1".repeat(32),
+                        &"b2".repeat(32),
+                        &"e5".repeat(32)
+                    )
+                    .is_err()
+            );
+        }
+        actor.join().unwrap();
+        assert!(!fs::read_dir(&client.state).unwrap().any(|p| {
+            p.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".staking-submission-correction.json")
+        }));
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_submission_correction_observes_terminal_original_without_dispatch() {
+        for confirmed in [false, true] {
+            let (fixture, client, retained) = original_submission_fixture();
+            let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+            let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+            let actor = std::thread::spawn(move || {
+                let mut status = submission_status();
+                if confirmed {
+                    status.staking.as_mut().unwrap()["plans"][0]["confirmed"] =
+                        serde_json::json!([717, 0]);
+                } else {
+                    status.staking.as_mut().unwrap()["plans"][0]["submission_reply"]["submission"]
+                        ["status"] = serde_json::json!("CHECKPOINTED");
+                }
+                expect_submission_command(&inbox, "status", status);
+                assert!(
+                    inbox
+                        .normal
+                        .recv_timeout(Duration::from_millis(100))
+                        .is_err()
+                );
+            });
+            assert!(
+                client
+                    .continue_original_staking_submission(
+                        &retained,
+                        &"d4".repeat(32),
+                        &"a1".repeat(32),
+                        &"b2".repeat(32),
+                        &"c3".repeat(32)
+                    )
+                    .unwrap()
+                    .status
+                    == ResponseStatus::Observed
+            );
+            actor.join().unwrap();
+            assert!(
+                !client
+                    .state
+                    .join(format!(
+                        "{}.staking-submission-correction.json",
+                        retained.local_request_id()
+                    ))
+                    .exists()
+            );
+        }
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]

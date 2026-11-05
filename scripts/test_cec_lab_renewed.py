@@ -95,6 +95,7 @@ def node_selection_subject_code(*, controller_fixture=False, s06_fixture=False):
         names.add("_check_nam_supply_controller")
     if s06_fixture:
         names.update({"_s06_image", "_s06_original_context", "_select_s06_node",
+                      "_s06_capacity_context", "_select_s06_node_build", "_select_s06_node_artifacts",
                       "_check_s06_node", "_prepare_s06_node"})
     methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods} == names
@@ -116,6 +117,13 @@ def node_selection_subject_code(*, controller_fixture=False, s06_fixture=False):
                  and node.args[0].value == "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source"]
         assert len(roots) == 1
         roots[0].args[0] = ast.Name(id="DPOS_S06_TEST_ROOT", ctx=ast.Load())
+        capacity = next(node for node in methods if node.name == "_s06_capacity_context")
+        roots = [node for node in ast.walk(capacity) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "Path"
+                 and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+                 and node.args[0].value == "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02"]
+        assert len(roots) == 1
+        roots[0].args[0] = ast.Name(id="DPOS_S06_CAPACITY_TEST_ROOT", ctx=ast.Load())
     body.append(ast.ClassDef(name="Run", bases=[], keywords=[], body=methods, decorator_list=[]))
     return compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(DRIVER), "exec")
 
@@ -576,6 +584,7 @@ class S06NodeCorrectionTests(unittest.TestCase):
         (self.run_path / "bin").mkdir(mode=0o700, parents=True)
         scope = {"__file__": str(self.root / "scripts/cec-lab"), "Path": Path,
                  "ROOT": self.root, "DPOS_S06_TEST_ROOT": str(self.root), "os": os,
+                 "DPOS_S06_CAPACITY_TEST_ROOT": str(self.run_path.parent.parent / "run-02"),
                  "stat": stat, "re": re, "json": json, "hashlib": hashlib,
                  "subprocess": subprocess, "time": time}
         exec(S06_NODE_SUBJECT, scope)
@@ -709,6 +718,69 @@ class S06NodeCorrectionTests(unittest.TestCase):
         Path(self.run.binary("node")).chmod(0o700)
         with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_OBJECT_MODE"):
             self.run._prepare_s06_node([])
+        self.assertEqual(self.select_calls, [self.build_id])
+
+
+class S06CapacityCorrectionTests(unittest.TestCase):
+    """Run-02 correction binds the retained Move without reinitializing native state."""
+    write = S28NodeSelectionTests.write
+    capacity_sources = ("crates/cec-store/src/financial_handover.rs", "crates/cec-store/src/writer.rs",
+                        "crates/cec-core/src/handover.rs", "crates/cec-core/src/protocol_handover.rs",
+                        "crates/cec-node/src/dpos_p5.rs")
+
+    def setUp(self):
+        S06NodeCorrectionTests.setUp(self)
+        old = self.run_path.parent
+        new = old.parent / "run-02"
+        old.rename(new)
+        self.run_path = self.run.path = new / "native"
+        self.original_files = {new / path.relative_to(old): raw for path, raw in self.original_files.items()}
+        self.candidate = new / "results/bob-move-prove-candidate.json"
+        self.write(self.candidate, {"candidate_sha256": "d" * 64, "transaction": "e" * 64})
+        for name in self.capacity_sources:
+            self.write(self.root / name, name.encode())
+            self.sources["C/" + name] = self.subject.digest(self.root / name)
+        self.build["provenance"].update(self.run._s06_capacity_context(), source_expected=self.sources.copy())
+
+    def select(self):
+        self.build_id = hashlib.sha256(self.artifact_encoded(self.build)).hexdigest()
+        self.run._select_s06_node_build(self.build_id, self.build)
+
+    test_all_four_nodes_preserve_originals_and_validate_once = (
+        S06NodeCorrectionTests.test_one_validated_image_for_all_four_operators_preserves_originals)
+    test_stopped_alias_and_mixed_image_refusal = (
+        S06NodeCorrectionTests.test_initial_alias_requires_stopped_services_and_mixed_nodes_refuse)
+
+    def test_crossed_preview_cold_future_and_root_bindings_refuse(self):
+        scope = self.build["provenance"]["scope"]
+        self.build["provenance"]["scope"] = "S06 run-01 native proposal preview correction"
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_CORRECTION_SCOPE"):
+            self.select()
+        self.build["provenance"]["scope"] = scope
+        for name in ("run-01", "preflight-03", "run-03"):
+            self.run.path = self.run_path.parent.parent / name / "native"
+            with self.subTest(name=name), self.assertRaisesRegex(self.subject.LabError, "S06_CAPACITY_CORRECTION_SCOPE"):
+                self.select()
+        self.run.path = self.run_path
+        self.build["provenance"]["root"] = str(self.run_path.parent.parent / "run-01")
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_CORRECTION_PROVENANCE"):
+            self.select()
+
+    def test_retained_move_and_financial_source_are_mandatory(self):
+        for name in self.capacity_sources:
+            source = self.build["provenance"]["source_expected"].pop("C/" + name)
+            with self.subTest(name=name), self.assertRaisesRegex(self.subject.LabError, "S06_NODE_SOURCE_SCHEMA"):
+                self.select()
+            self.build["provenance"]["source_expected"]["C/" + name] = source
+        self.build["provenance"]["retained_transaction"] = "f" * 64
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_CORRECTION_PROVENANCE"):
+            self.select()
+        self.build["provenance"]["retained_transaction"] = "e" * 64
+        self.select()
+        self.run._prepare_s06_node([])
+        self.write(self.candidate, {"candidate_sha256": "f" * 64, "transaction": "e" * 64})
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
+            self.run.binary("node")
         self.assertEqual(self.select_calls, [self.build_id])
 
 
@@ -1465,6 +1537,60 @@ class RenewedAdmissionTests(unittest.TestCase):
                         check(running,path,prompt)
             value = authority.finish_recovery(authority.encoded(running),
                 authority.encoded(fixtures.storage_result(running)))
+
+
+class S06OriginalSubmitContinuationTests(unittest.TestCase):
+    def test_original_move_approval_and_result_are_reused_under_exact_correction(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Journey')
+        method = next(node for node in journey.body if isinstance(node, ast.FunctionDef)
+                      and node.name == 'continue_original_move_submission')
+        with tempfile.TemporaryDirectory(prefix='cec-s06-submit-controller-') as temporary:
+            root = Path(temporary)/'run-02'
+            (root/'requests').mkdir(parents=True)
+            (root/'results').mkdir()
+            base = types.SimpleNamespace(ROOT=root)
+            def need(value, code):
+                if not value:
+                    raise RuntimeError(code)
+            namespace = dict(base=base, ROOTS=(root.parent/'preflight-03', root), need=need,
+                             read=lambda path: json.loads(path.read_text()))
+            exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), namespace)
+            invoke = namespace['continue_original_move_submission']
+            plan, tx, correction = '11'*32, '22'*32, '33'*32
+            original = root/'requests/bob-move-submit.json'
+            approval = dict(schema='cec-dpos-s06-command-v1',label='bob-move-submit',owner=1,
+                            operation=dict(op='submit',plan=plan))
+            original.write_text(json.dumps(approval))
+            original_bytes = original.read_bytes()
+            (root/'results/bob-move-prove-candidate.json').write_text(json.dumps(dict(transaction=tx)))
+            result = root/'results'/f'bob-move-submit-continuation-{correction}.json'
+            calls = []
+            def step(phase, **environment):
+                self.assertEqual(phase, 'command')
+                self.assertEqual(environment, dict(CEC_DPOS_S06_REQUEST=str(original),
+                                 CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT=correction))
+                calls.append(phase)
+                result.write_text(json.dumps(dict(transaction=tx)))
+            runner = types.SimpleNamespace(owner_build='44'*32, native_build_id=correction,
+                native_correction_scope='S06 run-02 financial completion capacity correction', step=step)
+            invoke(runner, 'bob-move', 1, plan)
+            invoke(runner, 'bob-move', 1, plan)
+            self.assertEqual(calls, ['command'])
+            self.assertEqual(original.read_bytes(), original_bytes)
+            for changed in [dict(approval,owner=0), dict(approval,operation=dict(op='submit',plan='55'*32))]:
+                original.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(RuntimeError, '^S06_ORIGINAL_MOVE_APPROVAL_CHANGED$'):
+                    invoke(runner, 'bob-move', 1, plan)
+            original.write_bytes(original_bytes)
+            for key, value in [('owner_build',None), ('native_correction_scope','S06 run-01 native proposal preview correction')]:
+                previous = getattr(runner,key)
+                setattr(runner,key,value)
+                with self.assertRaisesRegex(RuntimeError, '^S06_EXACT_ORIGINAL_MOVE_CONTINUATION$'):
+                    invoke(runner, 'bob-move', 1, plan)
+                setattr(runner,key,previous)
+            self.assertEqual(calls, ['command'])
 
 
 if __name__ == "__main__":

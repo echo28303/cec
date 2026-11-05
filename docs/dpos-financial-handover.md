@@ -94,11 +94,26 @@ carried completion remains possible. A ninth native authority can advance while
 financial signing stays closed. More transitions require a separately qualified
 contract; this is not full-lifetime native financial liveness.
 
-Each signer reserves 512 KiB of candidate/dependency capacity; the global union
-is bounded by 2 MiB, including full weighted certificates. Individual dependencies
-are at most 1 MiB; reports at most 4 MiB; manifest/completion bounds include all
-four reports and acknowledgements even after removal; bounds never shrink. Facts,
-restrictions and epoch intents are bounded. Installation requires full records, not only a root.
+Earlier profiles reserve 512 KiB of candidate/dependency capacity per signer and
+2 MiB for the global union, including full weighted certificates. Their report
+limit remains 4 MiB. The exact admitted S06 local profile reserves 1 MiB per signer
+and 4 MiB for the union, with a 6 MiB report limit. Individual dependencies remain
+bounded by 1 MiB. Manifest and completion bounds include all four selected-size
+reports and acknowledgements even after removal. Facts, restrictions, epoch
+intents, 64/256 candidate counts and eight transitions retain their existing
+bounds. Installation requires full records, not only a root.
+
+This S06 capacity covers the required mixed recovery frontier: 29 completion
+facts with a zero move residual, or 32 with a positive residual, before the twelve
+local terminal commission envelopes and retained historical bytes are added.
+The earlier 512 KiB budget cannot contain that frontier. All three terminal
+operations per pool remain prepaid; no debt, signature, byte or journal check is
+skipped. A report reserves its complete safety projection and framing as well as
+the 4 MiB dependency union; the conservative bound is 6,006,482 bytes, below 6 MiB.
+Limits come from the already admitted descriptor, never an uploaded record's
+claimed context. Earlier profile identities, wire bytes and signature preimages
+are unchanged. Original event histories reopen without migration; derived journal
+credit is checked against the existing configured ceiling before signing.
 
 Before optional work, the writer reserves all remaining transfer/completion work,
 journal/artifact duplication and guard framing. Funded entries reserve realization,

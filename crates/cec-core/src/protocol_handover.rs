@@ -1,6 +1,7 @@
 use super::*;
 use crate::handover::{
-    self, Completion, IntentRecord, Manifest, Restriction, SafetyProjection, Scope, Transition,
+    self, Capacity, Completion, IntentRecord, Manifest, Restriction, SafetyProjection, Scope,
+    Transition,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -274,6 +275,17 @@ impl LocalState {
         signer: u32,
         cut: u64,
     ) -> Result<SafetyProjection> {
+        self.seal_handover_with_capacity(t, signer, cut, Capacity::Legacy)
+    }
+    /// The envelope is chosen by the trusted writer. The safety projection's
+    /// own bound and the durable seal are independent of report byte capacity.
+    pub fn seal_handover_with_capacity(
+        &mut self,
+        t: &Transition,
+        signer: u32,
+        cut: u64,
+        _capacity: Capacity,
+    ) -> Result<SafetyProjection> {
         self.check_transition(t)?;
         if let Some(h) = &self.handover {
             if h.transition == *t && h.signer == signer && h.cut == cut {
@@ -303,7 +315,15 @@ impl LocalState {
         Ok(projection)
     }
     pub fn install_handover(&mut self, manifest: &Manifest, own_signer: u32) -> Result<()> {
-        manifest.verify_bound()?;
+        self.install_handover_with_capacity(manifest, own_signer, Capacity::Legacy)
+    }
+    pub fn install_handover_with_capacity(
+        &mut self,
+        manifest: &Manifest,
+        own_signer: u32,
+        capacity: Capacity,
+    ) -> Result<()> {
+        manifest.verify_bound_with_capacity(capacity)?;
         let t = manifest.transition()?;
         self.check_transition(t)?;
         let h = self.handover.as_ref().ok_or(Error::RecoveryGuarded)?;
@@ -318,7 +338,7 @@ impl LocalState {
         {
             return Err(Error::InvalidState);
         }
-        let root = manifest.root()?;
+        let root = manifest.root_with_capacity(capacity)?;
         if let Some(old) = h.installed {
             return if old == root {
                 Ok(())
@@ -356,10 +376,17 @@ impl LocalState {
         Ok(())
     }
     pub fn release_handover(&mut self, completion: &Completion) -> Result<()> {
-        completion.verify_bound()?;
+        self.release_handover_with_capacity(completion, Capacity::Legacy)
+    }
+    pub fn release_handover_with_capacity(
+        &mut self,
+        completion: &Completion,
+        capacity: Capacity,
+    ) -> Result<()> {
+        completion.verify_bound_with_capacity(capacity)?;
         self.check_transition(completion.manifest.transition()?)?;
-        let root = completion.manifest.root()?;
-        let done = completion.root()?;
+        let root = completion.manifest.root_with_capacity(capacity)?;
+        let done = completion.root_with_capacity(capacity)?;
         let h = self.handover.as_ref().ok_or(Error::RecoveryGuarded)?;
         if h.transition != *completion.manifest.transition()?
             || h.installed != Some(root)

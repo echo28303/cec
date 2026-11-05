@@ -14,6 +14,44 @@ pub use crate::pndr_s28_capacity::handover_limits::{
     MAX_COMPLETION_BYTES, MAX_DEPENDENCY_BYTES, MAX_LOCAL_PAYMENTS, MAX_MANIFEST_BYTES,
     MAX_PAYMENTS, MAX_REPORT_BYTES, MAX_TRANSITIONS, SIGNERS,
 };
+/// An immutable envelope selected by a trusted descriptor owner. It is never
+/// inferred from a report, its context, or any other untrusted wire bytes.
+/// Changing an envelope changes acceptance bounds, not signed bytes or domains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capacity {
+    Legacy,
+    DposS06Local,
+}
+impl Capacity {
+    pub const fn local_dependency_bytes(self) -> usize {
+        match self {
+            Self::Legacy => 512 * 1024,
+            Self::DposS06Local => 1024 * 1024,
+        }
+    }
+    pub const fn global_dependency_bytes(self) -> usize {
+        SIGNERS * self.local_dependency_bytes()
+    }
+    pub const fn max_report_bytes(self) -> usize {
+        match self {
+            Self::Legacy => MAX_REPORT_BYTES,
+            Self::DposS06Local => 6 * 1024 * 1024,
+        }
+    }
+    pub const fn max_manifest_bytes(self) -> usize {
+        match self {
+            Self::Legacy => MAX_MANIFEST_BYTES,
+            Self::DposS06Local => SIGNERS * self.max_report_bytes() + 4096,
+        }
+    }
+    pub const fn max_completion_bytes(self) -> usize {
+        match self {
+            Self::Legacy => MAX_COMPLETION_BYTES,
+            Self::DposS06Local => self.max_manifest_bytes() + 4096,
+        }
+    }
+}
+
 const MAX_RESTRICTIONS: usize = MAX_PAYMENTS * 64;
 const MAX_INTENTS: usize = MAX_PAYMENTS * 3 * (MAX_TRANSITIONS as usize + 1);
 
@@ -535,6 +573,9 @@ pub struct Report {
 }
 impl Report {
     pub fn statement(&self) -> Result<Vec<u8>> {
+        self.statement_with_capacity(Capacity::Legacy)
+    }
+    pub fn statement_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
         if !self.transition.old.contains_signer(self.signer)
             || self.cut == 0
             || self.dependencies.len() > MAX_PAYMENTS
@@ -553,18 +594,28 @@ impl Report {
             }
             put_bytes(&mut out, d)?;
         }
-        if out.len() + 64 > MAX_REPORT_BYTES {
+        if out
+            .len()
+            .checked_add(64)
+            .is_none_or(|len| len > capacity.max_report_bytes())
+        {
             return Err(Error::CapacityExhausted);
         }
         Ok(out)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = self.statement()?;
+        self.encode_with_capacity(Capacity::Legacy)
+    }
+    pub fn encode_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
+        let mut out = self.statement_with_capacity(capacity)?;
         out.extend(self.signature);
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(raw, MAX_REPORT_BYTES)?;
+        Self::decode_with_capacity(raw, Capacity::Legacy)
+    }
+    pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        let mut r = Reader::new(raw, capacity.max_report_bytes())?;
         if r.take(b"CEC-HANDOVER-REPORT-v2\0".len())? != b"CEC-HANDOVER-REPORT-v2\0" {
             return Err(Error::Malformed);
         }
@@ -586,14 +637,26 @@ impl Report {
             dependencies,
             signature,
         };
-        v.statement()?;
+        v.statement_with_capacity(capacity)?;
         Ok(v)
     }
     pub fn verify(&self, old: &Roster, target: &Roster) -> Result<()> {
         self.transition.verify(old, target)?;
         self.verify_bound()
     }
+    pub fn verify_with_capacity(
+        &self,
+        old: &Roster,
+        target: &Roster,
+        capacity: Capacity,
+    ) -> Result<()> {
+        self.transition.verify(old, target)?;
+        self.verify_bound_with_capacity(capacity)
+    }
     pub(crate) fn verify_bound(&self) -> Result<()> {
+        self.verify_bound_with_capacity(Capacity::Legacy)
+    }
+    pub(crate) fn verify_bound_with_capacity(&self, capacity: Capacity) -> Result<()> {
         self.transition.check()?;
         let key = self
             .transition
@@ -604,7 +667,10 @@ impl Report {
             .0;
         VerifyingKey::from_bytes(&key)
             .map_err(|_| Error::InvalidRoster)?
-            .verify_strict(&self.statement()?, &Signature::from_bytes(&self.signature))
+            .verify_strict(
+                &self.statement_with_capacity(capacity)?,
+                &Signature::from_bytes(&self.signature),
+            )
             .map_err(|_| Error::InvalidCertificate)
     }
 }
@@ -613,10 +679,18 @@ pub struct Manifest {
     pub reports: Vec<Report>,
 }
 impl Manifest {
-    pub fn new(mut reports: Vec<Report>, old: &Roster, target: &Roster) -> Result<Self> {
+    pub fn new(reports: Vec<Report>, old: &Roster, target: &Roster) -> Result<Self> {
+        Self::new_with_capacity(reports, old, target, Capacity::Legacy)
+    }
+    pub fn new_with_capacity(
+        mut reports: Vec<Report>,
+        old: &Roster,
+        target: &Roster,
+        capacity: Capacity,
+    ) -> Result<Self> {
         reports.sort_by_key(|r| r.signer);
         let v = Self { reports };
-        v.verify(old, target)?;
+        v.verify_with_capacity(old, target, capacity)?;
         Ok(v)
     }
     pub fn transition(&self) -> Result<&Transition> {
@@ -632,7 +706,19 @@ impl Manifest {
         self.transition()?.verify(old, target)?;
         self.verify_bound()
     }
+    pub fn verify_with_capacity(
+        &self,
+        old: &Roster,
+        target: &Roster,
+        capacity: Capacity,
+    ) -> Result<()> {
+        self.transition()?.verify(old, target)?;
+        self.verify_bound_with_capacity(capacity)
+    }
     pub(crate) fn verify_bound(&self) -> Result<()> {
+        self.verify_bound_with_capacity(Capacity::Legacy)
+    }
+    pub(crate) fn verify_bound_with_capacity(&self, capacity: Capacity) -> Result<()> {
         if self.reports.len() != self.transition()?.old.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
@@ -641,27 +727,33 @@ impl Manifest {
             if r.signer != signer || r.transition != *t {
                 return Err(Error::InvalidCertificate);
             }
-            r.verify_bound()?;
+            r.verify_bound_with_capacity(capacity)?;
         }
         self.projection()?;
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_capacity(Capacity::Legacy)
+    }
+    pub fn encode_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
         if self.reports.len() != self.transition()?.old.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
         let mut out = b"CEC-HANDOVER-MANIFEST-v2\0".to_vec();
         out.push(self.reports.len() as u8);
         for r in &self.reports {
-            put_bytes(&mut out, &r.encode()?)?;
+            put_bytes(&mut out, &r.encode_with_capacity(capacity)?)?;
         }
-        if out.len() > MAX_MANIFEST_BYTES {
+        if out.len() > capacity.max_manifest_bytes() {
             return Err(Error::LimitExceeded);
         }
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(raw, MAX_MANIFEST_BYTES)?;
+        Self::decode_with_capacity(raw, Capacity::Legacy)
+    }
+    pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        let mut r = Reader::new(raw, capacity.max_manifest_bytes())?;
         if r.take(b"CEC-HANDOVER-MANIFEST-v2\0".len())? != b"CEC-HANDOVER-MANIFEST-v2\0" {
             return Err(Error::Malformed);
         }
@@ -671,15 +763,24 @@ impl Manifest {
         }
         let mut reports = vec![];
         for _ in 0..count {
-            reports.push(Report::decode(r.bytes(MAX_REPORT_BYTES)?)?)
+            reports.push(Report::decode_with_capacity(
+                r.bytes(capacity.max_report_bytes())?,
+                capacity,
+            )?)
         }
         r.finish()?;
         let value = Self { reports };
-        value.verify_bound()?;
+        value.verify_bound_with_capacity(capacity)?;
         Ok(value)
     }
     pub fn root(&self) -> Result<Id> {
-        Ok(digest(b"CEC-HANDOVER-MANIFEST-ROOT-v2\0", &self.encode()?))
+        self.root_with_capacity(Capacity::Legacy)
+    }
+    pub fn root_with_capacity(&self, capacity: Capacity) -> Result<Id> {
+        Ok(digest(
+            b"CEC-HANDOVER-MANIFEST-ROOT-v2\0",
+            &self.encode_with_capacity(capacity)?,
+        ))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -721,7 +822,18 @@ impl InstallAck {
         Ok(v)
     }
     pub fn verify(&self, manifest: &Manifest, old: &Roster, target: &Roster) -> Result<()> {
-        if self.transition != *manifest.transition()? || self.manifest_root != manifest.root()? {
+        self.verify_with_capacity(manifest, old, target, Capacity::Legacy)
+    }
+    pub fn verify_with_capacity(
+        &self,
+        manifest: &Manifest,
+        old: &Roster,
+        target: &Roster,
+        capacity: Capacity,
+    ) -> Result<()> {
+        if self.transition != *manifest.transition()?
+            || self.manifest_root != manifest.root_with_capacity(capacity)?
+        {
             return Err(Error::InvalidCertificate);
         }
         self.transition.verify(old, target)?;
@@ -735,17 +847,32 @@ pub struct Completion {
 }
 impl Completion {
     pub fn root(&self) -> Result<Id> {
+        self.root_with_capacity(Capacity::Legacy)
+    }
+    pub fn root_with_capacity(&self, capacity: Capacity) -> Result<Id> {
         Ok(digest(
             b"CEC-HANDOVER-COMPLETION-ROOT-v2\0",
-            &self.encode()?,
+            &self.encode_with_capacity(capacity)?,
         ))
     }
     pub fn verify(&self, old: &Roster, target: &Roster) -> Result<()> {
         self.manifest.transition()?.verify(old, target)?;
         self.verify_bound()
     }
+    pub fn verify_with_capacity(
+        &self,
+        old: &Roster,
+        target: &Roster,
+        capacity: Capacity,
+    ) -> Result<()> {
+        self.manifest.transition()?.verify(old, target)?;
+        self.verify_bound_with_capacity(capacity)
+    }
     pub(crate) fn verify_bound(&self) -> Result<()> {
-        self.manifest.verify_bound()?;
+        self.verify_bound_with_capacity(Capacity::Legacy)
+    }
+    pub(crate) fn verify_bound_with_capacity(&self, capacity: Capacity) -> Result<()> {
+        self.manifest.verify_bound_with_capacity(capacity)?;
         if self.acks.len() != self.manifest.transition()?.target.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
@@ -760,7 +887,7 @@ impl Completion {
                 return Err(Error::InvalidCertificate);
             }
             if a.transition != *self.manifest.transition()?
-                || a.manifest_root != self.manifest.root()?
+                || a.manifest_root != self.manifest.root_with_capacity(capacity)?
             {
                 return Err(Error::InvalidCertificate);
             }
@@ -773,26 +900,33 @@ impl Completion {
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_capacity(Capacity::Legacy)
+    }
+    pub fn encode_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
         if self.acks.len() != self.manifest.transition()?.target.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
         let mut out = b"CEC-HANDOVER-COMPLETE-v2\0".to_vec();
-        put_bytes(&mut out, &self.manifest.encode()?)?;
+        put_bytes(&mut out, &self.manifest.encode_with_capacity(capacity)?)?;
         out.push(self.acks.len() as u8);
         for a in &self.acks {
             put_bytes(&mut out, &a.encode()?)?;
         }
-        if out.len() > MAX_COMPLETION_BYTES {
+        if out.len() > capacity.max_completion_bytes() {
             return Err(Error::LimitExceeded);
         }
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(raw, MAX_COMPLETION_BYTES)?;
+        Self::decode_with_capacity(raw, Capacity::Legacy)
+    }
+    pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        let mut r = Reader::new(raw, capacity.max_completion_bytes())?;
         if r.take(b"CEC-HANDOVER-COMPLETE-v2\0".len())? != b"CEC-HANDOVER-COMPLETE-v2\0" {
             return Err(Error::Malformed);
         }
-        let manifest = Manifest::decode(r.bytes(MAX_MANIFEST_BYTES)?)?;
+        let manifest =
+            Manifest::decode_with_capacity(r.bytes(capacity.max_manifest_bytes())?, capacity)?;
         let count = r.u8()? as usize;
         if !(3..=SIGNERS).contains(&count) {
             return Err(Error::InvalidCertificate);
@@ -803,7 +937,264 @@ impl Completion {
         }
         r.finish()?;
         let value = Self { manifest, acks };
-        value.verify_bound()?;
+        value.verify_bound_with_capacity(capacity)?;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use crate::protocol::LocalState;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn fixture() -> (Context, Vec<SigningKey>, Roster, Roster) {
+        let context = Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        let keys = (11..15)
+            .map(|n| SigningKey::from_bytes(&[n; 32]))
+            .collect::<Vec<_>>();
+        let members = keys
+            .iter()
+            .map(|key| (key.verifying_key().to_bytes(), 1))
+            .collect::<Vec<_>>();
+        let old = Roster::from_weighted_keys(&members, 1, [4; 32]).unwrap();
+        let target = Roster::from_weighted_keys(&members, 2, [5; 32]).unwrap();
+        (context, keys, old, target)
+    }
+    fn signed_report(transition: &Transition, signer: u32, key: &SigningKey) -> Report {
+        let mut report = Report {
+            transition: transition.clone(),
+            signer,
+            cut: 1,
+            projection: SafetyProjection::default(),
+            dependencies: vec![],
+            signature: [0; 64],
+        };
+        report.signature = key.sign(&report.statement().unwrap()).to_bytes();
+        report
+    }
+    fn complete(manifest: Manifest, keys: &[SigningKey], capacity: Capacity) -> Completion {
+        let transition = manifest.transition().unwrap();
+        let root = manifest.root_with_capacity(capacity).unwrap();
+        let acks = transition
+            .target
+            .active_signers()
+            .map(|signer| {
+                let mut ack = InstallAck {
+                    transition: transition.clone(),
+                    signer,
+                    manifest_root: root,
+                    signature: [0; 64],
+                };
+                ack.signature = keys[signer as usize]
+                    .sign(&ack.statement().unwrap())
+                    .to_bytes();
+                ack
+            })
+            .collect();
+        Completion { manifest, acks }
+    }
+    fn fill_report(report: &mut Report, capacity: Capacity) {
+        // Six individually bounded dependencies fill the aggregate envelope.
+        // These are signed protocol DATA; monetary dependency verification is
+        // independently owned by the durable writer's existing trust boundary.
+        let count = 6;
+        let base = report.encode_with_capacity(capacity).unwrap().len();
+        let mut remaining = capacity
+            .max_report_bytes()
+            .checked_sub(base.checked_add(count * 4).unwrap())
+            .unwrap();
+        for _ in 0..count {
+            let bytes = remaining.min(MAX_DEPENDENCY_BYTES);
+            report.dependencies.push(vec![7; bytes]);
+            remaining = remaining.checked_sub(bytes).unwrap();
+        }
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn capacity_selection_preserves_legacy_signed_bytes_and_roots() {
+        let legacy = Capacity::Legacy;
+        let selected = Capacity::DposS06Local;
+        assert_eq!(legacy.local_dependency_bytes(), 512 * 1024);
+        assert_eq!(legacy.global_dependency_bytes(), 2 * 1024 * 1024);
+        assert_eq!(legacy.max_report_bytes(), MAX_REPORT_BYTES);
+        assert_eq!(legacy.max_manifest_bytes(), MAX_MANIFEST_BYTES);
+        assert_eq!(legacy.max_completion_bytes(), MAX_COMPLETION_BYTES);
+        assert_eq!(selected.local_dependency_bytes(), 1024 * 1024);
+        assert_eq!(selected.global_dependency_bytes(), 4 * 1024 * 1024);
+        assert_eq!(selected.max_report_bytes(), 6 * 1024 * 1024);
+        assert_eq!(
+            selected.max_manifest_bytes(),
+            SIGNERS * selected.max_report_bytes() + 4096
+        );
+        assert_eq!(
+            selected.max_completion_bytes(),
+            selected.max_manifest_bytes() + 4096
+        );
+        let (context, keys, old, target) = fixture();
+        let transition = Transition::new(context, &old, &target, [6; 32]).unwrap();
+        let reports = keys
+            .iter()
+            .enumerate()
+            .map(|(signer, key)| signed_report(&transition, signer as u32, key))
+            .collect::<Vec<_>>();
+        for report in &reports {
+            assert_eq!(
+                report.statement().unwrap(),
+                report.statement_with_capacity(selected).unwrap()
+            );
+            assert_eq!(
+                report.encode().unwrap(),
+                report.encode_with_capacity(selected).unwrap()
+            );
+            report
+                .verify_with_capacity(&old, &target, selected)
+                .unwrap();
+        }
+        let manifest = Manifest::new(reports.clone(), &old, &target).unwrap();
+        let widened = Manifest::new_with_capacity(reports, &old, &target, selected).unwrap();
+        assert_eq!(
+            manifest.encode().unwrap(),
+            widened.encode_with_capacity(selected).unwrap()
+        );
+        assert_eq!(
+            manifest.root().unwrap(),
+            widened.root_with_capacity(selected).unwrap()
+        );
+        let completion = complete(manifest, &keys, legacy);
+        for ack in &completion.acks {
+            ack.verify(&completion.manifest, &old, &target).unwrap();
+            ack.verify_with_capacity(&completion.manifest, &old, &target, selected)
+                .unwrap();
+        }
+        assert_eq!(
+            completion.encode().unwrap(),
+            completion.encode_with_capacity(selected).unwrap()
+        );
+        assert_eq!(
+            completion.root().unwrap(),
+            completion.root_with_capacity(selected).unwrap()
+        );
+        assert_eq!(
+            Completion::decode(&completion.encode().unwrap()).unwrap(),
+            completion
+        );
+    }
+
+    #[test]
+    fn selected_maximal_four_report_union_roundtrips_and_legacy_refuses() {
+        let capacity = Capacity::DposS06Local;
+        let (context, keys, old, target) = fixture();
+        let transition = Transition::new(context, &old, &target, [6; 32]).unwrap();
+        let mut states = vec![];
+        let mut reports = vec![];
+        for (signer, key) in keys.iter().enumerate() {
+            let mut state = LocalState::new(context, 0, &old).unwrap();
+            state.enable_handover().unwrap();
+            state
+                .reserve(&PaymentFacts {
+                    tx: [20 + signer as u8; 32],
+                    nullifiers: vec![[30 + signer as u8; 32]],
+                    output_count: 1,
+                    authority: None,
+                })
+                .unwrap();
+            state.transition_authority(&target).unwrap();
+            let projection = state
+                .seal_handover_with_capacity(&transition, signer as u32, 1, capacity)
+                .unwrap();
+            let mut report = signed_report(&transition, signer as u32, key);
+            report.projection = projection;
+            fill_report(&mut report, capacity);
+            report.signature = key
+                .sign(&report.statement_with_capacity(capacity).unwrap())
+                .to_bytes();
+            let raw = report.encode_with_capacity(capacity).unwrap();
+            assert_eq!(raw.len(), capacity.max_report_bytes());
+            assert!(Report::decode(&raw).is_err());
+            assert!(report.verify(&old, &target).is_err());
+            assert_eq!(
+                Report::decode_with_capacity(&raw, capacity).unwrap(),
+                report
+            );
+            reports.push(report);
+            states.push(state);
+        }
+        let manifest = Manifest::new_with_capacity(reports, &old, &target, capacity).unwrap();
+        assert_eq!(manifest.projection().unwrap().facts.len(), SIGNERS);
+        let raw = manifest.encode_with_capacity(capacity).unwrap();
+        assert!(raw.len() <= capacity.max_manifest_bytes());
+        assert!(raw.len() > MAX_MANIFEST_BYTES);
+        assert!(Manifest::decode(&raw).is_err());
+        assert_eq!(
+            Manifest::decode_with_capacity(&raw, capacity).unwrap(),
+            manifest
+        );
+        let completion = complete(manifest, &keys, capacity);
+        let raw = completion.encode_with_capacity(capacity).unwrap();
+        assert!(raw.len() <= capacity.max_completion_bytes());
+        assert!(Completion::decode(&raw).is_err());
+        completion
+            .verify_with_capacity(&old, &target, capacity)
+            .unwrap();
+        assert_eq!(
+            Completion::decode_with_capacity(&raw, capacity).unwrap(),
+            completion
+        );
+        for (signer, state) in states.iter_mut().enumerate() {
+            assert!(
+                state
+                    .install_handover(&completion.manifest, signer as u32)
+                    .is_err()
+            );
+            state
+                .install_handover_with_capacity(&completion.manifest, signer as u32, capacity)
+                .unwrap();
+            assert!(!state.financial_ready());
+            state
+                .release_handover_with_capacity(&completion, capacity)
+                .unwrap();
+            state
+                .release_handover_with_capacity(&completion, capacity)
+                .unwrap();
+            assert!(state.financial_ready());
+        }
+    }
+
+    #[test]
+    fn report_capacity_exact_fit_plus_one_and_individual_dependency_limit() {
+        let (context, keys, old, target) = fixture();
+        let transition = Transition::new(context, &old, &target, [6; 32]).unwrap();
+        for capacity in [Capacity::Legacy, Capacity::DposS06Local] {
+            let mut report = signed_report(&transition, 0, &keys[0]);
+            fill_report(&mut report, capacity);
+            assert_eq!(
+                report.encode_with_capacity(capacity).unwrap().len(),
+                capacity.max_report_bytes()
+            );
+            report.dependencies.last_mut().unwrap().push(8);
+            assert!(report.encode_with_capacity(capacity).is_err());
+            report.dependencies = vec![vec![9; MAX_DEPENDENCY_BYTES + 1]];
+            assert!(report.encode_with_capacity(capacity).is_err());
+            assert_eq!(
+                capacity
+                    .local_dependency_bytes()
+                    .checked_mul(SIGNERS)
+                    .unwrap(),
+                capacity.global_dependency_bytes()
+            );
+            assert!(
+                capacity.global_dependency_bytes().checked_add(1).unwrap()
+                    > capacity
+                        .local_dependency_bytes()
+                        .checked_mul(SIGNERS)
+                        .unwrap()
+            );
+        }
     }
 }

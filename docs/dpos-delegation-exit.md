@@ -68,6 +68,16 @@ any uncertain delivery. Unknown original outcomes, guarded state and missing
 history never authorize another preparation. Payload-free preparation stage tags
 identify a failed witness, funding, advice, reservation or refresh boundary.
 
+A diagnosed submission continuation uses the original queued Submit receipt and
+the same retained plan and candidate. Read-only Status and Check bind its exact
+transaction and candidate hash. A durable correction marker precedes one explicit
+continuation; reopening that marker only queries the original operation. Unknown,
+refused or deferred original IPC receipts cannot enter this narrow path. The
+original approval and receipt remain unchanged, and no new plan, proof, funding
+selection or command identity is created. The native controller keeps the owner
+actor alive through the continuation's inclusion observation, then performs the
+ordinary signed follow-on replay and exact private Confirm.
+
 ## Earlier exit-family implementation and evidence
 
 S06-P1/P2/P3/P4 join the existing owner, claim, accountant, scheduler and encrypted
