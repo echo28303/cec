@@ -22,8 +22,8 @@ pub const PRIVATE_NAM_S10: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CE
 pub const PRIVATE_NAM_S12_PREFLIGHT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 pub const PRIVATE_NAM_S12: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
-pub const PRIVATE_DPOS_S06_PREFLIGHT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-02";
-pub const PRIVATE_DPOS_S06: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-01";
+pub const PRIVATE_DPOS_S06_PREFLIGHT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-03";
+pub const PRIVATE_DPOS_S06: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02";
 pub const PRIVATE_DPOS_I5: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 pub const PRIVATE_DPOS_P6: &str =
@@ -1464,7 +1464,14 @@ mod current_local_policy_tests {
             assert!(!is_dpos_s06_root(Path::new(selected)));
         }
         let parent = Path::new(PRIVATE_DPOS_S06).parent().unwrap();
-        for name in ["run-00", "run-02", "preflight-02", "preflight-04"] {
+        for name in [
+            "run-00",
+            "run-01",
+            "run-03",
+            "preflight-01",
+            "preflight-02",
+            "preflight-04",
+        ] {
             let other = parent.join(name);
             assert!(!is_dpos_s06_root(&other));
             assert!(current_local_root(&other.join("q/send")).is_none());

@@ -32,16 +32,11 @@ const RESPONSE_WAIT: Duration = Duration::from_millis(200);
 
 fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     #[cfg(feature = "pndr-local-network-candidate")]
-    if matches!(
-        command,
-        TypedRuntimeCommand::Staking {
-            operation: crate::dpos_owner::Command::Confirm { .. }
-        }
-    ) {
-        // Confirmation authenticates current providers and protects the exact
-        // private result synchronously. One observed publication exceeded 30s;
-        // include those checks and one earlier queue wave within a finite reply
-        // window. The caller's original operation deadline still applies.
+    if matches!(command, TypedRuntimeCommand::Staking { .. }) {
+        // Staking preparation and confirmation protect private state
+        // synchronously; observed history/protection exceeded 30s. Include
+        // that work and one earlier queue wave within a finite reply window.
+        // The caller's original operation deadline and service horizon apply.
         return (Duration::from_secs(180), Duration::from_secs(362));
     }
     let extended = matches!(command, TypedRuntimeCommand::Status);
@@ -59,13 +54,8 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::FeeEvidence { .. }
             }
         );
-    #[cfg(feature = "pndr-local-network-candidate")]
-    let extended = extended || matches!(command, TypedRuntimeCommand::Staking { .. });
     // Observations perform current authenticated provider and policy checks
     // without authorizing a financial command, including original-ID reads.
-    // Staking preparation also publishes durable private state synchronously.
-    // Its bounded wait observes that original work; it grants no new attempt or
-    // extension to a proof, service horizon or the caller's phase deadline.
     // Framing and admission queues retain their existing finite bounds.
     if extended {
         // One existing worker-queue wave can precede this connection: each
@@ -1998,20 +1988,15 @@ mod s06_staking_ipc_tests {
                 principal_atoms: 5,
                 source: hex::encode([2; 32]),
             },
+            crate::dpos_owner::Command::Confirm {
+                plan: hex::encode([3; 32]),
+            },
         ] {
             assert_eq!(
                 command_reply_waits(&TypedRuntimeCommand::Staking { operation }),
-                (Duration::from_secs(30), Duration::from_secs(62))
+                (Duration::from_secs(180), Duration::from_secs(362))
             );
         }
-        assert_eq!(
-            command_reply_waits(&TypedRuntimeCommand::Staking {
-                operation: crate::dpos_owner::Command::Confirm {
-                    plan: hex::encode([3; 32]),
-                },
-            }),
-            (Duration::from_secs(180), Duration::from_secs(362))
-        );
         assert_eq!(
             command_reply_waits(&TypedRuntimeCommand::Pause),
             (Duration::from_millis(800), Duration::from_millis(1800))

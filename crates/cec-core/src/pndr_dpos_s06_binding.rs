@@ -4,11 +4,11 @@ use crate::{Error, Result, pndr_p6_binding};
 pub use pndr_p6_binding::{Binding, Owner, ROLES, Worker, abi};
 use serde_json::Value;
 
-pub const RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-01";
+pub const RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02";
 
-pub const PREFLIGHT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-02";
-pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-01/restored/bob";
-pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-02/restored/bob";
+pub const PREFLIGHT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-03";
+pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02/restored/bob";
+pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-03/restored/bob";
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     [RUN_ROOT, PREFLIGHT_ROOT]
         .into_iter()
@@ -94,17 +94,20 @@ mod tests {
             assert!(verify(&crossed).is_err());
         }
         assert!(verify(&binding(crate::pndr_nam_s10_binding::RUN_ROOT)).is_err());
-        for retained in ["preflight-01", "preflight-03", "preflight-04"] {
+        for refused in [
+            "preflight-01",
+            "preflight-02",
+            "preflight-04",
+            "run-01",
+            "run-03",
+        ] {
             let root = format!(
                 "{}/{}",
                 std::path::Path::new(RUN_ROOT).parent().unwrap().display(),
-                retained
+                refused
             );
             assert!(verify(&binding(&root)).is_err());
             assert!(!is_fixture_root(std::path::Path::new(&root)));
         }
-        assert!(!is_fixture_root(std::path::Path::new(
-            &RUN_ROOT.replace("run-01", "run-02")
-        )));
     }
 }

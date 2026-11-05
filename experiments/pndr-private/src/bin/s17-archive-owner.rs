@@ -20,8 +20,8 @@ const NAM_S10_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S
 const NAM_S12_PREFLIGHT_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 const NAM_S12_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
-const DPOS_S06_PREFLIGHT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-02";
-const DPOS_S06_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-01";
+const DPOS_S06_PREFLIGHT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-03";
+const DPOS_S06_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02";
 const DPOS_I5_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 const DPOS_P6_ROOT: &str =
@@ -562,11 +562,20 @@ mod tests {
                 assert!(inside(Path::new(&text)).is_err());
             }
         }
-        let future = Path::new(DPOS_S06_ROOT)
-            .parent()
-            .unwrap()
-            .join("run-02/q/enrollment");
-        assert!(inside(&future).is_err());
+        for refused in [
+            "preflight-01",
+            "preflight-02",
+            "preflight-04",
+            "run-01",
+            "run-03",
+        ] {
+            let other = Path::new(DPOS_S06_ROOT)
+                .parent()
+                .unwrap()
+                .join(refused)
+                .join("q/enrollment");
+            assert!(inside(&other).is_err());
+        }
     }
     #[test]
     fn nam_s12_archive_requires_exact_fixture_and_i5_framing() {

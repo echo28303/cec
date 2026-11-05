@@ -26,8 +26,8 @@ const NAM_S10_ROOTS: [&str; 2] = [
 ];
 
 const S06_ROOTS: [&str; 2] = [
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-01",
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-02",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-03",
 ];
 const NAM_S12_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
@@ -999,7 +999,14 @@ mod tests {
             ] {
                 assert!(s28_endpoint_root(&run.join(tail)).is_err());
             }
-            for sibling in ["run-02", "preflight-02", "membership-01"] {
+            for sibling in [
+                "preflight-01",
+                "preflight-02",
+                "preflight-04",
+                "run-01",
+                "run-03",
+                "membership-01",
+            ] {
                 assert!(
                     s28_endpoint_root(&run.parent().unwrap().join(sibling).join("p/c.sock"))
                         .is_err()
