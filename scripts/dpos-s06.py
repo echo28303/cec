@@ -753,9 +753,48 @@ class Journey(base.Journey):
         for name in ('sa','sb','ra','rb'):mount(root/'q'/name/'m.sock',True)
         return args+list(map(str,argv))
 
+    def finish_restore_checks(self):
+        root = base.ROOT
+        need((root/'restored/bob/restore-complete').read_bytes() == b'CEC-S26-RESTORED-REOPENED\n',
+             'S06_ORIGINAL_KIT_REOPENED')
+        routing = read(root/'original-owner-offline.json')
+        owner = read(root/'restored/bob/owner-paths.json')
+        need(routing['kit_sha256'] == sha(root/'saved-recovery/bob-original-kit')
+             and routing['card_sha256'] == sha(root/'saved-recovery/bob-original-card.json')
+             and owner['status'] == 'ORIGINAL_KIT_RESTORED' and owner['disk_reopened'] is True,
+             'S06_ORIGINAL_RESTORED_CONTEXT')
+        refusal = root/'restored/recovery-stale-writer-refusal.json'
+        if not refusal.exists():self.step('recovery-stale-writer-check')
+        value = read(refusal)
+        need(value['status'] == 'PASS'
+             and value['saved_original_header_sha256'] == read(root/'saved-recovery/bob-original-writer-header.saved.json')['sha256']
+             and value['saved_original_header_sha256'] == sha(root/'saved-recovery/bob-original-writer-header')
+             and value['selected_original_survivor_denied_stale_header'] is True
+             and value['request_body_dispatched'] is False and value['new_signature_or_old_wallet_start'] is False,
+             'S06_ORIGINAL_STALE_WRITER_REFUSAL')
+        checks = list(root.glob('recovery-import-checks-s06-at-*.json'))
+        if not checks:
+            self.step('recovery-import-checks')
+            checks = list(root.glob('recovery-import-checks-s06-at-*.json'))
+        need(bool(checks),'S06_RESTORED_IMPORT_CHECK_REQUIRED')
+        for path in checks:
+            value = read(path)
+            height = value['height']
+            need(type(height) is int and height >= owner['verified_height']
+                 and path.name.startswith(f'recovery-import-checks-s06-at-{height}-')
+                 and value['status'] == 'PASS' and value['original_kit_only'] is True
+                 and value['healthy_original_pair'] is True and value['disk_reopened'] is True
+                 and value['new_financial_approval_or_proof'] is False
+                 and value['scope'] == 'authenticated-mixed-liquid-funded-entry-move-exit-history'
+                 and isinstance(value['inventory'],dict)
+                 and all((root/'history'/f'{kind}-{height+1}.json').is_file() for kind in ('block','commit','replay')),
+                 'S06_RESTORED_IMPORT_CHECK')
+
     def restore(self):
         root = base.ROOT
-        if (root/'restored/bob/restore-complete').exists():return
+        if (root/'restored/bob/restore-complete').exists():
+            self.finish_restore_checks()
+            return
         private_dir(root/'restored')
         probes = [root/name for name in ('w/q','w/q/wallet','w/q/keyring','w/q/recovery-backend','w/q/setup-secrets','w/q/public-pages','history','history-service','results','requests','s06-protected-active-pending-unrealized-move-owner-1-snapshot.json')]
         aliases = [Path('/proc')/str(pid)/'root'/str(path).lstrip('/') for pid in (os.getpid(),self.provider.pid) for path in probes]
@@ -776,8 +815,7 @@ class Journey(base.Journey):
         need((root/'restored/bob/restore-complete').read_bytes() == b'CEC-S26-RESTORED-REOPENED\n','S06_ORIGINAL_KIT_REOPENED')
         self.capture.stop_one(self.provider); self.provider = None
         self.start_providers()
-        self.step('recovery-stale-writer-check')
-        self.step('recovery-import-checks')
+        self.finish_restore_checks()
 
     def cold_complete(self):
         root = base.ROOT
@@ -921,6 +959,15 @@ class Journey(base.Journey):
             realized = next(c for c in self.status(1)['claims'] if c['claim'] == realized_id)
             need(realized['units'] == q['shares'],'S06_REALIZATION_RETAINS_IMMUTABLE_E_SHARES')
             bob_move = self.settle('bob-move',1,lambda:self.claim_operation(1,[3],source_pool,'move',destination=target_pool))
+            # A same-snapshot full operator exit makes this source ineligible
+            # for moving. Authenticate the original Move first, keeping its
+            # private result unrealized for the later earlier-kit recovery.
+            move_effective = self.boundary(bob_move['height'])
+            moved = self.snapshot('move-effective-before-removal',owners=(1,))
+            need(len(moved['moves']) == 1 and moved['moves'][0]['quote'] is not None
+                 and moved['moves'][0]['effective_height'] == move_effective
+                 and moved['moves'][0]['destination'] == target_pool,
+                 'S06_ORIGINAL_MOVE_EFFECTIVE_BEFORE_OPERATOR_EXIT')
             self.settle('alice-adopt',0,dict(op='adopt',fee=fee,entitlement=own['identity']))
             def original_operator_exit():
                 adopted = read(root/'results/alice-adopt-prepare.json')['response']['staking']['outputs'][0]

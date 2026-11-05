@@ -1655,5 +1655,62 @@ class S06OriginalSubmitContinuationTests(unittest.TestCase):
             self.assertEqual(calls, ['command'])
 
 
+class S06RestoreContinuationTests(unittest.TestCase):
+    def test_completed_restore_finishes_only_missing_checks_and_refuses_bad_evidence(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Journey')
+        methods = [n for n in journey.body if isinstance(n, ast.FunctionDef)
+                   and n.name in ('finish_restore_checks', 'restore')]
+        with tempfile.TemporaryDirectory(prefix='cec-s06-restored-checks-') as temporary:
+            root = Path(temporary)
+            def write(name, value):
+                path = root/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+            def digest(path):
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+            def need(value, code):
+                if not value:raise RuntimeError(code)
+            namespace = dict(base=types.SimpleNamespace(ROOT=root), read=lambda p:json.loads(p.read_text()),
+                             need=need, sha=digest)
+            exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), namespace)
+            write('restored/bob/restore-complete', b'CEC-S26-RESTORED-REOPENED\n')
+            write('saved-recovery/bob-original-kit', b'kit')
+            write('saved-recovery/bob-original-card.json', b'card')
+            write('original-owner-offline.json', dict(kit_sha256=digest(root/'saved-recovery/bob-original-kit'),
+                                                     card_sha256=digest(root/'saved-recovery/bob-original-card.json')))
+            write('restored/bob/owner-paths.json', dict(status='ORIGINAL_KIT_RESTORED',disk_reopened=True,verified_height=5))
+            write('saved-recovery/bob-original-writer-header', b'retained-header')
+            header = digest(root/'saved-recovery/bob-original-writer-header')
+            write('saved-recovery/bob-original-writer-header.saved.json', dict(sha256=header))
+            refusal = dict(status='PASS',saved_original_header_sha256=header,
+                           selected_original_survivor_denied_stale_header=True,
+                           request_body_dispatched=False,new_signature_or_old_wallet_start=False)
+            imported = dict(height=6,status='PASS',original_kit_only=True,healthy_original_pair=True,
+                            disk_reopened=True,new_financial_approval_or_proof=False,inventory={},
+                            scope='authenticated-mixed-liquid-funded-entry-move-exit-history')
+            for kind in ('block','commit','replay'):write(f'history/{kind}-7.json', b'retained')
+            calls = []
+            def step(name):
+                calls.append(name)
+                if name == 'recovery-stale-writer-check':write('restored/recovery-stale-writer-refusal.json', refusal)
+                elif name == 'recovery-import-checks':write('recovery-import-checks-s06-at-6-0.json', imported)
+                else:raise AssertionError(name)
+            runner = types.SimpleNamespace(step=step)
+            runner.finish_restore_checks = lambda:namespace['finish_restore_checks'](runner)
+            namespace['restore'](runner)
+            self.assertEqual(calls, ['recovery-stale-writer-check','recovery-import-checks'])
+            namespace['restore'](runner)
+            self.assertEqual(len(calls), 2)
+            (root/'recovery-import-checks-s06-at-6-0.json').unlink()
+            namespace['restore'](runner)
+            self.assertEqual(calls[-1], 'recovery-import-checks')
+            write('restored/recovery-stale-writer-refusal.json', dict(refusal,request_body_dispatched=True))
+            with self.assertRaisesRegex(RuntimeError, '^S06_ORIGINAL_STALE_WRITER_REFUSAL$'):
+                namespace['restore'](runner)
+            self.assertEqual(len(calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
