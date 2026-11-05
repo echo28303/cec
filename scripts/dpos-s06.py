@@ -663,7 +663,12 @@ class Journey(base.Journey):
             self.until(self.height,lambda h:h>before,'S06_NATIVE_PROGRESS_WITHHELD_OLD_REPORT',seconds=120)
             need(all(not self.fee_control(node,'status')['financial_ready'] for node in target),'S06_FINANCIAL_CLOSED_WITHOUT_ALL_OLD')
         reports.append(self.fee_control(old[-1],'seal')['report_b64'])
-        self.fee_height = self.height(); self.history(self.fee_height)
+        self.fee_height = self.height()
+        # A head's seen commit can change representation after its successor.
+        # Capture the selected cut only after it has become historical; retain
+        # every already captured byte rather than replacing earlier evidence.
+        self.until(self.height,lambda h:h>self.fee_height,'S06_HANDOVER_HISTORY_FOLLOW_ON',seconds=120)
+        self.history(self.fee_height)
         manifest = self.fee_assemble(dict(operation='manifest',reports_hex=[base64.b64decode(raw,validate=True).hex() for raw in reports]))
         need({row['cec_key_hex'] for row in manifest['old_members'] if row['power'] > 0} == self.financial_members
              and {row['cec_key_hex'] for row in manifest['target_members'] if row['power'] > 0} == {row['cec_public_key_hex'] for row in target},'S06_EXACT_OLD_TARGET_MANIFEST')
