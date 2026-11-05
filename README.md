@@ -38,6 +38,7 @@ The following components are present in the development code. Local tests and ex
 
 | Area | Current implementation |
 | --- | --- |
+| **Native assets (NAM)** | Admitted assets, confidential per-asset accounting, atomic mixed payments, issuer-managed supply, exact CEC fees and conditional fee funding. Public asset admission remains disabled. |
 | **Confidential payments** | Proof-checked payments, change, receipts, signed ledger replay, and spending after verified checkpoint inclusion. |
 | **Private delivery and recovery** | Opt-in PNDR components for encrypted notes, mailbox storage and retrieval, recovery protection, and recovery from retained history. |
 | **Persistent wallets** | A command-line wallet and encrypted runtime with indexed history, incremental synchronization, restart handling, exact payment retries, and backup/restore tools. |
@@ -45,6 +46,19 @@ The following components are present in the development code. Local tests and ex
 | **Private transport** | Opt-in Tor/SOCKS routing for supported PNDR services, plus optional note-envelope padding and less revealing external error responses. |
 
 Recent efficiency improvements are also merged. They reuse verified tree data, avoid redundant work when retrying an already saved publication, and reuse transaction checks within the same proposed block. These changes reduce repeated work while preserving verification and recovery rules; they are not a published network-throughput guarantee.
+
+The selected NAM development plan is complete through its documentation handoff.
+Start with the [NAM contract and source map](docs/nam-contract.md),
+[fee contract](docs/nam-fees.md) and [owner API](crates/cec-wallet/PNDR-OWNER-API.md).
+The [final S13 handoff](https://github.com/echo28303/cec-support/blob/main/reports/CEC-NAM/S13/SUMMARY.md)
+maps implementation to evidence and remaining limits (local sibling:
+`../cec-support/reports/CEC-NAM/S13/SUMMARY.md`; the branch link becomes available
+when separately published).
+[S12's accepted native result](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S12/SUMMARY.md)
+records four financial operations in three entries, original-kit restoration,
+recovered-note spending and once-only fee consumption at its fixed local profile.
+This closes bounded Linux/headless development, with public activation, real
+funds, wider platform/performance qualification and external assurance still outside scope.
 
 This experimental source uses one current checkpoint response and paged payment
 format: CECCHK1, CECPAY03 and `cec-paged-ledger-nam-v4`. Old JSON checkpoint clients
@@ -59,8 +73,7 @@ integration with accepted S28 and the focused checks actually run.
 
 The main planned work includes:
 
-- **Custom delegated proof of stake (DPoS) on CometBFT.** Add stake-based validator selection, delegation, rewards, and the rules for joining, leaving, and validator accountability.
-- **Native assets (NAM).** Current development code supports admitted assets, confidential per-asset accounting, mixed-recipient payments, issuer-managed supply and CEC-only fees. The [NAM contract](docs/nam-contract.md), [shared fee contract](docs/nam-fees.md) and [owner API](crates/cec-wallet/PNDR-OWNER-API.md) describe the supported path. [S10](../cec-support/reports/CEC-NAM/S10/SUMMARY.md) records genuine local settlement, conserved pool fees and guarded recovery evidence; [S11](../cec-support/reports/CEC-NAM/S11/SUMMARY.md) records the assembled review and obsolete-code removal. Public admission remains disabled.
+- **Custom delegated proof of stake (DPoS) on CometBFT.** Complete the remaining participation/accountability rules and native qualification. The existing pool accountant already consumes NAM fees with subsidy; this does not complete the wider DPoS program. See the [native authority boundary](docs/dpos-native-authority.md).
 - **Tauri wallet applications.** Build the user-facing light wallet and desktop node wallet, including payment requests, QR codes, activity, contacts, backups, and guided node operation.
 - **Wallet-integrated swaps.** A future NAM-compatible design must establish its funding, settlement and recovery contract before implementation. The superseded pre-NAM escrow/runtime is removed.
 - **Public testnet services.** Prepare validator operations, network deployment, a faucet, an explorer, a website, and clear documentation for users, operators, developers, and agent integrations.

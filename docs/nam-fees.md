@@ -3,10 +3,18 @@
 This is the maintained shared fee contract introduced in S10. The shared arithmetic is
 [`cec-nam::fees`](../crates/cec-nam/src/fees.rs), the canonical body/proof mapping is
 [`cec-nam::operation`](../crates/cec-nam/src/operation.rs) and
-[`cec-nam::proof`](../crates/cec-nam/src/proof.rs), and the common evaluator owns
-application. Actual evidence and role applicability belong to the
-[S10 report](../../cec-support/reports/CEC-NAM/S10/SUMMARY.md). Public/default
-activation remains disabled.
+[`cec-nam::proof`](../crates/cec-nam/src/proof.rs). The
+[common evaluator](../crates/cec-ledger/src/state_view.rs) owns application through
+the [group evaluator](../crates/cec-ledger/src/fee_market.rs). Actual evidence and
+role applicability belong to the
+[S10 report](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S10/SUMMARY.md). Public/default
+activation remains disabled. Current assembled
+[S12 acceptance](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S12/SUMMARY.md)
+records actual fee12 at F12 and holding0 after exactly-once consumption with
+subsidy48,000,000. It did not rerun all S10 ranking/late-retirement variants.
+The [S11 report](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S11/SUMMARY.md)
+owns current component checks and bare-contribution/cache refusals. These are
+separate evidence scopes, not a new fee or DPoS qualification.
 
 ## Offers and funded effects
 
@@ -119,7 +127,10 @@ notes, fees, registry or pool effects. Stage does not activate anything; guarded
 Activate joins the complete result once. Sender-declared work is never authority.
 
 A settled target permanently disables EVERY uncollected addition, including a
-certificate learned later. Supported committed conflicting-spend invalidation
+certificate learned later. A committed historical contribution row is DATA, not
+permission for standalone admission; ordinary admission refuses bare additions
+before its settled-payment cache. Supported committed conflicting-spend
+invalidation
 has the same retirement effect. Only the relevant conditional effective guard
 retires; immutable signing history/tombstones and unrelated exclusions remain.
 An uncollected change is never appended, credited or minted as a refund. After
@@ -149,7 +160,7 @@ and completion capacity remains available before optional traffic. Failed
 validation consumes local work but creates no fee entitlement.
 
 The measured DEVELOPMENT policy is in
-[POLICY.json](../../cec-support/reports/CEC-NAM/S10/POLICY.json): weights
+[POLICY.json](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S10/POLICY.json): weights
 `[1,63,884499,812,1349,84929,134442]`, independent byte limit131,072 and work
 limit40,000,000, policy identity
 `fd5d41eadb2214e341ccb2cbfcc66427490d53b2aabb7f13453e546b83cdef49`.
@@ -199,8 +210,10 @@ fee_holding_debit[b] = F[b]
 sum(pool_allocations[b]) = actual_subsidy[b] + F[b]
 ```
 
-The common finalized evaluator already credits FeeHolding, checks the u64 source
-conversion, calls `staking.finish_finalized(subsidy, fee_atoms)`, records
+The [common finalized evaluator](../crates/cec-ledger/src/state_view.rs) credits
+FeeHolding, checks the u64 source conversion, calls
+[`staking.finish_finalized(subsidy, fee_atoms)`](../crates/cec-ledger/src/staking/scheduler.rs),
+records
 consumption and debits this block's holding in the SAME prepared transition.
 The holding key uses authenticated engine block hash before application-state
 hashing, avoiding a circular key. Existing applied identities prevent repeated
@@ -213,7 +226,15 @@ remainders and full pool-ID ties, then applies its Q4096 commission/reserve/carr
 rules. Funding records retain S and F separately. Fees are existing CEC, not new
 issuance. Current `collected_fees_atomic` is outstanding/unallocated holding,
 not historical gross fees; zero after allocation does not mean no fee occurred.
-Claims/historical counters must not be added again as assets.
+Claims/historical counters must not be added again as assets. The S12 result
+therefore records both historical fee12 and outstanding holding0. Its source and
+actual executed-role provenance remain in that report; the final HEAD does not
+mean every role was rebuilt from it.
+
+This shared consumer does not complete the DPoS program. The separate
+[P9 result](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-DPoS/S06-P9/SUMMARY.md)
+is maintained-core/guarded-archive development evidence; native claim, broader
+protection/recovery and public activation remain separately selected gates.
 
 ## Owner approval, private protection and recovery
 

@@ -108,14 +108,16 @@ response-byte limits. The recipient obligation still permits only its exact
 recovery-key and final output-envelope content. Every signed protected-set member
 requires authenticated readback; an alias cannot replace a missing member.
 
-`services.archive_codec` is required and selects `s28_local_v1` for current NAM
-or `dpos_i5_local_v1` for its separately authorized DPoS profile. The authenticated
+`services.archive_codec` is required and selects `s28_local_v1` for the NAM S28
+replacement profile, or `dpos_i5_local_v1` for separately authorized I5 profiles,
+including S12's healthy-pair NAM binding. The codec name alone grants no DPoS
+command or replacement authority. The authenticated
 pair, capacity, profile and selected workers must agree. J3–J6 and the old
 Legacy/S18 monetary archive readers are unsupported.
 
 The complete-workflow preflight accounts for current archive chunks, sets,
 retained ancestry and completion margins under the selected finite
-[`S28Local` bounds](../cec-core/src/pndr_publication.rs). Actual verified
+[`S28Local` or `DposI5LocalV1` bounds](../cec-core/src/pndr_publication.rs). Actual verified
 archives must fit that explicit selection; larger or incomplete archives remain
 guarded, without codec fallback or automatic widening. A selected codec does not
 grant financial authority, service allowance or network activation.
@@ -186,24 +188,23 @@ the actor. `Unknown` does not prove non-admission. Preserve that retained comman
 for explicit reconciliation; the helper supplies no autonomous resend, new ID,
 replacement payment or refund.
 
-The maintained isolated native adapter is `scripts/nam-payments.py`. After
-building the affected current owner/worker targets, `prepare --roles PATH`
-publishes the exact executable selections and initializes fresh synthetic S07
-identities at `.local/CEC-NAM/S07/run-03`; `run` executes M and O through this
-owner API. Its explicit `resume` uses the same original operation and captured
-history, and skips native restart once final settlement/history are retained.
-After M's capture, it pauses native checkpoint production during receipt-only
-completion, then restarts the same retained native state before O.
+The maintained isolated native adapter is [`scripts/nam-payments.py`](../../scripts/nam-payments.py).
+Its current fresh constructors select only the exact S12 primary/component
+roots, with seventeen matched roles and an independently selected S12 policy.
+Both roots now contain completed retained evidence. The [lab procedure guide](../cec-lab/README.md#controller-procedures)
+owns source-checked syntax, prerequisites and side effects; it supplies no unused
+generic run directory. A new run requires separately authorized fresh bindings.
+`run` and `resume` can start services, reconcile history and dispatch financial
+work; even a receipt-only continuation may run native replay. The restricted
+`phase` adapter can invoke owner actions and is not a read-only status command.
+Do not rerun a completed S12 command to inspect its result.
+
 Receipt observation uses each owner's incoming namespace. Authenticated history
-advancement completes sender change from the retained outbox; it does not need
-to rediscover those change notes as incoming payments.
-The adapter passes its existing receipt-observer deadline through `start_until`,
-captured before startup and shared by import and duplicate discovery. The
-runtime's no-parent fallback and individual transport limits remain unchanged.
-`phase --phase NAME --height N` is a bounded diagnostic/receipt entry point;
-it does not replace a retained payment. Keep role metadata, captures and private
-state outside Git. This driver requires explicit isolated development admission
-and grants no public admission or successor-slice authority.
+advancement completes all sender change from the retained outbox. The adapter
+passes the existing observation deadline through `start_until`, captured before
+startup and shared by import and duplicate discovery; no-parent and individual
+transport limits remain unchanged. Keep exact commands, role metadata, captures
+and private state outside Git. Unknown results retain their original guards.
 
 An unfinished setup command retains its original worker and context pins.
 Changing a worker does not authorize rewriting that command or resetting its
@@ -493,7 +494,7 @@ recovery-key/generation/purpose associations. No paired action/nullifier-derived
 rho, separate reference, predecessor frame or fallback reader remains. The
 purpose-separated X-Wing keys and signed receiving arrangement bind a canonical
 32-byte NAM owner. Padding does not hide provider access, equality or timing;
-the accepted [D09 observer model](../../../cec-support/programs/CEC-PNDR/decisions/D09-S24-METADATA.md)
+the accepted [D09 observer model](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/programs/CEC-PNDR/decisions/D09-S24-METADATA.md)
 uses no PIR.
 
 The current public NAM payment contains context/kind, offered CEC fee, root,
@@ -532,7 +533,7 @@ retained data and public history/service dependencies still matter.
 
 This payment entry point remains headless and consumes enrolled software-backed
 authority. Reopening metadata alone does not demonstrate complete cold recovery.
-The [streamlined S31 review](../../../cec-support/reports/CEC-PNDR/S31/SUMMARY.md)
+The [streamlined S31 review](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-PNDR/S31/SUMMARY.md)
 records its selected evidence. Before public testnet exposure, review the actual
 integrated wallet/API/explorer/native-asset exports and selected carrier
 DNS/redirect/egress failures. New external routes, exports, schemas, capabilities

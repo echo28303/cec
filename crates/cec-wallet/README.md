@@ -34,6 +34,16 @@ fields and unsupported predecessor commands refuse. Owner-local responses may
 contain private owner information; they belong outside routine logs and Git.
 Current development DPoS commands retain their separate explicit profile gates.
 
+These forms are source-checked in [`cli.rs`](src/cli.rs); they require an already
+running authorized owner. The client retains request associations and writes a
+new private output file. `status` reads the actor's cached view, `command_status`
+observes the retained command, and `received_spendability` checks owned outputs
+against the actor's verified view. `sync` queues discovery/history reconciliation;
+contact actions can advance trust floors or create approved financial work;
+`pause`/`resume` persist owner policy and `stop` ends the actor. A query does not
+prove the remote network is current or authorize resending. Source inspection
+is the offline path for documentation work; do not start an owner just to check syntax.
+
 Original-kit recovery retains the saved kit/card, exact protected private
 history, original authenticated public-source bytes and required delivery/service
 dependencies. Public replay cannot recover missing private approvals or signing

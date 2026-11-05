@@ -27,12 +27,15 @@ including the exact run or preflight root and `restored/bob` destination. This
 shares the maintained same-pair archive/FENCE/reopen engine; it does not select
 P10/P11's empty-money rules, S28 replacement, or restricted DPoS commands. Its
 ordinary owner performs full mixed-asset native/private audit, later-delivery
-import and actual note eligibility checks. Current S12 acceptance is reported
-separately from S09's historical one-copy-loss result.
+import and actual note eligibility checks.
+[S12 acceptance](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S12/SUMMARY.md)
+passed earlier-kit restore, guarded same-destination continuation, ordinary
+reopen and recovered-note spending with that healthy pair. S09's one-copy-loss
+result remains historical mechanism evidence at its original formats.
 
 ## Before the user flow
 
-An operator adapter configures the authenticated local coordinator, two protected provider roles, finite sponsored service allowance, original service enrollment/recovery bootstrap, pinned workers and original public-history source. `create_wallet` does **not** provision service funding or accept provider grants from the user. Native CEC balance is unrelated to the allowance; a zero-balance recipient can proceed when the service is funded and available. Capacity, horizon and funding failures are service availability problems. The current isolated adapter is [`current_local`](../../experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs). The S07 fixture uses three owners and two provider copies, with a sender and an owned receiving namespace for each owner on each provider. `ServiceSettings.receive_enrollment` pins the owner's `own-receive-enrollment`; outgoing recipient enrollment is a separate association. This is a local carrier without a claim of independent physical providers.
+An operator adapter configures the authenticated local coordinator, two protected provider roles, finite sponsored service allowance, original service enrollment/recovery bootstrap, pinned workers and original public-history source. `create_wallet` does **not** provision service funding or accept provider grants from the user. Native CEC balance is unrelated to the allowance; a zero-balance recipient can proceed when the service is funded and available. Capacity, horizon and funding failures are service availability problems. The current isolated adapter is [`current_local`](../../experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs). The S12 fixture uses three owners and the healthy original two-copy pair, with distinct sender and owned receiving namespaces. `ServiceSettings.receive_enrollment` pins the owner's `own-receive-enrollment`; outgoing recipient enrollment is a separate association. This is a local carrier without a claim of independent physical providers. Select the authenticated history route and immutable roles before protection and the first kit; use the [lab guide](../cec-lab/README.md#controller-procedures) for its fixed-root limitations.
 
 Pin the selected provider/discovery and restore workers to the **`s17-coordinator` executable** implementing their exact requests. [`PndrOwnerServices::discover`](src/pndr_owner_services.rs) uses `PNDRS17D` version 1, role 3 for original catalogs, or `PNDRS30PLAN` version 1, role 4 when an original replacement bootstrap is selected. It accepts only exit 0, empty stderr and `S17_MAILBOX_DRIVER PASS` on stdout. The older `s12h-provider` binary does not implement these contracts; selecting it closes discovery before history import. Bind the actual executable hash, not a compatible-looking filename.
 

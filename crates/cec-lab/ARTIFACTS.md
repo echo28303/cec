@@ -23,30 +23,30 @@ change a previously published object. Publication uses a private temporary file,
 hash/readback checks, fsync, and no-overwrite atomic link. Existing objects must
 verify before reuse. Publication and materialization share `writer.lock`.
 
-From the main checkout:
+Source-checked publication shape from the main checkout, for separately
+authorized future work. Replace every uppercase placeholder with reviewed
+stable output/provenance paths; this does not derive artifacts or build roles:
 
 ```sh
 export CEC_ARTIFACT_STORE=/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store
 python3 -B scripts/cec_artifacts.py publish \
-  --provenance .local/artifact-task-20261001/published-provenance-current.json \
-  --role engine=.local/bin/cometbft-v0.38.26-cec-p0-deps \
-  --role helper=.local/bin/cec-engine-observer \
-  --role engine_guard=.local/engine-guard-builds/nsr-logging-candidate-01/bin/cec-engine-guard \
-  --role generator=target/release/cec-lab --role node=target/release/cec-node \
-  --role wallet=target/release/cec-wallet --role driver=scripts/cec-lab \
+  --provenance REVIEWED_PROVENANCE_JSON \
+  --role engine=PINNED_ENGINE --role helper=PINNED_HELPER \
+  --role engine_guard=PINNED_GUARD \
+  --role generator=MATCHED_GENERATOR --role node=MATCHED_NODE \
+  --role wallet=MATCHED_WALLET --role driver=scripts/cec-lab \
   --role artifact_helper=scripts/cec_artifacts.py \
   --selector dev-current
 python3 -B scripts/cec_artifacts.py select dev-current
 ```
 
 Supply provenance for the selected outputs, rather than copying another build's
-records. The example provenance file is retained local test evidence from before
-the NSR guard update; regenerate source-matched provenance before using this
-recipe. The current guard is pinned to SHA-256
-`65cce87bc5ab05342286978f8ad47b27ecfc7d0f33a1ec60bd79a35912e541b2` by
-`cec-support/evidence/native-guard/nsr-logging-candidate-01/candidate-lock.json`
-(SHA-256 `92595a1d36b1e1ac0b01a0eea623b088279f3d5819fcb1a43523fd4206ee1633`).
-These pins do not renew any retained build's qualification. Include available
+records. The generic driver's default NSR guard selection is not S12's guard
+selection: the S12 controller explicitly uses its current S12 candidate lock.
+Bind the actual profile-compatible guard and original candidate lock; accepted
+S12 role identities are in the
+[S12 report](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S12/SUMMARY.md#identity-and-applicability).
+Reuse does not renew any retained build's qualification. Include available
 source/dirty identity, Cargo.lock hash,
 toolchain/target/profile/features/flags and profile/guard bindings. Explicitly
 mark missing historical compilation metadata as unknown. A set of object hashes
@@ -60,9 +60,12 @@ identity and source paths. It does not invent earlier compiler settings.
 ## Create new runs with exact pins
 
 Rebuild the affected generator when the maintained driver changes: its profile
-identity embeds the driver hash. `cargo build --release --locked -p cec-lab
---bin cec-lab` was tested using the existing coordinated target. This does not
-renew native campaign authority or qualify old binaries for a changed driver.
+identity embeds the driver hash. Future builds must select the pinned toolchain,
+the existing coordinated target and locked dependencies, with
+`pndr-local-network-candidate` for current native roles. Source-included workers
+also require matched private/mailbox locks and feature selections in their role
+provenance. See [the lab prerequisites](README.md#controller-procedures).
+This does not renew native campaign authority or qualify old binaries for a changed driver.
 
 ```sh
 python3 -B scripts/cec-lab init --artifact-build dev-current \
@@ -77,6 +80,10 @@ retain their own network identity, keys, signing state, logs and configuration.
 role hashes. Run-local `bin` names are regular hard links, including the frozen
 artifact helper. Frozen drivers may read/replay their own inputs; only the
 maintained initializer creates new runs.
+
+This lower-level lab form does not generalize the controller's exact S12 roots
+or enroll PNDR services. The completed S12 roots must remain untouched; a new
+controller journey first needs separately authorized bindings as described in the lab guide.
 
 Two source-matched test runs were initialized with one exact build and distinct
 network identities; their historical nine executable roles shared the same object inodes.

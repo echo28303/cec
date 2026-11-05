@@ -185,13 +185,23 @@ is no separate later reference. Import deduplicates the monetary note and
 requires authenticated current history and eligibility before usable credit.
 See [the owner API](../crates/cec-wallet/PNDR-OWNER-API.md).
 
-Current NAM original kits use `cec-pndr-original-nam-history-source-v1` around
+The retained S09 NAM replacement profile uses `cec-pndr-original-nam-history-source-v1` around
 the complete current history trust. It binds the ordinary NAM development
 permit, original initialization/genesis/material, exact helper and worker roles,
 S28 service capacity, original owner namespaces and the separate restored Bob
 destination. A raw history endpoint or a path alone is insufficient. The
 predecessor history-only kit reader and unused route-switch API are removed;
 retained old kits require their matched historical software.
+
+The current S12 healthy-original-pair profile instead selects
+`cec-pndr-original-nam-s12-history-source-v1`, history profile `nam-s12-local-v1`,
+descriptor `cec-network-nam-s12-local-v1` and permit
+`cec-nam-s12-local-network-authorization-v1`. Its binding fixes the exact primary
+or component root and `restored/bob`, original worker/history pins and I5 service
+capacity. It shares current archive/FENCE/reopen machinery without inheriting
+S28 replacement or DPoS claim permission. See [owner setup](../crates/cec-wallet/PNDR-OWNER-SETUP.md)
+for original factors, guarded continuation and ordinary reopen. This is a profile
+distinction, not an old-format converter; earlier kits remain with their original software.
 
 NAM's original-rooted replacement uses `PNDRS30BOOT`/`PNDRS30DISC` version 2
 with four exact scopes. Bob's sender and incoming scopes can migrate to the

@@ -2,12 +2,26 @@
 
 This is the maintained current NAM monetary and runtime contract. Canonical
 types and encodings live in [`cec-nam`](../crates/cec-nam/src/lib.rs); this
-document states their meaning and enforcement owner. NAM admission remains disabled. Decoding,
-native hash computation, a signature check, proof verification and current
-ledger eligibility establish different facts. S03 supplies a reusable curated
-registry reducer and configuration-authorized allocation state. S04 adds complete
-ordinary-transfer/contribution cryptography and immutable checked evidence, not
-a complete genesis, ledger or wallet import.
+document states their meaning and enforcement owner. Public/default NAM admission
+remains disabled. Current initialization, supply, settlement, conditional fees,
+owner payments and original-kit recovery are implemented. Decoding, native hash
+computation, a signature check, proof verification and current ledger eligibility
+establish different facts.
+
+[S12](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S12/SUMMARY.md)
+passed bounded current-format native development acceptance at source
+`993c1108c8277486bf1c11a616c2b699c20b34b0`: four financial operations I/T/C/O in
+three native financial entries, thirteen new outputs, seven spends and fee12 at
+F12. Twelve genesis allocations comprise four pools and eight note commitments;
+the tree grows 8→21. Its healthy-original-pair restore uses Bob's earlier kit,
+authentic FENCE1→2, guarded same-destination continuation and recovered-note
+spending. This is a fixed Linux/headless/loopback synthetic context, not public
+activation or complete DPoS qualification. The report owns actual executed-role
+provenance: compatible owner corrections and reused engine/history objects are
+not all rebuilt from the accepted source HEAD. Earlier slice names below identify
+implementation lineage, not unstarted duties or new execution claims. Use the
+[source map](#current-source-map-and-development-boundary) to reach each
+enforcing implementation and its canonical guide.
 
 The owner selected two explicit token supply policies: immutable lifetime-issued
 caps for ordinary capped tokens, and issuer-managed supply without a fixed
@@ -49,8 +63,9 @@ no issuance or ledger inclusion authority.
 
 The selected current proof shape has three inputs, seven outputs and depth 32
 (one NAM tree, capacity `2^32` appended real commitments). This supports CEC
-and two tokens in one atomic payment, multiple recipients and change using the
-actual S01 example. It is one finite shape, with no class negotiation. Wire
+and two tokens in one atomic payment, multiple recipients and change. Fee funding
+and change consume the same slots; seven outputs do not imply seven recipients
+or unlimited batching. It is one finite shape, with no class negotiation. Wire
 nullifiers/commitments are ordered compressed active lists bounded by 3/7.
 The maintained builder/verifier map them to leading active slots and trailing
 all-zero inactive slots, with circuit prefix constraints.
@@ -64,7 +79,7 @@ secret knowledge, owner relation and depth-32 membership in one root. Active
 public nullifiers and commitments must be nonzero. Inactive slots have zero
 asset limbs, amount, owner and rho, and zero public effect. They represent no
 notes. Empty/zero-value asset labels therefore cannot introduce real assets.
-S02 has no dummy private-opening encoding.
+There is no dummy private-opening encoding.
 
 For each complete asset identity, an ordinary transfer enforces exact integer
 `inputs = outputs + offered_fee` for CEC, and `inputs = outputs` for tokens.
@@ -75,10 +90,10 @@ There is no cross-asset netting. An ordinary kind cannot enable mint or burn.
 `nf` binds the secret and complete note commitment. Root/path/position,
 transaction fee, output ordering, recipients, ciphertext and proof randomness
 are absent. Reproving or moving a membership witness cannot refresh spent
-identity. A different opening is a different note. S02 rejects duplicate output
-commitments within each candidate. S05 must also refuse every commitment already
-appended anywhere in current NAM history, and duplicates across a proposed
-checkpoint/genesis, before any append: identical commitments share one spent
+identity. A different opening is a different note. The body rejects duplicate output
+commitments within each candidate. The common evaluator also refuses every
+commitment already appended anywhere in current NAM history, and duplicates
+across a proposed checkpoint/genesis, before any append: identical commitments share one spent
 identity and cannot represent two separately spendable intended outputs. An
 exact retry resolves to its existing transaction before these new-append checks.
 Current duplicate-nullifier
@@ -103,7 +118,8 @@ circuit preserves both range constraints and complete comparison rows.
 
 The generic authenticated arithmetic/codec precision domain is **0 through 9**.
 The DPoS partition requires native precision0; ordinary NAM synthetic fixtures
-may exercise other supported values. Token precision is unchanged. Higher precision is unsupported;
+may exercise other supported values. Token precision is unchanged. Higher precision
+is unsupported;
 there is no automatic denomination conversion or alternate proof range.
 At precision `d`, native authorization is:
 
@@ -113,27 +129,30 @@ At precision `d`, native authorization is:
 - Per eligible block: `4,000,000 × 10^d` atoms, for 200,000,000 eligible blocks.
 
 These checked quantities fit `u128` throughout 0–9; the largest cap is `10^24`
-atoms. Each maximum reward is `4×10^15` atoms and fits one `u64` note. Eligible
-block counting and distribution are DPoS responsibilities, not S02 economics.
+atoms. Each maximum reward is `4×10^15` atoms and fits `u64`. Eligible
+block counting and distribution use authenticated native economics and the
+existing DPoS pool consumer; they are not caller-selected token mint authority.
 Future headroom is not a genesis note, balance, paid fee or already-issued money.
 The native supply snapshot validates genesis issuance, eligible reward count,
 future issued atoms and burns with checked arithmetic; it does not advance
 state or determine which blocks are eligible.
 
-S03 genesis has at most 65,536 explicit positive bounded-note allocations.
+The allocation manifest has at most 65,536 explicit positive bounded allocations.
+The adopted partition determines which become liquid notes or protected backing.
 Even at synthetic `d=9`, the minimum note count to represent the whole genesis
 amount is 10,843; at `d=8` it is 1,085 and at `d=0` it is one. These are arithmetic
 fixtures, not allocation policy or practical startup benchmarks. The actual
 allocation manifest must obey amount, count, sum and tree-capacity checks;
 owner/recipient distribution can require more notes than these minima.
 Allocation declarations additionally refuse owner zero as a narrow obvious
-unspendability guard; this does not prove knowledge of a spending secret. S03
-authenticates the configured recipient/owner association;
-`Opening::from_allocation` constructs the matching note with fresh rho, and future spending proves secret knowledge. Ordinary
-S01 output owner fields retain their selected canonical-field domain. S03
-must declare every note explicitly. Ordinary payments remain one atomic 3/7
+unspendability guard; this does not prove knowledge of a spending secret. Allocation
+validation authenticates the configured recipient/owner association.
+`Opening::from_allocation` constructs a matching fresh-rho note; authenticated
+genesis instead uses the deterministic construction below. Later spending proves
+secret knowledge. Ordinary output owner fields retain their canonical-field domain. The manifest
+declares every allocation explicitly. Ordinary payments remain one atomic 3/7
 operation and are never silently split to satisfy a value or slot bound.
-Depth-32 append capacity is finite over history; S05 checks actual remaining
+Depth-32 append capacity is finite over history; the evaluator checks actual remaining
 capacity before acceptance. No tree rollover or automatic reset is defined.
 
 ## Admission, issuance and genesis authority
@@ -182,12 +201,12 @@ redemption, reserve backing or external collateral transfer.
 
 | Operation | Authority and positive-value source | Current-state obligation / owner |
 | --- | --- | --- |
-| Register | Development-team admission signature over exact candidate authorization, including the selected supply policy; token ID cannot be native | S03 reducer checks current context/key, uniqueness, policy/precision and canonical initial nonce zero; S05 joins common-ledger application; no mint implied |
+| Register | Development-team admission signature over exact candidate authorization, including the selected supply policy; token ID cannot be native | Registry checks current context/key, uniqueness, policy/precision and initial nonce zero; common-ledger application checks any funded fee proof; no mint implied |
 | Mint | Current registered token issuer signature; declared issuance is the only allowed extra output value | Current reducer checks issuer/nonce and policy-specific counters; joined proof binds public asset/delta to the exact ordered committed notes |
 | Burn | Issuer-held/returned notes only, actual spending-secret knowledge and current issuer authorization; declared public burn delta plus outputs/fee exactly accounts for inputs | Joined proof enforces the exact deficit and real spending authority; current issuer/nonce and finalized spend checks join atomic counter/note/fee effects; no holder-only burn, cap replenishment or seizure |
 | Rotate | Current issuer signature covers new issuer and next nonce | S08 preserves supply policy, any cap and all counters, and rejects old-key/nonce replay after rotation |
-| Native reward | Reserved protocol authority and authenticated eligible-block context, never token issuer/admission authority | DPoS owns eligibility/distribution; current NAM receipt/dispatch refuses this unfinished path |
-| Ordinary / contribution | Each payer proves knowledge of their own consumed notes' spending secrets and the kind-specific relation; sponsorship needs no target-owner authority | S04 proves independent funding, CEC-only contribution/change and conservation; S05 enforces anchors, nullifiers and capacity; shared fee integration enforces fee conditions |
+| Native reward | Reserved protocol authority and authenticated eligible-block context, never token issuer/admission authority | `Registry::finalize_native_subsidy` and the common finalized evaluator advance eligible issuance and feed the existing pool consumer; caller-submitted `NativeReward` candidates refuse |
+| Ordinary / contribution | Each payer proves knowledge of their own consumed notes' spending secrets and the kind-specific relation; sponsorship needs no target-owner authority | Joined proof establishes funding/conservation; common evaluator enforces anchors/nullifiers/capacity; conditional groups require exact target/exclusion/slot authority and atomic settlement |
 
 Registration, issuer signing, note spending and native protocol issuance are
 separate authorities. S02's real strict Ed25519 checks authenticate issuer and
@@ -195,25 +214,27 @@ admission messages where applicable; they do not verify note proofs or state.
 Native reward syntax does not authorize a caller to mint CEC.
 
 A transfer-time private registry-membership proof is unnecessary under the
-selected positive-note inheritance rule: S03/S05 direct genesis admits each
+selected positive-note inheritance rule: direct genesis admits each
 positive allocation against its registry and native authorization; each token
-mint/native reward is admitted against its separate authenticated authority;
+mint and automatic native subsidy uses its separate authenticated authority;
 ordinary and burn/change outputs can only carry a positive value inherited
-from admitted inputs through per-asset conservation. Conditional contributions
-spend admitted CEC only. Zero dummy slots are never notes. Thus every possible
-positive source has admission checked where value originates. Only implemented joined value-entry branches may be admitted; unfinished native
-reward/contribution paths remain refused. Conservation
-alone without the positive-source rules is insufficient. An arbitrary unbacked zero label
-cannot become a positive output.
+from admitted inputs through per-asset conservation. Supported DPoS payouts
+authenticate existing protected backing. Conditional contributions spend admitted
+CEC only. Zero dummy slots are never notes. Thus every possible positive source
+has admission checked where value originates. Only implemented joined value-entry
+branches may be admitted; caller-submitted native reward and bare-contribution
+admission remain refused. Automatic subsidy and conditional groups have distinct
+enforced authorities. Conservation alone without these positive-source rules is
+insufficient. An arbitrary unbacked zero label cannot become a positive output.
 
 S03 starts directly with the current registry and explicit native/token
 allocation manifest. Allocation totals equal declared issuance; registry and
 supply counters match that exact manifest. There are no predecessor balances,
 notes, roots, conversion records, legacy kit inputs or obligation bridges.
-S03 constructs this data, S04 supplies current note/proof construction, and
-S05 assembles and verifies complete initialization; S02 builds none of them.
+Allocation validation, current note/proof construction and complete authenticated
+initialization are separate implemented steps; codecs alone build none of them.
 
-## S03 registry and authorized allocation state
+## Registry and authorized allocation state
 
 [`registry.rs`](../crates/cec-nam/src/registry.rs) provides one reusable state
 component using the types/codecs above. `GenesisConfig` contains the exact
@@ -221,8 +242,8 @@ canonical S02 bootstrap, registry and allocation bytes selected independently
 by development configuration. It is a **trust input**, not a self-authenticating
 manifest or verified token. The trusted instance must not be populated from
 the same untrusted request being checked. This is direct configuration authority,
-with no extra genesis signature scheme. S05 must bind these exact declarations
-and real commitments/root to the authenticated final genesis below.
+with no extra genesis signature scheme. The authenticated initializer binds these
+exact declarations and real commitments/root to final genesis below.
 
 `AllocationState::initialize(trusted, supplied)` compares every configuration
 byte, decodes only current bounded formats and uses
@@ -239,27 +260,30 @@ and amount. Reconstructing these records does not credit an account again.
 `AllocationState::registry(authenticated_context)` supplies the initial
 `Registry` for a current descriptor, checks its bootstrap identity and stores
 that context and the configured admission key. Descriptor provenance and the
-real final genesis/proof/policy identities remain S05's responsibility. Tests
+real final genesis/proof/policy identities belong to complete initialization. Tests
 use explicitly synthetic descriptor IDs; no fake roots or commitments are made.
-`Registry::register(candidate)` uses the real strict Ed25519
-`Candidate::check_registration`, then checks current token uniqueness/capacity
-before atomically inserting a zero-issued token and its operation identity.
+`Registry::register(candidate)` handles proofless zero-fee registration; funded
+registration uses `Registry::apply(candidate, proof)`. Both use real strict
+Ed25519 `Candidate::check_registration` and check current token uniqueness/capacity
+before inserting a zero-issued token and its operation identity.
 The selected token ID is the exact signed nonzero 256-bit ID; S02 selects no
 issuer-derived ID rule. Register's per-asset nonce must be zero; subsequent
 issuer operations use `TokenRecord::next_nonce()`. There is no global admission
 nonce. Exact retries and conflicting duplicates refuse without mutation or
 resetting any issuer, policy, supply or nonce. A prior signature result conveys
-no reusable state bypass. Control shape requires zero fee and no note effects;
-registration neither funds/collects a fee nor implicitly mints money.
+no reusable state bypass. Zero-fee control shape has no note effects or proof.
+Positive-fee registration requires real CEC funding/change and its exact proof; neither form mints tokens.
 
 `Registry::tokens()` exposes current issuer/policy/counters immutably.
 `Registry::check(candidate)` validates current admission/issuer authority, the
 shared per-asset next nonce, immutable policy and checked cap/outstanding value.
 `Registry::apply(candidate, proof)` repeats those checks and requires exact opaque
 monetary proof evidence for mint/burn; a public counter or unrelated proof is
-insufficient. Registration/rotation have no monetary proof or note effects.
-The common evaluator stages this same reducer with actual note/spend/fee/outcome
-changes. No native-reward or conditional-contribution mutation is enabled.
+insufficient. Positive-fee registration/rotation also require their exact funded
+proof; zero-fee controls have no note effects. The common evaluator stages this
+reducer with actual note/spend/fee/outcome changes. Conditional contributions
+settle only through their group; automatic native subsidy has its separate
+authenticated finalized path.
 
 `Registry::encode_records()` retains its narrower declaration purpose. Complete
 current `NAM-LIVE1` bytes also bind context, admission key and runtime registration
@@ -277,12 +301,13 @@ The one joined trusted monetary relation proves, for each full asset identity,
 mutually exclusive public modes, positive u128 deltas and two bounded 128-bit
 asset limbs. Existing positive u64 notes, ownership, membership, stable
 nullifiers, ordered commitments, active prefixes and duplicate-effect refusal
-remain constrained. Mint has no inputs or fee; no native/unrelated asset can
-enter its outputs. Burn keeps real spend authorization and exact CEC funding;
+remain constrained. Zero-fee mint has no inputs; a positive mint fee requires
+real CEC inputs/change. Only the authorized token gains value; unrelated assets
+cannot enter issuance outputs. Burn keeps real spend authorization and exact CEC funding;
 a zero-fee full burn may have no output. No dummy note or ciphertext is created.
 
 The issuer signs the completed canonical body plus final monetary proof. Burn
-now carries the same next nonce as mint and rotation and requires that issuer
+carries the same next nonce as mint and rotation and requires that issuer
 signature in addition to note spending knowledge. Issuer keys and shielded
 spending secrets remain separate purpose-specific types. Issuer rotation changes
 no policy, cap, cumulative counters or existing holder note ownership. A return
@@ -300,7 +325,7 @@ Dependent controls must finalize before their successor is admitted: admission
 checks committed current state, so unsupported same-block dependencies refuse
 before any promise. The canonical proposal fold still uses evolving registry
 state and rejects same-nonce/cap/rotation races atomically. All supply, notes,
-spends, outcomes and CEC fee holding share one durable transition. The S10
+spends, outcomes and CEC fee holding share one durable transition. The
 current funded grammar preserves inputless zero-fee Register/Rotate and
 no-input zero-fee Mint. A positive offer uses real CEC inputs/change in the
 same operation, with the full control/issuance intent bound by the note proof
@@ -396,18 +421,19 @@ CEC-only input and change. They were absent from S01. See
 | Field/property → representation/disclosure | Proof or signature binding | Effect/current-state enforcement → owner |
 | --- | --- | --- |
 | Asset/amount/owner/rho → private 256/u64/Fp/Fp opening | S04 joined note relation uses identical copy-constrained cells | S04 constructor/prover; S03/S05/S08 admission-origin rule |
-| Root, ordered active nullifiers/commitments, CEC fee → public canonical Fp lists/u64 | S04 public instance `[root,fee,nf×3,cm×7,intent_lo128,intent_hi128,contribution]`, constrained prefix padding and full intent | S05 authenticated root window, duplicate/current spent set, nonzero effects and actual append count |
+| Root, ordered active nullifiers/commitments, CEC fee → public canonical Fp lists/u64 | Current 20-element monetary instance described below; constrained prefix padding and full intent | Common evaluator authenticates root window, duplicate/current spent set, nonzero effects and actual append count |
 | Nonzero spending secret, owner, membership path → private | S04 knowledge/owner/path relation | S04 current proof artifacts; wallet retains secret/history |
-| Kind, context and all public supply/target fields → public body | S04 full intent binding for transfer/contribution; S08 supply proof bindings remain disabled; issuer/admission signatures additionally cover exact body plus proof | S05/S08 kind-specific state/authority checks; DPoS native eligibility |
+| Kind, context and all public supply/target fields → public body | Complete intent and public supply-mode/asset/delta binding; issuer/admission signatures additionally cover exact body plus proof | Current registry and common evaluator own kind-specific state/authority checks; native economics owns subsidy eligibility |
 | Proof bytes → bounded opaque candidate bytes | Exact bytes covered by required signature and final transaction ID; opaque decoding is not proof verification | S04 real verifier plus artifact/context match |
 | Sponsored fee → public completed target/exclusion IDs and CEC offer; private independent funding | S04 proves sponsor input ownership, CEC-only conservation and exact target/context/exclusion binding; no target-owner relation | Shared fee integration/DPoS eligibility, funding conflicts, reservation and conditional settlement; shared fees contract |
 | Bootstrap/registry/allocation/root → deterministic current-only initialization | Authenticated final genesis closes the DAG; no predecessor proof | S03 data, S04 note relation, S05 complete initialization |
 | Private output locator/opening/key association → encrypted final payload | S02 native association only; later HPKE AAD and signed grants bind exact current context/purpose | S05 authenticated inclusion/position; S06–S09 recipient authorization, protection, import and recovery |
 
-Historical S01/S02 results retain their original scopes. S04 demonstrates real
-proof acceptance and full context/kind/intent/target/exclusion binding through
-the maintained verifier. Mint, burn and reward kinds are refused by this
-verifier; their supply-specific extensions/authority remain S08.
+Historical S01/S02/S04 results retain their original scopes. The current verifier
+accepts transfer, contribution, mint, burn, funded control and supported linked
+DPoS claim proofs; proofless zero controls use their separate authenticated
+authority path. Caller-submitted native rewards refuse. Immutable proof success
+never replaces live registry, root, spent, conditional or writer-authority checks.
 
 ## Final private payload, protection and recovery
 
@@ -459,8 +485,9 @@ retirement. Reconnect preserves the exact operation/candidate/proof/frames.
 Memo/request association stays owner-private in the retained command. The final
 payload intentionally has no memo/request field. Incoming request status cannot
 be inferred as paid from an equal asset/amount; outgoing approved-request state
-uses its exact authenticated operation. General mixed-recipient authoring
-remains S07 and full original-kit restoration/FENCE remains S09.
+uses its exact authenticated operation. Mixed-recipient authoring and full
+original-kit restoration/FENCE are implemented; their evidence remains scoped
+to the original reports and the current assembled S12 journey.
 
 A current kit made before later receipts must retain current network/bootstrap/
 genesis/proof/policy trust, appropriate spending and independent discovery/
@@ -482,7 +509,8 @@ alone grants no public-state authority. Existing signed decisions and all privat
 signing obligations remain retained. The S28 discovery response is current
 `PNDRS19RD` version3, with a u16 history count bounded by the selected capacity;
 the displaced version2 refuses. Provider and owner readers must match. This
-same-owner continuation does not qualify full device-loss/FENCE restoration.
+same-owner continuation is distinct from S12's device-loss/FENCE restoration;
+S12 used the healthy original pair, not a new provider-outage/replacement test.
 
 Opening/payload types intentionally omit Debug and clear their owned private
 bytes on drop. Encoded private buffers are `Zeroizing<Vec<u8>>`; copied field
@@ -490,33 +518,35 @@ values, upstream temporaries and compiler copies have separately limited
 lifetimes and are not promised to be erased. S02 tests are codec/association
 checks, not HPKE, durable protection, authenticated recovery or onward spending.
 
-## Handoff and simplification
+## Current source map and development boundary
 
-One maintained note/hash implementation and one shared fee contract remain.
-S04 promoted the useful circuit and direct diagnostics, then removed the
-standalone S01 implementation/runner/lock/oracle. No separate NAM reference,
-paired-action schema, legacy codec, profile negotiation or second fee engine
-remains. Active predecessor runtime removal stays with its actual S05–S09
-consumers.
+| Contract boundary | Maintained source or guide |
+| --- | --- |
+| Canonical NAM2 body, positive-note relation and exact proof | [`operation.rs`](../crates/cec-nam/src/operation.rs), [`circuit.rs`](../crates/cec-nam/src/circuit.rs), [`proof.rs`](../crates/cec-nam/src/proof.rs) |
+| Admission, token supply, native authorization and genesis | [`registry.rs`](../crates/cec-nam/src/registry.rs), [`supply.rs`](../crates/cec-nam/src/supply.rs), [`genesis.rs`](../crates/cec-nam/src/genesis.rs) |
+| Live eligibility, atomic groups and once-only S+F consumption | [`state_view.rs`](../crates/cec-ledger/src/state_view.rs), [`fee_market.rs`](../crates/cec-ledger/src/fee_market.rs), [`staking/scheduler.rs`](../crates/cec-ledger/src/staking/scheduler.rs), [shared fees](nam-fees.md) |
+| Current owner commands, protected output/import and original-kit recovery | [owner API](../crates/cec-wallet/PNDR-OWNER-API.md), [setup](../crates/cec-wallet/PNDR-OWNER-SETUP.md), [wallet guide](../crates/cec-wallet/README.md) |
+| Exact supported formats and local role/profile prerequisites | [current formats](current-data-formats.md), [lab guide](../crates/cec-lab/README.md), [artifact guide](../crates/cec-lab/ARTIFACTS.md) |
 
-S03 reuses the existing declaration validation and removes the unused
-single-asset `allocation_total` helper/test path; full cross-declaration checks
-now own all initialization accounting. Tests retain aggregate-above-u64 coverage
-through actual initialization. No second policy schema, journal, registry tree
-or placeholder cryptographic genesis was added. S05 replaces the common genesis
-generator with complete authenticated current note construction.
+One current monetary implementation, note/hash relation, fee contract and existing
+pool consumer remain. S11 removed the obsolete Ironwood monetary/runtime paths,
+readers, fallback, fixtures and launch tools; its
+[removal and current component report](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/reports/CEC-NAM/S11/SUMMARY.md)
+explains retained original-kit/contact/field primitives. They do not constitute
+an alternate monetary profile. History, failed evidence and private retained
+stores remain preserved; unsupported predecessors fail without conversion/reset.
 
-S03 registry/allocation construction, S04 cryptography and S05 direct genesis,
-common settlement, exclusion and durable replay are implemented. The maintained
-owner API now binds current asset/amount/fee intent to the existing protected
-outbox and authenticated import. Public NAM admission remains disabled; an
-isolated development fixture needs its explicit local permit. S06's report owns
-the executed payment scope. S07 owns general mixed-recipient authoring, S08
-post-genesis value entry, S09 full recovery, and S10 the conditional lifecycle and
-economic calibration/distribution. Readiness does not authorize those slices or
-activation.
+S12 is the current assembled native acceptance anchor. Earlier supply/burn/rotation,
+conditional retirement and provider-loss evidence keep their own identities and
+scope; S12 did not rerun every variant. Current DPoS fee consumption is real, while
+the separate DPoS P9 report remains core/guarded-archive development evidence,
+with native/complete recovery and activation gates still separate. Future client
+and platform/custody integration, NAM-compatible swaps, actual issuer/bridge
+onboarding, independently operated public services, external assurance and wider
+hardware/pressure qualification need separately selected work. Supply mechanisms
+prove no external reserves, redemption or token partnership.
 
-## Maintained S04 verifier and reproducible artifacts
+## Current verifier and artifact identity
 
 `proof::Artifacts::derive()` deterministically generates Halo2 IPA parameters
 at `k=15` and the verifying key for the compiled witness-independent circuit.
@@ -524,66 +554,64 @@ at `k=15` and the verifying key for the compiled witness-independent circuit.
 produces the final canonical proof-bearing bytes directly. There is no external
 spending signature: the zero-knowledge proof of each input's nonzero secret
 knowledge authorizes the full intent through the Blake2b Fiat-Shamir transcript.
-No temporary signed bundle, conversion, alternate proof path or supply-mode
-switch exists. Candidate construction alone conveys no verified authority.
+No temporary signed bundle, conversion or caller-selected alternate verifier
+exists. Supply modes are bound in the same joined relation. Candidate construction
+alone conveys no verified authority.
 
 `Verifier::new(trusted_context, artifacts)` refuses a mismatched profile.
 `Verifier::verify(exact_bytes)` performs bounded canonical decoding, exact
 trusted-context comparison and actual proof verification against the selected
 parameters/VK, including complete transcript consumption. It returns only opaque
-`VerifiedTransfer`: retained exact bytes/ID, context and immutable body. Its
-`Effects` view distinguishes `Payment` from `ConditionalContribution`, retaining
-exact target/exclusion and protected-change obligations. Cloning a body does
-not edit the verified result; a separately constructed view conveys no authority.
-S05 must consume the checked token itself, never a caller-provided effect list.
+`VerifiedOperation`: retained exact bytes/ID, context and immutable body. Its
+`Effects` view distinguishes payment, conditional contribution, supply, control
+and supported DPoS claim effects, retaining exact target/exclusion and change
+obligations where applicable. Cloning a body does not edit the verified result; a separately constructed view conveys no authority.
+The common evaluator consumes the checked token itself, never a caller-provided
+effect list.
 
-The 15-element instance contains root, fee, three sorted active nullifiers,
-seven author-ordered commitments (trailing zero padding), both unsigned 128-bit
-limbs of the complete SHA-256 canonical intent, and the contribution bit.
-All note commitments, paths, amounts, owners, asset IDs and selected positions
-remain private. Permitted disclosures are root, offered fee, kind/target,
-context, effect identities/order and real-slot counts. No per-token key or
-public asset bucket exists. Halo2 uses normal randomized `create_proof` advice/
+The 20-element monetary instance contains root, fee, three sorted active funding
+nullifiers, seven author-ordered funding/output commitments (trailing zero
+padding), both unsigned 128-bit limbs of the complete canonical intent, the
+CEC-only, mint and burn bits, two supply-asset limbs and the u128 supply delta.
+For linked DPoS claims, claim and liquid-funding proofs bind the same full body
+intent; their effect domains remain distinct within the bounded body.
+Note openings, membership paths, spending secrets and private selected positions
+remain hidden. Public commitments/nullifiers, root, offered fee, kind/target,
+context, effect order and real-slot counts are disclosed; supply operations
+additionally disclose their authorized asset/delta. Ordinary transfers expose no per-token key or
+public asset bucket. Halo2 uses normal randomized `create_proof` advice/
 commitment blinding with system RNG; no mock mode supplies accepted evidence.
 This is an implementation review and component demonstration, not formal
 privacy/security qualification.
 
 One artifact identity hashes the source identity, serialized IPA parameters
 and backend pinned VK representation. The source identity hashes the exact
-`circuit.rs`, `note.rs`, `operation.rs`, `proof.rs`, crate manifest, workspace
-`Cargo.lock` and `proof::LAYOUT`, using the existing framed digest. The pinned
-VK representation is exactly the representation this pinned backend hashes
+`circuit.rs`, `note.rs`, `operation.rs`, `lib.rs`, `supply.rs`, `proof.rs`,
+crate manifest, workspace `Cargo.lock` and `proof::LAYOUT`, using the existing
+framed digest. The pinned VK representation is exactly the representation this pinned backend hashes
 into its key transcript. Parameters are deterministic public generators, not
 a trusted-setup secret. External bytes cannot select another key or relation;
 `check_material` compares exports against this compiled trusted derivation.
 No serialized proving key or large generated parameter file needs to enter Git.
 
-Reproduce from `cec/` with the normal shared target and pinned lock:
+Historical proof commands and measured costs belong to their original reports;
+source changes can change artifact identity even when the relation is unchanged.
+Use the maintained [artifact guide](../crates/cec-lab/ARTIFACTS.md) for a separately
+authorized managed startup. Reuse a compatible immutable role only with honest
+source/lock/profile applicability, and validate its expensive immutable identity
+once per startup. Documentation reconciliation neither derives artifacts nor
+renews native or security qualification.
 
-```sh
-CARGO_BUILD_JOBS=6 cargo test --release --locked --offline -p cec-nam --lib constraint_tests -- --nocapture --test-threads=1
-CARGO_BUILD_JOBS=6 cargo test --release --locked --offline -p cec-nam --lib proof::tests -- --nocapture
-mkdir -p .local/nam-s04
-chmod 700 .local/nam-s04
-CEC_NAM_EVIDENCE_DIR="$PWD/.local/nam-s04" RAYON_NUM_THREADS=4 cargo test --release --locked --offline -p cec-nam --test proof -- --ignored --exact complete_transfer_forms --nocapture --test-threads=1
-```
-
-The last command exports public parameters, pinned VK, profile identity and
-three accepted synthetic candidates; it never exports private openings or
-witnesses. Each candidate uses S03 authorized allocation fixtures. The report
-records the exact executed command, source/artifact hashes and measured costs.
-Normal unit execution skips this explicitly invoked real-proof test. The S01
-standalone crate, duplicate lock/runner/fixtures and integer-export oracle were
-removed after promotion; historical evidence remains in support and Git history.
-
-The component verifier remains immutable. S05 integrates it into the existing
-bounded verification executor/cache using exact candidate bytes and all trusted
+The component verifier remains immutable. The current crypto layer integrates
+it into the existing bounded verification executor/cache using exact candidate bytes and all trusted
 context/artifact identities. The common evaluator separately checks current
 accepted roots, every spent/applied/excluded identity, prior and same-checkpoint
-output uniqueness, exact append capacity and deterministic resources. Conditional
-contributions remain refused before ordinary obligations or settlement.
+output uniqueness, exact append capacity and deterministic resources. Bare
+conditional contributions remain refused by ordinary admission, including
+after historical settlement; only the authenticated group lane may collect them.
+A historical contribution DATA row alone grants no admission authority.
 
-## Maintained S05 initialization and settlement
+## Current initialization and settlement
 
 [`genesis.rs`](../crates/cec-nam/src/genesis.rs) constructs the sole canonical
 `NAMI2` artifact from the complete public declarations and mandatory framed
@@ -599,7 +627,8 @@ allocation/opening/commitment/ordered position/root and closes the selected DAG.
 Future native issuance remains unissued and all fee/spent/applied indexes start
 empty. Replaying the same artifact cannot select new random genesis money.
 See [DPoS initialization](dpos-initialization.md) for the full-width200T
-partition, financial-owner visibility and deliberately absent runtime consumers.
+partition and financial-owner visibility; live consumer scope remains separately
+defined by its current DPoS contracts.
 
 `Ledger::initialize_nam` additionally requires `InitializationTrust.descriptor`,
 an independent pin of `descriptor_digest(canonical_descriptor)`. The descriptor
@@ -645,18 +674,14 @@ admission uses the same current initialization/verifier.
 
 Predecessor initialization/profile dispatch and fee burning have been removed
 from the common ledger. Ordinary owner send/protection/import uses the current
-NAM implementation. Genuinely retained swap/recovery-specific consumers keep
-their selected authority guards until their owning slices port them; they are
-not alternate current ordinary monetary profiles. Unsupported predecessor
-initialization entry points refuse. The old standalone generators, common-ledger proof fixtures
+NAM implementation. Current original-kit/contact/field primitives and independent
+external-chain adapters remain for their live purposes. The old native swap and recovery
+monetary paths are removed; no NAM-compatible native swap is implied. Unsupported
+predecessor initialization entry points refuse. The old standalone generators,
+common-ledger proof fixtures
 and orphan generation scripts were removed. Historical reports/private runtime
 data remain untouched.
 
-Focused genuine core/store reproduction (synthetic keys and isolated stores):
-
-```sh
-RAYON_NUM_THREADS=4 CARGO_BUILD_JOBS=4 cargo test --release --locked --offline -p cec-store --test nam -- --ignored --nocapture --test-threads=1
-```
-
-This establishes core settlement/replay, not the S06 owner-runtime journey,
-PNDR delivery/import/recovery, network qualification or public activation.
+The current S11 component checks and S12 native journey establish their recorded
+settlement/replay and owner/private boundaries. No broader campaign, arbitrary
+profile/root, public activation or real-fund authority follows from this contract.
