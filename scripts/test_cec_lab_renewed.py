@@ -2014,5 +2014,56 @@ class S06FreshObserverTests(unittest.TestCase):
                 self.assertEqual(namespace['commands'], ['inspection-result'])
 
 
+class S06NativeRecoveryContinuationTests(unittest.TestCase):
+    def test_lost_owner_reuses_confirmed_prefix_without_status_or_financial_dispatch(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Journey')
+        method = next(n for n in journey.body if isinstance(n, ast.FunctionDef) and n.name == 'native_prefix')
+        with tempfile.TemporaryDirectory(prefix='cec-s06-recovery-prefix-') as temporary:
+            root = Path(temporary)
+            def write(name, value):
+                path = root/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(value))
+            def need(ok, why):
+                if not ok:raise RuntimeError(why)
+            source_pool, target_pool = '30'*32, '31'*32
+            snapshots = {'initial':dict(entitlements=[dict(owner='alice',role=0,pool=source_pool)]),
+                         'removed-operator':dict(power=[1,2,3],moves=['original-move']),
+                         'protected-original-exit-unrealized':dict(exits=['original-exit'])}
+            for label, value in snapshots.items():
+                write(f'results/snapshot-{label}-1.json', value)
+                write(f's06-{label}-owner-1-snapshot.json', value)
+            completed = ('alice-topup','bob-deposit','bob-realize-entry','bob-move','alice-adopt',
+                         'alice-full-self-exit','alice-realize-entry','independent-inactive-exit','bob-pending-topup')
+            for i, label in enumerate(completed,1):
+                write(f'results/{label}-confirmed.json',dict(response=dict(status='observed',staking=dict(height=i,transaction=f'{i:064x}'))))
+                write(f'results/{label}-prove-candidate.json',dict(transaction=f'{i:064x}'))
+            write('original-owner-offline.json', {})
+            write('operator-offline.json',dict(never_restart=True))
+            write('results/alice-liquid-funding.json',{})
+            write('owners.json',dict(alice='alice'))
+            write('native/generated-public.json',dict(native_genesis_pools=[dict(commission=250000,pool_id_hex=target_pool)]))
+            namespace = dict(base=types.SimpleNamespace(ROOT=root),read=lambda p:json.loads(p.read_text()),need=need)
+            exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
+            calls = []
+            def forbidden(*args,**kwargs):raise AssertionError('completed native work redispatched')
+            runner = types.SimpleNamespace(plan=dict(offered_fee_atoms=1),native_directory=root/'native',
+                snapshot=lambda label:(calls.append(label),snapshots[label])[1],status=forbidden,
+                transfer=forbidden,settle=forbidden,handover=forbidden,stop_operator=forbidden,boundary=forbidden)
+            result = namespace['native_prefix'](runner)
+            self.assertEqual(result[:2],(source_pool,target_pool))
+            self.assertEqual(result[2:4],(snapshots['removed-operator'],snapshots['protected-original-exit-unrealized']))
+            self.assertEqual(calls,list(snapshots))
+            write('results/bob-move-prove-candidate.json',dict(transaction='ff'*32))
+            with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_EXACT_CONFIRMED_OPERATION$'):
+                namespace['native_prefix'](runner)
+            write('results/bob-move-prove-candidate.json',dict(transaction=f'{4:064x}'))
+            (root/'s06-removed-operator-owner-1-snapshot.json').unlink()
+            with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_PRELOSS_SNAPSHOTS_REQUIRED$'):
+                namespace['native_prefix'](runner)
+
+
 if __name__ == "__main__":
     unittest.main()

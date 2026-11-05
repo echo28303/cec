@@ -267,6 +267,47 @@ impl PinnedArchiveWorker {
         )
     }
 
+    /// Only the exact S06 guarded import may adopt an already committed direct
+    /// FENCE successor. The generic imported path remains PUBLISH-only. Every
+    /// actual provider control stays in the common decoder's journal audit.
+    pub(crate) fn resume_s06_discovered_after_fence(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        quarantine: &Path,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
+    ) -> Result<GuardedJointRecovery> {
+        let destination = private_root.parent().ok_or(WalletError::Permissions)?;
+        if !crate::pndr_owner_restore::RecoveryProfile::from_destination(destination)?.is_dpos_s06()
+            || private_root != destination.join("archive-work")
+            || quarantine != destination.join("restored")
+            || backend != destination.join("original-inputs/software-backend")
+            || !crate::pndr_owner_restore::s06_imported_fence_resume(destination)?
+        {
+            return Err(WalletError::Permissions);
+        }
+        let predecessor =
+            crate::pndr_owner_restore::s06_fence_predecessor(pair, current, committed_history)?;
+        imported_guarded_archive_context(original, pair, predecessor.statement(), archive_codec)?;
+        self.recover_discovered_sender_archive_mode(
+            original,
+            backend,
+            pair,
+            current,
+            committed_history,
+            providers,
+            private_root,
+            quarantine,
+            true,
+            archive_codec,
+        )
+    }
+
     /// Resume only the unchanged original I5 archive into its existing guarded
     /// quarantine. Fixed retained fixture pins narrow this operation; normal
     /// owner/control/journal authentication and native binding checks remain

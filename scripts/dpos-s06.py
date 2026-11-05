@@ -898,7 +898,11 @@ class Journey(base.Journey):
                 'CEC_DPOS_S06_PHASE':name,'CEC_DPOS_S06_HEIGHT':str(through),'CEC_NAM_PHASE_DEADLINE_NS':str(deadline)}
             folder = self.capture.call('s06-'+name,self.restore_sandbox([self.roles['wallet_test']['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1']),env,timeout=7200)
             need(b'DPOS_S06_PHASE_PASS' in (folder/'stdout').read_bytes(),'S06_RESTORE_PHASE')
-        recover('recovery-restore-to-fence'); recover('recovery-guard-refusal'); recover('recovery-resume')
+        if not (root/'restored/bob/writer-context').exists():
+            recover('recovery-resume-to-fence' if (root/'restored/bob').exists() else 'recovery-restore-to-fence')
+        need((root/'restored/bob/writer-context').is_file(),'S06_ACTUAL_RETAINED_FENCE_REQUIRED')
+        if not (root/'restored/recovery-guard-refusal.json').exists():recover('recovery-guard-refusal')
+        recover('recovery-resume')
         need((root/'restored/bob/restore-complete').read_bytes() == b'CEC-S26-RESTORED-REOPENED\n','S06_ORIGINAL_KIT_REOPENED')
         self.capture.stop_one(self.provider); self.provider = None
         self.start_providers()
@@ -984,11 +988,128 @@ class Journey(base.Journey):
             continuation=self.continuation,results=results,cleanup=dict(path=cleanup.name,sha256=sha(cleanup)),
             clock_before=clock_before,clock_after=clock_after,elapsed_seconds=time.monotonic()-began))
 
+    def native_prefix(self):
+        root = base.ROOT
+        fee = self.plan['offered_fee_atoms']
+        if (root/'original-owner-offline.json').exists():
+            labels = ('initial','removed-operator','protected-original-exit-unrealized')
+            need(all((root/'results'/f'snapshot-{label}-1.json').is_file()
+                     and (root/f's06-{label}-owner-1-snapshot.json').is_file() for label in labels),
+                 'S06_RETAINED_PRELOSS_SNAPSHOTS_REQUIRED')
+            completed = ('alice-topup','bob-deposit','bob-realize-entry','bob-move','alice-adopt',
+                         'alice-full-self-exit','alice-realize-entry','independent-inactive-exit','bob-pending-topup')
+            confirmed = {}
+            for label in completed:
+                result = read(root/'results'/f'{label}-confirmed.json')['response']
+                candidate = read(root/'results'/f'{label}-prove-candidate.json')
+                need(result.get('status') == 'observed' and result['staking']['height'] > 0
+                     and result['staking']['transaction'] == candidate['transaction'],
+                     'S06_RETAINED_EXACT_CONFIRMED_OPERATION')
+                confirmed[label] = result['staking']
+            need((root/'operator-offline.json').is_file()
+                 and read(root/'operator-offline.json')['never_restart'] is True
+                 and (root/'results/alice-liquid-funding.json').is_file(),
+                 'S06_RETAINED_NATIVE_PREFIX_COMPLETE')
+            initial = self.snapshot('initial')
+            alice = read(root/'owners.json')['alice']
+            own = next(e for e in initial['entitlements'] if e['owner'] == alice and e['role'] == 0)
+            source_pool = own['pool']
+            target_pool = next(row['pool_id_hex'] for row in read(self.native_directory/'generated-public.json')['native_genesis_pools'] if row['commission'] == 250000)
+            need(target_pool != source_pool,'S06_DISTINCT_REWARD_BEARING_MOVE_DESTINATION')
+            removed = self.snapshot('removed-operator')
+            need(len(removed['power']) == 3,'S06_GENUINE_FOUR_TO_THREE')
+            preloss = self.snapshot('protected-original-exit-unrealized')
+            return source_pool,target_pool,removed,preloss,confirmed['bob-pending-topup'],confirmed['independent-inactive-exit']
+        initial = self.snapshot('initial')
+        self.transfer('alice-liquid-funding',0,1,100)
+        alice = read(root/'owners.json')['alice']
+        # Snapshot role values are Rust enum discriminants (SelfBond=0).
+        own = next(e for e in initial['entitlements'] if e['owner'] == alice and e['role'] == 0)
+        source_pool = own['pool']
+        target_pool = next(row['pool_id_hex'] for row in read(self.native_directory/'generated-public.json')['native_genesis_pools'] if row['commission'] == 250000)
+        need(target_pool != source_pool,'S06_DISTINCT_REWARD_BEARING_MOVE_DESTINATION')
+        alice_topup = self.settle('alice-topup',0,dict(op='deposit',fee=fee,pool=source_pool,role='self_bond',principal_atoms=5,source='42'*32))
+        pending = self.snapshot('selfbond-pending',height=alice_topup['height'])
+        before = next(row for row in initial['pools'] if row['pool'] == source_pool)
+        waiting = next(row for row in pending['pools'] if row['pool'] == source_pool)
+        need(waiting['pending'] == 5*4096 and int(waiting['effective_deposits']) == 0
+             and waiting['operator'] == before['operator'] and waiting['delegation'] == before['delegation'],
+             'S06_PENDING_SELF_BOND_HAS_NO_SHARES_OR_POWER')
+        self.boundary(alice_topup['height'])
+        active_selfbond = self.snapshot('selfbond-effective')
+        self.check_effective_entry(active_selfbond,'42'*32,source_pool)
+        bob_deposit = self.settle('bob-deposit',1,dict(op='deposit',fee=fee,pool=source_pool,role='delegation',principal_atoms=20,source='41'*32))
+        pending = self.snapshot('delegation-pending',height=bob_deposit['height'],owners=(0,))
+        before = next(row for row in active_selfbond['pools'] if row['pool'] == source_pool)
+        waiting = next(row for row in pending['pools'] if row['pool'] == source_pool)
+        need(waiting['pending'] == 20*4096 and waiting['effective_deposits'] == before['effective_deposits']
+             and waiting['operator'] == before['operator'] and waiting['delegation'] == before['delegation'],
+             'S06_PENDING_DELEGATION_HAS_NO_SHARES_OR_REWARDS')
+        self.boundary(bob_deposit['height'])
+        effective_entry = self.snapshot('delegation-effective')
+        bob_entry = self.check_effective_entry(effective_entry,'41'*32,source_pool)
+        q = bob_entry['result']['quote']
+        self.settle('bob-realize-entry',1,lambda:self.claim_operation(1,[12],source_pool,'realize_entry'))
+        realized_id = read(root/'results/bob-realize-entry-prepare.json')['response']['staking']['outputs'][0]
+        realized = next(c for c in self.status(1)['claims'] if c['claim'] == realized_id)
+        need(realized['units'] == q['shares'],'S06_REALIZATION_RETAINS_IMMUTABLE_E_SHARES')
+        bob_move = self.settle('bob-move',1,lambda:self.claim_operation(1,[3],source_pool,'move',destination=target_pool))
+        self.settle('alice-adopt',0,dict(op='adopt',fee=fee,entitlement=own['identity']))
+        def original_operator_exit():
+            adopted = read(root/'results/alice-adopt-prepare.json')['response']['staking']['outputs'][0]
+            operator = next(row for row in self.status(0)['claims'] if row['claim'] == adopted)
+            return dict(op='request',fee=fee,claim=operator['claim'],units=operator['units'])
+        # Preparing locks the original claim but cannot enter the epoch
+        # scheduler. Overlap this work with Move's wait; no intervening
+        # claim operation may change its proof anchor before submission.
+        self.prepare_staking('alice-full-self-exit',0,original_operator_exit)
+        # A same-snapshot full operator exit makes this source ineligible
+        # for moving. Authenticate the original Move first, keeping its
+        # private result unrealized for the later earlier-kit recovery.
+        move_effective = self.boundary(bob_move['height'])
+        moved = self.snapshot('move-effective-before-removal',owners=(1,))
+        need(len(moved['moves']) == 1 and moved['moves'][0]['quote'] is not None
+             and moved['moves'][0]['effective_height'] == move_effective
+             and moved['moves'][0]['destination'] == target_pool,
+             'S06_ORIGINAL_MOVE_EFFECTIVE_BEFORE_OPERATOR_EXIT')
+        operator_exit = self.settle('alice-full-self-exit',0,original_operator_exit)
+        if not (root/'results/alice-realize-entry-confirmed.json').exists():
+            original = root/'requests/alice-realize-entry-prepare.json'
+            action = read(original)['operation'] if original.exists() else self.claim_operation(0,[12],source_pool,'realize_entry')
+            held = self.command('alice-realize-entry-prepare',0,action)['response']['staking']
+            self.command('alice-realize-entry-prove',0,dict(op='prove',plan=held['plan']))
+            if not (root/'results/outstanding-financial-before-subset.json').exists():
+                candidate = read(root/'results/alice-realize-entry-prove-candidate.json')
+                self.handover()
+                reserved = self.api(1,'reserve_payment',payment_b64=candidate['candidate_b64'])
+                need(reserved.get('status') == 'RESERVED_NOT_PUBLISHED' and reserved.get('reserve_b64'),'S06_REAL_OUTSTANDING_OLD_RESERVATION')
+                save(root/'results/outstanding-financial-before-subset.json',dict(plan=held['plan'],candidate=candidate,reservation=reserved,height=self.height()))
+        self.snapshot('protected-active-pending-unrealized-move')
+        self.boundary(max(bob_move['height'],operator_exit['height']))
+        self.handover()
+        self.settle('alice-realize-entry',0,dict(op='realize_entry',fee=fee,claim=read(root/'requests/alice-realize-entry-prepare.json')['operation']['claim']))
+        if not (root/'operator-offline.json').exists():self.refund_entry_residuals(0)
+        removed = self.snapshot('removed-operator')
+        need(len(removed['power']) == 3,'S06_GENUINE_FOUR_TO_THREE')
+        self.stop_operator()
+        def partial_inactive_exit():
+            active = self.claim(1,[3],source_pool)
+            need(active['units'] > 1, 'S06_PROPER_PARTIAL_EXIT')
+            return dict(op='request',fee=fee,claim=active['claim'],units=active['units']//2)
+        independent_exit = self.settle('independent-inactive-exit',1,partial_inactive_exit)
+        late_deposit = self.settle('bob-pending-topup',1,dict(op='deposit',fee=fee,pool=target_pool,role='delegation',principal_atoms=1,source='43'*32))
+        preloss = self.snapshot('protected-original-exit-unrealized')
+        return source_pool,target_pool,removed,preloss,late_deposit,independent_exit
+
     def execute_s06(self,cold=False):
         root = base.ROOT
         success = False
         began = time.monotonic()
         try:
+            if (root/'original-owner-offline.json').exists():
+                need(all((root/name).is_file() for name in ('create-result.json','setup-result.json',
+                     'contacts-result.json','saved-recovery/bob-original-writer-header.saved.json','recovery-kit-check.json')),
+                     'S06_LOST_OWNER_SETUP_ALREADY_COMPLETE')
             self.clock(resume=(root/'clock').exists())
             self.start_native()
             self.until(self.height,lambda h:h>=2,'S06_INITIAL_SIGNED_HISTORY',seconds=900)
@@ -1012,85 +1133,7 @@ class Journey(base.Journey):
                 success = True
                 return
             fee = self.plan['offered_fee_atoms']
-            initial = self.snapshot('initial')
-            self.transfer('alice-liquid-funding',0,1,100)
-            alice = read(root/'owners.json')['alice']
-            # Snapshot role values are Rust enum discriminants (SelfBond=0).
-            own = next(e for e in initial['entitlements'] if e['owner'] == alice and e['role'] == 0)
-            source_pool = own['pool']
-            target_pool = next(row['pool_id_hex'] for row in read(self.native_directory/'generated-public.json')['native_genesis_pools'] if row['commission'] == 250000)
-            need(target_pool != source_pool,'S06_DISTINCT_REWARD_BEARING_MOVE_DESTINATION')
-            alice_topup = self.settle('alice-topup',0,dict(op='deposit',fee=fee,pool=source_pool,role='self_bond',principal_atoms=5,source='42'*32))
-            pending = self.snapshot('selfbond-pending',height=alice_topup['height'])
-            before = next(row for row in initial['pools'] if row['pool'] == source_pool)
-            waiting = next(row for row in pending['pools'] if row['pool'] == source_pool)
-            need(waiting['pending'] == 5*4096 and int(waiting['effective_deposits']) == 0
-                 and waiting['operator'] == before['operator'] and waiting['delegation'] == before['delegation'],
-                 'S06_PENDING_SELF_BOND_HAS_NO_SHARES_OR_POWER')
-            self.boundary(alice_topup['height'])
-            active_selfbond = self.snapshot('selfbond-effective')
-            self.check_effective_entry(active_selfbond,'42'*32,source_pool)
-            bob_deposit = self.settle('bob-deposit',1,dict(op='deposit',fee=fee,pool=source_pool,role='delegation',principal_atoms=20,source='41'*32))
-            pending = self.snapshot('delegation-pending',height=bob_deposit['height'],owners=(0,))
-            before = next(row for row in active_selfbond['pools'] if row['pool'] == source_pool)
-            waiting = next(row for row in pending['pools'] if row['pool'] == source_pool)
-            need(waiting['pending'] == 20*4096 and waiting['effective_deposits'] == before['effective_deposits']
-                 and waiting['operator'] == before['operator'] and waiting['delegation'] == before['delegation'],
-                 'S06_PENDING_DELEGATION_HAS_NO_SHARES_OR_REWARDS')
-            self.boundary(bob_deposit['height'])
-            effective_entry = self.snapshot('delegation-effective')
-            bob_entry = self.check_effective_entry(effective_entry,'41'*32,source_pool)
-            q = bob_entry['result']['quote']
-            self.settle('bob-realize-entry',1,lambda:self.claim_operation(1,[12],source_pool,'realize_entry'))
-            realized_id = read(root/'results/bob-realize-entry-prepare.json')['response']['staking']['outputs'][0]
-            realized = next(c for c in self.status(1)['claims'] if c['claim'] == realized_id)
-            need(realized['units'] == q['shares'],'S06_REALIZATION_RETAINS_IMMUTABLE_E_SHARES')
-            bob_move = self.settle('bob-move',1,lambda:self.claim_operation(1,[3],source_pool,'move',destination=target_pool))
-            self.settle('alice-adopt',0,dict(op='adopt',fee=fee,entitlement=own['identity']))
-            def original_operator_exit():
-                adopted = read(root/'results/alice-adopt-prepare.json')['response']['staking']['outputs'][0]
-                operator = next(row for row in self.status(0)['claims'] if row['claim'] == adopted)
-                return dict(op='request',fee=fee,claim=operator['claim'],units=operator['units'])
-            # Preparing locks the original claim but cannot enter the epoch
-            # scheduler. Overlap this work with Move's wait; no intervening
-            # claim operation may change its proof anchor before submission.
-            self.prepare_staking('alice-full-self-exit',0,original_operator_exit)
-            # A same-snapshot full operator exit makes this source ineligible
-            # for moving. Authenticate the original Move first, keeping its
-            # private result unrealized for the later earlier-kit recovery.
-            move_effective = self.boundary(bob_move['height'])
-            moved = self.snapshot('move-effective-before-removal',owners=(1,))
-            need(len(moved['moves']) == 1 and moved['moves'][0]['quote'] is not None
-                 and moved['moves'][0]['effective_height'] == move_effective
-                 and moved['moves'][0]['destination'] == target_pool,
-                 'S06_ORIGINAL_MOVE_EFFECTIVE_BEFORE_OPERATOR_EXIT')
-            operator_exit = self.settle('alice-full-self-exit',0,original_operator_exit)
-            if not (root/'results/alice-realize-entry-confirmed.json').exists():
-                original = root/'requests/alice-realize-entry-prepare.json'
-                action = read(original)['operation'] if original.exists() else self.claim_operation(0,[12],source_pool,'realize_entry')
-                held = self.command('alice-realize-entry-prepare',0,action)['response']['staking']
-                self.command('alice-realize-entry-prove',0,dict(op='prove',plan=held['plan']))
-                if not (root/'results/outstanding-financial-before-subset.json').exists():
-                    candidate = read(root/'results/alice-realize-entry-prove-candidate.json')
-                    self.handover()
-                    reserved = self.api(1,'reserve_payment',payment_b64=candidate['candidate_b64'])
-                    need(reserved.get('status') == 'RESERVED_NOT_PUBLISHED' and reserved.get('reserve_b64'),'S06_REAL_OUTSTANDING_OLD_RESERVATION')
-                    save(root/'results/outstanding-financial-before-subset.json',dict(plan=held['plan'],candidate=candidate,reservation=reserved,height=self.height()))
-            self.snapshot('protected-active-pending-unrealized-move')
-            self.boundary(max(bob_move['height'],operator_exit['height']))
-            self.handover()
-            self.settle('alice-realize-entry',0,dict(op='realize_entry',fee=fee,claim=read(root/'requests/alice-realize-entry-prepare.json')['operation']['claim']))
-            if not (root/'operator-offline.json').exists():self.refund_entry_residuals(0)
-            removed = self.snapshot('removed-operator')
-            need(len(removed['power']) == 3,'S06_GENUINE_FOUR_TO_THREE')
-            self.stop_operator()
-            def partial_inactive_exit():
-                active = self.claim(1,[3],source_pool)
-                need(active['units'] > 1, 'S06_PROPER_PARTIAL_EXIT')
-                return dict(op='request',fee=fee,claim=active['claim'],units=active['units']//2)
-            independent_exit = self.settle('independent-inactive-exit',1,partial_inactive_exit)
-            late_deposit = self.settle('bob-pending-topup',1,dict(op='deposit',fee=fee,pool=target_pool,role='delegation',principal_atoms=1,source='43'*32))
-            preloss = self.snapshot('protected-original-exit-unrealized')
+            source_pool,target_pool,removed,preloss,late_deposit,independent_exit = self.native_prefix()
             need(len(preloss['exits']) == 1 and preloss['exits'][0]['effective_height'] == independent_exit['height'],'S06_PRELOSS_ACCEPTED_IMMUTABLE_INACTIVE_EXIT')
             late_entry = next(e for e in preloss['entries'] if e['source'] == '43'*32)
             need(late_entry['accepted_height'] == late_deposit['height']
