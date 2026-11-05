@@ -220,30 +220,59 @@ impl Run {
             .root
             .join("requests")
             .join(format!("{label}-approval.json"));
+        let legs = vec![api::PaymentLeg {
+            root_hex: self.card(recipient, false)?.0,
+            asset_hex: hex::encode(cec_nam::note::NATIVE),
+            amount,
+        }];
         self.actor_until(sender, target, true, &self.unused_label(&format!("s06-{label}"))?, Some(fees::phase_deadline()?), None, |client, actor| {
-            let retained = if approval.exists() {
+            let (command_id, retained) = if approval.exists() {
                 let saved: Value = ck(serde_json::from_slice(&read(&approval, 16384)?), "S06_TRANSFER_APPROVAL")?;
-                ck(client.load(saved["local_request_id"].as_str().ok_or("S06_TRANSFER_RETAINED")?), "S06_TRANSFER_LOAD")?
+                let retained = ck(client.load(saved["local_request_id"].as_str().ok_or("S06_TRANSFER_RETAINED")?), "S06_TRANSFER_LOAD")?;
+                let command_id = saved["command"].as_str().ok_or("S06_TRANSFER_ID")?.to_owned();
+                need(retained.command_id() == Some(command_id.as_str())
+                    && Some(retained.request_sha256_hex()) == saved["request_sha256"].as_str(), "S06_TRANSFER_EXACT_RETAINED_APPROVAL")?;
+                (command_id, retained)
             } else {
-                let command = Command::Quote { legs:vec![api::PaymentLeg {root_hex:self.card(recipient, false)?.0,
-                    asset_hex:hex::encode(cec_nam::note::NATIVE),amount}],fee,memo:"S06 exact native owner value".into(),request_id:None };
+                let command = Command::Quote { legs:legs.clone(),fee,memo:"S06 exact native owner value".into(),request_id:None };
                 let response = ck(client.contact_payment(command.clone()), "S06_TRANSFER_QUOTE")?;
                 need(response.valid_for(&command), "S06_TRANSFER_WHOLE_QUOTE")?;
                 let Response::Quote {quote} = response else { return Err("S06_TRANSFER_QUOTE_RESPONSE".into()); };
                 let id = ck(client.new_contact_command_id(), "S06_TRANSFER_ID")?;
                 let retained = ck(client.retain_contact_confirmation(id.clone(), quote), "S06_TRANSFER_RETAIN")?;
                 save(&approval,&json!({"command":id,"local_request_id":retained.local_request_id(),"request_sha256":retained.request_sha256_hex()}))?;
-                ck(client.deliver_once(&retained), "S06_TRANSFER_DELIVER_ONCE")?;
-                retained
+                (id, retained)
             };
+            // An existing attempted approval resumes its exact retained outbox;
+            // it never quotes, confirms, or creates a replacement candidate.
+            let receipt = ck(client.receipt_file(&retained), "S06_TRANSFER_RECEIPT")?;
+            let admission = match std::fs::symlink_metadata(receipt) {
+                Ok(_) => client.continue_original_contact_payment(&retained),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => client.deliver_once(&retained),
+                Err(_) => return Err("S06_TRANSFER_RECEIPT_OBSERVATION".into()),
+            };
+            match admission {
+                Ok(reply) => need(matches!(reply.status, ResponseStatus::Accepted | ResponseStatus::Observed | ResponseStatus::Deferred | ResponseStatus::Unknown), "S06_TRANSFER_ORIGINAL_ADMISSION")?,
+                Err(ClientError::UnknownQueryOriginal | ClientError::Deferred | ClientError::RuntimeRefused) => (),
+                Err(_) => return Err("S06_TRANSFER_ORIGINAL_ADMISSION".into()),
+            }
             let deadline = fees::phase_deadline()?;
             loop {
                 need(!actor.is_finished() && Instant::now() < deadline, "S06_TRANSFER_PARENT")?;
                 let response = ck(client.query_original(&retained), "S06_TRANSFER_QUERY_ORIGINAL")?;
                 if let Some(Response::Operation {operation}) = response.contact_payment {
+                    need(operation.command_id.as_deref() == Some(command_id.as_str())
+                        && operation.legs == legs && operation.fee == Some(fee), "S06_TRANSFER_WHOLE_ORIGINAL_OPERATION")?;
                     if let Some(tx) = operation.transaction_id_hex {
-                        save(&output, &json!({"transaction":tx,"approval":approval,"amount":amount,"fee":fee}))?;
-                        return Ok(());
+                        // The outbox has an ID before protection and dispatch.
+                        // Keep its actor alive until this exact candidate is
+                        // checkpointed; signed history/intake still follow.
+                        let address = ck(self.manifest["validators"][sender]["api_address"].as_str().ok_or("S06_TRANSFER_API")?.parse(), "S06_TRANSFER_API")?;
+                        if cec_api::http::post_blocking(address, &cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()}, 65536, Duration::from_secs(3))
+                            .is_ok_and(|reply| reply.into_result().is_ok_and(|value| value["status"] == "CHECKPOINTED")) {
+                            save(&output, &json!({"transaction":tx,"approval":approval,"amount":amount,"fee":fee}))?;
+                            return Ok(());
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(100));

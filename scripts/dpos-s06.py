@@ -213,7 +213,7 @@ def prepare(args, finish=False):
 
 
 class Journey(base.Journey):
-    def __init__(self, continuation_build=None, controller_build=None):
+    def __init__(self, continuation_build=None, controller_build=None, owner_build=None):
         root = base.ROOT
         runtime = read(root/'runtime.json')
         need(runtime.get('schema') == 'cec-dpos-s06-runtime-v1','S06_RUNTIME')
@@ -223,8 +223,11 @@ class Journey(base.Journey):
         shared_sha = sha(C/'scripts/nam-payments.py')
         need(build['provenance']['shared_controller_sha256'] == shared_sha,'S06_SHARED_EXECUTING_SOURCE')
         need(continuation_build is None or controller_build is None, 'S06_ONE_CONTROLLER_SUPPLEMENT')
+        need(owner_build is None or (root == ROOTS[1] and continuation_build is None), 'S06_PRIMARY_OWNER_ADAPTER')
         self.continuation = None
         self.primary_controller = None
+        self.primary_controller_selection = None
+        self.owner_build = owner_build
         if continuation_build is None and controller_build is None:
             need(build['provenance']['controller_sha256'] == sha(Path(__file__)),'S06_EXECUTING_SOURCE')
         elif continuation_build is not None:
@@ -248,6 +251,7 @@ class Journey(base.Journey):
                  and supplement['roles']['s06_controller']['sha256'] == sha(Path(__file__)), 'S06_EXACT_PRIMARY_CONTROLLER_BUILD')
             self.primary_controller = dict(schema='cec-dpos-s06-primary-controller-selection-v1',
                 build_id=controller_build,build=supplement,controller_sha256=sha(Path(__file__)),
+                owner_build_id=owner_build,
                 supplement_sha256=base.hashlib.sha256(base.encoded(supplement)).hexdigest())
         _,workers = base.validated_build_selection(store,runtime['worker_build'])
         need(set(workers['roles']) == WORKERS,'S06_ORIGINAL_WORKER_ROLE_SET')
@@ -259,9 +263,15 @@ class Journey(base.Journey):
         for name in ('driver','artifact_helper'):
             expected = C/('scripts/cec-lab' if name == 'driver' else 'scripts/cec_artifacts.py')
             need(sha(expected) == build['roles'][name]['sha256'],'S06_FROZEN_LIFECYCLE')
+        super().__init__(owner_build=owner_build)
+        need({key:value for key,value in self.roles.items() if key != 'wallet_test'}
+             == {key:value for key,value in original_roles.items() if key != 'wallet_test'}
+             and (owner_build is not None or self.roles == original_roles), 'S06_EFFECTIVE_SERVICE_ROLE_PINS')
         if self.primary_controller is not None:
-            exact(root/'primary-controller-selection.json',base.encoded(self.primary_controller))
-        super().__init__()
+            if owner_build is not None:
+                self.primary_controller['owner_selection_sha256'] = sha(root/f'owner-selection-{owner_build}.json')
+            self.primary_controller_selection = root/f'primary-controller-selection-{controller_build}.json'
+            exact(self.primary_controller_selection,base.encoded(self.primary_controller))
         if self.continuation is not None:
             row = self.continuation['build']['roles']['wallet_test']
             self.roles = {**self.roles,'wallet_test':dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256'])}
@@ -882,7 +892,8 @@ class Journey(base.Journey):
             save(root/'result.json',dict(status='PASS',scope='genuine funded entry, actual epoch conversion, direct move, subset handover, independent inactive exit, original-kit restore and exact redeemed-note spend',
                 verified_height=final['height'],authenticated_follow_on_height=final['height']+1,fee_atoms=exact_fees,whole_system=final['whole_system'],
                 final_stock_quanta=str(sum(int(row['current_stock']) for row in final['pools'])),final_current_flow_quanta=str(sum(int(row['current_flow']) for row in final['pools'])),original_kit_predates_deposits=True,donor_denied=True,native_members=3,
-                primary_controller_selection_sha256=sha(root/'primary-controller-selection.json') if self.primary_controller is not None else None,
+                primary_controller_selection=dict(path=self.primary_controller_selection.name,sha256=sha(self.primary_controller_selection)) if self.primary_controller_selection is not None else None,
+                owner_selection=dict(path=f'owner-selection-{self.owner_build}.json',sha256=sha(root/f'owner-selection-{self.owner_build}.json')) if self.owner_build is not None else None,
                 redeemed_payout_nullifier=redemption['payout_nullifier'],clock=self.plan['clock']))
             success = True
         finally:
@@ -907,6 +918,7 @@ def main():
     parser.add_argument('--engine-guard-candidate',type=Path)
     parser.add_argument('--phase')
     parser.add_argument('--height',type=int,default=1)
+    parser.add_argument('--owner-build')
     supplement = parser.add_mutually_exclusive_group()
     supplement.add_argument('--continuation-build')
     supplement.add_argument('--controller-build')
@@ -916,11 +928,13 @@ def main():
     need((args.action == 'cold-complete') == (args.continuation_build is not None), 'S06_EXACT_CONTINUATION_ACTION')
     need(args.controller_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')),
          'S06_PRIMARY_CONTROLLER_ACTION')
+    need(args.owner_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')
+         and args.continuation_build is None), 'S06_PRIMARY_OWNER_ACTION')
     if args.action in ('prepare','finish-prepare'):
         need(args.roles and args.plan and args.engine_guard_candidate,'S06_PREPARE_INPUTS')
         prepare(args,finish=args.action == 'finish-prepare')
     else:
-        journey = Journey(continuation_build=args.continuation_build,controller_build=args.controller_build)
+        journey = Journey(continuation_build=args.continuation_build,controller_build=args.controller_build,owner_build=args.owner_build)
         if args.action == 'cold-complete':journey.cold_complete()
         elif args.action == 'phase':
             need(args.phase is not None,'S06_EXACT_PHASE')
@@ -929,7 +943,8 @@ def main():
             need((args.action == 'cold-preflight') == (args.root == ROOTS[0]),'S06_COLD_OR_PRIMARY_ROOT')
             if args.root == ROOTS[1]:
                 frozen = read(ROOTS[0]/'cold-preflight.json')
-                need(frozen['status'] == 'PASS' and frozen['clock'] == journey.plan['clock'] and frozen['roles'] == journey.roles,'S06_COLD_PREFLIGHT_FIRST')
+                need(frozen['status'] == 'PASS' and frozen['clock'] == journey.plan['clock']
+                     and frozen['roles'] == journey.runtime['roles'],'S06_COLD_PREFLIGHT_FIRST')
             journey.execute_s06(cold=args.action == 'cold-preflight')
 
 if __name__ == '__main__': main()
