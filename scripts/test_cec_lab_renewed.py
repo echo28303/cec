@@ -95,7 +95,7 @@ def node_selection_subject_code(*, controller_fixture=False, s06_fixture=False):
         names.add("_check_nam_supply_controller")
     if s06_fixture:
         names.update({"_s06_image", "_s06_original_context", "_select_s06_node",
-                      "_s06_capacity_context", "_s06_receipt_context", "_s06_prepaid_context", "_select_s06_node_build", "_select_s06_node_artifacts",
+                      "_s06_capacity_context", "_s06_receipt_context", "_s06_prepaid_context", "_s06_claim_reservation_context", "_select_s06_node_build", "_select_s06_node_artifacts",
                       "_check_s06_node", "_prepare_s06_node"})
     methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods} == names
@@ -876,6 +876,48 @@ class S06PrepaidCompletionTests(S06ReceiptCompletionTests):
         with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
             self.run.binary("node")
         self.assertEqual(self.select_calls, [self.build_id])
+
+
+class S06ClaimReservationTests(S06PrepaidCompletionTests):
+    """The native API correction keeps the exact existing claim and context."""
+
+    def setUp(self):
+        super().setUp()
+        name = "crates/cec-node/src/fee_market.rs"
+        self.write(self.root / name, name.encode())
+        self.build["provenance"]["source_expected"]["C/"+name] = self.subject.digest(self.root/name)
+        self.claim_witness = self.run_path.parent / "retained-claim-reservation-witness.json"
+        self.write(self.claim_witness,b"original claim proof and definite pre-collector rejection evidence")
+        self.claim_witness.chmod(0o600)
+        self.build["provenance"].update(self.run._s06_claim_reservation_context())
+
+    def test_claim_witness_hash_mode_and_fee_market_source_are_required(self):
+        field = "retained_claim_reservation_witness_sha256"
+        original = self.build["provenance"][field]
+        self.build["provenance"][field] = "f"*64
+        with self.assertRaisesRegex(self.subject.LabError,"S06_NODE_CORRECTION_PROVENANCE"):
+            self.select()
+        self.build["provenance"][field] = original
+        self.claim_witness.chmod(0o400)
+        with self.assertRaisesRegex(self.subject.LabError,"S06_CLAIM_RESERVATION_WITNESS_MODE"):
+            self.select()
+        self.claim_witness.chmod(0o600)
+        sources = self.build["provenance"]["source_expected"]
+        original = sources.pop("C/crates/cec-node/src/fee_market.rs")
+        with self.assertRaisesRegex(self.subject.LabError,"S06_NODE_SOURCE_SCHEMA"):
+            self.select()
+        sources["C/crates/cec-node/src/fee_market.rs"] = "f"*64
+        with self.assertRaisesRegex(self.subject.LabError,"S06_NODE_SOURCE_CHANGED"):
+            self.select()
+        sources["C/crates/cec-node/src/fee_market.rs"] = original
+        self.select()
+
+    def test_later_claim_witness_mutation_refuses(self):
+        self.select()
+        self.run._prepare_s06_node([])
+        self.claim_witness.write_bytes(b"changed claim evidence")
+        with self.assertRaisesRegex(self.subject.LabError,"S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
+            self.run.binary("node")
 
 
 class LifecycleTerminationTests(unittest.TestCase):
