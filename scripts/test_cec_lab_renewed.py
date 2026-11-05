@@ -623,9 +623,14 @@ class S06NodeCorrectionTests(unittest.TestCase):
                 "source_dirty": False, "features": ["pndr-local-network-candidate"],
                 "source_expected": self.sources.copy()}}
         self.select_calls, self.materialized = [], []
+        spec = importlib.util.spec_from_file_location("s06_test_artifacts", DRIVER.with_name("cec_artifacts.py"))
+        artifact_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(artifact_module)
+        self.artifact_encoded = artifact_module.encoded
 
         def select(build_id):
             self.select_calls.append(build_id)
+            self.assertEqual(build_id, hashlib.sha256(self.artifact_encoded(self.build)).hexdigest())
             for row in self.build["roles"].values():
                 path = self.store_root / row["sha256"]
                 self.assertEqual(path.stat().st_size, row["bytes"])
@@ -642,7 +647,7 @@ class S06NodeCorrectionTests(unittest.TestCase):
         self.original_files = {path: path.read_bytes() for path in self.run_path.rglob("*") if path.is_file()}
 
     def select(self):
-        self.build_id = hashlib.sha256(self.subject.encoded(self.build)).hexdigest()
+        self.build_id = hashlib.sha256(self.artifact_encoded(self.build)).hexdigest()
         self.run._select_s06_node(self.build_id, self.build)
 
     def test_one_validated_image_for_all_four_operators_preserves_originals(self):

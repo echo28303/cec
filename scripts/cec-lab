@@ -1268,7 +1268,6 @@ class Run:
         require(type(build_id) is str and re.fullmatch(r"[0-9a-f]{64}", build_id)
                 and type(build) is dict and set(build) == {"schema", "roles", "provenance"}
                 and build["schema"] == "cec-artifact-build-v1"
-                and hashlib.sha256(encoded(build)).hexdigest() == build_id
                 and type(build["roles"]) is dict and set(build["roles"]) == {"node", "controller"},
                 "S06_NODE_CORRECTION_BUILD")
         provenance = build["provenance"]
