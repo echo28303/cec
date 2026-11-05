@@ -95,7 +95,7 @@ def node_selection_subject_code(*, controller_fixture=False, s06_fixture=False):
         names.add("_check_nam_supply_controller")
     if s06_fixture:
         names.update({"_s06_image", "_s06_original_context", "_select_s06_node",
-                      "_s06_capacity_context", "_select_s06_node_build", "_select_s06_node_artifacts",
+                      "_s06_capacity_context", "_s06_receipt_context", "_select_s06_node_build", "_select_s06_node_artifacts",
                       "_check_s06_node", "_prepare_s06_node"})
     methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods} == names
@@ -779,6 +779,68 @@ class S06CapacityCorrectionTests(unittest.TestCase):
         self.select()
         self.run._prepare_s06_node([])
         self.write(self.candidate, {"candidate_sha256": "f" * 64, "transaction": "e" * 64})
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
+            self.run.binary("node")
+        self.assertEqual(self.select_calls, [self.build_id])
+
+
+class S06ReceiptCompletionTests(unittest.TestCase):
+    """Retained publication evidence is bound without becoming node input."""
+    write = S28NodeSelectionTests.write
+    capacity_sources = S06CapacityCorrectionTests.capacity_sources + ("crates/cec-node/src/publication.rs",)
+
+    def setUp(self):
+        S06CapacityCorrectionTests.setUp(self)
+        self.witness = self.run_path.parent / "retained-publication-witness.json"
+        self.evidence = {"schema": "cec-dpos-s06-retained-publication-v1",
+                         "candidate_file_sha256": self.subject.digest(self.candidate),
+                         "candidate_sha256": "d" * 64, "transaction": "e" * 64}
+        self.write(self.witness, self.evidence)
+        self.build["provenance"].update(self.run._s06_receipt_context())
+
+    select = S06CapacityCorrectionTests.select
+    test_all_four_nodes_preserve_originals_and_validate_once = (
+        S06NodeCorrectionTests.test_one_validated_image_for_all_four_operators_preserves_originals)
+    test_stopped_alias_and_mixed_image_refusal = (
+        S06NodeCorrectionTests.test_initial_alias_requires_stopped_services_and_mixed_nodes_refuse)
+    test_crossed_preview_cold_future_and_root_bindings_refuse = (
+        S06CapacityCorrectionTests.test_crossed_preview_cold_future_and_root_bindings_refuse)
+
+    def test_wrong_scope_witness_hash_and_original_runtime_refuse(self):
+        for field, wrong in (("scope", "S06 run-02 retained publication receipt completion-extra"),
+                             ("retained_publication_witness_sha256", "f" * 64),
+                             ("original_runtime_sha256", "f" * 64)):
+            original = self.build["provenance"][field]
+            self.build["provenance"][field] = wrong
+            refusal = "S06_NODE_CORRECTION_SCOPE" if field == "scope" else "S06_NODE_CORRECTION_PROVENANCE"
+            with self.subTest(field=field), self.assertRaisesRegex(self.subject.LabError, refusal):
+                self.select()
+            self.build["provenance"][field] = original
+
+    def test_witness_schema_and_candidate_context_refuse(self):
+        for field, wrong in (("schema", "cec-dpos-s06-retained-publication-v0"),
+                             ("candidate_file_sha256", "f" * 64), ("transaction", "f" * 64)):
+            self.write(self.witness, {**self.evidence, field: wrong})
+            with self.subTest(field=field), self.assertRaisesRegex(self.subject.LabError, "S06_RETAINED_PUBLICATION_WITNESS"):
+                self.select()
+
+    def test_publication_and_capacity_sources_are_required_and_checked(self):
+        sources = self.build["provenance"]["source_expected"]
+        for name in self.capacity_sources:
+            original = sources.pop("C/" + name)
+            with self.subTest(name=name), self.assertRaisesRegex(self.subject.LabError, "S06_NODE_SOURCE_SCHEMA"):
+                self.select()
+            sources["C/" + name] = original
+        sources["C/crates/cec-node/src/publication.rs"] = "f" * 64
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_SOURCE_CHANGED"):
+            self.select()
+
+    def test_evidence_remains_unchanged_and_later_mutation_refuses(self):
+        before = self.witness.read_bytes()
+        self.select()
+        self.run._prepare_s06_node([])
+        self.assertEqual(self.witness.read_bytes(), before)
+        self.write(self.witness, {**self.evidence, "evidence_note": "changed retained evidence"})
         with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
             self.run.binary("node")
         self.assertEqual(self.select_calls, [self.build_id])

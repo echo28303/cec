@@ -289,7 +289,11 @@ class Journey(base.Journey):
                 need(C == Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source'), 'S06_NATIVE_CAPACITY_SOURCE_ROOT')
                 candidate = root/'results/bob-move-prove-candidate.json'
                 retained = read(candidate)
-                expected = dict(scope='S06 run-02 financial completion capacity correction',root=str(root),
+                scope = native['provenance'].get('scope')
+                need(scope in ('S06 run-02 financial completion capacity correction',
+                               'S06 run-02 retained publication receipt completion'),
+                     'S06_NATIVE_CORRECTION_SCOPE')
+                expected = dict(scope=scope,root=str(root),
                     native_manifest_sha256=sha(directory/'manifest.json'),run_id=manifest['run_id'],
                     original_runtime_sha256=sha(root/'runtime.json'),
                     original_generator_sha256=manifest['binaries']['generator']['sha256'],
@@ -299,6 +303,15 @@ class Journey(base.Journey):
                     local_authorization_sha256=sha(directory/'pndr-local-authorization.json'),
                     retained_candidate_file_sha256=sha(candidate),retained_candidate_sha256=retained['candidate_sha256'],
                     retained_transaction=retained['transaction'])
+                if scope == 'S06 run-02 retained publication receipt completion':
+                    witness = root/'retained-publication-witness.json'
+                    value = read(witness)
+                    need(value.get('schema') == 'cec-dpos-s06-retained-publication-v1'
+                         and value.get('candidate_file_sha256') == sha(candidate)
+                         and value.get('candidate_sha256') == retained['candidate_sha256']
+                         and value.get('transaction') == retained['transaction'],
+                         'S06_RETAINED_PUBLICATION_BINDING')
+                    expected['retained_publication_witness_sha256'] = sha(witness)
             else:
                 candidate = root/'results/alice-topup-prove-candidate.json'
                 retained = read(candidate)

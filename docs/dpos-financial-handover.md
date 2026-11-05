@@ -168,3 +168,13 @@ under the surviving authority. Its
 block inputs are component DATA; actual native execution and owner spendability
 require the separate S06 integrated journey. Historical S05 reports retain their
 original fixed-four scope.
+
+For the admitted S06 local profile, startup's bounded publication relay also
+completes a receipt when checked current-authority Publish votes reach weighted
+quorum. It reuses the exact retained candidate and original authenticated Reserve
+certificate. An eligible retained local vote may contribute only after the normal
+signing-history emission check; the relay creates no new owner submission or
+Reserve intent. A stalled peer cannot delay an already available quorum. The
+common guarded receipt path still owns monetary validation, persistence and native
+submission, and its retained receipt scanner owns continuation after interruption.
+Other profiles retain their existing availability-only relay behavior.

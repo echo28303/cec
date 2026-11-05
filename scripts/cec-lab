@@ -1287,6 +1287,20 @@ class Run:
                 "retained_candidate_sha256": candidate["candidate_sha256"],
                 "retained_transaction": candidate["transaction"]}
 
+    def _s06_receipt_context(self):
+        expected = self._s06_capacity_context()
+        witness = immutable_file(self.path.parent, "retained-publication-witness.json")
+        private(witness)
+        value = read_json(witness)
+        require(type(value) is dict and value.get("schema") == "cec-dpos-s06-retained-publication-v1"
+                and value.get("candidate_file_sha256") == expected["retained_candidate_file_sha256"]
+                and value.get("candidate_sha256") == expected["retained_candidate_sha256"]
+                and value.get("transaction") == expected["retained_transaction"], "S06_RETAINED_PUBLICATION_WITNESS")
+        # Evidence identity only: no witness bytes enter a node command or state.
+        expected["scope"] = "S06 run-02 retained publication receipt completion"
+        expected["retained_publication_witness_sha256"] = digest(witness)
+        return expected
+
     def _select_s06_node_build(self, build_id, build):
         provenance = build.get("provenance") if type(build) is dict else None
         scope = provenance.get("scope") if type(provenance) is dict else None
@@ -1295,6 +1309,11 @@ class Run:
                     and self._s28_node_selection is None and self._p7_node_selection is None
                     and self._nam_supply_controller is None, "S06_CAPACITY_CORRECTION_SCOPE")
             self._select_s06_node_artifacts(build_id, build, self._s06_capacity_context())
+        elif scope == "S06 run-02 retained publication receipt completion":
+            require(self._dpos_s06 is True and self._context is None and self.runtime_selection is None
+                    and self._s28_node_selection is None and self._p7_node_selection is None
+                    and self._nam_supply_controller is None, "S06_RECEIPT_CORRECTION_SCOPE")
+            self._select_s06_node_artifacts(build_id, build, self._s06_receipt_context())
         else:
             self._select_s06_node(build_id, build)
 
@@ -1319,10 +1338,13 @@ class Run:
                      "C/crates/cec-ledger/src/state_view.rs", "C/crates/cec-ledger/src/staking/accountant.rs",
                      "C/crates/cec-ledger/src/staking/rewards.rs", "C/crates/cec-ledger/src/staking/scheduler.rs",
                      "C/crates/cec-ledger/src/staking/mod.rs", "C/crates/cec-ledger/src/staking/codec.rs"}
-        if expected["scope"] == "S06 run-02 financial completion capacity correction":
+        if expected["scope"] in ("S06 run-02 financial completion capacity correction",
+                                 "S06 run-02 retained publication receipt completion"):
             mandatory.update({"C/crates/cec-store/src/financial_handover.rs",
                               "C/crates/cec-store/src/writer.rs", "C/crates/cec-core/src/handover.rs",
                               "C/crates/cec-core/src/protocol_handover.rs", "C/crates/cec-node/src/dpos_p5.rs"})
+        if expected["scope"] == "S06 run-02 retained publication receipt completion":
+            mandatory.add("C/crates/cec-node/src/publication.rs")
         require(type(sources) is dict and mandatory <= sources.keys() and len(sources) <= 256,
                 "S06_NODE_SOURCE_SCHEMA")
         for name, expected in sources.items():
@@ -1362,9 +1384,13 @@ class Run:
 
     def _check_s06_node(self):
         selected = self._s06_node_selection
-        expected = (self._s06_capacity_context()
-                    if selected["build"]["provenance"]["scope"] == "S06 run-02 financial completion capacity correction"
-                    else self._s06_original_context())
+        scope = selected["build"]["provenance"]["scope"]
+        if scope == "S06 run-02 retained publication receipt completion":
+            expected = self._s06_receipt_context()
+        elif scope == "S06 run-02 financial completion capacity correction":
+            expected = self._s06_capacity_context()
+        else:
+            expected = self._s06_original_context()
         require(digest(self.path / "manifest.json") == self.manifest_hash
                 and all(selected["build"]["provenance"].get(key) == value
                         for key, value in expected.items()), "S06_NODE_ORIGINAL_CONTEXT_CHANGED")
