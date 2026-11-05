@@ -663,6 +663,78 @@ impl RuntimeClient {
         }
         self.command_status(id)
     }
+    /// Validate only a previously attempted staking Confirm. The saved request
+    /// and receipt remain immutable; they are DATA binding this continuation.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn validate_original_staking_confirmation(&self, retained: &RetainedCommand) -> Result<String> {
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Confirm { plan },
+        } = &current.record.request.command
+        else {
+            return Err(ClientError::Invalid);
+        };
+        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+            &self.receipt_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?)
+        .map_err(|_| ClientError::Invalid)?;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != current.local_request_id()
+            || receipt.request_sha256_hex != current.request_sha256_hex()
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(plan.clone())
+    }
+
+    /// Explicitly finish the original Confirm after authenticated history
+    /// advancement. The backend rechecks this exact plan and idempotent private
+    /// effects; no preparation, proof or submission is repeated. Generic queries
+    /// remain read-only and the original attempted receipt is never replaced.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn continue_original_staking_confirmation(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<RuntimeResponse> {
+        let plan = self.validate_original_staking_confirmation(retained)?;
+        let response = runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Confirm { plan: plan.clone() },
+            },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        if response
+            .staking
+            .as_ref()
+            .is_some_and(|value| value["plan"].as_str() != Some(plan.as_str()))
+        {
+            return Err(ClientError::Context);
+        }
+        if matches!(
+            response.status,
+            ResponseStatus::Observed | ResponseStatus::Accepted
+        ) {
+            let value = response.staking.as_ref().ok_or(ClientError::Context)?;
+            if value["plan"].as_str() != Some(plan.as_str())
+                || !value["transaction"]
+                    .as_str()
+                    .is_some_and(|tx| cec_api::id(tx).is_ok())
+                || !value["height"].as_u64().is_some_and(|height| height > 0)
+                || value["action"].as_u64().is_none()
+                || value["outputs"].as_u64().is_none()
+                || value["payout_atoms"].as_u64().is_none()
+            {
+                return Err(ClientError::Context);
+            }
+        }
+        Ok(response)
+    }
+
     pub fn command_status(&self, command_id: &str) -> Result<RuntimeResponse> {
         runtime_ipc::call(
             &self.socket,
@@ -1160,6 +1232,131 @@ mod tests {
             reopened.continue_original_contact_payment(&changed),
             Err(ClientError::Context)
         ));
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_confirmation_continuation_binds_original_attempt_and_preserves_receipt() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let plan = "a1".repeat(32);
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Confirm { plan: plan.clone() },
+            })
+            .unwrap();
+        assert!(
+            client
+                .validate_original_staking_confirmation(&retained)
+                .is_err()
+        );
+        assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        // The actual continuation case is an observed local-history refusal.
+        let mut receipt: ReceiptRecord =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        receipt.phase = ReceiptPhase::ReplyObserved;
+        receipt.response = RuntimeResponse::refused(ResponseCode::HistoryNotReady);
+        fs::write(&receipt_path, encode(&receipt).unwrap()).unwrap();
+        let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt_before = fs::read(&receipt_path).unwrap();
+        assert_eq!(
+            client
+                .validate_original_staking_confirmation(&retained)
+                .unwrap(),
+            plan
+        );
+        let mut changed = client.load(retained.local_request_id()).unwrap();
+        changed.record.request_sha256_hex = "ff".repeat(32);
+        assert!(matches!(
+            client.continue_original_staking_confirmation(&changed),
+            Err(ClientError::Context)
+        ));
+        receipt.request_sha256_hex = "ff".repeat(32);
+        fs::write(&receipt_path, encode(&receipt).unwrap()).unwrap();
+        assert!(matches!(
+            client.continue_original_staking_confirmation(&retained),
+            Err(ClientError::Context)
+        ));
+        fs::write(&receipt_path, &receipt_before).unwrap();
+        let wrong = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Submit { plan: plan.clone() },
+            })
+            .unwrap();
+        assert!(matches!(
+            client.continue_original_staking_confirmation(&wrong),
+            Err(ClientError::Invalid)
+        ));
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let expected = plan.clone();
+        let actor = std::thread::spawn(move || {
+            let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(&message.command,TypedRuntimeCommand::Staking {
+                operation:crate::dpos_owner::Command::Confirm {plan}
+            } if plan == &expected));
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.staking = Some(
+                serde_json::json!({"plan":expected,"transaction":"b2".repeat(32),"height":717,"action":18,"outputs":1,"payout_atoms":0,"payout_nullifier":null,"reserve_result":null}),
+            );
+            message.reply.send(response).unwrap();
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        let response = client
+            .continue_original_staking_confirmation(&retained)
+            .unwrap();
+        assert!(response.status == ResponseStatus::Observed);
+        actor.join().unwrap();
+        assert!(matches!(
+            client.deliver_once(&retained),
+            Err(ClientError::AlreadyAttempted)
+        ));
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            request_before
+        );
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_confirmation_continuation_refuses_a_different_plan_reply() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Confirm {
+                    plan: "a1".repeat(32),
+                },
+            })
+            .unwrap();
+        assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+        let before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor = std::thread::spawn(move || {
+            let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.staking = Some(
+                serde_json::json!({"plan":"c3".repeat(32),"transaction":"b2".repeat(32),"height":717,"action":18,"outputs":1,"payout_atoms":0}),
+            );
+            message.reply.send(response).unwrap();
+        });
+        assert!(matches!(
+            client.continue_original_staking_confirmation(&retained),
+            Err(ClientError::Context)
+        ));
+        actor.join().unwrap();
+        assert_eq!(
+            fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+            before
+        );
     }
 
     fn public_budget(

@@ -44,6 +44,17 @@ distinct from earlier profiles. Native execution, protected recovery and actual
 recovered spending require their own executed evidence; source wiring alone
 does not establish them. Public/default admission remains disabled.
 
+An owner command uses authenticated local history, not merely its configured
+history target. The S06 adapter synchronizes that selected owner before an
+uncached command and never rewinds an already newer view. A lost Deposit reply
+is resolved by read-only lookup of its exact retained terms and plan; it cannot
+authorize another preparation. `RuntimeClient` has a separate explicit
+continuation for an already attempted Confirm. It binds the original plan,
+request and receipt, then uses the existing exact-witness, idempotent private
+confirmation. It repeats no proof or submission and preserves the first receipt.
+Generic original-operation queries remain read-only. Completed results can be
+reused only after their original request bytes match.
+
 ## Earlier exit-family implementation and evidence
 
 S06-P1/P2/P3/P4 join the existing owner, claim, accountant, scheduler and encrypted
@@ -80,11 +91,11 @@ checks still apply; full delegation exit does not withdraw operator assets or
 erase the earlier held carry.
 
 The shared inventory audit selects its supported actions from the authenticated
-descriptor. P10/P11 live wrappers keep their narrow commission policies. Only the
-closed P8 core domain also accepts Delegation Adopt, RequestExit, RealizeExit,
-the no-observed-evidence Settle and Redeem cases, same-pool/role Mature Merge,
-payout notes and ordinary
-Transfer/change provenance. Live wrappers retain zero ordinary-money inventories.
+descriptor. Earlier commission-only wrappers keep their narrow policies and zero
+ordinary-money inventories. The closed P8 core path established Delegation Adopt,
+RequestExit, RealizeExit, no-observed-evidence Settle/Redeem, same-pool/role Mature
+Merge and payout/ordinary Transfer provenance. The distinct S06 local profile adds
+funded-entry and mixed-money ownership under its own exact permit.
 It verifies retained candidate proofs and joins every private input encoding to
 its accepted producer output and public nullifier successor. Consumed ancestors
 remain `CONSUMED_HISTORY`, with the exact successor, and contribute no current
@@ -411,14 +422,18 @@ The joined test is
 Its blocks, times, evidence and archive public envelope are COMPONENT DATA. The
 S06-P5 report records actual amounts, proof counts and the precise removal scope.
 
-## Remaining boundary
+## Current development boundary
 
-S06 remaining groups are broader target inventory where needed, unconverted operator
-Reserve/whole-pool lifecycle where needed, direct redelegation, and separately
-authorized native/financial-membership/protection joins. S07 separately owns positive-evidence
-assessment/slashing/holds and native clock/halt security. No automatic successor,
-new deposit/cohort, live cash-out, mixed live recovery, native/PNDR qualification,
-public activation, release or real-fund use follows from the component result.
+The maintained S06 families include the selected one-claim target, captured Reserve,
+final-share closure, direct moves and funded entry. Each earlier component report
+retains its original evidence scope. Native activation, subset financial handover,
+protected recovery and recovered payout spending require the executed S06 reports;
+compilation or an earlier component result does not establish those endpoints.
+S07 owns positive-evidence penalties, bounded holds and real clock/halt security;
+S08 owns general membership replacement and production handover availability.
+S09 reviews remaining DPoS admission against the completed NAM fee contracts.
+S10/S11 own broader platform/service integration, public-testnet breadth and external
+assurance. Public activation, releases and real-fund use remain separately gated.
 
 ## Finalized-request Withdraw Above Target (S06-P6 / S06-T01)
 
@@ -426,7 +441,8 @@ The owner approved S06-T01 for maintained-core/guarded-archive DEVELOPMENT.
 `RequestTarget` consumes one explicitly selected Active claim and authorizes an
 exact whole-native-atom target T. It is a one-time per-claim instruction. Neither
 a wallet-wide balance nor a balance at effectiveness, redemption or a later time
-is promised. Existing live profiles refuse both target actions.
+is promised. Earlier live profiles retain their original action refusals. The
+distinct S06 local profile requires its own exact authorization and evidence.
 
 At the request's actual finalized operation position, after beginning-of-block
 transitions/evidence and earlier ordered operations but before current rewards,
@@ -484,9 +500,9 @@ C01, primary-four membership and no-observed-evidence restrictions remain.
 
 Simplification: this extends the existing owner/claim/request/scheduler, encrypted
 archive and ordinary spend implementations. There is no target balance ledger,
-second scheduler, watcher or recurring withdrawal service. Remaining groups are
-broader target inventory as needed, unconverted Reserve/whole-pool lifecycle,
-direct redelegation and separately authorized native/membership/protection joins.
+second scheduler, watcher or recurring withdrawal service. The later sections
+describe captured Reserve, final-share closure and direct moves through these
+same maintained paths. Their component evidence grants no native activation.
 
 ## Captured commission Reserve withdrawal (S06-P7 / S06-R01)
 
@@ -604,19 +620,17 @@ checks cover both owners together; zero shares or power cancels no promise.
 Block, time, evidence and delivery inputs remain COMPONENT DATA. This establishes
 completion for a pool already paused at genesis, not live membership removal,
 active commission cleanup, deposit/reopening, a new cohort or whole-network
-termination. Direct redelegation and native/membership/protection joins remain
-separate work. The next direct-redelegation boundary is one same-owner source
-claim and one funded eligible destination, with an atomic move preserving both
-exposures, seven-day source liability, anti-chaining and effective power/rewards.
-Specify that joined contract before implementation; a liquid exit/redeposit is
-not a direct-redelegation substitute.
+termination. Direct redelegation is implemented below at its original core/archive
+scope. Later native membership and protection joins require their own executed
+evidence; the P8 result does not establish live removal.
 
 ## Direct delegation moves (S06-P9, CORE/archive only)
 
 S06-D01 is implemented in the source-bound `reserve_core_profile` domain. The
-existing four financial members and H01 release rules remain unchanged. Native,
-public, default and mixed live admission do not accept the new actions or their
-successors. P9 originally used metadata v4, statement v6 and staking codec v9.
+existing four financial members and H01 release rules remain unchanged within
+that profile. P9 grants no native, public, default or mixed live activation. The
+later distinct S06 profile has separate exact permissions and evidence. P9
+originally used metadata v4, statement v6 and staking codec v9.
 The current matched formats are listed above; historical P9 results retain their
 original source and component scope.
 

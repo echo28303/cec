@@ -85,19 +85,69 @@ impl Run {
             Staking::Submit { plan } => Some((plan.clone(), false)),
             _ => None,
         };
+        let deadline = fees::phase_deadline()?;
+        let original_confirmation = matches!(&request.operation, Staking::Confirm { .. });
         self.actor_until(
             request.owner,
             target,
             false,
             &self.unused_label(&format!("s06-{}", request.label))?,
-            Some(fees::phase_deadline()?),
+            Some(deadline),
             None,
             |client, actor| {
-                let deadline = fees::phase_deadline()?;
                 need(
                     !actor.is_finished() && Instant::now() < deadline,
                     "S06_RETAINED_COMMAND_PARENT",
                 )?;
+                // A configured history_target is advisory until this owner
+                // verifies and publishes the actual native suffix. Inspect its
+                // current cursor first so an already newer owner never rewinds.
+                let mut observed = ck(client.status(), "S06_OWNER_VIEW")?;
+                while matches!(observed.status, ResponseStatus::Unknown) {
+                    need(
+                        !actor.is_finished() && Instant::now() < deadline,
+                        "S06_HISTORY_PARENT",
+                    )?;
+                    observed = ck(client.status(), "S06_OWNER_VIEW")?;
+                }
+                need(
+                    Instant::now() < deadline
+                        && matches!(observed.status, ResponseStatus::Observed),
+                    "S06_OWNER_VIEW_REQUIRED",
+                )?;
+                let verified = observed
+                    .payload
+                    .as_ref()
+                    .ok_or("S06_OWNER_VIEW_REQUIRED")?
+                    .verified_height;
+                if verified < target {
+                    let sync = ck(
+                        client.retain(TypedRuntimeCommand::Staking {
+                            operation: Staking::Sync { height: target },
+                        }),
+                        "S06_SYNC_RETAIN",
+                    )?;
+                    let mut synced = ck(client.deliver_once(&sync), "S06_SYNC_ONCE")?;
+                    while matches!(synced.status, ResponseStatus::Unknown) {
+                        need(
+                            !actor.is_finished() && Instant::now() < deadline,
+                            "S06_HISTORY_PARENT",
+                        )?;
+                        // Observe this one synchronization; never queue another
+                        // Sync or financial request because a reply was lost.
+                        synced = ck(client.query_original(&sync), "S06_SYNC_QUERY_ORIGINAL")?;
+                    }
+                    need(
+                        Instant::now() < deadline
+                            && matches!(synced.status, ResponseStatus::Observed)
+                            && synced
+                                .staking
+                                .as_ref()
+                                .and_then(|s| s["height"].as_u64())
+                                .is_some_and(|height| height >= target),
+                        "S06_AUTHENTICATED_OWNER_HISTORY_REQUIRED",
+                    )?;
+                }
                 let was_retained = retained_path.exists();
                 let retained = if was_retained {
                     let local = String::from_utf8(read(&retained_path, 32)?)
@@ -116,7 +166,12 @@ impl Run {
                     )?;
                     retained
                 };
-                let mut response = if was_retained {
+                let mut response = if was_retained && original_confirmation {
+                    ck(
+                        client.continue_original_staking_confirmation(&retained),
+                        "S06_CONTINUE_ORIGINAL_CONFIRMATION",
+                    )?
+                } else if was_retained {
                     ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?
                 } else {
                     ck(client.deliver_once(&retained), "S06_DELIVER_ONCE")?
@@ -126,9 +181,17 @@ impl Run {
                         !actor.is_finished() && Instant::now() < deadline,
                         "S06_RETAINED_COMMAND_PARENT",
                     )?;
-                    // Read only the original retained operation. A lost prepare
-                    // reply never authorizes another Deposit or randomized plan.
-                    response = ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?;
+                    // Queries stay read-only. Only the named original Confirm
+                    // continuation can finish idempotent private effects here;
+                    // a lost prepare never authorizes another randomized plan.
+                    response = if original_confirmation {
+                        ck(
+                            client.continue_original_staking_confirmation(&retained),
+                            "S06_CONTINUE_ORIGINAL_CONFIRMATION",
+                        )?
+                    } else {
+                        ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?
+                    };
                 }
                 need(Instant::now() < deadline, "S06_RETAINED_COMMAND_PARENT")?;
                 need(
@@ -139,7 +202,6 @@ impl Run {
                     "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
                 )?;
                 if let Some((plan, proving)) = &wait {
-                    let deadline = fees::phase_deadline()?;
                     loop {
                         need(
                             !actor.is_finished() && Instant::now() < deadline,

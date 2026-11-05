@@ -511,8 +511,10 @@ class Journey(base.Journey):
         root = base.ROOT
         path = root/'requests'/f'{label}.json'
         exact(path,base.encoded(dict(schema='cec-dpos-s06-command-v1',label=label,owner=owner,operation=operation)))
+        result = root/'results'/f'{label}.json'
+        if result.exists(): return read(result)
         self.step('command',CEC_DPOS_S06_REQUEST=str(path))
-        return read(root/'results'/f'{label}.json')
+        return read(result)
 
     def status(self,owner):
         self.ordinal += 1
