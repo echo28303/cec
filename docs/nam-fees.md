@@ -254,6 +254,14 @@ and the original caller deadline; its time is not charged to a completed probe.
 Neither deadline is renewed. Stale, foreign or conflicting observations and
 failed protection checks remain refusals, and advice never changes the offer.
 
+The local S06 advice path also recognizes Comet's `canonical:false` to `true`
+RPC metadata change after a head becomes historical. Exact file hashes remain
+the first comparison. Only that structurally identified boolean token may change
+when reproducing the authenticated original hash; all header, signature, envelope
+and other bytes remain exact. Ambiguous envelopes and other mismatches refuse.
+Original retained files are never rewritten, and other profiles keep exact-file
+comparison.
+
 The ordinary owner guarded release is the private-protection trust boundary:
 all real change and required sender/private recovery dependencies must be
 protected before dispatch. Fee-only/no-change still retains/protects its durable

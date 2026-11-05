@@ -139,6 +139,76 @@ fn finish_checkpoint_probes<T>(
     Ok(checked)
 }
 
+#[cfg(any(feature = "pndr-local-network-candidate", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum CommitFileMatch {
+    Exact,
+    CanonicalFlagOnly,
+}
+
+/// Comet's tip `seen` commit becomes a historical `canonical` commit. The
+/// routing flag carries no signing authority (engine-guard decodeSyncCommit).
+/// Accept only true -> false at that exact outer token; the authenticated SHA
+/// still covers every other byte, including the full header and signatures.
+#[cfg(any(feature = "pndr-local-network-candidate", test))]
+fn match_commit_file(raw: &[u8], expected: Id) -> Option<CommitFileMatch> {
+    use serde_json::value::RawValue;
+    use sha2::{Digest, Sha256};
+    if raw.is_empty() || raw.len() > cec_api::checkpoints::MAX_COMMIT {
+        return None;
+    }
+    if <Id>::from(Sha256::digest(raw)) == expected {
+        return Some(CommitFileMatch::Exact);
+    }
+    if raw.len() == cec_api::checkpoints::MAX_COMMIT {
+        return None; // Replacing true with false adds one byte.
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rpc<'a> {
+        jsonrpc: &'a str,
+        #[serde(borrow)]
+        id: &'a RawValue,
+        #[serde(borrow)]
+        result: CommitResult<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CommitResult<'a> {
+        #[serde(borrow, rename = "signed_header")]
+        _signed_header: SignedHeader<'a>,
+        #[serde(borrow)]
+        canonical: &'a RawValue,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SignedHeader<'a> {
+        #[serde(borrow, rename = "header")]
+        _header: &'a RawValue,
+        #[serde(borrow, rename = "commit")]
+        _commit: &'a RawValue,
+    }
+    let rpc: Rpc<'_> = serde_json::from_slice(raw).ok()?;
+    if rpc.jsonrpc != "2.0" || rpc.id.get().len() > 66 || rpc.result.canonical.get() != "true" {
+        return None;
+    }
+    match serde_json::from_str::<serde_json::Value>(rpc.id.get()).ok()? {
+        serde_json::Value::String(value) if value.len() <= 64 => (),
+        serde_json::Value::Number(value) if value.as_i64().is_some() => (),
+        _ => return None,
+    }
+    let start = (rpc.result.canonical.get().as_ptr() as usize).checked_sub(raw.as_ptr() as usize)?;
+    let end = start.checked_add(4)?;
+    if raw.get(start..end)? != b"true" {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(raw.get(..start)?);
+    hash.update(b"false");
+    hash.update(raw.get(end..)?);
+    (<Id>::from(hash.finalize()) == expected).then_some(CommitFileMatch::CanonicalFlagOnly)
+}
+
 fn decimal(value: &str) -> Option<u128> {
     (!value.is_empty()
         && (value == "0" || !value.starts_with('0'))
@@ -699,10 +769,15 @@ fn corroborate_checkpoint(
         Some("CheckpointBlock")
     } else if <Id>::from(Sha256::digest(&checkpoint.block)) != expected.block_file_sha256 {
         Some("CheckpointBlockFile")
-    } else if <Id>::from(Sha256::digest(&checkpoint.commit)) != expected.commit_file_sha256 {
-        Some("CheckpointCommitFile")
     } else {
-        None
+        match match_commit_file(&checkpoint.commit, expected.commit_file_sha256) {
+            Some(CommitFileMatch::Exact) => None,
+            Some(CommitFileMatch::CanonicalFlagOnly) if s06 => {
+                eprintln!("S06_FEE_ADVICE stage=checkpoint metadata=CanonicalFlagOnly");
+                None
+            }
+            Some(CommitFileMatch::CanonicalFlagOnly) | None => Some("CheckpointCommitFile"),
+        }
     };
     if let Some(error) = mismatch {
         return Err(advice_history(s06, "checkpoint", error));
@@ -713,6 +788,68 @@ fn corroborate_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn commit_file_fallback_changes_only_strict_outer_true_token() {
+        use sha2::{Digest, Sha256};
+        // COMPONENT DATA: the expected SHA stands for a previously verified
+        // native file; these rows test byte binding, not native signatures.
+        let frozen = r#"{"jsonrpc":"2.0","id":1,"result":{"signed_header":{"header":{"height":"743"},"commit":{"signatures":["signed"]}},"canonical":false}}"#;
+        let live = frozen.replace("\"canonical\":false", "\"canonical\":true");
+        let sha = |raw: &str| <Id>::from(Sha256::digest(raw.as_bytes()));
+        assert_eq!(
+            match_commit_file(frozen.as_bytes(), sha(frozen)),
+            Some(CommitFileMatch::Exact)
+        );
+        assert_eq!(
+            match_commit_file(live.as_bytes(), sha(frozen)),
+            Some(CommitFileMatch::CanonicalFlagOnly)
+        );
+        assert_eq!(match_commit_file(frozen.as_bytes(), sha(&live)), None);
+        for changed in [
+            live.replace("743", "744"),
+            live.replace("signed\"", "tampered\""),
+            live.replace("\"id\":1", "\"id\":2"),
+            live.replace("\"canonical\":true", "\"canonical\": true"),
+        ] {
+            assert_eq!(match_commit_file(changed.as_bytes(), sha(frozen)), None);
+        }
+        // Even a SHA of the corresponding false form cannot authorize an
+        // invalid/ambiguous RPC envelope or result through the fallback.
+        for malformed in [
+            live.replace("\"id\":1", "\"id\":1,\"id\":1"),
+            live.replace("\"result\":", "\"unknown\":0,\"result\":"),
+            live.replace(
+                "\"canonical\":true",
+                "\"canonical\":true,\"canonical\":true",
+            ),
+            live.replace("\"canonical\":true", "\"unknown\":0,\"canonical\":true"),
+            live.replace(",\"canonical\":true", ""),
+            live.replace("\"canonical\":true", "\"canonical\":\"true\""),
+            live.replace("\"jsonrpc\":\"2.0\"", "\"jsonrpc\":\"1.0\""),
+            live.replace("\"id\":1", "\"id\":null"),
+            live.replace("\"header\":", "\"header\":{},\"header\":"),
+            live.replace("\"header\":", "\"unknown\":0,\"header\":"),
+            format!("{live}garbage"),
+        ] {
+            let hypothetical_false = malformed.replace("\"canonical\":true", "\"canonical\":false");
+            // Missing canonical has no alternate token; use a distinct SHA
+            // so this always exercises parsing after the exact-SHA fast path.
+            let expected = if hypothetical_false == malformed {
+                sha(frozen)
+            } else {
+                sha(&hypothetical_false)
+            };
+            assert_eq!(match_commit_file(malformed.as_bytes(), expected), None);
+        }
+        assert_eq!(match_commit_file(&[], sha(frozen)), None);
+        assert_eq!(
+            match_commit_file(
+                &vec![b' '; cec_api::checkpoints::MAX_COMMIT + 1],
+                sha(frozen)
+            ),
+            None
+        );
+    }
     #[test]
     fn probe_horizon_excludes_valid_protection_but_keeps_original_parent() {
         use crate::WalletError;
@@ -993,7 +1130,7 @@ mod tests {
         // Component data: equality with an already authenticated local row is
         // the claim here, not signature authentication of these fixture bytes.
         let original_block = b"already-verified-component-block".to_vec();
-        let original_commit = b"already-verified-component-commit".to_vec();
+        let original_commit = br#"{"jsonrpc":"2.0","id":1,"result":{"signed_header":{"header":{"height":"1"},"commit":{"signatures":["signed"]}},"canonical":false}}"#.to_vec();
         let expected = cec_abci::incremental::FeeObservation {
             context: [1; 32],
             policy: policy().id().unwrap(),
@@ -1011,18 +1148,31 @@ mod tests {
             work_capacity: 1000,
             rates: vec![],
         };
-        for altered in [false, true] {
+        for (altered_block, canonical_flag, altered_signature, s06) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, true),
+            (false, true, true, true),
+            (false, true, false, false),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
-            let block = if altered {
+            let block = if altered_block {
                 b"altered-component-block".to_vec()
             } else {
                 original_block.clone()
             };
+            let mut commit = String::from_utf8(original_commit.clone()).unwrap();
+            if canonical_flag {
+                commit = commit.replace("\"canonical\":false", "\"canonical\":true");
+            }
+            if altered_signature {
+                commit = commit.replace("signed\"", "tampered\"");
+            }
             let checkpoint = Checkpoint {
                 height: 1,
                 block: block.into(),
-                commit: original_commit.clone().into(),
+                commit: commit.into_bytes().into(),
                 replay: Replay {
                     state_hash: [1; 32],
                     root: [2; 32],
@@ -1074,10 +1224,10 @@ mod tests {
                 address,
                 &expected,
                 Instant::now() + Duration::from_secs(3),
-                false,
+                s06,
             );
             server.join().unwrap();
-            if altered {
+            if altered_block || altered_signature || (canonical_flag && !s06) {
                 assert!(result.is_err());
             } else {
                 assert_eq!(result.unwrap(), true);
