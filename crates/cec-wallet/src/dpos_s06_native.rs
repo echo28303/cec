@@ -93,13 +93,16 @@ impl Run {
             Some(fees::phase_deadline()?),
             None,
             |client, actor| {
-                let response = if retained_path.exists() {
+                let deadline = fees::phase_deadline()?;
+                need(
+                    !actor.is_finished() && Instant::now() < deadline,
+                    "S06_RETAINED_COMMAND_PARENT",
+                )?;
+                let was_retained = retained_path.exists();
+                let retained = if was_retained {
                     let local = String::from_utf8(read(&retained_path, 32)?)
                         .map_err(|_| "S06_RETAINED_ID")?;
-                    ck(
-                        client.query_original(&ck(client.load(&local), "S06_RETAINED")?),
-                        "S06_QUERY_ORIGINAL",
-                    )?
+                    ck(client.load(&local), "S06_RETAINED")?
                 } else {
                     let retained = ck(
                         client.retain(TypedRuntimeCommand::Staking {
@@ -111,12 +114,27 @@ impl Run {
                         setup::write_new(&retained_path, retained.local_request_id().as_bytes()),
                         "S06_RETAIN_ID",
                     )?;
+                    retained
+                };
+                let mut response = if was_retained {
+                    ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?
+                } else {
                     ck(client.deliver_once(&retained), "S06_DELIVER_ONCE")?
                 };
+                while matches!(response.status, ResponseStatus::Unknown) {
+                    need(
+                        !actor.is_finished() && Instant::now() < deadline,
+                        "S06_RETAINED_COMMAND_PARENT",
+                    )?;
+                    // Read only the original retained operation. A lost prepare
+                    // reply never authorizes another Deposit or randomized plan.
+                    response = ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?;
+                }
+                need(Instant::now() < deadline, "S06_RETAINED_COMMAND_PARENT")?;
                 need(
                     !matches!(
                         response.status,
-                        ResponseStatus::Refused | ResponseStatus::Unknown
+                        ResponseStatus::Refused | ResponseStatus::Deferred
                     ),
                     "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
                 )?;

@@ -622,7 +622,25 @@ impl RuntimeClient {
             return runtime_ipc::call(
                 &self.socket,
                 TypedRuntimeCommand::Staking {
-                    operation: crate::dpos_owner::Command::Status,
+                    operation: match &current.record.request.command {
+                        TypedRuntimeCommand::Staking {
+                            operation:
+                                crate::dpos_owner::Command::Deposit {
+                                    fee,
+                                    pool,
+                                    role,
+                                    principal_atoms,
+                                    source,
+                                },
+                        } => crate::dpos_owner::Command::LookupDeposit {
+                            fee: *fee,
+                            pool: pool.clone(),
+                            role: *role,
+                            principal_atoms: *principal_atoms,
+                            source: source.clone(),
+                        },
+                        _ => crate::dpos_owner::Command::Status,
+                    },
                 },
             )
             .map_err(|_| ClientError::UnknownQueryOriginal);

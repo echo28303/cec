@@ -46,9 +46,14 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::FeeEvidence { .. }
             }
         );
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let extended = extended || matches!(command, TypedRuntimeCommand::Staking { .. });
     // Observations perform current authenticated provider and policy checks
     // without authorizing a financial command, including original-ID reads.
-    // Framing, admission queues and every mutating command keep their bounds.
+    // Staking preparation also publishes durable private state synchronously.
+    // Its bounded wait observes that original work; it grants no new attempt or
+    // extension to a proof, service horizon or the caller's phase deadline.
+    // Framing and admission queues retain their existing finite bounds.
     if extended {
         // One existing worker-queue wave can precede this connection: each
         // wave has 800ms framing, 30s actor work and 200ms reply writing.
@@ -1969,6 +1974,28 @@ mod current_output_count_tests {
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod s06_staking_ipc_tests {
     use super::*;
+    #[test]
+    fn staking_reply_wait_is_bounded_without_changing_other_mutations() {
+        for operation in [
+            crate::dpos_owner::Command::Status,
+            crate::dpos_owner::Command::Deposit {
+                fee: 1,
+                pool: hex::encode([1; 32]),
+                role: crate::dpos_owner::DepositRole::SelfBond,
+                principal_atoms: 5,
+                source: hex::encode([2; 32]),
+            },
+        ] {
+            assert_eq!(
+                command_reply_waits(&TypedRuntimeCommand::Staking { operation }),
+                (Duration::from_secs(30), Duration::from_secs(62))
+            );
+        }
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::Pause),
+            (Duration::from_millis(800), Duration::from_millis(1800))
+        );
+    }
     #[test]
     fn staking_actor_request_is_explicit_and_strict() {
         let request = RuntimeRequest {

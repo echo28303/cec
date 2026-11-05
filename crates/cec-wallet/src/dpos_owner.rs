@@ -28,6 +28,14 @@ pub enum Command {
         principal_atoms: u64,
         source: String,
     },
+    /// Read only the existing protected Deposit selected by these exact terms.
+    LookupDeposit {
+        fee: u64,
+        pool: String,
+        role: DepositRole,
+        principal_atoms: u64,
+        source: String,
+    },
     RealizeEntry {
         fee: u64,
         claim: String,
@@ -149,6 +157,12 @@ impl Command {
                 principal_atoms,
                 source,
                 ..
+            }
+            | Self::LookupDeposit {
+                pool,
+                principal_atoms,
+                source,
+                ..
             } => {
                 identity(pool)
                     && identity(source)
@@ -190,6 +204,27 @@ impl Command {
             Self::Status => true,
         }
     }
+}
+
+fn deposit_terms_match(
+    statement: &dpos::Statement,
+    actual_fee: u64,
+    fee: u64,
+    pool: Id,
+    role: DepositRole,
+    principal_atoms: u64,
+    source: Id,
+) -> bool {
+    statement.action == Action::Deposit
+        && actual_fee == fee
+        && statement.entitlement == source
+        && statement
+            .principal_atoms()
+            .is_ok_and(|atoms| atoms == principal_atoms)
+        && statement.outputs.len() == 1
+        && statement.outputs[0].1.class == dpos::Class::PendingEntry
+        && statement.outputs[0].1.pool == pool
+        && statement.outputs[0].1.role == role.native()
 }
 
 /// Borrow the sole owner's authenticated state; this never opens or copies a wallet.
@@ -813,6 +848,13 @@ impl DposOwnerContext<'_> {
         }
         match command {
             Command::Status => self.dpos_status(),
+            Command::LookupDeposit {
+                fee,
+                pool,
+                role,
+                principal_atoms,
+                source,
+            } => self.lookup_deposit(fee, id(&pool)?, role, principal_atoms, id(&source)?),
             Command::Sync { height } => {
                 if height < self.view.height() {
                     return Err(WalletError::History);
@@ -847,6 +889,65 @@ impl DposOwnerContext<'_> {
             action => Ok(serde_json::to_value(self.dpos_prepare(action)?)
                 .map_err(|_| WalletError::Artifact)?),
         }
+    }
+    fn lookup_deposit(
+        &mut self,
+        fee: u64,
+        pool: Id,
+        role: DepositRole,
+        principal_atoms: u64,
+        source: Id,
+    ) -> Result<Value> {
+        if !self.genesis.ledger().descriptor().dpos_s06_local() {
+            return Err(WalletError::Network);
+        }
+        // dpos_command_inner already checked original admission, current writer,
+        // protected selection and the complete private plan/source/lock audit.
+        let mut selected = None;
+        for plan in self.wallet.store.dpos_plans()? {
+            let statement = plan.public()?;
+            if statement.action == Action::Deposit && statement.entitlement == source {
+                if selected.replace(plan).is_some() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+        }
+        let plan = selected.ok_or(WalletError::RecoveryGuarded)?;
+        // Reconstruct only the retained witness/openings; no randomness, debit
+        // selection, reservation, advice, proof or submission is performed here.
+        let witness = plan.witness(self.wallet.nam_secret()?)?;
+        let statement = &witness.statement;
+        let state = self
+            .view
+            .staking()
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::Network)?;
+        if statement.binding != state.binding()
+            || statement.profile != dpos::Artifacts::profile()
+            || statement.nam_context != self.view.network_descriptor().nam_context().identity()
+            || !deposit_terms_match(
+                statement,
+                plan.fee,
+                fee,
+                pool,
+                role,
+                principal_atoms,
+                source,
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_selected_claim_actions(statement)?;
+        Ok(
+            json!({"plan":hex::encode(plan.id),"action":statement.action as u8,
+            "inputs":statement.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
+            "outputs":statement.outputs.iter().map(|(cm,_)|hex::encode(cm.bytes())).collect::<Vec<_>>(),
+            "fee":plan.fee,"payout_atoms":statement.payout_atoms,
+            "funding_inputs":plan.funding.iter().map(hex::encode).collect::<Vec<_>>(),
+            "policy":hex::encode(self.view.network_descriptor().nam_context().policy),
+            "source":hex::encode(source),"pool":hex::encode(pool),"role":role,
+            "principal_atoms":principal_atoms,"retained":true,"original_advice_available":false}),
+        )
     }
     fn dpos_status(&mut self) -> Result<Value> {
         let secret = self.wallet.nam_secret()?;
@@ -1750,6 +1851,78 @@ fn dpos_i5_reopened_history_requires_original_admission_and_exact_context() {
 #[cfg(test)]
 mod s06_command_tests {
     use super::*;
+    #[test]
+    fn retained_deposit_terms_reject_changed_approval_without_mutation() {
+        use cec_nam::dpos::{Class, Exposure, Metadata};
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let source = [6; 32];
+        let principal = Units::from_atoms(6).unwrap();
+        let mut root = [0; 32];
+        root[0] = 9;
+        let metadata = Metadata {
+            pool: [1; 32],
+            role: cec_nam::genesis_partition::Role::Delegation,
+            class: Class::PendingEntry,
+            units: principal,
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: source,
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new(source, principal)],
+        };
+        let witness = Witness::deposit(
+            [3; 32],
+            [8; 32],
+            source,
+            secret.field(),
+            metadata,
+            [9; 32],
+            FieldBytes::new(root).unwrap(),
+        )
+        .unwrap();
+        let statement = &witness.statement;
+        let before = statement.encode().unwrap();
+        assert!(deposit_terms_match(
+            statement,
+            7,
+            7,
+            [1; 32],
+            DepositRole::Delegation,
+            6,
+            source
+        ));
+        for (fee, pool, role, atoms, requested_source) in [
+            (8, [1; 32], DepositRole::Delegation, 6, source),
+            (7, [2; 32], DepositRole::Delegation, 6, source),
+            (7, [1; 32], DepositRole::SelfBond, 6, source),
+            (7, [1; 32], DepositRole::Delegation, 5, source),
+            (7, [1; 32], DepositRole::Delegation, 6, [5; 32]),
+        ] {
+            assert!(!deposit_terms_match(
+                statement,
+                7,
+                fee,
+                pool,
+                role,
+                atoms,
+                requested_source
+            ));
+        }
+        assert_eq!(statement.encode().unwrap(), before);
+        let request = Command::LookupDeposit {
+            fee: 7,
+            pool: hex::encode([1; 32]),
+            role: DepositRole::Delegation,
+            principal_atoms: 6,
+            source: hex::encode(source),
+        };
+        assert!(request.valid());
+        assert!(matches!(
+            serde_json::from_value::<Command>(serde_json::to_value(&request).unwrap()).unwrap(),
+            Command::LookupDeposit { .. }
+        ));
+    }
     #[test]
     fn entry_command_binds_principal_role_pool_and_stable_source() {
         let value = json!({"op":"deposit","fee":7,"pool":hex::encode([1;32]),"role":"delegation","principal_atoms":100,"source":hex::encode([2;32])});
