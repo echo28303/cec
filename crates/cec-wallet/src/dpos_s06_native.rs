@@ -36,6 +36,253 @@ fn identity(root: &Path) -> Check {
     )
 }
 
+// Only a definitive original history refusal can appoint this one child. The
+// original request/receipt remain intact, and an attempted child is query-only
+// after reopen, including when its dispatch outcome is unknown.
+fn continue_refused_deposit(
+    client: &crate::runtime_client::RuntimeClient,
+    original: &crate::runtime_client::RetainedCommand,
+    link: &Path,
+    expected_absence: &Value,
+) -> Check<crate::runtime_ipc::RuntimeResponse> {
+    let operation = ck(
+        client.validate_original_staking_deposit_history_refusal(original),
+        "S06_ORIGINAL_DEPOSIT_HISTORY_REFUSAL",
+    )?;
+    let expected_child = TypedRuntimeCommand::Staking { operation };
+    let observed = ck(client.query_original(original), "S06_DEPOSIT_LOOKUP")?;
+    if matches!(observed.status, ResponseStatus::Observed)
+        && observed
+            .staking
+            .as_ref()
+            .is_some_and(|row| row["retained"] == true && row["plan"].is_string())
+    {
+        return Ok(observed);
+    }
+    need(
+        matches!(observed.status, ResponseStatus::Observed)
+            && observed.error_code.is_none()
+            && observed.staking.as_ref() == Some(expected_absence),
+        "S06_DEPOSIT_AUDITED_ABSENCE_REQUIRED",
+    )?;
+    let receipt = ck(client.receipt_file(original), "S06_ORIGINAL_RECEIPT_PATH")?;
+    let receipt_hash = hex::encode(Sha256::digest(read(&receipt, 1024 * 1024)?));
+    let child = if link.exists() {
+        let saved: Value = ck(
+            serde_json::from_slice(&read(link, 16384)?),
+            "S06_DEPOSIT_CONTINUATION_LINK",
+        )?;
+        need(
+            saved["schema"] == "cec-dpos-s06-deposit-history-continuation-v1"
+                && saved["original_request_sha256"] == original.request_sha256_hex()
+                && saved["original_receipt_sha256"] == receipt_hash,
+            "S06_DEPOSIT_CONTINUATION_ORIGINAL_CHANGED",
+        )?;
+        let child = ck(
+            client.load(
+                saved["child_local_request_id"]
+                    .as_str()
+                    .ok_or("S06_CHILD_ID")?,
+            ),
+            "S06_DEPOSIT_CONTINUATION_CHILD",
+        )?;
+        need(
+            Some(child.request_sha256_hex()) == saved["child_request_sha256"].as_str(),
+            "S06_DEPOSIT_CONTINUATION_CHILD_CHANGED",
+        )?;
+        child
+    } else {
+        let child = ck(
+            client.retain(expected_child.clone()),
+            "S06_DEPOSIT_CONTINUATION_RETAIN",
+        )?;
+        save(
+            link,
+            &json!({
+                "schema":"cec-dpos-s06-deposit-history-continuation-v1",
+                "original_request_sha256":original.request_sha256_hex(),
+                "original_receipt_sha256":receipt_hash,
+                "child_local_request_id":child.local_request_id(),
+                "child_request_sha256":child.request_sha256_hex(),
+            }),
+        )?;
+        child
+    };
+    let child_record: Value = ck(
+        serde_json::from_slice(&read(
+            &ck(client.request_file(&child), "S06_CHILD_REQUEST_PATH")?,
+            1024 * 1024,
+        )?),
+        "S06_CHILD_REQUEST_RECORD",
+    )?;
+    need(
+        child_record["request"]["command"]
+            == ck(serde_json::to_value(expected_child), "S06_CHILD_COMMAND")?,
+        "S06_DEPOSIT_CHILD_EXACT_ORIGINAL_TERMS",
+    )?;
+    // deliver_once itself creates its durable attempted marker before IPC. A
+    // missing reply cannot authorize a second child or another preparation.
+    let receipt = ck(client.receipt_file(&child), "S06_CHILD_RECEIPT_PATH")?;
+    let response = match std::fs::symlink_metadata(receipt) {
+        Ok(_) => ck(client.query_original(&child), "S06_DEPOSIT_CHILD_QUERY"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ck(client.deliver_once(&child), "S06_DEPOSIT_CHILD_ONCE")
+        }
+        Err(_) => Err("S06_DEPOSIT_CHILD_RECEIPT_UNAVAILABLE".into()),
+    }?;
+    need(
+        !matches!(response.status, ResponseStatus::Observed)
+            || response
+                .staking
+                .as_ref()
+                .is_some_and(|row| row["plan"].is_string()),
+        "S06_DEPOSIT_CHILD_UNRESOLVED_QUERY_ONLY",
+    )?;
+    Ok(response)
+}
+
+#[test]
+fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child() {
+    use crate::runtime_client::RuntimeClient;
+    use crate::runtime_ipc::{ResponseCode, RuntimeResponse, UnixServer};
+    use std::os::unix::fs::DirBuilderExt;
+
+    for already_reserved in [true, false] {
+        let directory = std::env::temp_dir().join(format!(
+            "cec-s06-child-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let state = directory.join("client");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        let socket = directory.join("ipc");
+        let client = RuntimeClient::open(&socket, &state).unwrap();
+        let operation = Staking::Deposit {
+            fee: 1,
+            pool: "11".repeat(32),
+            role: crate::dpos_owner::DepositRole::Delegation,
+            principal_atoms: 20,
+            source: "41".repeat(32),
+        };
+        let original = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: operation.clone(),
+            })
+            .unwrap();
+        assert!(matches!(
+            client.deliver_once(&original).unwrap().status,
+            ResponseStatus::Unknown
+        ));
+        let receipt_path = client.receipt_file(&original).unwrap();
+        let mut receipt: Value =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        receipt["phase"] = json!("reply_observed");
+        receipt["response"] =
+            serde_json::to_value(RuntimeResponse::refused(ResponseCode::HistoryNotReady)).unwrap();
+        std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let original_receipt = std::fs::read(&receipt_path).unwrap();
+        let original_request = std::fs::read(client.request_file(&original).unwrap()).unwrap();
+        let absent =
+            json!({"schema":"cec-dpos-retained-deposit-v1","audited":true,"retained":false});
+        let plan = json!({"retained":true,"plan":"aa".repeat(32)});
+        let responses = if already_reserved {
+            vec![Some(plan)]
+        } else {
+            vec![
+                Some(absent.clone()),
+                None,
+                Some(absent.clone()),
+                Some(absent.clone()),
+            ]
+        };
+        let (channels, inbox) = crate::runtime_ipc::bounded_actor_channels();
+        let server = UnixServer::bind(&socket, channels).unwrap();
+        let actor = std::thread::spawn(move || {
+            for (index, staking) in responses.into_iter().enumerate() {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(
+                    matches!(
+                        &message.command,
+                        TypedRuntimeCommand::Staking {
+                            operation: Staking::Deposit { .. }
+                        }
+                    ) == (!already_reserved && index == 1)
+                );
+                if !already_reserved && index == 1 {
+                    assert_eq!(
+                        serde_json::to_value(&message.command).unwrap(),
+                        serde_json::to_value(TypedRuntimeCommand::Staking {
+                            operation: operation.clone()
+                        })
+                        .unwrap()
+                    );
+                } else {
+                    assert!(matches!(
+                        &message.command,
+                        TypedRuntimeCommand::Staking {
+                            operation: Staking::LookupDeposit { .. }
+                        }
+                    ));
+                }
+                let mut response = RuntimeResponse::new(if staking.is_some() {
+                    ResponseStatus::Observed
+                } else {
+                    ResponseStatus::Unknown
+                });
+                response.staking = staking;
+                message.reply.send(response).unwrap();
+            }
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        let link = directory.join("one-child.json");
+        let response = continue_refused_deposit(&client, &original, &link, &absent).unwrap();
+        if already_reserved {
+            assert_eq!(response.staking.unwrap()["plan"], "aa".repeat(32));
+            assert!(!link.exists());
+        } else {
+            assert!(matches!(response.status, ResponseStatus::Unknown));
+            let child_before = std::fs::read(&link).unwrap();
+            drop(client);
+            let reopened = RuntimeClient::open(&socket, &state).unwrap();
+            let original = reopened.load(original.local_request_id()).unwrap();
+            assert!(continue_refused_deposit(&reopened, &original, &link, &absent).is_err());
+            assert_eq!(std::fs::read(&link).unwrap(), child_before);
+        }
+        actor.join().unwrap();
+        drop(server);
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), original_receipt);
+        assert_eq!(
+            std::fs::read(state.join(format!("{}.request.json", original.local_request_id())))
+                .unwrap(),
+            original_request
+        );
+        assert_eq!(
+            std::fs::read_dir(&state)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|row| row.file_name().to_string_lossy().ends_with(".request.json"))
+                .count(),
+            if already_reserved { 1 } else { 2 }
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 impl Run {
     fn s06_command(&self, target: u64) -> Check {
         let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_REQUEST").ok_or("S06_REQUEST")?);
@@ -87,6 +334,40 @@ impl Run {
         };
         let deadline = fees::phase_deadline()?;
         let original_confirmation = matches!(&request.operation, Staking::Confirm { .. });
+        let deposit_absence = if let Staking::Deposit {
+            fee,
+            pool,
+            role,
+            principal_atoms,
+            source,
+        } = &request.operation
+        {
+            let descriptor = self.genesis.ledger().descriptor();
+            let permit = descriptor
+                .local_pndr_authorization()
+                .ok_or("S06_ORIGINAL_PERMIT")?;
+            let binding = ck(
+                cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"]),
+                "S06_ORIGINAL_BINDING",
+            )?;
+            let owner_root = self.root.join("w").join(NAMES[request.owner]);
+            let owner = binding
+                .owners
+                .iter()
+                .find(|owner| owner.owner_root == owner_root)
+                .ok_or("S06_ORIGINAL_OWNER")?;
+            Some(
+                json!({"schema":"cec-dpos-retained-deposit-v1","audited":true,"retained":false,
+                "owner":hex::encode(owner.owner_key),
+                "binding":hex::encode(self.genesis.ledger().staking().ok_or("S06_STAKING")?.binding()),
+                "profile":hex::encode(cec_nam::dpos::Artifacts::profile()),
+                "nam_context":hex::encode(descriptor.nam_context().identity()),
+                "policy":hex::encode(descriptor.nam_context().policy),
+                "source":source,"pool":pool,"role":role,"principal_atoms":principal_atoms,"fee":fee}),
+            )
+        } else {
+            None
+        };
         self.actor_until(
             request.owner,
             target,
@@ -100,6 +381,21 @@ impl Run {
                     "S06_RETAINED_COMMAND_PARENT",
                 )?;
                 let was_retained = retained_path.exists();
+                let original = if was_retained {
+                    let local = String::from_utf8(read(&retained_path, 32)?)
+                        .map_err(|_| "S06_RETAINED_ID")?;
+                    Some(ck(client.load(&local), "S06_RETAINED")?)
+                } else {
+                    None
+                };
+                let history_refused = original.as_ref().is_some_and(|retained| {
+                    client
+                        .validate_original_staking_deposit_history_refusal(retained)
+                        .is_ok_and(|operation| {
+                            serde_json::to_value(operation).ok()
+                                == serde_json::to_value(&request.operation).ok()
+                        })
+                });
                 let needs_sync = match &request.operation {
                     Staking::Confirm { .. } => true,
                     Staking::Status
@@ -108,7 +404,7 @@ impl Run {
                     | Staking::Check { .. }
                     | Staking::Submit { .. }
                     | Staking::Sync { .. } => false,
-                    _ => !was_retained,
+                    _ => !was_retained || history_refused,
                 };
                 // Fresh preparation and Confirm consume newer native state.
                 // Retained queries/proofs/candidates use their selected verified
@@ -162,10 +458,8 @@ impl Run {
                         )?;
                     }
                 }
-                let retained = if was_retained {
-                    let local = String::from_utf8(read(&retained_path, 32)?)
-                        .map_err(|_| "S06_RETAINED_ID")?;
-                    ck(client.load(&local), "S06_RETAINED")?
+                let retained = if let Some(original) = original {
+                    original
                 } else {
                     let retained = ck(
                         client.retain(TypedRuntimeCommand::Staking {
@@ -179,7 +473,19 @@ impl Run {
                     )?;
                     retained
                 };
-                let mut response = if was_retained && original_confirmation {
+                let mut response = if history_refused {
+                    continue_refused_deposit(
+                        client,
+                        &retained,
+                        &self
+                            .root
+                            .join("requests")
+                            .join(format!("{}.history-continuation.json", request.label)),
+                        deposit_absence
+                            .as_ref()
+                            .ok_or("S06_DEPOSIT_TERMS_REQUIRED")?,
+                    )?
+                } else if was_retained && original_confirmation {
                     ck(
                         client.continue_original_staking_confirmation(&retained),
                         "S06_CONTINUE_ORIGINAL_CONFIRMATION",
@@ -213,6 +519,14 @@ impl Run {
                         ResponseStatus::Refused | ResponseStatus::Deferred
                     ),
                     "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
+                )?;
+                need(
+                    deposit_absence.is_none()
+                        || response
+                            .staking
+                            .as_ref()
+                            .is_some_and(|row| row["plan"].is_string()),
+                    "S06_DEPOSIT_PREPARATION_UNRESOLVED_QUERY_ONLY",
                 )?;
                 if let Some((plan, proving)) = &wait {
                     loop {

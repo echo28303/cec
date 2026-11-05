@@ -691,6 +691,48 @@ impl RuntimeClient {
         Ok(plan.clone())
     }
 
+    /// Read-only fixture validation of one exact observed Deposit history
+    /// refusal. This returns original command DATA, never dispatch authority;
+    /// uncertainty and all other receipt outcomes remain closed.
+    #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+    pub(crate) fn validate_original_staking_deposit_history_refusal(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<crate::dpos_owner::Command> {
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let TypedRuntimeCommand::Staking {
+            operation: original @ crate::dpos_owner::Command::Deposit { .. },
+        } = &current.record.request.command
+        else {
+            return Err(ClientError::Invalid);
+        };
+        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+            &self.receipt_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?)
+        .map_err(|_| ClientError::Invalid)?;
+        let response = &receipt.response;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != current.local_request_id()
+            || receipt.request_sha256_hex != current.request_sha256_hex()
+            || !matches!(receipt.phase, ReceiptPhase::ReplyObserved)
+            || response.schema != runtime_ipc::SCHEMA
+            || response.status != ResponseStatus::Refused
+            || response.error_code != Some(ResponseCode::HistoryNotReady)
+            || response.command_id.is_some()
+            || response.payload.is_some()
+            || response.received_spendability.is_some()
+            || response.contact_payment.is_some()
+            || response.staking.is_some()
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(original.clone())
+    }
+
     /// Explicitly finish the original Confirm after authenticated history
     /// advancement. The backend rechecks this exact plan and idempotent private
     /// effects; no preparation, proof or submission is repeated. Generic queries
@@ -1232,6 +1274,177 @@ mod tests {
             reopened.continue_original_contact_payment(&changed),
             Err(ClientError::Context)
         ));
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn deposit_command() -> TypedRuntimeCommand {
+        TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Deposit {
+                fee: 7,
+                pool: "a1".repeat(32),
+                role: crate::dpos_owner::DepositRole::Delegation,
+                principal_atoms: 123,
+                source: "b2".repeat(32),
+            },
+        }
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn deposit_refusal_receipt(retained: &RetainedCommand) -> ReceiptRecord {
+        ReceiptRecord {
+            schema: RECEIPT_SCHEMA.into(),
+            local_request_id: retained.local_request_id().into(),
+            request_sha256_hex: retained.request_sha256_hex().into(),
+            phase: ReceiptPhase::ReplyObserved,
+            response: RuntimeResponse::refused(ResponseCode::HistoryNotReady),
+        }
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_deposit_history_refusal_validation_returns_exact_original_without_ipc_or_writes() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let retained = client.retain(deposit_command()).unwrap();
+        assert!(
+            client
+                .validate_original_staking_deposit_history_refusal(&retained)
+                .is_err()
+        );
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        new_file(
+            &receipt_path,
+            &encode(&deposit_refusal_receipt(&retained)).unwrap(),
+        )
+        .unwrap();
+        let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt_before = fs::read(&receipt_path).unwrap();
+        let names_before: Vec<_> = fs::read_dir(&client.state)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let original = client
+            .validate_original_staking_deposit_history_refusal(&retained)
+            .unwrap();
+        let TypedRuntimeCommand::Staking {
+            operation: expected,
+        } = deposit_command()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            serde_json::to_value(original).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert!(!fixture.socket().exists());
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            request_before
+        );
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+        let names_after: Vec<_> = fs::read_dir(&client.state)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names_after, names_before);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_deposit_history_refusal_validation_refuses_uncertainty_extra_payloads_and_mutations()
+    {
+        use serde_json::json;
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let retained = client.retain(deposit_command()).unwrap();
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        let good = serde_json::to_value(deposit_refusal_receipt(&retained)).unwrap();
+        new_file(&receipt_path, &serde_json::to_vec(&good).unwrap()).unwrap();
+        for (pointer, replacement) in [
+            ("/schema", json!("unsupported-receipt")),
+            ("/local_request_id", json!("00".repeat(16))),
+            ("/request_sha256_hex", json!("ff".repeat(32))),
+            ("/phase", json!("delivery_attempted_unknown")),
+            ("/response/schema", json!("unsupported-response")),
+            ("/response/status", json!("unknown")),
+            ("/response/status", json!("deferred")),
+            ("/response/status", json!("accepted")),
+            ("/response/status", json!("observed")),
+            ("/response/error_code", json!("RUNTIME_REFUSED")),
+            ("/response/error_code", json!(null)),
+            ("/response/command_id", json!("01".repeat(16))),
+            (
+                "/response/payload",
+                json!({"generation":1,"verified_height":2,"private_scan_height":2,
+                "pending_commands":0,"paused":false,"sync_phase":"cached","seed_only_guard":false,
+                "contradiction_guard":false,"requested_target_height":null,"untrusted_target_height":null}),
+            ),
+            (
+                "/response/received_spendability",
+                json!({"included":false,"owned_output_count":0,
+                "witness_verified_output_count":0,"verified_height":2,"private_scan_height":2}),
+            ),
+            ("/response/contact_payment", json!({"result":"dismissed"})),
+            ("/response/staking", json!({})),
+        ] {
+            let mut changed = good.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            fs::write(&receipt_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(
+                client
+                    .validate_original_staking_deposit_history_refusal(&retained)
+                    .is_err(),
+                "{pointer}"
+            );
+        }
+        fs::write(&receipt_path, serde_json::to_vec(&good).unwrap()).unwrap();
+        let wrong = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Status,
+            })
+            .unwrap();
+        assert!(matches!(
+            client.validate_original_staking_deposit_history_refusal(&wrong),
+            Err(ClientError::Invalid)
+        ));
+        let mut altered = client.load(retained.local_request_id()).unwrap();
+        altered.record.request_sha256_hex = "ff".repeat(32);
+        assert!(matches!(
+            client.validate_original_staking_deposit_history_refusal(&altered),
+            Err(ClientError::Context)
+        ));
+        let request_path = client.request_file(&retained).unwrap();
+        let before = fs::read(&request_path).unwrap();
+        let mut changed: RequestRecord = serde_json::from_slice(&before).unwrap();
+        let TypedRuntimeCommand::Staking {
+            operation:
+                crate::dpos_owner::Command::Deposit {
+                    principal_atoms, ..
+                },
+        } = &mut changed.request.command
+        else {
+            unreachable!()
+        };
+        *principal_atoms += 1;
+        fs::write(&request_path, encode(&changed).unwrap()).unwrap();
+        assert!(
+            client
+                .validate_original_staking_deposit_history_refusal(&retained)
+                .is_err()
+        );
+        changed.request_sha256_hex = hash(&encode(&changed.request).unwrap());
+        fs::write(&request_path, encode(&changed).unwrap()).unwrap();
+        assert!(
+            client
+                .validate_original_staking_deposit_history_refusal(&retained)
+                .is_err()
+        );
+        fs::write(&request_path, &before).unwrap();
+        assert!(
+            client
+                .validate_original_staking_deposit_history_refusal(&retained)
+                .is_ok()
+        );
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]

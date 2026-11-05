@@ -58,6 +58,16 @@ confirmation. It repeats no proof or submission and preserves the first receipt.
 Generic original-operation queries remain read-only. Completed results can be
 reused only after their original request bytes match.
 
+The S06 native adapter can explicitly continue a Deposit whose original receipt
+is an observed `HISTORY_NOT_READY` refusal. It first completes the normal selected
+owner, graph, source and lock audit. A retained plan is reused; an explicit absence
+response must bind the original owner, context and exact approved terms before
+one child request can be retained. Its durable link includes the original request
+and receipt hashes and precedes dispatch. Reopen observes that same child after
+any uncertain delivery. Unknown original outcomes, guarded state and missing
+history never authorize another preparation. Payload-free preparation stage tags
+identify a failed witness, funding, advice, reservation or refresh boundary.
+
 ## Earlier exit-family implementation and evidence
 
 S06-P1/P2/P3/P4 join the existing owner, claim, accountant, scheduler and encrypted

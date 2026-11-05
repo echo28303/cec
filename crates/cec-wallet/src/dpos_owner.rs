@@ -227,6 +227,91 @@ fn deposit_terms_match(
         && statement.outputs[0].1.role == role.native()
 }
 
+/// Select only an existing durable source. Decoding and duplicate failures are
+/// errors; neither one is evidence that preparation never committed.
+fn retained_deposit_for_source(plans: Vec<PlanData>, source: Id) -> Result<Option<PlanData>> {
+    let mut selected = None;
+    for plan in plans {
+        let statement = plan.public()?;
+        if statement.action == Action::Deposit && statement.entitlement == source {
+            if selected.replace(plan).is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+    }
+    Ok(selected)
+}
+
+/// A response shape only. The caller must first complete dpos_gate's selected
+/// owner/plan/source/lock audit and refuse any live public or private source.
+fn absent_deposit_lookup(
+    command: Command,
+    owner: FieldBytes,
+    binding: Id,
+    nam_context: Id,
+    policy: Id,
+) -> Result<Value> {
+    if !command.valid() {
+        return Err(WalletError::Request);
+    }
+    let Command::LookupDeposit {
+        fee,
+        pool,
+        role,
+        principal_atoms,
+        source,
+    } = command
+    else {
+        return Err(WalletError::Request);
+    };
+    Ok(
+        json!({"schema":"cec-dpos-retained-deposit-v1","audited":true,"retained":false,
+        "owner":hex::encode(owner.bytes()),"binding":hex::encode(binding),
+        "profile":hex::encode(dpos::Artifacts::profile()),"nam_context":hex::encode(nam_context),
+        "policy":hex::encode(policy),"source":source,"pool":pool,"role":role,
+        "principal_atoms":principal_atoms,"fee":fee}),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum PrepareStage {
+    Witness,
+    Funding,
+    Advice,
+    Reserve,
+    Refresh,
+}
+impl PrepareStage {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Witness => "witness",
+            Self::Funding => "funding",
+            Self::Advice => "advice",
+            Self::Reserve => "reserve",
+            Self::Refresh => "refresh",
+        }
+    }
+}
+// Both error enums have payload-free variants. Keep identifiers, amounts,
+// paths, witnesses and private context out of these narrowly enabled tags.
+fn s06_prepare_stage<T>(active: bool, stage: PrepareStage, result: Result<T>) -> Result<T> {
+    if active && let Err(error) = &result {
+        eprintln!("S06_OWNER_PREPARE stage={} error={error:?}", stage.tag());
+    }
+    result
+}
+fn s06_prepare_checked<T>(active: bool, stage: PrepareStage, result: dpos::Result<T>) -> Result<T> {
+    result.map_err(|error| {
+        if active {
+            eprintln!(
+                "S06_OWNER_PREPARE stage={} dpos_error={error:?}",
+                stage.tag()
+            );
+        }
+        WalletError::History
+    })
+}
+
 /// Borrow the sole owner's authenticated state; this never opens or copies a wallet.
 pub(crate) struct DposOwnerContext<'a> {
     pub(crate) wallet: &'a mut crate::wallet_v2::WalletV2,
@@ -903,25 +988,37 @@ impl DposOwnerContext<'_> {
         }
         // dpos_command_inner already checked original admission, current writer,
         // protected selection and the complete private plan/source/lock audit.
-        let mut selected = None;
-        for plan in self.wallet.store.dpos_plans()? {
-            let statement = plan.public()?;
-            if statement.action == Action::Deposit && statement.entitlement == source {
-                if selected.replace(plan).is_some() {
-                    return Err(WalletError::RecoveryGuarded);
-                }
-            }
-        }
-        let plan = selected.ok_or(WalletError::RecoveryGuarded)?;
-        // Reconstruct only the retained witness/openings; no randomness, debit
-        // selection, reservation, advice, proof or submission is performed here.
-        let witness = plan.witness(self.wallet.nam_secret()?)?;
-        let statement = &witness.statement;
+        let selected = retained_deposit_for_source(self.wallet.store.dpos_plans()?, source)?;
         let state = self
             .view
             .staking()
             .map_err(|_| WalletError::History)?
             .ok_or(WalletError::Network)?;
+        let Some(plan) = selected else {
+            if self.wallet.store.dpos_source_locked(&source)?
+                || state.source_consumed(source)
+                || state.entry_record(source).is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return absent_deposit_lookup(
+                Command::LookupDeposit {
+                    fee,
+                    pool: hex::encode(pool),
+                    role,
+                    principal_atoms,
+                    source: hex::encode(source),
+                },
+                self.wallet.nam_owner()?,
+                state.binding(),
+                self.view.network_descriptor().nam_context().identity(),
+                self.view.network_descriptor().nam_context().policy,
+            );
+        };
+        // Reconstruct only the retained witness/openings; no randomness, debit
+        // selection, reservation, advice, proof or submission is performed here.
+        let witness = plan.witness(self.wallet.nam_secret()?)?;
+        let statement = &witness.statement;
         if statement.binding != state.binding()
             || statement.profile != dpos::Artifacts::profile()
             || statement.nam_context != self.view.network_descriptor().nam_context().identity()
@@ -1024,12 +1121,15 @@ impl DposOwnerContext<'_> {
                 c.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
             });
         let s06 = self.genesis.ledger().descriptor().dpos_s06_local();
-        let state = self
-            .view
-            .staking()
-            .map_err(|_| WalletError::History)?
-            .ok_or(WalletError::Network)?;
-        let secret = self.wallet.nam_secret()?;
+        let state = s06_prepare_stage(
+            s06,
+            PrepareStage::Witness,
+            self.view
+                .staking()
+                .map_err(|_| WalletError::History)
+                .and_then(|s| s.ok_or(WalletError::Network)),
+        )?;
+        let secret = s06_prepare_stage(s06, PrepareStage::Witness, self.wallet.nam_secret())?;
         let context = self.view.network_descriptor().nam_context().identity();
         let fee = match &command {
             Command::Deposit { fee, .. }
@@ -1073,20 +1173,32 @@ impl DposOwnerContext<'_> {
             } => {
                 let pool = id(&pool)?;
                 let source = id(&source)?;
-                let principal = checked(Units::new(
-                    principal_atoms
-                        .checked_mul(dpos::Q)
-                        .ok_or(WalletError::Arithmetic)?,
-                ))?;
-                checked(Witness::deposit(
-                    state.binding(),
-                    state.checkpoint(),
-                    source,
-                    secret.field(),
-                    checked(state.pending_entry_metadata(pool, role.native(), principal, source))?,
-                    context,
-                    FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
-                ))?
+                let principal = s06_prepare_checked(
+                    s06,
+                    PrepareStage::Funding,
+                    Units::new(
+                        principal_atoms
+                            .checked_mul(dpos::Q)
+                            .ok_or(WalletError::Arithmetic)?,
+                    ),
+                )?;
+                s06_prepare_checked(
+                    s06,
+                    PrepareStage::Witness,
+                    Witness::deposit(
+                        state.binding(),
+                        state.checkpoint(),
+                        source,
+                        secret.field(),
+                        s06_prepare_checked(
+                            s06,
+                            PrepareStage::Witness,
+                            state.pending_entry_metadata(pool, role.native(), principal, source),
+                        )?,
+                        context,
+                        FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
+                    ),
+                )?
             }
             Command::Move {
                 claim,
@@ -1291,52 +1403,85 @@ impl DposOwnerContext<'_> {
             .map(|selection| -> Result<ReserveDisplay> {
                 Ok(ReserveDisplay {
                     height: self.view.height(),
-                    units: checked(state.diagnostics_for(selection.pool))?
-                        .commission_reserve
-                        .get(),
+                    units: s06_prepare_checked(
+                        s06,
+                        PrepareStage::Witness,
+                        state.diagnostics_for(selection.pool),
+                    )?
+                    .commission_reserve
+                    .get(),
                     nonbinding: true,
                 })
             })
             .transpose()?;
-        let mut plan = PlanData::from_witness(&witness, self.view.root())?;
-        let principal = checked(witness.statement.principal_atoms())?;
-        if fee > 0 || principal > 0 {
-            let request = crate::NamPaymentRequest {
-                network: self.view.context().network,
-                legs: vec![],
-                fee,
-            };
-            let (intent, _inputs, changes) = if principal > 0 {
-                self.wallet
-                    .pndr_select_nam_stake(self.view, plan.id, &request, principal)?
-            } else {
-                self.wallet
-                    .pndr_select_nam_debit(self.view, plan.id, &request, None)?
-            };
-            if changes.len() > 1 || changes.iter().any(|(asset, _)| *asset != note::NATIVE) {
-                return Err(WalletError::Note);
-            }
-            let change = changes
-                .first()
-                .map(|(_, amount)| {
-                    Opening::new(note::NATIVE, *amount, self.wallet.nam_owner()?)
-                        .map_err(|_| WalletError::Note)
-                })
-                .transpose()?;
-            plan = plan.with_funding(fee, &intent, change.as_ref())?;
-        }
-        let bound = plan.resource_bound(self.view.network_descriptor())?;
-        let estimate = crate::fee_estimator::estimate_current_for_usage(
-            self.view,
-            &self.genesis,
-            bound,
-            vec![],
-            crate::fee_estimator::MAX_AGE_SECONDS,
-            true,
-            cec_abci::pndr_transport::current_request_deadline(),
+        let mut plan = s06_prepare_stage(
+            s06,
+            PrepareStage::Funding,
+            PlanData::from_witness(&witness, self.view.root()),
         )?;
-        self.wallet.store.dpos_reserve(&plan)?;
-        self.wallet.refresh_view(self.view)?;
+        let principal = s06_prepare_checked(
+            s06,
+            PrepareStage::Funding,
+            witness.statement.principal_atoms(),
+        )?;
+        if fee > 0 || principal > 0 {
+            plan = s06_prepare_stage(
+                s06,
+                PrepareStage::Funding,
+                (|| {
+                    let request = crate::NamPaymentRequest {
+                        network: self.view.context().network,
+                        legs: vec![],
+                        fee,
+                    };
+                    let (intent, _inputs, changes) = if principal > 0 {
+                        self.wallet
+                            .pndr_select_nam_stake(self.view, plan.id, &request, principal)?
+                    } else {
+                        self.wallet
+                            .pndr_select_nam_debit(self.view, plan.id, &request, None)?
+                    };
+                    if changes.len() > 1 || changes.iter().any(|(asset, _)| *asset != note::NATIVE)
+                    {
+                        return Err(WalletError::Note);
+                    }
+                    let change = changes
+                        .first()
+                        .map(|(_, amount)| {
+                            Opening::new(note::NATIVE, *amount, self.wallet.nam_owner()?)
+                                .map_err(|_| WalletError::Note)
+                        })
+                        .transpose()?;
+                    plan.with_funding(fee, &intent, change.as_ref())
+                })(),
+            )?;
+        }
+        let estimate = s06_prepare_stage(
+            s06,
+            PrepareStage::Advice,
+            (|| {
+                let bound = plan.resource_bound(self.view.network_descriptor())?;
+                crate::fee_estimator::estimate_current_for_usage(
+                    self.view,
+                    &self.genesis,
+                    bound,
+                    vec![],
+                    crate::fee_estimator::MAX_AGE_SECONDS,
+                    true,
+                    cec_abci::pndr_transport::current_request_deadline(),
+                )
+            })(),
+        )?;
+        s06_prepare_stage(
+            s06,
+            PrepareStage::Reserve,
+            self.wallet.store.dpos_reserve(&plan),
+        )?;
+        s06_prepare_stage(
+            s06,
+            PrepareStage::Refresh,
+            self.wallet.refresh_view(self.view),
+        )?;
         let mut summary = summary(
             &plan,
             self.view.network_descriptor().nam_context().policy,
@@ -1910,6 +2055,33 @@ mod s06_command_tests {
             ));
         }
         assert_eq!(statement.encode().unwrap(), before);
+        let plan = PlanData::from_witness(&witness, root).unwrap();
+        let plan_before = serde_json::to_vec(&plan).unwrap();
+        assert!(
+            retained_deposit_for_source(vec![], source)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            retained_deposit_for_source(vec![plan.clone()], [5; 32])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            retained_deposit_for_source(vec![plan.clone()], source)
+                .unwrap()
+                .unwrap()
+                .id,
+            plan.id
+        );
+        assert!(matches!(
+            retained_deposit_for_source(vec![plan.clone(), plan.clone()], source),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        let mut malformed = plan.clone();
+        malformed.statement = "invalid".into();
+        assert!(retained_deposit_for_source(vec![malformed], source).is_err());
+        assert_eq!(serde_json::to_vec(&plan).unwrap(), plan_before);
         let request = Command::LookupDeposit {
             fee: 7,
             pool: hex::encode([1; 32]),
@@ -1922,6 +2094,78 @@ mod s06_command_tests {
             serde_json::from_value::<Command>(serde_json::to_value(&request).unwrap()).unwrap(),
             Command::LookupDeposit { .. }
         ));
+    }
+    #[test]
+    fn audited_absent_deposit_dto_echoes_exact_scope_without_preparing() {
+        let request = Command::LookupDeposit {
+            fee: 7,
+            pool: hex::encode([1; 32]),
+            role: DepositRole::Delegation,
+            principal_atoms: 6,
+            source: hex::encode([6; 32]),
+        };
+        let before = serde_json::to_vec(&request).unwrap();
+        let mut owner = [0; 32];
+        owner[0] = 9;
+        let owner = FieldBytes::new(owner).unwrap();
+        let absent =
+            absent_deposit_lookup(request.clone(), owner, [2; 32], [3; 32], [4; 32]).unwrap();
+        assert_eq!(
+            absent,
+            json!({"schema":"cec-dpos-retained-deposit-v1","audited":true,"retained":false,
+            "owner":hex::encode(owner.bytes()),"binding":hex::encode([2;32]),
+            "profile":hex::encode(dpos::Artifacts::profile()),"nam_context":hex::encode([3;32]),
+            "policy":hex::encode([4;32]),"source":hex::encode([6;32]),"pool":hex::encode([1;32]),
+            "role":"delegation","principal_atoms":6,"fee":7})
+        );
+        for key in ["plan", "outputs", "funding_inputs", "estimate"] {
+            assert!(absent.get(key).is_none());
+        }
+        assert_eq!(serde_json::to_vec(&request).unwrap(), before);
+        assert!(absent_deposit_lookup(Command::Status, owner, [2; 32], [3; 32], [4; 32]).is_err());
+        let invalid = Command::LookupDeposit {
+            fee: 7,
+            pool: hex::encode([1; 32]),
+            role: DepositRole::Delegation,
+            principal_atoms: 0,
+            source: hex::encode([6; 32]),
+        };
+        assert!(absent_deposit_lookup(invalid, owner, [2; 32], [3; 32], [4; 32]).is_err());
+    }
+    #[test]
+    fn preparation_stage_tags_preserve_original_error_mapping() {
+        assert!(matches!(
+            s06_prepare_checked::<()>(false, PrepareStage::Witness, Err(dpos::Reject::Context)),
+            Err(WalletError::History)
+        ));
+        assert!(matches!(
+            s06_prepare_stage::<()>(false, PrepareStage::Funding, Err(WalletError::Note)),
+            Err(WalletError::Note)
+        ));
+        assert!(matches!(
+            s06_prepare_stage::<()>(false, PrepareStage::Advice, Err(WalletError::History)),
+            Err(WalletError::History)
+        ));
+        assert!(matches!(
+            s06_prepare_stage::<()>(
+                false,
+                PrepareStage::Reserve,
+                Err(WalletError::PersistenceUncertain)
+            ),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        assert!(matches!(
+            s06_prepare_stage::<()>(
+                false,
+                PrepareStage::Refresh,
+                Err(WalletError::RecoveryGuarded)
+            ),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert_eq!(
+            s06_prepare_stage(false, PrepareStage::Witness, Ok(7)).unwrap(),
+            7
+        );
     }
     #[test]
     fn entry_command_binds_principal_role_pool_and_stable_source() {
