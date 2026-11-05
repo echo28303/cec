@@ -99,56 +99,69 @@ impl Run {
                     !actor.is_finished() && Instant::now() < deadline,
                     "S06_RETAINED_COMMAND_PARENT",
                 )?;
-                // A configured history_target is advisory until this owner
-                // verifies and publishes the actual native suffix. Inspect its
-                // current cursor first so an already newer owner never rewinds.
-                let mut observed = ck(client.status(), "S06_OWNER_VIEW")?;
-                while matches!(observed.status, ResponseStatus::Unknown) {
-                    need(
-                        !actor.is_finished() && Instant::now() < deadline,
-                        "S06_HISTORY_PARENT",
-                    )?;
-                    observed = ck(client.status(), "S06_OWNER_VIEW")?;
-                }
-                need(
-                    Instant::now() < deadline
-                        && matches!(observed.status, ResponseStatus::Observed),
-                    "S06_OWNER_VIEW_REQUIRED",
-                )?;
-                let verified = observed
-                    .payload
-                    .as_ref()
-                    .ok_or("S06_OWNER_VIEW_REQUIRED")?
-                    .verified_height;
-                if verified < target {
-                    let sync = ck(
-                        client.retain(TypedRuntimeCommand::Staking {
-                            operation: Staking::Sync { height: target },
-                        }),
-                        "S06_SYNC_RETAIN",
-                    )?;
-                    let mut synced = ck(client.deliver_once(&sync), "S06_SYNC_ONCE")?;
-                    while matches!(synced.status, ResponseStatus::Unknown) {
+                let was_retained = retained_path.exists();
+                let needs_sync = match &request.operation {
+                    Staking::Confirm { .. } => true,
+                    Staking::Status
+                    | Staking::LookupDeposit { .. }
+                    | Staking::Prove { .. }
+                    | Staking::Check { .. }
+                    | Staking::Submit { .. }
+                    | Staking::Sync { .. } => false,
+                    _ => !was_retained,
+                };
+                // Fresh preparation and Confirm consume newer native state.
+                // Retained queries/proofs/candidates use their selected verified
+                // view; their existing protection and node-admission checks remain.
+                // Explicit Sync owns its requested target without another Sync.
+                if needs_sync {
+                    let mut observed = ck(client.status(), "S06_OWNER_VIEW")?;
+                    while matches!(observed.status, ResponseStatus::Unknown) {
                         need(
                             !actor.is_finished() && Instant::now() < deadline,
                             "S06_HISTORY_PARENT",
                         )?;
-                        // Observe this one synchronization; never queue another
-                        // Sync or financial request because a reply was lost.
-                        synced = ck(client.query_original(&sync), "S06_SYNC_QUERY_ORIGINAL")?;
+                        observed = ck(client.status(), "S06_OWNER_VIEW")?;
                     }
                     need(
                         Instant::now() < deadline
-                            && matches!(synced.status, ResponseStatus::Observed)
-                            && synced
-                                .staking
-                                .as_ref()
-                                .and_then(|s| s["height"].as_u64())
-                                .is_some_and(|height| height >= target),
-                        "S06_AUTHENTICATED_OWNER_HISTORY_REQUIRED",
+                            && matches!(observed.status, ResponseStatus::Observed),
+                        "S06_OWNER_VIEW_REQUIRED",
                     )?;
+                    let verified = observed
+                        .payload
+                        .as_ref()
+                        .ok_or("S06_OWNER_VIEW_REQUIRED")?
+                        .verified_height;
+                    if verified < target {
+                        let sync = ck(
+                            client.retain(TypedRuntimeCommand::Staking {
+                                operation: Staking::Sync { height: target },
+                            }),
+                            "S06_SYNC_RETAIN",
+                        )?;
+                        let mut synced = ck(client.deliver_once(&sync), "S06_SYNC_ONCE")?;
+                        while matches!(synced.status, ResponseStatus::Unknown) {
+                            need(
+                                !actor.is_finished() && Instant::now() < deadline,
+                                "S06_HISTORY_PARENT",
+                            )?;
+                            // Observe this one synchronization; never queue another
+                            // Sync or financial request because a reply was lost.
+                            synced = ck(client.query_original(&sync), "S06_SYNC_QUERY_ORIGINAL")?;
+                        }
+                        need(
+                            Instant::now() < deadline
+                                && matches!(synced.status, ResponseStatus::Observed)
+                                && synced
+                                    .staking
+                                    .as_ref()
+                                    .and_then(|s| s["height"].as_u64())
+                                    .is_some_and(|height| height >= target),
+                            "S06_AUTHENTICATED_OWNER_HISTORY_REQUIRED",
+                        )?;
+                    }
                 }
-                let was_retained = retained_path.exists();
                 let retained = if was_retained {
                     let local = String::from_utf8(read(&retained_path, 32)?)
                         .map_err(|_| "S06_RETAINED_ID")?;

@@ -45,8 +45,11 @@ recovered spending require their own executed evidence; source wiring alone
 does not establish them. Public/default admission remains disabled.
 
 An owner command uses authenticated local history, not merely its configured
-history target. The S06 adapter synchronizes that selected owner before an
-uncached command and never rewinds an already newer view. A lost Deposit reply
+history target. The S06 adapter synchronizes that selected owner before a fresh
+state-dependent preparation or Confirm and never rewinds an already newer view.
+Proof, Check, Submit and read-only queries reuse their exact selected plan/view;
+submission still checks current protected publication and current node admission.
+A lost Deposit reply
 is resolved by read-only lookup of its exact retained terms and plan; it cannot
 authorize another preparation. `RuntimeClient` has a separate explicit
 continuation for an already attempted Confirm. It binds the original plan,
