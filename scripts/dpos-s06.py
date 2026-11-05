@@ -1092,7 +1092,11 @@ class Journey(base.Journey):
             late_deposit = self.settle('bob-pending-topup',1,dict(op='deposit',fee=fee,pool=target_pool,role='delegation',principal_atoms=1,source='43'*32))
             preloss = self.snapshot('protected-original-exit-unrealized')
             need(len(preloss['exits']) == 1 and preloss['exits'][0]['effective_height'] == independent_exit['height'],'S06_PRELOSS_ACCEPTED_IMMUTABLE_INACTIVE_EXIT')
-            need(next(e for e in preloss['entries'] if e['source'] == '43'*32)['result'] is None,'S06_SOURCE_FUNDED_PRINCIPAL_STILL_PENDING_AT_LOSS')
+            late_entry = next(e for e in preloss['entries'] if e['source'] == '43'*32)
+            need(late_entry['accepted_height'] == late_deposit['height']
+                 and late_entry['pool'] == target_pool and late_entry['principal'] == 4096
+                 and late_entry['realized_height'] is None,
+                 'S06_ORIGINAL_UNREALIZED_FUNDED_ENTRY_AT_LOSS')
             self.restore()
             recovered_move = self.snapshot('recovered-unrealized-move')
             need(len(removed['moves']) == len(recovered_move['moves']) == 1 and removed['moves'][0] == recovered_move['moves'][0],
