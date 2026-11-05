@@ -340,20 +340,10 @@ impl PlanData {
             proof,
             signature: None,
         };
-        let local =
-            cec_nam::fees::candidate_resources(&candidate).map_err(|_| WalletError::Artifact)?;
-        let full = cec_ledger::fee_market::conservative_transfer_resources(descriptor)
-            .map_err(|_| WalletError::Limit)?;
-        // The common maximum already covers the full MAX_CANDIDATE proof and
-        // both full current quorum certificates. Treating its native-framed
-        // byte ceiling as an entry ceiling adds at most one conservative frame.
-        cec_ledger::fee_market::enclose_resources(
-            &[(local, candidate.body.outputs.len() as u64)],
-            usize::try_from(full.public_bytes).map_err(|_| WalletError::Limit)?,
-            full.auth_signatures,
-            6,
-        )
-        .map_err(|_| WalletError::Limit)
+        // Bound this exact claim body with the maintained full proof ceiling
+        // and quorum framing; a transfer's smaller body is not a claim bound.
+        cec_ledger::fee_market::conservative_enclosed_candidate_resources(descriptor, &candidate)
+            .map_err(|_| WalletError::Limit)
     }
     pub(crate) fn public(&self) -> Result<Statement> {
         Statement::decode(&decode_bytes(

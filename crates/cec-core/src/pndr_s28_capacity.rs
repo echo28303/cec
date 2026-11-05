@@ -356,8 +356,12 @@ mod native_identity_tests {
     #[test]
     fn s06_identity_and_prospective_clock_are_distinct() {
         assert_eq!(
-            hex::encode(DposS06Local::identity()),
-            "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"
+            DposS06Local::identity(),
+            [
+                0x3e, 0x0a, 0xa0, 0x3c, 0x3f, 0xd7, 0x6b, 0x91, 0xfe, 0x97, 0xa1, 0x44, 0x40, 0x20,
+                0x10, 0xcc, 0x49, 0x3f, 0xe0, 0xa4, 0x40, 0x2d, 0x93, 0x37, 0x0c, 0x19, 0xfb, 0xd8,
+                0x6a, 0xf7, 0x62, 0x17,
+            ]
         );
         assert_ne!(DposS06Local::identity(), NamS12Local::identity());
         assert_ne!(DposS06Local::identity(), DposP11Local::identity());

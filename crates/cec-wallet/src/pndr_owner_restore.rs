@@ -1068,11 +1068,16 @@ fn save_stale_writer_request_at(path: &Path, endpoint: &Path, schema: &str) -> R
     for domain in 0..2 {
         let cap = read(&selected.join(format!("writer-{domain}")), 370)?;
         p10_writer_header(&cap, &pair, domain, publication.statement())?;
-        requests.push(cec_api::encode(&p10_prepare_request(
-            &cap,
-            &publication,
-            domain,
-        )?));
+        let request = p10_prepare_request(&cap, &publication, domain)?;
+        if schema == DPOS_S06_STALE_WRITER_SCHEMA && domain == 0 {
+            // Match the exact saved capability and service later challenged
+            // after FENCE. Unsupported-op parser denial is not a positive.
+            restore_stage(
+                "S06_CURRENT_WRITER_POSITIVE_CONTROL",
+                s06_current_writer_positive_control(endpoint, &request, &publication),
+            )?;
+        }
+        requests.push(cec_api::encode(&request));
     }
     let artifact = P10StaleWriterRequest {
         schema: schema.into(),
@@ -1148,263 +1153,507 @@ pub(crate) fn nam_save_stale_writer_request(path: &Path, history_trust: &Path) -
 /// Challenge only the original service that survives the authenticated provider
 /// selection. Dispatch ends after the fixed header, before any publication body.
 pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
-    let root = nam_stale_writer_path(path)?;
+    let root = restore_stage("STALE_WRITER_PATH", nam_stale_writer_path(path))?;
     let s12 = cec_core::pndr_nam_s12_binding::is_fixture_root(root);
     let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
     let original_pair = s12 || s06;
-    let restored = if s06 {
-        cec_core::pndr_dpos_s06_binding::restored_owner_root(root).ok_or(WalletError::Network)?
-    } else if s12 {
-        cec_core::pndr_nam_s12_binding::restored_owner_root(root).ok_or(WalletError::Network)?
-    } else {
-        PathBuf::from(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT)
-    };
-    if read(&restored.join("restore-complete"), 64)?.as_slice() != b"CEC-S26-RESTORED-REOPENED\n" {
-        return Err(WalletError::RecoveryGuarded);
-    }
-    match fs::symlink_metadata(
-        restored
-            .join("restored/keyring")
-            .join(crate::pndr_owner_runtime::RESTORE_INCOMPLETE_MARKER),
-    ) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        _ => return Err(WalletError::RecoveryGuarded),
-    }
+    let restored = restore_stage(
+        "STALE_WRITER_PROFILE",
+        (|| {
+            Ok(if s06 {
+                cec_core::pndr_dpos_s06_binding::restored_owner_root(root)
+                    .ok_or(WalletError::Network)?
+            } else if s12 {
+                cec_core::pndr_nam_s12_binding::restored_owner_root(root)
+                    .ok_or(WalletError::Network)?
+            } else {
+                PathBuf::from(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT)
+            })
+        })(),
+    )?;
+    restore_stage(
+        "STALE_WRITER_RESTORE_GUARD",
+        (|| {
+            if read(&restored.join("restore-complete"), 64)?.as_slice()
+                != b"CEC-S26-RESTORED-REOPENED\n"
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            match fs::symlink_metadata(
+                restored
+                    .join("restored/keyring")
+                    .join(crate::pndr_owner_runtime::RESTORE_INCOMPLETE_MARKER),
+            ) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err(WalletError::RecoveryGuarded),
+            }
+            Ok(())
+        })(),
+    )?;
     let inputs = restored.join("original-inputs");
-    let original: [u8; 160] = read(&inputs.join("original"), 160)?
-        .as_slice()
-        .try_into()
-        .map_err(|_| WalletError::Artifact)?;
-    let raw_history = read(&inputs.join("history-trust"), MAX_HISTORY_SOURCE_BYTES)?;
-    let source_binding = if s06 {
-        DposS06HistorySourceV1::decode(&raw_history, &original)?.binding
-    } else if s12 {
-        NamS12HistorySourceV1::decode(&raw_history, &original)?.binding
-    } else {
-        NamHistorySourceV1::decode(&raw_history, &original)?.binding
-    };
-    let enrollment = read(&inputs.join("enrollment"), 16384)?;
-    let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+    let original: [u8; 160] = restore_stage(
+        "STALE_WRITER_ORIGINAL",
+        (|| {
+            read(&inputs.join("original"), 160)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| WalletError::Artifact)
+        })(),
+    )?;
+    let raw_history = restore_stage(
+        "STALE_WRITER_HISTORY_READ",
+        read(&inputs.join("history-trust"), MAX_HISTORY_SOURCE_BYTES),
+    )?;
+    let source_binding = restore_stage(
+        "STALE_WRITER_HISTORY_BINDING",
+        (|| {
+            Ok(if s06 {
+                DposS06HistorySourceV1::decode(&raw_history, &original)?.binding
+            } else if s12 {
+                NamS12HistorySourceV1::decode(&raw_history, &original)?.binding
+            } else {
+                NamHistorySourceV1::decode(&raw_history, &original)?.binding
+            })
+        })(),
+    )?;
+    let enrollment = restore_stage(
+        "STALE_WRITER_ENROLLMENT_READ",
+        read(&inputs.join("enrollment"), 16384),
+    )?;
+    let (pair, _, _) = restore_stage(
+        "STALE_WRITER_ENROLLMENT",
+        guarded(protection::enrollment_context(&enrollment)),
+    )?;
     let expected_capacity = if original_pair {
         cec_core::pndr_publication::Capacity::DposI5LocalV1
     } else {
         cec_core::pndr_publication::Capacity::S28LocalV1
     };
-    if pair.capacity != expected_capacity || pair.original != original {
-        return Err(WalletError::Network);
-    }
+    restore_stage(
+        "STALE_WRITER_ORIGINAL_PAIR",
+        if pair.capacity != expected_capacity || pair.original != original {
+            Err(WalletError::Network)
+        } else {
+            Ok(())
+        },
+    )?;
     let coordinator = if original_pair {
         root.join("q/c.sock")
     } else {
         root.join("recovery/q/c.sock")
     };
-    let selected = if original_pair {
-        None
-    } else {
-        let bootstrap = inputs.join("replacement-bootstrap");
-        crate::pndr_owner_replacement::check_original(
-            &read(&bootstrap, crate::pndr_owner_replacement::MAX_BOOTSTRAP)?,
-            &pair,
-            0,
-        )?;
-        let selected = crate::pndr_owner_replacement::selection(
-            &bootstrap,
-            &coordinator,
-            &root.join("clock"),
-        )?;
-        if selected.anchor.arrangement_generation() != 1 || selected.anchor.original() != &original
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        Some(selected)
-    };
+    let selected = restore_stage(
+        "STALE_WRITER_ARRANGEMENT",
+        (|| {
+            Ok(if original_pair {
+                None
+            } else {
+                let bootstrap = inputs.join("replacement-bootstrap");
+                crate::pndr_owner_replacement::check_original(
+                    &read(&bootstrap, crate::pndr_owner_replacement::MAX_BOOTSTRAP)?,
+                    &pair,
+                    0,
+                )?;
+                let selected = crate::pndr_owner_replacement::selection(
+                    &bootstrap,
+                    &coordinator,
+                    &root.join("clock"),
+                )?;
+                if selected.anchor.arrangement_generation() != 1
+                    || selected.anchor.original() != &original
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                Some(selected)
+            })
+        })(),
+    )?;
     let current_pair = selected
         .as_ref()
         .map(|s| s.anchor.pair().clone())
         .unwrap_or_else(|| pair.clone());
-    let discovered = if original_pair {
-        discover(&coordinator, &current_pair)?
-    } else {
-        decode_discovery(
-            &guarded(protection::coordinator_request_for_capacity(
-                &coordinator,
-                44,
-                &[],
-                pair.capacity,
-            ))?,
-            &current_pair,
-        )?
-    };
-    let fence = committed(
-        &read(&restored.join("same-pair-fence"), pair.capacity.max_body())?,
-        &current_pair,
+    let discovered = restore_stage(
+        "STALE_WRITER_DISCOVERY",
+        (|| {
+            Ok(if original_pair {
+                discover(&coordinator, &current_pair)?
+            } else {
+                decode_discovery(
+                    &guarded(protection::coordinator_request_for_capacity(
+                        &coordinator,
+                        44,
+                        &[],
+                        pair.capacity,
+                    ))?,
+                    &current_pair,
+                )?
+            })
+        })(),
     )?;
-    let writer = read(&restored.join("writer-context"), 40)?;
-    let generation = u64::from_be_bytes(
-        writer
-            .get(..8)
-            .ok_or(WalletError::Artifact)?
-            .try_into()
-            .map_err(|_| WalletError::Artifact)?,
-    );
-    let session: [u8; 32] = writer
-        .get(8..)
-        .ok_or(WalletError::Artifact)?
-        .try_into()
-        .map_err(|_| WalletError::Artifact)?;
-    check_nam_fenced_resume(
-        &current_pair,
-        &discovered.current,
-        &fence,
-        &discovered.history,
-        generation,
-        session,
+    let fence = restore_stage(
+        "STALE_WRITER_FENCE",
+        (|| {
+            committed(
+                &read(&restored.join("same-pair-fence"), pair.capacity.max_body())?,
+                &current_pair,
+            )
+        })(),
+    )?;
+    let (generation, session) = restore_stage(
+        "STALE_WRITER_WRITER_CONTEXT",
+        (|| {
+            let writer = read(&restored.join("writer-context"), 40)?;
+            let generation = u64::from_be_bytes(
+                writer
+                    .get(..8)
+                    .ok_or(WalletError::Artifact)?
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?,
+            );
+            let session: [u8; 32] = writer
+                .get(8..)
+                .ok_or(WalletError::Artifact)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            Ok((generation, session))
+        })(),
+    )?;
+    restore_stage(
+        "STALE_WRITER_FENCED_CURRENT",
+        check_nam_fenced_resume(
+            &current_pair,
+            &discovered.current,
+            &fence,
+            &discovered.history,
+            generation,
+            session,
+        ),
     )?;
     // Current journal certificates do not replace a fresh independently
     // authenticated two-provider challenge at this observation boundary.
-    let binding = if s06 {
-        cec_core::pndr_dpos_s06_binding::verify(&source_binding)
-    } else if s12 {
-        cec_core::pndr_nam_s12_binding::verify(&source_binding)
-    } else {
-        cec_core::pndr_nam_binding::verify(&source_binding)
-    }
-    .map_err(|_| WalletError::Network)?;
+    let binding = restore_stage(
+        "STALE_WRITER_ROLE_BINDING",
+        (if s06 {
+            cec_core::pndr_dpos_s06_binding::verify(&source_binding)
+        } else if s12 {
+            cec_core::pndr_nam_s12_binding::verify(&source_binding)
+        } else {
+            cec_core::pndr_nam_binding::verify(&source_binding)
+        })
+        .map_err(|_| WalletError::Network),
+    )?;
     let verifier = &binding.workers["verifier"];
     let mut entropy = [0u8; 32];
-    {
+    restore_stage("STALE_WRITER_CHALLENGE", {
         use rand_core::RngCore;
         rand_core::OsRng
             .try_fill_bytes(&mut entropy)
-            .map_err(|_| WalletError::Crypto)?;
-    }
-    let authority = publication_authority(
-        &coordinator,
-        if original_pair {
-            cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
-        } else {
-            cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
-        },
-        &WorkerPin {
-            path: verifier.path.clone(),
-            sha256: verifier.sha256,
-        },
-        current_pair.clone(),
-        &discovered.current,
-        &restored.join(format!("stale-writer-observer-{}", hex::encode(entropy))),
-        selected.map(|s| s.anchor),
+            .map_err(|_| WalletError::Crypto)
+    })?;
+    let authority = restore_stage(
+        "STALE_WRITER_AUTHORITY_SETUP",
+        publication_authority(
+            &coordinator,
+            if original_pair {
+                cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+            } else {
+                cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
+            },
+            &WorkerPin {
+                path: verifier.path.clone(),
+                sha256: verifier.sha256,
+            },
+            current_pair.clone(),
+            &discovered.current,
+            &restored.join(format!("stale-writer-observer-{}", hex::encode(entropy))),
+            selected.map(|s| s.anchor),
+        ),
     )?;
     restore_stage(
         "STALE_WRITER_CURRENT_BEFORE",
         guarded(authority.verify_existing(discovered.current.statement().native.head)),
     )?;
-    let bytes = read(path, 2 * 1024 * 1024)?;
-    let artifact: P10StaleWriterRequest =
-        serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
-    if artifact.schema
-        != if s06 {
-            DPOS_S06_STALE_WRITER_SCHEMA
-        } else {
-            NAM_STALE_WRITER_SCHEMA
-        }
-    {
-        return Err(WalletError::Artifact);
-    }
-    let publication = committed(
-        &cec_api::decode(&artifact.publication_b64, pair.capacity.max_body())
-            .map_err(|_| WalletError::Artifact)?,
-        &pair,
+    let (bytes, artifact) = restore_stage(
+        "STALE_WRITER_SAVED_ARTIFACT",
+        (|| {
+            let bytes = read(path, 2 * 1024 * 1024)?;
+            let artifact: P10StaleWriterRequest =
+                serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+            if artifact.schema
+                != if s06 {
+                    DPOS_S06_STALE_WRITER_SCHEMA
+                } else {
+                    NAM_STALE_WRITER_SCHEMA
+                }
+            {
+                return Err(WalletError::Artifact);
+            }
+            Ok((bytes, artifact))
+        })(),
+    )?;
+    let publication = restore_stage(
+        "STALE_WRITER_SAVED_PUBLICATION",
+        (|| {
+            committed(
+                &cec_api::decode(&artifact.publication_b64, pair.capacity.max_body())
+                    .map_err(|_| WalletError::Artifact)?,
+                &pair,
+            )
+        })(),
     )?;
     let old = publication.statement();
     let f = fence.statement();
-    let mut fenced_native = old.native.clone();
-    fenced_native.parent = fenced_native.head;
-    if old.kind != cec_core::pndr_publication::PUBLISH
-        || f.generation != old.generation
-        || f.session != old.session
-        || f.next_session != session
-        || f.native != fenced_native
-        || old.session == session
-    {
-        return Err(WalletError::RecoveryGuarded);
+    if s06 {
+        restore_stage(
+            "STALE_WRITER_ORIGINAL_ANCESTRY",
+            check_s06_stale_writer_ancestry(&pair, &publication, &fence, &discovered.history),
+        )?;
+    } else {
+        restore_stage(
+            "STALE_WRITER_LEGACY_FENCE",
+            (|| {
+                let mut fenced_native = old.native.clone();
+                fenced_native.parent = fenced_native.head;
+                if old.kind != cec_core::pndr_publication::PUBLISH
+                    || f.generation != old.generation
+                    || f.session != old.session
+                    || f.next_session != session
+                    || f.native != fenced_native
+                    || old.session == session
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                Ok(())
+            })(),
+        )?;
     }
-    let survivors = pair
-        .domains
-        .iter()
-        .enumerate()
-        .filter(|(_, old)| {
-            current_pair
+    let survivors = restore_stage(
+        "STALE_WRITER_SURVIVING_SERVICES",
+        (|| {
+            let survivors = pair
                 .domains
                 .iter()
-                .any(|new| new.service == old.service && new.key == old.key)
-        })
-        .map(|(i, _)| i)
-        .collect::<Vec<_>>();
-    if survivors.len() != if original_pair { 2 } else { 1 } {
-        return Err(WalletError::RecoveryGuarded);
-    }
+                .enumerate()
+                .filter(|(_, old)| {
+                    current_pair
+                        .domains
+                        .iter()
+                        .any(|new| new.service == old.service && new.key == old.key)
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            if survivors.len() != if original_pair { 2 } else { 1 } {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(survivors)
+        })(),
+    )?;
     let domain = survivors[0];
-    let request = cec_api::decode(
-        &artifact.requests_b64[domain],
-        pair.capacity.max_body() + 420,
-    )
-    .map_err(|_| WalletError::Artifact)?;
-    if request.len() < 420 {
-        return Err(WalletError::Artifact);
-    }
+    let request = restore_stage(
+        "STALE_WRITER_SAVED_REQUEST",
+        (|| {
+            let request = cec_api::decode(
+                &artifact.requests_b64[domain],
+                pair.capacity.max_body() + 420,
+            )
+            .map_err(|_| WalletError::Artifact)?;
+            if request.len() < 420 {
+                return Err(WalletError::Artifact);
+            }
+            Ok(request)
+        })(),
+    )?;
     let cap = &request[14..384];
-    p10_writer_header(cap, &pair, domain, old)?;
-    if request != p10_prepare_request(cap, &publication, domain)? {
-        return Err(WalletError::Artifact);
-    }
+    restore_stage(
+        "STALE_WRITER_SAVED_WRITER",
+        p10_writer_header(cap, &pair, domain, old),
+    )?;
+    restore_stage(
+        "STALE_WRITER_SAVED_PREPARE",
+        (|| {
+            if request != p10_prepare_request(cap, &publication, domain)? {
+                return Err(WalletError::Artifact);
+            }
+            Ok(())
+        })(),
+    )?;
     let socket = root.join("q").join(if domain == 0 {
         "sa/m.sock"
     } else {
         "sb/m.sock"
     });
-    safe(&socket)?;
-    let mut stream =
-        std::os::unix::net::UnixStream::connect(&socket).map_err(|_| WalletError::Io)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|_| WalletError::Io)?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(|_| WalletError::Io)?;
+    let mut stream = restore_stage(
+        "STALE_WRITER_PROVIDER_SOCKET",
+        (|| {
+            safe(&socket)?;
+            if s06 {
+                // Address the exact private endpoint through its pinned parent;
+                // S06's canonical logical pathname exceeds sockaddr_un.
+                cec_abci::pndr_transport::connect_owner_nonblocking(&socket)
+                    .map_err(|_| WalletError::Io)
+            } else {
+                std::os::unix::net::UnixStream::connect(&socket).map_err(|_| WalletError::Io)
+            }
+        })(),
+    )?;
+    restore_stage(
+        "STALE_WRITER_SOCKET_TIMEOUTS",
+        (|| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .map_err(|_| WalletError::Io)?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(30)))
+                .map_err(|_| WalletError::Io)?;
+            Ok(())
+        })(),
+    )?;
     let mut query = b"CEC-NAM-CURRENT-WRITER-AUTH-PROBE-v1\0".to_vec();
     query.extend(entropy);
-    query.extend(guarded(fence.statement().identity())?);
+    query.extend(restore_stage(
+        "STALE_WRITER_PROBE_CONTEXT",
+        guarded(fence.statement().identity()),
+    )?);
     query.extend(discovered.current.statement().native.head);
     query.extend(generation.to_be_bytes());
     query.extend(session);
     query.extend(Sha256::digest(cap));
     query.push(domain as u8);
-    let probe = nam_current_writer_auth_header(&request, Sha256::digest(query).into())?;
-    stream.write_all(&probe).map_err(|_| WalletError::Io)?;
-    stream
-        .shutdown(std::net::Shutdown::Write)
-        .map_err(|_| WalletError::Io)?;
+    let probe = restore_stage(
+        "STALE_WRITER_AUTH_HEADER",
+        nam_current_writer_auth_header(&request, Sha256::digest(query).into()),
+    )?;
+    restore_stage(
+        "STALE_WRITER_AUTH_HEADER_WRITE",
+        stream.write_all(&probe).map_err(|_| WalletError::Io),
+    )?;
+    restore_stage(
+        "STALE_WRITER_AUTH_HEADER_HALF_CLOSE",
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|_| WalletError::Io),
+    )?;
     let mut response = [0u8; 47];
-    stream
-        .read_exact(&mut response)
-        .map_err(|_| WalletError::RecoveryGuarded)?;
+    restore_stage(
+        "STALE_WRITER_AUTH_REPLY_READ",
+        stream
+            .read_exact(&mut response)
+            .map_err(|_| WalletError::RecoveryGuarded),
+    )?;
     restore_stage(
         "STALE_WRITER_AUTHORIZATION_DENIAL",
         p10_stale_writer_denial(&response),
     )?;
-    let mut trailing = [0u8; 1];
-    if stream
-        .read(&mut trailing)
-        .map_err(|_| WalletError::RecoveryGuarded)?
-        != 0
-    {
-        return Err(WalletError::RecoveryGuarded);
-    }
+    restore_stage(
+        "STALE_WRITER_AUTH_REPLY_END",
+        (|| {
+            let mut trailing = [0u8; 1];
+            if stream
+                .read(&mut trailing)
+                .map_err(|_| WalletError::RecoveryGuarded)?
+                != 0
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(())
+        })(),
+    )?;
     restore_stage(
         "STALE_WRITER_CURRENT_AFTER",
         guarded(authority.verify_existing(discovered.current.statement().native.head)),
     )?;
     Ok(Sha256::digest(bytes.as_slice()).into())
+}
+
+/// A saved S06 WRITER may predate later original-device publications. Prove
+/// its complete authenticated same-epoch ancestry up to the exact FENCE
+/// predecessor; only that predecessor must have the FENCE's same native head.
+/// The caller already verified each Committed certificate and both complete
+/// provider record chains through fresh discovery. This grants no writer.
+fn check_s06_stale_writer_ancestry(
+    pair: &Pair,
+    saved: &Committed,
+    fence: &Committed,
+    history: &[Committed],
+) -> Result<()> {
+    let old = saved.statement();
+    let f = fence.statement();
+    let pair_id = guarded(pair.identity())?;
+    if pair.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
+        || old.capacity != pair.capacity
+        || f.capacity != pair.capacity
+        || old.pair != pair_id
+        || f.pair != pair_id
+        || old.kind != cec_core::pndr_publication::PUBLISH
+        || f.kind != FENCE
+        || old.generation != f.generation
+        || old.session != f.session
+        || old.session == f.next_session
+        || f.native.parent != f.native.head
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    let first = saved.records()[0].fields().revision;
+    let last = fence.records()[0].fields().revision;
+    if first >= last {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut chain: Vec<_> = history
+        .iter()
+        .filter(|item| {
+            let revision = item.records()[0].fields().revision;
+            (first..=last).contains(&revision)
+        })
+        .collect();
+    chain.sort_by_key(|item| item.records()[0].fields().revision);
+    // Fresh discovery may carry the current publication twice; equal exact
+    // certificates do not create an additional step or hide a conflicting one.
+    chain.dedup_by(|a, b| same_committed(a, b));
+    if chain
+        .first()
+        .is_none_or(|item| !same_committed(item, saved))
+        || chain.last().is_none_or(|item| !same_committed(item, fence))
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    for step in chain.windows(2) {
+        let before = step[0];
+        let after = step[1];
+        let a = before.statement();
+        let b = after.statement();
+        if a.kind != cec_core::pndr_publication::PUBLISH
+            || a.capacity != pair.capacity
+            || b.capacity != pair.capacity
+            || a.pair != pair_id
+            || b.pair != pair_id
+            || a.generation != old.generation
+            || b.generation != old.generation
+            || a.session != old.session
+            || b.session != old.session
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        for (terminal, initial) in [(4, 0), (3, 1)] {
+            let previous = &before.records()[terminal];
+            let next = after.records()[initial].fields();
+            if next.previous != previous.identity()
+                || previous.fields().revision.checked_add(1) != Some(next.revision)
+            {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+        if b.kind == FENCE {
+            let mut expected = a.native.clone();
+            expected.parent = expected.head;
+            if !same_committed(after, fence) || b.native != expected {
+                return Err(WalletError::JournalRollback);
+            }
+        } else if b.kind != cec_core::pndr_publication::PUBLISH || b.native.parent != a.native.head
+        {
+            return Err(WalletError::JournalRollback);
+        }
+    }
+    Ok(())
 }
 
 /// Derive a read-only current-authority probe from the genuine saved request.
@@ -1433,6 +1682,71 @@ fn nam_current_writer_auth_header(saved: &[u8], query: [u8; 32]) -> Result<Vec<u
     probe[384..416].copy_from_slice(&query);
     probe[416..420].copy_from_slice(&0u32.to_be_bytes());
     Ok(probe)
+}
+
+/// Before S06 saves its old-WRITER artifact, require the same provider to
+/// recognize that exact current WRITER. This is zero-body authorization only:
+/// no publication request is dispatched and no signature or financial state is
+/// created. A later anonymous denial is meaningful only after this control.
+fn s06_current_writer_positive_control(
+    endpoint: &Path,
+    saved: &[u8],
+    publication: &Committed,
+) -> Result<()> {
+    let mut entropy = [0u8; 32];
+    {
+        use rand_core::RngCore;
+        rand_core::OsRng
+            .try_fill_bytes(&mut entropy)
+            .map_err(|_| WalletError::Crypto)?;
+    }
+    let mut binding = b"CEC-DPOS-S06-CURRENT-WRITER-POSITIVE-v1\0".to_vec();
+    binding.extend(entropy);
+    binding.extend(guarded(publication.statement().identity())?);
+    binding.extend(Sha256::digest(saved));
+    let query: [u8; 32] = Sha256::digest(binding).into();
+    let probe = nam_current_writer_auth_header(saved, query)?;
+    let socket = endpoint.join("sa/m.sock");
+    safe(&socket)?;
+    let mut stream = cec_abci::pndr_transport::connect_owner_nonblocking(&socket)
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|_| WalletError::Io)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|_| WalletError::Io)?;
+    stream.write_all(&probe).map_err(|_| WalletError::Io)?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(|_| WalletError::Io)?;
+    let mut response = [0u8; 47];
+    stream
+        .read_exact(&mut response)
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    current_writer_positive_response(&response, query)?;
+    let mut trailing = [0u8; 1];
+    if stream
+        .read(&mut trailing)
+        .map_err(|_| WalletError::RecoveryGuarded)?
+        != 0
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+fn current_writer_positive_response(response: &[u8], query: [u8; 32]) -> Result<()> {
+    if query == [0; 32]
+        || response.len() != 47
+        || response[..4] != 43u32.to_be_bytes()
+        || &response[4..13] != b"PNDRPUBR\x01"
+        || response[13] != 14
+        || response[14] != 0
+        || response[15..] != query
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
 }
 
 fn p10_stale_writer_denial(response: &[u8]) -> Result<()> {
@@ -3081,59 +3395,65 @@ mod tests {
         }
         Ok(())
     }
-    fn fenced_resume_capacity(capacity: cec_core::pndr_publication::Capacity) -> Result<()> {
+    fn sign_test_statement(
+        pair: &Pair,
+        statement: Statement,
+        previous: &Committed,
+    ) -> Result<Committed> {
         use cec_core::pndr_publication as w;
         use ed25519_dalek::{Signer, SigningKey};
+
+        let mut last = floors(previous)?;
+        let identity = guarded(statement.identity())?;
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        for (phase, domain) in [
+            (w::PREPARED_A, 0),
+            (w::PREPARED_B, 1),
+            (w::COMMIT, 0),
+            (w::RESOLVED_COMMIT, 1),
+            (w::SETTLED_COMMIT, 0),
+        ] {
+            let fields = w::RecordFields {
+                pair: guarded(pair.identity())?,
+                request: statement.request,
+                statement: identity,
+                revision: last[domain].revision + 1,
+                previous: last[domain].cut,
+                peer_record: records.last().map_or([0; 32], |raw| w::digest(raw)),
+                phase,
+                domain: domain as u8,
+            };
+            let mut raw = guarded(fields.body())?;
+            raw.extend(
+                SigningKey::from_bytes(&[41 + domain as u8; 32])
+                    .sign(&w::signature_message(&raw))
+                    .to_bytes(),
+            );
+            last[domain] = Floor {
+                revision: fields.revision,
+                cut: w::digest(&raw),
+            };
+            records.push(raw);
+        }
+        let records: [Vec<u8>; 5] = records.try_into().map_err(|_| WalletError::Artifact)?;
+        guarded(Committed::verify(
+            &pair,
+            statement,
+            records.each_ref().map(Vec::as_slice),
+        ))
+    }
+    fn fenced_resume_capacity(capacity: cec_core::pndr_publication::Capacity) -> Result<()> {
+        use cec_core::pndr_publication as w;
         let (pair, raw, _) = signed_discovery(capacity, 1)?;
         let discovery = decode_discovery(&raw, &pair)?;
         let previous = discovery.current;
-        let sign = |statement: Statement, previous: &Committed| -> Result<Committed> {
-            let mut last = floors(previous)?;
-            let identity = guarded(statement.identity())?;
-            let mut records: Vec<Vec<u8>> = Vec::new();
-            for (phase, domain) in [
-                (w::PREPARED_A, 0),
-                (w::PREPARED_B, 1),
-                (w::COMMIT, 0),
-                (w::RESOLVED_COMMIT, 1),
-                (w::SETTLED_COMMIT, 0),
-            ] {
-                let fields = w::RecordFields {
-                    pair: guarded(pair.identity())?,
-                    request: statement.request,
-                    statement: identity,
-                    revision: last[domain].revision + 1,
-                    previous: last[domain].cut,
-                    peer_record: records.last().map_or([0; 32], |raw| w::digest(raw)),
-                    phase,
-                    domain: domain as u8,
-                };
-                let mut raw = guarded(fields.body())?;
-                raw.extend(
-                    SigningKey::from_bytes(&[41 + domain as u8; 32])
-                        .sign(&w::signature_message(&raw))
-                        .to_bytes(),
-                );
-                last[domain] = Floor {
-                    revision: fields.revision,
-                    cut: w::digest(&raw),
-                };
-                records.push(raw);
-            }
-            let records: [Vec<u8>; 5] = records.try_into().map_err(|_| WalletError::Artifact)?;
-            guarded(Committed::verify(
-                &pair,
-                statement,
-                records.each_ref().map(Vec::as_slice),
-            ))
-        };
         let mut fence = previous.statement().clone();
         fence.request = [70; 32];
         fence.kind = w::FENCE;
         fence.native.parent = fence.native.head;
         fence.next_session = [71; 32];
         fence.next_grants = [[72; 32], [73; 32]];
-        let fence = sign(fence, &previous)?;
+        let fence = sign_test_statement(&pair, fence, &previous)?;
         let epoch = epoch(&fence)?;
         let current = fence.statement();
         let mut published = current.clone();
@@ -3147,7 +3467,7 @@ mod tests {
         published.next_session = [0; 32];
         published.next_grants = [[0; 32]; 2];
         published.expected = [[0; 112]; 2];
-        let published = sign(published, &fence)?;
+        let published = sign_test_statement(&pair, published, &fence)?;
         let history = vec![previous, fence, published];
         check_nam_fenced_resume(
             &pair,
@@ -3196,6 +3516,58 @@ mod tests {
     }
 
     #[test]
+    fn s06_stale_writer_ancestry_accepts_earlier_original_and_refuses_missing_or_crossed_steps()
+    -> Result<()> {
+        use cec_core::pndr_publication as w;
+        let (pair, raw, _) = signed_discovery(w::Capacity::DposI5LocalV1, 3)?;
+        let mut history = decode_discovery(&raw, &pair)?.history;
+        let predecessor = history.last().ok_or(WalletError::Artifact)?;
+        let mut statement = predecessor.statement().clone();
+        statement.request = [81; 32];
+        statement.kind = FENCE;
+        statement.native.parent = statement.native.head;
+        statement.next_session = [82; 32];
+        statement.next_grants = [[83; 32], [84; 32]];
+        let fence = sign_test_statement(&pair, statement, predecessor)?;
+        history.push(fence);
+        check_s06_stale_writer_ancestry(&pair, &history[0], &history[3], &history)?;
+        check_s06_stale_writer_ancestry(&pair, &history[2], &history[3], &history)?;
+        assert!(
+            check_s06_stale_writer_ancestry(&pair, &history[0], &history[3], &history[1..])
+                .is_err()
+        );
+        assert!(
+            check_s06_stale_writer_ancestry(&pair, &history[0], &history[3], &history[..3])
+                .is_err()
+        );
+        let missing_middle = vec![history.remove(1)];
+        assert!(
+            check_s06_stale_writer_ancestry(&pair, &history[0], &history[2], &history).is_err()
+        );
+        history.insert(1, missing_middle.into_iter().next().unwrap());
+        for mutate in 0..3 {
+            let mut changed = history[1].statement().clone();
+            match mutate {
+                0 => changed.session = [85; 32],
+                1 => changed.generation += 1,
+                _ => changed.native.parent = [86; 32],
+            }
+            let changed = sign_test_statement(&pair, changed, &history[0])?;
+            let original = std::mem::replace(&mut history[1], changed);
+            assert!(
+                check_s06_stale_writer_ancestry(&pair, &history[0], &history[3], &history).is_err()
+            );
+            history[1] = original;
+        }
+        let mut foreign = pair.clone();
+        foreign.original[0] ^= 1;
+        assert!(
+            check_s06_stale_writer_ancestry(&foreign, &history[0], &history[3], &history).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn p10_stale_publication_artifact_uses_genuine_signed_writer_not_a_status_boolean() -> Result<()>
     {
         use ed25519_dalek::{Signer, SigningKey};
@@ -3237,7 +3609,7 @@ mod tests {
                 assert_eq!(&frame[4..13], b"PNDRPUBQ\x01");
                 assert_eq!(frame[13], 1);
                 assert_eq!(&frame[14..384], &cap);
-                if capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+                {
                     let probe = nam_current_writer_auth_header(&frame, [91; 32])?;
                     assert_eq!(probe.len(), 420);
                     assert_eq!(&probe[..4], &416u32.to_be_bytes());
@@ -3279,6 +3651,36 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn s06_current_writer_positive_control_requires_exact_success_query_and_empty_body() {
+        let query = [91; 32];
+        let mut accepted = 43u32.to_be_bytes().to_vec();
+        accepted.extend(b"PNDRPUBR\x01");
+        accepted.extend([14, 0]);
+        accepted.extend(query);
+        assert!(current_writer_positive_response(&accepted, query).is_ok());
+        assert!(current_writer_positive_response(&accepted, [0; 32]).is_err());
+        assert!(current_writer_positive_response(&accepted, [92; 32]).is_err());
+        for at in 0..accepted.len() {
+            let mut changed = accepted.clone();
+            changed[at] ^= 1;
+            assert!(
+                current_writer_positive_response(&changed, query).is_err(),
+                "byte {at}"
+            );
+        }
+        for length in 0..accepted.len() {
+            assert!(current_writer_positive_response(&accepted[..length], query).is_err());
+        }
+        accepted.push(0);
+        assert!(current_writer_positive_response(&accepted, query).is_err());
+        let mut denied = 43u32.to_be_bytes().to_vec();
+        denied.extend(b"PNDRS09R\x01");
+        denied.extend([0, 1]);
+        denied.extend([0; 32]);
+        assert!(current_writer_positive_response(&denied, query).is_err());
     }
 
     #[test]

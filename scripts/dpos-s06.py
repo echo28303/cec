@@ -16,7 +16,7 @@ from datetime import datetime
 
 C = Path(__file__).resolve().parents[1]
 PARENT = C / '.local/CEC-DPoS/S06-FINISH/v1'
-ROOTS = (PARENT/'preflight-01', PARENT/'run-01')
+ROOTS = (PARENT/'preflight-02', PARENT/'run-01')
 SELECTOR = 'nam_payments_native::dpos_s06::native_s06_phase'
 spec = importlib.util.spec_from_file_location('s06_maintained_lifecycle', C/'scripts/nam-payments.py')
 base = importlib.util.module_from_spec(spec)
@@ -43,7 +43,7 @@ def policy(path):
     address = value['history_address'].split(':')
     need(len(address) == 2 and address[0] == '127.0.0.1' and address[1].isdigit()
          and 0 < int(address[1]) < 65536,'S06_LOOPBACK_HISTORY_ROUTE')
-    need(7*unit + 720*value['checkpoint_interval_ms']/1000 < 4096*value['checkpoint_interval_ms']/1000,
+    need(7*unit + 960*value['checkpoint_interval_ms']/1000 < 4096*value['checkpoint_interval_ms']/1000,
          'S06_PROSPECTIVE_NATIVE_HEIGHT_HEADROOM')
     return value
 
@@ -94,8 +94,10 @@ def prepare(args):
     roles = {name:dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256']) for name,row in workers['roles'].items()}
     roles['helper'] = dict(path=str(store.object(runtime['roles']['helper']['sha256'])),sha256_hex=runtime['roles']['helper']['sha256'])
     # Freeze all public source/role/timing selections before the identity phase.
-    for parent in reversed(tuple(root.parents)):
-        if C in parent.parents: private_dir(parent)
+    # The workspace/build cache is shared. Only the private fixture ancestry
+    # owns this permission contract; never change unrelated ancestor modes.
+    for parent in (PARENT.parent.parent, PARENT.parent, PARENT):
+        private_dir(parent)
     private_dir(root)
     for name in ('captures','history','requests','results','surfaces'): private_dir(root/name)
     save(root/'reviewed-plan.json',plan)
@@ -139,6 +141,13 @@ class Journey(base.Journey):
         _,build = base.validated_build_selection(store,runtime['runtime_build'])
         need(build['provenance']['controller_sha256'] == sha(Path(__file__))
              and build['provenance']['shared_controller_sha256'] == sha(C/'scripts/nam-payments.py'),'S06_EXECUTING_SOURCE')
+        _,workers = base.validated_build_selection(store,runtime['worker_build'])
+        need(set(workers['roles']) == WORKERS,'S06_ORIGINAL_WORKER_ROLE_SET')
+        original_roles = {name:dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256'])
+                          for name,row in workers['roles'].items()}
+        original_roles['helper'] = dict(path=str(store.object(build['roles']['helper']['sha256'])),
+                                        sha256_hex=build['roles']['helper']['sha256'])
+        need(runtime['roles'] == original_roles,'S06_ORIGINAL_ROLE_PINS')
         for name in ('driver','artifact_helper'):
             expected = C/('scripts/cec-lab' if name == 'driver' else 'scripts/cec_artifacts.py')
             need(sha(expected) == build['roles'][name]['sha256'],'S06_FROZEN_LIFECYCLE')

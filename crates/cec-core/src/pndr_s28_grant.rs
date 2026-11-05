@@ -27,7 +27,7 @@ const NAM_S10_ROOTS: [&str; 2] = [
 
 const S06_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-01",
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-01",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-02",
 ];
 const NAM_S12_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
