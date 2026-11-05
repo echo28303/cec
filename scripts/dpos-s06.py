@@ -70,10 +70,64 @@ def phase(capture, roles, name, height=1, **extra):
     need(b'1 passed; 0 failed; 0 ignored' in stdout and b'DPOS_S06_PHASE_PASS' in stdout,'S06_EXACT_NONZERO_PHASE')
 
 
-def prepare(args):
+def identity_only(root, plan):
+    """The diagnosed failed initializer has not admitted any native or owner state."""
+    need(root == ROOTS[0] and not os.path.lexists(root/'native'), 'S06_IDENTITY_ONLY_PREFLIGHT')
+    private_dir(root)
+    base.require_pre_provider_enrollment(root)
+    allowed = {'captures','history','requests','results','surfaces','w','reviewed-plan.json',
+               'runtime.json','artifact-bindings.json','plan.json','prepare-cleanup.json',
+               'identity-input.json','identities.json','owners.json','limits.json'}
+    need({p.name for p in root.iterdir()} <= allowed, 'S06_IDENTITY_ONLY_FILES')
+    for name in ('history','requests','results','surfaces'):
+        private_dir(root/name)
+        need(not any((root/name).iterdir()), 'S06_IDENTITY_ONLY_NO_HISTORY')
+    for path in (root/'captures').glob('*/process.json'):
+        need(not base.retained_handle_live(read(path)), 'S06_PREPARE_PROCESS_STILL_LIVE')
+    need(read(root/'reviewed-plan.json') == plan, 'S06_SAME_REVIEWED_PLAN')
+    need(read(root/'identity-input.json') == {'schema':'cec-dpos-s06-identity-v1','root':str(root)},
+         'S06_SAME_IDENTITY_INPUT')
+    identities = read(root/'identities.json')
+    owners = read(root/'owners.json')
+    old = read(root/'plan.json')
+    need(identities['owners'] == owners == old['nam_owners']
+         and old['nam_admission_key_hex'] == identities['admission_key_hex']
+         and all(old['dpos_s06'][key] == value for key,value in plan['clock'].items())
+         and old['local']['checkpoint_interval_ms'] == plan['checkpoint_interval_ms']
+         and old['resource_policy'] == plan['resource_policy']
+         and old['local']['optional_selection'] == plan['optional_selection']
+         and read(root/'runtime.json')['native_directory'] == str(root/'native'), 'S06_SAME_PROSPECTIVE_INPUTS')
+    private_dir(root/'w')
+    need({p.name for p in (root/'w').iterdir()} == {'p','q','r','s','reserve'}, 'S06_ORIGINAL_IDENTITIES')
+    paths = [root/name for name in ('identity-input.json','identities.json','owners.json','limits.json','reviewed-plan.json')]
+    for folder in (root/'w').iterdir():
+        private_dir(folder)
+        need({p.name for p in folder.iterdir()} == {'setup-secrets','setup.lock'}, 'S06_IDENTITY_NOT_ENROLLED')
+        need((folder/'setup-secrets').stat().st_size == 224, 'S06_ORIGINAL_IDENTITY_SECRETS')
+        paths.extend(folder.iterdir())
+    for path in paths:
+        need(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
+             and path.stat().st_mode & 0o777 == 0o600, 'S06_ORIGINAL_PRIVATE_IDENTITY_FILE')
+    return {str(path.relative_to(root)):dict(sha256=sha(path),bytes=path.stat().st_size) for path in paths}
+
+
+def replace_prospective(path, value):
+    temporary = path.with_name(path.name+'.finish-prepare')
+    base.put(temporary,base.encoded(value))
+    os.replace(temporary,path)
+    descriptor = os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+    try: os.fsync(descriptor)
+    finally: os.close(descriptor)
+
+
+def prepare(args, finish=False):
     root = args.root
-    need(root in ROOTS and not os.path.lexists(root),'S06_FRESH_ABSENT_ROOT')
     plan = policy(args.plan)
+    if finish:
+        identity_files = identity_only(root,plan)
+        need(sha(args.plan) == sha(root/'reviewed-plan.json'), 'S06_SAME_REVIEWED_PLAN_BYTES')
+    else:
+        need(root in ROOTS and not os.path.lexists(root),'S06_FRESH_ABSENT_ROOT')
     selected = read(args.roles)
     metadata = selected.pop('_build_metadata')
     need(set(selected) == RUNTIME|WORKERS and isinstance(metadata,dict) and metadata,'S06_EXACT_ROLES')
@@ -100,15 +154,30 @@ def prepare(args):
         private_dir(parent)
     private_dir(root)
     for name in ('captures','history','requests','results','surfaces'): private_dir(root/name)
-    save(root/'reviewed-plan.json',plan)
-    save(root/'artifact-bindings.json',dict(runtime=runtime,workers=workers,provenance=provenance))
-    save(root/'runtime.json',dict(schema='cec-dpos-s06-runtime-v1',native_directory=str(root/'native'),roles=roles,
+    bindings = dict(runtime=runtime,workers=workers,provenance=provenance)
+    runtime_config = dict(schema='cec-dpos-s06-runtime-v1',native_directory=str(root/'native'),roles=roles,
         runtime_build=runtime_id,worker_build=worker_id,coordinator=roles['provider'],
         proof_timeout_seconds=1800,native_ready_parent_seconds=7200,current_discovery=roles['current_discovery'],
-        history_address=plan['history_address'],token_hex='01'*32,token_b_hex='02'*32,token_c_hex='03'*32,token_d_hex='04'*32))
+        history_address=plan['history_address'],token_hex='01'*32,token_b_hex='02'*32,token_c_hex='03'*32,token_d_hex='04'*32)
+    if finish:
+        need(identity_only(root,plan) == identity_files, 'S06_ORIGINAL_IDENTITIES_CHANGED')
+        save(root/'finish-prepare-correction.json',dict(schema='cec-dpos-s06-identity-only-correction-v1',root=str(root),
+            reviewed_plan_sha256=sha(root/'reviewed-plan.json'),identity_files=identity_files,
+            originals={name:dict(sha256=sha(root/name),bytes_base64=base64.b64encode((root/name).read_bytes()).decode())
+                       for name in ('runtime.json','artifact-bindings.json','plan.json','prepare-cleanup.json')},
+            replacement_runtime_build=runtime_id,replacement_worker_build=worker_id,provenance=provenance))
+        descriptor = os.open(root,os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(descriptor)
+        finally: os.close(descriptor)
+        replace_prospective(root/'artifact-bindings.json',bindings)
+        replace_prospective(root/'runtime.json',runtime_config)
+    else:
+        save(root/'reviewed-plan.json',plan)
+        save(root/'artifact-bindings.json',bindings)
+        save(root/'runtime.json',runtime_config)
     capture = base.Capture(root/'captures')
     try:
-        phase(capture,roles,'identity')
+        if not finish: phase(capture,roles,'identity')
         lab = base.module('s06_initializer',C/'scripts/cec-lab')
         generator = Path(store.object(runtime['roles']['generator']['sha256']))
         profile,_,_ = lab.reference_profile_identity(generator,runtime['roles']['generator']['sha256'])
@@ -123,12 +192,24 @@ def prepare(args):
         value['consensus_limits'].update(max_transaction_bytes=67000,max_frame_bytes=131072,max_checkpoint_bytes=1048576,max_checkpoint_transactions=64)
         value['local'].update(optional_selection=plan['optional_selection'],checkpoint_interval_ms=plan['checkpoint_interval_ms'],
             initializer_proof_threads=8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
-        save(root/'plan.json',value)
+        if finish:
+            need(value['nam_owners'] == read(root/'plan.json')['nam_owners']
+                 and value['dpos_s06'] == read(root/'plan.json')['dpos_s06'], 'S06_SAME_GENESIS_INPUTS')
+            replace_prospective(root/'plan.json',value)
+            need(all(sha(root/name) == row['sha256'] and (root/name).stat().st_size == row['bytes']
+                     for name,row in identity_files.items()), 'S06_ORIGINAL_IDENTITIES_CHANGED')
+            base.require_pre_provider_enrollment(root)
+            need(not os.path.lexists(root/'native'), 'S06_NATIVE_ABSENT_BEFORE_INIT')
+        else: save(root/'plan.json',value)
         capture.call('s06-initialize',[sys.executable,'-B',C/'scripts/cec-lab','init','--artifact-build',runtime_id,
             '--input',root/'plan.json','--run',root/'native','--engine-guard-candidate',args.engine_guard_candidate],
             {**os.environ,'CEC_LAB_REPOSITORY':str(C)},timeout=1800)
     finally:
-        save(root/'prepare-cleanup.json',capture.stop())
+        stopped = capture.stop()
+        save(root/('finish-prepare-cleanup.json' if finish else 'prepare-cleanup.json'),stopped)
+        if finish:
+            need(all(sha(root/name) == row['sha256'] and (root/name).stat().st_size == row['bytes']
+                     for name,row in identity_files.items()), 'S06_ORIGINAL_IDENTITIES_CHANGED')
 
 
 class Journey(base.Journey):
@@ -602,7 +683,11 @@ class Journey(base.Journey):
             removed = self.snapshot('removed-operator')
             need(len(removed['power']) == 3,'S06_GENUINE_FOUR_TO_THREE')
             self.stop_operator()
-            independent_exit = self.settle('independent-inactive-exit',1,lambda:self.claim_operation(1,[3],source_pool,'request'))
+            def partial_inactive_exit():
+                active = self.claim(1,[3],source_pool)
+                need(active['units'] > 1, 'S06_PROPER_PARTIAL_EXIT')
+                return dict(op='request',fee=fee,claim=active['claim'],units=active['units']//2)
+            independent_exit = self.settle('independent-inactive-exit',1,partial_inactive_exit)
             late_deposit = self.settle('bob-pending-topup',1,dict(op='deposit',fee=fee,pool=target_pool,role='delegation',principal_atoms=1,source='43'*32))
             preloss = self.snapshot('protected-original-exit-unrealized')
             need(len(preloss['exits']) == 1 and preloss['exits'][0]['effective_height'] == independent_exit['height'],'S06_PRELOSS_ACCEPTED_IMMUTABLE_INACTIVE_EXIT')
@@ -687,7 +772,7 @@ class Journey(base.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare','cold-preflight','run','resume','phase'))
+    parser.add_argument('action',choices=('prepare','finish-prepare','cold-preflight','run','resume','phase'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
@@ -697,9 +782,9 @@ def main():
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root
-    if args.action == 'prepare':
+    if args.action in ('prepare','finish-prepare'):
         need(args.roles and args.plan and args.engine_guard_candidate,'S06_PREPARE_INPUTS')
-        prepare(args)
+        prepare(args,finish=args.action == 'finish-prepare')
     else:
         journey = Journey()
         if args.action == 'phase':
