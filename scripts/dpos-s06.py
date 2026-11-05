@@ -25,6 +25,7 @@ need, read, save, exact, sha, private_dir = base.need, base.read, base.save, bas
 RUNTIME = {'engine','helper','node','wallet','generator','engine_guard','driver','artifact_helper'}
 WORKERS = {'wallet_test','provider','archive','envelope','seal','contact','verifier','history','current_discovery'}
 ROLES = ('alice','bob','carol')
+DEVICE_NAMES = ('p','q','r')
 
 
 def policy(path):
@@ -501,7 +502,7 @@ class Journey(base.Journey):
             self.step('snapshot',height,CEC_DPOS_S06_LABEL=label,CEC_DPOS_S06_SNAPSHOT_OWNERS=','.join(map(str,owners)))
         rows = [read(pair[0]) for pair in paths]
         need(len({row['height'] for row in rows}) == 1
-             and all(read(pair[1])['height'] == row['height'] and read(pair[1])['owner'] == ROLES[owner]
+             and all(read(pair[1])['height'] == row['height'] and read(pair[1])['owner'] == DEVICE_NAMES[owner]
                      for owner,pair,row in zip(owners,paths,rows))
              and (height is None or rows[0]['height'] == height), 'S06_EXACT_RETAINED_SNAPSHOT_HEIGHT')
         return rows[0]
@@ -661,7 +662,7 @@ class Journey(base.Journey):
         if prior.exists() and intake.exists() and (root/'results'/f'{label}-inputs.json').exists():
             record = read(prior)
             need(record['amount'] == amount and record['fee'] == self.plan['offered_fee_atoms']
-                 and read(intake)['owner'] == ROLES[recipient]
+                 and read(intake)['owner'] == DEVICE_NAMES[recipient]
                  and (required_input is None or read(root/'results'/f'{label}-inputs.json')['inputs'] == [required_input])
                  and any(row['origin'] == record['transaction'] and row['asset'] == '00'*32
                      and int(row['amount']) == amount for row in read(intake)['notes']),'S06_RETAINED_TRANSFER_INTAKE')
