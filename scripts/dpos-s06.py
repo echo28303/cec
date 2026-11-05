@@ -405,10 +405,18 @@ class Journey(base.Journey):
     def history(self,through):
         root = base.ROOT
         need(0 < through <= 4096,'S06_FINITE_HISTORY')
+        stable = False
         for height in range(1,through+1):
             paths = [root/'history'/f'{stem}-{height}.json' for stem in ('block','commit','replay')]
             if all(path.exists() for path in paths): continue
             need(not any(path.exists() for path in paths),'S06_PARTIAL_CAPTURE_RECONCILE_REQUIRED')
+            if not stable:
+                # A head's seen certificate can differ from its historical
+                # certificate. Keep old captures, but obtain every new file
+                # from this source only after the selected prefix's successor.
+                self.until(lambda:self.api(1,'get_health')['height'],lambda h:h>through,
+                           'S06_STABLE_HISTORY_FOLLOW_ON',seconds=120)
+                stable = True
             checkpoint = self.api(1,'get_checkpoint',height=height)
             need(type(checkpoint) is self.lab.checkpoints.Checkpoint and checkpoint.height == height,'S06_CHECKPOINT')
             exact(paths[0],checkpoint.block); exact(paths[1],checkpoint.commit)
@@ -543,7 +551,11 @@ class Journey(base.Journey):
         exact(path,base.encoded(dict(schema='cec-dpos-s06-command-v1',label=label,owner=owner,operation=operation)))
         result = root/'results'/f'{label}.json'
         if result.exists(): return read(result)
-        self.step('command',CEC_DPOS_S06_REQUEST=str(path))
+        extra = {}
+        if (root == ROOTS[1] and owner == 0 and label == 'alice-adopt-prepare'
+            and (root/'requests/alice-adopt-prepare.history-continuation.json').exists()):
+            extra['CEC_DPOS_S06_ADOPT_REFUSAL_CORRECTION'] = 'stable-commit-capture-v1'
+        self.step('command',CEC_DPOS_S06_REQUEST=str(path),**extra)
         return read(result)
 
     def status(self,owner):
@@ -664,10 +676,6 @@ class Journey(base.Journey):
             need(all(not self.fee_control(node,'status')['financial_ready'] for node in target),'S06_FINANCIAL_CLOSED_WITHOUT_ALL_OLD')
         reports.append(self.fee_control(old[-1],'seal')['report_b64'])
         self.fee_height = self.height()
-        # A head's seen commit can change representation after its successor.
-        # Capture the selected cut only after it has become historical; retain
-        # every already captured byte rather than replacing earlier evidence.
-        self.until(self.height,lambda h:h>self.fee_height,'S06_HANDOVER_HISTORY_FOLLOW_ON',seconds=120)
         self.history(self.fee_height)
         manifest = self.fee_assemble(dict(operation='manifest',reports_hex=[base64.b64decode(raw,validate=True).hex() for raw in reports]))
         need({row['cec_key_hex'] for row in manifest['old_members'] if row['power'] > 0} == self.financial_members
@@ -976,9 +984,21 @@ class Journey(base.Journey):
             # Diagnose advice on the existing protected selection before the
             # narrowly audited original-refusal continuation can prepare again.
             if ((root/'requests/alice-adopt-prepare.retained').exists()
-                and not (root/'results/alice-adopt-prepare.json').exists()
-                and not list((root/'results').glob('fee-advice-readonly-*.json'))):
-                self.step('fee-advice-readonly')
+                and not (root/'results/alice-adopt-prepare.json').exists()):
+                if (root/'requests/alice-adopt-prepare.history-continuation.json').exists():
+                    sync_label = 'alice-advice-stable-sync'
+                    retained_sync = root/'requests'/f'{sync_label}.json'
+                    sync = read(retained_sync)['operation'] if retained_sync.exists() else dict(op='sync',height=self.height()-1)
+                    need(sync['op'] == 'sync' and type(sync['height']) is int and sync['height'] > 0,
+                         'S06_RETAINED_STABLE_ADVICE_SYNC')
+                    synced = self.command(sync_label,0,sync)['response']['staking']
+                    need(synced['height'] >= sync['height'],'S06_STABLE_ADVICE_SYNC_REQUIRED')
+                    advice = root/'results'/f"fee-advice-readonly-{sync['height']}.json"
+                    if not advice.exists():self.step('fee-advice-readonly',sync['height'])
+                    need(read(advice)['status'] == 'PASS' and read(advice)['selected_height'] >= sync['height'],
+                         'S06_STABLE_ADVICE_REQUIRED')
+                elif not list((root/'results').glob('fee-advice-readonly-*.json')):
+                    self.step('fee-advice-readonly')
             self.settle('alice-adopt',0,dict(op='adopt',fee=fee,entitlement=own['identity']))
             def original_operator_exit():
                 adopted = read(root/'results/alice-adopt-prepare.json')['response']['staking']['outputs'][0]

@@ -1655,6 +1655,58 @@ class S06OriginalSubmitContinuationTests(unittest.TestCase):
             self.assertEqual(calls, ['command'])
 
 
+class S06StableHistoryTests(unittest.TestCase):
+    def test_new_capture_waits_for_successor_and_old_or_partial_bytes_are_preserved(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Journey')
+        method = next(n for n in journey.body if isinstance(n, ast.FunctionDef) and n.name == 'history')
+        with tempfile.TemporaryDirectory(prefix='cec-s06-stable-history-') as temporary:
+            root = Path(temporary)
+            (root/'history').mkdir()
+            def need(value, code):
+                if not value:raise RuntimeError(code)
+            def exact(path, value):
+                self.assertFalse(path.exists())
+                path.write_bytes(value)
+            namespace = dict(base=types.SimpleNamespace(ROOT=root,encoded=lambda v:json.dumps(v).encode()),
+                             need=need,exact=exact,json=json,read=lambda p:json.loads(p.read_text()))
+            exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
+            class Checkpoint:
+                height = 1
+                block = b'{"block":{"header":{"validators_hash":"same","next_validators_hash":"same"}}}'
+                commit = b'canonical-commit-data'
+                replay = types.SimpleNamespace(state_hash=bytes(32),root=bytes(32),tree_size=1,engine_block_hash=bytes(32))
+            # Selection-order DATA only; this does not fake native finality.
+            events = []
+            observed = iter([1,2])
+            def api(index, operation, **fields):
+                self.assertEqual(index,1)
+                events.append(operation)
+                if operation == 'get_health':return dict(height=next(observed))
+                self.assertEqual(events[:2],['get_health','get_health'])
+                self.assertEqual(fields,dict(height=1))
+                return Checkpoint()
+            def until(observe, predicate, code, seconds):
+                self.assertEqual((code,seconds),('S06_STABLE_HISTORY_FOLLOW_ON',120))
+                self.assertFalse(predicate(observe()))
+                self.assertTrue(predicate(observe()))
+            runner = types.SimpleNamespace(api=api,until=until,
+                lab=types.SimpleNamespace(checkpoints=types.SimpleNamespace(Checkpoint=Checkpoint)))
+            namespace['history'](runner,1)
+            self.assertEqual(events,['get_health','get_health','get_checkpoint'])
+            commit = root/'history/commit-1.json'
+            commit.write_bytes(b'original-retained-seen-commit')
+            namespace['history'](runner,1)
+            self.assertEqual(commit.read_bytes(),b'original-retained-seen-commit')
+            self.assertEqual(len(events),3)
+            (root/'history/block-2.json').write_bytes(b'original-partial')
+            with self.assertRaisesRegex(RuntimeError,'^S06_PARTIAL_CAPTURE_RECONCILE_REQUIRED$'):
+                namespace['history'](runner,2)
+            self.assertEqual((root/'history/block-2.json').read_bytes(),b'original-partial')
+            self.assertEqual(len(events),3)
+
+
 class S06RestoreContinuationTests(unittest.TestCase):
     def test_completed_restore_finishes_only_missing_checks_and_refuses_bad_evidence(self):
         source = DRIVER.with_name('dpos-s06.py')

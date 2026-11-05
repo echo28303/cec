@@ -178,3 +178,10 @@ Reserve intent. A stalled peer cannot delay an already available quorum. The
 common guarded receipt path still owns monetary validation, persistence and native
 submission, and its retained receipt scanner owns continuation after interruption.
 Other profiles retain their existing availability-only relay behavior.
+
+The S06 controller captures new native history only after the selected source has
+committed its successor. A head's seen certificate can have fewer signatures than
+the later historical certificate. Existing signed captures remain immutable;
+ordinary authenticated Sync advances the same owner beyond such an old capture
+before a corrected preparation. A definitive refusal is retained separately from
+any explicitly linked continuation; uncertainty never creates another attempt.
