@@ -858,7 +858,7 @@ class Journey(base.Journey):
             active_selfbond = self.snapshot('selfbond-effective')
             self.check_effective_entry(active_selfbond,'42'*32,source_pool)
             bob_deposit = self.settle('bob-deposit',1,dict(op='deposit',fee=fee,pool=source_pool,role='delegation',principal_atoms=20,source='41'*32))
-            pending = self.snapshot('delegation-pending',height=bob_deposit['height'],owners=(2,))
+            pending = self.snapshot('delegation-pending',height=bob_deposit['height'],owners=(0,))
             before = next(row for row in active_selfbond['pools'] if row['pool'] == source_pool)
             waiting = next(row for row in pending['pools'] if row['pool'] == source_pool)
             need(waiting['pending'] == 20*4096 and waiting['effective_deposits'] == before['effective_deposits']

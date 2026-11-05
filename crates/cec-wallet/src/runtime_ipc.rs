@@ -31,6 +31,19 @@ const ACTOR_WAIT: Duration = Duration::from_millis(800);
 const RESPONSE_WAIT: Duration = Duration::from_millis(200);
 
 fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if matches!(
+        command,
+        TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Confirm { .. }
+        }
+    ) {
+        // Confirmation authenticates current providers and protects the exact
+        // private result synchronously. One observed publication exceeded 30s;
+        // include those checks and one earlier queue wave within a finite reply
+        // window. The caller's original operation deadline still applies.
+        return (Duration::from_secs(180), Duration::from_secs(362));
+    }
     let extended = matches!(command, TypedRuntimeCommand::Status);
     #[cfg(feature = "pndr-send-candidate")]
     let extended = extended
@@ -1991,6 +2004,14 @@ mod s06_staking_ipc_tests {
                 (Duration::from_secs(30), Duration::from_secs(62))
             );
         }
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Confirm {
+                    plan: hex::encode([3; 32]),
+                },
+            }),
+            (Duration::from_secs(180), Duration::from_secs(362))
+        );
         assert_eq!(
             command_reply_waits(&TypedRuntimeCommand::Pause),
             (Duration::from_millis(800), Duration::from_millis(1800))
