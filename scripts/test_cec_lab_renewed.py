@@ -95,7 +95,7 @@ def node_selection_subject_code(*, controller_fixture=False, s06_fixture=False):
         names.add("_check_nam_supply_controller")
     if s06_fixture:
         names.update({"_s06_image", "_s06_original_context", "_select_s06_node",
-                      "_s06_capacity_context", "_s06_receipt_context", "_select_s06_node_build", "_select_s06_node_artifacts",
+                      "_s06_capacity_context", "_s06_receipt_context", "_s06_prepaid_context", "_select_s06_node_build", "_select_s06_node_artifacts",
                       "_check_s06_node", "_prepare_s06_node"})
     methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods} == names
@@ -841,6 +841,38 @@ class S06ReceiptCompletionTests(unittest.TestCase):
         self.run._prepare_s06_node([])
         self.assertEqual(self.witness.read_bytes(), before)
         self.write(self.witness, {**self.evidence, "evidence_note": "changed retained evidence"})
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
+            self.run.binary("node")
+        self.assertEqual(self.select_calls, [self.build_id])
+
+
+class S06PrepaidCompletionTests(S06ReceiptCompletionTests):
+    """The writer correction is selected only for the preserved run-02 state."""
+
+    def setUp(self):
+        super().setUp()
+        self.prepaid_witness = self.run_path.parent / "prepaid-completion-witness.json"
+        self.write(self.prepaid_witness, b"retained preparation outcome evidence; no state import")
+        self.prepaid_witness.chmod(0o600)
+        self.build["provenance"].update(self.run._s06_prepaid_context())
+
+    def test_prepaid_witness_hash_and_exact_mode_are_bound(self):
+        field = "prepaid_completion_witness_sha256"
+        original = self.build["provenance"][field]
+        self.build["provenance"][field] = "f" * 64
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_CORRECTION_PROVENANCE"):
+            self.select()
+        self.build["provenance"][field] = original
+        self.prepaid_witness.chmod(0o400)
+        with self.assertRaisesRegex(self.subject.LabError, "S06_PREPAID_COMPLETION_WITNESS_MODE"):
+            self.select()
+
+    def test_prepaid_evidence_is_not_rewritten_and_mutation_refuses(self):
+        original = self.prepaid_witness.read_bytes()
+        self.select()
+        self.run._prepare_s06_node([])
+        self.assertEqual(self.prepaid_witness.read_bytes(), original)
+        self.prepaid_witness.write_bytes(original + b" changed")
         with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
             self.run.binary("node")
         self.assertEqual(self.select_calls, [self.build_id])
@@ -1655,6 +1687,53 @@ class S06OriginalSubmitContinuationTests(unittest.TestCase):
             self.assertEqual(calls, ['command'])
 
 
+class S06PreparationReconciliationTests(unittest.TestCase):
+    def test_status_is_not_a_plan_and_named_lookup_preserves_original_result(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
+        method = next(n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name == 'command')
+        with tempfile.TemporaryDirectory(prefix='cec-s06-prepare-reconcile-') as temporary:
+            root = Path(temporary)/'run-02'
+            (root/'requests').mkdir(parents=True)
+            (root/'results').mkdir()
+            def need(value,code):
+                if not value:raise RuntimeError(code)
+            def exact(path,value):
+                if path.exists():self.assertEqual(path.read_bytes(),value)
+                else:path.write_bytes(value)
+            namespace = dict(base=types.SimpleNamespace(ROOT=root,encoded=lambda v:json.dumps(v).encode()),
+                             ROOTS=(root.parent/'preflight-03',root),need=need,exact=exact,
+                             read=lambda p:json.loads(p.read_text()))
+            exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
+            command = namespace['command']
+            label = 'alice-realize-entry-prepare'
+            bad = dict(response=dict(status='observed',staking=dict(plans=[dict(plan='11'*32)])))
+            original = root/'results'/f'{label}.json'
+            original.write_text(json.dumps(bad))
+            original_bytes = original.read_bytes()
+            (root/'requests'/f'{label}.retained').write_text('original-retained-id')
+            corrected = dict(response=dict(status='observed',staking=dict(plan='11'*32)))
+            calls = []
+            def step(phase,**environment):
+                self.assertEqual(phase,'command')
+                self.assertEqual(environment,dict(CEC_DPOS_S06_REQUEST=str(root/'requests'/f'{label}.json'),
+                    CEC_DPOS_S06_RECONCILE_PREPARATION='retained-realize-entry-v1'))
+                calls.append(phase)
+                (root/'results'/f'{label}-reconciled.json').write_text(json.dumps(corrected))
+            runner = types.SimpleNamespace(step=step)
+            operation = dict(op='realize_entry',fee=1,claim='22'*32)
+            self.assertEqual(command(runner,label,0,operation),corrected)
+            self.assertEqual(command(runner,label,0,operation),corrected)
+            self.assertEqual(calls,['command'])
+            self.assertEqual(original.read_bytes(),original_bytes)
+            other = root/'results/bob-realize-entry-prepare.json'
+            other.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(RuntimeError,'^S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL$'):
+                command(runner,'bob-realize-entry-prepare',1,operation)
+            self.assertEqual(calls,['command'])
+
+
 class S06StableHistoryTests(unittest.TestCase):
     def test_new_capture_waits_for_successor_and_old_or_partial_bytes_are_preserved(self):
         source = DRIVER.with_name('dpos-s06.py')
@@ -1722,6 +1801,11 @@ class S06ExitRunwayTests(unittest.TestCase):
         for height,expected in [(840,None),(841,963),(948,963),(960,963),(961,963),(962,963),
                                 (963,None),(1080,None),(1081,1203),(1200,1203),(1203,None)]:
             with self.subTest(height=height):self.assertEqual(boundary(height),expected)
+        for height,expected in [(1340,None),(1341,1443),(1440,1443),(1442,1443),(1443,None)]:
+            with self.subTest(late_height=height):self.assertEqual(boundary(height,100),expected)
+        for invalid in (0,240,True):
+            with self.subTest(runway=invalid),self.assertRaisesRegex(RuntimeError,'^S06_RESERVATION_RUNWAY$'):
+                boundary(1340,invalid)
         heights = iter([948,963])
         events = []
         def until(observe,predicate,code,seconds):

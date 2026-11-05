@@ -1199,3 +1199,297 @@ fn genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets
             .is_err()
     );
 }
+
+#[test]
+#[ignore = "genuine claim proofs, eight authenticated handovers and original guarded-store replay"]
+fn genuine_prepaid_public_completion_after_eighth_handover_keeps_optional_closed() {
+    use cec_core::handover::Capacity;
+    use cec_nam::dpos::{Action, Artifacts as ClaimArtifacts, Witness};
+    let directory = Directory::new();
+    let identities = (0..4)
+        .map(|i| ProvisionedIdentity::provision(&config(&directory.0, i).identity).unwrap())
+        .collect::<Vec<_>>();
+    let public = identities
+        .iter()
+        .map(ProvisionedIdentity::public_key)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let mut f = fixture(&public);
+    let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
+    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v1");
+    descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
+        cec_core::pndr_s28_capacity::DposS06Local::identity()
+    ));
+    f.descriptor = cj::encode(&descriptor).unwrap();
+    f.trust.descriptor = cec_ledger::descriptor_digest(&f.descriptor);
+    let crypto = NativeCrypto::new();
+    let initial = f.ledger(&crypto);
+    let mut authority = initial.cec_roster_at(1).unwrap();
+    let mut writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            DurableWriter::create_nam_with_limits(
+                config(&directory.0, i),
+                id,
+                f.ledger(&crypto),
+                limits(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let artifacts = ClaimArtifacts::derive().unwrap();
+    let claim_bytes = |witness: &Witness| {
+        f.prover
+            .fund_claim(f.genesis.context(), &artifacts, witness, vec![], &[], 0)
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+    let certify = |writers: &[DurableWriter], bytes: &[u8]| {
+        let ledger = writers[0].snapshot().unwrap();
+        let roster = ledger.cec_roster_at(ledger.height() + 1).unwrap();
+        let reserves = writers
+            .iter()
+            .map(|w| vote(w.reserve(bytes).unwrap()))
+            .collect::<Vec<_>>();
+        let rc = certificate(&ledger, &roster, Phase::Reserve, &reserves);
+        let publishes = writers
+            .iter()
+            .map(|w| vote(w.publish(bytes, &rc.encode().unwrap()).unwrap()))
+            .collect::<Vec<_>>();
+        let pc = certificate(&ledger, &roster, Phase::Publish, &publishes);
+        let mut entry = vec![];
+        put_bytes(
+            &mut entry,
+            &Receipt::encode_selected(bytes, &rc, &pc, ReceiptProfile::Nam).unwrap(),
+        )
+        .unwrap();
+        entry
+    };
+    // Delegation exits keep all four operators active. Three fresh Reserve
+    // votes can then certify completion while the fourth tests Publish-only.
+    let entitlements = f
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .filter(|e| e.role == gp::Role::Delegation)
+        .cloned()
+        .collect::<Vec<_>>();
+    let adoption_for = |ledger: &Ledger, entitlement: &gp::Entitlement| {
+        let staking = ledger.staking().unwrap();
+        Witness::adoption(
+            staking.binding(),
+            staking.checkpoint(),
+            entitlement.identity,
+            field(77).field(),
+            staking.initial_metadata(entitlement.identity).unwrap(),
+            ledger.descriptor().nam_context().identity(),
+            FieldBytes::new(ledger.root()).unwrap(),
+        )
+        .unwrap()
+    };
+    let adoption = adoption_for(&initial, &entitlements[0]);
+    let active = adoption.output_claims()[0].clone();
+    let bytes = claim_bytes(&adoption);
+    advance(&writers, &[certify(&writers, &bytes)]);
+    let ledger = writers[0].snapshot().unwrap();
+    let staking = ledger.staking().unwrap();
+    let tree = cec_nam::proof::NoteTree::new(staking.commitments()).unwrap();
+    let cm = active
+        .commitment(staking.binding(), ClaimArtifacts::profile())
+        .unwrap();
+    let position = staking.commitments().iter().position(|c| *c == cm).unwrap();
+    let nf = active
+        .nullifier(
+            staking.binding(),
+            ClaimArtifacts::profile(),
+            field(77).field(),
+        )
+        .unwrap();
+    let request = Witness::continuation(
+        staking.binding(),
+        staking.checkpoint(),
+        tree.root(),
+        &[active.clone()],
+        vec![tree.membership(position as u32).unwrap()],
+        field(77).field(),
+        staking
+            .requested_metadata(&active.metadata, active.metadata.units, nf.bytes())
+            .unwrap(),
+        Action::RequestExit,
+        None,
+        ledger.descriptor().nam_context().identity(),
+        FieldBytes::new(ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let pending = request.output_claims()[0].clone();
+    let bytes = claim_bytes(&request);
+    advance(&writers, &[certify(&writers, &bytes)]);
+    let capacity = Capacity::DposS06Local;
+    for transition_number in 1..=cec_core::handover::MAX_TRANSITIONS {
+        let boundary = u64::from(transition_number) * cec_ledger::staking::EPOCH + 1;
+        while writers[0].snapshot().unwrap().height() < boundary {
+            advance(&writers, &[]);
+        }
+        let ledger = writers[0].snapshot().unwrap();
+        let target = ledger.cec_roster_at(ledger.height() + 1).unwrap();
+        let transition = writers[0].handover_transition().unwrap();
+        assert_eq!(transition.old.tag, authority.authority_tag().unwrap());
+        assert_eq!(transition.target.tag, target.authority_tag().unwrap());
+        assert_eq!(transition.target.active_signers().count(), 4);
+        let reports = writers
+            .iter()
+            .map(|w| w.seal_financial(&transition).unwrap())
+            .collect();
+        let manifest = Manifest::new_with_capacity(reports, &authority, &target, capacity).unwrap();
+        let acks = writers
+            .iter()
+            .map(|w| w.install_financial(&manifest).unwrap())
+            .collect();
+        let completion = Completion { manifest, acks };
+        completion
+            .verify_with_capacity(&authority, &target, capacity)
+            .unwrap();
+        for writer in &writers {
+            writer.release_financial(&completion).unwrap();
+            assert!(writer.financial_handover_status().unwrap().ready);
+        }
+        authority = target;
+    }
+    let ledger = writers[0].snapshot().unwrap();
+    assert_eq!(ledger.height(), 1921);
+    let staking = ledger.staking().unwrap();
+    let fees_before = staking.funded_fee_atoms();
+    let paid_before = staking
+        .diagnostics_for(pending.metadata.pool)
+        .unwrap()
+        .paid_native;
+    let tree = cec_nam::proof::NoteTree::new(staking.commitments()).unwrap();
+    let cm = pending
+        .commitment(staking.binding(), ClaimArtifacts::profile())
+        .unwrap();
+    let position = staking.commitments().iter().position(|c| *c == cm).unwrap();
+    let realized = staking.realized_metadata(&pending.metadata).unwrap();
+    let realization = Witness::continuation(
+        staking.binding(),
+        staking.checkpoint(),
+        tree.root(),
+        &[pending],
+        vec![tree.membership(position as u32).unwrap()],
+        field(77).field(),
+        vec![realized],
+        Action::RealizeExit,
+        None,
+        ledger.descriptor().nam_context().identity(),
+        FieldBytes::new(ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let completion_bytes = claim_bytes(&realization);
+    let tx = Candidate::decode(&completion_bytes)
+        .unwrap()
+        .identity()
+        .unwrap();
+    // Genuine, currently valid new Transfer and new claim remain optional.
+    let position = source(&f, 88);
+    let ordinary = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Payment,
+            vec![spend(&f, &ledger, position, 88)],
+            &[output(
+                NATIVE,
+                f.genesis.opening(position).unwrap().amount - 1,
+                88,
+            )],
+            1,
+        )
+        .unwrap();
+    let new_claim = claim_bytes(&adoption_for(&ledger, &entitlements[1]));
+    let mut forged = Candidate::decode(&completion_bytes).unwrap();
+    forged.proof[0] ^= 1;
+    let forged = forged.encode().unwrap();
+    let before = writers[0].status().unwrap();
+    assert!(writers[0].reserve(&ordinary).is_err());
+    assert!(writers[0].reserve(&new_claim).is_err());
+    assert!(writers[0].reserve(&forged).is_err());
+    assert_eq!(
+        writers[0].status().unwrap().durable_sequence,
+        before.durable_sequence
+    );
+    assert_eq!(
+        writers[0].status().unwrap().reserve_count,
+        before.reserve_count
+    );
+    let reserves = writers[..3]
+        .iter()
+        .map(|w| vote(w.reserve(&completion_bytes).unwrap()))
+        .collect::<Vec<_>>();
+    let rc = certificate(&ledger, &authority, Phase::Reserve, &reserves);
+    // Reopen the SAME guard/database and recover the exact emitted signature.
+    drop(writers.remove(0));
+    writers.insert(
+        0,
+        DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), limits())
+            .unwrap(),
+    );
+    assert_eq!(
+        vote(writers[0].reserve(&completion_bytes).unwrap()),
+        reserves[0]
+    );
+    let publish_only_before = writers[3].status().unwrap().reserve_count;
+    assert!(
+        !writers[3]
+            .financial_candidate_status(tx)
+            .unwrap()
+            .payment_known
+    );
+    let publish_only = vote(
+        writers[3]
+            .publish(&completion_bytes, &rc.encode().unwrap())
+            .unwrap(),
+    );
+    assert_eq!(
+        writers[3].status().unwrap().reserve_count,
+        publish_only_before
+    );
+    let mut publishes = writers[..3]
+        .iter()
+        .map(|w| vote(w.publish(&completion_bytes, &rc.encode().unwrap()).unwrap()))
+        .collect::<Vec<_>>();
+    publishes.push(publish_only);
+    let pc = certificate(&ledger, &authority, Phase::Publish, &publishes);
+    let mut entry = vec![];
+    put_bytes(
+        &mut entry,
+        &Receipt::encode_selected(&completion_bytes, &rc, &pc, ReceiptProfile::Nam).unwrap(),
+    )
+    .unwrap();
+    advance(&writers, &[entry]);
+    for writer in &writers {
+        let after = writer.snapshot().unwrap();
+        assert!(after.applied().contains_key(&tx));
+        assert_eq!(after.staking().unwrap().funded_fee_atoms(), fees_before);
+        assert_eq!(
+            after
+                .staking()
+                .unwrap()
+                .diagnostics_for(realization.statement.outputs[0].1.pool)
+                .unwrap()
+                .paid_native,
+            paid_before
+        );
+    }
+    drop(writers.remove(3));
+    let reopened =
+        DurableWriter::open_nam_with_limits(config(&directory.0, 3), f.ledger(&crypto), limits())
+            .unwrap();
+    assert!(reopened.snapshot().unwrap().applied().contains_key(&tx));
+    assert_eq!(
+        reopened.financial_handover_status().unwrap().financial,
+        authority.authority_tag()
+    );
+}

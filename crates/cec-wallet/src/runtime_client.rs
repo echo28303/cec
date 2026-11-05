@@ -696,39 +696,16 @@ impl RuntimeClient {
             return Err(ClientError::Context);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
-        if matches!(
-            &current.record.request.command,
-            TypedRuntimeCommand::Staking { .. }
-        ) {
+        if let TypedRuntimeCommand::Staking { operation } = &current.record.request.command {
             // The encrypted owner's retained plans/candidates answer uncertainty.
             // Query never repeats preparation, proof dispatch or submission.
             return runtime_ipc::call(
                 &self.socket,
                 TypedRuntimeCommand::Staking {
-                    operation: match &current.record.request.command {
-                        TypedRuntimeCommand::Staking {
-                            operation:
-                                crate::dpos_owner::Command::Deposit {
-                                    fee,
-                                    pool,
-                                    role,
-                                    principal_atoms,
-                                    source,
-                                },
-                        } => crate::dpos_owner::Command::LookupDeposit {
-                            fee: *fee,
-                            pool: pool.clone(),
-                            role: *role,
-                            principal_atoms: *principal_atoms,
-                            source: source.clone(),
-                        },
-                        TypedRuntimeCommand::Staking {
-                            operation: crate::dpos_owner::Command::Adopt { fee, entitlement },
-                        } => crate::dpos_owner::Command::LookupAdopt {
-                            fee: *fee,
-                            entitlement: entitlement.clone(),
-                        },
-                        _ => crate::dpos_owner::Command::Status,
+                    operation: if operation.prepares_plan() {
+                        operation.preparation_lookup().ok_or(ClientError::Invalid)?
+                    } else {
+                        crate::dpos_owner::Command::Status
                     },
                 },
             )
@@ -1825,6 +1802,106 @@ mod tests {
             request_before
         );
         assert_eq!(fs::read(receipt_path).unwrap(), receipt_before);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_unknown_preparation_queries_exact_lookup_without_receipt_or_request_mutation() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let original = crate::dpos_owner::Command::RealizeEntry {
+            fee: 7,
+            claim: "c3".repeat(32),
+        };
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: original.clone(),
+            })
+            .unwrap();
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        let mut receipt = deposit_refusal_receipt(&retained);
+        receipt.phase = ReceiptPhase::DeliveryAttemptedUnknown;
+        receipt.response = unknown(None);
+        new_file(&receipt_path, &encode(&receipt).unwrap()).unwrap();
+        let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt_before = fs::read(&receipt_path).unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                let TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::LookupPreparation { original: selected },
+                } = message.command
+                else {
+                    panic!("query must not dispatch preparation or generic status")
+                };
+                assert_eq!(
+                    serde_json::to_value(selected).unwrap(),
+                    serde_json::to_value(&original).unwrap()
+                );
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.staking = Some(
+                    serde_json::json!({"plan":"a1".repeat(32),"retained":true,"audited":true}),
+                );
+                message.reply.send(response).unwrap();
+            }
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        let response = client.query_original(&retained).unwrap();
+        assert_eq!(response.staking.unwrap()["plan"], "a1".repeat(32));
+        let reopened = fixture.client();
+        let same = reopened.load(retained.local_request_id()).unwrap();
+        assert!(reopened.query_original(&same).unwrap().status == ResponseStatus::Observed);
+        actor.join().unwrap();
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            request_before
+        );
+        assert_eq!(fs::read(receipt_path).unwrap(), receipt_before);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_unsupported_preparation_and_changed_request_fail_before_ipc() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let unsupported = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Split {
+                    fee: 7,
+                    claim: "c3".repeat(32),
+                    units: 3,
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            client.query_original(&unsupported),
+            Err(ClientError::Invalid)
+        ));
+        let mut changed = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::RealizeEntry {
+                    fee: 7,
+                    claim: "c3".repeat(32),
+                },
+            })
+            .unwrap();
+        changed.record.request_sha256_hex = "ff".repeat(32);
+        assert!(matches!(
+            client.query_original(&changed),
+            Err(ClientError::Context)
+        ));
+        assert!(
+            RuntimeClient::open(&fixture.directory.join("another.sock"), &client.state).is_err()
+        );
+        assert!(!client.receipt_file(&unsupported).unwrap().exists());
+        assert!(!fixture.socket().exists());
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]

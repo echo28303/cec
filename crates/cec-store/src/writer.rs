@@ -2171,7 +2171,11 @@ impl DurableWriter {
         validated.check_current(&g.state.ledger, &event)?;
         g.state.require_fast_path()?;
         let mut planned = g.state.local.clone();
-        let outcome = planned.reserve(&facts(p))?;
+        let outcome = if g.state.p8_completion(p)? {
+            planned.reserve_completion(&facts(p))?
+        } else {
+            planned.reserve(&facts(p))?
+        };
         if outcome == Outcome::AlreadyCheckpointed {
             return Ok(VoteOutcome::AlreadyCheckpointed);
         }
@@ -2198,7 +2202,11 @@ impl DurableWriter {
         let reserve = validated.reserve.as_ref().ok_or(StoreError::Integrity)?;
         let tx = *payment.tx_id();
         let mut planned = g.state.local.clone();
-        let planned_outcome = planned.publish(&facts(payment), reserve)?;
+        let planned_outcome = if g.state.p8_completion(payment)? {
+            planned.publish_completion(&facts(payment), reserve)?
+        } else {
+            planned.publish(&facts(payment), reserve)?
+        };
         if planned_outcome == Outcome::ExistingIntent
             && planned == g.state.local
             && g.completed_publication(&event, tx)?

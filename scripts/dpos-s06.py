@@ -28,15 +28,16 @@ ROLES = ('alice','bob','carol')
 DEVICE_NAMES = ('p','q','r')
 
 
-def exit_reservation_boundary(height):
+def exit_reservation_boundary(height,runway=120):
     """Local journey scheduling; no native rule or authority changes here."""
     need(type(height) is int and 0 < height < 4096,'S06_RESERVATION_RUNWAY_HEIGHT')
+    need(type(runway) is int and 0 < runway < 240,'S06_RESERVATION_RUNWAY')
     base,offset = divmod(height,240)
     base *= 240
     if base and offset < 3:return base+3
     # Measured Submit/Confirm and held-entry Prepare/Prove/Reserve need about
     # 100 blocks. Leave 120 before the removal snapshot in this local fixture.
-    return base+243 if 240-offset < 120 else None
+    return base+243 if 240-offset < runway else None
 
 
 def policy(path):
@@ -302,7 +303,8 @@ class Journey(base.Journey):
                 retained = read(candidate)
                 scope = native['provenance'].get('scope')
                 need(scope in ('S06 run-02 financial completion capacity correction',
-                               'S06 run-02 retained publication receipt completion'),
+                               'S06 run-02 retained publication receipt completion',
+                               'S06 run-02 prepaid completion admission correction'),
                      'S06_NATIVE_CORRECTION_SCOPE')
                 expected = dict(scope=scope,root=str(root),
                     native_manifest_sha256=sha(directory/'manifest.json'),run_id=manifest['run_id'],
@@ -314,7 +316,8 @@ class Journey(base.Journey):
                     local_authorization_sha256=sha(directory/'pndr-local-authorization.json'),
                     retained_candidate_file_sha256=sha(candidate),retained_candidate_sha256=retained['candidate_sha256'],
                     retained_transaction=retained['transaction'])
-                if scope == 'S06 run-02 retained publication receipt completion':
+                if scope in ('S06 run-02 retained publication receipt completion',
+                             'S06 run-02 prepaid completion admission correction'):
                     witness = root/'retained-publication-witness.json'
                     value = read(witness)
                     need(value.get('schema') == 'cec-dpos-s06-retained-publication-v1'
@@ -323,6 +326,12 @@ class Journey(base.Journey):
                          and value.get('transaction') == retained['transaction'],
                          'S06_RETAINED_PUBLICATION_BINDING')
                     expected['retained_publication_witness_sha256'] = sha(witness)
+                if scope == 'S06 run-02 prepaid completion admission correction':
+                    witness = root/'prepaid-completion-witness.json'
+                    need(witness.is_file() and not witness.is_symlink()
+                         and witness.stat().st_mode & 0o777 == 0o600,
+                         'S06_PREPAID_COMPLETION_WITNESS_MODE')
+                    expected['prepaid_completion_witness_sha256'] = sha(witness)
             else:
                 candidate = root/'results/alice-topup-prove-candidate.json'
                 retained = read(candidate)
@@ -561,13 +570,37 @@ class Journey(base.Journey):
         path = root/'requests'/f'{label}.json'
         exact(path,base.encoded(dict(schema='cec-dpos-s06-command-v1',label=label,owner=owner,operation=operation)))
         result = root/'results'/f'{label}.json'
-        if result.exists(): return read(result)
         extra = {}
+        preparation = label.endswith('-prepare')
+        def plan_result(value):
+            response = value.get('response',{})
+            staking = response.get('staking') or {}
+            plan = staking.get('plan')
+            return (response.get('status') == 'observed' and isinstance(plan,str)
+                    and len(plan) == 64 and all(c in '0123456789abcdef' for c in plan))
+        if result.exists():
+            previous = read(result)
+            if not preparation or plan_result(previous):return previous
+            need(root == ROOTS[1] and owner == 0 and label == 'alice-realize-entry-prepare'
+                 and operation.get('op') == 'realize_entry'
+                 and (root/'requests'/f'{label}.retained').is_file()
+                 and isinstance(previous.get('response',{}).get('staking',{}).get('plans'),list),
+                 'S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL')
+            # Preserve the original UNKNOWN receipt and misclassified status
+            # result. This named correction only reads the original plan.
+            result = root/'results'/f'{label}-reconciled.json'
+            extra['CEC_DPOS_S06_RECONCILE_PREPARATION'] = 'retained-realize-entry-v1'
+            if result.exists():
+                reconciled = read(result)
+                need(plan_result(reconciled),'S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL')
+                return reconciled
         if (root == ROOTS[1] and owner == 0 and label == 'alice-adopt-prepare'
             and (root/'requests/alice-adopt-prepare.history-continuation.json').exists()):
             extra['CEC_DPOS_S06_ADOPT_REFUSAL_CORRECTION'] = 'stable-commit-capture-v1'
         self.step('command',CEC_DPOS_S06_REQUEST=str(path),**extra)
-        return read(result)
+        value = read(result)
+        need(not preparation or plan_result(value),'S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL')
+        return value
 
     def status(self,owner):
         self.ordinal += 1
@@ -585,10 +618,15 @@ class Journey(base.Journey):
         proved = self.command(label+'-prove',owner,dict(op='prove',plan=plan))
         tx = next(row['tx'] for row in proved['status']['plans'] if row['plan'] == plan)
         self.command(label+'-check',owner,dict(op='check',plan=plan))
-        if (label == 'alice-full-self-exit'
-            and not (root/'requests/alice-full-self-exit-submit.retained').exists()):
-            self.reserve_before_removal()
-        self.handover()
+        runway = {'alice-full-self-exit':120,'bob-pending-topup':100}.get(label)
+        if runway is not None and not (root/'requests'/f'{label}-submit.retained').exists():
+            # Recheck after handover work, immediately before first Submit.
+            # Every attempted Submit retains its original continuation path.
+            while True:
+                self.reserve_before_removal(runway)
+                self.handover()
+                if exit_reservation_boundary(self.height(),runway) is None:break
+        else:self.handover()
         self.command(label+'-submit',owner,dict(op='submit',plan=plan))
         if label == 'bob-move' and self.native_correction_scope == 'S06 run-02 financial completion capacity correction':
             self.continue_original_move_submission(label,owner,plan)
@@ -603,9 +641,9 @@ class Journey(base.Journey):
         need(confirmed['transaction'] == tx and confirmed['height'] == at,'S06_AUTHENTICATED_EXACT_CONFIRM')
         return confirmed
 
-    def reserve_before_removal(self):
+    def reserve_before_removal(self,runway=120):
         while True:
-            through = exit_reservation_boundary(self.height())
+            through = exit_reservation_boundary(self.height(),runway)
             if through is None:return
             need(through+240 < 4096,'S06_EPOCH_HEADROOM')
             self.until(self.height,lambda h:h>=through,'S06_OLD_AUTHORITY_RESERVATION_RUNWAY',
@@ -754,6 +792,11 @@ class Journey(base.Journey):
                      and int(row['amount']) == amount for row in read(intake)['notes']),'S06_RETAINED_TRANSFER_INTAKE')
             return record['transaction']
         self.handover()
+        if (label in ('retain-exact-redemption-fee','exact-redeemed-note-onward')
+            and not (root/'requests'/f'{label}-approval.json').exists()):
+            # The earlier ordinary intake used 36 blocks; leave room for this
+            # larger recovered archive before admission changes at release8.
+            need(self.height()+100 <= 1920,'S06_FRESH_PAYOUT_TRANSFER_HEADROOM')
         self.step('transfer',CEC_DPOS_S06_REQUEST=str(path))
         tx = read(root/'results'/f'{label}.json')['transaction']
         def included():
@@ -1066,14 +1109,9 @@ class Journey(base.Journey):
             need(recovered_move['height'] > move_result['effective_height']
                  and destination['backing']*move_quote['destination_supply'] > move_quote['destination_backing']*destination['supply'],
                  'S06_DESTINATION_EARNS_REAL_REWARDS_BEFORE_PRIVATE_REALIZATION')
-            self.settle('restored-realize-move',1,lambda:self.claim_operation(1,[11],source_pool,'realize_move'))
-            moved_ids = read(root/'results/restored-realize-move-prepare.json')['response']['staking']['outputs']
-            destination_claim = next(c for c in self.status(1)['claims'] if c['claim'] in moved_ids and c['class'] == 3 and c['pool'] == target_pool)
-            need(destination_claim['units'] == move_quote['destination_units'],'S06_MOVE_REALIZATION_DOES_NOT_REPRICE')
-            self.boundary(late_deposit['height'])
-            self.handover()
-            self.settle('restored-realize-pending',1,lambda:self.claim_operation(1,[12],target_pool,'realize_entry'))
-            self.refund_entry_residuals(1)
+            # Finish the recovered exit and exact payout spend before waiting
+            # for the late entry. Fresh ordinary admission ends at MAX8;
+            # authenticated prepaid claim completions retain their own route.
             self.settle('restored-realize-exit',1,lambda:self.claim_operation(1,[7],source_pool,'realize'))
             exit_claim = self.lineage_claim(1,'restored-realize-exit','restored-close-exit',4,source_pool,'close')
             cut = self.snapshot('maturing')
@@ -1086,26 +1124,36 @@ class Journey(base.Journey):
             self.settle('restored-close-exit',1,dict(op='close',fee=fee,claim=exit_claim['claim']))
             self.snapshot('redemption-fee-before')
             available = int(read(root/'s06-redemption-fee-before-owner-1-snapshot.json')['balances']['00'*32])
-            need(available > 2*fee,'S06_EXACT_REDEMPTION_FEE_HEADROOM')
-            # A genuine ordinary payment leaves exactly the explicit redemption
-            # fee. Redemption then consumes it and emits the only liquid note.
-            self.transfer('retain-exact-redemption-fee',1,2,available-2*fee)
+            need(available > 5*fee,'S06_EXACT_REDEMPTION_FEE_HEADROOM')
+            # Retain the owner's existing funding for Redeem, Move, Entry and
+            # its possible residual refund. No replacement funding is needed.
+            self.transfer('retain-exact-redemption-fee',1,2,available-5*fee)
             self.snapshot('redemption-fee-selected')
-            need(int(read(root/'s06-redemption-fee-selected-owner-1-snapshot.json')['balances']['00'*32]) == fee,'S06_EXACT_FEE_BEFORE_REDEMPTION')
+            need(int(read(root/'s06-redemption-fee-selected-owner-1-snapshot.json')['balances']['00'*32]) == 4*fee,'S06_EXACT_FEE_BEFORE_REDEMPTION')
             mature_claim = self.lineage_claim(1,'restored-close-exit','restored-redeem',6,source_pool,'redeem')
             redemption = self.settle('restored-redeem',1,dict(op='redeem',fee=fee,claim=mature_claim['claim']))
-            need(redemption['payout_atoms'] > fee+1 and redemption['payout_nullifier'],'S06_USABLE_REDEEMED_NOTE')
+            need(redemption['payout_atoms']-fee-1 > 3*fee and redemption['payout_nullifier'],'S06_USABLE_REDEEMED_NOTE')
             self.snapshot('redemption')
             liquid = read(root/'s06-redemption-owner-1-snapshot.json')
             spendable = [row for row in liquid['notes'] if row['eligible'] and row['asset'] == '00'*32]
-            need(len(spendable) == 1 and spendable[0]['nullifier'] == redemption['payout_nullifier']
-                 and int(spendable[0]['amount']) == redemption['payout_atoms'],'S06_ONLY_EXACT_AUTHENTICATED_PAYOUT_LIQUID')
+            payout = [row for row in spendable if row['nullifier'] == redemption['payout_nullifier']]
+            need(len(payout) == 1 and int(payout[0]['amount']) == redemption['payout_atoms']
+                 and sum(int(row['amount']) for row in spendable if row['nullifier'] != redemption['payout_nullifier']) == 3*fee,
+                 'S06_EXACT_AUTHENTICATED_PAYOUT_AND_RETAINED_FEES')
             onward = self.transfer('exact-redeemed-note-onward',1,2,redemption['payout_atoms']-fee-1,redemption['payout_nullifier'])
             received = read(root/'s06-exact-redeemed-note-onward-received-owner-2-snapshot.json')
             need(any(row['origin'] == onward and row['eligible'] and row['asset'] == '00'*32
                      and int(row['amount']) == redemption['payout_atoms']-fee-1 for row in received['notes']),'S06_EXACT_PAYOUT_RECIPIENT_SPENDABLE')
             change = read(root/'s06-exact-redeemed-note-onward-received-owner-1-snapshot.json')
             need(any(row['origin'] == onward and row['eligible'] and row['asset'] == '00'*32 and int(row['amount']) == 1 for row in change['notes']),'S06_EXACT_OWNER_CHANGE_SPENDABLE')
+            self.settle('restored-realize-move',1,lambda:self.claim_operation(1,[11],source_pool,'realize_move'))
+            moved_ids = read(root/'results/restored-realize-move-prepare.json')['response']['staking']['outputs']
+            destination_claim = next(c for c in self.status(1)['claims'] if c['claim'] in moved_ids and c['class'] == 3 and c['pool'] == target_pool)
+            need(destination_claim['units'] == move_quote['destination_units'],'S06_MOVE_REALIZATION_DOES_NOT_REPRICE')
+            self.boundary(late_deposit['height'])
+            self.handover()
+            self.settle('restored-realize-pending',1,lambda:self.claim_operation(1,[12],target_pool,'realize_entry'))
+            self.refund_entry_residuals(1)
             self.step('recovery-reopen')
             final = self.snapshot('final')
             need(len(final['power']) == 3 and final['latest_reward_atoms'] == 4000000

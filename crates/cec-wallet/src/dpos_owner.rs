@@ -63,6 +63,10 @@ pub enum Command {
         fee: u64,
         entitlement: String,
     },
+    /// Exact original claim preparation DATA, never a request to prepare again.
+    LookupPreparation {
+        original: Box<Command>,
+    },
     /// Only the requested cutoff is supplied. The verified owner history owns
     /// its financial key, pool, cursor, exact earned units and origin binding.
     Commission {
@@ -153,6 +157,64 @@ impl DepositRole {
     }
 }
 impl Command {
+    pub(crate) fn prepares_plan(&self) -> bool {
+        !matches!(
+            self,
+            Self::LookupDeposit { .. }
+                | Self::LookupAdopt { .. }
+                | Self::LookupPreparation { .. }
+                | Self::Prove { .. }
+                | Self::Check { .. }
+                | Self::Submit { .. }
+                | Self::Confirm { .. }
+                | Self::Sync { .. }
+                | Self::Status
+        )
+    }
+
+    fn claim_preparation(&self) -> bool {
+        matches!(
+            self,
+            Self::RealizeEntry { .. }
+                | Self::RefundEntry { .. }
+                | Self::Move { .. }
+                | Self::RealizeMove { .. }
+                | Self::Request { .. }
+                | Self::Realize { .. }
+                | Self::Close { .. }
+                | Self::Redeem { .. }
+        )
+    }
+
+    pub(crate) fn preparation_lookup(&self) -> Option<Self> {
+        if !self.valid() {
+            return None;
+        }
+        match self {
+            Self::Deposit {
+                fee,
+                pool,
+                role,
+                principal_atoms,
+                source,
+            } => Some(Self::LookupDeposit {
+                fee: *fee,
+                pool: pool.clone(),
+                role: *role,
+                principal_atoms: *principal_atoms,
+                source: source.clone(),
+            }),
+            Self::Adopt { fee, entitlement } => Some(Self::LookupAdopt {
+                fee: *fee,
+                entitlement: entitlement.clone(),
+            }),
+            original if original.claim_preparation() => Some(Self::LookupPreparation {
+                original: Box::new(original.clone()),
+            }),
+            _ => None,
+        }
+    }
+
     /// IPC shape checks carry no financial or replay authority.
     pub fn valid(&self) -> bool {
         let identity = |s: &str| id(s).is_ok_and(|id| id != [0; 32]);
@@ -209,8 +271,102 @@ impl Command {
             | Self::Confirm { plan } => identity(plan),
             Self::Sync { height } => *height > 0,
             Self::Status => true,
+            Self::LookupPreparation { original } => {
+                original.claim_preparation() && original.valid()
+            }
         }
     }
+}
+
+struct ClaimPreparationTerms {
+    action: Action,
+    fee: u64,
+    claim: Id,
+    units: Option<u64>,
+    destination: Option<Id>,
+}
+impl ClaimPreparationTerms {
+    fn original(command: &Command) -> Result<Self> {
+        if !command.valid() {
+            return Err(WalletError::Request);
+        }
+        let (action, fee, claim, units, destination) = match command {
+            Command::RealizeEntry { fee, claim } => (Action::RealizeEntry, fee, claim, None, None),
+            Command::RefundEntry { fee, claim } => (Action::RefundEntry, fee, claim, None, None),
+            Command::RealizeMove { fee, claim } => (Action::RealizeMove, fee, claim, None, None),
+            Command::Request { fee, claim, units } => {
+                (Action::RequestExit, fee, claim, Some(*units), None)
+            }
+            Command::Move {
+                fee,
+                claim,
+                units,
+                destination,
+            } => (
+                Action::RequestMove,
+                fee,
+                claim,
+                Some(*units),
+                Some(id(destination)?),
+            ),
+            Command::Realize { fee, claim } => (Action::RealizeExit, fee, claim, None, None),
+            Command::Close { fee, claim } => (Action::Settle, fee, claim, None, None),
+            Command::Redeem { fee, claim } => (Action::Redeem, fee, claim, None, None),
+            _ => return Err(WalletError::Request),
+        };
+        Ok(Self {
+            action,
+            fee: *fee,
+            claim: id(claim)?,
+            units,
+            destination,
+        })
+    }
+
+    fn matches(&self, plan: &PlanData, statement: &dpos::Statement) -> bool {
+        statement.action == self.action
+            && plan.fee == self.fee
+            && statement.move_destination == self.destination
+            && self.units.is_none_or(|units| {
+                statement.outputs.last().is_some_and(|(_, metadata)| {
+                    metadata.units.get() == units
+                        && metadata.class
+                            == if self.action == Action::RequestMove {
+                                dpos::Class::MoveReserved
+                            } else {
+                                dpos::Class::Reserved
+                            }
+                })
+            })
+    }
+}
+
+fn retained_claim_preparation(
+    plans: Vec<PlanData>,
+    terms: &ClaimPreparationTerms,
+    secret: FieldBytes,
+) -> Result<PlanData> {
+    let mut selected = None;
+    for plan in plans {
+        let witness = plan.witness(secret)?;
+        let statement = &witness.statement;
+        let inputs = witness
+            .input_claims()
+            .iter()
+            .map(|claim| {
+                checked(claim.commitment(statement.binding, statement.profile)).map(|cm| cm.bytes())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if inputs.contains(&terms.claim) {
+            if inputs.len() != 1
+                || !terms.matches(&plan, statement)
+                || selected.replace(plan).is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+    }
+    selected.ok_or(WalletError::RecoveryGuarded)
 }
 
 fn deposit_terms_match(
@@ -1018,6 +1174,7 @@ impl DposOwnerContext<'_> {
                 source,
             } => self.lookup_deposit(fee, id(&pool)?, role, principal_atoms, id(&source)?),
             Command::LookupAdopt { fee, entitlement } => self.lookup_adopt(fee, id(&entitlement)?),
+            Command::LookupPreparation { original } => self.lookup_preparation(&original),
             Command::Sync { height } => {
                 if height < self.view.height() {
                     return Err(WalletError::History);
@@ -1052,6 +1209,72 @@ impl DposOwnerContext<'_> {
             action => Ok(serde_json::to_value(self.dpos_prepare(action)?)
                 .map_err(|_| WalletError::Artifact)?),
         }
+    }
+    fn lookup_preparation(&mut self, original: &Command) -> Result<Value> {
+        if !self.genesis.ledger().descriptor().dpos_s06_local() {
+            return Err(WalletError::Network);
+        }
+        // dpos_gate audited every protected plan/candidate/source/lock. Select
+        // only the original exact claim opening; no plan is inferred or created.
+        let terms = ClaimPreparationTerms::original(original)?;
+        let secret = self.wallet.nam_secret()?;
+        let plan = retained_claim_preparation(self.wallet.store.dpos_plans()?, &terms, secret)?;
+        let witness = plan.witness(secret)?;
+        let statement = &witness.statement;
+        let state = self
+            .view
+            .staking()
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::Network)?;
+        let context = self.view.network_descriptor().nam_context().clone();
+        if statement.binding != state.binding()
+            || statement.profile != dpos::Artifacts::profile()
+            || statement.nam_context != context.identity()
+            || statement.nullifiers.len() != 1
+            || !state
+                .commitments()
+                .iter()
+                .any(|cm| cm.bytes() == terms.claim)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_selected_claim_actions(statement)?;
+        let nf = statement.nullifiers[0].bytes();
+        if !self.wallet.store.dpos_claim_locked(&nf)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let status = self.wallet.store.dpos_status(&plan.id)?;
+        let inclusion = match status.tx {
+            Some(tx) => self.view.applied(&tx).map_err(|_| WalletError::History)?,
+            None => None,
+        };
+        check_retained_adopt_inclusion(state.claim_spent(nf), status.confirmed, inclusion)?;
+        if inclusion.is_some()
+            && statement
+                .outputs
+                .iter()
+                .any(|(cm, _)| !state.commitments().contains(cm))
+        {
+            return Err(WalletError::History);
+        }
+        for nf in &plan.funding {
+            if self.view.spend(nf).map_err(|_| WalletError::History)? != inclusion.and(status.tx) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(
+            json!({"schema":"cec-dpos-retained-preparation-v1","audited":true,"retained":true,
+            "plan":hex::encode(plan.id),"action":statement.action as u8,"original":original,
+            "inputs":statement.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
+            "input_claims":[hex::encode(terms.claim)],
+            "outputs":statement.outputs.iter().map(|(cm,_)|hex::encode(cm.bytes())).collect::<Vec<_>>(),
+            "fee":plan.fee,"payout_atoms":statement.payout_atoms,
+            "funding_inputs":plan.funding.iter().map(hex::encode).collect::<Vec<_>>(),
+            "owner":hex::encode(self.wallet.nam_owner()?.bytes()),"binding":hex::encode(state.binding()),
+            "profile":hex::encode(statement.profile),"nam_context":hex::encode(context.identity()),
+            "policy":hex::encode(context.policy),"transaction":status.tx.map(hex::encode),
+            "confirmed":status.confirmed,"included":inclusion,"original_advice_available":false}),
+        )
     }
     fn lookup_adopt(&mut self, fee: u64, entitlement: Id) -> Result<Value> {
         if !self.genesis.ledger().descriptor().dpos_s06_local() {
@@ -2157,6 +2380,238 @@ fn dpos_i5_reopened_history_requires_original_admission_and_exact_context() {
 #[cfg(test)]
 mod s06_command_tests {
     use super::*;
+    fn retained_claim_fixture(entry: bool) -> (FieldBytes, PlanData, Command) {
+        use cec_nam::dpos::{Claim, Class, Exposure, Metadata};
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let units = Units::from_atoms(8).unwrap();
+        let source = [6; 32];
+        let metadata = Metadata {
+            pool: [1; 32],
+            role: cec_nam::genesis_partition::Role::Delegation,
+            class: if entry {
+                Class::PendingEntry
+            } else {
+                Class::Active
+            },
+            units,
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: if entry { source } else { [0; 32] },
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new(if entry { source } else { [2; 32] }, units)],
+        };
+        let input = Claim::new(secret.field(), source, metadata.clone()).unwrap();
+        let cm = input
+            .commitment([3; 32], dpos::Artifacts::profile())
+            .unwrap();
+        let tree = cec_nam::proof::NoteTree::new(&[cm]).unwrap();
+        let (action, outputs, command) = if entry {
+            let active = Metadata {
+                class: Class::Active,
+                reservation: [0; 32],
+                effective_height: 2,
+                exposures: vec![Exposure::new([2; 32], units)],
+                ..metadata
+            };
+            (
+                Action::RealizeEntry,
+                vec![active],
+                Command::RealizeEntry {
+                    fee: 0,
+                    claim: hex::encode(cm.bytes()),
+                },
+            )
+        } else {
+            let requested = Units::from_atoms(4).unwrap();
+            let mut outputs = dpos::split_metadata(&metadata, requested).unwrap();
+            let pending = outputs.last_mut().unwrap();
+            pending.class = Class::Reserved;
+            pending.reservation = input
+                .nullifier([3; 32], dpos::Artifacts::profile(), secret.field())
+                .unwrap()
+                .bytes();
+            (
+                Action::RequestExit,
+                outputs,
+                Command::Request {
+                    fee: 0,
+                    claim: hex::encode(cm.bytes()),
+                    units: requested.get(),
+                },
+            )
+        };
+        let root = FieldBytes::from_field(secret.field());
+        let witness = Witness::continuation(
+            [3; 32],
+            [8; 32],
+            tree.root(),
+            &[input],
+            vec![tree.membership(0).unwrap()],
+            secret.field(),
+            outputs,
+            action,
+            None,
+            [9; 32],
+            root,
+        )
+        .unwrap();
+        (
+            secret,
+            PlanData::from_witness(&witness, root.bytes()).unwrap(),
+            command,
+        )
+    }
+
+    #[test]
+    fn retained_preparation_lookup_selects_exact_original_and_refuses_conflicts() {
+        for entry in [false, true] {
+            let (secret, plan, original) = retained_claim_fixture(entry);
+            let before = serde_json::to_vec(&plan).unwrap();
+            let terms = ClaimPreparationTerms::original(&original).unwrap();
+            assert_eq!(
+                retained_claim_preparation(vec![plan.clone()], &terms, secret)
+                    .unwrap()
+                    .id,
+                plan.id
+            );
+            assert!(retained_claim_preparation(vec![], &terms, secret).is_err());
+            assert!(
+                retained_claim_preparation(vec![plan.clone(), plan.clone()], &terms, secret)
+                    .is_err()
+            );
+            let mut changed = ClaimPreparationTerms::original(&original).unwrap();
+            changed.fee += 1;
+            assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
+            changed = ClaimPreparationTerms::original(&original).unwrap();
+            changed.claim = [5; 32];
+            assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
+            changed = ClaimPreparationTerms::original(&original).unwrap();
+            changed.action = Action::Settle;
+            assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
+            changed = ClaimPreparationTerms::original(&original).unwrap();
+            changed.destination = Some([4; 32]);
+            assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
+            if !entry {
+                changed = ClaimPreparationTerms::original(&original).unwrap();
+                changed.units = Some(1);
+                assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
+            }
+            let mut corrupt = plan.clone();
+            corrupt.statement = "invalid".into();
+            assert!(
+                retained_claim_preparation(vec![corrupt, plan.clone()], &terms, secret).is_err()
+            );
+            let wrong_owner = crate::nam_spending_secret(&[8; 32]).unwrap();
+            assert!(retained_claim_preparation(vec![plan.clone()], &terms, wrong_owner).is_err());
+            assert_eq!(serde_json::to_vec(&plan).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn preparation_lookup_is_typed_bounded_and_never_treats_status_as_a_plan() {
+        let claim = hex::encode([6; 32]);
+        let supported = [
+            Command::RealizeEntry {
+                fee: 7,
+                claim: claim.clone(),
+            },
+            Command::RefundEntry {
+                fee: 7,
+                claim: claim.clone(),
+            },
+            Command::RealizeMove {
+                fee: 7,
+                claim: claim.clone(),
+            },
+            Command::Request {
+                fee: 7,
+                claim: claim.clone(),
+                units: 3,
+            },
+            Command::Move {
+                fee: 7,
+                claim: claim.clone(),
+                units: 3,
+                destination: hex::encode([8; 32]),
+            },
+            Command::Realize {
+                fee: 7,
+                claim: claim.clone(),
+            },
+            Command::Close {
+                fee: 7,
+                claim: claim.clone(),
+            },
+            Command::Redeem {
+                fee: 7,
+                claim: claim.clone(),
+            },
+        ];
+        for original in supported {
+            assert!(original.prepares_plan());
+            let lookup = original.preparation_lookup().unwrap();
+            assert!(lookup.valid() && !lookup.prepares_plan());
+            let Command::LookupPreparation { original: echoed } = &lookup else {
+                panic!()
+            };
+            assert_eq!(
+                serde_json::to_value(echoed).unwrap(),
+                serde_json::to_value(&original).unwrap()
+            );
+            assert!(
+                !Command::LookupPreparation {
+                    original: Box::new(lookup)
+                }
+                .valid()
+            );
+        }
+        for not_prepared in [
+            Command::Status,
+            Command::Sync { height: 1 },
+            Command::Prove {
+                plan: claim.clone(),
+            },
+            Command::Check {
+                plan: claim.clone(),
+            },
+            Command::Submit {
+                plan: claim.clone(),
+            },
+            Command::Confirm {
+                plan: claim.clone(),
+            },
+        ] {
+            assert!(!not_prepared.prepares_plan());
+        }
+        let unsupported = Command::Split {
+            fee: 7,
+            claim,
+            units: 3,
+        };
+        assert!(unsupported.prepares_plan() && unsupported.preparation_lookup().is_none());
+        assert!(
+            !Command::LookupPreparation {
+                original: Box::new(unsupported)
+            }
+            .valid()
+        );
+        assert!(
+            Command::RealizeEntry {
+                fee: 7,
+                claim: "00".repeat(32)
+            }
+            .preparation_lookup()
+            .is_none()
+        );
+        assert!(
+            serde_json::from_value::<Command>(
+                json!({"op":"lookup_preparation","original":{"op":"status"},"plan":"invented"})
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn retained_deposit_terms_reject_changed_approval_without_mutation() {
         use cec_nam::dpos::{Class, Exposure, Metadata};

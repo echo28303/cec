@@ -37,6 +37,73 @@ fn identity(root: &Path) -> Check {
 }
 
 const ADOPT_REFUSAL_CORRECTION: &str = "stable-commit-capture-v1";
+const PREPARATION_RECONCILIATION: &str = "retained-realize-entry-v1";
+
+fn preparation_reconciliation_scope(
+    root: &Path,
+    owner: usize,
+    label: &str,
+    operation: &Staking,
+    selection: &str,
+) -> Check {
+    need(
+        selection == PREPARATION_RECONCILIATION
+            && root == Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT)
+            && root.file_name().is_some_and(|name| name == "run-02")
+            && owner == 0
+            && label == "alice-realize-entry-prepare"
+            && matches!(operation, Staking::RealizeEntry { .. }),
+        "S06_EXACT_PREPARATION_RECONCILIATION",
+    )
+}
+
+#[test]
+fn preparation_reconciliation_requires_exact_original_scope() {
+    let root = Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT);
+    let operation = Staking::RealizeEntry {
+        fee: 1,
+        claim: "61".repeat(32),
+    };
+    assert!(
+        preparation_reconciliation_scope(
+            root,
+            0,
+            "alice-realize-entry-prepare",
+            &operation,
+            PREPARATION_RECONCILIATION
+        )
+        .is_ok()
+    );
+    for (owner, label, selection) in [
+        (1, "alice-realize-entry-prepare", PREPARATION_RECONCILIATION),
+        (0, "bob-realize-entry-prepare", PREPARATION_RECONCILIATION),
+        (0, "alice-realize-entry-prepare", "another-reconciliation"),
+    ] {
+        assert!(
+            preparation_reconciliation_scope(root, owner, label, &operation, selection).is_err()
+        );
+    }
+    assert!(
+        preparation_reconciliation_scope(
+            Path::new(cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT),
+            0,
+            "alice-realize-entry-prepare",
+            &operation,
+            PREPARATION_RECONCILIATION
+        )
+        .is_err()
+    );
+    assert!(
+        preparation_reconciliation_scope(
+            root,
+            0,
+            "alice-realize-entry-prepare",
+            &Staking::Status,
+            PREPARATION_RECONCILIATION
+        )
+        .is_err()
+    );
+}
 
 fn stable_commit_adopt_scope(
     root: &Path,
@@ -609,6 +676,24 @@ impl Run {
             Err(_) => return Err("S06_STABLE_COMMIT_SELECTOR".into()),
         };
         let continued_submit = std::env::var("CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT").ok();
+        let reconcile_preparation = match std::env::var("CEC_DPOS_S06_RECONCILE_PREPARATION") {
+            Ok(selection) => {
+                preparation_reconciliation_scope(
+                    &self.root,
+                    request.owner,
+                    &request.label,
+                    &request.operation,
+                    &selection,
+                )?;
+                need(
+                    !adopt_correction && continued_submit.is_none(),
+                    "S06_ONE_CORRECTION",
+                )?;
+                true
+            }
+            Err(std::env::VarError::NotPresent) => false,
+            Err(_) => return Err("S06_PREPARATION_RECONCILIATION_SELECTOR".into()),
+        };
         if let Some(correction) = &continued_submit {
             hash(correction)?;
             need(
@@ -630,6 +715,8 @@ impl Run {
             .join("results")
             .join(if let Some(correction) = &continued_submit {
                 format!("{}-continuation-{correction}.json", request.label)
+            } else if reconcile_preparation {
+                format!("{}-reconciled.json", request.label)
             } else {
                 format!("{}.json", request.label)
             });
@@ -697,6 +784,7 @@ impl Run {
         } else {
             None
         };
+        let prepares_plan = request.operation.prepares_plan();
         self.actor_until(
             request.owner,
             target,
@@ -711,7 +799,7 @@ impl Run {
                 )?;
                 let was_retained = retained_path.exists();
                 need(
-                    continued_submit.is_none() || was_retained,
+                    (continued_submit.is_none() && !reconcile_preparation) || was_retained,
                     "S06_ORIGINAL_SUBMIT_ALREADY_RETAINED",
                 )?;
                 let original = if was_retained {
@@ -721,6 +809,31 @@ impl Run {
                 } else {
                     None
                 };
+                if reconcile_preparation {
+                    let retained = original.as_ref().ok_or("S06_ORIGINAL_PREPARATION_REQUIRED")?;
+                    let original_request: Value = ck(serde_json::from_slice(&read(
+                        &ck(client.request_file(retained), "S06_ORIGINAL_PREPARATION_REQUEST")?,
+                        1024 * 1024,
+                    )?), "S06_ORIGINAL_PREPARATION_REQUEST")?;
+                    need(original_request["request"]["command"] == ck(serde_json::to_value(
+                        TypedRuntimeCommand::Staking { operation: request.operation.clone() }
+                    ), "S06_ORIGINAL_PREPARATION_COMMAND")?, "S06_ORIGINAL_PREPARATION_TERMS")?;
+                    let receipt_path = ck(client.receipt_file(retained), "S06_ORIGINAL_PREPARATION_RECEIPT")?;
+                    let receipt: Value = ck(serde_json::from_slice(&read(&receipt_path, 1024 * 1024)?), "S06_ORIGINAL_PREPARATION_RECEIPT")?;
+                    let prior: Value = ck(serde_json::from_slice(&read(&self.root.join("results").join(format!("{}.json", request.label)), 1024 * 1024)?), "S06_ORIGINAL_PREPARATION_RESULT")?;
+                    need(receipt["schema"] == "cec-wallet-runtime-client-receipt-v1"
+                        && receipt["local_request_id"] == retained.local_request_id()
+                        && receipt["request_sha256_hex"] == retained.request_sha256_hex()
+                        && receipt["phase"] == "delivery_attempted_unknown"
+                        && receipt["response"]["status"] == "unknown"
+                        && receipt["response"]["error_code"] == "QUERY_COMMAND"
+                        && receipt["response"]["command_id"].is_null()
+                        && receipt["response"]["payload"].is_null()
+                        && receipt["response"]["staking"].is_null()
+                        && !prior["response"]["staking"]["plan"].is_string()
+                        && prior["response"]["staking"]["plans"].is_array(),
+                        "S06_RETAINED_UNKNOWN_PREPARATION_REQUIRED")?;
+                }
                 let corrected_adopt_parent = if adopt_correction {
                     Some(load_stable_commit_adopt_parent(client,
                         original.as_ref().ok_or("S06_STABLE_COMMIT_ORIGINAL_REQUIRED")?,
@@ -882,7 +995,9 @@ impl Run {
                         std::thread::sleep(Duration::from_millis(200));
                     }
                 }
-                let mut response = if let Some(parent) = &corrected_adopt_parent {
+                let mut response = if reconcile_preparation {
+                    ck(client.query_original(&retained), "S06_RECONCILE_ORIGINAL_PREPARATION")?
+                } else if let Some(parent) = &corrected_adopt_parent {
                     // The stable H+1 capture correction uses this one immutable
                     // link, independent of executable/build identity. Existing
                     // helper semantics make any attempted new child query-only.
@@ -941,12 +1056,12 @@ impl Run {
                     "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
                 )?;
                 need(
-                    preparation_absence.is_none()
+                    !prepares_plan
                         || response
                             .staking
                             .as_ref()
                             .is_some_and(|row| row["plan"].is_string()),
-                    "S06_DEPOSIT_PREPARATION_UNRESOLVED_QUERY_ONLY",
+                    "S06_PREPARATION_UNRESOLVED_QUERY_ONLY",
                 )?;
                 if let Some((plan, proving)) = &wait {
                     loop {
@@ -1053,6 +1168,11 @@ impl Run {
             amount,
         }];
         self.actor_until(sender, target, true, &self.unused_label(&format!("s06-{label}"))?, Some(fees::phase_deadline()?), None, |client, actor| {
+            let fresh_runway = || need(
+                !matches!(label, "retain-exact-redemption-fee" | "exact-redeemed-note-onward")
+                    || target.checked_add(100).is_some_and(|height| height <= 1920),
+                "S06_FRESH_PAYOUT_TRANSFER_HEADROOM",
+            );
             let (command_id, retained) = if approval.exists() {
                 let saved: Value = ck(serde_json::from_slice(&read(&approval, 16384)?), "S06_TRANSFER_APPROVAL")?;
                 let retained = ck(client.load(saved["local_request_id"].as_str().ok_or("S06_TRANSFER_RETAINED")?), "S06_TRANSFER_LOAD")?;
@@ -1061,6 +1181,7 @@ impl Run {
                     && Some(retained.request_sha256_hex()) == saved["request_sha256"].as_str(), "S06_TRANSFER_EXACT_RETAINED_APPROVAL")?;
                 (command_id, retained)
             } else {
+                fresh_runway()?;
                 let command = Command::Quote { legs:legs.clone(),fee,memo:"S06 exact native owner value".into(),request_id:None };
                 let response = ck(client.contact_payment(command.clone()), "S06_TRANSFER_QUOTE")?;
                 need(response.valid_for(&command), "S06_TRANSFER_WHOLE_QUOTE")?;
@@ -1075,7 +1196,13 @@ impl Run {
             let receipt = ck(client.receipt_file(&retained), "S06_TRANSFER_RECEIPT")?;
             let admission = match std::fs::symlink_metadata(receipt) {
                 Ok(_) => client.continue_original_contact_payment(&retained),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => client.deliver_once(&retained),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // An approval without the durable attempted marker is not
+                    // an attempted payment. Only actual attempts may continue
+                    // after the fresh-admission scheduling window closes.
+                    fresh_runway()?;
+                    client.deliver_once(&retained)
+                },
                 Err(_) => return Err("S06_TRANSFER_RECEIPT_OBSERVATION".into()),
             };
             match admission {
