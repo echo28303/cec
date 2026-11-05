@@ -813,3 +813,389 @@ fn export_public_selector_fixture(include_low_rate: bool) {
         std::mem::forget(directory);
     }
 }
+
+#[test]
+#[ignore = "S06 D2 genuine NAM funding and SelfBond exit proofs over independent guarded stores"]
+fn genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets() {
+    use cec_nam::dpos::{Action, Artifacts as ClaimArtifacts, Witness};
+    let directory = Directory::new();
+    let identities = (0..4)
+        .map(|i| ProvisionedIdentity::provision(&config(&directory.0, i).identity).unwrap())
+        .collect::<Vec<_>>();
+    let public = identities
+        .iter()
+        .map(ProvisionedIdentity::public_key)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    // Select S06 explicitly: NAM S10 intentionally has no operator exit right.
+    // This component fixture's original prospective clock remains 5:6:7 seconds;
+    // no native network startup or existing profile permission is widened.
+    let mut f = fixture(&public);
+    let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
+    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v1");
+    descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
+        cec_core::pndr_s28_capacity::DposS06Local::identity()
+    ));
+    f.descriptor = cj::encode(&descriptor).unwrap();
+    f.trust.descriptor = cec_ledger::descriptor_digest(&f.descriptor);
+    let crypto = NativeCrypto::new();
+    let initial = f.ledger(&crypto);
+    let old = initial.cec_roster_at(1).unwrap();
+    let mut writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            DurableWriter::create_nam_with_limits(
+                config(&directory.0, i),
+                id,
+                f.ledger(&crypto),
+                limits(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let position = source(&f, 11);
+    let target = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Payment,
+            vec![spend(&f, &initial, position, 11)],
+            &[output(
+                NATIVE,
+                f.genesis.opening(position).unwrap().amount - 1,
+                22,
+            )],
+            1,
+        )
+        .unwrap();
+    let target_id = Candidate::decode(&target).unwrap().identity().unwrap();
+    let original_reserves = writers
+        .iter()
+        .map(|w| vote(w.reserve(&target).unwrap()))
+        .collect::<Vec<_>>();
+    let reserve = certificate(&initial, &old, Phase::Reserve, &original_reserves);
+    let reserve_bytes = reserve.encode().unwrap();
+    let exclusion = cec_nam::fees::exclusion_evidence_id(
+        f.genesis.context().identity(),
+        target_id,
+        &reserve_bytes,
+    )
+    .unwrap();
+    let position = source(&f, 77);
+    let contribution = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Contribution {
+                target: target_id,
+                exclusion,
+            },
+            vec![spend(&f, &initial, position, 77)],
+            &[output(
+                NATIVE,
+                f.genesis.opening(position).unwrap().amount - 9,
+                77,
+            )],
+            9,
+        )
+        .unwrap();
+    let contribution_id = Candidate::decode(&contribution)
+        .unwrap()
+        .identity()
+        .unwrap();
+    let binding = ConditionalBinding {
+        context: f.genesis.context().identity(),
+        target: target_id,
+        contribution: contribution_id,
+        exclusion,
+        slot: 0,
+    };
+    let original_conditional = writers
+        .iter()
+        .map(|w| {
+            vote(
+                w.conditional_publish(&target, &contribution, &reserve_bytes, binding)
+                    .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let old_conditional = certificate(
+        &initial,
+        &old,
+        Phase::ConditionalPublish,
+        &original_conditional,
+    );
+
+    // Genuine owner proofs remove one original middle slot. The financial owner,
+    // operator admin key and consensus key remain distinct in this fixture.
+    let removed = 1usize;
+    let pool = initial
+        .staking()
+        .unwrap()
+        .authority_snapshot(1)
+        .unwrap()
+        .powers
+        .iter()
+        .find(|p| p.consensus == initial.descriptor().members()[removed].comet_public_key)
+        .unwrap()
+        .pool;
+    let entitlement = f
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.role == gp::Role::SelfBond && e.pool == pool)
+        .unwrap()
+        .clone();
+    let artifacts = ClaimArtifacts::derive().unwrap();
+    let ledger = writers[0].snapshot().unwrap();
+    let staking = ledger.staking().unwrap();
+    let adoption = Witness::adoption(
+        staking.binding(),
+        staking.checkpoint(),
+        entitlement.identity,
+        field(88).field(),
+        staking.initial_metadata(entitlement.identity).unwrap(),
+        ledger.descriptor().nam_context().identity(),
+        FieldBytes::new(ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let retained = adoption.output_claims()[0].clone();
+    let certify = |bytes: &[u8]| {
+        let ledger = writers[0].snapshot().unwrap();
+        let roster = ledger.cec_roster_at(ledger.height() + 1).unwrap();
+        let votes = writers
+            .iter()
+            .map(|w| vote(w.reserve(bytes).unwrap()))
+            .collect::<Vec<_>>();
+        let rc = certificate(&ledger, &roster, Phase::Reserve, &votes);
+        let votes = writers
+            .iter()
+            .map(|w| vote(w.publish(bytes, &rc.encode().unwrap()).unwrap()))
+            .collect::<Vec<_>>();
+        let pc = certificate(&ledger, &roster, Phase::Publish, &votes);
+        let receipt = Receipt::encode_selected(bytes, &rc, &pc, ReceiptProfile::Nam).unwrap();
+        let mut framed = vec![];
+        put_bytes(&mut framed, &receipt).unwrap();
+        framed
+    };
+    let adoption_bytes = f
+        .prover
+        .fund_claim(f.genesis.context(), &artifacts, &adoption, vec![], &[], 0)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let adoption_entry = certify(&adoption_bytes);
+    advance(&writers, &[adoption_entry]);
+    let ledger = writers[0].snapshot().unwrap();
+    let staking = ledger.staking().unwrap();
+    let request = retained
+        .nullifier(
+            staking.binding(),
+            ClaimArtifacts::profile(),
+            field(88).field(),
+        )
+        .unwrap()
+        .bytes();
+    let requested = staking
+        .requested_metadata(&retained.metadata, retained.metadata.units, request)
+        .unwrap();
+    let tree = cec_nam::proof::NoteTree::new(staking.commitments()).unwrap();
+    let commitment = retained
+        .commitment(staking.binding(), ClaimArtifacts::profile())
+        .unwrap();
+    let position = staking
+        .commitments()
+        .iter()
+        .position(|cm| *cm == commitment)
+        .unwrap();
+    let exit = Witness::continuation(
+        staking.binding(),
+        staking.checkpoint(),
+        tree.root(),
+        &[retained],
+        vec![tree.membership(position as u32).unwrap()],
+        field(88).field(),
+        requested,
+        Action::RequestExit,
+        None,
+        ledger.descriptor().nam_context().identity(),
+        FieldBytes::new(ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let exit_bytes = f
+        .prover
+        .fund_claim(f.genesis.context(), &artifacts, &exit, vec![], &[], 0)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let exit_entry = certify(&exit_bytes);
+    advance(&writers, &[exit_entry]);
+    while writers[0].snapshot().unwrap().height() < 241 {
+        advance(&writers, &[]);
+    }
+    let ledger = writers[0].snapshot().unwrap();
+    let current = ledger.cec_roster_at(ledger.height() + 1).unwrap();
+    assert_eq!(current.len(), 4);
+    assert_eq!(current.power(removed as u32), 0);
+    assert_eq!(
+        (0..4).filter(|i| current.power(*i) > 0).collect::<Vec<_>>(),
+        [0, 2, 3]
+    );
+    let transition = writers[0].handover_transition().unwrap();
+    assert_eq!(
+        transition.target.active_signers().collect::<Vec<_>>(),
+        [0, 2, 3]
+    );
+    let reports = writers
+        .iter()
+        .map(|w| w.seal_financial(&transition).unwrap())
+        .collect::<Vec<_>>();
+    assert!(Manifest::new(reports[..3].to_vec(), &old, &current).is_err());
+    let manifest = Manifest::new(reports, &old, &current).unwrap();
+    for report in &manifest.reports {
+        assert!(report.projection.conditional.contains(&binding));
+        assert!(report.projection.facts.iter().any(|p| p.tx == target_id));
+        assert!(
+            report
+                .projection
+                .facts
+                .iter()
+                .any(|p| p.tx == contribution_id)
+        );
+    }
+    assert!(writers[removed].install_financial(&manifest).is_err());
+    let mut acks = vec![];
+    for i in [0, 2] {
+        acks.push(writers[i].install_financial(&manifest).unwrap());
+    }
+    // Native history and scheduled removal continue with the final target ACK
+    // absent. No financial timeout unlock or synthetic readiness flag exists.
+    advance(&writers, &[]);
+    for w in &writers {
+        assert!(!w.financial_handover_status().unwrap().ready);
+    }
+    let incomplete = Completion {
+        manifest: manifest.clone(),
+        acks: acks.clone(),
+    };
+    assert!(incomplete.verify(&old, &current).is_err());
+    assert!(writers[0].release_financial(&incomplete).is_err());
+    acks.push(writers[3].install_financial(&manifest).unwrap());
+    // Reopen the actual original database and private continuity journal after
+    // installation but before release. The removed participant is then stopped.
+    drop(writers.remove(3));
+    writers.push(
+        DurableWriter::open_nam_with_limits(config(&directory.0, 3), f.ledger(&crypto), limits())
+            .unwrap(),
+    );
+    let completion = Completion { manifest, acks };
+    completion.verify(&old, &current).unwrap();
+    for i in [0, 2, 3] {
+        writers[i].release_financial(&completion).unwrap();
+        writers[i].release_financial(&completion).unwrap();
+        assert!(writers[i].financial_handover_status().unwrap().ready);
+        assert!(
+            writers[i]
+                .validate_signed_vote_emission(&original_reserves[i])
+                .is_err()
+        );
+        assert!(
+            writers[i]
+                .validate_signed_vote_emission(&original_conditional[i])
+                .is_err()
+        );
+    }
+    assert!(writers[removed].release_financial(&completion).is_err());
+    assert!(writers[removed].reserve(&target).is_err());
+    let mut remaining = vec![];
+    for (i, writer) in writers.into_iter().enumerate() {
+        if i == removed {
+            drop(writer);
+        } else {
+            remaining.push(writer);
+        }
+    }
+    let continued_reserve = remaining
+        .iter()
+        .map(|w| vote(w.continue_financial(Phase::Reserve, &target, None).unwrap()))
+        .collect::<Vec<_>>();
+    let continued_reserve = certificate(&ledger, &current, Phase::Reserve, &continued_reserve);
+    assert_eq!(
+        Certificate::authority_tag_from_bytes(&continued_reserve.encode().unwrap()).unwrap(),
+        current.authority_tag()
+    );
+    assert_eq!(reserve.encode().unwrap(), reserve_bytes);
+    let publish = remaining
+        .iter()
+        .map(|w| {
+            vote(
+                w.continue_financial(Phase::Publish, &target, Some(&reserve_bytes))
+                    .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let publish = certificate(&ledger, &current, Phase::Publish, &publish);
+    let conditional = remaining
+        .iter()
+        .map(|w| {
+            vote(
+                w.continue_conditional_publish(&target, &contribution, &reserve_bytes, binding)
+                    .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        conditional.iter().map(|v| v.signer).collect::<Vec<_>>(),
+        [0, 2, 3]
+    );
+    let conditional = certificate(&ledger, &current, Phase::ConditionalPublish, &conditional);
+    assert_eq!(
+        Certificate::authority_tag_from_bytes(&old_conditional.encode().unwrap()).unwrap(),
+        old.authority_tag()
+    );
+    let group = FeeGroup {
+        target: target.clone(),
+        reserve: reserve_bytes,
+        publish: Some(publish.encode().unwrap()),
+        additions: vec![ConditionalEntry {
+            payment: contribution.clone(),
+            binding,
+            certificate: conditional.encode().unwrap(),
+        }],
+    };
+    let mut entry = vec![];
+    put_bytes(&mut entry, &group.encode().unwrap()).unwrap();
+    assert!(
+        remaining[0]
+            .snapshot()
+            .unwrap()
+            .verify_payment(&crypto, &contribution)
+            .is_err()
+    );
+    advance(&remaining, &[entry.clone()]);
+    for writer in &remaining {
+        let ledger = writer.snapshot().unwrap();
+        assert!(ledger.applied().contains_key(&target_id));
+        assert!(ledger.applied().contains_key(&contribution_id));
+        assert_eq!(ledger.staking().unwrap().funded_fee_atoms(), 10);
+        assert!(
+            writer
+                .conditional_publish(&target, &contribution, &group.reserve, binding)
+                .is_err()
+        );
+    }
+    let height = remaining[0].snapshot().unwrap().height() + 1;
+    assert!(
+        remaining[0]
+            .prepare_checkpoint_with_native_context(
+                context(height),
+                &[entry],
+                context(height).engine_hash.unwrap(),
+                &native(&remaining[0].snapshot().unwrap(), height)
+            )
+            .is_err()
+    );
+}

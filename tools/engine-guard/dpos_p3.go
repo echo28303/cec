@@ -13,6 +13,8 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+const dposS06Profile = "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"
+
 const namS12Profile = "c8bdc86927bd1bbb08e22e8a629e4b5a5fa92c215a546cf5b825ea832f99a866"
 
 const namS10Profile = "6bc47ec6ae4e18ca67a3112667b9842acc0edeb1ee6a167ba7c158d5b230d2f1"
@@ -73,11 +75,13 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	var selector struct {
 		Schema string `json:"schema_version"`
 	}
-	if json.Unmarshal(raw, &selector) != nil || (selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1" && selector.Schema != "cec-network-dpos-s05-p10-local-v1" && selector.Schema != "cec-network-dpos-s05-p11-local-v1" && selector.Schema != "cec-network-nam-s10-local-v1" && selector.Schema != "cec-network-nam-s12-local-v1") {
+	if json.Unmarshal(raw, &selector) != nil || (selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1" && selector.Schema != "cec-network-dpos-s05-p10-local-v1" && selector.Schema != "cec-network-dpos-s05-p11-local-v1" && selector.Schema != "cec-network-nam-s10-local-v1" && selector.Schema != "cec-network-nam-s12-local-v1" && selector.Schema != "cec-network-dpos-s06-local-v1") {
 		return nil, nil
 	}
 	profile := dposP3Profile
-	if selector.Schema == "cec-network-nam-s12-local-v1" {
+	if selector.Schema == "cec-network-dpos-s06-local-v1" {
+		profile = dposS06Profile
+	} else if selector.Schema == "cec-network-nam-s12-local-v1" {
 		profile = namS12Profile
 	} else if selector.Schema == "cec-network-nam-s10-local-v1" {
 		profile = namS10Profile
@@ -104,6 +108,12 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	if strictJSON(raw, &descriptor) != nil || descriptor.Staking.Profile != profile || descriptor.Staking.Initial != 1 ||
 		!lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) || len(descriptor.Roster) != 4 || len(genesis.Validators) != 4 {
 		return nil, refused
+	}
+	if descriptor.Schema == "cec-network-dpos-s06-local-v1" {
+		unit := descriptor.Staking.Trust / 5
+		if unit == 0 || unit > 86400 || descriptor.Staking.Trust != unit*5 || descriptor.Staking.Evidence != unit*6 || descriptor.Staking.Unbonding != unit*7 {
+			return nil, refused
+		}
 	}
 	keys, financial, peers := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, member := range descriptor.Roster {
@@ -139,7 +149,9 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 		return nil, err
 	}
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
-	if descriptor.Schema == "cec-network-nam-s12-local-v1" {
+	if descriptor.Schema == "cec-network-dpos-s06-local-v1" {
+		schema = "cec-dpos-s06-genesis-pop-v1"
+	} else if descriptor.Schema == "cec-network-nam-s12-local-v1" {
 		schema = "cec-nam-s12-genesis-pop-v1"
 	} else if descriptor.Schema == "cec-network-nam-s10-local-v1" {
 		schema = "cec-nam-s10-genesis-pop-v1"
@@ -178,7 +190,7 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 }
 
 func (c *nativeSyncControl) validP3Set(set *types.ValidatorSet) bool {
-	if len(c.p3Keys) != 4 || set == nil || len(set.Validators) != len(c.p3Keys) || set.ValidateBasic() != nil {
+	if len(c.p3Keys) != 4 || set == nil || (len(set.Validators) != len(c.p3Keys) && !(c.s06 && len(set.Validators) == 3)) || set.ValidateBasic() != nil {
 		return false
 	}
 	seen := map[string]bool{}
@@ -192,6 +204,24 @@ func (c *nativeSyncControl) validP3Set(set *types.ValidatorSet) bool {
 			return false
 		}
 		seen[key], total = true, total+validator.VotingPower
+	}
+	return true
+}
+
+// The S06 selector permits one removal from the original four slots. Adjacent
+// native sets may reweight or remove once; a removed key cannot return.
+func (c *nativeSyncControl) validS06Transition(old, target *types.ValidatorSet) bool {
+	if !c.validP3Set(old) || !c.validP3Set(target) || len(target.Validators) > len(old.Validators) {
+		return false
+	}
+	keys := map[string]bool{}
+	for _, validator := range old.Validators {
+		keys[string(validator.PubKey.Bytes())] = true
+	}
+	for _, validator := range target.Validators {
+		if !keys[string(validator.PubKey.Bytes())] {
+			return false
+		}
 	}
 	return true
 }

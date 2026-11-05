@@ -1,5 +1,5 @@
-//! Fixed-four development financial handover. Signed safety knowledge is public
-//! protocol data; it is never another signer's private signing history.
+//! Stable-slot development financial handover with one four-to-three removal.
+//! Signed safety knowledge is public protocol data; it is never another signer's private signing history.
 use crate::{
     Error, Id, Result,
     certificate::{AuthorityTag, Roster},
@@ -72,7 +72,7 @@ impl Snapshot {
     }
     fn check(&self) -> Result<()> {
         if self.members.len() != SIGNERS
-            || self.members.iter().any(|(_, p)| *p == 0)
+            || !(3..=SIGNERS).contains(&self.active_signers().count())
             || self
                 .members
                 .iter()
@@ -84,6 +84,19 @@ impl Snapshot {
             return Err(Error::InvalidRoster);
         }
         Ok(())
+    }
+    /// Original descriptor indices remain key identities after removal. A zero
+    /// power slot stays authenticated but cannot report or acknowledge.
+    pub fn active_signers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, p))| (*p > 0).then_some(i as u32))
+    }
+    pub fn contains_signer(&self, signer: u32) -> bool {
+        self.members
+            .get(signer as usize)
+            .is_some_and(|(_, p)| *p > 0)
     }
     fn matches(&self, r: &Roster) -> bool {
         Self::new(r).is_ok_and(|v| v == *self)
@@ -124,11 +137,15 @@ impl Transition {
         v.check()?;
         Ok(v)
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         self.old.check()?;
         self.target.check()?;
         if self.reference == [0; 32]
             || self.target.tag.effective_height <= self.old.tag.effective_height
+            || self
+                .target
+                .active_signers()
+                .any(|i| !self.old.contains_signer(i))
             || self
                 .old
                 .members
@@ -149,7 +166,7 @@ impl Transition {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.check()?;
-        let mut out = b"CEC-HANDOVER-TRANSITION-v1\0".to_vec();
+        let mut out = b"CEC-HANDOVER-TRANSITION-v2\0".to_vec();
         context_put(&mut out, self.context);
         self.old.put(&mut out);
         self.target.put(&mut out);
@@ -158,7 +175,7 @@ impl Transition {
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw, 1024)?;
-        if r.take(b"CEC-HANDOVER-TRANSITION-v1\0".len())? != b"CEC-HANDOVER-TRANSITION-v1\0" {
+        if r.take(b"CEC-HANDOVER-TRANSITION-v2\0".len())? != b"CEC-HANDOVER-TRANSITION-v2\0" {
             return Err(Error::Malformed);
         }
         let v = Self {
@@ -172,7 +189,7 @@ impl Transition {
         Ok(v)
     }
     pub fn id(&self) -> Result<Id> {
-        Ok(digest(b"CEC-HANDOVER-ID-v1\0", &self.encode()?))
+        Ok(digest(b"CEC-HANDOVER-ID-v2\0", &self.encode()?))
     }
 }
 
@@ -518,13 +535,13 @@ pub struct Report {
 }
 impl Report {
     pub fn statement(&self) -> Result<Vec<u8>> {
-        if self.signer as usize >= SIGNERS
+        if !self.transition.old.contains_signer(self.signer)
             || self.cut == 0
             || self.dependencies.len() > MAX_PAYMENTS
         {
             return Err(Error::LimitExceeded);
         }
-        let mut out = b"CEC-HANDOVER-REPORT-v1\0".to_vec();
+        let mut out = b"CEC-HANDOVER-REPORT-v2\0".to_vec();
         put_bytes(&mut out, &self.transition.encode()?)?;
         out.extend(self.signer.to_le_bytes());
         out.extend(self.cut.to_le_bytes());
@@ -548,7 +565,7 @@ impl Report {
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw, MAX_REPORT_BYTES)?;
-        if r.take(b"CEC-HANDOVER-REPORT-v1\0".len())? != b"CEC-HANDOVER-REPORT-v1\0" {
+        if r.take(b"CEC-HANDOVER-REPORT-v2\0".len())? != b"CEC-HANDOVER-REPORT-v2\0" {
             return Err(Error::Malformed);
         }
         let transition = Transition::decode(r.bytes(1024)?)?;
@@ -616,12 +633,12 @@ impl Manifest {
         self.verify_bound()
     }
     pub(crate) fn verify_bound(&self) -> Result<()> {
-        if self.reports.len() != SIGNERS {
+        if self.reports.len() != self.transition()?.old.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
         let t = self.transition()?;
-        for (i, r) in self.reports.iter().enumerate() {
-            if r.signer != i as u32 || r.transition != *t {
+        for (signer, r) in t.old.active_signers().zip(&self.reports) {
+            if r.signer != signer || r.transition != *t {
                 return Err(Error::InvalidCertificate);
             }
             r.verify_bound()?;
@@ -630,10 +647,11 @@ impl Manifest {
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.reports.len() != SIGNERS {
+        if self.reports.len() != self.transition()?.old.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
-        let mut out = b"CEC-HANDOVER-MANIFEST-v1\0".to_vec();
+        let mut out = b"CEC-HANDOVER-MANIFEST-v2\0".to_vec();
+        out.push(self.reports.len() as u8);
         for r in &self.reports {
             put_bytes(&mut out, &r.encode()?)?;
         }
@@ -644,18 +662,24 @@ impl Manifest {
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw, MAX_MANIFEST_BYTES)?;
-        if r.take(b"CEC-HANDOVER-MANIFEST-v1\0".len())? != b"CEC-HANDOVER-MANIFEST-v1\0" {
+        if r.take(b"CEC-HANDOVER-MANIFEST-v2\0".len())? != b"CEC-HANDOVER-MANIFEST-v2\0" {
             return Err(Error::Malformed);
         }
+        let count = r.u8()? as usize;
+        if !(3..=SIGNERS).contains(&count) {
+            return Err(Error::InvalidCertificate);
+        }
         let mut reports = vec![];
-        for _ in 0..SIGNERS {
+        for _ in 0..count {
             reports.push(Report::decode(r.bytes(MAX_REPORT_BYTES)?)?)
         }
         r.finish()?;
-        Ok(Self { reports })
+        let value = Self { reports };
+        value.verify_bound()?;
+        Ok(value)
     }
     pub fn root(&self) -> Result<Id> {
-        Ok(digest(b"CEC-HANDOVER-MANIFEST-ROOT-v1\0", &self.encode()?))
+        Ok(digest(b"CEC-HANDOVER-MANIFEST-ROOT-v2\0", &self.encode()?))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -667,10 +691,10 @@ pub struct InstallAck {
 }
 impl InstallAck {
     pub fn statement(&self) -> Result<Vec<u8>> {
-        if self.signer as usize >= SIGNERS {
+        if !self.transition.target.contains_signer(self.signer) {
             return Err(Error::InvalidCertificate);
         }
-        let mut out = b"CEC-HANDOVER-INSTALL-v1\0".to_vec();
+        let mut out = b"CEC-HANDOVER-INSTALL-v2\0".to_vec();
         put_bytes(&mut out, &self.transition.encode()?)?;
         out.extend(self.manifest_root);
         out.extend(self.signer.to_le_bytes());
@@ -683,7 +707,7 @@ impl InstallAck {
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw, 2048)?;
-        if r.take(b"CEC-HANDOVER-INSTALL-v1\0".len())? != b"CEC-HANDOVER-INSTALL-v1\0" {
+        if r.take(b"CEC-HANDOVER-INSTALL-v2\0".len())? != b"CEC-HANDOVER-INSTALL-v2\0" {
             return Err(Error::Malformed);
         }
         let v = Self {
@@ -701,7 +725,7 @@ impl InstallAck {
             return Err(Error::InvalidCertificate);
         }
         self.transition.verify(old, target)?;
-        verify_signature(old, self.signer, &self.statement()?, &self.signature)
+        verify_signature(target, self.signer, &self.statement()?, &self.signature)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -712,7 +736,7 @@ pub struct Completion {
 impl Completion {
     pub fn root(&self) -> Result<Id> {
         Ok(digest(
-            b"CEC-HANDOVER-COMPLETION-ROOT-v1\0",
+            b"CEC-HANDOVER-COMPLETION-ROOT-v2\0",
             &self.encode()?,
         ))
     }
@@ -722,11 +746,17 @@ impl Completion {
     }
     pub(crate) fn verify_bound(&self) -> Result<()> {
         self.manifest.verify_bound()?;
-        if self.acks.len() != SIGNERS {
+        if self.acks.len() != self.manifest.transition()?.target.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
-        for (i, a) in self.acks.iter().enumerate() {
-            if a.signer != i as u32 {
+        for (signer, a) in self
+            .manifest
+            .transition()?
+            .target
+            .active_signers()
+            .zip(&self.acks)
+        {
+            if a.signer != signer {
                 return Err(Error::InvalidCertificate);
             }
             if a.transition != *self.manifest.transition()?
@@ -734,7 +764,7 @@ impl Completion {
             {
                 return Err(Error::InvalidCertificate);
             }
-            let key = a.transition.old.members[i].0;
+            let key = a.transition.target.members[signer as usize].0;
             VerifyingKey::from_bytes(&key)
                 .map_err(|_| Error::InvalidRoster)?
                 .verify_strict(&a.statement()?, &Signature::from_bytes(&a.signature))
@@ -743,11 +773,12 @@ impl Completion {
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.acks.len() != SIGNERS {
+        if self.acks.len() != self.manifest.transition()?.target.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
-        let mut out = b"CEC-HANDOVER-COMPLETE-v1\0".to_vec();
+        let mut out = b"CEC-HANDOVER-COMPLETE-v2\0".to_vec();
         put_bytes(&mut out, &self.manifest.encode()?)?;
+        out.push(self.acks.len() as u8);
         for a in &self.acks {
             put_bytes(&mut out, &a.encode()?)?;
         }
@@ -758,15 +789,21 @@ impl Completion {
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw, MAX_COMPLETION_BYTES)?;
-        if r.take(b"CEC-HANDOVER-COMPLETE-v1\0".len())? != b"CEC-HANDOVER-COMPLETE-v1\0" {
+        if r.take(b"CEC-HANDOVER-COMPLETE-v2\0".len())? != b"CEC-HANDOVER-COMPLETE-v2\0" {
             return Err(Error::Malformed);
         }
         let manifest = Manifest::decode(r.bytes(MAX_MANIFEST_BYTES)?)?;
+        let count = r.u8()? as usize;
+        if !(3..=SIGNERS).contains(&count) {
+            return Err(Error::InvalidCertificate);
+        }
         let mut acks = vec![];
-        for _ in 0..SIGNERS {
+        for _ in 0..count {
             acks.push(InstallAck::decode(r.bytes(2048)?)?)
         }
         r.finish()?;
-        Ok(Self { manifest, acks })
+        let value = Self { manifest, acks };
+        value.verify_bound()?;
+        Ok(value)
     }
 }

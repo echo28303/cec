@@ -1,4 +1,50 @@
-# Delegation exit and settlement: maintained core and archive contract
+# Delegation entry, exit and settlement
+
+## Funded entry and current formats
+
+S06-P10 adds `Deposit`, `RealizeEntry` and `RefundEntry` to the maintained
+claim path. One current NAM monetary proof removes exact liquid native principal
+plus the separately authorized fee and retains exact change. Its intent binds
+the claim proof, pool, role and pending ownership. Delegation uses a fresh
+per-entry blinded owner binding; SelfBond must prove the registered financial
+owner. Funding an entry creates neither issuance nor a commission on principal.
+
+`PendingEntry` is owned asset quanta outside backing, rewards and effective
+self-bond. At snapshot H, safe entries schedule E=H+2. Conversion uses the actual
+pre-reward E backing B and supply S: `u=floor(A*S/B)`, `C=ceil(B*u/S)`,
+`R=A-C`. Unsafe optional entries retain an owner-recoverable NO_ENTRY result
+before power emission. No guessed H price, zero-share debit or rewritten emitted
+vector is allowed. The bounded local construction schedules at most one
+positive entry per pool at a boundary; another pending entry receives an owned
+NO_ENTRY result. This grants no public timing or admission guarantee. Late
+realization materializes the immutable result without repricing it or delaying
+its E rewards. New Active exposure starts at that exact
+entry result; it never inherits genesis exposure or earlier offenses.
+
+Unbonded residuals remain outside backing. Their same-owner refund pays whole
+native atoms immediately and transfers only fractional carry into the existing
+held Mature-claim path. It creates no staking maturity or penalty waiver.
+Fresh funding into an empty eligible book receives a new authenticated entry
+identity; earlier held rights stay isolated. Positive-supply/zero-backing entry
+refuses without debiting funds.
+
+The single accountant retains pending/unbonded stock, effective deposits and
+dated payout provenance. Lifetime funding and payout flows use wide integers;
+current-stock limits exclude historical paid value, so payout/redeposit cannot
+count the same money twice. Canonical replay processes the original payout
+heights. Private plans and guarded writers reserve activation, refund, exit,
+carry, native-output and byte/journal work before admission. The finite CORE
+completion rule does not gate native block progress.
+
+Current claim metadata is v5, statement v7 and staking state codec v10, with the
+matched monetary/claim proof profiles. Earlier encodings refuse without migration
+or reset. Retained historical runs keep their original software and evidence.
+The new closed entry-core descriptor and exact local S06 native permit are
+distinct from earlier profiles. Native execution, protected recovery and actual
+recovered spending require their own executed evidence; source wiring alone
+does not establish them. Public/default admission remains disabled.
+
+## Earlier exit-family implementation and evidence
 
 S06-P1/P2/P3/P4 join the existing owner, claim, accountant, scheduler and encrypted
 archive paths from an adopted Delegation Active claim through Resolved, same-owner
@@ -570,8 +616,9 @@ not a direct-redelegation substitute.
 S06-D01 is implemented in the source-bound `reserve_core_profile` domain. The
 existing four financial members and H01 release rules remain unchanged. Native,
 public, default and mixed live admission do not accept the new actions or their
-successors. Metadata v4, statement v6, the five-bit action relation and staking
-codec v9 form one current format; earlier bytes are rejected without migration.
+successors. P9 originally used metadata v4, statement v6 and staking codec v9.
+The current matched formats are listed above; historical P9 results retain their
+original source and component scope.
 
 `RequestMove` consumes the original action-independent claim nullifier. Its proof
 binds the exact source metadata, units, destination and full NAM/profile context.

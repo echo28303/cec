@@ -837,12 +837,14 @@ fn semantic_check(
     // endpoint-only kits have no authority to supply the missing bindings.
     let history =
         crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
-    if history.profile == "nam-s12-local-v1"
-        && (sender.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
-            || checked
-                .files
-                .iter()
-                .any(|(role, _)| *role == KitFileRole::ReplacementBootstrap))
+    if matches!(
+        history.profile.as_str(),
+        "nam-s12-local-v1" | "dpos-s06-local-v1"
+    ) && (sender.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
+        || checked
+            .files
+            .iter()
+            .any(|(role, _)| *role == KitFileRole::ReplacementBootstrap))
     {
         return Err(WalletError::Network);
     }

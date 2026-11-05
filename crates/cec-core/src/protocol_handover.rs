@@ -262,11 +262,10 @@ impl LocalState {
             || self.authority_snapshots.get(&t.old.tag) != Some(&t.old)
             || self.authority_snapshots.get(&t.target.tag) != Some(&t.target)
             || t.old.members.len() != handover::SIGNERS
-            || t.target.members.iter().any(|(_, p)| *p == 0)
-            || t.old.members.iter().any(|(_, p)| *p == 0)
         {
             return Err(Error::InvalidRoster);
         }
+        t.check()?;
         Ok(())
     }
     pub fn seal_handover(
@@ -286,7 +285,7 @@ impl LocalState {
         }
         if Some(t.old.tag) != self.financial_authority
             || t.target.tag.effective_height <= t.old.tag.effective_height
-            || signer as usize >= handover::SIGNERS
+            || !t.old.contains_signer(signer)
             || cut == 0
             || self.handover_count >= handover::MAX_TRANSITIONS
         {
@@ -310,9 +309,11 @@ impl LocalState {
         let h = self.handover.as_ref().ok_or(Error::RecoveryGuarded)?;
         if h.transition != *t
             || h.signer != own_signer
+            || !t.target.contains_signer(own_signer)
             || manifest
                 .reports
-                .get(own_signer as usize)
+                .iter()
+                .find(|r| r.signer == own_signer)
                 .is_none_or(|r| r.cut != h.cut || r.projection != h.projection)
         {
             return Err(Error::InvalidState);
@@ -360,7 +361,10 @@ impl LocalState {
         let root = completion.manifest.root()?;
         let done = completion.root()?;
         let h = self.handover.as_ref().ok_or(Error::RecoveryGuarded)?;
-        if h.transition != *completion.manifest.transition()? || h.installed != Some(root) {
+        if h.transition != *completion.manifest.transition()?
+            || h.installed != Some(root)
+            || !h.transition.target.contains_signer(h.signer)
+        {
             return Err(Error::RecoveryGuarded);
         }
         if let Some(old) = h.released {

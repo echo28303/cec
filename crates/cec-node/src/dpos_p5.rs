@@ -121,7 +121,9 @@ pub(crate) async fn control_nam_s10(
     action: cec_api::dpos_p6::Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
-    let profile = if node.descriptor.nam_s12_local() {
+    let profile = if node.descriptor.dpos_s06_local() {
+        cec_core::pndr_s28_capacity::DposS06Local::identity()
+    } else if node.descriptor.nam_s12_local() {
         cec_core::pndr_s28_capacity::NamS12Local::identity()
     } else {
         cec_core::pndr_s28_capacity::NamS10Local::identity()

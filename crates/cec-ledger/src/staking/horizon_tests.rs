@@ -504,13 +504,13 @@ fn s06_p7_horizon_counter_codec_bounds_and_current_format() {
     s.completion_unrequested = 1;
     s.account_mut(pool).unwrap().completion_carries[0] = 1;
     let bytes = s.encode().unwrap();
-    assert_eq!(&bytes[..8], b"CECSTK\x09\x00");
+    assert_eq!(&bytes[..8], b"CECSTK\x0a\x00");
     let reopened = State::decode(&s.genesis, &f.trust, s.config, &bytes).unwrap();
     assert_eq!(reopened.completion_steps, 4);
     assert_eq!(reopened.completion_unrequested, 1);
     assert_eq!(reopened.account(pool).unwrap().completion_carries, [1, 0]);
     let mut old = bytes;
-    old[6] = 7;
+    old[6] = 9;
     assert!(State::decode(&s.genesis, &f.trust, s.config, &old).is_err());
     let mut bad = s.clone();
     bad.completion_unrequested = 5;

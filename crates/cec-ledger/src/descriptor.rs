@@ -91,6 +91,7 @@ impl NetworkDescriptor {
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let core_handover = v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
+        let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
         let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
         let share_recovery = v["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
@@ -101,13 +102,15 @@ impl NetworkDescriptor {
             reserve_recovery || v["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let nam_s10 = v["schema_version"] == "cec-network-nam-s10-local-v1";
         let nam_s12 = v["schema_version"] == "cec-network-nam-s12-local-v1";
-        let nam_fee = nam_s10 || nam_s12;
+        let s06 = v["schema_version"] == "cec-network-dpos-s06-local-v1";
+        let nam_fee = nam_s10 || nam_s12 || s06;
         let native_financial = nam_fee
             || owner_transfer
             || commission_share
             || reserve_capture
             || v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
-        let dpos = core_commission
+        let dpos = core_entry
+            || core_commission
             || core_handover
             || core_reserve
             || reward_only
@@ -164,10 +167,14 @@ impl NetworkDescriptor {
                 || !genesis.partition().is_dpos()
                 || config.initial_height != 1
                 || config.local_profile
-                    != if nam_s12 {
+                    != if s06 {
+                        cec_core::pndr_s28_capacity::DposS06Local::identity()
+                    } else if nam_s12 {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if core_entry {
+                        crate::staking::funded_entry_core_profile()
                     } else if core_reserve {
                         crate::staking::reserve_core_profile()
                     } else if core_handover {
@@ -314,7 +321,7 @@ impl NetworkDescriptor {
                 // Preserve consensus/financial key separation across every
                 // registration, including accounts absent from the roster.
                 || members.iter().any(|m| registered.contains(&m.cec_public_key))
-                || (if core_reserve {
+                || (if core_reserve || core_entry {
                     selected != configured
                         || members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                         || genesis.partition().pools().iter().any(|p| {
@@ -340,6 +347,7 @@ impl NetworkDescriptor {
                 || (!core_commission
                     && !core_handover
                     && !core_reserve
+                    && !core_entry
                     && !reward_only
                     && !native_financial
                     && members.len() != 1)
@@ -372,7 +380,7 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
-        if core_commission || core_handover || core_reserve || reserve_capture {
+        if core_commission || core_handover || core_reserve || core_entry || reserve_capture {
             // Reserve both terminal credits for EVERY configured candidate,
             // plus one frozen-result realization per pool in P8. The upper
             // bound includes the 64KiB proof, bounded owner statement, envelope,
@@ -381,7 +389,7 @@ impl NetworkDescriptor {
                 .partition()
                 .pools()
                 .len()
-                .checked_mul(if core_reserve || reserve_capture {
+                .checked_mul(if core_reserve || core_entry || reserve_capture {
                     3
                 } else {
                     2
@@ -453,6 +461,11 @@ impl NetworkDescriptor {
     pub fn dpos_native_financial(&self) -> bool {
         self.staking.is_some_and(|c| c.native_financial())
     }
+    pub fn dpos_s06_local(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
+        })
+    }
     pub fn nam_s12_local(&self) -> bool {
         self.staking.is_some_and(|c| {
             c.local_profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
@@ -460,7 +473,7 @@ impl NetworkDescriptor {
     }
     /// Shared optional fee-group mechanics, independently authorized profiles.
     pub fn nam_fee_local(&self) -> bool {
-        self.nam_s10_local() || self.nam_s12_local()
+        self.nam_s10_local() || self.nam_s12_local() || self.dpos_s06_local()
     }
     pub fn nam_s10_local(&self) -> bool {
         self.staking.is_some_and(|c| {
@@ -580,7 +593,42 @@ impl NetworkDescriptor {
             }
         }
         if self.dpos_native_financial() {
-            let allowed = if self.nam_s12_local() {
+            let allowed = if self.dpos_s06_local() {
+                match &candidate.body.kind {
+                    cec_nam::operation::Kind::Transfer
+                    | cec_nam::operation::Kind::FeeContribution { .. }
+                    | cec_nam::operation::Kind::Register { .. }
+                    | cec_nam::operation::Kind::Rotate { .. }
+                    | cec_nam::operation::Kind::Mint { .. }
+                    | cec_nam::operation::Kind::Burn { .. } => true,
+                    cec_nam::operation::Kind::DposClaim { statement } => {
+                        let claim = cec_nam::dpos::Statement::decode(statement)
+                            .map_err(LedgerError::Staking)?;
+                        matches!(
+                            claim.action,
+                            cec_nam::dpos::Action::Adopt
+                                | cec_nam::dpos::Action::AdoptCommission
+                                | cec_nam::dpos::Action::Split
+                                | cec_nam::dpos::Action::RequestExit
+                                | cec_nam::dpos::Action::RealizeExit
+                                | cec_nam::dpos::Action::Settle
+                                | cec_nam::dpos::Action::Redeem
+                                | cec_nam::dpos::Action::Merge
+                                | cec_nam::dpos::Action::CaptureReserve
+                                | cec_nam::dpos::Action::RealizeReserve
+                                | cec_nam::dpos::Action::RequestReserve
+                                | cec_nam::dpos::Action::RequestTarget
+                                | cec_nam::dpos::Action::RealizeTarget
+                                | cec_nam::dpos::Action::RequestMove
+                                | cec_nam::dpos::Action::RealizeMove
+                                | cec_nam::dpos::Action::Deposit
+                                | cec_nam::dpos::Action::RealizeEntry
+                                | cec_nam::dpos::Action::RefundEntry
+                        )
+                    }
+                    _ => false,
+                }
+            } else if self.nam_s12_local() {
                 matches!(
                     &candidate.body.kind,
                     cec_nam::operation::Kind::Transfer

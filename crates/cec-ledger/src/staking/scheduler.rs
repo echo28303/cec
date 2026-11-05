@@ -306,6 +306,18 @@ impl State {
             reward_atoms: 0,
             fee_atoms: 0,
         });
+        let entry_ids = next
+            .entries
+            .iter()
+            .filter(|(_, r)| r.effective_height == Some(height) && r.result.is_none())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in entry_ids {
+            let pending = next.entries[&id].pending.clone();
+            let q = entry::apply_entry(&mut next.pools, &pending)?;
+            next.transient_entry_units
+                .insert(id, (pending.pool, pending.role, q.units));
+        }
         // Reuse the same beginning-of-block arithmetic for a hypothetical E,
         // without timestamps, accepted result bytes, or durable authority.
         if let Some(scheduled) = next.schedules.remove(&height) {
@@ -392,6 +404,7 @@ impl State {
                 allocations: BTreeMap::new(),
             },
         );
+        next.settle_entries(height, seconds, nanos, block)?;
         let mut exits = Vec::new();
         if let Some(scheduled) = next.schedules.remove(&height) {
             for id in scheduled.requests {
@@ -549,8 +562,35 @@ impl State {
                 })
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
+            let entry_ids = next
+                .entries
+                .iter()
+                .filter(|(_, r)| r.effective_height.is_none())
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            let entries =
+                entry::projection(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
+            for id in &entries.refused {
+                let r = next.entries.get_mut(id).ok_or(Reject::State)?;
+                r.effective_height = Some(height);
+                r.result = Some(entry::make_result(
+                    *id,
+                    r,
+                    height,
+                    next.seconds,
+                    next.nanos,
+                    next.blocks[&height].block,
+                    None,
+                ));
+            }
+            for id in &entries.scheduled {
+                next.entries
+                    .get_mut(id)
+                    .ok_or(Reject::State)?
+                    .effective_height = Some(effective);
+            }
             let projection =
-                redelegation::projection(&next, &next.pools, &next.current, &ids, height)?;
+                redelegation::projection(&next, &entries.accounts, &next.current, &ids, height)?;
             let powers = projection.powers;
             for id in &projection.no_moves {
                 let r = &next.requests[id];

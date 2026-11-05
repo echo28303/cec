@@ -49,11 +49,14 @@ impl State {
         let p = accounts.get_mut(&input.pool).ok_or(Reject::State)?;
         p.pool = p.pool.exit(units)?.0;
         p.debit_role(input.role, units)?;
-        registry::select_all(
+        let prospective = registry::select_all(
             &accounts,
             &self.current.iter().map(|p| p.pool).collect(),
             &self.genesis,
         )?;
+        if self.config.funded_entry() {
+            self.validate_fixed_members(&prospective)?;
+        }
         Ok(outputs)
     }
     /// Entire accepted captured asset claim; this never quotes or exits shares.
@@ -136,6 +139,9 @@ impl State {
         }
         if matches!(m.class, Class::BondedReserve | Class::ReserveReserved) {
             return Err(Reject::Context);
+        }
+        if self.check_entry_cohort(m)? {
+            return Ok(());
         }
         if e.history == p.cohort {
             return Ok(());
@@ -263,11 +269,14 @@ impl State {
     }
     fn check_at(&self, s: &Statement, checkpoint: Id) -> Result<()> {
         if self.config.reward_only()
-            || (self.config.native_commission_shares()
+            || (!self.config.funded_entry()
+                && self.config.native_commission_shares()
                 && (s.action != Action::Adopt || s.commission_selection.is_none()))
-            || (self.config.native_reserve_capture()
+            || (!self.config.funded_entry()
+                && self.config.native_reserve_capture()
                 && !matches!(s.action, Action::CaptureReserve | Action::RealizeReserve))
             || (self.config.native_financial()
+                && !self.config.funded_entry()
                 && !self.config.native_commission_shares()
                 && !self.config.native_reserve_capture()
                 && !matches!(s.action, Action::Adopt | Action::RequestExit))
@@ -275,6 +284,13 @@ impl State {
             return Err(Reject::Authorization);
         }
         s.encode()?;
+        if matches!(
+            s.action,
+            Action::Deposit | Action::RealizeEntry | Action::RefundEntry
+        ) && !self.config.funded_entry()
+        {
+            return Err(Reject::Authorization);
+        }
         if matches!(s.action, Action::RequestMove | Action::RealizeMove)
             && !self.config.reserve_withdrawal()
         {
@@ -308,8 +324,10 @@ impl State {
         {
             return Err(Reject::Context);
         }
-        if (matches!(s.action, Action::Adopt | Action::AdoptCommission)
-            && self.consumed.contains(&s.entitlement))
+        if (matches!(
+            s.action,
+            Action::Adopt | Action::AdoptCommission | Action::Deposit
+        ) && self.consumed.contains(&s.entitlement))
             || s.nullifiers.iter().any(|n| self.spent.contains(&n.bytes()))
         {
             return Err(Reject::Conflict);
@@ -328,7 +346,24 @@ impl State {
             return Ok(());
         }
         let outputs = s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
-        if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+        if s.action == Action::Deposit {
+            let pending = outputs.first().ok_or(Reject::Encoding)?;
+            if self.consumed.contains(&s.entitlement) || self.entries.contains_key(&s.entitlement) {
+                return Err(Reject::Conflict);
+            }
+            if outputs
+                != vec![self.pending_entry_metadata(
+                    pending.pool,
+                    pending.role,
+                    pending.units,
+                    s.entitlement,
+                )?]
+                || (pending.role == Role::SelfBond
+                    && s.genesis_owner != self.financial_owner(pending.pool)?)
+            {
+                return Err(Reject::Context);
+            }
+        } else if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.consumed.contains(&s.entitlement) {
                 return Err(Reject::Conflict);
             }
@@ -388,6 +423,11 @@ impl State {
                     )
                 }
                 Action::RealizeMove => (self.realized_move_metadata(input)?, 0),
+                Action::RealizeEntry => (self.realized_entry_metadata(input)?, 0),
+                Action::RefundEntry => {
+                    let (m, p) = self.entry_refund_metadata(input)?;
+                    (vec![m], p)
+                }
                 Action::RequestReserve => {
                     let id = s.nullifiers[0].bytes();
                     if self.requests.contains_key(&id) {
@@ -428,7 +468,12 @@ impl State {
             }
         }
         if s.payout_atoms > 0
-            && Units::from_atoms(s.payout_atoms)? > self.account(s.inputs[0].pool)?.held
+            && Units::from_atoms(s.payout_atoms)?
+                > if s.action == Action::RefundEntry {
+                    self.account(s.inputs[0].pool)?.unbonded
+                } else {
+                    self.account(s.inputs[0].pool)?.held
+                }
         {
             return Err(Reject::Bounds);
         }
@@ -453,7 +498,10 @@ impl State {
             + self.reserve_record_slots()
             > MAX_CLAIMS
             || self.consumed.len()
-                + usize::from(matches!(s.action, Action::Adopt | Action::AdoptCommission))
+                + usize::from(matches!(
+                    s.action,
+                    Action::Adopt | Action::AdoptCommission | Action::Deposit
+                ))
                 + reserved as usize
                 > MAX_CLAIMS
         {
@@ -468,13 +516,16 @@ impl State {
     /// Opaque proof verification is mandatory before this transactional state update.
     /// The caller appends the returned native commitment in its SAME prepared clone.
     pub fn apply_checked(&mut self, checked: &CheckedClaim) -> Result<ClaimEffects> {
-        if checked.statement().action == Action::AdoptCommission {
+        if matches!(
+            checked.statement().action,
+            Action::AdoptCommission | Action::Deposit
+        ) {
             return Err(Reject::Authorization);
         }
         self.apply_checked_at_position(checked, self.checkpoint(), None)
     }
     /// Actual canonical operation position, supplied by the common evaluator.
-    pub fn apply_checked_at_operation(
+    pub(crate) fn apply_checked_at_operation(
         &mut self,
         checked: &CheckedClaim,
         operation_index: u32,
@@ -507,7 +558,12 @@ impl State {
         let s = checked.statement();
         if matches!(
             s.action,
-            Action::RequestTarget | Action::RequestReserve | Action::RequestMove
+            Action::RequestTarget
+                | Action::RequestReserve
+                | Action::RequestMove
+                | Action::Deposit
+                | Action::RealizeEntry
+                | Action::RefundEntry
         ) && (self.in_progress.is_none() || operation_index.is_none())
         {
             return Err(Reject::Context);
@@ -546,7 +602,13 @@ impl State {
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
         next.commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
-        if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
+        if s.action == Action::Deposit {
+            next.accept_entry(
+                s.entitlement,
+                digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                s.outputs[0].1.clone(),
+            )?;
+        } else if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_reserve_statement(s)?;
         } else if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_err() {
@@ -650,10 +712,34 @@ impl State {
                 .ok_or(Reject::State)?
                 .realized = true;
         }
+        if s.action == Action::RealizeEntry {
+            next.entries
+                .get_mut(&s.inputs[0].reservation)
+                .ok_or(Reject::State)?
+                .realized_height = Some(self.height);
+        }
+        if s.action == Action::RefundEntry {
+            let history = s.inputs[0].exposures[0].history;
+            let source = next.entry_by_identity(history)?.pending.reservation;
+            next.entries
+                .get_mut(&source)
+                .ok_or(Reject::State)?
+                .refunded_height = Some(self.height);
+            let p = next.account_mut(s.inputs[0].pool)?;
+            p.unbonded = p.unbonded.checked_sub(s.inputs[0].units)?;
+            p.held = p.held.checked_add(s.outputs[0].1.units)?;
+        }
         let paid = Units::from_atoms(s.payout_atoms)?;
         if paid != Units::ZERO {
+            let height = next.height;
             let p = next.account_mut(s.inputs[0].pool)?;
-            p.held = p.held.checked_sub(paid)?;
+            let flow = p.paid_by_height.entry(height).or_default();
+            *flow = flow
+                .checked_add(u128::from(paid.get()))
+                .ok_or(Reject::Bounds)?;
+            if s.action != Action::RefundEntry {
+                p.held = p.held.checked_sub(paid)?;
+            }
             p.paid_native = p
                 .paid_native
                 .checked_add(u128::from(paid.get()))

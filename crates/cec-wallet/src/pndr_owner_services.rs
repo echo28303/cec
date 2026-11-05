@@ -1607,9 +1607,9 @@ impl PndrOwnerServices {
         }
         Ok(estimate)
     }
-    /// A fee-funded claim's openings, approvals and exact candidate must all be
+    /// A claim's openings, approvals and exact candidate must all be
     /// in the currently provider-protected private/public snapshot before escape.
-    pub(crate) fn dpos_fee_release_preflight(
+    pub(crate) fn dpos_claim_release_preflight(
         &self,
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
@@ -1618,7 +1618,7 @@ impl PndrOwnerServices {
         wallet.store.check_native_writable()?;
         wallet.store.audit_dpos_owner()?;
         let row = wallet.store.dpos_plan(&plan)?;
-        if row.fee == 0 {
+        if row.fee == 0 && !self.genesis.ledger().descriptor().dpos_s06_local() {
             return Err(WalletError::Request);
         }
         let retained = wallet
@@ -1667,10 +1667,10 @@ impl PndrOwnerServices {
         }
         Ok(())
     }
-    /// The P9 permit admits one bounded original-owner capture lifecycle. Check
-    /// its completion against real current archive/grant usage before release;
+    /// Check the admitted claim lifecycle against real current archive/grant
+    /// usage before release. S06 also requires this for zero-fee/no-output work;
     /// no recipient output or ordinary send request is created for this check.
-    pub(crate) fn p9_reserve_completion_preflight(
+    pub(crate) fn dpos_completion_preflight(
         &self,
         wallet: &mut WalletV2,
         command: Id,
@@ -1678,7 +1678,8 @@ impl PndrOwnerServices {
         const PUBLICATIONS: usize = S28Local::MAX_SEND_PUBLICATIONS;
         const GENERATIONS: u64 = 2 * S28Local::MAX_SEND_GENERATIONS;
         const HISTORY_BYTES: u64 = 32 * 1024 * 1024;
-        if !self.genesis.ledger().descriptor().dpos_reserve_capture()
+        if !(self.genesis.ledger().descriptor().dpos_reserve_capture()
+            || self.genesis.ledger().descriptor().dpos_s06_local())
             || !self.check_selected_original_services()?
             || command == [0; 32]
         {
@@ -1840,7 +1841,11 @@ impl PndrOwnerServices {
             .check_current(selected)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         let mut hash = Sha256::new();
-        hash.update(b"CEC-DPOS-S05-P9-ORIGINAL-COMPLETION-v1\0");
+        if self.genesis.ledger().descriptor().dpos_s06_local() {
+            hash.update(b"CEC-DPOS-S06-ORIGINAL-COMPLETION-v1\0");
+        } else {
+            hash.update(b"CEC-DPOS-S05-P9-ORIGINAL-COMPLETION-v1\0");
+        }
         hash.update(command);
         hash.update(selected);
         hash.update(reserve.commitment);
@@ -1859,11 +1864,12 @@ impl PndrOwnerServices {
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Network)?;
         let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
         let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
+        let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
         let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-        let recovery = p10 || p11 || s12;
+        let recovery = p10 || p11 || s12 || s06;
         if !s10
             && !p7
             && !p9
@@ -1883,7 +1889,9 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if s12 {
+        let binding = if s06 {
+            cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if s12 {
             cec_core::pndr_nam_s12_binding::verify(&permit.manifest()["pndr_binding"])
         } else if s10 {
             cec_core::pndr_nam_s10_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1905,7 +1913,12 @@ impl PndrOwnerServices {
             .and_then(|o| o.endpoint_root.parent())
             .and_then(Path::to_str)
             .ok_or(WalletError::Network)?;
-        let run_root = if s12 {
+        let run_root = if s06 {
+            if !cec_core::pndr_dpos_s06_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if s12 {
             if !cec_core::pndr_nam_s12_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
@@ -2536,7 +2549,8 @@ impl PndrOwnerServices {
             let descriptor = self.genesis.ledger().descriptor();
             let recovery = descriptor.dpos_reserve_recovery()
                 || descriptor.dpos_share_recovery()
-                || descriptor.nam_s12_local();
+                || descriptor.nam_s12_local()
+                || descriptor.dpos_s06_local();
             if !recovery {
                 self.check_dpos_i5_profile()?;
             }
@@ -4729,7 +4743,9 @@ impl PndrOwnerServices {
                     })?;
                     nam_history_tip_covers(observed, height)?;
                 }
-                if self.genesis.ledger().descriptor().nam_s12_local() {
+                if self.genesis.ledger().descriptor().nam_s12_local()
+                    || self.genesis.ledger().descriptor().dpos_s06_local()
+                {
                     let restored = recovery_same_pair_restore_layout(
                         &self.config.original,
                         &self.config.endpoint_root,
@@ -5895,6 +5911,24 @@ pub(crate) fn recovery_same_pair_restore_layout(
         .or_else(|| {
             selected_recovery_layout(
                 crate::pndr_owner_restore::RecoveryProfile::NamS12Preflight,
+                original,
+                endpoint,
+                writer,
+                owner_root,
+            )
+        })
+        .or_else(|| {
+            selected_recovery_layout(
+                crate::pndr_owner_restore::RecoveryProfile::DposS06,
+                original,
+                endpoint,
+                writer,
+                owner_root,
+            )
+        })
+        .or_else(|| {
+            selected_recovery_layout(
+                crate::pndr_owner_restore::RecoveryProfile::DposS06Preflight,
                 original,
                 endpoint,
                 writer,

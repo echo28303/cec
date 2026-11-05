@@ -612,6 +612,21 @@ impl RuntimeClient {
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
         }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if matches!(
+            &current.record.request.command,
+            TypedRuntimeCommand::Staking { .. }
+        ) {
+            // The encrypted owner's retained plans/candidates answer uncertainty.
+            // Query never repeats preparation, proof dispatch or submission.
+            return runtime_ipc::call(
+                &self.socket,
+                TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::Status,
+                },
+            )
+            .map_err(|_| ClientError::UnknownQueryOriginal);
+        }
         let id = retained.command_id().ok_or(ClientError::Invalid)?;
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(

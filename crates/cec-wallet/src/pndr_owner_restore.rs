@@ -266,7 +266,7 @@ pub(crate) fn imported_guarded_resume(destination: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Closed selection for the two original-pair financial recovery profiles.
+/// Closed selection for exact original-pair owner recovery profiles.
 /// Paths route untrusted data; the original kit and exact permit are still
 /// authenticated independently before a writable owner can be opened.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,6 +275,8 @@ pub(crate) enum RecoveryProfile {
     ShareP11,
     NamS12,
     NamS12Preflight,
+    DposS06,
+    DposS06Preflight,
 }
 impl RecoveryProfile {
     pub(crate) fn from_destination(destination: &Path) -> Result<Self> {
@@ -290,6 +292,10 @@ impl RecoveryProfile {
             Ok(Self::NamS12)
         } else if destination == Self::NamS12Preflight.restored_root() {
             Ok(Self::NamS12Preflight)
+        } else if destination == Self::DposS06.restored_root() {
+            Ok(Self::DposS06)
+        } else if destination == Self::DposS06Preflight.restored_root() {
+            Ok(Self::DposS06Preflight)
         } else {
             Err(WalletError::Network)
         }
@@ -297,8 +303,14 @@ impl RecoveryProfile {
     pub(crate) fn is_nam_s12(self) -> bool {
         matches!(self, Self::NamS12 | Self::NamS12Preflight)
     }
+    pub(crate) fn is_dpos_s06(self) -> bool {
+        matches!(self, Self::DposS06 | Self::DposS06Preflight)
+    }
+    pub(crate) fn full_discovery(self) -> bool {
+        self.is_nam_s12() || self.is_dpos_s06()
+    }
     pub(crate) fn coordinator_role(self) -> &'static str {
-        if self.is_nam_s12() { "q" } else { "p" }
+        if self.full_discovery() { "q" } else { "p" }
     }
     fn from_history(profile: &str) -> Option<Self> {
         match profile {
@@ -313,6 +325,8 @@ impl RecoveryProfile {
             Self::ShareP11 => cec_core::pndr_p11_binding::RUN_ROOT,
             Self::NamS12 => cec_core::pndr_nam_s12_binding::RUN_ROOT,
             Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
+            Self::DposS06 => cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+            Self::DposS06Preflight => cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
         })
     }
     pub(crate) fn restored_root(self) -> &'static Path {
@@ -321,6 +335,10 @@ impl RecoveryProfile {
             Self::ShareP11 => cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT,
             Self::NamS12 => cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT,
             Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
+            Self::DposS06 => cec_core::pndr_dpos_s06_binding::RESTORED_OWNER_ROOT,
+            Self::DposS06Preflight => {
+                cec_core::pndr_dpos_s06_binding::PREFLIGHT_RESTORED_OWNER_ROOT
+            }
         })
     }
     pub(crate) fn binding(
@@ -331,6 +349,9 @@ impl RecoveryProfile {
             Self::ReserveP10 => cec_core::pndr_p10_binding::verify(value),
             Self::ShareP11 => cec_core::pndr_p11_binding::verify(value),
             Self::NamS12 | Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::verify(value),
+            Self::DposS06 | Self::DposS06Preflight => {
+                cec_core::pndr_dpos_s06_binding::verify(value)
+            }
         }
         .map_err(|_| WalletError::Network)
     }
@@ -339,13 +360,18 @@ impl RecoveryProfile {
             Self::ReserveP10 => P10_STALE_WRITER_SCHEMA,
             Self::ShareP11 => "cec-pndr-p11-stale-writer-request-v1",
             Self::NamS12 | Self::NamS12Preflight => NAM_STALE_WRITER_SCHEMA,
+            Self::DposS06 | Self::DposS06Preflight => DPOS_S06_STALE_WRITER_SCHEMA,
         }
     }
     pub(crate) fn history(self, raw: &[u8], original: &[u8; 160]) -> Result<P10HistorySourceV1> {
         match self {
             Self::ReserveP10 => P10HistorySourceV1::decode(raw, original),
-            Self::NamS12 | Self::NamS12Preflight => {
-                let value = NamS12HistorySourceV1::decode(raw, original)?;
+            Self::NamS12 | Self::NamS12Preflight | Self::DposS06 | Self::DposS06Preflight => {
+                let value = if self.is_dpos_s06() {
+                    DposS06HistorySourceV1::decode(raw, original)?.into()
+                } else {
+                    NamS12HistorySourceV1::decode(raw, original)?
+                };
                 let permit =
                     cec_core::cj::parse(&value.history.authorization()?, MAX_HISTORY_SOURCE_BYTES)
                         .map_err(|_| WalletError::Artifact)?;
@@ -1058,11 +1084,14 @@ fn save_stale_writer_request_at(path: &Path, endpoint: &Path, schema: &str) -> R
     Ok(Sha256::digest(bytes).into())
 }
 const NAM_STALE_WRITER_SCHEMA: &str = "cec-pndr-nam-stale-writer-request-v1";
+const DPOS_S06_STALE_WRITER_SCHEMA: &str = "cec-pndr-dpos-s06-stale-writer-request-v1";
 fn nam_stale_writer_path(path: &Path) -> Result<&'static Path> {
     let root = [
         cec_core::pndr_nam_binding::RUN_ROOT,
         cec_core::pndr_nam_s12_binding::RUN_ROOT,
         cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
+        cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+        cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
     ]
     .into_iter()
     .map(Path::new)
@@ -1098,19 +1127,34 @@ pub(crate) fn nam_save_stale_writer_request(path: &Path, history_trust: &Path) -
         return Err(WalletError::Network);
     }
     let raw = read(history_trust, MAX_HISTORY_SOURCE_BYTES)?;
-    if cec_core::pndr_nam_s12_binding::is_fixture_root(root) {
+    let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
+    if s06 {
+        DposS06HistorySourceV1::decode(&raw, &original)?;
+    } else if cec_core::pndr_nam_s12_binding::is_fixture_root(root) {
         NamS12HistorySourceV1::decode(&raw, &original)?;
     } else {
         NamHistorySourceV1::decode(&raw, &original)?;
     }
-    save_stale_writer_request_at(path, &root.join("q"), NAM_STALE_WRITER_SCHEMA)
+    save_stale_writer_request_at(
+        path,
+        &root.join("q"),
+        if s06 {
+            DPOS_S06_STALE_WRITER_SCHEMA
+        } else {
+            NAM_STALE_WRITER_SCHEMA
+        },
+    )
 }
 /// Challenge only the original service that survives the authenticated provider
 /// selection. Dispatch ends after the fixed header, before any publication body.
 pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     let root = nam_stale_writer_path(path)?;
     let s12 = cec_core::pndr_nam_s12_binding::is_fixture_root(root);
-    let restored = if s12 {
+    let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
+    let original_pair = s12 || s06;
+    let restored = if s06 {
+        cec_core::pndr_dpos_s06_binding::restored_owner_root(root).ok_or(WalletError::Network)?
+    } else if s12 {
         cec_core::pndr_nam_s12_binding::restored_owner_root(root).ok_or(WalletError::Network)?
     } else {
         PathBuf::from(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT)
@@ -1132,14 +1176,16 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
         .try_into()
         .map_err(|_| WalletError::Artifact)?;
     let raw_history = read(&inputs.join("history-trust"), MAX_HISTORY_SOURCE_BYTES)?;
-    let source_binding = if s12 {
+    let source_binding = if s06 {
+        DposS06HistorySourceV1::decode(&raw_history, &original)?.binding
+    } else if s12 {
         NamS12HistorySourceV1::decode(&raw_history, &original)?.binding
     } else {
         NamHistorySourceV1::decode(&raw_history, &original)?.binding
     };
     let enrollment = read(&inputs.join("enrollment"), 16384)?;
     let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
-    let expected_capacity = if s12 {
+    let expected_capacity = if original_pair {
         cec_core::pndr_publication::Capacity::DposI5LocalV1
     } else {
         cec_core::pndr_publication::Capacity::S28LocalV1
@@ -1147,12 +1193,12 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     if pair.capacity != expected_capacity || pair.original != original {
         return Err(WalletError::Network);
     }
-    let coordinator = if s12 {
+    let coordinator = if original_pair {
         root.join("q/c.sock")
     } else {
         root.join("recovery/q/c.sock")
     };
-    let selected = if s12 {
+    let selected = if original_pair {
         None
     } else {
         let bootstrap = inputs.join("replacement-bootstrap");
@@ -1176,7 +1222,7 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
         .as_ref()
         .map(|s| s.anchor.pair().clone())
         .unwrap_or_else(|| pair.clone());
-    let discovered = if s12 {
+    let discovered = if original_pair {
         discover(&coordinator, &current_pair)?
     } else {
         decode_discovery(
@@ -1216,7 +1262,9 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     )?;
     // Current journal certificates do not replace a fresh independently
     // authenticated two-provider challenge at this observation boundary.
-    let binding = if s12 {
+    let binding = if s06 {
+        cec_core::pndr_dpos_s06_binding::verify(&source_binding)
+    } else if s12 {
         cec_core::pndr_nam_s12_binding::verify(&source_binding)
     } else {
         cec_core::pndr_nam_binding::verify(&source_binding)
@@ -1232,7 +1280,7 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     }
     let authority = publication_authority(
         &coordinator,
-        if s12 {
+        if original_pair {
             cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
         } else {
             cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
@@ -1253,7 +1301,13 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     let bytes = read(path, 2 * 1024 * 1024)?;
     let artifact: P10StaleWriterRequest =
         serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
-    if artifact.schema != NAM_STALE_WRITER_SCHEMA {
+    if artifact.schema
+        != if s06 {
+            DPOS_S06_STALE_WRITER_SCHEMA
+        } else {
+            NAM_STALE_WRITER_SCHEMA
+        }
+    {
         return Err(WalletError::Artifact);
     }
     let publication = committed(
@@ -1286,7 +1340,7 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
         })
         .map(|(i, _)| i)
         .collect::<Vec<_>>();
-    if survivors.len() != if s12 { 2 } else { 1 } {
+    if survivors.len() != if original_pair { 2 } else { 1 } {
         return Err(WalletError::RecoveryGuarded);
     }
     let domain = survivors[0];
@@ -1606,7 +1660,8 @@ pub fn restore_to_fence(request: OwnerRestoreRequest) -> Result<OwnerRestoreRepo
 pub fn resume_to_fence(request: OwnerRestoreRequest) -> Result<OwnerRestoreReport> {
     if request.destination.as_os_str()
         != Path::new(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT).as_os_str()
-        && !RecoveryProfile::from_destination(&request.destination).is_ok_and(|p| p.is_nam_s12())
+        && !RecoveryProfile::from_destination(&request.destination)
+            .is_ok_and(|p| p.full_discovery())
     {
         return Err(WalletError::Network);
     }
@@ -1770,7 +1825,9 @@ fn restore_mode(
     )?;
     let nam = current_history.profile == "nam-local-v1";
     let s12 = current_history.profile == "nam-s12-local-v1";
+    let s06 = current_history.profile == "dpos-s06-local-v1";
     if s12 != recovery_destination.is_some_and(|p| p.is_nam_s12())
+        || s06 != recovery_destination.is_some_and(|p| p.is_dpos_s06())
         || nam != nam_destination
         || !matches!(
             (nam, request.archive_codec),
@@ -1809,13 +1866,13 @@ fn restore_mode(
             }
         }
     }
-    let recovery_profile = if s12 {
+    let recovery_profile = if s12 || s06 {
         recovery_destination
     } else {
         RecoveryProfile::from_history(&current_history.profile)
     };
     let recovery = recovery_profile.is_some();
-    let staking_recovery = recovery && !s12;
+    let staking_recovery = recovery && !s12 && !s06;
     let p11 = recovery_profile == Some(RecoveryProfile::ShareP11);
     if (stop_after_fence && !recovery && !nam) || recovery_profile != recovery_destination {
         return Err(WalletError::Network);
@@ -1883,7 +1940,9 @@ fn restore_mode(
         return Err(WalletError::Network);
     }
     let authorization = current_history.authorization()?;
-    let load = if s12 {
+    let load = if s06 {
+        ApplicationGenesis::load_dpos_s06_local_with_cancel
+    } else if s12 {
         ApplicationGenesis::load_nam_s12_local_with_cancel
     } else if nam {
         ApplicationGenesis::load_nam_local_with_cancel
@@ -2182,7 +2241,7 @@ fn restore_mode(
         if retained_generation != generation || retained_session != session {
             return Err(WalletError::JournalRollback);
         }
-        if nam || s12 {
+        if nam || s12 || s06 {
             let saved = committed(
                 &read(
                     &request.destination.join("same-pair-fence"),
@@ -2488,13 +2547,16 @@ fn restore_mode(
             return Err(WalletError::Network);
         }
     }
-    if s12 {
-        let source = NamS12HistorySourceV1::decode(
+    if s12 || s06 {
+        let profile = recovery_profile.ok_or(WalletError::Network)?;
+        let source = profile.history(
             &read(&inputs.join("history-trust"), MAX_HISTORY_SOURCE_BYTES)?,
             &original.0,
         )?;
-        let binding = cec_core::pndr_nam_s12_binding::verify(&source.binding)
-            .map_err(|_| WalletError::Network)?;
+        let permit =
+            cec_core::cj::parse(&source.history.authorization()?, MAX_HISTORY_SOURCE_BYTES)
+                .map_err(|_| WalletError::Artifact)?;
+        let binding = profile.binding(&permit["pndr_binding"])?;
         let bob = binding
             .owners
             .iter()
@@ -2598,7 +2660,7 @@ fn restore_mode(
     };
     restore_stage(
         "ADVANCE_HISTORY",
-        if s12 {
+        if s12 || s06 {
             services.advance_downloaded_history(&mut wallet, &mut view, tip, deadline)
         } else {
             services.advance_history(&mut wallet, &mut view, tip, deadline)
@@ -2637,6 +2699,16 @@ fn restore_mode(
                 .collect(),
         )
     };
+    if s06 {
+        restore_stage(
+            "S06_MIXED_SUFFIX_AUDIT",
+            crate::wallet_store::pndr_recovery::audit_s06_mixed_recovery(
+                &mut wallet.store,
+                &mut view,
+                &genesis,
+            ),
+        )?;
+    }
     let verified_height = view.height();
     let selection = view.selection_hash();
     restore_stage(
@@ -2700,6 +2772,16 @@ fn restore_mode(
             } else {
                 crate::wallet_store::pndr_recovery::audit_p10_reserve_recovery
             })(&mut reopened.store, &mut reopened_view, &genesis),
+        )?;
+    }
+    if s06 {
+        restore_stage(
+            "S06_MIXED_DISK_AUDIT",
+            crate::wallet_store::pndr_recovery::audit_s06_mixed_recovery(
+                &mut reopened.store,
+                &mut reopened_view,
+                &genesis,
+            ),
         )?;
     }
     restore_stage("DISK_WRITABLE", reopened.store.check_native_writable())?;
@@ -3635,32 +3717,97 @@ impl NamS12HistorySourceV1 {
             return Err(WalletError::Limit);
         }
         let value: Self = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
-        if value.schema != NAM_S12_HISTORY_SOURCE_SCHEMA
-            || value.history.profile != "nam-s12-local-v1"
-            || !value.history_helper_path.is_absolute()
-            || value
-                .history_helper_path
-                .components()
-                .collect::<PathBuf>()
-                .as_os_str()
-                != value.history_helper_path.as_os_str()
-            || value
-                .history_helper_path
-                .components()
-                .any(|p| matches!(p, Component::CurDir | Component::ParentDir))
-        {
-            return Err(WalletError::Network);
-        }
-        original_pin(&value.history_helper_sha256_hex)?;
-        value.history.validate(original)?;
-        cec_core::pndr_nam_s12_binding::verify(&value.binding).map_err(|_| WalletError::Network)?;
-        let permit = cec_core::cj::parse(&value.history.authorization()?, MAX_HISTORY_SOURCE_BYTES)
-            .map_err(|_| WalletError::Artifact)?;
-        if permit["pndr_binding"] != value.binding {
-            return Err(WalletError::Network);
-        }
+        validate_original_pair_history(
+            &value,
+            original,
+            NAM_S12_HISTORY_SOURCE_SCHEMA,
+            "nam-s12-local-v1",
+            cec_core::pndr_nam_s12_binding::verify,
+        )?;
         Ok(value)
     }
+}
+
+/// S06's original kit binds its own current native history and healthy pair.
+/// This wrapper never converts a retained NAM or P10/P11 history source.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DposS06HistorySourceV1 {
+    pub schema: String,
+    pub history: CurrentHistorySourceV2,
+    pub history_helper_path: PathBuf,
+    pub history_helper_sha256_hex: String,
+    pub binding: serde_json::Value,
+}
+pub const DPOS_S06_HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-dpos-s06-history-source-v1";
+impl From<DposS06HistorySourceV1> for NamS12HistorySourceV1 {
+    fn from(value: DposS06HistorySourceV1) -> Self {
+        Self {
+            schema: value.schema,
+            history: value.history,
+            history_helper_path: value.history_helper_path,
+            history_helper_sha256_hex: value.history_helper_sha256_hex,
+            binding: value.binding,
+        }
+    }
+}
+impl DposS06HistorySourceV1 {
+    pub fn decode(raw: &[u8], original: &[u8; 160]) -> Result<Self> {
+        if raw.len() > MAX_HISTORY_SOURCE_BYTES {
+            return Err(WalletError::Limit);
+        }
+        // Validate the common carrier once; profile/schema and binding verifier
+        // remain explicit so no historical source gains S06 authority.
+        let shared: NamS12HistorySourceV1 =
+            serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        validate_original_pair_history(
+            &shared,
+            original,
+            DPOS_S06_HISTORY_SOURCE_SCHEMA,
+            "dpos-s06-local-v1",
+            cec_core::pndr_dpos_s06_binding::verify,
+        )?;
+        Ok(Self {
+            schema: shared.schema,
+            history: shared.history,
+            history_helper_path: shared.history_helper_path,
+            history_helper_sha256_hex: shared.history_helper_sha256_hex,
+            binding: shared.binding,
+        })
+    }
+}
+fn validate_original_pair_history(
+    value: &NamS12HistorySourceV1,
+    original: &[u8; 160],
+    schema: &str,
+    profile: &str,
+    verify: fn(&serde_json::Value) -> cec_core::Result<cec_core::pndr_p6_binding::Binding>,
+) -> Result<()> {
+    if value.schema != schema
+        || value.history.profile != profile
+        || !value.history_helper_path.is_absolute()
+        || value
+            .history_helper_path
+            .components()
+            .collect::<PathBuf>()
+            .as_os_str()
+            != value.history_helper_path.as_os_str()
+        || value
+            .history_helper_path
+            .components()
+            .any(|p| matches!(p, Component::CurDir | Component::ParentDir))
+    {
+        return Err(WalletError::Network);
+    }
+    original_pin(&value.history_helper_sha256_hex)?;
+    value.history.validate(original)?;
+    verify(&value.binding).map_err(|_| WalletError::Network)?;
+    let permit = cec_core::cj::parse(&value.history.authorization()?, MAX_HISTORY_SOURCE_BYTES)
+        .map_err(|_| WalletError::Artifact)?;
+    if permit["pndr_binding"] != value.binding {
+        return Err(WalletError::Network);
+    }
+    Ok(())
 }
 
 /// P10's original kit also appoints the exact native observer helper. A path
@@ -3757,6 +3904,9 @@ impl CurrentHistorySourceV2 {
         }
         let schema: serde_json::Value =
             serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        if schema["schema"] == DPOS_S06_HISTORY_SOURCE_SCHEMA {
+            return Ok(DposS06HistorySourceV1::decode(raw, original)?.history);
+        }
         if schema["schema"] == NAM_S12_HISTORY_SOURCE_SCHEMA {
             return Ok(NamS12HistorySourceV1::decode(raw, original)?.history);
         }
@@ -3770,7 +3920,10 @@ impl CurrentHistorySourceV2 {
             return Ok(P11HistorySourceV1::decode(raw, original)?.history);
         }
         let value: Self = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
-        if matches!(value.profile.as_str(), "nam-local-v1" | "nam-s12-local-v1") {
+        if matches!(
+            value.profile.as_str(),
+            "nam-local-v1" | "nam-s12-local-v1" | "dpos-s06-local-v1"
+        ) {
             return Err(WalletError::Network);
         }
         value.validate(original)?;
@@ -3808,6 +3961,7 @@ impl CurrentHistorySourceV2 {
                     | "dpos-p9-local-v1"
                     | "dpos-p10-local-v1"
                     | "dpos-p11-local-v1"
+                    | "dpos-s06-local-v1"
             )
             || self.source.schema != HISTORY_SOURCE_SCHEMA
             || !self.source.address.ip().is_loopback()
@@ -3826,12 +3980,15 @@ impl CurrentHistorySourceV2 {
         let nam = self.profile == "nam-local-v1";
         let s10 = self.profile == "nam-s10-local-v1";
         let s12 = self.profile == "nam-s12-local-v1";
+        let s06 = self.profile == "dpos-s06-local-v1";
         let p6 = self.profile == "dpos-p6-local-v1";
         let p7 = self.profile == "dpos-p7-local-v1";
         let p9 = self.profile == "dpos-p9-local-v1";
         let p10 = self.profile == "dpos-p10-local-v1";
         let p11 = self.profile == "dpos-p11-local-v1";
-        let expected_schema = if nam {
+        let expected_schema = if s06 {
+            "cec-dpos-s06-local-network-authorization-v1"
+        } else if nam {
             "cec-nam-local-network-authorization-v1"
         } else if s12 {
             "cec-nam-s12-local-network-authorization-v1"
@@ -3853,7 +4010,7 @@ impl CurrentHistorySourceV2 {
         if permit["schema_version"] != expected_schema
             || permit["nodes"].as_array().is_none_or(|nodes| {
                 nodes.len()
-                    != if nam || s10 || s12 || p6 || p7 || p9 || p10 || p11 {
+                    != if nam || s10 || s12 || s06 || p6 || p7 || p9 || p10 || p11 {
                         4
                     } else {
                         1
@@ -3862,7 +4019,10 @@ impl CurrentHistorySourceV2 {
         {
             return Err(WalletError::Network);
         }
-        if s12 {
+        if s06 {
+            cec_core::pndr_dpos_s06_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+        } else if s12 {
             cec_core::pndr_nam_s12_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
         } else if s10 {
@@ -4085,6 +4245,129 @@ mod original_i5_history_tests {
                 let mut changed = original;
                 changed[32 * part] ^= 1;
                 assert!(NamS12HistorySourceV1::decode(&raw, &changed).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn s06_original_history_binds_exact_pair_workers_and_refuses_retained_profiles() {
+        use cec_core::pndr_dpos_s06_binding::{PREFLIGHT_ROOT, ROLES, RUN_ROOT, abi};
+        for root in [RUN_ROOT, PREFLIGHT_ROOT] {
+            let (mut history, original) = fixture();
+            history.profile = "dpos-s06-local-v1".into();
+            let binding = serde_json::json!({
+                "capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
+                "restored_owner_root":format!("{root}/restored/bob"),
+                "owners":([("alice","p"),("bob","q"),("carol","r")]).into_iter().enumerate().map(|(i,(owner,role))|
+                    serde_json::json!({"owner":owner,"owner_key_hex":hex::encode([i as u8+20;32]),"owner_root":format!("{root}/w/{role}"),"endpoint_root":format!("{root}/{role}")})).collect::<Vec<_>>(),
+                "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),serde_json::json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()
+            });
+            let mut permit: serde_json::Value =
+                serde_json::from_slice(&history.authorization().unwrap()).unwrap();
+            permit["schema_version"] = "cec-dpos-s06-local-network-authorization-v1".into();
+            permit["nodes"] = serde_json::json!([{}, {}, {}, {}]);
+            permit["pndr_binding"] = binding.clone();
+            history.local_authorization_b64 =
+                cec_api::encode(&cec_core::cj::encode(&permit).unwrap());
+            let source = DposS06HistorySourceV1 {
+                schema: DPOS_S06_HISTORY_SOURCE_SCHEMA.into(),
+                history,
+                history_helper_path: "/immutable/native-observer".into(),
+                history_helper_sha256_hex: hex::encode([35; 32]),
+                binding,
+            };
+            let raw = serde_json::to_vec(&source).unwrap();
+            assert!(DposS06HistorySourceV1::decode(&raw, &original).is_ok());
+            assert!(CurrentHistorySourceV2::decode(&raw, &original).is_ok());
+            assert!(
+                CurrentHistorySourceV2::decode(
+                    &serde_json::to_vec(&source.history).unwrap(),
+                    &original
+                )
+                .is_err()
+            );
+            assert!(NamHistorySourceV1::decode(&raw, &original).is_err());
+            let profile =
+                RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+            assert!(profile.is_dpos_s06());
+            assert!(profile.full_discovery());
+            assert_eq!(profile.coordinator_role(), "q");
+            assert!(NamS12HistorySourceV1::decode(&raw, &original).is_err());
+            assert!(
+                RecoveryProfile::ReserveP10
+                    .history(&raw, &original)
+                    .is_err()
+            );
+            assert!(RecoveryProfile::ShareP11.history(&raw, &original).is_err());
+            assert!(profile.history(&raw, &original).is_ok());
+            let other = if root == RUN_ROOT {
+                RecoveryProfile::DposS06Preflight
+            } else {
+                RecoveryProfile::DposS06
+            };
+            assert!(other.history(&raw, &original).is_err());
+            let value = serde_json::to_value(&source).unwrap();
+            for (pointer, replacement) in [
+                ("/schema", serde_json::json!(NAM_S12_HISTORY_SOURCE_SCHEMA)),
+                ("/history/profile", serde_json::json!("dpos-p11-local-v1")),
+                (
+                    "/history_helper_sha256_hex",
+                    serde_json::json!(hex::encode([0; 32])),
+                ),
+                (
+                    "/history/source/address",
+                    serde_json::json!("192.0.2.1:1234"),
+                ),
+                (
+                    "/binding/capacity_id_hex",
+                    serde_json::json!(hex::encode(
+                        cec_core::pndr_publication::Capacity::S28LocalV1.identity()
+                    )),
+                ),
+                (
+                    "/binding/restored_owner_root",
+                    serde_json::json!(format!("{root}/w/q")),
+                ),
+                (
+                    "/binding/workers/seal/sha256_hex",
+                    serde_json::json!(hex::encode([93; 32])),
+                ),
+                (
+                    "/history_helper_path",
+                    serde_json::json!("/immutable/./native-observer"),
+                ),
+            ] {
+                let mut bad = value.clone();
+                *bad.pointer_mut(pointer).unwrap() = replacement;
+                assert!(
+                    DposS06HistorySourceV1::decode(&serde_json::to_vec(&bad).unwrap(), &original)
+                        .is_err(),
+                    "{pointer}"
+                );
+            }
+            let mut unknown = value.clone();
+            unknown["current_wallet"] = serde_json::json!("forbidden-current-hint");
+            assert!(
+                DposS06HistorySourceV1::decode(&serde_json::to_vec(&unknown).unwrap(), &original)
+                    .is_err()
+            );
+            let mut crossed = value.clone();
+            crossed["binding"]["restored_owner_root"] = serde_json::json!(format!(
+                "{}/restored/bob",
+                if root == RUN_ROOT {
+                    PREFLIGHT_ROOT
+                } else {
+                    RUN_ROOT
+                }
+            ));
+            assert!(
+                DposS06HistorySourceV1::decode(&serde_json::to_vec(&crossed).unwrap(), &original)
+                    .is_err()
+            );
+            for part in 0..4 {
+                let mut changed = original;
+                changed[32 * part] ^= 1;
+                assert!(DposS06HistorySourceV1::decode(&raw, &changed).is_err());
             }
         }
     }

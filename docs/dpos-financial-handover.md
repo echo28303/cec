@@ -1,4 +1,4 @@
-# Fixed-four development financial handover
+# Stable-slot development financial handover
 
 S05-H01 is owner-approved for maintained **DEVELOPMENT only**. The
 `cec-network-dpos-s05-p4-core-v1` descriptor selects a separately bound core
@@ -9,8 +9,16 @@ The separate [P5 native financial contract](dpos-native-financial.md) joins thes
 writer methods to a distinctly permitted local native profile and bounded control
 transport. It does not widen the P4 descriptor or approve mainnet liveness.
 
-Every signer must participate. One absent or withholding signer can pause
-financial signing indefinitely. This is not financial BFT availability,
+S06-D2 additionally selects same-key four-to-four reweighting, one four-to-three
+removal, and subsequent same-key three-to-three reweighting. The descriptor keeps
+all four original key slots. A removed slot has zero voting power; surviving
+indices never shift. Expansion, key replacement/reordering, resurrection and a
+second removal refuse financial transfer. The actual finalized authority history
+selects the target and H+2 boundary.
+
+Every old active signer must report, including the member being removed; every
+target active signer must install and acknowledge. One absent or withholding
+participant can pause financial signing indefinitely. This is not financial BFT availability,
 membership/key replacement, a mainnet policy, or permission to start a native run.
 
 ## Authority and durable cut
@@ -24,16 +32,17 @@ The writer uses the existing serialized journal and continuity guard:
 
 1. `seal_financial` durably closes old financial emission, including cached
    delivery. It signs a complete report only after the cut is durable.
-2. `Manifest` verifies four distinct reports and deterministically unions their
+2. `Manifest` verifies a distinct signed report from every old active member and deterministically unions their
    safety facts. The transition binds context, full old/target rosters, and the
    authenticated checkpoint immediately before target effectiveness. This
    reference does not move with the current tip.
 3. `install_financial` checks every candidate dependency through real monetary
    verification and certificates against their original authorities. It requires
    byte-identical inclusion of the signer's own sealed report, then installs the
-   whole manifest durably before signing an acknowledgement.
+   whole manifest durably before signing an acknowledgement. A removed signer
+   cannot install, acknowledge, release or contribute target votes.
 4. `release_financial` requires the exact installed manifest, local durable
-   acknowledgement and all four valid acknowledgements. Signing opens only when
+   acknowledgement and valid acknowledgements from every target active member. Signing opens only when
    released financial authority equals current authenticated authority.
 
 A delayed signer can join the same cut after native blocks advance. An overtaken
@@ -44,7 +53,7 @@ The projection retains intent identities, nullifier and authority restrictions,
 pending authority sequences, uncertainty, terminal references
 and halt evidence. It does not copy private journals or invent peer votes. A
 signature authenticates a reporter's assertion; honest signers' complete sealed
-reports supply safety coverage. All four signatures cannot make malicious data
+reports supply safety coverage. Unanimous signatures cannot make malicious data
 cryptographically valid. Invalid dependencies refuse installation. Missing or
 corrupt own signing history still refuses reopen/signing.
 
@@ -88,12 +97,16 @@ contract; this is not full-lifetime native financial liveness.
 Each signer reserves 512 KiB of candidate/dependency capacity; the global union
 is bounded by 2 MiB, including full weighted certificates. Individual dependencies
 are at most 1 MiB; reports at most 4 MiB; manifest/completion bounds include all
-four reports and acknowledgements. Facts, restrictions and epoch intents are
-bounded. Installation requires full records, not only a root.
+four reports and acknowledgements even after removal; bounds never shrink. Facts,
+restrictions and epoch intents are bounded. Installation requires full records, not only a root.
 
 Before optional work, the writer reserves all remaining transfer/completion work,
-journal/artifact duplication and guard framing. It also reserves native progress
-through the existing 4096-block domain using the canonical staking encoded-state
+journal/artifact duplication and guard framing. Funded entries reserve realization,
+a full Active exit, a possible residual refund and carry merges before the E-price
+is known. Only authenticated entry results or exact retained successors release
+those alternatives. Native note, candidate, byte and journal promises remain
+bounded; the CORE finite block-horizon estimator is not a native consensus gate.
+The journal reservation also covers native progress through the existing 4096-block domain using the canonical staking encoded-state
 bound, registry bound and native-input envelope. Durable completion and native
 progress consume this replay-derived credit. Reopen checks remaining credit.
 The test's explicit journal ceiling allocates no disk space and does not increase
@@ -109,7 +122,7 @@ untouched. No journal migration or compatibility fallback is introduced.
 | --- | --- |
 | Certificate `quorum()` | Necessary minimum count; `has_quorum()` separately requires weighted power strictly above two thirds. |
 | Certificate `max_size()` | Every roster member, never only the heaviest minimum group. |
-| Handover completeness | Exactly four distinct positive-power identities, independent of financial quorum weight. |
+| Handover completeness | Every old active report and every target active ACK by its original descriptor index; independent of financial quorum weight. |
 | Collector count display | Diagnostic minimum; completion uses actual weighted verification. |
 
 The pre-NAM Resolve/Recover protocol and its readers are removed. Current NAM
@@ -120,3 +133,23 @@ or recovery guarantee. Actual acceptance is recorded in the S05-P4 support repor
 The current H01 safety projection is `CEC-HANDOVER-SAFETY-v3`; removed pre-NAM
 recovery lanes and earlier encodings are unsupported. This does not convert or
 reopen retained signing histories.
+
+The current transfer wire contract is v2 (`TRANSITION`, `REPORT`, `MANIFEST`,
+`INSTALL`, and `COMPLETE` domains). Manifests and completions encode explicit
+bounded collection counts and authenticate sparse original signer indices. v1
+transfer bytes refuse decoding; retained old runs are not migrated or reopened.
+Ordinary monetary vote/certificate bytes and their original authority tags stay
+unchanged. NAM ConditionalPublish target/funding bindings, claim sources and
+nullifiers, finalized outcomes, uncertainty locks and capacity promises remain in
+the checked safety/dependency union. Imported restrictions never reconstruct a
+participant's private journal.
+
+D2's genuine-signature core tests establish sparse-index refusal, all-old/all-target
+barriers, conditional and claim restrictions, and later three-member reweighting.
+The independent-store selector
+`conditional::genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets`
+passes with real NAM and SelfBond exit proofs, original-state reopen and completion
+under the surviving authority. Its
+block inputs are component DATA; actual native execution and owner spendability
+require the separate S06 integrated journey. Historical S05 reports retain their
+original fixed-four scope.

@@ -1,0 +1,523 @@
+//! Fresh S06 phases over the maintained owner actor and authenticated history.
+//! No mocked finality, rewritten wallet state, or independent payment relation.
+use super::*;
+use crate::{dpos_owner::Command as Staking, runtime_ipc::TypedRuntimeCommand};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    schema: String,
+    label: String,
+    owner: usize,
+    operation: Staking,
+}
+
+fn identity(root: &Path) -> Check {
+    need(
+        cec_core::pndr_dpos_s06_binding::is_fixture_root(root),
+        "S06_IDENTITY_ROOT",
+    )?;
+    save(
+        &root.join("identity-input.json"),
+        &json!({"schema":"cec-dpos-s06-identity-v1","root":root}),
+    )?;
+    let result = ck(
+        crate::dpos_genesis::run(
+            "identity",
+            &root.join("identity-input.json"),
+            &root.join("identities.json"),
+        ),
+        "S06_IDENTITY",
+    )?;
+    save(&root.join("owners.json"), &result["owners"])?;
+    save(
+        &root.join("limits.json"),
+        &json!({"max_native_height":4096,"funded_seconds":604800}),
+    )
+}
+
+impl Run {
+    fn s06_command(&self, target: u64) -> Check {
+        let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_REQUEST").ok_or("S06_REQUEST")?);
+        let request: Request = ck(
+            serde_json::from_slice(&read(&path, 16384)?),
+            "S06_REQUEST_CODEC",
+        )?;
+        need(
+            request.schema == "cec-dpos-s06-command-v1"
+                && request.owner < 3
+                && !request.label.is_empty()
+                && request.label.len() <= 80
+                && request
+                    .label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && path
+                    == self
+                        .root
+                        .join("requests")
+                        .join(format!("{}.json", request.label)),
+            "S06_REQUEST_SCOPE",
+        )?;
+        need(
+            request.owner != 0 || !self.root.join("operator-offline.json").exists(),
+            "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
+        )?;
+        if matches!(&request.operation, Staking::Deposit { .. }) {
+            need(
+                self.root.join("recovery-kit-check.json").is_file(),
+                "S06_ORIGINAL_KIT_BEFORE_DEPOSIT",
+            )?;
+        }
+        let output = self
+            .root
+            .join("results")
+            .join(format!("{}.json", request.label));
+        if output.exists() {
+            return Ok(());
+        }
+        let retained_path = self
+            .root
+            .join("requests")
+            .join(format!("{}.retained", request.label));
+        let wait = match &request.operation {
+            Staking::Prove { plan } => Some((plan.clone(), true)),
+            Staking::Submit { plan } => Some((plan.clone(), false)),
+            _ => None,
+        };
+        self.actor_until(
+            request.owner,
+            target,
+            false,
+            &self.unused_label(&format!("s06-{}", request.label))?,
+            Some(fees::phase_deadline()?),
+            None,
+            |client, actor| {
+                let response = if retained_path.exists() {
+                    let local = String::from_utf8(read(&retained_path, 32)?)
+                        .map_err(|_| "S06_RETAINED_ID")?;
+                    ck(
+                        client.query_original(&ck(client.load(&local), "S06_RETAINED")?),
+                        "S06_QUERY_ORIGINAL",
+                    )?
+                } else {
+                    let retained = ck(
+                        client.retain(TypedRuntimeCommand::Staking {
+                            operation: request.operation,
+                        }),
+                        "S06_RETAIN",
+                    )?;
+                    ck(
+                        setup::write_new(&retained_path, retained.local_request_id().as_bytes()),
+                        "S06_RETAIN_ID",
+                    )?;
+                    ck(client.deliver_once(&retained), "S06_DELIVER_ONCE")?
+                };
+                need(
+                    !matches!(
+                        response.status,
+                        ResponseStatus::Refused | ResponseStatus::Unknown
+                    ),
+                    "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
+                )?;
+                if let Some((plan, proving)) = &wait {
+                    let deadline = fees::phase_deadline()?;
+                    loop {
+                        need(
+                            !actor.is_finished() && Instant::now() < deadline,
+                            "S06_RETAINED_JOB_PARENT",
+                        )?;
+                        let status = ck(
+                            client.retain(TypedRuntimeCommand::Staking {
+                                operation: Staking::Status,
+                            }),
+                            "S06_JOB_STATUS_RETAIN",
+                        )?;
+                        let status = ck(client.deliver_once(&status), "S06_JOB_STATUS")?;
+                        let row = status
+                            .staking
+                            .as_ref()
+                            .and_then(|s| s["plans"].as_array())
+                            .and_then(|rows| {
+                                rows.iter()
+                                    .find(|r| r["plan"].as_str() == Some(plan.as_str()))
+                            });
+                        if row.is_some_and(|r| {
+                            if *proving {
+                                r["tx"].is_string()
+                            } else {
+                                !r["submission_reply"].is_null()
+                            }
+                        }) {
+                            save(
+                                &output,
+                                &json!({"response":response,"status":status.staking}),
+                            )?;
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                save(&output, &json!({"response":response}))
+            },
+        )?;
+        if let Some((plan, true)) = wait {
+            let mut owner =
+                self.published(request.owner, &self.config(request.owner, target, false)?)?;
+            let row = ck(
+                owner.wallet.store.dpos_candidate(&hash(&plan)?),
+                "S06_CANDIDATE_RETAINED",
+            )?
+            .ok_or("S06_CANDIDATE_RETAINED")?;
+            let bytes = ck(
+                cec_api::decode(&row.bytes, cec_nam::operation::MAX_CANDIDATE),
+                "S06_CANDIDATE_BYTES",
+            )?;
+            save(
+                &self
+                    .root
+                    .join("results")
+                    .join(format!("{}-candidate.json", request.label)),
+                &json!({"transaction":hex::encode(row.id),"candidate_b64":cec_api::encode(&bytes),"candidate_sha256":hex::encode(Sha256::digest(&bytes))}),
+            )?;
+        }
+        Ok(())
+    }
+    fn s06_transfer(&self, target: u64) -> Check {
+        let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_REQUEST").ok_or("S06_REQUEST")?);
+        let input: Value = ck(
+            serde_json::from_slice(&read(&path, 16384)?),
+            "S06_TRANSFER_CODEC",
+        )?;
+        let label = input["label"].as_str().ok_or("S06_TRANSFER_LABEL")?;
+        let sender = input["owner"].as_u64().ok_or("S06_TRANSFER_OWNER")? as usize;
+        let recipient = input["recipient"]
+            .as_u64()
+            .ok_or("S06_TRANSFER_RECIPIENT")? as usize;
+        need(
+            sender < 3
+                && recipient < 3
+                && sender != recipient
+                && label.len() <= 80
+                && !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && path == self.root.join("requests").join(format!("{label}.json")),
+            "S06_TRANSFER_SCOPE",
+        )?;
+        need(
+            sender != 0 || !self.root.join("operator-offline.json").exists(),
+            "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
+        )?;
+        let fee = input["fee"].as_u64().ok_or("S06_TRANSFER_FEE")?;
+        let amount = input["amount"]
+            .as_u64()
+            .filter(|a| *a > 0)
+            .ok_or("S06_TRANSFER_AMOUNT")?;
+        let output = self.root.join("results").join(format!("{label}.json"));
+        let approval = self
+            .root
+            .join("requests")
+            .join(format!("{label}-approval.json"));
+        self.actor_until(sender, target, true, &self.unused_label(&format!("s06-{label}"))?, Some(fees::phase_deadline()?), None, |client, actor| {
+            let retained = if approval.exists() {
+                let saved: Value = ck(serde_json::from_slice(&read(&approval, 16384)?), "S06_TRANSFER_APPROVAL")?;
+                ck(client.load(saved["local_request_id"].as_str().ok_or("S06_TRANSFER_RETAINED")?), "S06_TRANSFER_LOAD")?
+            } else {
+                let command = Command::Quote { legs:vec![api::PaymentLeg {root_hex:self.card(recipient, false)?.0,
+                    asset_hex:hex::encode(cec_nam::note::NATIVE),amount}],fee,memo:"S06 exact native owner value".into(),request_id:None };
+                let response = ck(client.contact_payment(command.clone()), "S06_TRANSFER_QUOTE")?;
+                need(response.valid_for(&command), "S06_TRANSFER_WHOLE_QUOTE")?;
+                let Response::Quote {quote} = response else { return Err("S06_TRANSFER_QUOTE_RESPONSE".into()); };
+                let id = ck(client.new_contact_command_id(), "S06_TRANSFER_ID")?;
+                let retained = ck(client.retain_contact_confirmation(id.clone(), quote), "S06_TRANSFER_RETAIN")?;
+                save(&approval,&json!({"command":id,"local_request_id":retained.local_request_id(),"request_sha256":retained.request_sha256_hex()}))?;
+                ck(client.deliver_once(&retained), "S06_TRANSFER_DELIVER_ONCE")?;
+                retained
+            };
+            let deadline = fees::phase_deadline()?;
+            loop {
+                need(!actor.is_finished() && Instant::now() < deadline, "S06_TRANSFER_PARENT")?;
+                let response = ck(client.query_original(&retained), "S06_TRANSFER_QUERY_ORIGINAL")?;
+                if let Some(Response::Operation {operation}) = response.contact_payment {
+                    if let Some(tx) = operation.transaction_id_hex {
+                        save(&output, &json!({"transaction":tx,"approval":approval,"amount":amount,"fee":fee}))?;
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })?;
+        let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        let saved: Value = ck(
+            serde_json::from_slice(&read(&approval, 16384)?),
+            "S06_TRANSFER_APPROVAL",
+        )?;
+        let command: [u8; 16] = ck(
+            hex::decode(saved["command"].as_str().ok_or("S06_TRANSFER_ID")?),
+            "S06_TRANSFER_ID",
+        )?
+        .try_into()
+        .map_err(|_| "S06_TRANSFER_ID")?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command),
+            "S06_TRANSFER_OPERATION",
+        )?
+        .ok_or("S06_TRANSFER_OPERATION")?;
+        let intent = ck(
+            owner.wallet.store.intent_data(&operation.native_command),
+            "S06_TRANSFER_INTENT",
+        )?;
+        let required = input["required_input"].as_str();
+        need(
+            required.is_none_or(|wanted| {
+                intent.inputs.len() == 1 && hex::encode(intent.inputs[0]) == wanted
+            }),
+            "S06_EXACT_REDEEMED_NOTE_SPENT",
+        )?;
+        save(
+            &self
+                .root
+                .join("results")
+                .join(format!("{label}-inputs.json")),
+            &json!({"inputs":intent.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"required_input":required}),
+        )
+    }
+    fn s06_snapshot(&self, target: u64, label: &str, owner: usize) -> Check {
+        self.observe(owner, target, &format!("s06-{label}-owner-{owner}"))?;
+        let mut state = self.published(owner, &self.config(owner, target, false)?)?;
+        let staking = ck(state.view.staking(), "S06_STAKING_HISTORY")?.ok_or("S06_STAKING")?;
+        let pools = staking.pool_ids().into_iter().map(|id| {
+            let pool = ck(staking.pool_for(id), "S06_POOL")?;
+            let d = ck(staking.diagnostics_for(id), "S06_ACCOUNTING")?;
+            let initial = self.genesis.ledger().descriptor().nam_genesis().partition().pools().iter()
+                .find(|p| p.registration.pool == id).ok_or("S06_INITIAL_POOL")?;
+            let initial_assets = (initial.self_bond + initial.delegation) * u128::from(cec_nam::dpos::Q);
+            let stock = u128::from(pool.backing.get()) + u128::from(d.commission_reserve.get())
+                + u128::from(d.held_reserve.get()) + u128::from(d.unbonded.get()) + d.paid_native;
+            let flow = initial_assets + d.funded_rewards + d.funded_deposits + d.transfer_in - d.transfer_out;
+            need(stock == flow, "S06_ALL_POOL_STOCK_EQUALS_WIDE_FLOW")?;
+            Ok(json!({"initial_assets":initial_assets.to_string(),"current_stock":(stock-d.paid_native).to_string(),"current_flow":(flow-d.paid_native).to_string(),
+                "stock_plus_paid":stock.to_string(),"lifetime_flow":flow.to_string(),
+                "funded_rewards":d.funded_rewards.to_string(),"commission_reserve":d.commission_reserve.get(),
+                "held":d.held_reserve.get(),"unbonded":d.unbonded.get(),"pool":hex::encode(id),"backing":pool.backing.get(),"supply":pool.supply.get(),
+                "operator":d.operator_units.get(),"delegation":d.delegator_units.get(),
+                "pending":d.pending_principal.get(),"funded_deposits":d.funded_deposits.to_string(),
+                "effective_deposits":d.effective_deposits.to_string(),"transfer_in":d.transfer_in.to_string(),
+                "transfer_out":d.transfer_out.to_string(),"paid_native":d.paid_native.to_string()}))
+        }).collect::<Check<Vec<_>>>()?;
+        let entries = staking
+            .entry_records()
+            .map(|(source, r)| {
+                json!({"source":hex::encode(source),"accepted_height":r.accepted_height,
+                "effective_height":r.effective_height,"realized_height":r.realized_height,
+                "principal":r.pending.units.get(),"pool":hex::encode(r.pending.pool),
+                "result":r.result.as_ref().map(|result|json!({"height":result.effective_height,
+                    "seconds":result.effective_seconds,"quote":result.quote.as_ref().map(|q|json!({
+                        "backing":q.backing.get(),"supply":q.supply.get(),"shares":q.units.get(),
+                        "cost":q.cost.get(),"residual":q.residual.get()}))}))})
+            })
+            .collect::<Vec<_>>();
+        let claims = ck(state.wallet.store.dpos_claims(), "S06_PRIVATE_CLAIMS")?.into_iter().map(|row| {
+            let claim = ck(row.opening(), "S06_CLAIM_OPENING")?;
+            Ok(json!({"claim":hex::encode(ck(claim.commitment(row.binding,row.profile),"S06_CLAIM_COMMITMENT")?.bytes()),
+                "class":claim.metadata.class as u8,"units":claim.metadata.units.get(),"maturity_seconds":claim.metadata.maturity_seconds.to_string(),
+                "pool":hex::encode(claim.metadata.pool)}))
+        }).collect::<Check<Vec<_>>>()?;
+        let mut exits = Vec::new();
+        let mut moves = Vec::new();
+        for row in ck(state.wallet.store.dpos_claims(), "S06_MOVE_CLAIMS")? {
+            let claim = ck(row.opening(), "S06_MOVE_OPENING")?;
+            if claim.metadata.class == cec_nam::dpos::Class::Reserved {
+                if let Some(result) = staking.result(claim.metadata.reservation) {
+                    exits.push(json!({"request":hex::encode(result.request),"statement":hex::encode(result.statement),
+                        "identity":hex::encode(ck(result.identity(), "S06_EXIT_ID")?),"block":hex::encode(result.block),
+                        "effective_height":result.effective_height,"effective_seconds":result.effective_seconds,"effective_nanos":result.effective_nanos,
+                        "maturity_seconds":result.metadata.maturity_seconds.to_string(),"units":result.metadata.units.get()}));
+                }
+            }
+            if claim.metadata.class == cec_nam::dpos::Class::MoveReserved {
+                if let Some(result) = staking.move_result(claim.metadata.reservation) {
+                    moves.push(json!({"identity":hex::encode(ck(result.identity(), "S06_MOVE_ID")?),
+                        "effective_height":result.effective_height,"effective_seconds":result.effective_seconds,
+                        "maturity_seconds":result.maturity_seconds.to_string(),"destination":hex::encode(result.destination),
+                        "quote":result.quote.as_ref().map(|q|json!({"destination_backing":q.destination_backing.get(),
+                            "destination_supply":q.destination_supply.get(),"destination_units":q.destination_units.get(),
+                            "cost":q.cost.get(),"residual":q.residual.get()}))}));
+                }
+            }
+        }
+        let partition = self.genesis.ledger().descriptor().nam_genesis().partition();
+        let entitlements = partition.entitlements().iter().map(|e| json!({"identity":hex::encode(e.identity),
+            "owner":hex::encode(e.owner.bytes()),"pool":hex::encode(e.pool),"role":e.role as u8,"amount":e.amount})).collect::<Vec<_>>();
+        let mut epoch_funding = Vec::new();
+        for snapshot in (240..=staking.height()).step_by(240) {
+            for h in snapshot..=std::cmp::min(snapshot + 2, staking.height()) {
+                let funded = ck(staking.funding_record(h), "S06_EPOCH_FUNDING")?;
+                epoch_funding.push(json!({"height":h,"reward_atoms":funded.reward_atoms,"fee_atoms":funded.fee_atoms,
+                    "authority":hex::encode(funded.authority),"allocations":funded.allocations.iter().map(|(pool,a)|
+                        json!({"pool":hex::encode(pool),"reward_atoms":a.allocation_atoms,"quote_backing":a.quote_backing.get(),
+                            "quote_supply":a.quote_supply.get(),"commission":a.commission.get(),"minted":a.minted.get(),"cost":a.cost.get()})).collect::<Vec<_>>()}));
+            }
+        }
+        // One final aggregate over ALL authenticated committed operations,
+        // rather than a sum of this wallet's private note representations.
+        let whole_system = if label == "final" && owner == 1 {
+            let count = state.view.payment_count();
+            need(count <= 128, "S06_COMPLETE_OPERATION_ACCOUNTING_BOUND")?;
+            let descriptor = self.genesis.ledger().descriptor();
+            let verifier = ck(
+                cec_nam::proof::Verifier::new(
+                    descriptor.nam_context().clone(),
+                    descriptor.nam_artifacts(),
+                ),
+                "S06_ACCOUNTING_VERIFIER",
+            )?;
+            let mut principal = 0u128;
+            let mut payouts = 0u128;
+            let mut fees = 0u128;
+            let mut ids = std::collections::BTreeSet::new();
+            for index in 0..count {
+                let row = ck(state.view.payment(index), "S06_COMMITTED_OPERATION")?;
+                let checked = ck(
+                    verifier.verify(&row.payment),
+                    "S06_GENUINE_COMMITTED_MONEY_PROOF",
+                )?;
+                need(
+                    checked.identity() == row.tx
+                        && ids.insert(row.tx)
+                        && ck(state.view.applied(&row.tx), "S06_COMMITTED_POSITION")?
+                            == Some((row.height, row.index)),
+                    "S06_ALL_EXACT_COMMITTED_OPERATIONS",
+                )?;
+                fees += u128::from(checked.body().fee);
+                if let Some(claim) = checked.dpos_claim() {
+                    principal += u128::from(ck(
+                        claim.statement().principal_atoms(),
+                        "S06_PRINCIPAL_EFFECT",
+                    )?);
+                    payouts += u128::from(claim.statement().payout_atoms);
+                } else {
+                    need(
+                        !matches!(
+                            &checked.body().kind,
+                            cec_nam::operation::Kind::NativeReward { .. }
+                        ),
+                        "S06_SUBSIDY_IS_BONDED_ONCE",
+                    )?;
+                }
+            }
+            let totals = partition.totals();
+            let liquid_atoms = totals
+                .liquid
+                .checked_sub(principal)
+                .and_then(|n| n.checked_sub(fees))
+                .and_then(|n| n.checked_add(payouts))
+                .ok_or("S06_CURRENT_LIQUID_ACCOUNTING")?;
+            let mut current_pool_quanta = 0u128;
+            for id in staking.pool_ids() {
+                let d = ck(staking.diagnostics_for(id), "S06_CURRENT_POOL")?;
+                current_pool_quanta += u128::from(d.backing.get())
+                    + u128::from(d.commission_reserve.get())
+                    + u128::from(d.held_reserve.get())
+                    + u128::from(d.unbonded.get());
+            }
+            let registry = ck(state.view.nam_registry(), "S06_CURRENT_ISSUANCE")?;
+            let native = registry.native();
+            let current_quanta =
+                current_pool_quanta + (liquid_atoms + totals.locked) * u128::from(cec_nam::dpos::Q);
+            let issued_quanta = (native.genesis_issued + native.future_issued - native.burned)
+                * u128::from(cec_nam::dpos::Q);
+            let fee_holding = ck(state.view.collected_fees(), "S06_CURRENT_FEE_HOLDING")?;
+            need(
+                fee_holding == 0
+                    && fees == staking.funded_fee_atoms()
+                    && current_quanta == issued_quanta,
+                "S06_WHOLE_SYSTEM_CURRENT_STOCK_AND_ISSUANCE",
+            )?;
+            Some(
+                json!({"authenticated_operations":count,"exact_unique_transactions":ids.len(),
+                "current_pool_quanta":current_pool_quanta.to_string(),"proof_derived_current_liquid_atoms":liquid_atoms.to_string(),
+                "unchanged_locked_atoms":totals.locked.to_string(),"current_fee_holding_atoms":fee_holding.to_string(),
+                "historical_principal_atoms":principal.to_string(),"historical_payout_atoms":payouts.to_string(),
+                "historical_fee_atoms":fees.to_string(),"current_total_quanta":current_quanta.to_string(),"issued_quanta":issued_quanta.to_string()}),
+            )
+        } else {
+            None
+        };
+        let funding = ck(
+            staking.funding_record(staking.height()),
+            "S06_BLOCK_FUNDING",
+        )?;
+        let power = staking
+            .current()
+            .iter()
+            .map(|p| json!({"pool":hex::encode(p.pool),"key":hex::encode(p.consensus),"power":p.power}))
+            .collect::<Vec<_>>();
+        save(
+            &self
+                .root
+                .join("results")
+                .join(format!("snapshot-{label}-{owner}.json")),
+            &json!({"height":staking.height(),"seconds":staking.seconds(),"power":power,"pools":pools,
+                "entries":entries,"moves":moves,"exits":exits,"entitlements":entitlements,"claims":claims,"epoch_funding":epoch_funding,"whole_system":whole_system,"funded_subsidy_atoms":staking.funded_subsidy_atoms().to_string(),
+                "funded_fee_atoms":staking.funded_fee_atoms().to_string(),"latest_reward_atoms":funding.reward_atoms}),
+        )
+    }
+}
+
+#[test]
+#[ignore = "exact fresh S06 controller, original services and signed native history required"]
+fn native_s06_phase() {
+    let result = (|| -> Check {
+        let root = PathBuf::from(std::env::var_os("CEC_DPOS_S06_ROOT").ok_or("S06_ROOT")?);
+        need(
+            cec_core::pndr_dpos_s06_binding::is_fixture_root(&root),
+            "S06_EXACT_ROOT",
+        )?;
+        let _selected = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", &root);
+        let phase = std::env::var("CEC_DPOS_S06_PHASE").map_err(|_| "S06_PHASE")?;
+        if phase == "identity" {
+            return identity(&root);
+        }
+        let run = Run::load()?;
+        need(run.s06_journey(), "S06_ADMITTED_PROFILE")?;
+        let height = std::env::var("CEC_DPOS_S06_HEIGHT")
+            .unwrap_or_else(|_| "1".into())
+            .parse::<u64>()
+            .map_err(|_| "S06_HEIGHT")?;
+        if phase.starts_with("recovery-") {
+            return run.recovery_phase(&phase, height);
+        }
+        match phase.as_str() {
+            "create" => run.create(),
+            "protect" => run.protect(),
+            "contacts" => run.contacts(),
+            "command" => run.s06_command(height),
+            "transfer" => run.s06_transfer(height),
+            "snapshot" => {
+                let label = std::env::var("CEC_DPOS_S06_LABEL").map_err(|_| "S06_LABEL")?;
+                need(
+                    !label.is_empty()
+                        && label.len() <= 80
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                    "S06_LABEL_SCOPE",
+                )?;
+                let first = usize::from(run.root.join("operator-offline.json").exists());
+                for owner in first..3 {
+                    run.s06_snapshot(height, &label, owner)?;
+                }
+                Ok(())
+            }
+            _ => Err("S06_UNKNOWN_PHASE".into()),
+        }
+    })();
+    if let Err(error) = &result {
+        eprintln!("DPOS_S06_PHASE_FAIL class={error}");
+    }
+    assert!(result.is_ok(), "DPOS_S06_PHASE_FAILED");
+    println!("DPOS_S06_PHASE_PASS");
+}

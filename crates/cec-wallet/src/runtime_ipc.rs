@@ -73,6 +73,10 @@ pub enum TypedRuntimeCommand {
     ContactPayment {
         operation: crate::pndr_api::Command,
     },
+    #[cfg(feature = "pndr-local-network-candidate")]
+    Staking {
+        operation: crate::dpos_owner::Command,
+    },
     CommandStatus {
         command_id: String,
     },
@@ -228,6 +232,9 @@ pub struct RuntimeResponse {
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub contact_payment: Option<crate::pndr_api::Response>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub staking: Option<serde_json::Value>,
 }
 
 impl RuntimeResponse {
@@ -241,6 +248,8 @@ impl RuntimeResponse {
             received_spendability: None,
             #[cfg(feature = "pndr-send-candidate")]
             contact_payment: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            staking: None,
         }
     }
     pub fn refused(code: ResponseCode) -> Self {
@@ -356,6 +365,8 @@ impl TypedRuntimeCommand {
         let valid = match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.valid(),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::Staking { operation } => operation.valid(),
             Self::CommandStatus { command_id } => hex_id(command_id, 32),
             Self::ReceivedSpendability { tx_id_hex } => hex_id(tx_id_hex, 64),
             _ => true,
@@ -955,6 +966,10 @@ pub fn call_guarded(
     };
     #[cfg(feature = "pndr-send-candidate")]
     let command_query = matches!(&command, TypedRuntimeCommand::CommandStatus { .. });
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let staking_query = matches!(&command, TypedRuntimeCommand::Staking { .. });
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    let staking_query = false;
     let bytes = Zeroizing::new(
         serde_json::to_vec(&RuntimeRequest {
             schema: SCHEMA.into(),
@@ -979,13 +994,16 @@ pub fn call_guarded(
         });
     #[cfg(feature = "pndr-send-candidate")]
     let contact_valid = response.as_ref().is_ok_and(|r| {
-        r.contact_payment.as_ref().is_none_or(|p| {
-            contact_operation
-                .as_ref()
-                .map_or(command_query && p.valid(), |operation| {
-                    p.valid_for(operation)
-                })
-        })
+        r.staking
+            .as_ref()
+            .is_none_or(|data| staking_query && data.is_object())
+            && r.contact_payment.as_ref().is_none_or(|p| {
+                contact_operation
+                    .as_ref()
+                    .map_or(command_query && p.valid(), |operation| {
+                        p.valid_for(operation)
+                    })
+            })
     });
     #[cfg(not(feature = "pndr-send-candidate"))]
     let contact_valid = true;
@@ -1870,6 +1888,10 @@ enum TypedRuntimeCommandWire {
     ContactPayment {
         operation: crate::pndr_api::Command,
     },
+    #[cfg(feature = "pndr-local-network-candidate")]
+    Staking {
+        operation: crate::dpos_owner::Command,
+    },
     CommandStatus {
         command_id: String,
     },
@@ -1894,6 +1916,8 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             TypedRuntimeCommandWire::ContactPayment { operation } => {
                 Self::ContactPayment { operation }
             }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            TypedRuntimeCommandWire::Staking { operation } => Self::Staking { operation },
             TypedRuntimeCommandWire::CommandStatus { command_id } => {
                 Self::CommandStatus { command_id }
             }
@@ -1939,5 +1963,33 @@ mod current_output_count_tests {
             let request = serde_json::json!({"schema": SCHEMA, "command":{"command":command}});
             assert!(decode_request(&serde_json::to_vec(&request).unwrap()).is_err());
         }
+    }
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod s06_staking_ipc_tests {
+    use super::*;
+    #[test]
+    fn staking_actor_request_is_explicit_and_strict() {
+        let request = RuntimeRequest {
+            schema: SCHEMA.into(),
+            command: TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Move {
+                    fee: 3,
+                    claim: hex::encode([1; 32]),
+                    units: 10,
+                    destination: hex::encode([2; 32]),
+                },
+            },
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let decoded = decode_request(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["command"]["operation"]["units"] = serde_json::json!(0);
+        assert!(decode_request(&serde_json::to_vec(&value).unwrap()).is_err());
+        value["command"]["operation"]["units"] = serde_json::json!(10);
+        value["command"]["operation"]["native_authorized"] = serde_json::json!(true);
+        assert!(decode_request(&serde_json::to_vec(&value).unwrap()).is_err());
     }
 }

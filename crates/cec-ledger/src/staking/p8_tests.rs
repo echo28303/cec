@@ -267,7 +267,7 @@ fn s06_p8_capacity_counts_accounts_separately_from_four_authorities() {
     assert_eq!(s.maximum_encoded_bytes().unwrap(), bound);
     assert_eq!(
         bound - codec::capacity_bytes(4, entitlements, 4).unwrap(),
-        240
+        268
     );
     assert!(bound < codec::capacity_bytes(5, entitlements, 5).unwrap());
     assert!(bound <= MAX_STATE_BYTES);

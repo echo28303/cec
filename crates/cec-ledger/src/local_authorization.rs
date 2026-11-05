@@ -46,6 +46,27 @@ impl Ledger {
         Ok(())
     }
 
+    /// Exact fresh S06 permit; older profiles cannot select these actions.
+    pub fn authorize_dpos_s06_local(
+        &mut self,
+        raw: &[u8],
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_s06_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Exact fresh S12 shared-fee authority. Prior NAM/DPoS permits refuse.
     pub fn authorize_nam_s12_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
         if !self.descriptor().nam_s12_local() {
@@ -272,6 +293,20 @@ impl LocalPndrAuthorization {
             fields.push("pndr_binding");
         }
         let m = cj::exact_fields(&manifest, &fields)?;
+        let s06_root = if descriptor.dpos_s06_local() {
+            let binding = cec_core::pndr_dpos_s06_binding::verify(&m["pndr_binding"])
+                .map_err(|_| LedgerError::Descriptor)?;
+            Some(
+                binding.owners[0]
+                    .endpoint_root
+                    .parent()
+                    .ok_or(LedgerError::Descriptor)?
+                    .to_path_buf(),
+            )
+        } else {
+            None
+        };
+
         if descriptor.dpos_native_financial() {
             let artifacts = cj::exact_fields(
                 &m["native_artifacts"],
@@ -288,7 +323,9 @@ impl LocalPndrAuthorization {
             }
         }
         if descriptor.nam_fee_local() {
-            if descriptor.nam_s12_local() {
+            if descriptor.dpos_s06_local() {
+                cec_core::pndr_dpos_s06_binding::verify(&m["pndr_binding"])
+            } else if descriptor.nam_s12_local() {
                 cec_core::pndr_nam_s12_binding::verify(&m["pndr_binding"])
             } else {
                 cec_core::pndr_nam_s10_binding::verify(&m["pndr_binding"])
@@ -330,7 +367,11 @@ impl LocalPndrAuthorization {
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.nam_s12_local() {
+        let correct_schema = if descriptor.dpos_s06_local() {
+            m["schema_version"] == "cec-dpos-s06-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::DposS06Local::identity()
+        } else if descriptor.nam_s12_local() {
             m["schema_version"] == "cec-nam-s12-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::NamS12Local::identity()
@@ -455,6 +496,9 @@ impl LocalPndrAuthorization {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 || !engine_ids.insert(engine_id)
+                || s06_root.as_ref().is_some_and(|root| {
+                    !Path::new(path).starts_with(root.join("native/validators"))
+                })
                 || !Path::new(path).is_absolute()
                 || Path::new(path).components().any(|c| {
                     matches!(

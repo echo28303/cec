@@ -2356,7 +2356,7 @@ fn s06_p5_exact_selfbond_minimum_and_genuine_shortfall_reducer() {
     let pending = s.diagnostics_for(pool).unwrap();
     assert_eq!(pending.operator_units, account.operator);
     assert_eq!(pending.delegator_units, account.delegation);
-    assert_eq!(pending.effective_operator_exited_units, Units::ZERO);
+    assert_eq!(pending.effective_operator_exited_units, 0);
     for h in 3..=240 {
         block(&mut s, h, 0);
     }
@@ -2387,7 +2387,7 @@ fn s06_p5_exact_selfbond_minimum_and_genuine_shortfall_reducer() {
         s.diagnostics_for(pool)
             .unwrap()
             .effective_operator_exited_units,
-        shortfall
+        u128::from(shortfall.get())
     );
     assert_eq!(
         s.result(request_id).unwrap().quote_backing,
@@ -2636,3 +2636,6 @@ mod p8_tests;
 pub(super) fn redelegation_fixture() -> State {
     reserve_tests::reserve_fixture().0
 }
+
+#[path = "entry_tests.rs"]
+mod entry_tests;

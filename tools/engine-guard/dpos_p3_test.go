@@ -425,3 +425,68 @@ func TestNamS10FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 func TestNamS12FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
 	testDposLaterFrozenDescriptor(t, "s12", namS12Profile)
 }
+
+func TestDposS06SubsetRemovalIsMonotonicAndProfileBound(t *testing.T) {
+	fixture := syncNativeFixture(t, 4)
+	c := fixture.control
+	c.p3Keys = map[string]bool{}
+	original := fixture.state.Validators
+	for _, validator := range original.Validators {
+		c.p3Keys[string(validator.PubKey.Bytes())] = true
+	}
+	subset := types.NewValidatorSet(original.Validators[:3])
+	if c.validP3Set(subset) {
+		t.Fatal("S06 removal widened earlier profiles")
+	}
+	c.s06 = true
+	if !c.validS06Transition(original, subset) || !c.validS06Transition(subset, subset) {
+		t.Fatal("selected removal/reweight refused")
+	}
+	fixture.state.NextValidators = subset
+	if !c.validState(fixture.state) {
+		t.Fatal("four-to-three native state refused")
+	}
+	if c.validS06Transition(subset, original) {
+		t.Fatal("removed key returned")
+	}
+	if c.validS06Transition(subset, types.NewValidatorSet(original.Validators[1:])) {
+		t.Fatal("three-member replacement accepted")
+	}
+	if c.validS06Transition(subset, types.NewValidatorSet(original.Validators[:2])) {
+		t.Fatal("second removal accepted")
+	}
+	foreign := append([]*types.Validator(nil), subset.Validators...)
+	foreign[2] = types.NewValidator(ed25519.GenPrivKey().PubKey(), 1)
+	if c.validS06Transition(original, types.NewValidatorSet(foreign)) {
+		t.Fatal("new consensus key accepted")
+	}
+}
+
+func TestDposS06PossessionAndDynamicIndexAreDistinct(t *testing.T) {
+	options, request := genesisPopFixture(t)
+	request.Schema = "cec-dpos-s06-genesis-pop-v1"
+	request.Registration.Metadata = "CEC DPoS S06 isolated development"
+	result, err := signGenesisPop(options.Home, options.GuardDirectory, request)
+	if err != nil || result.Schema != "cec-dpos-s06-genesis-pop-result-v1" {
+		t.Fatal("S06 possession refused", err)
+	}
+	g, err := openGuard(options.Home, options.GuardDirectory, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	for _, index := range []int32{0, 1, 2, 3} {
+		if !g.validVoteIndex(index) {
+			t.Fatal("original slot index refused")
+		}
+	}
+	for _, index := range []int32{-1, 4} {
+		if g.validVoteIndex(index) {
+			t.Fatal("unknown slot index accepted")
+		}
+	}
+	request.Schema = "cec-nam-s12-genesis-pop-v1"
+	if _, err := genesisPopMessage(request, request.Registration.Consensus); err == nil {
+		t.Fatal("S06 metadata opened NAM S12 possession")
+	}
+}

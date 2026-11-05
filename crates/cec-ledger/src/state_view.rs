@@ -563,10 +563,15 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                 || (!self.descriptor.network_admission_allowed()
                                     && self.descriptor.staking_config().is_some_and(|c| {
                                         c.local_profile == crate::staking::reserve_core_profile()
+                                            || c.local_profile
+                                                == crate::staking::funded_entry_core_profile()
                                     })
                                     && matches!(
                                         claim.statement().action,
                                         cec_nam::dpos::Action::Adopt
+                                            | cec_nam::dpos::Action::Deposit
+                                            | cec_nam::dpos::Action::RealizeEntry
+                                            | cec_nam::dpos::Action::RefundEntry
                                             | cec_nam::dpos::Action::RequestExit
                                             | cec_nam::dpos::Action::RequestReserve
                                             | cec_nam::dpos::Action::RealizeExit

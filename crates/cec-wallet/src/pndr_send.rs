@@ -978,9 +978,59 @@ impl WalletV2 {
         Vec<cec_nam::proof::SpendWitness>,
         Vec<(Id, u64)>,
     )> {
+        self.pndr_select_nam_debit_requirements(
+            view,
+            command,
+            request,
+            burn,
+            selected_funding,
+            None,
+        )
+    }
+    /// Select liquid CEC for an authenticated staking principal and its exact
+    /// offered fee. This selector grants no debit, burn or staking authority.
+    pub(crate) fn pndr_select_nam_stake(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        request: &crate::NamPaymentRequest,
+        principal_atoms: u64,
+    ) -> Result<(
+        IntentData,
+        Vec<cec_nam::proof::SpendWitness>,
+        Vec<(Id, u64)>,
+    )> {
+        if principal_atoms == 0 || !request.legs.is_empty() {
+            return Err(WalletError::Request);
+        }
+        self.pndr_select_nam_debit_requirements(
+            view,
+            command,
+            request,
+            None,
+            None,
+            Some(principal_atoms),
+        )
+    }
+    fn pndr_select_nam_debit_requirements(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        request: &crate::NamPaymentRequest,
+        burn: Option<(Id, u128)>,
+        selected_funding: Option<&[Id]>,
+        stake_principal: Option<u64>,
+    ) -> Result<(
+        IntentData,
+        Vec<cec_nam::proof::SpendWitness>,
+        Vec<(Id, u64)>,
+    )> {
         use cec_nam::note::{INPUTS, NATIVE};
         self.pndr_context(view)?;
-        if (request.legs.is_empty() && burn.is_none() && request.fee == 0)
+        if (request.legs.is_empty()
+            && burn.is_none()
+            && stake_principal.is_none()
+            && request.fee == 0)
             || request.legs.len() > cec_nam::note::OUTPUTS
             || request
                 .legs
@@ -1019,6 +1069,12 @@ impl WalletV2 {
                 return Err(WalletError::Request);
             }
             required.insert(asset, amount);
+        }
+        if let Some(principal) = stake_principal {
+            if principal == 0 || burn.is_some() || !request.legs.is_empty() {
+                return Err(WalletError::Request);
+            }
+            required.insert(NATIVE, u128::from(principal));
         }
         if request.fee > 0 {
             let value = required.entry(NATIVE).or_default();
@@ -1070,7 +1126,7 @@ impl WalletV2 {
                 needed,
                 candidates.remove(&asset).unwrap_or_default(),
                 single.remove(&asset),
-                !request.legs.is_empty(),
+                !request.legs.is_empty() || stake_principal.is_some(),
                 selected_funding.is_some(),
             )?;
             selected.extend(asset_selected);

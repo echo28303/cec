@@ -151,8 +151,9 @@ impl Body {
                 }
                 let funding = self.claim_funding_nullifiers(&claim)?;
                 let change = self.claim_funding_outputs(&claim)?;
-                if (self.fee == 0 && (!funding.is_empty() || !change.is_empty()))
-                    || (self.fee > 0 && funding.is_empty())
+                let principal = claim.principal_atoms().map_err(|_| Reject::Encoding)?;
+                if (self.fee == 0 && principal == 0 && (!funding.is_empty() || !change.is_empty()))
+                    || ((self.fee > 0 || principal > 0) && funding.is_empty())
                 {
                     return Err(Reject::Shape);
                 }

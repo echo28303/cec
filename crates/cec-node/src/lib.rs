@@ -508,7 +508,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.nam_s12_local() {
+        let expected_profile = if descriptor.dpos_s06_local() {
+            cec_core::pndr_s28_capacity::DposS06Local::identity()
+        } else if descriptor.nam_s12_local() {
             cec_core::pndr_s28_capacity::NamS12Local::identity()
         } else if descriptor.nam_s10_local() {
             cec_core::pndr_s28_capacity::NamS10Local::identity()
@@ -563,7 +565,9 @@ impl Node {
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if descriptor.nam_s12_local() {
+                if descriptor.dpos_s06_local() {
+                    "cec-dpos-s06-local-network-authorization-v1"
+                } else if descriptor.nam_s12_local() {
                     "cec-nam-s12-local-network-authorization-v1"
                 } else {
                     "cec-nam-s10-local-network-authorization-v1"
@@ -588,28 +592,47 @@ impl Node {
             return Err(Code::WrongNetwork);
         }
 
-        self.read(move |node| {
-            let ledger = node.writer.snapshot().map_err(error::store)?;
-            if ledger.context() != node.context
-                || ledger.descriptor().bytes() != node.genesis.ledger().descriptor().bytes()
-            {
-                return Err(Code::WrongNetwork);
-            }
-            let staking = ledger.staking().ok_or(Code::WrongProfile)?;
-            // The guarded writer admits DPoS commits only with authenticated
-            // native input. Its retained finalized input, rather than an RPC
-            // tip or a caller's height, establishes the historical ceiling.
-            if staking.height() != ledger.height() {
-                return Err(Code::SafetyHalt);
-            }
-            if ledger.height() > 0 {
-                staking
-                    .finalized_native_input(ledger.height())
-                    .map_err(|_| Code::SafetyHalt)?;
-            }
-            native_validators_height(height, ledger.height())
-        })
-        .await?;
+        let keys = self
+            .read(move |node| {
+                let ledger = node.writer.snapshot().map_err(error::store)?;
+                if ledger.context() != node.context
+                    || ledger.descriptor().bytes() != node.genesis.ledger().descriptor().bytes()
+                {
+                    return Err(Code::WrongNetwork);
+                }
+                let staking = ledger.staking().ok_or(Code::WrongProfile)?;
+                // The guarded writer admits DPoS commits only with authenticated
+                // native input. Its retained finalized input, rather than an RPC
+                // tip or a caller's height, establishes the historical ceiling.
+                if staking.height() != ledger.height() {
+                    return Err(Code::SafetyHalt);
+                }
+                if ledger.height() > 0 {
+                    staking
+                        .finalized_native_input(ledger.height())
+                        .map_err(|_| Code::SafetyHalt)?;
+                }
+                native_validators_height(height, ledger.height())?;
+                let selected = staking
+                    .authority_at(height)
+                    .map_err(|_| Code::SafetyHalt)?
+                    .into_iter()
+                    .map(|power| power.consensus)
+                    .collect::<Vec<_>>();
+                if node.descriptor.dpos_s06_local() {
+                    if !matches!(selected.len(), 3 | 4)
+                        || selected.iter().any(|key| !keys.contains(key))
+                    {
+                        return Err(Code::WrongProfile);
+                    }
+                } else if selected.len() != keys.len()
+                    || selected.iter().any(|key| !keys.contains(key))
+                {
+                    return Err(Code::WrongProfile);
+                }
+                Ok(selected)
+            })
+            .await?;
         self.engine.validators_raw_members(height, &keys).await
     }
     #[cfg(not(feature = "pndr-local-network-candidate"))]

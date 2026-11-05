@@ -38,7 +38,7 @@ impl ExactCompletionPlan {
         let not_after = u64::from_be_bytes(r.array()?);
         r.end()?;
         l::need(
-            l::is_current_nam_root(&root)
+            (l::is_current_nam_root(&root) || l::is_dpos_s06_root(&root))
                 && clock.as_os_str() == root.join("clock").as_os_str()
                 && ["p", "q", "r"].into_iter().any(|owner| {
                     ["sa", "sb", "ra", "rb"]
@@ -573,7 +573,7 @@ fn i5_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
 }
 
 fn same_pair_owner(root: &Path) -> Option<(usize, &'static str, &'static str, &'static str)> {
-    if l::is_nam_s12_root(root) {
+    if l::is_bob_same_pair_recovery_root(root) {
         Some((1, "q", "w/q", "restored/bob/original-inputs"))
     } else if l::is_dpos_same_pair_recovery_root(root) {
         Some((0, "p", "w/operator", "restored/operator/original-inputs"))
@@ -691,6 +691,17 @@ impl Plan {
             });
         }
         r.end()?;
+        if l::is_dpos_s06_root(&root) {
+            for (owner, name) in owners.iter().zip(["p", "q", "r"]) {
+                let base = root.join("w").join(name);
+                l::need(
+                    owner.original == base.join("original")
+                        && owner.backend == base.join("recovery-backend")
+                        && owner.receive == base.join("receive-key.cipher")
+                        && owner.change == base.join("change-key.cipher"),
+                )?;
+            }
+        }
         if l::is_dpos_p6_root(&root) {
             for (owner, name) in owners.iter().zip(["sender", "recipient", "onward"]) {
                 let base = root.join("w").join(name);
@@ -2812,6 +2823,28 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dpos_s06_bob_routes_exact_original_pair_without_replacement() {
+        for selected in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
+            let root = Path::new(selected);
+            assert_eq!(
+                same_pair_owner(root),
+                Some((1, "q", "w/q", "restored/bob/original-inputs"))
+            );
+            assert_eq!(capacity(root), w::Capacity::DposI5LocalV1);
+            for role in ["p", "q", "r"] {
+                let work = root.join(role).join("send");
+                assert!(j5(&work) && !j6(&work));
+                for operation in [33, 36] {
+                    assert!(original_operation_allowed(&work, operation));
+                }
+                for operation in [40, 41, 42, 43] {
+                    assert!(!original_operation_allowed(&work, operation));
+                }
+            }
+            assert!(!l::is_dpos_original_operator_root(root));
+        }
+    }
     #[test]
     fn nam_s12_bob_routes_same_pair_without_operator_or_replacement_authority() {
         for selected in [l::PRIVATE_NAM_S12_PREFLIGHT, l::PRIVATE_NAM_S12] {

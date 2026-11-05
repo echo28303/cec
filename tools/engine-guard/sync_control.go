@@ -44,6 +44,7 @@ type nativeSyncControl struct {
 	validatorHash []byte
 	i5Key         []byte
 	p3Keys        map[string]bool
+	s06           bool
 	parameters    types.ConsensusParams
 	hasPeers      bool
 	snapshot      func() syncNativeSnapshot
@@ -117,7 +118,7 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 	control := &nativeSyncControl{
 		context:  syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: id.NodeID},
 		ownerUID: uint32(os.Geteuid()), nonce: hex.EncodeToString(nonce[:]), chainID: genesis.ChainID,
-		validatorHash: types.NewValidatorSet(validators).Hash(), i5Key: i5Key, p3Keys: p3Keys, parameters: *genesis.ConsensusParams,
+		validatorHash: types.NewValidatorSet(validators).Hash(), i5Key: i5Key, p3Keys: p3Keys, s06: possession != nil && possession.Schema == "cec-dpos-s06-genesis-pop-v1", parameters: *genesis.ConsensusParams,
 		hasPeers: strings.TrimSpace(configuration.P2P.PersistentPeers) != "", now: time.Now, tickets: make(chan *syncRestartTicket, 1),
 	}
 	control.snapshot = func() syncNativeSnapshot {
@@ -222,6 +223,9 @@ func (c *nativeSyncControl) validState(state sm.State) bool {
 	validAuthority := false
 	if c.p3Keys != nil {
 		validAuthority = c.validP3Set(state.Validators) && c.validP3Set(state.NextValidators) && (state.LastBlockHeight == 0 || c.validP3Set(state.LastValidators))
+		if c.s06 {
+			validAuthority = validAuthority && c.validS06Transition(state.Validators, state.NextValidators) && (state.LastBlockHeight == 0 || c.validS06Transition(state.LastValidators, state.Validators))
+		}
 	} else if len(c.i5Key) != 0 {
 		validAuthority = c.validI5Set(state.Validators) && c.validI5Set(state.NextValidators)
 	} else if state.Validators != nil && state.NextValidators != nil {

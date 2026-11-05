@@ -1,0 +1,110 @@
+//! Fresh S06 owner/worker selection; native admission requires its distinct
+//! exact permit. No retained NAM or DPoS selection is converted.
+use crate::{Error, Result, pndr_p6_binding};
+pub use pndr_p6_binding::{Binding, Owner, ROLES, Worker, abi};
+use serde_json::Value;
+
+pub const RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-01";
+
+pub const PREFLIGHT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-01";
+pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-01/restored/bob";
+pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-01/restored/bob";
+pub fn is_fixture_root(root: &std::path::Path) -> bool {
+    [RUN_ROOT, PREFLIGHT_ROOT]
+        .into_iter()
+        .any(|allowed| root == std::path::Path::new(allowed))
+}
+/// The selected destination is data authenticated by the original binding;
+/// a path match never supplies FENCE or writable-owner authority.
+pub fn restored_owner_root(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    is_fixture_root(root).then(|| root.join("restored/bob"))
+}
+pub fn verify(value: &Value) -> Result<Binding> {
+    let mut original = value.clone();
+    let selected = original
+        .as_object_mut()
+        .ok_or(Error::Malformed)?
+        .remove("restored_owner_root")
+        .ok_or(Error::InvalidAuthorization)?;
+
+    [RUN_ROOT, PREFLIGHT_ROOT]
+        .into_iter()
+        .find_map(|root| {
+            if selected.as_str() != restored_owner_root(std::path::Path::new(root))?.to_str() {
+                return None;
+            }
+            pndr_p6_binding::verify_for_capacity(
+                &original,
+                root,
+                &[("alice", "p", "p"), ("bob", "q", "q"), ("carol", "r", "r")],
+                crate::pndr_publication::Capacity::DposI5LocalV1.identity(),
+            )
+            .ok()
+        })
+        .ok_or(Error::InvalidAuthorization)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn binding(root: &str) -> Value {
+        json!({"capacity_id_hex":hex::encode(crate::pndr_publication::Capacity::DposI5LocalV1.identity()),
+            "restored_owner_root":format!("{root}/restored/bob"),
+            "owners":([("alice","p"),("bob","q"),("carol","r")]).into_iter().enumerate().map(|(i,(owner,role))|
+                json!({"owner":owner,"owner_key_hex":hex::encode([i as u8+1;32]),"owner_root":format!("{root}/w/{role}"),"endpoint_root":format!("{root}/{role}")})).collect::<Vec<_>>(),
+            "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()})
+    }
+    #[test]
+    fn exact_fresh_original_pair_and_destination_refuse_crossed_authority() {
+        for root in [RUN_ROOT, PREFLIGHT_ROOT] {
+            let selected = binding(root);
+            assert!(verify(&selected).is_ok());
+            assert!(crate::pndr_nam_s10_binding::verify(&selected).is_err());
+            assert!(crate::pndr_nam_s12_binding::verify(&selected).is_err());
+            assert!(crate::pndr_nam_binding::verify(&selected).is_err());
+            for (pointer, value) in [
+                ("/restored_owner_root", json!(format!("{root}/w/q"))),
+                ("/owners/1/owner_root", json!(format!("{RUN_ROOT}/w/p"))),
+                (
+                    "/owners/1/owner_key_hex",
+                    selected["owners"][0]["owner_key_hex"].clone(),
+                ),
+                (
+                    "/capacity_id_hex",
+                    json!(hex::encode(
+                        crate::pndr_publication::Capacity::S28LocalV1.identity()
+                    )),
+                ),
+                ("/workers/seal/abi", json!(abi("envelope"))),
+            ] {
+                let mut changed = selected.clone();
+                *changed.pointer_mut(pointer).unwrap() = value;
+                assert!(verify(&changed).is_err(), "{pointer}");
+            }
+            let mut crossed = selected.clone();
+            crossed["restored_owner_root"] = json!(format!(
+                "{}/restored/bob",
+                if root == RUN_ROOT {
+                    PREFLIGHT_ROOT
+                } else {
+                    RUN_ROOT
+                }
+            ));
+            assert!(verify(&crossed).is_err());
+        }
+        assert!(verify(&binding(crate::pndr_nam_s10_binding::RUN_ROOT)).is_err());
+        for retained in ["preflight-02", "preflight-03", "preflight-04"] {
+            let root = format!(
+                "{}/{}",
+                std::path::Path::new(RUN_ROOT).parent().unwrap().display(),
+                retained
+            );
+            assert!(verify(&binding(&root)).is_err());
+            assert!(!is_fixture_root(std::path::Path::new(&root)));
+        }
+        assert!(!is_fixture_root(std::path::Path::new(
+            &RUN_ROOT.replace("run-01", "run-02")
+        )));
+    }
+}

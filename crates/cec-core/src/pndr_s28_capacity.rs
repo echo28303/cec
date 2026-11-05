@@ -295,6 +295,55 @@ impl NamS12Local {
     }
 }
 
+/// S06 native format and stable original key slots. The selected clock is
+/// separately encoded in the authenticated descriptor; this identity is data,
+/// never startup, financial-signing or public admission authority.
+pub struct DposS06Local;
+impl DposS06Local {
+    pub const MEMBERS: usize = 4;
+    pub const MIN_ACTIVE_MEMBERS: usize = 3;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S06-LOCAL-FUNDED-ENTRY-SUBSET-RECOVERY-v1\0");
+        hash.update(NamS12Local::identity());
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        hash.update((Self::MIN_ACTIVE_MEMBERS as u64).to_be_bytes());
+        hash.update(b"CEC-DPOS-S06-PROSPECTIVE-5:6:7-CLOCK-v1\0");
+        hash.finalize().into()
+    }
+}
+
+/// Prospective accelerated local clock. Choosing a value does not authorize
+/// enrollment; it must be selected after preflight and frozen in genesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S06TimingProfile {
+    pub unit_seconds: u64,
+}
+impl S06TimingProfile {
+    pub fn from_seconds(trust: u64, evidence: u64, unbonding: u64) -> Option<Self> {
+        let unit = trust.checked_div(5)?;
+        (unit > 0
+            && unit <= 86400
+            && trust == unit * 5
+            && evidence == unit * 6
+            && unbonding == unit * 7)
+            .then_some(Self { unit_seconds: unit })
+    }
+    pub fn seconds(self) -> Option<[u64; 3]> {
+        Self::from_seconds(
+            self.unit_seconds.checked_mul(5)?,
+            self.unit_seconds.checked_mul(6)?,
+            self.unit_seconds.checked_mul(7)?,
+        )?;
+        Some([
+            self.unit_seconds * 5,
+            self.unit_seconds * 6,
+            self.unit_seconds * 7,
+        ])
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;
@@ -304,6 +353,28 @@ pub const CONTROL_SEALED: usize = S28Local::CONTROL_SEALED_BYTES;
 #[cfg(test)]
 mod native_identity_tests {
     use super::*;
+    #[test]
+    fn s06_identity_and_prospective_clock_are_distinct() {
+        assert_eq!(
+            hex::encode(DposS06Local::identity()),
+            "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"
+        );
+        assert_ne!(DposS06Local::identity(), NamS12Local::identity());
+        assert_ne!(DposS06Local::identity(), DposP11Local::identity());
+        for unit in [1, 100, 600, 86400] {
+            let clock = S06TimingProfile::from_seconds(5 * unit, 6 * unit, 7 * unit).unwrap();
+            assert_eq!(clock.seconds(), Some([5 * unit, 6 * unit, 7 * unit]));
+            assert!(S06TimingProfile::from_seconds(5 * unit, 6 * unit + 1, 7 * unit).is_none());
+        }
+        for clock in [
+            [0, 0, 0],
+            [6, 7, 8],
+            [432005, 518406, 604807],
+            [u64::MAX; 3],
+        ] {
+            assert!(S06TimingProfile::from_seconds(clock[0], clock[1], clock[2]).is_none());
+        }
+    }
     #[test]
     fn s12_native_identity_is_distinct_and_matches_native_guard() {
         assert_eq!(

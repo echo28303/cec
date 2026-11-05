@@ -40,6 +40,7 @@ pub fn assemble(
     let p11 = root == Path::new(cec_core::pndr_p11_binding::RUN_ROOT);
     let s10 = cec_core::pndr_nam_s10_binding::is_fixture_root(root);
     let s12 = cec_core::pndr_nam_s12_binding::is_fixture_root(root);
+    let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
     if (!p6
         && !p7
         && !p9
@@ -47,6 +48,7 @@ pub fn assemble(
         && !p11
         && !s10
         && !s12
+        && !s06
         && root
             != Path::new(
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01",
@@ -69,10 +71,12 @@ pub fn assemble(
         .as_str()
         .ok_or("P5_ASSEMBLY_OPERATION")?;
     // P6 and P7 relay handover data only. Its payments use normal owner submission.
-    if p6 || p7 || p9 || p10 || p11 || s10 || s12 {
+    if p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 {
         if !matches!(operation, "manifest" | "completion") || {
             let genesis = load_genesis(run)?;
-            !(if s12 {
+            !(if s06 {
+                genesis.ledger().descriptor().dpos_s06_local()
+            } else if s12 {
                 genesis.ledger().descriptor().nam_s12_local()
             } else if s10 {
                 genesis.ledger().descriptor().nam_s10_local()
@@ -174,6 +178,6 @@ pub fn assemble(
     };
     write_new(output, &serde_json::to_vec(&result)?)?;
     Ok(
-        json!({"status":if s12 { "S12_HANDOVER_DATA_ASSEMBLED" } else if s10 { "S10_HANDOVER_DATA_ASSEMBLED" } else if p9 { "P9_HANDOVER_DATA_ASSEMBLED" } else if p7 { "P7_HANDOVER_DATA_ASSEMBLED" } else if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
+        json!({"status":if s06 { "S06_HANDOVER_DATA_ASSEMBLED" } else if s12 { "S12_HANDOVER_DATA_ASSEMBLED" } else if s10 { "S10_HANDOVER_DATA_ASSEMBLED" } else if p9 { "P9_HANDOVER_DATA_ASSEMBLED" } else if p7 { "P7_HANDOVER_DATA_ASSEMBLED" } else if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
     )
 }

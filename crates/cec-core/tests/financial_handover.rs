@@ -81,7 +81,11 @@ fn reports(
         .collect()
 }
 fn completion(manifest: Manifest, keys: &[SigningKey]) -> Completion {
-    let acks = (0..4)
+    let acks = manifest
+        .transition()
+        .unwrap()
+        .target
+        .active_signers()
         .map(|i| {
             let mut a = InstallAck {
                 transition: manifest.transition().unwrap().clone(),
@@ -443,4 +447,189 @@ fn finite_transition_domain_refuses_new_origins_without_losing_carried_completio
     }
     let t = Transition::new(context(), &old, &beyond, [42; 32]).unwrap();
     assert!(states[1].seal_handover(&t, 1, 99).is_err());
+}
+
+#[test]
+fn subset_removal_preserves_sparse_signers_conditional_and_claim_obligations() {
+    use cec_core::{conditional::ConditionalBinding, protocol::AuthorityClaim};
+    let keys = keys();
+    let old = roster(&keys, [70, 10, 10, 10], 1);
+    // Removing the middle descriptor member must not relabel signers 2 and 3.
+    let target = roster(&keys, [10, 0, 70, 10], 2);
+    let later = roster(&keys, [70, 0, 10, 10], 3);
+    let mut states = (0..4)
+        .map(|_| {
+            let mut state = LocalState::new(context(), 0, &old).unwrap();
+            state.enable_handover().unwrap();
+            state
+        })
+        .collect::<Vec<_>>();
+    let p = payment(42);
+    let mut funding = payment(43);
+    funding.nullifiers = vec![[101; 32]];
+    let binding = ConditionalBinding {
+        context: [4; 32],
+        target: p.tx,
+        contribution: funding.tx,
+        exclusion: [5; 32],
+        slot: 0,
+    };
+    let statement = binding.statement_id().unwrap();
+    let reserve = cert(&keys, &old, &[0], Phase::Reserve, &p).unwrap();
+    let checked = reserve.verify(&context(), &old).unwrap();
+    let claim = PaymentFacts {
+        tx: [44; 32],
+        nullifiers: vec![],
+        output_count: 1,
+        authority: Some(AuthorityClaim::Entitlement { identity: [45; 32] }),
+    };
+    for state in &mut states {
+        state.reserve(&p).unwrap();
+        state
+            .conditional_publish(&p, &funding, binding, &checked)
+            .unwrap();
+    }
+    // An obligation known only to the removed signer must still be imported.
+    states[1].reserve(&claim).unwrap();
+    let original_tag = states[0]
+        .signing_authority(Phase::ConditionalPublish, statement)
+        .unwrap();
+    let counts = (states[2].reserve_count(), states[2].obligated_leaves());
+    for state in &mut states {
+        state.transition_authority(&target).unwrap();
+    }
+    let transition = Transition::new(context(), &old, &target, [6; 32]).unwrap();
+    assert_eq!(
+        transition.target.active_signers().collect::<Vec<_>>(),
+        [0, 2, 3]
+    );
+    let reports = reports(&mut states, &keys, &transition, 10);
+    assert!(Manifest::new(reports[..3].to_vec(), &old, &target).is_err());
+    let mut forged = reports.clone();
+    forged[1].signature[0] ^= 1;
+    assert!(Manifest::new(forged, &old, &target).is_err());
+    let manifest = Manifest::new(reports, &old, &target).unwrap();
+    assert!(
+        manifest
+            .projection()
+            .unwrap()
+            .conditional
+            .contains(&binding)
+    );
+    assert!(manifest.projection().unwrap().facts.contains(&claim));
+    assert!(states[1].install_handover(&manifest, 1).is_err());
+    for signer in [0, 2, 3] {
+        states[signer]
+            .install_handover(&manifest, signer as u32)
+            .unwrap();
+        assert!(!states[signer].financial_ready());
+        assert!(states[signer].reserve(&payment(46)).is_err());
+    }
+    let done = completion(manifest.clone(), &keys);
+    let mut absent = done.clone();
+    absent.acks.pop();
+    assert!(absent.verify(&old, &target).is_err());
+    let mut alias = done.clone();
+    alias.acks[1].signer = 1;
+    assert!(alias.verify(&old, &target).is_err());
+    let mut wrong = done.clone();
+    wrong.acks[1].manifest_root[0] ^= 1;
+    assert!(wrong.verify(&old, &target).is_err());
+    done.verify(&old, &target).unwrap();
+    assert_eq!(Completion::decode(&done.encode().unwrap()).unwrap(), done);
+    // Retirement does not gain target authority merely by knowing the completion.
+    assert!(states[1].release_handover(&done).is_err());
+    for signer in [0, 2, 3] {
+        let state = &mut states[signer];
+        state.release_handover(&done).unwrap();
+        state.release_handover(&done).unwrap();
+        assert!(state.financial_ready());
+        state
+            .continue_conditional_publish(&p, &funding, binding, &checked)
+            .unwrap();
+        assert_eq!(
+            state
+                .signing_authority(Phase::ConditionalPublish, statement)
+                .unwrap(),
+            original_tag
+        );
+        assert!(state.continuation_permitted(
+            Phase::ConditionalPublish,
+            statement,
+            target.authority_tag().unwrap()
+        ));
+        let mut conflict = funding.clone();
+        conflict.tx = [47; 32];
+        assert!(state.reserve(&conflict).is_err());
+        let mut claim_conflict = claim.clone();
+        claim_conflict.tx = [48; 32];
+        assert!(state.reserve(&claim_conflict).is_err());
+    }
+    assert_eq!(
+        (states[2].reserve_count(), states[2].obligated_leaves()),
+        counts
+    );
+    assert!(cert(&keys, &target, &[1], Phase::Reserve, &p).is_err());
+    let target_rc = cert(&keys, &target, &[2], Phase::Reserve, &p).unwrap();
+    assert_eq!(target_rc.verify(&context(), &target).unwrap().tx_id(), p.tx);
+    // Later reweights still need only the three retained original indices.
+    for state in &mut states {
+        state.transition_authority(&later).unwrap();
+    }
+    let next = Transition::new(context(), &target, &later, [7; 32]).unwrap();
+    let mut next_reports = vec![];
+    for signer in next.old.active_signers() {
+        let mut report = Report {
+            transition: next.clone(),
+            signer,
+            cut: 11,
+            projection: states[signer as usize]
+                .seal_handover(&next, signer, 11)
+                .unwrap(),
+            dependencies: vec![],
+            signature: [0; 64],
+        };
+        report.signature = keys[signer as usize]
+            .sign(&report.statement().unwrap())
+            .to_bytes();
+        next_reports.push(report);
+    }
+    let next_manifest = Manifest::new(next_reports, &target, &later).unwrap();
+    assert_eq!(
+        Manifest::decode(&next_manifest.encode().unwrap()).unwrap(),
+        next_manifest
+    );
+    let next_done = completion(next_manifest.clone(), &keys);
+    for signer in [0, 2, 3] {
+        states[signer]
+            .install_handover(&next_manifest, signer as u32)
+            .unwrap();
+        states[signer].release_handover(&next_done).unwrap();
+        assert!(states[signer].financial_ready());
+    }
+}
+
+#[test]
+fn subset_selection_refuses_expansion_second_removal_reindex_and_old_wire() {
+    let keys = keys();
+    let old = roster(&keys, [1, 1, 1, 1], 1);
+    let subset = roster(&keys, [1, 0, 1, 1], 2);
+    let further = roster(&keys, [1, 0, 0, 1], 3);
+    let revived = roster(&keys, [1, 1, 1, 1], 3);
+    let swapped = roster(&keys, [1, 1, 0, 1], 3);
+    assert!(Transition::new(context(), &old, &further, [1; 32]).is_err());
+    assert!(Transition::new(context(), &subset, &further, [1; 32]).is_err());
+    assert!(Transition::new(context(), &subset, &revived, [1; 32]).is_err());
+    assert!(Transition::new(context(), &subset, &swapped, [1; 32]).is_err());
+    let mut reordered = keys
+        .iter()
+        .map(|k| (k.verifying_key().to_bytes(), 1))
+        .collect::<Vec<_>>();
+    reordered.swap(1, 2);
+    let reordered = Roster::from_weighted_keys(&reordered, 2, [2; 32]).unwrap();
+    assert!(Transition::new(context(), &old, &reordered, [1; 32]).is_err());
+    let transition = Transition::new(context(), &old, &subset, [1; 32]).unwrap();
+    let mut raw = transition.encode().unwrap();
+    raw[b"CEC-HANDOVER-TRANSITION-v".len()] = b'1';
+    assert!(Transition::decode(&raw).is_err());
 }
