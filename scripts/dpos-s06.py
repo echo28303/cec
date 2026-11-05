@@ -765,7 +765,8 @@ class Journey(base.Journey):
             initial = self.snapshot('initial')
             self.transfer('alice-liquid-funding',0,1,100)
             alice = read(root/'owners.json')['alice']
-            own = next(e for e in initial['entitlements'] if e['owner'] == alice and e['role'] == 1)
+            # Snapshot role values are Rust enum discriminants (SelfBond=0).
+            own = next(e for e in initial['entitlements'] if e['owner'] == alice and e['role'] == 0)
             source_pool = own['pool']
             target_pool = next(row['pool_id_hex'] for row in read(self.native_directory/'generated-public.json')['native_genesis_pools'] if row['commission'] == 250000)
             need(target_pool != source_pool,'S06_DISTINCT_REWARD_BEARING_MOVE_DESTINATION')
