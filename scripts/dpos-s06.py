@@ -28,6 +28,17 @@ ROLES = ('alice','bob','carol')
 DEVICE_NAMES = ('p','q','r')
 
 
+def exit_reservation_boundary(height):
+    """Local journey scheduling; no native rule or authority changes here."""
+    need(type(height) is int and 0 < height < 4096,'S06_RESERVATION_RUNWAY_HEIGHT')
+    base,offset = divmod(height,240)
+    base *= 240
+    if base and offset < 3:return base+3
+    # Measured Submit/Confirm and held-entry Prepare/Prove/Reserve need about
+    # 100 blocks. Leave 120 before the removal snapshot in this local fixture.
+    return base+243 if 240-offset < 120 else None
+
+
 def policy(path):
     value = read(path)
     need(value.get('schema') == 'cec-dpos-s06-reviewed-plan-v1', 'S06_REVIEWED_PLAN')
@@ -574,6 +585,9 @@ class Journey(base.Journey):
         proved = self.command(label+'-prove',owner,dict(op='prove',plan=plan))
         tx = next(row['tx'] for row in proved['status']['plans'] if row['plan'] == plan)
         self.command(label+'-check',owner,dict(op='check',plan=plan))
+        if (label == 'alice-full-self-exit'
+            and not (root/'requests/alice-full-self-exit-submit.retained').exists()):
+            self.reserve_before_removal()
         self.handover()
         self.command(label+'-submit',owner,dict(op='submit',plan=plan))
         if label == 'bob-move' and self.native_correction_scope == 'S06 run-02 financial completion capacity correction':
@@ -588,6 +602,15 @@ class Journey(base.Journey):
         confirmed = self.command(label+'-confirmed',owner,dict(op='confirm',plan=plan))['response']['staking']
         need(confirmed['transaction'] == tx and confirmed['height'] == at,'S06_AUTHENTICATED_EXACT_CONFIRM')
         return confirmed
+
+    def reserve_before_removal(self):
+        while True:
+            through = exit_reservation_boundary(self.height())
+            if through is None:return
+            need(through+240 < 4096,'S06_EPOCH_HEADROOM')
+            self.until(self.height,lambda h:h>=through,'S06_OLD_AUTHORITY_RESERVATION_RUNWAY',
+                       seconds=self.plan['controller_seconds'])
+            self.history(through)
 
     def continue_original_move_submission(self,label,owner,plan):
         root = base.ROOT

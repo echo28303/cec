@@ -1707,6 +1707,34 @@ class S06StableHistoryTests(unittest.TestCase):
             self.assertEqual(len(events),3)
 
 
+class S06ExitRunwayTests(unittest.TestCase):
+    def test_original_exit_waits_for_reservation_runway_and_transition_completion(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        helper = next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name == 'exit_reservation_boundary')
+        journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
+        method = next(n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name == 'reserve_before_removal')
+        def need(value,code):
+            if not value:raise RuntimeError(code)
+        namespace = dict(need=need)
+        exec(compile(ast.Module(body=[helper,method],type_ignores=[]),str(source),'exec'),namespace)
+        boundary = namespace['exit_reservation_boundary']
+        for height,expected in [(840,None),(841,963),(948,963),(960,963),(961,963),(962,963),
+                                (963,None),(1080,None),(1081,1203),(1200,1203),(1203,None)]:
+            with self.subTest(height=height):self.assertEqual(boundary(height),expected)
+        heights = iter([948,963])
+        events = []
+        def until(observe,predicate,code,seconds):
+            self.assertEqual(code,'S06_OLD_AUTHORITY_RESERVATION_RUNWAY')
+            self.assertEqual(seconds,21600)
+            self.assertTrue(predicate(963))
+            events.append(('wait',963))
+        runner = types.SimpleNamespace(height=lambda:next(heights),until=until,
+            history=lambda h:events.append(('history',h)),plan=dict(controller_seconds=21600))
+        namespace['reserve_before_removal'](runner)
+        self.assertEqual(events,[('wait',963),('history',963)])
+
+
 class S06RestoreContinuationTests(unittest.TestCase):
     def test_completed_restore_finishes_only_missing_checks_and_refuses_bad_evidence(self):
         source = DRIVER.with_name('dpos-s06.py')

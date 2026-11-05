@@ -185,3 +185,11 @@ the later historical certificate. Existing signed captures remain immutable;
 ordinary authenticated Sync advances the same owner beyond such an old capture
 before a corrected preparation. A definitive refusal is retained separately from
 any explicitly linked continuation; uncertainty never creates another attempt.
+
+Before its first operator-exit submission, the S06 journey leaves measured time
+for private confirmation and the old-authority entry reservation. If fewer than
+120 blocks remain before the next snapshot, it retains the exact prepared proof
+and candidate through the next effective boundary and handover before submitting.
+This schedules the local demonstration; native clocks, admission and capacity
+rules stay unchanged. An already attempted Submit remains an uncertainty to
+reconcile, never an unsent candidate to defer.
