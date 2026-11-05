@@ -1836,6 +1836,18 @@ impl Run {
         need(self.s06_journey(), "S06_RECOVERED_CHECK_SCOPE")?;
         let config = self.recovery_config(target, false)?;
         let mut owner = self.published(1, &config)?;
+        // Direct published-open restores the selected view. Advance the same
+        // successor through ordinary authenticated history before inspecting a
+        // later captured bound; this is not another recovery or FENCE.
+        ck(
+            self.services(&config)?.advance_history(
+                &mut owner.wallet,
+                &mut owner.view,
+                target,
+                fees::phase_deadline()?,
+            ),
+            "S06_RECOVERED_ADVANCE_HISTORY",
+        )?;
         need(
             owner.view.height() == target,
             "S06_RECOVERED_AUTHENTICATED_HEIGHT",

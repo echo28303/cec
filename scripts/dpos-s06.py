@@ -213,15 +213,28 @@ def prepare(args, finish=False):
 
 
 class Journey(base.Journey):
-    def __init__(self):
+    def __init__(self, continuation_build=None):
         root = base.ROOT
         runtime = read(root/'runtime.json')
         need(runtime.get('schema') == 'cec-dpos-s06-runtime-v1','S06_RUNTIME')
         artifacts = base.module('s06_runtime_artifacts',C/'scripts/cec_artifacts.py')
         store = artifacts.Store(create=False)
         _,build = base.validated_build_selection(store,runtime['runtime_build'])
-        need(build['provenance']['controller_sha256'] == sha(Path(__file__))
-             and build['provenance']['shared_controller_sha256'] == sha(C/'scripts/nam-payments.py'),'S06_EXECUTING_SOURCE')
+        shared_sha = sha(C/'scripts/nam-payments.py')
+        need(build['provenance']['shared_controller_sha256'] == shared_sha,'S06_SHARED_EXECUTING_SOURCE')
+        self.continuation = None
+        if continuation_build is None:
+            need(build['provenance']['controller_sha256'] == sha(Path(__file__)),'S06_EXECUTING_SOURCE')
+        else:
+            need(root == ROOTS[0],'S06_COLD_CONTINUATION_ROOT')
+            _,supplement = base.validated_build_selection(store,continuation_build)
+            expected = dict(scope='S06 cold same-state completion',root=str(root),runtime_sha256=sha(root/'runtime.json'),
+                native_manifest_sha256=sha(root/'native/manifest.json'),
+                original_controller_sha256=build['provenance']['controller_sha256'],shared_controller_sha256=shared_sha)
+            need(set(supplement['roles']) == {'wallet_test','s06_controller'}
+                 and all(supplement['provenance'].get(key) == value for key,value in expected.items())
+                 and supplement['roles']['s06_controller']['sha256'] == sha(Path(__file__)), 'S06_EXACT_COLD_CONTINUATION_BUILD')
+            self.continuation = dict(build_id=continuation_build,build=supplement)
         _,workers = base.validated_build_selection(store,runtime['worker_build'])
         need(set(workers['roles']) == WORKERS,'S06_ORIGINAL_WORKER_ROLE_SET')
         original_roles = {name:dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256'])
@@ -233,6 +246,9 @@ class Journey(base.Journey):
             expected = C/('scripts/cec-lab' if name == 'driver' else 'scripts/cec_artifacts.py')
             need(sha(expected) == build['roles'][name]['sha256'],'S06_FROZEN_LIFECYCLE')
         super().__init__()
+        if self.continuation is not None:
+            row = self.continuation['build']['roles']['wallet_test']
+            self.roles = {**self.roles,'wallet_test':dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256'])}
         self.plan = policy(root/'reviewed-plan.json')
         self.capture.deadline_ns = time.monotonic_ns()+self.plan['controller_seconds']*10**9
         self.active_indices = [1,2,3] if (root/'operator-offline.json').exists() else [0,1,2,3]
@@ -416,6 +432,7 @@ class Journey(base.Journey):
         proved = self.command(label+'-prove',owner,dict(op='prove',plan=plan))
         tx = next(row['tx'] for row in proved['status']['plans'] if row['plan'] == plan)
         self.command(label+'-check',owner,dict(op='check',plan=plan))
+        self.handover()
         self.command(label+'-submit',owner,dict(op='submit',plan=plan))
         def included():
             rows = [self.api(i,'get_payment_status',tx_id_hex=tx) for i in (1,2,3)]
@@ -598,6 +615,86 @@ class Journey(base.Journey):
         self.step('recovery-stale-writer-check')
         self.step('recovery-import-checks')
 
+    def cold_complete(self):
+        root = base.ROOT
+        need(root == ROOTS[0] and self.continuation is not None
+             and not os.path.lexists(root/'cold-preflight.json'), 'S06_INCOMPLETE_COLD_ONLY')
+        need((root/'restored/bob/restore-complete').read_bytes() == b'CEC-S26-RESTORED-REOPENED\n'
+             and (root/'original-owner-offline.json').is_file(), 'S06_COLD_ALREADY_RESTORED')
+        refusal = read(root/'restored/recovery-stale-writer-refusal.json')
+        checked = read(root/'recovery-kit-check.json')
+        need(refusal.get('status') == checked.get('status') == 'PASS'
+             and refusal.get('selected_original_survivor_denied_stale_header') is True
+             and refusal.get('request_body_dispatched') is False
+             and checked['kit']['sha256_hex'] == sha(root/'saved-recovery/bob-original-kit')
+             and checked['card']['sha256_hex'] == sha(root/'saved-recovery/bob-original-card.json'), 'S06_COLD_ORIGINAL_CHECKS_REQUIRED')
+        stops = list(root.glob('controller-stop-*.json'))
+        need(stops, 'S06_PRIOR_FAILED_CONTROLLER_STOP')
+        prior_stop = max(stops,key=lambda p:int(p.stem.rsplit('-',1)[1]))
+        stopped = read(prior_stop)
+        need(stopped.get('success') is False and stopped.get('clock_error') is None
+             and isinstance(stopped.get('owned_stop'),list), 'S06_PRIOR_FAILED_CONTROLLER_STOP')
+        base.stopped_owned_handles(self.run)
+        through = 0
+        for height in range(1,4097):
+            paths = [root/'history'/f'{stem}-{height}.json' for stem in ('block','commit','replay')]
+            if not all(path.is_file() and not path.is_symlink() for path in paths):break
+            through = height
+        need(through >= 2, 'S06_RETAINED_SIGNED_F_PLUS_ONE')
+        final = through-1
+        self.fee_height = final
+        originals = ('runtime.json','artifact-bindings.json','reviewed-plan.json','plan.json','owners.json',
+                     'identities.json','identity-input.json','native/manifest.json','clock-origin.json',
+                     'saved-recovery/bob-original-kit','saved-recovery/bob-original-card.json',
+                     'recovery-kit-check.json','original-owner-offline.json','restored/bob/restore-complete',
+                     'restored/recovery-stale-writer-refusal.json')
+        original_hashes = {name:sha(root/name) for name in originals}
+        clock_before = int.from_bytes((root/'clock').read_bytes(),'big')
+        need(len((root/'clock').read_bytes()) == 8 and clock_before >= read(root/'clock-origin.json')['unix_seconds'],
+             'S06_ORIGINAL_CLOCK_REQUIRED')
+        results = {}
+        began = time.monotonic()
+        completed = False
+        try:
+            self.clock(resume=True)
+            self.start_providers()
+            self.start_recovery_history(through)
+            for name in ('recovery-import-checks','recovery-reopen'):
+                prior = set(root.glob(f'{name}-s06-at-{final}-*.json'))
+                phase(self.capture,self.roles,name,final)
+                added = set(root.glob(f'{name}-s06-at-{final}-*.json'))-prior
+                need(len(added) == 1, 'S06_COLD_EXACT_CHECK_RESULT')
+                result = added.pop(); value = read(result)
+                need(value.get('status') == 'PASS' and value.get('height') == final
+                     and value.get('original_kit_only') is True and value.get('disk_reopened') is True
+                     and value.get('new_financial_approval_or_proof') is False, 'S06_COLD_AUTHENTICATED_CHECK')
+                results[name] = dict(path=str(result.relative_to(root)),sha256=sha(result))
+            completed = True
+        finally:
+            errors, owned_stop = [], []
+            try: owned_stop = self.capture.stop()
+            except BaseException as problem: errors.append(str(problem))
+            finally:
+                self.stop_clock.set()
+                if self.clock_thread is not None:self.clock_thread.join(3)
+            if self.clock_thread is not None and self.clock_thread.is_alive():errors.append('S06_CLOCK_NOT_STOPPED')
+            if self.clock_error is not None:errors.append(self.clock_error)
+            try: base.stopped_owned_handles(self.run)
+            except BaseException as problem: errors.append(str(problem))
+            cleanup = root/f'cold-complete-stop-{time.time_ns()}.json'
+            save(cleanup,dict(status='PASS' if not errors else 'FAIL',checks_completed=completed,
+                owned_stop=owned_stop,errors=errors,clock_error=self.clock_error,native_restarted=False))
+            need(not errors,'S06_COLD_COMPLETION_CLEANUP')
+        need({name:sha(root/name) for name in originals} == original_hashes, 'S06_COLD_ORIGINAL_INPUTS_UNCHANGED')
+        clock_after = int.from_bytes((root/'clock').read_bytes(),'big')
+        need(clock_after >= clock_before, 'S06_COLD_ORIGINAL_CLOCK_MONOTONIC')
+        save(root/'cold-preflight.json',dict(status='PASS',clock=self.plan['clock'],roles=self.roles,
+            original_kit_checked=True,financial_operations=0,native_restarted=False,
+            verified_height=final,authenticated_follow_on_height=through,retained_history_through=through,
+            original_inputs_sha256=original_hashes,prior_failed_stop_sha256=sha(prior_stop),
+            continuation=self.continuation,results=results,cleanup=dict(path=cleanup.name,sha256=sha(cleanup)),
+            clock_before=clock_before,clock_after=clock_after,elapsed_seconds=time.monotonic()-began))
+
     def execute_s06(self,cold=False):
         root = base.ROOT
         success = False
@@ -672,6 +769,7 @@ class Journey(base.Journey):
                 self.command('alice-realize-entry-prove',0,dict(op='prove',plan=held['plan']))
                 if not (root/'results/outstanding-financial-before-subset.json').exists():
                     candidate = read(root/'results/alice-realize-entry-prove-candidate.json')
+                    self.handover()
                     reserved = self.api(1,'reserve_payment',payment_b64=candidate['candidate_b64'])
                     need(reserved.get('status') == 'RESERVED_NOT_PUBLISHED' and reserved.get('reserve_b64'),'S06_REAL_OUTSTANDING_OLD_RESERVATION')
                     save(root/'results/outstanding-financial-before-subset.json',dict(plan=held['plan'],candidate=candidate,reservation=reserved,height=self.height()))
@@ -772,22 +870,25 @@ class Journey(base.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare','finish-prepare','cold-preflight','run','resume','phase'))
+    parser.add_argument('action',choices=('prepare','finish-prepare','cold-preflight','cold-complete','run','resume','phase'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
     parser.add_argument('--engine-guard-candidate',type=Path)
     parser.add_argument('--phase')
     parser.add_argument('--height',type=int,default=1)
+    parser.add_argument('--continuation-build')
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root
+    need((args.action == 'cold-complete') == (args.continuation_build is not None), 'S06_EXACT_CONTINUATION_ACTION')
     if args.action in ('prepare','finish-prepare'):
         need(args.roles and args.plan and args.engine_guard_candidate,'S06_PREPARE_INPUTS')
         prepare(args,finish=args.action == 'finish-prepare')
     else:
-        journey = Journey()
-        if args.action == 'phase':
+        journey = Journey(continuation_build=args.continuation_build)
+        if args.action == 'cold-complete':journey.cold_complete()
+        elif args.action == 'phase':
             need(args.phase is not None,'S06_EXACT_PHASE')
             phase(journey.capture,journey.roles,args.phase,args.height)
         else:
