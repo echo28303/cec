@@ -26,8 +26,8 @@ const NAM_S10_ROOTS: [&str; 2] = [
 ];
 
 const S06_ROOTS: [&str; 2] = [
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02",
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-03",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-03",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-04",
 ];
 const NAM_S12_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
@@ -1002,9 +1002,11 @@ mod tests {
             for sibling in [
                 "preflight-01",
                 "preflight-02",
-                "preflight-04",
+                "preflight-03",
+                "preflight-05",
                 "run-01",
-                "run-03",
+                "run-02",
+                "run-04",
                 "membership-01",
             ] {
                 assert!(

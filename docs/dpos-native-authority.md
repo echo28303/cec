@@ -127,3 +127,35 @@ core-only descriptor is distinct from P3's native reward-only permit and cannot
 enable live financial admission. Count-based weighted recovery remains refused.
 Timeouts and public replay cannot unlock inputs or reconstruct missing decisions.
 P3's native result remains separate from P4's core evidence.
+
+
+## S06 known-member removal
+
+The current isolated S06 profile uses its own reviewed observer lock,
+`artifacts/abci-observer-s06-subset-lock.json`. Its actual helper is declared
+in the original manifest and permit before enrollment. Other profiles retain
+`artifacts/abci-observer-lock.json`. Normal S06 loads select the reviewed subset
+mode and retain the inspected executable inode for every verifier invocation.
+
+Native transport vectors retain the original sorted genesis-key positions; an
+inactive member has zero power in its original slot. Verification permits the
+approved four-to-three removal and later reweighting of those same three keys.
+Compacted vectors, unknown or duplicate keys, reactivation, a second removal
+and insufficient membership refuse. Signed full history, continuation and live
+inspection authenticate the same mapping and validator hashes. Protected replay
+metadata preserves these slots; parsing alone does not authenticate history.
+
+ABCI validator updates are partial changes. FinalizeBlock therefore returns the
+positive projected powers plus an explicit zero for each newly removed key.
+The predecessor is authenticated authority at H+1 and the change applies at H+2;
+repeating H produces the same response after later commits. Later three-member
+updates omit the already removed key. Stored economic projections and historical
+checkpoint records retain their existing positive-only representation.
+
+The current exact fresh roots are S06-FINISH/v1/preflight-04 and run-03 beneath
+the retained DPoS source checkout. Earlier runs remain preserved and unavailable
+for restart. Run02 signed the wrong next-validator hash because its response
+omitted deletion; a parser correction cannot repair that immutable binding.
+These implementation checks do not establish the required fresh native removal,
+financial handover or recovered payout-spend endpoint. The part reports retain
+the actual execution scope.

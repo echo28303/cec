@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build the read-only native observer inside the exact corrected engine module.
 
---record-reviewed-build explicitly records a changed reviewed helper. Ordinary
-rebuilds require the existing public source/binary lock to match exactly.
+--record-reviewed-build explicitly records a changed reviewed legacy helper.
+S06 uses --isolated --s06-known-subset --candidate-lock below .local and leaves
+the public original lock and executable untouched for the root's review.
 """
 import argparse
 from datetime import datetime, timezone
@@ -33,7 +34,27 @@ def main():
                         help='Go test selection for the changed observer contract; recorded in command evidence')
     parser.add_argument('--shared-build-root', type=Path,
                         help="reuse this reviewed checkout root's pinned Go toolchain and compatible caches")
+    parser.add_argument('--s06-known-subset', action='store_true',
+                        help='build the separately reviewed S06 known-subset execution capability')
+    parser.add_argument('--candidate-lock', type=Path,
+                        help='write a new private candidate lock; never replace the original public lock')
     args = parser.parse_args()
+    candidate_lock = None
+    if args.s06_known_subset or args.candidate_lock is not None:
+        if not args.s06_known_subset or args.candidate_lock is None or not args.isolated or args.record_reviewed_build:
+            parser.error('S06 requires --isolated --s06-known-subset --candidate-lock and forbids --record-reviewed-build')
+        candidate_lock = args.candidate_lock.absolute()
+        local = (ROOT / '.local').resolve(strict=True)
+        if (candidate_lock.exists() or candidate_lock.is_symlink()
+                or not candidate_lock.parent.resolve().is_relative_to(local)):
+            parser.error('candidate lock must be a fresh file below checkout .local')
+    original_lock_path = ROOT / 'artifacts/abci-observer-lock.json'
+    original_lock_bytes = original_lock_path.read_bytes() if candidate_lock is not None else b''
+    original_lock = json.loads(original_lock_bytes) if candidate_lock is not None else {}
+    if candidate_lock is not None and (original_lock.get('schema') != 'cec-native-observer-build-v1'
+            or original_lock.get('status') != 'VERIFIED_LOCAL_BUILD'
+            or original_lock.get('binary_sha256') != '339586ba735a69e781ff08882cded4779832d66cd61219497a4db27cc127418d'):
+        parser.error('S06 original observer contract does not match the reviewed pin')
     policy = load_policy()
     require_fixed_budget(policy, go_package_jobs=2, go_cpu_threads=2)
     envelope = cpu_envelope(policy)
@@ -106,13 +127,28 @@ def main():
             'sources_sha256': {str(path.relative_to(ROOT)): sha(path) for path in source_files},
             'binary_sha256': sha(output), 'build_flags': ['-p', '2', '-trimpath', '-mod=readonly'],
             'GOTOOLCHAIN': 'local'}
-    lock_path = ROOT / 'artifacts/abci-observer-lock.json'
-    if args.record_reviewed_build:
+    lock_path = original_lock_path
+    if candidate_lock is not None:
+        lock.update(original_observer_binary_sha256=original_lock['binary_sha256'],
+                    capability='cec-dpos-s06-known-subset-v1')
+        if lock_path.read_bytes() != original_lock_bytes:
+            raise RuntimeError('original observer lock changed during candidate build')
+        candidate_lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Exclusive creation leaves both an old candidate and the global lock intact.
+        descriptor = os.open(candidate_lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            stream.write(json.dumps(lock, indent=2) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+    elif args.record_reviewed_build:
         lock_path.write_text(json.dumps(lock, indent=2) + '\n')
     elif not lock_path.exists() or json.loads(lock_path.read_text()) != lock:
         raise RuntimeError('observer build differs from reviewed public lock; inspect before recording')
     (evidence / 'resolved-lock.json').write_text(json.dumps(lock, indent=2) + '\n')
-    print(json.dumps({'status': 'PASS', 'binary': str(output), 'binary_sha256': lock['binary_sha256'], 'evidence': str(evidence)}))
+    result = {'status': 'PASS', 'binary': str(output), 'binary_sha256': lock['binary_sha256'], 'evidence': str(evidence)}
+    if candidate_lock is not None:
+        result.update(candidate_lock=str(candidate_lock), capability=lock['capability'])
+    print(json.dumps(result))
 
 
 if __name__ == '__main__':

@@ -2936,7 +2936,7 @@ def nam_s12_run_path(path):
 
 def dpos_s06_run_path(path):
     base = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1")
-    return Path(path) in (base / "preflight-03/native", base / "run-02/native")
+    return Path(path) in (base / "preflight-04/native", base / "run-03/native")
 
 
 def _current_local_topology(plan):
@@ -3359,7 +3359,8 @@ def _complete_native_initialization(run, run_id, plan, binaries, commands, input
     genesis_hash = digest(run / "engine-genesis.json")
     contract_log = run / "logs/native-capacity-inspection.log"
     commands.append(run_command([str(run / binaries["helper"]["file"]), "--inspect-genesis",
-        "--genesis", str(run / "engine-genesis.json"), "--genesis-sha256", genesis_hash],
+        "--genesis", str(run / "engine-genesis.json"), "--genesis-sha256", genesis_hash,
+        *(["--s06-known-subset"] if dpos_s06 else [])],
         contract_log, 120, 1))
     contract = read_json(contract_log, 2 * MAX_APPLICATION_FRAME + 65536)
     require(contract.get("genesis_sha256") == genesis_hash, "CAPACITY_GENESIS_IDENTITY")
@@ -3750,7 +3751,8 @@ def initialize(args) -> dict:
                    "node": (Path(args.node), "cec-node"), "wallet": (Path(args.wallet), "cec-wallet"),
                    "generator": (Path(args.generator), "cec-lab")}
         engine_lock = read_json(ROOT / "artifacts/abci-engine-lock.json")
-        observer_lock = read_json(ROOT / "artifacts/abci-observer-lock.json")
+        observer_lock = read_json(ROOT / ("artifacts/abci-observer-s06-subset-lock.json" if dpos_s06
+                                          else "artifacts/abci-observer-lock.json"))
         require(digest(sources["engine"][0]) == engine_lock["engine"]["binary_sha256"], "ENGINE_PIN_MISMATCH")
         require(digest(sources["helper"][0]) == observer_lock["binary_sha256"], "OBSERVER_PIN_MISMATCH")
         sources["engine_guard"] = (Path(candidate["binary"]), "cec-engine-guard")

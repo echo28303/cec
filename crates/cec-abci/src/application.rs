@@ -192,6 +192,46 @@ fn native_transaction_size(length: usize) -> Option<usize> {
     length.checked_add(1 + varint)
 }
 
+/// ABCI validator updates are a change set. The scheduler stores only its
+/// positive economic projection; newly removed native keys need an explicit
+/// zero in the response, without changing that authenticated stored record.
+fn validator_update_delta(
+    previous: &[cec_ledger::staking::Power],
+    projected: &[cec_ledger::staking::Power],
+) -> Result<Vec<ValidatorUpdate>, &'static str> {
+    let mut before = BTreeSet::new();
+    let mut after = BTreeSet::new();
+    if previous.is_empty()
+        || projected.is_empty()
+        || previous
+            .iter()
+            .any(|p| p.power == 0 || !before.insert(p.consensus))
+        || projected
+            .iter()
+            .any(|p| p.power == 0 || !after.insert(p.consensus))
+    {
+        return Err("INVALID_VALIDATOR_UPDATE_SET");
+    }
+    let encode = |key: Id, power: u64| -> Result<ValidatorUpdate, &'static str> {
+        Ok(ValidatorUpdate {
+            pub_key: Some(tendermint_proto::v0_38::crypto::PublicKey {
+                sum: Some(tendermint_proto::v0_38::crypto::public_key::Sum::Ed25519(
+                    key.to_vec(),
+                )),
+            }),
+            power: i64::try_from(power).map_err(|_| "INVALID_VALIDATOR_POWER")?,
+        })
+    };
+    let mut updates = projected
+        .iter()
+        .map(|p| encode(p.consensus, p.power))
+        .collect::<Result<Vec<_>, _>>()?;
+    for key in before.difference(&after) {
+        updates.push(encode(*key, 0)?);
+    }
+    Ok(updates)
+}
+
 impl CecApplication {
     pub fn new(
         writer: Arc<DurableWriter>,
@@ -907,20 +947,21 @@ impl Application for CecApplication {
                     cec_core::conditional::FeeGroup::decode(body).is_ok_and(|g| g.publish.is_none())
                 }),
         ));
-        let validator_updates = record
-            .validator_update
-            .clone()
-            .into_iter()
-            .flatten()
-            .map(|update| ValidatorUpdate {
-                pub_key: Some(tendermint_proto::v0_38::crypto::PublicKey {
-                    sum: Some(tendermint_proto::v0_38::crypto::public_key::Sum::Ed25519(
-                        update.consensus.to_vec(),
-                    )),
-                }),
-                power: require(i64::try_from(update.power)),
-            })
-            .collect();
+        let validator_updates = if let Some(projected) = &record.validator_update {
+            // H's response takes effect at H+2. H+1 is the previous native
+            // authority even on a repeated FinalizeBlock after later commits.
+            let staking = require(snapshot.staking().ok_or("MISSING_VALIDATOR_STATE"));
+            let previous_height = require(
+                record
+                    .height
+                    .checked_add(1)
+                    .ok_or("INVALID_VALIDATOR_HEIGHT"),
+            );
+            let previous = require(staking.authority_at(previous_height));
+            require(validator_update_delta(&previous, projected))
+        } else {
+            Vec::new()
+        };
         ResponseFinalizeBlock {
             validator_updates,
             tx_results: request
@@ -1006,6 +1047,53 @@ mod fee_proposal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finalize_response_deletes_only_newly_removed_validator() {
+        use cec_ledger::staking::Power;
+        use prost::Message;
+        let previous = (1..=4)
+            .map(|n| Power {
+                pool: [n; 32],
+                consensus: [n; 32],
+                power: u64::from(n) * 10,
+            })
+            .collect::<Vec<_>>();
+        let projected = vec![previous[0], previous[2], previous[3]];
+        let response = ResponseFinalizeBlock {
+            validator_updates: validator_update_delta(&previous, &projected).unwrap(),
+            ..Default::default()
+        };
+        let decoded = ResponseFinalizeBlock::decode(response.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            decoded
+                .validator_updates
+                .iter()
+                .map(|v| v.power)
+                .collect::<Vec<_>>(),
+            vec![10, 30, 40, 0]
+        );
+        assert_eq!(
+            decoded.validator_updates[3].pub_key.as_ref().unwrap().sum,
+            Some(tendermint_proto::v0_38::crypto::public_key::Sum::Ed25519(
+                vec![2; 32]
+            ))
+        );
+        // The immutable H+1 predecessor produces the same response after the
+        // caller's current ledger advances. Never derive deletion from latest.
+        assert_eq!(
+            validator_update_delta(&previous, &projected).unwrap(),
+            response.validator_updates
+        );
+        let mut later = projected.clone();
+        later[0].power += 1;
+        let later_updates = validator_update_delta(&projected, &later).unwrap();
+        assert_eq!(later_updates.len(), 3);
+        assert!(later_updates.iter().all(|v| v.power > 0));
+        assert_eq!(projected.len(), 3); // Stored economic projection is untouched.
+        let mut invalid = projected.clone();
+        invalid[0].power = 0;
+        assert!(validator_update_delta(&previous, &invalid).is_err());
+    }
     #[test]
     fn current_fatal_validation_errors_stop() {
         if let Ok(case) = std::env::var("CEC_FATAL_VALIDATION_CASE") {

@@ -1775,13 +1775,13 @@ class S06OriginalSubmitContinuationTests(unittest.TestCase):
 
 
 class S06PreparationReconciliationTests(unittest.TestCase):
-    def test_status_is_not_a_plan_and_named_lookup_preserves_original_result(self):
+    def test_status_is_not_a_plan_and_original_result_is_never_replaced(self):
         source = DRIVER.with_name('dpos-s06.py')
         tree = ast.parse(source.read_text())
         journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
         method = next(n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name == 'command')
         with tempfile.TemporaryDirectory(prefix='cec-s06-prepare-reconcile-') as temporary:
-            root = Path(temporary)/'run-02'
+            root = Path(temporary)/'run-03'
             (root/'requests').mkdir(parents=True)
             (root/'results').mkdir()
             def need(value,code):
@@ -1790,8 +1790,7 @@ class S06PreparationReconciliationTests(unittest.TestCase):
                 if path.exists():self.assertEqual(path.read_bytes(),value)
                 else:path.write_bytes(value)
             namespace = dict(base=types.SimpleNamespace(ROOT=root,encoded=lambda v:json.dumps(v).encode()),
-                             ROOTS=(root.parent/'preflight-03',root),need=need,exact=exact,
-                             read=lambda p:json.loads(p.read_text()))
+                             need=need,exact=exact,read=lambda p:json.loads(p.read_text()))
             exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
             command = namespace['command']
             label = 'alice-realize-entry-prepare'
@@ -1800,25 +1799,15 @@ class S06PreparationReconciliationTests(unittest.TestCase):
             original.write_text(json.dumps(bad))
             original_bytes = original.read_bytes()
             (root/'requests'/f'{label}.retained').write_text('original-retained-id')
-            corrected = dict(response=dict(status='observed',staking=dict(plan='11'*32)))
-            calls = []
-            def step(phase,**environment):
-                self.assertEqual(phase,'command')
-                self.assertEqual(environment,dict(CEC_DPOS_S06_REQUEST=str(root/'requests'/f'{label}.json'),
-                    CEC_DPOS_S06_RECONCILE_PREPARATION='retained-realize-entry-v1'))
-                calls.append(phase)
-                (root/'results'/f'{label}-reconciled.json').write_text(json.dumps(corrected))
-            runner = types.SimpleNamespace(step=step)
+            runner = types.SimpleNamespace(step=lambda *a,**kw:self.fail('existing result cannot dispatch'))
             operation = dict(op='realize_entry',fee=1,claim='22'*32)
-            self.assertEqual(command(runner,label,0,operation),corrected)
-            self.assertEqual(command(runner,label,0,operation),corrected)
-            self.assertEqual(calls,['command'])
-            self.assertEqual(original.read_bytes(),original_bytes)
-            other = root/'results/bob-realize-entry-prepare.json'
-            other.write_text(json.dumps(bad))
             with self.assertRaisesRegex(RuntimeError,'^S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL$'):
-                command(runner,'bob-realize-entry-prepare',1,operation)
-            self.assertEqual(calls,['command'])
+                command(runner,label,0,operation)
+            self.assertEqual(original.read_bytes(),original_bytes)
+            self.assertFalse((root/'results'/f'{label}-reconciled.json').exists())
+            good = dict(response=dict(status='observed',staking=dict(plan='33'*32)))
+            (root/'results/bob-realize-entry-prepare.json').write_text(json.dumps(good))
+            self.assertEqual(command(runner,'bob-realize-entry-prepare',1,operation),good)
 
 
 class S06StableHistoryTests(unittest.TestCase):
@@ -1961,6 +1950,68 @@ class S06RestoreContinuationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '^S06_ORIGINAL_STALE_WRITER_REFUSAL$'):
                 namespace['restore'](runner)
             self.assertEqual(len(calls), 3)
+
+
+class S06FreshObserverTests(unittest.TestCase):
+    """Normal fresh selection; no retained run or executable is opened."""
+    def test_only_fresh_preflight04_and_run03_roots_are_admitted(self):
+        tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+        method = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == 'dpos_s06_run_path')
+        namespace = dict(Path=Path)
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(DRIVER), 'exec'), namespace)
+        base = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1')
+        for name, admitted in [('preflight-04', True), ('run-03', True),
+                               ('preflight-03', False), ('run-02', False), ('run-01', False)]:
+            with self.subTest(root=name):
+                self.assertEqual(namespace['dpos_s06_run_path'](base/name/'native'), admitted)
+        self.assertFalse(namespace['dpos_s06_run_path'](base/'run-03-copy/native'))
+
+    def test_normal_initializer_selects_s06_lock_and_preserves_legacy_lock(self):
+        tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+        initializer = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                           and node.name == 'initialize')
+        selection = next(node for node in ast.walk(initializer) if isinstance(node, ast.Assign)
+                         and any(isinstance(target, ast.Name) and target.id == 'observer_lock'
+                                 for target in node.targets))
+        for s06, name in [(True, 'abci-observer-s06-subset-lock.json'),
+                          (False, 'abci-observer-lock.json')]:
+            with self.subTest(s06=s06):
+                reads = []
+                lock = dict(binary_sha256='ab'*32)
+                def read_json(path):
+                    reads.append(path)
+                    return lock
+                namespace = dict(ROOT=Path('/disposable-source'), dpos_s06=s06, read_json=read_json)
+                exec(compile(ast.Module(body=[selection], type_ignores=[]), str(DRIVER), 'exec'), namespace)
+                self.assertEqual(reads, [Path('/disposable-source/artifacts')/name])
+                self.assertIs(namespace['observer_lock'], lock)
+
+    def test_only_s06_genesis_inspection_passes_subset_flag(self):
+        tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+        initializer = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                           and node.name == '_complete_native_initialization')
+        inspection = next(node for node in ast.walk(initializer) if isinstance(node, ast.Expr)
+                          and isinstance(node.value, ast.Call)
+                          and any(isinstance(child, ast.Constant) and child.value == '--inspect-genesis'
+                                  for child in ast.walk(node)))
+        for s06 in (True, False):
+            with self.subTest(s06=s06):
+                calls = []
+                def run_command(argv, log, timeout, workers):
+                    calls.append((argv, log, timeout, workers))
+                    return 'inspection-result'
+                namespace = dict(run=Path('/disposable-run'), binaries=dict(helper=dict(file='bin/observer')),
+                                 dpos_s06=s06, genesis_hash='cd'*32, contract_log=Path('/disposable-log'),
+                                 commands=[], run_command=run_command)
+                exec(compile(ast.Module(body=[inspection], type_ignores=[]), str(DRIVER), 'exec'), namespace)
+                self.assertEqual(len(calls), 1)
+                argv, log, timeout, workers = calls[0]
+                self.assertEqual(argv, ['/disposable-run/bin/observer', '--inspect-genesis',
+                    '--genesis', '/disposable-run/engine-genesis.json', '--genesis-sha256', 'cd'*32]
+                    + (['--s06-known-subset'] if s06 else []))
+                self.assertEqual((log, timeout, workers), (Path('/disposable-log'), 120, 1))
+                self.assertEqual(namespace['commands'], ['inspection-result'])
 
 
 if __name__ == "__main__":

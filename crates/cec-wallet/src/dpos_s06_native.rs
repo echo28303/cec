@@ -36,176 +36,18 @@ fn identity(root: &Path) -> Check {
     )
 }
 
-const ADOPT_REFUSAL_CORRECTION: &str = "stable-commit-capture-v1";
-const PREPARATION_RECONCILIATION: &str = "retained-realize-entry-v1";
-
-fn preparation_reconciliation_scope(
-    root: &Path,
-    owner: usize,
-    label: &str,
-    operation: &Staking,
-    selection: &str,
-) -> Check {
-    need(
-        selection == PREPARATION_RECONCILIATION
-            && root == Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT)
-            && root.file_name().is_some_and(|name| name == "run-02")
-            && owner == 0
-            && label == "alice-realize-entry-prepare"
-            && matches!(operation, Staking::RealizeEntry { .. }),
-        "S06_EXACT_PREPARATION_RECONCILIATION",
-    )
+// The run-02 diagnosis is retained in Git and private evidence only. Presence
+// of either old selector refuses before identities or actors on a fresh fixture.
+fn retired_preparation_selectors_absent(adopt: bool, reconciliation: bool) -> Check {
+    need(!adopt && !reconciliation, "S06_RETIRED_PREPARATION_CORRECTION")
 }
 
 #[test]
-fn preparation_reconciliation_requires_exact_original_scope() {
-    let root = Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT);
-    let operation = Staking::RealizeEntry {
-        fee: 1,
-        claim: "61".repeat(32),
-    };
-    assert!(
-        preparation_reconciliation_scope(
-            root,
-            0,
-            "alice-realize-entry-prepare",
-            &operation,
-            PREPARATION_RECONCILIATION
-        )
-        .is_ok()
-    );
-    for (owner, label, selection) in [
-        (1, "alice-realize-entry-prepare", PREPARATION_RECONCILIATION),
-        (0, "bob-realize-entry-prepare", PREPARATION_RECONCILIATION),
-        (0, "alice-realize-entry-prepare", "another-reconciliation"),
-    ] {
-        assert!(
-            preparation_reconciliation_scope(root, owner, label, &operation, selection).is_err()
-        );
+fn retired_preparation_selectors_never_authorize_a_fresh_run() {
+    assert!(retired_preparation_selectors_absent(false, false).is_ok());
+    for (adopt, reconciliation) in [(true, false), (false, true), (true, true)] {
+        assert!(retired_preparation_selectors_absent(adopt, reconciliation).is_err());
     }
-    assert!(
-        preparation_reconciliation_scope(
-            Path::new(cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT),
-            0,
-            "alice-realize-entry-prepare",
-            &operation,
-            PREPARATION_RECONCILIATION
-        )
-        .is_err()
-    );
-    assert!(
-        preparation_reconciliation_scope(
-            root,
-            0,
-            "alice-realize-entry-prepare",
-            &Staking::Status,
-            PREPARATION_RECONCILIATION
-        )
-        .is_err()
-    );
-}
-
-fn stable_commit_adopt_scope(
-    root: &Path,
-    owner: usize,
-    label: &str,
-    operation: &Staking,
-    selection: &str,
-) -> Check {
-    need(
-        selection == ADOPT_REFUSAL_CORRECTION
-            && root == Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT)
-            && root.file_name().is_some_and(|name| name == "run-02")
-            && owner == 0
-            && label == "alice-adopt-prepare"
-            && matches!(operation, Staking::Adopt { .. }),
-        "S06_EXACT_STABLE_COMMIT_ADOPT_CORRECTION",
-    )
-}
-
-// This named diagnosis permits exactly one fixed successor of the already
-// refused first child. It never walks a chain or treats UNKNOWN as refusal.
-fn load_stable_commit_adopt_parent(
-    client: &crate::runtime_client::RuntimeClient,
-    original: &crate::runtime_client::RetainedCommand,
-    first_link: &Path,
-    expected: &Staking,
-) -> Check<crate::runtime_client::RetainedCommand> {
-    need(
-        matches!(expected, Staking::Adopt { .. }),
-        "S06_STABLE_COMMIT_ADOPT_KIND",
-    )?;
-    let operation = ck(
-        client.validate_original_staking_adopt_history_refusal(original),
-        "S06_STABLE_COMMIT_ORIGINAL_REFUSAL",
-    )?;
-    let exact = ck(
-        serde_json::to_value(TypedRuntimeCommand::Staking {
-            operation: expected.clone(),
-        }),
-        "S06_STABLE_COMMIT_COMMAND",
-    )?;
-    need(
-        ck(
-            serde_json::to_value(TypedRuntimeCommand::Staking { operation }),
-            "S06_STABLE_COMMIT_COMMAND",
-        )? == exact,
-        "S06_STABLE_COMMIT_ORIGINAL_TERMS",
-    )?;
-    let saved: Value = ck(
-        serde_json::from_slice(&read(first_link, 16384)?),
-        "S06_STABLE_COMMIT_FIRST_LINK",
-    )?;
-    let receipt = ck(
-        client.receipt_file(original),
-        "S06_STABLE_COMMIT_RECEIPT_PATH",
-    )?;
-    let receipt_hash = hex::encode(Sha256::digest(read(&receipt, 1024 * 1024)?));
-    need(
-        saved.as_object().is_some_and(|fields| fields.len() == 5)
-            && saved["schema"] == "cec-dpos-s06-adopt-history-continuation-v1"
-            && saved["original_request_sha256"] == original.request_sha256_hex()
-            && saved["original_receipt_sha256"] == receipt_hash,
-        "S06_STABLE_COMMIT_FIRST_LINK_BINDING",
-    )?;
-    let child = ck(
-        client.load(
-            saved["child_local_request_id"]
-                .as_str()
-                .ok_or("S06_STABLE_COMMIT_CHILD_ID")?,
-        ),
-        "S06_STABLE_COMMIT_CHILD",
-    )?;
-    need(
-        child.local_request_id() != original.local_request_id()
-            && saved["child_request_sha256"].as_str() == Some(child.request_sha256_hex()),
-        "S06_STABLE_COMMIT_CHILD_HASH",
-    )?;
-    let record: Value = ck(
-        serde_json::from_slice(&read(
-            &ck(client.request_file(&child), "S06_STABLE_COMMIT_CHILD_PATH")?,
-            1024 * 1024,
-        )?),
-        "S06_STABLE_COMMIT_CHILD_RECORD",
-    )?;
-    need(
-        record["request"]["command"] == exact,
-        "S06_STABLE_COMMIT_CHILD_TERMS",
-    )?;
-    let child_operation = ck(
-        client.validate_original_staking_adopt_history_refusal(&child),
-        "S06_STABLE_COMMIT_CHILD_REFUSAL",
-    )?;
-    need(
-        ck(
-            serde_json::to_value(TypedRuntimeCommand::Staking {
-                operation: child_operation,
-            }),
-            "S06_STABLE_COMMIT_COMMAND",
-        )? == exact,
-        "S06_STABLE_COMMIT_CHILD_TERMS",
-    )?;
-    Ok(child)
 }
 
 // Only a definitive original history refusal can appoint this one child. The
@@ -321,48 +163,6 @@ fn continue_refused_preparation(
 }
 
 #[test]
-fn stable_commit_adopt_correction_requires_exact_named_scope() {
-    let root = Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT);
-    let adopt = Staking::Adopt {
-        fee: 1,
-        entitlement: "51".repeat(32),
-    };
-    assert!(
-        stable_commit_adopt_scope(
-            root,
-            0,
-            "alice-adopt-prepare",
-            &adopt,
-            ADOPT_REFUSAL_CORRECTION
-        )
-        .is_ok()
-    );
-    for (selected_root, owner, label, selector) in [
-        (root, 1, "alice-adopt-prepare", ADOPT_REFUSAL_CORRECTION),
-        (root, 0, "bob-adopt-prepare", ADOPT_REFUSAL_CORRECTION),
-        (root, 0, "alice-adopt-prepare", "another-correction"),
-        (
-            Path::new(cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT),
-            0,
-            "alice-adopt-prepare",
-            ADOPT_REFUSAL_CORRECTION,
-        ),
-    ] {
-        assert!(stable_commit_adopt_scope(selected_root, owner, label, &adopt, selector).is_err());
-    }
-    assert!(
-        stable_commit_adopt_scope(
-            root,
-            0,
-            "alice-adopt-prepare",
-            &Staking::Status,
-            ADOPT_REFUSAL_CORRECTION
-        )
-        .is_err()
-    );
-}
-
-#[test]
 fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child() {
     use crate::runtime_client::RuntimeClient;
     use crate::runtime_ipc::{ResponseCode, RuntimeResponse, UnixServer};
@@ -432,7 +232,6 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
                 Some(absent.clone()),
             ]
         };
-        let expected_operation = operation.clone();
         let (channels, inbox) = crate::runtime_ipc::bounded_actor_channels();
         let server = UnixServer::bind(&socket, channels).unwrap();
         let actor = std::thread::spawn(move || {
@@ -490,97 +289,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
             let original = reopened.load(original.local_request_id()).unwrap();
             assert!(continue_refused_preparation(&reopened, &original, &link, &absent).is_err());
             assert_eq!(std::fs::read(&link).unwrap(), child_before);
-            if adopt {
-                // An attempted UNKNOWN first child is never another refusal.
-                assert!(
-                    load_stable_commit_adopt_parent(
-                        &reopened,
-                        &original,
-                        &link,
-                        &expected_operation
-                    )
-                    .is_err()
-                );
-                let saved: Value = serde_json::from_slice(&child_before).unwrap();
-                let child = reopened
-                    .load(saved["child_local_request_id"].as_str().unwrap())
-                    .unwrap();
-                let child_receipt_path = reopened.receipt_file(&child).unwrap();
-                let mut child_receipt: Value =
-                    serde_json::from_slice(&std::fs::read(&child_receipt_path).unwrap()).unwrap();
-                child_receipt["phase"] = json!("reply_observed");
-                child_receipt["response"] =
-                    serde_json::to_value(RuntimeResponse::refused(ResponseCode::HistoryNotReady))
-                        .unwrap();
-                std::fs::write(
-                    &child_receipt_path,
-                    serde_json::to_vec(&child_receipt).unwrap(),
-                )
-                .unwrap();
-                assert_eq!(
-                    load_stable_commit_adopt_parent(
-                        &reopened,
-                        &original,
-                        &link,
-                        &expected_operation
-                    )
-                    .unwrap()
-                    .local_request_id(),
-                    child.local_request_id()
-                );
-                for (field, wrong) in [
-                    (
-                        "schema",
-                        json!("cec-dpos-s06-deposit-history-continuation-v1"),
-                    ),
-                    ("original_request_sha256", json!("fe".repeat(32))),
-                    ("original_receipt_sha256", json!("fd".repeat(32))),
-                    ("child_request_sha256", json!("fc".repeat(32))),
-                ] {
-                    let mut altered = saved.clone();
-                    altered[field] = wrong;
-                    std::fs::write(&link, serde_json::to_vec(&altered).unwrap()).unwrap();
-                    assert!(
-                        load_stable_commit_adopt_parent(
-                            &reopened,
-                            &original,
-                            &link,
-                            &expected_operation
-                        )
-                        .is_err()
-                    );
-                }
-                std::fs::write(&link, &child_before).unwrap();
-                let changed = Staking::Adopt {
-                    fee: 2,
-                    entitlement: "51".repeat(32),
-                };
-                assert!(
-                    load_stable_commit_adopt_parent(&reopened, &original, &link, &changed).is_err()
-                );
-                assert!(
-                    load_stable_commit_adopt_parent(&reopened, &original, &link, &Staking::Status)
-                        .is_err()
-                );
-                child_receipt["response"] =
-                    serde_json::to_value(RuntimeResponse::refused(ResponseCode::AuthorityGuarded))
-                        .unwrap();
-                std::fs::write(
-                    &child_receipt_path,
-                    serde_json::to_vec(&child_receipt).unwrap(),
-                )
-                .unwrap();
-                assert!(
-                    load_stable_commit_adopt_parent(
-                        &reopened,
-                        &original,
-                        &link,
-                        &expected_operation
-                    )
-                    .is_err()
-                );
-                assert_eq!(std::fs::read(&link).unwrap(), child_before);
-            }
+
         }
         actor.join().unwrap();
         drop(server);
@@ -661,39 +370,7 @@ impl Run {
             request.owner != 0 || !self.root.join("operator-offline.json").exists(),
             "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
         )?;
-        let adopt_correction = match std::env::var("CEC_DPOS_S06_ADOPT_REFUSAL_CORRECTION") {
-            Ok(selection) => {
-                stable_commit_adopt_scope(
-                    &self.root,
-                    request.owner,
-                    &request.label,
-                    &request.operation,
-                    &selection,
-                )?;
-                true
-            }
-            Err(std::env::VarError::NotPresent) => false,
-            Err(_) => return Err("S06_STABLE_COMMIT_SELECTOR".into()),
-        };
         let continued_submit = std::env::var("CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT").ok();
-        let reconcile_preparation = match std::env::var("CEC_DPOS_S06_RECONCILE_PREPARATION") {
-            Ok(selection) => {
-                preparation_reconciliation_scope(
-                    &self.root,
-                    request.owner,
-                    &request.label,
-                    &request.operation,
-                    &selection,
-                )?;
-                need(
-                    !adopt_correction && continued_submit.is_none(),
-                    "S06_ONE_CORRECTION",
-                )?;
-                true
-            }
-            Err(std::env::VarError::NotPresent) => false,
-            Err(_) => return Err("S06_PREPARATION_RECONCILIATION_SELECTOR".into()),
-        };
         if let Some(correction) = &continued_submit {
             hash(correction)?;
             need(
@@ -715,8 +392,6 @@ impl Run {
             .join("results")
             .join(if let Some(correction) = &continued_submit {
                 format!("{}-continuation-{correction}.json", request.label)
-            } else if reconcile_preparation {
-                format!("{}-reconciled.json", request.label)
             } else {
                 format!("{}.json", request.label)
             });
@@ -799,7 +474,7 @@ impl Run {
                 )?;
                 let was_retained = retained_path.exists();
                 need(
-                    (continued_submit.is_none() && !reconcile_preparation) || was_retained,
+                    continued_submit.is_none() || was_retained,
                     "S06_ORIGINAL_SUBMIT_ALREADY_RETAINED",
                 )?;
                 let original = if was_retained {
@@ -809,37 +484,6 @@ impl Run {
                 } else {
                     None
                 };
-                if reconcile_preparation {
-                    let retained = original.as_ref().ok_or("S06_ORIGINAL_PREPARATION_REQUIRED")?;
-                    let original_request: Value = ck(serde_json::from_slice(&read(
-                        &ck(client.request_file(retained), "S06_ORIGINAL_PREPARATION_REQUEST")?,
-                        1024 * 1024,
-                    )?), "S06_ORIGINAL_PREPARATION_REQUEST")?;
-                    need(original_request["request"]["command"] == ck(serde_json::to_value(
-                        TypedRuntimeCommand::Staking { operation: request.operation.clone() }
-                    ), "S06_ORIGINAL_PREPARATION_COMMAND")?, "S06_ORIGINAL_PREPARATION_TERMS")?;
-                    let receipt_path = ck(client.receipt_file(retained), "S06_ORIGINAL_PREPARATION_RECEIPT")?;
-                    let receipt: Value = ck(serde_json::from_slice(&read(&receipt_path, 1024 * 1024)?), "S06_ORIGINAL_PREPARATION_RECEIPT")?;
-                    let prior: Value = ck(serde_json::from_slice(&read(&self.root.join("results").join(format!("{}.json", request.label)), 1024 * 1024)?), "S06_ORIGINAL_PREPARATION_RESULT")?;
-                    need(receipt["schema"] == "cec-wallet-runtime-client-receipt-v1"
-                        && receipt["local_request_id"] == retained.local_request_id()
-                        && receipt["request_sha256_hex"] == retained.request_sha256_hex()
-                        && receipt["phase"] == "delivery_attempted_unknown"
-                        && receipt["response"]["status"] == "unknown"
-                        && receipt["response"]["error_code"] == "QUERY_COMMAND"
-                        && receipt["response"]["command_id"].is_null()
-                        && receipt["response"]["payload"].is_null()
-                        && receipt["response"]["staking"].is_null()
-                        && !prior["response"]["staking"]["plan"].is_string()
-                        && prior["response"]["staking"]["plans"].is_array(),
-                        "S06_RETAINED_UNKNOWN_PREPARATION_REQUIRED")?;
-                }
-                let corrected_adopt_parent = if adopt_correction {
-                    Some(load_stable_commit_adopt_parent(client,
-                        original.as_ref().ok_or("S06_STABLE_COMMIT_ORIGINAL_REQUIRED")?,
-                        &self.root.join("requests").join(format!("{}.history-continuation.json",request.label)),
-                        &request.operation)?)
-                } else { None };
                 let history_refused = original.as_ref().is_some_and(|retained| {
                     client
                         .validate_original_staking_deposit_history_refusal(retained)
@@ -995,16 +639,7 @@ impl Run {
                         std::thread::sleep(Duration::from_millis(200));
                     }
                 }
-                let mut response = if reconcile_preparation {
-                    ck(client.query_original(&retained), "S06_RECONCILE_ORIGINAL_PREPARATION")?
-                } else if let Some(parent) = &corrected_adopt_parent {
-                    // The stable H+1 capture correction uses this one immutable
-                    // link, independent of executable/build identity. Existing
-                    // helper semantics make any attempted new child query-only.
-                    continue_refused_preparation(client,parent,
-                        &self.root.join("requests").join(format!("{}.stable-commit-continuation.json",request.label)),
-                        preparation_absence.as_ref().ok_or("S06_PREPARATION_TERMS_REQUIRED")?)?
-                } else if history_refused {
+                let mut response = if history_refused {
                     continue_refused_preparation(
                         client,
                         &retained,
@@ -1034,11 +669,7 @@ impl Run {
                     // Queries stay read-only. Only the named original Confirm
                     // continuation can finish idempotent private effects here;
                     // a lost prepare never authorizes another randomized plan.
-                    response = if let Some(parent) = &corrected_adopt_parent {
-                        continue_refused_preparation(client,parent,
-                            &self.root.join("requests").join(format!("{}.stable-commit-continuation.json",request.label)),
-                            preparation_absence.as_ref().ok_or("S06_PREPARATION_TERMS_REQUIRED")?)?
-                    } else if original_confirmation {
+                    response = if original_confirmation {
                         ck(
                             client.continue_original_staking_confirmation(&retained),
                             "S06_CONTINUE_ORIGINAL_CONFIRMATION",
@@ -1454,6 +1085,10 @@ impl Run {
 #[ignore = "exact fresh S06 controller, original services and signed native history required"]
 fn native_s06_phase() {
     let result = (|| -> Check {
+        retired_preparation_selectors_absent(
+            std::env::var_os("CEC_DPOS_S06_ADOPT_REFUSAL_CORRECTION").is_some(),
+            std::env::var_os("CEC_DPOS_S06_RECONCILE_PREPARATION").is_some(),
+        )?;
         let root = PathBuf::from(std::env::var_os("CEC_DPOS_S06_ROOT").ok_or("S06_ROOT")?);
         need(
             cec_core::pndr_dpos_s06_binding::is_fixture_root(&root),

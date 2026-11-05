@@ -185,7 +185,7 @@ impl ReplayRecord {
             || [&self.current_powers, &self.next_powers]
                 .iter()
                 .any(|powers| {
-                    powers.iter().any(|power| *power == 0)
+                    powers.iter().all(|power| *power == 0)
                         || powers
                             .iter()
                             .try_fold(0u64, |sum, power| sum.checked_add(*power))
@@ -3381,6 +3381,40 @@ mod tests {
             decode::<ReplayRecord>(&encoded, MAX_RECORD).unwrap(),
             record
         );
+    }
+    #[test]
+    fn replay_codec_preserves_full_width_inactive_slots_as_data() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.open().unwrap();
+        let mut candidate = replay(&opened, 3);
+        let record = &mut candidate.record;
+        record.current_powers = vec![10, 20, 30, 40];
+        record.next_powers = vec![10, 0, 30, 40];
+        record.validate().unwrap();
+        let encoded = canonical(&record, MAX_RECORD).unwrap();
+        let restored = decode::<ReplayRecord>(&encoded, MAX_RECORD).unwrap();
+        assert_eq!(restored, *record);
+        assert_eq!(restored.next_powers, vec![10, 0, 30, 40]);
+        // Syntax retains data only. NativePrefix still requires an opaque,
+        // checked S06 execution capability before these slots grant authority.
+        for change in 0..3 {
+            let mut bad = restored.clone();
+            match change {
+                0 => bad.next_powers.fill(0),
+                1 => {
+                    bad.next_powers.pop();
+                }
+                _ => bad.current_powers[0] = u64::MAX,
+            }
+            assert!(bad.validate().is_err());
+        }
+        let private = private(&opened, b"subset component data".to_vec());
+        opened.commit_fixture_replay(private, candidate).unwrap();
+        drop(opened);
+        let reopened = fixture.open().unwrap();
+        let prefix = reopened.protected_replay_data().unwrap();
+        assert_eq!(prefix.current_powers, vec![10, 20, 30, 40]);
+        assert_eq!(prefix.next_powers, vec![10, 0, 30, 40]);
     }
     #[test]
     fn symlink_permissions_and_missing_established_identity_refused() {

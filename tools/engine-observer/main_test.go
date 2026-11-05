@@ -12,11 +12,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	abci "github.com/cometbft/cometbft/abci/types"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
@@ -194,6 +196,30 @@ func TestReplayV2SchemaLookingEntryIsOnlyRawData(t *testing.T) {
 // Public structural fixture: real native signatures with a same-key power
 // transition. It does not stand in for the Rust economic scheduler or native run.
 func dynamicNativeFixture(t *testing.T) (string, string, string, nativePrefix, *rpctypes.ResultValidators, *types.ValidatorSet, *types.ValidatorSet) {
+	return nativeFixtureMode(t, false)
+}
+
+// Exercise the producer's actual ABCI protobuf boundary and Comet's delta
+// semantics; a desired active validator list is not a replacement set here.
+func applyABCIChangeSet(t *testing.T, prior *types.ValidatorSet, updates []abci.ValidatorUpdate) (*types.ValidatorSet, error) {
+	t.Helper()
+	encoded, err := (&abci.ResponseFinalizeBlock{ValidatorUpdates: updates}).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response abci.ResponseFinalizeBlock
+	if err = response.Unmarshal(encoded); err != nil {
+		t.Fatal(err)
+	}
+	changes, err := types.PB2TM.ValidatorUpdates(response.ValidatorUpdates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := prior.Copy()
+	err = next.UpdateWithChangeSet(changes)
+	return next, err
+}
+func nativeFixtureMode(t *testing.T, subset bool) (string, string, string, nativePrefix, *rpctypes.ResultValidators, *types.ValidatorSet, *types.ValidatorSet) {
 	directory := t.TempDir()
 	keys := make(map[string]ed25519.PrivKey)
 	genesis := &types.GenesisDoc{ChainID: "cec-dpos-public-history-test", InitialHeight: 1, GenesisTime: time.Unix(1700000000, 0).UTC(), ConsensusParams: types.DefaultConsensusParams()}
@@ -202,6 +228,14 @@ func dynamicNativeFixture(t *testing.T) (string, string, string, nativePrefix, *
 		key := ed25519.GenPrivKeyFromSecret([]byte(fmt.Sprintf("CEC PUBLIC DYNAMIC TEST KEY %d", i)))
 		keys[string(key.PubKey().Address())] = key
 		genesis.Validators = append(genesis.Validators, types.GenesisValidator{PubKey: key.PubKey(), Address: key.PubKey().Address(), Power: int64(40 - i*10)})
+	}
+	if subset {
+		roster := []map[string]string{}
+		for _, member := range genesis.Validators {
+			roster = append(roster, map[string]string{"comet_public_key_hex": hex.EncodeToString(member.PubKey.Bytes())})
+		}
+		descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": "cec-network-dpos-s06-local-v1", "staking": map[string]string{"local_profile_hex": s06KnownSubsetProfile}, "roster": roster})
+		genesis.AppState, _ = json.Marshal(map[string]string{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor)})
 	}
 	raw, err := cmtjson.Marshal(genesis)
 	if err != nil {
@@ -212,10 +246,25 @@ func dynamicNativeFixture(t *testing.T) (string, string, string, nativePrefix, *
 		t.Fatal(err)
 	}
 	powers := powersFor(genesis, old)
-	powers[2] += 31
-	changed, err := setForPowers(genesis, powers)
+	if subset {
+		for i := range powers {
+			powers[i] += 31
+		}
+		powers[2] = 0
+	} else {
+		powers[2] += 31
+	}
+	changed, err := setForPowersMode(genesis, powers, subset)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if subset {
+		updates := append(types.TM2PB.ValidatorUpdates(changed), types.TM2PB.NewValidatorUpdate(genesisKeys(genesis)[2].PubKey, 0))
+		applied, err := applyABCIChangeSet(t, old, updates)
+		if err != nil || !bytes.Equal(applied.Hash(), changed.Hash()) {
+			t.Fatal("ABCI removal delta does not produce signed fixture target", err)
+		}
+		changed = applied
 	}
 	write := func(name string, value interface{}) {
 		t.Helper()
@@ -274,7 +323,7 @@ func dynamicNativeFixture(t *testing.T) (string, string, string, nativePrefix, *
 		}
 		previousID, previousCommit = id, commit
 	}
-	export := &rpctypes.ResultValidators{BlockHeight: 3, Validators: changed.Validators, Count: 4, Total: 4}
+	export := &rpctypes.ResultValidators{BlockHeight: 3, Validators: changed.Validators, Count: len(changed.Validators), Total: len(changed.Validators)}
 	write("validators-3.json", export)
 	return genesisFile, digest(raw), directory, prefix, export, old, changed
 }
@@ -535,5 +584,272 @@ func TestP3NativeVectorBoundsAndCanonicalKeyMapping(t *testing.T) {
 	write()
 	if _, _, err := loadNextValidators(directory, 3, genesis, expectedHash); err == nil {
 		t.Fatal("duplicate non-first validator accepted")
+	}
+}
+
+// Native signed DATA only. The original key cohort, including a removed
+// non-final slot, stays fixed across full replay, protected suffix and live
+// H+2/H+3 interpretation. No retained node or wallet is used by these tests.
+func TestS06KnownSubsetSignedLiveFullSuffix(t *testing.T) {
+	genesisFile, sha, directory, _, _, old, changed := nativeFixtureMode(t, true)
+	raw, _ := os.ReadFile(genesisFile)
+	genesis, _, err := loadGenesis(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPowers, changedPowers := powersFor(genesis, old), powersFor(genesis, changed)
+	if len(changedPowers) != 4 || changedPowers[2] != 0 || len(changed.Validators) != 3 {
+		t.Fatal("fixture must remove one non-final original slot")
+	}
+	var full bytes.Buffer
+	base := []string{"--s06-known-subset", "--genesis", genesisFile, "--genesis-sha256", sha}
+	fullArgs := append(append([]string{}, base...), "--blocks", directory, "--height", "4", "--stream-v2")
+	if err = observerCommand(fullArgs, bytes.NewReader(nil), &full); err != nil {
+		t.Fatal(err)
+	}
+	prefix := llwrSuffixPrefix(t, full.Bytes(), 2)
+	if !reflect.DeepEqual(prefix.CurrentPowers, oldPowers) || !reflect.DeepEqual(prefix.NextPowers, changedPowers) {
+		t.Fatal("full-width original key mapping changed")
+	}
+	var suffix bytes.Buffer
+	encoded, _ := json.Marshal(prefix)
+	suffixArgs := append(append([]string{}, fullArgs...), "--suffix")
+	if err = observerCommand(suffixArgs, bytes.NewReader(encoded), &suffix); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(llwrSuffixPrefix(t, full.Bytes(), 4), llwrSuffixPrefix(t, suffix.Bytes(), 4)) {
+		t.Fatal("signed full/suffix subset disagrees")
+	}
+	for _, mode := range []string{"--inspect-genesis", "--inspect-prefix"} {
+		if err = observerCommand(append(append([]string{}, base...), mode), bytes.NewReader(nil), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h, err := strconv.ParseInt(r.URL.Query().Get("height"), 10, 64)
+		if r.URL.Path != "/block" || err != nil || h < 1 || h > 4 {
+			http.Error(w, "invalid exact public fixture RPC", 400)
+			return
+		}
+		data, err := os.ReadFile(filepath.Join(directory, fmt.Sprintf("block-%d.json", h)))
+		if err != nil {
+			http.Error(w, "fixture missing", 404)
+			return
+		}
+		w.Write(data)
+	}))
+	defer server.Close()
+	for h := int64(1); h <= 4; h++ {
+		blockRaw, _ := os.ReadFile(filepath.Join(directory, fmt.Sprintf("block-%d.json", h)))
+		var block rpctypes.ResultBlock
+		if err = decodeResult(blockRaw, &block); err != nil {
+			t.Fatal(err)
+		}
+		current, next, last := oldPowers, oldPowers, oldPowers
+		if h >= 2 {
+			next = changedPowers
+		}
+		if h >= 3 {
+			current = changedPowers
+		}
+		if h >= 4 {
+			last = changedPowers
+		}
+		if h == 1 {
+			last = []uint64{}
+		}
+		authority := map[string]interface{}{"current_powers": current, "next_powers": next, "last_commit_powers": last, "app_hash_hex": hex.EncodeToString(block.Block.AppHash)}
+		args := append(append([]string{}, base...), "--inspect-finalized-block", "--rpc-url", server.URL, "--height", strconv.FormatInt(h, 10), "--expected-block-hash", hex.EncodeToString(block.Block.Hash()), "--time-seconds", strconv.FormatInt(block.Block.Time.Unix(), 10), "--time-nanos", strconv.Itoa(block.Block.Time.Nanosecond()))
+		inspect := func() error {
+			input, _ := json.Marshal(authority)
+			return observerCommand(args, bytes.NewReader(input), io.Discard)
+		}
+		if err = inspect(); err != nil {
+			t.Fatalf("signed subset height %d: %v", h, err)
+		}
+		if h == 2 {
+			wrong := append([]uint64{}, changedPowers...)
+			wrong[2] = oldPowers[2]
+			wrong[1] = 0
+			authority["next_powers"] = wrong
+			if inspect() == nil {
+				t.Fatal("different removed genesis key accepted")
+			}
+		}
+		if h == 3 {
+			authority["last_commit_powers"] = changedPowers
+			if inspect() == nil {
+				t.Fatal("current three substituted for previous four commit signers")
+			}
+		}
+	}
+	if runFrom(genesisFile, sha, directory, 4, nil, io.Discard) == nil {
+		t.Fatal("legacy observer accepted subset")
+	}
+}
+
+func TestS06KnownSubsetVectorsTransitionsAndMode(t *testing.T) {
+	file, sha, directory, prefix, _, old, changed := nativeFixtureMode(t, true)
+	raw, _ := os.ReadFile(file)
+	genesis, _, err := loadGenesis(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	powers := powersFor(genesis, changed)
+	for _, invalid := range [][]uint64{powers[:3], {0, 0, 1, 1}, {uint64(types.MaxTotalVotingPower), 1, 0, 1}} {
+		if _, err := setForPowersMode(genesis, invalid, true); err == nil {
+			t.Fatal("invalid full-width subset vector accepted")
+		}
+	}
+	if _, err := setForPowers(genesis, powers); err == nil {
+		t.Fatal("legacy zero accepted")
+	}
+	otherPowers := append([]uint64{}, powers...)
+	otherPowers[2] = 10
+	otherPowers[1] = 0
+	other, err := setForPowersMode(genesis, otherPowers, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]*types.ValidatorSet{"reactivation": old, "different three": other, "second removal": types.NewValidatorSet(changed.Validators[:2])} {
+		if knownSubsetTransition(changed, target) == nil {
+			t.Fatal("accepted", name)
+		}
+	}
+	prefix.CurrentPowers = powers
+	prefix.ValidatorsHash = hex.EncodeToString(changed.Hash())
+	prefix.NextPowers = powersFor(genesis, old)
+	prefix.NextValidatorsHash = hex.EncodeToString(old.Hash())
+	if runFromMode(file, sha, directory, 4, &prefix, io.Discard, true) == nil {
+		t.Fatal("prefix resurrection accepted")
+	}
+	legacyFile, legacySHA, legacyDirectory, _, _, _, _ := dynamicNativeFixture(t)
+	if runFromMode(legacyFile, legacySHA, legacyDirectory, 4, nil, io.Discard, true) == nil {
+		t.Fatal("subset capability applied to non-S06 genesis")
+	}
+	var descriptor map[string]interface{}
+	var wrapper map[string]interface{}
+	json.Unmarshal(genesis.AppState, &wrapper)
+	encoded, _ := hex.DecodeString(wrapper["network_descriptor_hex"].(string))
+	json.Unmarshal(encoded, &descriptor)
+	roster := descriptor["roster"].([]interface{})
+	roster[1] = roster[0]
+	encoded, _ = json.Marshal(descriptor)
+	wrapper["network_descriptor_hex"] = hex.EncodeToString(encoded)
+	genesis.AppState, _ = json.Marshal(wrapper)
+	if checkKnownSubsetGenesis(genesis) == nil {
+		t.Fatal("duplicate original descriptor key accepted")
+	}
+}
+
+func TestS06KnownSubsetExactValidatorExports(t *testing.T) {
+	file, _, directory, _, export, _, changed := nativeFixtureMode(t, true)
+	raw, _ := os.ReadFile(file)
+	genesis, _, err := loadGenesis(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, _ := cmtjson.Marshal(export)
+	for _, name := range []string{"valid reversed", "height", "count", "total", "duplicate", "unknown", "zero", "hash"} {
+		t.Run(name, func(t *testing.T) {
+			var value rpctypes.ResultValidators
+			if err := cmtjson.Unmarshal(baseline, &value); err != nil {
+				t.Fatal(err)
+			}
+			expected := changed.Hash()
+			switch name {
+			case "valid reversed":
+				for i, j := 0, len(value.Validators)-1; i < j; i, j = i+1, j-1 {
+					value.Validators[i], value.Validators[j] = value.Validators[j], value.Validators[i]
+				}
+			case "height":
+				value.BlockHeight++
+			case "count":
+				value.Count--
+			case "total":
+				value.Total++
+			case "duplicate":
+				value.Validators[1] = value.Validators[0]
+			case "unknown":
+				key := ed25519.GenPrivKeyFromSecret([]byte("CEC PUBLIC FOREIGN SUBSET KEY"))
+				value.Validators[1] = types.NewValidator(key.PubKey(), 10)
+				expected = types.NewValidatorSet(value.Validators).Hash()
+			case "zero":
+				value.Validators[1].VotingPower = 0
+			case "hash":
+				expected = bytes.Repeat([]byte{0}, 32)
+			}
+			encoded, _ := cmtjson.Marshal(&value)
+			if err := os.WriteFile(filepath.Join(directory, "validators-3.json"), encoded, 0600); err != nil {
+				t.Fatal(err)
+			}
+			set, _, err := loadNextValidatorsMode(directory, 3, genesis, expected, true)
+			if name == "valid reversed" {
+				if err != nil || !bytes.Equal(set.Hash(), changed.Hash()) {
+					t.Fatal(err)
+				}
+			} else if err == nil {
+				t.Fatal("invalid exact original-key export accepted")
+			}
+		})
+	}
+}
+
+func TestS06KnownSubsetABCIChangeSetDeletesOnce(t *testing.T) {
+	file, sha, directory, _, _, old, target := nativeFixtureMode(t, true)
+	raw, _ := os.ReadFile(file)
+	genesis, _, err := loadGenesis(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed := genesisKeys(genesis)[2].PubKey
+	activeOnly := types.TM2PB.ValidatorUpdates(target)
+	omitted, err := applyABCIChangeSet(t, old, activeOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, retained := omitted.GetByAddress(removed.Address())
+	_, original := old.GetByAddress(removed.Address())
+	if len(omitted.Validators) != 4 || retained == nil || retained.VotingPower != original.VotingPower || bytes.Equal(omitted.Hash(), target.Hash()) {
+		t.Fatal("active-only ABCI updates must demonstrate the retained fourth validator")
+	}
+	deletion := types.TM2PB.NewValidatorUpdate(removed, 0)
+	exact := append(append([]abci.ValidatorUpdate{}, activeOnly...), deletion)
+	correct, err := applyABCIChangeSet(t, old, exact)
+	if err != nil || len(exact) != 4 || len(correct.Validators) != 3 || !bytes.Equal(correct.Hash(), target.Hash()) {
+		t.Fatal("explicit zero deletion did not produce exact target", err)
+	}
+	// A later three-to-three reweight emits only the three positive updates.
+	next := target.Copy()
+	for _, member := range next.Validators {
+		member.VotingPower++
+	}
+	reweight := types.TM2PB.ValidatorUpdates(next)
+	for _, update := range reweight {
+		if update.Power <= 0 {
+			t.Fatal("three-to-three repeated a removal")
+		}
+	}
+	reweighted, err := applyABCIChangeSet(t, correct, reweight)
+	if err != nil || len(reweighted.Validators) != 3 || !bytes.Equal(reweighted.Hash(), next.Hash()) {
+		t.Fatal("later positive reweight failed", err)
+	}
+	repeated, err := applyABCIChangeSet(t, correct, append(reweight, deletion))
+	if err == nil || !bytes.Equal(repeated.Hash(), correct.Hash()) {
+		t.Fatal("repeated deletion was not refused before effects")
+	}
+	// The signed fixture was built from the actual zero-deletion ABCI result.
+	// Verify both H+2 activation and H+3 historical last-commit interpretation.
+	var full bytes.Buffer
+	if err = runFromMode(file, sha, directory, 4, nil, &full, true); err != nil {
+		t.Fatal(err)
+	}
+	before := llwrSuffixPrefix(t, full.Bytes(), 2)
+	active := llwrSuffixPrefix(t, full.Bytes(), 3)
+	if !reflect.DeepEqual(before.CurrentPowers, powersFor(genesis, old)) || !reflect.DeepEqual(before.NextPowers, powersFor(genesis, correct)) || !reflect.DeepEqual(active.CurrentPowers, powersFor(genesis, correct)) {
+		t.Fatal("signed H+2 key/hash activation differs from actual ABCI delta")
+	}
+	if err = runFromMode(file, sha, directory, 4, &before, io.Discard, true); err != nil {
+		t.Fatal("signed H+3 suffix failed", err)
 	}
 }
