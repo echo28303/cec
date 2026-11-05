@@ -896,6 +896,7 @@ impl State {
         } else if matches!(
             event,
             Event::Reserve(_)
+                | Event::LearnReservation { .. }
                 | Event::Publish { .. }
                 | Event::Receipt(_)
                 | Event::Stage { .. }
@@ -1019,6 +1020,22 @@ impl State {
                 }
                 records.extend(counter_records(self));
                 outcome = Some(result);
+            }
+            Event::LearnReservation { payment, rc } => {
+                let p = checked
+                    .and_then(|v| v.payment.as_ref())
+                    .ok_or(StoreError::Integrity)?;
+                let cert = checked
+                    .and_then(|v| v.reserve.as_ref())
+                    .ok_or(StoreError::Integrity)?;
+                let tx = *p.tx_id();
+                // Native inclusion already owns terminal exclusion. Learning
+                // public certificate bytes cannot recreate a signing intent.
+                if !self.ledger.applied().contains_key(&tx) {
+                    self.local.learn_reserve(&facts(p), cert)?;
+                }
+                records.push(Record::new("tx", tx, payment.clone()));
+                records.push(Record::new("rc", keyed_variant(tx, rc), rc.clone()));
             }
             Event::FeeGroup(raw) => {
                 let group = cec_core::conditional::FeeGroup::decode(raw)?;
@@ -1503,6 +1520,35 @@ fn recover(store: &mut Store, guard: &mut Guard) -> Result<(), StoreError> {
     compare_database(store, &guard.batches)
 }
 impl Inner {
+    pub(super) fn retain_reservation(
+        &mut self,
+        crypto: &NativeCrypto,
+        event: Event,
+        validated: Validated,
+    ) -> Result<(), StoreError> {
+        self.state.require_handover()?;
+        if self.failed || self.state.integrity_halt || self.state.local.halted() {
+            return Err(StoreError::SigningHalted);
+        }
+        validated.check_current(&self.state.ledger, &event)?;
+        let Event::LearnReservation { payment, rc } = &event else {
+            return Err(StoreError::Integrity);
+        };
+        let p = validated.payment.as_ref().ok_or(StoreError::Integrity)?;
+        let tx = *p.tx_id();
+        if self
+            .store
+            .get("tx", &tx)?
+            .is_some_and(|old| old != *payment)
+        {
+            return Err(StoreError::Integrity);
+        }
+        if self.store.get("rc", &keyed_variant(tx, rc))?.as_deref() == Some(rc.as_slice()) {
+            return Ok(());
+        }
+        self.persist(crypto, event, Some(&validated))?;
+        Ok(())
+    }
     /// Recognize only a completed, exact publication already present in the
     /// authenticated journal and synchronous database. Callers must first plan
     /// the current transition; old signatures never override current policy.
@@ -2231,6 +2277,19 @@ impl DurableWriter {
                     .tx_id(),
             ),
         }
+    }
+    /// Retain independently authenticated public exclusion evidence. No vote,
+    /// intent, delivery or reserve/leaf counter is created by this operation.
+    pub fn learn_reservation(&self, payment: &[u8], rc: &[u8]) -> Result<(), StoreError> {
+        self.require_network_admission()?;
+        self.check_request_size(payment.len(), rc.len())?;
+        let event = Event::LearnReservation {
+            payment: payment.to_vec(),
+            rc: rc.to_vec(),
+        };
+        let validated = self.prevalidate(&event)?;
+        let mut g = self.lock()?;
+        g.retain_reservation(&self.crypto, event, validated)
     }
     pub fn learn_fee_group(&self, raw: &[u8]) -> Result<(), StoreError> {
         self.require_network_admission()?;

@@ -46,6 +46,10 @@ pub enum Action {
     LearnReceipt {
         receipt_b64: String,
     },
+    LearnReservation {
+        payment_b64: String,
+        reservation_b64: String,
+    },
 }
 
 impl std::fmt::Debug for Action {

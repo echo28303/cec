@@ -1033,6 +1033,164 @@ fn genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets
         .unwrap();
     let exit_entry = certify(&exit_bytes);
     advance(&writers, &[exit_entry]);
+    // A genuinely certified claim remains deliberately unpublished. Only one
+    // old caller initially retains the complete RC; every signer still owns
+    // its original private reserve history, without reconstructing another's.
+    let held_ledger = writers[0].snapshot().unwrap();
+    let held_staking = held_ledger.staking().unwrap();
+    let held_entitlement = f
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.role == gp::Role::Delegation)
+        .unwrap();
+    let held = Witness::adoption(
+        held_staking.binding(),
+        held_staking.checkpoint(),
+        held_entitlement.identity,
+        field(77).field(),
+        held_staking
+            .initial_metadata(held_entitlement.identity)
+            .unwrap(),
+        held_ledger.descriptor().nam_context().identity(),
+        FieldBytes::new(held_ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let held_bytes = f
+        .prover
+        .fund_claim(f.genesis.context(), &artifacts, &held, vec![], &[], 0)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let held_id = Candidate::decode(&held_bytes).unwrap().identity().unwrap();
+    let held_votes = writers
+        .iter()
+        .map(|w| vote(w.reserve(&held_bytes).unwrap()))
+        .collect::<Vec<_>>();
+    let held_rc = certificate(&held_ledger, &old, Phase::Reserve, &held_votes)
+        .encode()
+        .unwrap();
+    let before_learning = writers[0].status().unwrap();
+    let pending_before = writers[0].pending_votes().unwrap();
+    let mut forged = held_rc.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    let mut wrong_context = Candidate::decode(&target).unwrap();
+    wrong_context.body.context.policy[0] ^= 1;
+    for (payment, rc) in [
+        (held_bytes.clone(), forged),
+        (held_bytes.clone(), reserve_bytes.clone()),
+        (held_bytes.clone(), old_conditional.encode().unwrap()),
+        (target.clone(), held_rc.clone()),
+        (wrong_context.encode().unwrap(), held_rc.clone()),
+    ] {
+        assert!(writers[0].learn_reservation(&payment, &rc).is_err());
+    }
+    assert_eq!(
+        writers[0].status().unwrap().durable_sequence,
+        before_learning.durable_sequence
+    );
+    writers[0].learn_reservation(&held_bytes, &held_rc).unwrap();
+    assert_eq!(
+        writers[0].status().unwrap().reserve_count,
+        before_learning.reserve_count
+    );
+    assert_eq!(writers[0].pending_votes().unwrap(), pending_before);
+    let learned_sequence = writers[0].status().unwrap().durable_sequence;
+    writers[0].learn_reservation(&held_bytes, &held_rc).unwrap();
+    assert_eq!(
+        writers[0].status().unwrap().durable_sequence,
+        learned_sequence
+    );
+    assert!(
+        writers[0]
+            .artifacts(ArtifactKind::ReservationCertificate, held_id, 8)
+            .unwrap()
+            .contains(&held_rc)
+    );
+    for writer in &writers[1..] {
+        assert!(
+            writer
+                .artifacts(ArtifactKind::ReservationCertificate, held_id, 8)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    drop(writers.remove(0));
+    writers.insert(
+        0,
+        DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), limits())
+            .unwrap(),
+    );
+    assert_eq!(
+        writers[0].status().unwrap().reserve_count,
+        before_learning.reserve_count
+    );
+    assert_eq!(writers[0].pending_votes().unwrap(), pending_before);
+    assert_eq!(
+        vote(writers[0].reserve(&held_bytes).unwrap()),
+        held_votes[0]
+    );
+    // Commit an unrelated genuine claim after A's RC was learned. This changes
+    // the staking execution checkpoint, while A's certificate remains public
+    // safety knowledge that every target must import before acknowledging.
+    let unrelated_ledger = writers[0].snapshot().unwrap();
+    let unrelated_staking = unrelated_ledger.staking().unwrap();
+    let other = f
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.role == gp::Role::Delegation && e.identity != held_entitlement.identity)
+        .unwrap();
+    let unrelated = Witness::adoption(
+        unrelated_staking.binding(),
+        unrelated_staking.checkpoint(),
+        other.identity,
+        field(77).field(),
+        unrelated_staking.initial_metadata(other.identity).unwrap(),
+        unrelated_ledger.descriptor().nam_context().identity(),
+        FieldBytes::new(unrelated_ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let unrelated = f
+        .prover
+        .fund_claim(f.genesis.context(), &artifacts, &unrelated, vec![], &[], 0)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let votes = writers
+        .iter()
+        .map(|w| vote(w.reserve(&unrelated).unwrap()))
+        .collect::<Vec<_>>();
+    let rc = certificate(&unrelated_ledger, &old, Phase::Reserve, &votes);
+    let votes = writers
+        .iter()
+        .map(|w| vote(w.publish(&unrelated, &rc.encode().unwrap()).unwrap()))
+        .collect::<Vec<_>>();
+    let pc = certificate(&unrelated_ledger, &old, Phase::Publish, &votes);
+    let mut unrelated_entry = vec![];
+    put_bytes(
+        &mut unrelated_entry,
+        &Receipt::encode_selected(&unrelated, &rc, &pc, ReceiptProfile::Nam).unwrap(),
+    )
+    .unwrap();
+    advance(&writers, &[unrelated_entry]);
+    assert!(
+        writers[0]
+            .snapshot()
+            .unwrap()
+            .staking()
+            .unwrap()
+            .check(&held.statement)
+            .is_err()
+    );
+    let after_unrelated = writers[0].status().unwrap().durable_sequence;
+    writers[0].learn_reservation(&held_bytes, &held_rc).unwrap();
+    assert_eq!(
+        writers[0].status().unwrap().durable_sequence,
+        after_unrelated
+    );
     while writers[0].snapshot().unwrap().height() < 241 {
         advance(&writers, &[]);
     }
@@ -1070,6 +1228,21 @@ fn genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets
     let mut acks = vec![];
     for i in [0, 2] {
         acks.push(writers[i].install_financial(&manifest).unwrap());
+        assert!(
+            writers[i]
+                .snapshot()
+                .unwrap()
+                .staking()
+                .unwrap()
+                .check(&held.statement)
+                .is_err()
+        );
+        assert!(
+            writers[i]
+                .artifacts(ArtifactKind::ReservationCertificate, held_id, 8)
+                .unwrap()
+                .contains(&held_rc)
+        );
     }
     // Native history and scheduled removal continue with the final target ACK
     // absent. No financial timeout unlock or synthetic readiness flag exists.
@@ -1084,12 +1257,24 @@ fn genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets
     assert!(incomplete.verify(&old, &current).is_err());
     assert!(writers[0].release_financial(&incomplete).is_err());
     acks.push(writers[3].install_financial(&manifest).unwrap());
+    assert!(
+        writers[3]
+            .artifacts(ArtifactKind::ReservationCertificate, held_id, 8)
+            .unwrap()
+            .contains(&held_rc)
+    );
     // Reopen the actual original database and private continuity journal after
     // installation but before release. The removed participant is then stopped.
     drop(writers.remove(3));
     writers.push(
         DurableWriter::open_nam_with_limits(config(&directory.0, 3), f.ledger(&crypto), limits())
             .unwrap(),
+    );
+    assert!(
+        writers[3]
+            .artifacts(ArtifactKind::ReservationCertificate, held_id, 8)
+            .unwrap()
+            .contains(&held_rc)
     );
     let completion = Completion { manifest, acks };
     completion.verify(&old, &current).unwrap();

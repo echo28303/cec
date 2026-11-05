@@ -14,6 +14,10 @@ use cec_core::{
 pub(crate) enum Event {
     Initialize(Vec<u8>),
     Reserve(Vec<u8>),
+    LearnReservation {
+        payment: Vec<u8>,
+        rc: Vec<u8>,
+    },
     Publish {
         payment: Vec<u8>,
         rc: Vec<u8>,
@@ -78,6 +82,11 @@ impl Event {
             Self::Reserve(v) => {
                 b.push(1);
                 codec::bytes(&mut b, v)?;
+            }
+            Self::LearnReservation { payment, rc } => {
+                b.push(25);
+                codec::bytes(&mut b, payment)?;
+                codec::bytes(&mut b, rc)?;
             }
             Self::Publish { payment, rc } => {
                 b.push(2);
@@ -235,6 +244,10 @@ impl Event {
         let e = match tag {
             0 => Self::Initialize(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             1 => Self::Reserve(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            25 => Self::LearnReservation {
+                payment: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+                rc: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+            },
             2 => Self::Publish {
                 payment: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
                 rc: r.bytes(MAX_RECORD_BYTES)?.to_vec(),

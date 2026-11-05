@@ -54,16 +54,22 @@ impl LocalState {
             return Err(Error::AlreadyCheckpointed);
         }
         self.check_learned(target, true)?;
-        if target
-            .nullifiers
-            .iter()
-            .any(|nf| self.active_conflict(&self.certified_owner, nf, target.tx))
+        if self.authority_certified_conflict(target)
+            || self.authority_sequence_pending(target)
+            || target
+                .nullifiers
+                .iter()
+                .any(|nf| self.active_conflict(&self.certified_owner, nf, target.tx))
         {
             return Err(Error::CertifiedConflict);
         }
         let known = self.facts.contains_key(&target.tx);
         for nf in &target.nullifiers {
             self.certified_owner.insert(*nf, target.tx);
+        }
+        if let Some(claim) = target.authority {
+            self.authority_certified_owner.insert(claim, target.tx);
+            self.authority_pending.insert(claim.asset(), target.tx);
         }
         self.facts.insert(target.tx, target.clone());
         Ok(if known {
@@ -344,6 +350,43 @@ mod tests {
             exclusion: [6; 32],
             slot,
         }
+    }
+    #[test]
+    fn learned_reserve_keeps_authority_exclusion_without_signing_history() {
+        let (context, keys, roster, mut state) = fixture();
+        let mut target = facts(20);
+        target.authority = Some(AuthorityClaim::Entitlement { identity: [77; 32] });
+        let rc = certificate(context, &keys, &roster, Phase::Reserve, target.tx);
+        let before = state.clone();
+        state.learn_reserve(&target, &rc).unwrap();
+        assert_eq!(state.reserve_count, before.reserve_count);
+        assert_eq!(state.obligated_leaves, before.obligated_leaves);
+        assert_eq!(state.signing_authorities, before.signing_authorities);
+        assert_eq!(state.reserved, before.reserved);
+        assert_eq!(state.published, before.published);
+        assert_eq!(
+            state
+                .authority_certified_owner
+                .get(&target.authority.unwrap()),
+            Some(&target.tx)
+        );
+        let learned = state.clone();
+        state.learn_reserve(&target, &rc).unwrap();
+        assert_eq!(state, learned);
+        let mut conflict = target.clone();
+        conflict.tx = [21; 32];
+        conflict.nullifiers = vec![[22; 32]];
+        let other = certificate(context, &keys, &roster, Phase::Reserve, conflict.tx);
+        assert_eq!(
+            state.learn_reserve(&conflict, &other),
+            Err(Error::CertifiedConflict)
+        );
+        assert_eq!(state, learned);
+        assert_eq!(state.reserve(&conflict), Err(Error::CertifiedConflict));
+        let projection = learned.handover_projection().unwrap();
+        assert!(projection.restrictions.iter().any(|r| r.owner == target.tx
+            && r.scope == crate::handover::Scope::Authority(target.authority.unwrap())
+            && r.kind == crate::handover::CERTIFIED));
     }
     #[test]
     fn conditional_slots_are_quorum_safe_and_exact_retry_is_one_intent() {

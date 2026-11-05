@@ -305,7 +305,8 @@ class Journey(base.Journey):
                 need(scope in ('S06 run-02 financial completion capacity correction',
                                'S06 run-02 retained publication receipt completion',
                                'S06 run-02 prepaid completion admission correction',
-                               'S06 run-02 claim reservation API correction'),
+                               'S06 run-02 claim reservation API correction',
+                               'S06 run-02 durable held reservation certificate correction'),
                      'S06_NATIVE_CORRECTION_SCOPE')
                 expected = dict(scope=scope,root=str(root),
                     native_manifest_sha256=sha(directory/'manifest.json'),run_id=manifest['run_id'],
@@ -319,7 +320,8 @@ class Journey(base.Journey):
                     retained_transaction=retained['transaction'])
                 if scope in ('S06 run-02 retained publication receipt completion',
                              'S06 run-02 prepaid completion admission correction',
-                             'S06 run-02 claim reservation API correction'):
+                             'S06 run-02 claim reservation API correction',
+                             'S06 run-02 durable held reservation certificate correction'):
                     witness = root/'retained-publication-witness.json'
                     value = read(witness)
                     need(value.get('schema') == 'cec-dpos-s06-retained-publication-v1'
@@ -329,18 +331,26 @@ class Journey(base.Journey):
                          'S06_RETAINED_PUBLICATION_BINDING')
                     expected['retained_publication_witness_sha256'] = sha(witness)
                 if scope in ('S06 run-02 prepaid completion admission correction',
-                             'S06 run-02 claim reservation API correction'):
+                             'S06 run-02 claim reservation API correction',
+                             'S06 run-02 durable held reservation certificate correction'):
                     witness = root/'prepaid-completion-witness.json'
                     need(witness.is_file() and not witness.is_symlink()
                          and witness.stat().st_mode & 0o777 == 0o600,
                          'S06_PREPAID_COMPLETION_WITNESS_MODE')
                     expected['prepaid_completion_witness_sha256'] = sha(witness)
-                if scope == 'S06 run-02 claim reservation API correction':
+                if scope in ('S06 run-02 claim reservation API correction',
+                             'S06 run-02 durable held reservation certificate correction'):
                     witness = root/'retained-claim-reservation-witness.json'
                     need(witness.is_file() and not witness.is_symlink()
                          and witness.stat().st_mode & 0o777 == 0o600,
                          'S06_CLAIM_RESERVATION_WITNESS_MODE')
                     expected['retained_claim_reservation_witness_sha256'] = sha(witness)
+                if scope == 'S06 run-02 durable held reservation certificate correction':
+                    witness = root/'retained-reservation-certificate-witness.json'
+                    need(witness.is_file() and not witness.is_symlink()
+                         and witness.stat().st_mode & 0o777 == 0o600,
+                         'S06_RESERVATION_CERTIFICATE_WITNESS_MODE')
+                    expected['retained_reservation_certificate_witness_sha256'] = sha(witness)
             else:
                 candidate = root/'results/alice-topup-prove-candidate.json'
                 retained = read(candidate)

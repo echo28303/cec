@@ -240,6 +240,15 @@ async fn control_for_profile(
     // Handover/history traffic deliberately does not call financial readiness.
     let install_action = matches!(&action, Action::Install { .. });
     match action {
+        Action::LearnReservation { payment_b64, reservation_b64 } => {
+            if !node.descriptor.dpos_s06_local() { return Err(Code::WrongProfile); }
+            let payment = cec_api::decode(&payment_b64, node.descriptor.limits().max_transaction_bytes)?;
+            let rc = cec_api::decode(&reservation_b64, node.descriptor.limits().max_frame_bytes)?;
+            let tx = node.payment_id(&payment)?;
+            let writer = node.writer.clone();
+            node.blocking(move || writer.learn_reservation(&payment, &rc).map_err(error::store)).await?;
+            Ok(json!({"tx_id_hex":hex::encode(tx),"reservation_retained":true}))
+        }
         Action::Status {} => node.read(move |node| {
             let status = node.writer.financial_handover_status().map_err(error::store)?;
             let tag = |tag: Option<cec_core::certificate::AuthorityTag>| tag.map(|tag| hex::encode(tag.encode()));

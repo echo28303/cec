@@ -678,7 +678,7 @@ impl State {
             .map(|(_, v)| v.clone())
             .collect()
     }
-    fn require_handover(&self) -> Result<(), StoreError> {
+    pub(super) fn require_handover(&self) -> Result<(), StoreError> {
         if !self.ledger.descriptor().financial_handover_enabled() {
             return Err(StoreError::FastPathDisabled);
         }
@@ -792,6 +792,7 @@ impl State {
                 | Event::ContinuationSigned { .. }
                 | Event::Signed(_)
                 | Event::Delivered(_)
+                | Event::LearnReservation { .. }
                 | Event::Halt { .. }
         );
         if let Some(payment) = checked.and_then(|v| v.payment.as_ref()) {
@@ -1755,6 +1756,46 @@ impl DurableWriter {
                 Event::FinancialInstall(manifest.encode_with_capacity(capacity)?),
                 None,
             )?;
+        }
+        if g.state.ledger.descriptor().dpos_s06_local() {
+            // Append new typed knowledge events instead of changing the bytes
+            // produced by replay of historical FinancialInstall events. An
+            // interrupted install resumes these exact imports before its ACK.
+            for report in &manifest.reports {
+                for raw in &report.dependencies {
+                    let dependency = Dependency::decode(raw)?;
+                    if !matches!(
+                        cec_nam::operation::Candidate::decode(&dependency.payment)
+                            .map_err(|_| StoreError::Integrity)?
+                            .body
+                            .kind,
+                        cec_nam::operation::Kind::Transfer
+                            | cec_nam::operation::Kind::DposClaim { .. }
+                    ) {
+                        continue; // Other controls keep their existing H01 handling.
+                    }
+                    let Some(rc) = dependency.certificates.get(&Phase::Reserve) else {
+                        continue;
+                    };
+                    let roster = certificate_roster(&g.state.ledger, rc)?;
+                    let cert = Certificate::decode(rc, &roster)?;
+                    let tx = g
+                        .state
+                        .ledger
+                        .descriptor()
+                        .payment_id(&dependency.payment)?;
+                    // A contribution's Reserve evidence belongs to its target.
+                    if cert.tx_id() != tx {
+                        continue;
+                    }
+                    let event = Event::LearnReservation {
+                        payment: dependency.payment,
+                        rc: rc.clone(),
+                    };
+                    let validated = Validated::new(&g.state.ledger, &self.crypto, &event)?;
+                    g.retain_reservation(&self.crypto, event, validated)?;
+                }
+            }
         }
         if let Some(ack) = g.state.financial.acks.get(&id) {
             return Ok(ack.clone());

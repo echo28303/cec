@@ -230,7 +230,18 @@ pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Valu
     )
     .await?;
     let rc = cert.encode().map_err(error::core)?;
-    if !claim_only {
+    if claim_only {
+        let local = node.clone();
+        let retained_payment = payment.clone();
+        let retained_rc = rc.clone();
+        node.collector_blocking(move || {
+            local
+                .writer
+                .learn_reservation(&retained_payment, &retained_rc)
+                .map_err(error::store)
+        })
+        .await?;
+    } else {
         // Conditional fee groups retain their original Transfer-only target
         // contract. A claim Reserve leaves the collector's durable votes and
         // candidate intact, without publishing or synthesizing a fee group.

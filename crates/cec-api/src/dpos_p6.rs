@@ -22,6 +22,10 @@ pub enum Action {
     Release {
         sha256_hex: String,
     },
+    LearnReservation {
+        payment_b64: String,
+        reservation_b64: String,
+    },
 }
 impl From<Action> for crate::dpos_p5::Action {
     fn from(value: Action) -> Self {
@@ -44,6 +48,13 @@ impl From<Action> for crate::dpos_p5::Action {
             },
             Action::Install { sha256_hex } => Self::Install { sha256_hex },
             Action::Release { sha256_hex } => Self::Release { sha256_hex },
+            Action::LearnReservation {
+                payment_b64,
+                reservation_b64,
+            } => Self::LearnReservation {
+                payment_b64,
+                reservation_b64,
+            },
         }
     }
 }
@@ -73,5 +84,23 @@ mod tests {
             serde_json::from_str::<crate::Request>(&serde_json::to_string(&request).unwrap())
                 .is_ok()
         );
+    }
+    #[test]
+    fn learned_reservation_control_has_only_exact_public_evidence_fields() {
+        let valid = r#"{"operation":"nam_s10_control","action":{"kind":"learn_reservation","payment_b64":"AA==","reservation_b64":"AA=="}}"#;
+        assert!(serde_json::from_str::<crate::Request>(valid).is_ok());
+        for invalid in [
+            valid.replace(
+                "\"reservation_b64\":\"AA==\"",
+                "\"reservation_b64\":\"AA==\",\"ready\":true",
+            ),
+            valid.replace(",\"reservation_b64\":\"AA==\"", ""),
+            valid.replace(
+                "\"payment_b64\":\"AA==\"",
+                "\"payment_b64\":\"AA==\",\"payment_b64\":\"AA==\"",
+            ),
+        ] {
+            assert!(serde_json::from_str::<crate::Request>(&invalid).is_err());
+        }
     }
 }

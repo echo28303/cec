@@ -95,7 +95,7 @@ def node_selection_subject_code(*, controller_fixture=False, s06_fixture=False):
         names.add("_check_nam_supply_controller")
     if s06_fixture:
         names.update({"_s06_image", "_s06_original_context", "_select_s06_node",
-                      "_s06_capacity_context", "_s06_receipt_context", "_s06_prepaid_context", "_s06_claim_reservation_context", "_select_s06_node_build", "_select_s06_node_artifacts",
+                      "_s06_capacity_context", "_s06_receipt_context", "_s06_prepaid_context", "_s06_claim_reservation_context", "_s06_reservation_certificate_context", "_select_s06_node_build", "_select_s06_node_artifacts",
                       "_check_s06_node", "_prepare_s06_node"})
     methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods} == names
@@ -916,6 +916,51 @@ class S06ClaimReservationTests(S06PrepaidCompletionTests):
         self.select()
         self.run._prepare_s06_node([])
         self.claim_witness.write_bytes(b"changed claim evidence")
+        with self.assertRaisesRegex(self.subject.LabError,"S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
+            self.run.binary("node")
+
+
+class S06ReservationCertificateTests(S06ClaimReservationTests):
+    """Public certificate retention is bound to the same original state."""
+    added_sources = ("crates/cec-store/src/events.rs","crates/cec-store/src/validation.rs",
+                     "crates/cec-api/src/dpos_p5.rs","crates/cec-api/src/dpos_p6.rs",
+                     "crates/cec-core/src/protocol_conditional.rs")
+
+    def setUp(self):
+        super().setUp()
+        for name in self.added_sources:
+            self.write(self.root/name,name.encode())
+            self.build["provenance"]["source_expected"]["C/"+name] = self.subject.digest(self.root/name)
+        self.certificate_witness = self.run_path.parent/"retained-reservation-certificate-witness.json"
+        self.write(self.certificate_witness,b"actual original public RC and exact candidate evidence")
+        self.certificate_witness.chmod(0o600)
+        self.build["provenance"].update(self.run._s06_reservation_certificate_context())
+
+    def test_certificate_witness_and_new_writer_api_sources_are_bound(self):
+        field = "retained_reservation_certificate_witness_sha256"
+        original = self.build["provenance"][field]
+        self.build["provenance"][field] = "f"*64
+        with self.assertRaisesRegex(self.subject.LabError,"S06_NODE_CORRECTION_PROVENANCE"):
+            self.select()
+        self.build["provenance"][field] = original
+        self.certificate_witness.chmod(0o400)
+        with self.assertRaisesRegex(self.subject.LabError,"S06_RESERVATION_CERTIFICATE_WITNESS_MODE"):
+            self.select()
+        self.certificate_witness.chmod(0o600)
+        sources=self.build["provenance"]["source_expected"]
+        for name in self.added_sources:
+            field="C/"+name;original=sources.pop(field)
+            with self.subTest(source=name),self.assertRaisesRegex(self.subject.LabError,"S06_NODE_SOURCE_SCHEMA"):
+                self.select()
+            sources[field]="f"*64
+            with self.subTest(changed=name),self.assertRaisesRegex(self.subject.LabError,"S06_NODE_SOURCE_CHANGED"):
+                self.select()
+            sources[field]=original
+        self.select()
+
+    def test_later_certificate_evidence_mutation_refuses(self):
+        self.select();self.run._prepare_s06_node([])
+        self.certificate_witness.write_bytes(b"changed certificate evidence")
         with self.assertRaisesRegex(self.subject.LabError,"S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
             self.run.binary("node")
 
