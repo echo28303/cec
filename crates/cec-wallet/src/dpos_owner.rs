@@ -58,6 +58,11 @@ pub enum Command {
         fee: u64,
         entitlement: String,
     },
+    /// Audit only the original entitlement and any exact retained Adopt plan.
+    LookupAdopt {
+        fee: u64,
+        entitlement: String,
+    },
     /// Only the requested cutoff is supplied. The verified owner history owns
     /// its financial key, pool, cursor, exact earned units and origin binding.
     Commission {
@@ -187,7 +192,9 @@ impl Command {
             | Self::Realize { claim, .. }
             | Self::Close { claim, .. }
             | Self::Redeem { claim, .. } => identity(claim),
-            Self::Adopt { entitlement, .. } => identity(entitlement),
+            Self::Adopt { entitlement, .. } | Self::LookupAdopt { entitlement, .. } => {
+                identity(entitlement)
+            }
             Self::Commission {
                 pool,
                 through_height,
@@ -240,6 +247,76 @@ fn retained_deposit_for_source(plans: Vec<PlanData>, source: Id) -> Result<Optio
         }
     }
     Ok(selected)
+}
+
+fn retained_adopt_for_entitlement(
+    plans: Vec<PlanData>,
+    entitlement: Id,
+) -> Result<Option<PlanData>> {
+    let mut selected = None;
+    for plan in plans {
+        let statement = plan.public()?;
+        if crate::wallet_store::dpos_owner_store::financial_source(&statement)? == Some(entitlement)
+            && (statement.action != Action::Adopt || selected.replace(plan).is_some())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
+    Ok(selected)
+}
+
+fn adopt_terms_match(
+    statement: &dpos::Statement,
+    actual_fee: u64,
+    fee: u64,
+    entitlement: Id,
+    owner: FieldBytes,
+    metadata: &dpos::Metadata,
+) -> bool {
+    statement.action == Action::Adopt
+        && actual_fee == fee
+        && statement.entitlement == entitlement
+        && statement.genesis_owner == owner
+        && statement.outputs.len() == 1
+        && statement.outputs[0].1 == *metadata
+}
+
+fn check_adopt_lookup_source(
+    entitlement: &cec_nam::genesis_partition::Entitlement,
+    requested: Id,
+    owner: FieldBytes,
+) -> Result<()> {
+    if entitlement.identity != requested || entitlement.owner != owner || entitlement.consumed {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
+fn check_retained_adopt_inclusion(
+    consumed: bool,
+    confirmed: Option<(u64, u32)>,
+    inclusion: Option<(u64, u32)>,
+) -> Result<()> {
+    match (consumed, inclusion) {
+        (false, None) if confirmed.is_none() => Ok(()),
+        (true, Some(at)) if confirmed.is_none_or(|saved| saved == at) => Ok(()),
+        _ => Err(WalletError::RecoveryGuarded),
+    }
+}
+
+/// DATA only, after the selected owner graph and authenticated source audit.
+fn absent_adopt_lookup(
+    fee: u64,
+    entitlement: Id,
+    owner: FieldBytes,
+    binding: Id,
+    nam_context: Id,
+    policy: Id,
+) -> Value {
+    json!({"schema":"cec-dpos-retained-adopt-v1","audited":true,"retained":false,
+        "owner":hex::encode(owner.bytes()),"binding":hex::encode(binding),
+        "profile":hex::encode(dpos::Artifacts::profile()),"nam_context":hex::encode(nam_context),
+        "policy":hex::encode(policy),"entitlement":hex::encode(entitlement),"fee":fee})
 }
 
 /// A response shape only. The caller must first complete dpos_gate's selected
@@ -940,6 +1017,7 @@ impl DposOwnerContext<'_> {
                 principal_atoms,
                 source,
             } => self.lookup_deposit(fee, id(&pool)?, role, principal_atoms, id(&source)?),
+            Command::LookupAdopt { fee, entitlement } => self.lookup_adopt(fee, id(&entitlement)?),
             Command::Sync { height } => {
                 if height < self.view.height() {
                     return Err(WalletError::History);
@@ -974,6 +1052,89 @@ impl DposOwnerContext<'_> {
             action => Ok(serde_json::to_value(self.dpos_prepare(action)?)
                 .map_err(|_| WalletError::Artifact)?),
         }
+    }
+    fn lookup_adopt(&mut self, fee: u64, entitlement: Id) -> Result<Value> {
+        if !self.genesis.ledger().descriptor().dpos_s06_local() {
+            return Err(WalletError::Network);
+        }
+        // dpos_gate has audited the entire selected graph, including every
+        // retained source, funding lock and candidate. Absence is never inferred
+        // from a failed decode or a different plan using the same source.
+        let selected =
+            retained_adopt_for_entitlement(self.wallet.store.dpos_plans()?, entitlement)?;
+        let state = self
+            .view
+            .staking()
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::Network)?;
+        let owner = self.wallet.nam_owner()?;
+        check_adopt_lookup_source(checked(state.entitlement(entitlement))?, entitlement, owner)?;
+        let metadata = checked(state.initial_metadata(entitlement))?;
+        let context = self.view.network_descriptor().nam_context().clone();
+        let Some(plan) = selected else {
+            if self.wallet.store.dpos_source_locked(&entitlement)?
+                || state.source_consumed(entitlement)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(absent_adopt_lookup(
+                fee,
+                entitlement,
+                owner,
+                state.binding(),
+                context.identity(),
+                context.policy,
+            ));
+        };
+        let witness = plan.witness(self.wallet.nam_secret()?)?;
+        let statement = &witness.statement;
+        if statement.binding != state.binding()
+            || statement.profile != dpos::Artifacts::profile()
+            || statement.nam_context != context.identity()
+            || !adopt_terms_match(statement, plan.fee, fee, entitlement, owner, &metadata)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_selected_claim_actions(statement)?;
+        // A historical source may be consumed by this exact retained candidate.
+        // The signed view, retained graph audit and source output/funding checks
+        // distinguish that case from another adoption or unknown consumption.
+        let status = self.wallet.store.dpos_status(&plan.id)?;
+        let inclusion = match status.tx {
+            Some(tx) => self.view.applied(&tx).map_err(|_| WalletError::History)?,
+            None => None,
+        };
+        check_retained_adopt_inclusion(
+            state.source_consumed(entitlement),
+            status.confirmed,
+            inclusion,
+        )?;
+        if inclusion.is_some()
+            && statement
+                .outputs
+                .iter()
+                .any(|(cm, _)| !state.commitments().contains(cm))
+        {
+            return Err(WalletError::History);
+        }
+        for nf in &plan.funding {
+            let spent = self.view.spend(nf).map_err(|_| WalletError::History)?;
+            if spent != inclusion.and(status.tx) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(
+            json!({"plan":hex::encode(plan.id),"action":statement.action as u8,
+            "inputs":statement.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
+            "outputs":statement.outputs.iter().map(|(cm,_)|hex::encode(cm.bytes())).collect::<Vec<_>>(),
+            "fee":plan.fee,"payout_atoms":statement.payout_atoms,
+            "funding_inputs":plan.funding.iter().map(hex::encode).collect::<Vec<_>>(),
+            "owner":hex::encode(owner.bytes()),"binding":hex::encode(state.binding()),
+            "profile":hex::encode(statement.profile),"nam_context":hex::encode(context.identity()),
+            "policy":hex::encode(context.policy),"entitlement":hex::encode(entitlement),
+            "transaction":status.tx.map(hex::encode),"confirmed":status.confirmed,"included":inclusion,
+            "retained":true,"audited":true,"original_advice_available":false}),
+        )
     }
     fn lookup_deposit(
         &mut self,
@@ -2132,6 +2293,206 @@ mod s06_command_tests {
         };
         assert!(absent_deposit_lookup(invalid, owner, [2; 32], [3; 32], [4; 32]).is_err());
     }
+    #[test]
+    fn retained_adopt_matches_exact_terms_and_rejects_source_conflicts() {
+        use cec_nam::dpos::{Class, Exposure, Metadata};
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let entitlement = [6; 32];
+        let units = Units::from_atoms(6).unwrap();
+        let metadata = Metadata {
+            pool: [1; 32],
+            role: cec_nam::genesis_partition::Role::SelfBond,
+            class: Class::Active,
+            units,
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new([2; 32], units)],
+        };
+        let root = FieldBytes::from_field(secret.field());
+        let witness = Witness::adoption(
+            [3; 32],
+            [8; 32],
+            entitlement,
+            secret.field(),
+            metadata.clone(),
+            [9; 32],
+            root,
+        )
+        .unwrap();
+        let statement = &witness.statement;
+        let owner = statement.genesis_owner;
+        let before = statement.encode().unwrap();
+        assert!(adopt_terms_match(
+            statement,
+            7,
+            7,
+            entitlement,
+            owner,
+            &metadata
+        ));
+        assert!(!adopt_terms_match(
+            statement,
+            7,
+            8,
+            entitlement,
+            owner,
+            &metadata
+        ));
+        assert!(!adopt_terms_match(
+            statement, 7, 7, [5; 32], owner, &metadata
+        ));
+        assert!(!adopt_terms_match(
+            statement,
+            7,
+            7,
+            entitlement,
+            root,
+            &metadata
+        ));
+        let mut changed = metadata.clone();
+        changed.pool = [2; 32];
+        assert!(!adopt_terms_match(
+            statement,
+            7,
+            7,
+            entitlement,
+            owner,
+            &changed
+        ));
+        changed = metadata.clone();
+        changed.units = Units::from_atoms(5).unwrap();
+        assert!(!adopt_terms_match(
+            statement,
+            7,
+            7,
+            entitlement,
+            owner,
+            &changed
+        ));
+        let plan = PlanData::from_witness(&witness, root.bytes()).unwrap();
+        let plan_before = serde_json::to_vec(&plan).unwrap();
+        assert!(
+            retained_adopt_for_entitlement(vec![], entitlement)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            retained_adopt_for_entitlement(vec![plan.clone()], [5; 32])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            retained_adopt_for_entitlement(vec![plan.clone()], entitlement)
+                .unwrap()
+                .unwrap()
+                .id,
+            plan.id
+        );
+        assert!(
+            retained_adopt_for_entitlement(vec![plan.clone(), plan.clone()], entitlement).is_err()
+        );
+        let mut malformed = plan.clone();
+        malformed.statement = "invalid".into();
+        assert!(retained_adopt_for_entitlement(vec![malformed], entitlement).is_err());
+        // A different financial action using the same source is never absence.
+        let pending = Metadata {
+            class: Class::PendingEntry,
+            reservation: entitlement,
+            exposures: vec![Exposure::new(entitlement, units)],
+            ..metadata
+        };
+        let deposit = Witness::deposit(
+            [3; 32],
+            [8; 32],
+            entitlement,
+            secret.field(),
+            pending,
+            [9; 32],
+            root,
+        )
+        .unwrap();
+        let conflict = PlanData::from_witness(&deposit, root.bytes()).unwrap();
+        assert!(retained_adopt_for_entitlement(vec![conflict], entitlement).is_err());
+        assert_eq!(statement.encode().unwrap(), before);
+        assert_eq!(serde_json::to_vec(&plan).unwrap(), plan_before);
+    }
+
+    #[test]
+    fn audited_adopt_absence_requires_owned_unconsumed_entitlement() {
+        use cec_nam::genesis_partition::{AllocationKey, Entitlement, Role};
+        let owner = FieldBytes::from_field(crate::nam_spending_secret(&[7; 32]).unwrap().field());
+        let entitlement = Entitlement {
+            identity: [6; 32],
+            allocation: AllocationKey {
+                asset: note::NATIVE,
+                ordinal: 0,
+            },
+            owner,
+            pool: [1; 32],
+            role: Role::SelfBond,
+            amount: 6,
+            consumed: false,
+        };
+        assert!(check_adopt_lookup_source(&entitlement, entitlement.identity, owner).is_ok());
+        assert!(check_adopt_lookup_source(&entitlement, [5; 32], owner).is_err());
+        assert!(
+            check_adopt_lookup_source(
+                &entitlement,
+                entitlement.identity,
+                FieldBytes::from_field(crate::nam_spending_secret(&[8; 32]).unwrap().field()),
+            )
+            .is_err()
+        );
+        let mut consumed = entitlement.clone();
+        consumed.consumed = true;
+        assert!(check_adopt_lookup_source(&consumed, entitlement.identity, owner).is_err());
+        let request = Command::LookupAdopt {
+            fee: 7,
+            entitlement: hex::encode(entitlement.identity),
+        };
+        assert!(request.valid());
+        assert!(matches!(
+            serde_json::from_value::<Command>(serde_json::to_value(&request).unwrap()).unwrap(),
+            Command::LookupAdopt { fee: 7, .. }
+        ));
+        assert!(
+            !Command::LookupAdopt {
+                fee: 7,
+                entitlement: "00".repeat(32)
+            }
+            .valid()
+        );
+        let absent = absent_adopt_lookup(7, entitlement.identity, owner, [2; 32], [3; 32], [4; 32]);
+        assert_eq!(
+            absent,
+            json!({"schema":"cec-dpos-retained-adopt-v1","audited":true,"retained":false,
+            "owner":hex::encode(owner.bytes()),"binding":hex::encode([2;32]),
+            "profile":hex::encode(dpos::Artifacts::profile()),"nam_context":hex::encode([3;32]),
+            "policy":hex::encode([4;32]),"entitlement":hex::encode(entitlement.identity),"fee":7})
+        );
+        for key in ["plan", "outputs", "funding_inputs", "estimate"] {
+            assert!(absent.get(key).is_none());
+        }
+    }
+
+    #[test]
+    fn retained_adopt_consumption_requires_its_own_authenticated_inclusion() {
+        let at = (17, 2);
+        assert!(check_retained_adopt_inclusion(false, None, None).is_ok());
+        assert!(check_retained_adopt_inclusion(true, Some(at), Some(at)).is_ok());
+        // Its included original may still await the ordinary private Confirm.
+        assert!(check_retained_adopt_inclusion(true, None, Some(at)).is_ok());
+        assert!(check_retained_adopt_inclusion(true, None, None).is_err());
+        assert!(check_retained_adopt_inclusion(true, Some(at), None).is_err());
+        assert!(check_retained_adopt_inclusion(true, Some((18, 2)), Some(at)).is_err());
+        assert!(check_retained_adopt_inclusion(false, Some(at), Some(at)).is_err());
+        assert!(check_retained_adopt_inclusion(false, Some(at), None).is_err());
+        assert!(check_retained_adopt_inclusion(false, None, Some(at)).is_err());
+    }
+
     #[test]
     fn preparation_stage_tags_preserve_original_error_mapping() {
         assert!(matches!(

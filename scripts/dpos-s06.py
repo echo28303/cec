@@ -968,6 +968,12 @@ class Journey(base.Journey):
                  and moved['moves'][0]['effective_height'] == move_effective
                  and moved['moves'][0]['destination'] == target_pool,
                  'S06_ORIGINAL_MOVE_EFFECTIVE_BEFORE_OPERATOR_EXIT')
+            # Diagnose advice on the existing protected selection before the
+            # narrowly audited original-refusal continuation can prepare again.
+            if ((root/'requests/alice-adopt-prepare.retained').exists()
+                and not (root/'results/alice-adopt-prepare.json').exists()
+                and not list((root/'results').glob('fee-advice-readonly-*.json'))):
+                self.step('fee-advice-readonly')
             self.settle('alice-adopt',0,dict(op='adopt',fee=fee,entitlement=own['identity']))
             def original_operator_exit():
                 adopted = read(root/'results/alice-adopt-prepare.json')['response']['staking']['outputs'][0]

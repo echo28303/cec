@@ -39,16 +39,23 @@ fn identity(root: &Path) -> Check {
 // Only a definitive original history refusal can appoint this one child. The
 // original request/receipt remain intact, and an attempted child is query-only
 // after reopen, including when its dispatch outcome is unknown.
-fn continue_refused_deposit(
+fn continue_refused_preparation(
     client: &crate::runtime_client::RuntimeClient,
     original: &crate::runtime_client::RetainedCommand,
     link: &Path,
     expected_absence: &Value,
 ) -> Check<crate::runtime_ipc::RuntimeResponse> {
     let operation = ck(
-        client.validate_original_staking_deposit_history_refusal(original),
-        "S06_ORIGINAL_DEPOSIT_HISTORY_REFUSAL",
+        client
+            .validate_original_staking_deposit_history_refusal(original)
+            .or_else(|_| client.validate_original_staking_adopt_history_refusal(original)),
+        "S06_ORIGINAL_PREPARATION_HISTORY_REFUSAL",
     )?;
+    let continuation_schema = match &operation {
+        Staking::Deposit { .. } => "cec-dpos-s06-deposit-history-continuation-v1",
+        Staking::Adopt { .. } => "cec-dpos-s06-adopt-history-continuation-v1",
+        _ => return Err("S06_ORIGINAL_PREPARATION_KIND".into()),
+    };
     let expected_child = TypedRuntimeCommand::Staking { operation };
     let observed = ck(client.query_original(original), "S06_DEPOSIT_LOOKUP")?;
     if matches!(observed.status, ResponseStatus::Observed)
@@ -73,7 +80,7 @@ fn continue_refused_deposit(
             "S06_DEPOSIT_CONTINUATION_LINK",
         )?;
         need(
-            saved["schema"] == "cec-dpos-s06-deposit-history-continuation-v1"
+            saved["schema"] == continuation_schema
                 && saved["original_request_sha256"] == original.request_sha256_hex()
                 && saved["original_receipt_sha256"] == receipt_hash,
             "S06_DEPOSIT_CONTINUATION_ORIGINAL_CHANGED",
@@ -99,7 +106,7 @@ fn continue_refused_deposit(
         save(
             link,
             &json!({
-                "schema":"cec-dpos-s06-deposit-history-continuation-v1",
+                "schema":continuation_schema,
                 "original_request_sha256":original.request_sha256_hex(),
                 "original_receipt_sha256":receipt_hash,
                 "child_local_request_id":child.local_request_id(),
@@ -147,7 +154,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
     use crate::runtime_ipc::{ResponseCode, RuntimeResponse, UnixServer};
     use std::os::unix::fs::DirBuilderExt;
 
-    for already_reserved in [true, false] {
+    for (adopt, already_reserved) in [(false, true), (false, false), (true, true), (true, false)] {
         let directory = std::env::temp_dir().join(format!(
             "cec-s06-child-{}-{}",
             std::process::id(),
@@ -167,12 +174,19 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
             .unwrap();
         let socket = directory.join("ipc");
         let client = RuntimeClient::open(&socket, &state).unwrap();
-        let operation = Staking::Deposit {
-            fee: 1,
-            pool: "11".repeat(32),
-            role: crate::dpos_owner::DepositRole::Delegation,
-            principal_atoms: 20,
-            source: "41".repeat(32),
+        let operation = if adopt {
+            Staking::Adopt {
+                fee: 1,
+                entitlement: "51".repeat(32),
+            }
+        } else {
+            Staking::Deposit {
+                fee: 1,
+                pool: "11".repeat(32),
+                role: crate::dpos_owner::DepositRole::Delegation,
+                principal_atoms: 20,
+                source: "41".repeat(32),
+            }
         };
         let original = client
             .retain(TypedRuntimeCommand::Staking {
@@ -192,8 +206,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
         std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
         let original_receipt = std::fs::read(&receipt_path).unwrap();
         let original_request = std::fs::read(client.request_file(&original).unwrap()).unwrap();
-        let absent =
-            json!({"schema":"cec-dpos-retained-deposit-v1","audited":true,"retained":false});
+        let absent = json!({"schema":if adopt {"cec-dpos-retained-adopt-v1"} else {"cec-dpos-retained-deposit-v1"},"audited":true,"retained":false});
         let plan = json!({"retained":true,"plan":"aa".repeat(32)});
         let responses = if already_reserved {
             vec![Some(plan)]
@@ -214,7 +227,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
                     matches!(
                         &message.command,
                         TypedRuntimeCommand::Staking {
-                            operation: Staking::Deposit { .. }
+                            operation: Staking::Deposit { .. } | Staking::Adopt { .. }
                         }
                     ) == (!already_reserved && index == 1)
                 );
@@ -230,7 +243,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
                     assert!(matches!(
                         &message.command,
                         TypedRuntimeCommand::Staking {
-                            operation: Staking::LookupDeposit { .. }
+                            operation: Staking::LookupDeposit { .. } | Staking::LookupAdopt { .. }
                         }
                     ));
                 }
@@ -250,7 +263,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
             );
         });
         let link = directory.join("one-child.json");
-        let response = continue_refused_deposit(&client, &original, &link, &absent).unwrap();
+        let response = continue_refused_preparation(&client, &original, &link, &absent).unwrap();
         if already_reserved {
             assert_eq!(response.staking.unwrap()["plan"], "aa".repeat(32));
             assert!(!link.exists());
@@ -260,7 +273,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
             drop(client);
             let reopened = RuntimeClient::open(&socket, &state).unwrap();
             let original = reopened.load(original.local_request_id()).unwrap();
-            assert!(continue_refused_deposit(&reopened, &original, &link, &absent).is_err());
+            assert!(continue_refused_preparation(&reopened, &original, &link, &absent).is_err());
             assert_eq!(std::fs::read(&link).unwrap(), child_before);
         }
         actor.join().unwrap();
@@ -284,6 +297,38 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
 }
 
 impl Run {
+    fn s06_fee_advice_readonly(&self, target: u64) -> Check {
+        let deadline = fees::phase_deadline()?;
+        let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
+        need(
+            self.s06_journey()
+                && !self.root.join("operator-offline.json").exists()
+                && !self.root.join("original-owner-offline.json").exists(),
+            "S06_ADVICE_ORIGINAL_OWNER_SCOPE",
+        )?;
+        let mut owner = self.published(0, &self.config(0, target, false)?)?;
+        let selected = owner.view.height();
+        let estimate = ck(
+            crate::fee_estimator::estimate_current(
+                &mut owner.view,
+                &self.genesis,
+                &[],
+                crate::fee_estimator::MAX_AGE_SECONDS,
+                true,
+                Some(deadline),
+            ),
+            "S06_READONLY_FEE_ADVICE",
+        )?;
+        save(
+            &self
+                .root
+                .join("results")
+                .join(format!("fee-advice-readonly-{target}.json")),
+            &json!({"status":"PASS","selected_height":selected,"estimate":estimate,
+                "scope":"read-only fee history, checkpoint corroboration and protected selection; no financial preparation, reservation, proof, submission, restore or FENCE"}),
+        )
+    }
+
     fn s06_command(&self, target: u64) -> Check {
         let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_REQUEST").ok_or("S06_REQUEST")?);
         let request: Request = ck(
@@ -353,14 +398,10 @@ impl Run {
             Staking::Submit { plan } => Some(plan.clone()),
             _ => None,
         };
-        let deposit_absence = if let Staking::Deposit {
-            fee,
-            pool,
-            role,
-            principal_atoms,
-            source,
-        } = &request.operation
-        {
+        let preparation_absence = if matches!(
+            &request.operation,
+            Staking::Deposit { .. } | Staking::Adopt { .. }
+        ) {
             let descriptor = self.genesis.ledger().descriptor();
             let permit = descriptor
                 .local_pndr_authorization()
@@ -375,15 +416,31 @@ impl Run {
                 .iter()
                 .find(|owner| owner.owner_root == owner_root)
                 .ok_or("S06_ORIGINAL_OWNER")?;
-            Some(
-                json!({"schema":"cec-dpos-retained-deposit-v1","audited":true,"retained":false,
+            let mut absent = json!({"audited":true,"retained":false,
                 "owner":hex::encode(owner.owner_key),
                 "binding":hex::encode(self.genesis.ledger().staking().ok_or("S06_STAKING")?.binding()),
                 "profile":hex::encode(cec_nam::dpos::Artifacts::profile()),
                 "nam_context":hex::encode(descriptor.nam_context().identity()),
-                "policy":hex::encode(descriptor.nam_context().policy),
-                "source":source,"pool":pool,"role":role,"principal_atoms":principal_atoms,"fee":fee}),
-            )
+                "policy":hex::encode(descriptor.nam_context().policy)});
+            let fields = match &request.operation {
+                Staking::Deposit {
+                    fee,
+                    pool,
+                    role,
+                    principal_atoms,
+                    source,
+                } => json!({"schema":"cec-dpos-retained-deposit-v1","source":source,"pool":pool,
+                        "role":role,"principal_atoms":principal_atoms,"fee":fee}),
+                Staking::Adopt { fee, entitlement } => {
+                    json!({"schema":"cec-dpos-retained-adopt-v1","entitlement":entitlement,"fee":fee})
+                }
+                _ => return Err("S06_PREPARATION_KIND".into()),
+            };
+            absent
+                .as_object_mut()
+                .ok_or("S06_PREPARATION_BINDING")?
+                .extend(fields.as_object().ok_or("S06_PREPARATION_TERMS")?.clone());
+            Some(absent)
         } else {
             None
         };
@@ -414,6 +471,7 @@ impl Run {
                 let history_refused = original.as_ref().is_some_and(|retained| {
                     client
                         .validate_original_staking_deposit_history_refusal(retained)
+                        .or_else(|_| client.validate_original_staking_adopt_history_refusal(retained))
                         .is_ok_and(|operation| {
                             serde_json::to_value(operation).ok()
                                 == serde_json::to_value(&request.operation).ok()
@@ -423,6 +481,7 @@ impl Run {
                     Staking::Confirm { .. } => true,
                     Staking::Status
                     | Staking::LookupDeposit { .. }
+                    | Staking::LookupAdopt { .. }
                     | Staking::Prove { .. }
                     | Staking::Check { .. }
                     | Staking::Submit { .. }
@@ -565,16 +624,16 @@ impl Run {
                     }
                 }
                 let mut response = if history_refused {
-                    continue_refused_deposit(
+                    continue_refused_preparation(
                         client,
                         &retained,
                         &self
                             .root
                             .join("requests")
                             .join(format!("{}.history-continuation.json", request.label)),
-                        deposit_absence
+                        preparation_absence
                             .as_ref()
-                            .ok_or("S06_DEPOSIT_TERMS_REQUIRED")?,
+                            .ok_or("S06_PREPARATION_TERMS_REQUIRED")?,
                     )?
                 } else if was_retained && original_confirmation {
                     ck(
@@ -612,7 +671,7 @@ impl Run {
                     "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
                 )?;
                 need(
-                    deposit_absence.is_none()
+                    preparation_absence.is_none()
                         || response
                             .staking
                             .as_ref()
@@ -1022,6 +1081,7 @@ fn native_s06_phase() {
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "command" => run.s06_command(height),
+            "fee-advice-readonly" => run.s06_fee_advice_readonly(height),
             "transfer" => run.s06_transfer(height),
             "snapshot" => {
                 let label = std::env::var("CEC_DPOS_S06_LABEL").map_err(|_| "S06_LABEL")?;

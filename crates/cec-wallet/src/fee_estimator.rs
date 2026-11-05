@@ -104,6 +104,41 @@ pub(crate) enum EstimateError {
     Arithmetic,
 }
 
+// Callers pass only fixed tags or payload-free API/estimator error enums.
+fn advice_history(
+    s06: bool,
+    stage: &'static str,
+    error: impl std::fmt::Debug,
+) -> crate::WalletError {
+    if s06 {
+        eprintln!("S06_FEE_ADVICE stage={stage} error={error:?}");
+    }
+    crate::WalletError::History
+}
+
+/// The ten-second window owns checkpoint probes, not the subsequent protected
+/// selection check. That check keeps its existing provider bounds and original
+/// caller deadline; neither allowance is restarted here.
+fn finish_checkpoint_probes<T>(
+    s06: bool,
+    probe_deadline: std::time::Instant,
+    parent: Option<std::time::Instant>,
+    recheck: impl FnOnce() -> crate::Result<T>,
+    mut now: impl FnMut() -> std::time::Instant,
+) -> crate::Result<T> {
+    if now() >= probe_deadline {
+        return Err(advice_history(s06, "probe_deadline", "Deadline"));
+    }
+    let checked = recheck().map_err(|error| {
+        let _ = advice_history(s06, "protected_recheck", "History");
+        error
+    })?;
+    if parent.is_some_and(|end| now() >= end) {
+        return Err(advice_history(s06, "parent_deadline", "Deadline"));
+    }
+    Ok(checked)
+}
+
 fn decimal(value: &str) -> Option<u128> {
     (!value.is_empty()
         && (value == "0" || !value.starts_with('0'))
@@ -466,10 +501,11 @@ pub(crate) fn estimate_current_for_usage(
         return Err(WalletError::Network);
     }
     let context = descriptor.nam_context().identity();
+    let s06 = descriptor.dpos_s06_local();
     let policy = descriptor.resource_policy();
     let observations = view
         .fee_observations(MAX_WINDOW as u8)
-        .map_err(|_| WalletError::History)?;
+        .map_err(|_| advice_history(s06, "fee_history", "History"))?;
     let blocks = observations
         .iter()
         .map(|sample| {
@@ -477,18 +513,19 @@ pub(crate) fn estimate_current_for_usage(
                 || sample.work
                     != policy
                         .work(sample.usage)
-                        .map_err(|_| WalletError::History)?
+                        .map_err(|_| advice_history(s06, "fee_history", "InvalidSample"))?
                 || sample.byte_capacity != policy.max_public_bytes
                 || sample.work_capacity != policy.max_work
             {
-                return Err(WalletError::History);
+                return Err(advice_history(s06, "fee_history", "InvalidSample"));
             }
             Ok(BlockSample {
                 context: sample.context,
                 policy: sample.policy,
                 block: sample.block,
                 height: sample.height,
-                time: u64::try_from(sample.time.seconds).map_err(|_| WalletError::History)?,
+                time: u64::try_from(sample.time.seconds)
+                    .map_err(|_| advice_history(s06, "fee_history", "InvalidSample"))?,
                 usage: sample.usage,
                 rates: sample.rates.iter().map(|r| (r[0], r[1])).collect(),
             })
@@ -502,7 +539,7 @@ pub(crate) fn estimate_current_for_usage(
         .ok_or(WalletError::Limit)?;
     let deadline = parent.map_or(probe_end, |end| end.min(probe_end));
     if deadline <= start {
-        return Err(WalletError::History);
+        return Err(advice_history(s06, "probe_deadline", "Deadline"));
     }
     #[cfg(feature = "pndr-local-network-candidate")]
     if let Some(permit) = genesis.ledger().descriptor().local_pndr_authorization() {
@@ -529,7 +566,7 @@ pub(crate) fn estimate_current_for_usage(
             configured.push(source);
             let matched = if allow_local {
                 if let Some(latest) = observations.last() {
-                    corroborate_checkpoint(address, latest, deadline)?
+                    corroborate_checkpoint(address, latest, deadline, s06)?
                 } else {
                     false
                 }
@@ -543,14 +580,17 @@ pub(crate) fn estimate_current_for_usage(
         }
     }
     let _ = (allow_local, deadline);
-    // Recheck the same protected selection lease after network observation.
-    view.fee_observations(1).map_err(|_| WalletError::History)?;
-    if Instant::now() >= deadline {
-        return Err(WalletError::History);
-    }
+    // Finish the probe horizon before rechecking the same protected selection.
+    finish_checkpoint_probes(
+        s06,
+        deadline,
+        parent,
+        || view.fee_observations(1).map_err(|_| WalletError::History),
+        Instant::now,
+    )?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| WalletError::History)?
+        .map_err(|_| advice_history(s06, "estimate", "Clock"))?
         .as_secs();
     estimate(
         context,
@@ -562,7 +602,7 @@ pub(crate) fn estimate_current_for_usage(
         &configured,
         &sources,
     )
-    .map_err(|_| WalletError::History)
+    .map_err(|error| advice_history(s06, "estimate", error))
 }
 
 /// Same policy/work presentation when an admitted market observation transport
@@ -595,15 +635,15 @@ fn corroborate_checkpoint(
     address: std::net::SocketAddr,
     expected: &cec_abci::incremental::FeeObservation,
     deadline: std::time::Instant,
+    s06: bool,
 ) -> crate::Result<bool> {
-    use crate::WalletError;
     use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant};
     let remaining = deadline
         .checked_duration_since(Instant::now())
-        .ok_or(WalletError::History)?;
+        .ok_or_else(|| advice_history(s06, "probe_deadline", "Deadline"))?;
     if remaining.is_zero() {
-        return Err(WalletError::History);
+        return Err(advice_history(s06, "probe_deadline", "Deadline"));
     }
     // One request per exact configured endpoint. No DNS, redirects, fallback,
     // retry, new quote or renewed deadline is involved in an unavailable read.
@@ -622,10 +662,16 @@ fn corroborate_checkpoint(
             | cec_api::Code::NotReady
             | cec_api::Code::NotFound,
         ) => return Ok(false),
-        Err(_) => return Err(WalletError::History),
+        Err(error) => {
+            return Err(advice_history(
+                s06,
+                "checkpoint",
+                ("CheckpointTransport", error),
+            ));
+        }
     };
     if Instant::now() >= deadline {
-        return Err(WalletError::History);
+        return Err(advice_history(s06, "probe_deadline", "Deadline"));
     }
     let page = match response.result {
         Ok(page) => page,
@@ -635,18 +681,31 @@ fn corroborate_checkpoint(
             | cec_api::Code::NotReady
             | cec_api::Code::NotFound,
         ) => return Ok(false),
-        Err(_) => return Err(WalletError::History),
+        Err(error) => {
+            return Err(advice_history(
+                s06,
+                "checkpoint",
+                ("CheckpointResponse", error),
+            ));
+        }
     };
     if page.checkpoints.len() != 1 {
-        return Err(WalletError::History);
+        return Err(advice_history(s06, "checkpoint", "CheckpointCount"));
     }
     let checkpoint = &page.checkpoints[0];
-    if checkpoint.height != expected.height
-        || checkpoint.replay.engine_block_hash != expected.block
-        || <Id>::from(Sha256::digest(&checkpoint.block)) != expected.block_file_sha256
-        || <Id>::from(Sha256::digest(&checkpoint.commit)) != expected.commit_file_sha256
-    {
-        return Err(WalletError::History);
+    let mismatch = if checkpoint.height != expected.height {
+        Some("CheckpointHeight")
+    } else if checkpoint.replay.engine_block_hash != expected.block {
+        Some("CheckpointBlock")
+    } else if <Id>::from(Sha256::digest(&checkpoint.block)) != expected.block_file_sha256 {
+        Some("CheckpointBlockFile")
+    } else if <Id>::from(Sha256::digest(&checkpoint.commit)) != expected.commit_file_sha256 {
+        Some("CheckpointCommitFile")
+    } else {
+        None
+    };
+    if let Some(error) = mismatch {
+        return Err(advice_history(s06, "checkpoint", error));
     }
     Ok(true)
 }
@@ -654,6 +713,71 @@ fn corroborate_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn probe_horizon_excludes_valid_protection_but_keeps_original_parent() {
+        use crate::WalletError;
+        use std::{
+            cell::Cell,
+            time::{Duration, Instant},
+        };
+        let start = Instant::now();
+        let probe = start + Duration::from_secs(10);
+        let parent = start + Duration::from_secs(60);
+        let before_probe = probe - Duration::from_millis(1);
+        let mut times = [before_probe, parent - Duration::from_millis(1)].into_iter();
+        // A successful protected recheck finishes beyond the probe window but
+        // within the same parent. No timer or provider allowance is renewed.
+        assert_eq!(
+            finish_checkpoint_probes(
+                false,
+                probe,
+                Some(parent),
+                || Ok(7),
+                || times.next().unwrap()
+            )
+            .unwrap(),
+            7
+        );
+        let mut times = [before_probe, parent].into_iter();
+        assert!(matches!(
+            finish_checkpoint_probes(
+                false,
+                probe,
+                Some(parent),
+                || Ok(()),
+                || times.next().unwrap()
+            ),
+            Err(WalletError::History)
+        ));
+        // An expired probe refuses before protection can turn it into success.
+        let rechecked = Cell::new(false);
+        assert!(matches!(
+            finish_checkpoint_probes(
+                false,
+                probe,
+                Some(parent),
+                || {
+                    rechecked.set(true);
+                    Ok(())
+                },
+                || probe
+            ),
+            Err(WalletError::History)
+        ));
+        assert!(!rechecked.get());
+        // A failed protection check cannot be replaced by otherwise valid
+        // timing, either; retain the exact pre-existing error contract.
+        assert!(matches!(
+            finish_checkpoint_probes::<()>(
+                false,
+                probe,
+                Some(parent),
+                || Err(WalletError::Network),
+                || before_probe
+            ),
+            Err(WalletError::Network)
+        ));
+    }
     fn policy() -> ResourcePolicy {
         ResourcePolicy {
             weights: ResourceUsage::from_terms([1; 7]),
@@ -946,8 +1070,12 @@ mod tests {
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",cec_api::checkpoints::MEDIA_TYPE,body.len()).unwrap();
                 stream.write_all(&body).unwrap();
             });
-            let result =
-                corroborate_checkpoint(address, &expected, Instant::now() + Duration::from_secs(3));
+            let result = corroborate_checkpoint(
+                address,
+                &expected,
+                Instant::now() + Duration::from_secs(3),
+                false,
+            );
             server.join().unwrap();
             if altered {
                 assert!(result.is_err());
@@ -956,8 +1084,13 @@ mod tests {
             }
         }
         assert!(
-            corroborate_checkpoint("127.0.0.1:1".parse().unwrap(), &expected, Instant::now())
-                .is_err()
+            corroborate_checkpoint(
+                "127.0.0.1:1".parse().unwrap(),
+                &expected,
+                Instant::now(),
+                false
+            )
+            .is_err()
         );
     }
 }
