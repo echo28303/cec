@@ -736,3 +736,185 @@ fn genuine_funded_entry_inventory_and_archive() {
         "S06-P10 COMPONENT PASS: native note30000 -> funded principal20000 fee3 change9997 -> SelfBond5000 fee1 change4996; exact retained unknown lock; pending/E242 price and fresh history; funded Delegation RequestExit/E482/RealizeExit preserves entry history; guarded Stage/reopen; complete encrypted funded inventory archive. Native execution/seed-kit recovery/payout spending NOT_RUN"
     );
 }
+
+#[test]
+#[ignore = "S06 genuine funded proof and weighted financial certificates through PrepareProposal"]
+fn genuine_s06_funded_entry_prepare_selected_matches_native_accounting() {
+    use cec_core::{
+        certificate::{Certificate, Receipt, ReceiptProfile, Vote},
+        cj,
+        wire::{Phase, put_bytes},
+    };
+    use cec_ledger::{InitializationTrust, Ledger};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let root = crate::tests::scratch();
+    eprintln!("S06_FUNDED_ENTRY_PROPOSAL_COMPONENT {}", root.display());
+    let mut seed = [0; 32];
+    rand_core::OsRng.fill_bytes(&mut seed);
+    let secret = crate::nam_spending_secret(&seed).unwrap();
+    let foreign = crate::nam_spending_secret(&[87; 32]).unwrap();
+    let mut core = Core::new_entry(&root, secret, foreign);
+    let original = core.initial.descriptor();
+    let artifacts = original.nam_artifacts();
+    let genesis_bytes = original.nam_genesis().bytes().to_vec();
+    let financial = (0..4)
+        .map(|i| SigningKey::from_bytes(&[171 + i; 32]))
+        .collect::<Vec<_>>();
+    let mut descriptor: serde_json::Value = serde_json::from_slice(original.bytes()).unwrap();
+    descriptor["schema_version"] = "cec-network-dpos-s06-local-v1".into();
+    descriptor["staking"]["local_profile_hex"] =
+        hex::encode(cec_core::pndr_s28_capacity::DposS06Local::identity()).into();
+    for (member, key) in descriptor["roster"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(&financial)
+    {
+        member["cec_public_key_hex"] = hex::encode(key.verifying_key().to_bytes()).into();
+    }
+    let descriptor = cj::encode(&descriptor).unwrap();
+    let trust = InitializationTrust {
+        genesis: cec_nam::genesis::Trust {
+            artifact: original.nam_genesis().artifact_identity(),
+            proof: artifacts.identity(),
+            policy: original.nam_context().policy,
+        },
+        descriptor: cec_ledger::descriptor_digest(&descriptor),
+    };
+    let crypto = cec_crypto::NativeCrypto::new();
+    core.ledger =
+        Ledger::initialize_nam(&crypto, artifacts, &descriptor, &genesis_bytes, &trust).unwrap();
+    core.initial = core.ledger.clone();
+    assert!(core.ledger.descriptor().dpos_s06_local());
+    let genesis = core.initial.clone();
+    let mut store = fresh(&root.join("proposal-wallet"), &genesis, seed);
+    let note = append_genesis_note(&mut store, &genesis, secret);
+    assert_eq!(note.opening().unwrap().amount, 30_000);
+    let change = Opening::new(NATIVE, 29_994, owner(secret)).unwrap();
+    let (witness, plan, _) = funded_plan(
+        &core,
+        secret,
+        &note,
+        core.own_pool,
+        Role::SelfBond,
+        5,
+        1,
+        &change,
+    );
+    store.dpos_reserve(&plan).unwrap();
+    let candidate = Prover::new(genesis.descriptor().nam_artifacts())
+        .unwrap()
+        .fund_claim(
+            genesis.descriptor().nam_context(),
+            &core.proofs,
+            &witness,
+            store.dpos_funding_witnesses(&plan).unwrap(),
+            std::slice::from_ref(&change),
+            1,
+        )
+        .unwrap();
+    let tx = candidate.identity().unwrap();
+    let candidate_bytes = candidate.encode().unwrap();
+    let roster = core.ledger.cec_roster_at(1).unwrap();
+    let certificate = |phase| {
+        let message = roster.statement(&core.ledger.context(), phase, tx);
+        let votes = financial
+            .iter()
+            .enumerate()
+            .map(|(i, key)| Vote {
+                phase,
+                tx,
+                signer: i as u32,
+                signature: key.sign(&message).to_bytes(),
+            })
+            .collect::<Vec<_>>();
+        Certificate::collect(&core.ledger.context(), &roster, phase, tx, &votes).unwrap()
+    };
+    let reserve = certificate(Phase::Reserve);
+    let publish = certificate(Phase::Publish);
+    let mut entry = vec![];
+    put_bytes(
+        &mut entry,
+        &Receipt::encode_selected(&candidate_bytes, &reserve, &publish, ReceiptProfile::Nam)
+            .unwrap(),
+    )
+    .unwrap();
+    let entries = vec![entry];
+    let (block, native) = core.next_input(1, 0, vec![]);
+    let before = core.ledger.state_hash();
+    let batch = core
+        .ledger
+        .proposal_candidates_with_context(&crypto, block, entries.clone());
+    assert!(batch.iter().next().unwrap().2.is_ok());
+    let selected = batch.prepare_selected(&[0]).unwrap();
+    let strict = core
+        .ledger
+        .prepare_with_context(&crypto, block, &entries)
+        .unwrap();
+    assert_eq!(selected.state_hash(), strict.state_hash());
+    assert_eq!(selected.resource_usage(), strict.resource_usage());
+    assert!(!selected.native_authenticated());
+    assert!(selected.staking().unwrap().encode().is_err());
+    assert!(core.ledger.clone().activate(&selected).is_err());
+    assert_eq!(core.ledger.state_hash(), before);
+    let pending = selected
+        .staking()
+        .unwrap()
+        .entry_record(witness.statement.entitlement)
+        .unwrap();
+    assert_eq!(pending.accepted_height, 1);
+    assert_eq!(pending.pending.units, Units::from_atoms(5).unwrap());
+    assert!(pending.result.is_none());
+    let initial = core
+        .ledger
+        .staking()
+        .unwrap()
+        .diagnostics_for(core.own_pool)
+        .unwrap();
+    let preview = selected
+        .staking()
+        .unwrap()
+        .diagnostics_for(core.own_pool)
+        .unwrap();
+    assert_eq!(preview.operator_units, initial.operator_units);
+    assert_eq!(preview.backing, initial.backing);
+    assert_eq!(preview.unbonded, Units::from_atoms(5).unwrap());
+    // Missing canonical proposal time and mismatched native authority remain closed.
+    let bad_block = cec_ledger::BlockContext::legacy(1);
+    assert!(
+        core.ledger
+            .proposal_candidates_with_context(&crypto, bad_block, entries.clone())
+            .prepare_selected(&[0])
+            .is_err()
+    );
+    let mut bad_native = native.clone();
+    bad_native.current.pop();
+    assert!(
+        core.ledger
+            .prepare_with_native_context(&crypto, block, &entries, &bad_native)
+            .is_err()
+    );
+    let committed = core
+        .ledger
+        .prepare_with_native_context(&crypto, block, &entries, &native)
+        .unwrap();
+    assert!(committed.native_authenticated());
+    let actual = committed.staking().unwrap();
+    let accepted = actual.entry_record(witness.statement.entitlement).unwrap();
+    assert!(accepted.pending == pending.pending);
+    assert_eq!(accepted.accepted_height, pending.accepted_height);
+    assert_eq!(
+        actual.diagnostics_for(core.own_pool).unwrap().unbonded,
+        preview.unbonded
+    );
+    assert_eq!(actual.funded_fee_atoms(), 1);
+    core.ledger.activate(&committed).unwrap();
+    assert_eq!(core.ledger.spends().get(&note.nullifier), Some(&tx));
+    assert_eq!(core.ledger.applied().get(&tx), Some(&(1, 0)));
+    assert_eq!(core.ledger.collected_fees(), 0);
+    assert!(core.ledger.staking().unwrap().encode().is_ok());
+    eprintln!(
+        "S06 funded-entry proposal PASS: genuine SelfBond5+fee1 native funding and weighted Reserve/Publish; selected/strict previews agree, preserve pending ownership, refuse activation/serialization; native-context commit consumes exact funding once and accounts fee1. Block/authority inputs are COMPONENT DATA, not native finality."
+    );
+}

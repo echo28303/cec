@@ -553,8 +553,28 @@ fn native_s06_phase() {
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
                     "S06_LABEL_SCOPE",
                 )?;
-                let first = usize::from(run.root.join("operator-offline.json").exists());
-                for owner in first..3 {
+                let selected = match std::env::var("CEC_DPOS_S06_SNAPSHOT_OWNERS") {
+                    Ok(selected) => selected,
+                    Err(std::env::VarError::NotPresent) => "1".to_owned(),
+                    Err(_) => return Err("S06_SNAPSHOT_OWNERS".into()),
+                };
+                need(selected.len() <= 5, "S06_SNAPSHOT_OWNERS")?;
+                let mut owners = Vec::with_capacity(3);
+                for selected in selected.split(',') {
+                    let owner = match selected {
+                        "0" => 0,
+                        "1" => 1,
+                        "2" => 2,
+                        _ => return Err("S06_SNAPSHOT_OWNERS".into()),
+                    };
+                    need(!owners.contains(&owner), "S06_SNAPSHOT_OWNERS")?;
+                    owners.push(owner);
+                }
+                need(
+                    !owners.contains(&0) || !run.root.join("operator-offline.json").exists(),
+                    "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
+                )?;
+                for owner in owners {
                     run.s06_snapshot(height, &label, owner)?;
                 }
                 Ok(())

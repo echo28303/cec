@@ -560,6 +560,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                         | cec_nam::dpos::Action::RealizeMove
                                         | cec_nam::dpos::Action::RealizeTarget
                                 )
+                                || (self.descriptor.dpos_s06_local()
+                                    && matches!(
+                                        claim.statement().action,
+                                        cec_nam::dpos::Action::Deposit
+                                            | cec_nam::dpos::Action::RealizeEntry
+                                            | cec_nam::dpos::Action::RefundEntry
+                                    ))
                                 || (!self.descriptor.network_admission_allowed()
                                     && self.descriptor.staking_config().is_some_and(|c| {
                                         c.local_profile == crate::staking::reserve_core_profile()

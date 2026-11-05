@@ -77,11 +77,11 @@ def lifecycle_subject_code():
 LIFECYCLE_SUBJECT = lifecycle_subject_code()
 
 
-def node_selection_subject_code(*, controller_fixture=False):
+def node_selection_subject_code(*, controller_fixture=False, s06_fixture=False):
     tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
     names = {"LabError", "require", "digest", "pairs", "private", "s28_node_selection_json",
              "validate_profile_identity", "reference_profile_identity", "profile_artifact_hashes",
-             "profile_file", "require_generated_profile", "read_json", "immutable_file"}
+             "profile_file", "require_generated_profile", "read_json", "immutable_file", "encoded"}
     constants = {"MAX_LOCAL_PLAN", "MAX_PROFILE_FILE", "ACTIVE_PROFILE_NAME", "PROFILE_FILES"}
     body = [node for node in tree.body
             if ((isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
@@ -93,6 +93,9 @@ def node_selection_subject_code(*, controller_fixture=False):
              "require_profile_artifacts", "require_active_profile"}
     if controller_fixture:
         names.add("_check_nam_supply_controller")
+    if s06_fixture:
+        names.update({"_s06_image", "_s06_original_context", "_select_s06_node",
+                      "_check_s06_node", "_prepare_s06_node"})
     methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods} == names
     if controller_fixture:
@@ -105,12 +108,21 @@ def node_selection_subject_code(*, controller_fixture=False):
                  and node.args[0].value == "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source"]
         assert len(roots) == 1
         roots[0].args[0] = ast.Name(id="DPOS_CONTROLLER_TEST_ROOT", ctx=ast.Load())
+    if s06_fixture:
+        check = next(node for node in methods if node.name == "_select_s06_node")
+        roots = [node for node in ast.walk(check) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "Path"
+                 and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+                 and node.args[0].value == "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source"]
+        assert len(roots) == 1
+        roots[0].args[0] = ast.Name(id="DPOS_S06_TEST_ROOT", ctx=ast.Load())
     body.append(ast.ClassDef(name="Run", bases=[], keywords=[], body=methods, decorator_list=[]))
     return compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(DRIVER), "exec")
 
 
 NODE_SELECTION_SUBJECT = node_selection_subject_code()
 CONTROLLER_SUBJECT = node_selection_subject_code(controller_fixture=True)
+S06_NODE_SUBJECT = node_selection_subject_code(s06_fixture=True)
 
 
 class S28NodeSelectionTests(unittest.TestCase):
@@ -552,6 +564,149 @@ class ReviewedControllerBindingTests(unittest.TestCase):
 
 @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                      "Linux pidfd support required")
+class S06NodeCorrectionTests(unittest.TestCase):
+    """Exact retained-context selection using disposable bytes, never native state."""
+    write = S28NodeSelectionTests.write
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cec-lab-s06-correction-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "cec"
+        self.run_path = self.root / ".local/CEC-DPoS/S06-FINISH/v1/run-01/native"
+        (self.run_path / "bin").mkdir(mode=0o700, parents=True)
+        scope = {"__file__": str(self.root / "scripts/cec-lab"), "Path": Path,
+                 "ROOT": self.root, "DPOS_S06_TEST_ROOT": str(self.root), "os": os,
+                 "stat": stat, "re": re, "json": json, "hashlib": hashlib,
+                 "subprocess": subprocess, "time": time}
+        exec(S06_NODE_SUBJECT, scope)
+        self.scope, self.subject = scope, types.SimpleNamespace(**scope)
+        self.run = self.subject.Run()
+        self.run.path = self.run_path
+        self.run._context = self.run.runtime_selection = None
+        self.run._s28_node_selection = self.run._p7_node_selection = None
+        self.run._nam_supply_controller = self.run._s06_node_selection = None
+        self.run._runtime_binaries = {}
+        self.run._dpos_s06 = True
+        self.run.check_process = lambda row: row.get("live", False)
+        self.run.manifest = {"run_id": "disposable-s06", "binaries": {}}
+        for role in ("node", "driver", "generator", "engine", "helper", "engine_guard", "wallet"):
+            path = self.run_path / ("bin/original-" + role)
+            self.write(path, role.encode())
+            self.run.manifest["binaries"][role] = {"file": str(path.relative_to(self.run_path)),
+                "sha256": self.subject.digest(path)}
+        self.run.manifest["driver_sha256"] = self.run.manifest["binaries"]["driver"]["sha256"]
+        for relative in ("manifest.json", "engine-genesis.json", "pndr-local-authorization.json"):
+            self.write(self.run_path / relative, {"retained": relative})
+        self.run.manifest_hash = self.subject.digest(self.run_path / "manifest.json")
+        self.write(self.run_path.parent / "runtime.json", {"retained": "runtime"})
+        self.write(self.run_path.parent / "results/alice-topup-prove-candidate.json",
+                   {"candidate_sha256": "a" * 64, "transaction": "b" * 64})
+        self.sources = {}
+        names = ("scripts/cec-lab", "scripts/cec_artifacts.py", "Cargo.lock",
+                 "crates/cec-node/src/runtime.rs", "crates/cec-abci/src/application.rs",
+                 "crates/cec-ledger/src/state_view.rs", "crates/cec-ledger/src/staking/accountant.rs",
+                 "crates/cec-ledger/src/staking/rewards.rs", "crates/cec-ledger/src/staking/scheduler.rs",
+                 "crates/cec-ledger/src/staking/mod.rs", "crates/cec-ledger/src/staking/codec.rs")
+        for name in names:
+            self.write(self.root / name, DRIVER.read_bytes() if name == "scripts/cec-lab" else name.encode())
+            self.sources["C/" + name] = self.subject.digest(self.root / name)
+        self.store_root = Path(temporary.name) / "store"
+        self.roles = {}
+        for role, raw in (("node", b"disposable corrected node"), ("controller", DRIVER.read_bytes())):
+            pin = hashlib.sha256(raw).hexdigest()
+            path = self.store_root / pin
+            self.write(path, raw)
+            path.chmod(0o500)
+            self.roles[role] = {"sha256": pin, "bytes": len(raw)}
+        self.build = {"schema": "cec-artifact-build-v1", "roles": copy.deepcopy(self.roles),
+            "provenance": {**self.run._s06_original_context(), "source_revision": "c" * 40,
+                "source_dirty": False, "features": ["pndr-local-network-candidate"],
+                "source_expected": self.sources.copy()}}
+        self.select_calls, self.materialized = [], []
+
+        def select(build_id):
+            self.select_calls.append(build_id)
+            for row in self.build["roles"].values():
+                path = self.store_root / row["sha256"]
+                self.assertEqual(path.stat().st_size, row["bytes"])
+                self.assertEqual(self.subject.digest(path), row["sha256"])
+            return build_id, self.build
+
+        def materialize(pin, path, size):
+            self.assertEqual((self.store_root / pin).stat().st_size, size)
+            os.link(self.store_root / pin, path)
+            self.materialized.append(path)
+
+        scope["s28_node_artifact_store"] = lambda root: types.SimpleNamespace(
+            select=select, object=lambda pin: self.store_root / pin, materialize=materialize)
+        self.original_files = {path: path.read_bytes() for path in self.run_path.rglob("*") if path.is_file()}
+
+    def select(self):
+        self.build_id = hashlib.sha256(self.subject.encoded(self.build)).hexdigest()
+        self.run._select_s06_node(self.build_id, self.build)
+
+    def test_one_validated_image_for_all_four_operators_preserves_originals(self):
+        self.select()
+        self.run._prepare_s06_node([])
+        node = self.run.binary("node")
+        rows = []
+        for operator in range(4):
+            self.run._prepare_s06_node(rows)
+            self.assertEqual(self.run.binary("node"), node)
+            self.assertEqual(self.run.binary_sha256("node"), self.roles["node"]["sha256"])
+            rows.append({"live": True, "kind": "node", "operator": str(operator), "executable": node,
+                         "s06_node_build_id": self.build_id, "node_binary_sha256": self.roles["node"]["sha256"],
+                         "native_launcher_sha256": self.roles["controller"]["sha256"]})
+        self.assertEqual(self.select_calls, [self.build_id])
+        self.assertEqual(len(self.materialized), 1)
+        self.assertEqual(self.run.binary("driver"), str(self.run_path / "bin/original-driver"))
+        for path, raw in self.original_files.items():
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_initial_alias_requires_stopped_services_and_mixed_nodes_refuse(self):
+        self.select()
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_CORRECTION_REQUIRES_STOPPED_RUN"):
+            self.run._prepare_s06_node([{"live": True, "kind": "engine"}])
+        self.assertFalse(self.materialized)
+        self.run._prepare_s06_node([])
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_MIXED_RUNNING_IMAGES"):
+            self.run._prepare_s06_node([{"live": True, "kind": "node",
+                                       "executable": self.run.binary("driver")}])
+
+    def test_scope_build_context_and_sources_fail_closed(self):
+        for field, value in (("retained_transaction", "d" * 64), ("source_dirty", True),
+                             ("original_node_sha256", "e" * 64)):
+            old = self.build["provenance"][field]
+            self.build["provenance"][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(self.subject.LabError, "S06_NODE_CORRECTION_PROVENANCE"):
+                self.select()
+            self.build["provenance"][field] = old
+        self.build["roles"]["wallet"] = self.roles["node"]
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_CORRECTION_BUILD"):
+            self.select()
+        del self.build["roles"]["wallet"]
+        self.write(self.root / "crates/cec-ledger/src/state_view.rs", b"changed source")
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_SOURCE_CHANGED"):
+            self.select()
+        self.run.path = self.run_path.parent / "preflight-02/native"
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_CORRECTION_SCOPE"):
+            self.select()
+
+    def test_changed_candidate_and_mutated_object_refuse_without_revalidation(self):
+        self.select()
+        self.run._prepare_s06_node([])
+        candidate = self.run_path.parent / "results/alice-topup-prove-candidate.json"
+        original = candidate.read_bytes()
+        self.write(candidate, {"candidate_sha256": "f" * 64, "transaction": "b" * 64})
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_ORIGINAL_CONTEXT_CHANGED"):
+            self.run.binary("node")
+        self.write(candidate, original)
+        Path(self.run.binary("node")).chmod(0o700)
+        with self.assertRaisesRegex(self.subject.LabError, "S06_NODE_OBJECT_MODE"):
+            self.run._prepare_s06_node([])
+        self.assertEqual(self.select_calls, [self.build_id])
+
+
 class LifecycleTerminationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="cec-lab-terminate-")
@@ -776,6 +931,20 @@ class LifecycleSpawnTests(unittest.TestCase):
 
     def spawn(self, kind="node"):
         return self.run.spawn({"operator_id": "disposable"}, kind, self.rows)
+
+    def test_s06_actual_spawn_record_names_selected_node_and_controller(self):
+        prepared = []
+        self.run._s06_node_selection = {"build_id": "a" * 64, "build": {"roles": {
+            "node": {"sha256": "b" * 64}, "controller": {"sha256": "c" * 64}}}}
+        self.run._prepare_s06_node = lambda rows: prepared.append(list(rows))
+        row = self.spawn()
+        self.assertEqual(prepared, [[]])
+        self.assertEqual(row["executable"], self.argv[0])
+        self.assertEqual(row["s06_node_build_id"], "a" * 64)
+        self.assertEqual(row["node_binary_sha256"], "b" * 64)
+        self.assertEqual(row["native_launcher_sha256"], "c" * 64)
+        self.assertEqual(json.loads((self.run_path / "processes.json").read_bytes())["processes"], [row])
+        self.assertFalse(self.guard_saves)
 
     def test_raised_alarm_immediately_after_popen_captures_and_reaps_handle(self):
         _, handlers = self.raising_handlers()
