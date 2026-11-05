@@ -3848,10 +3848,14 @@ mod tests {
         assert!(s06_imported_fence_shape(&root).unwrap());
         assert!(!p10_imported_guarded_shape(&root).unwrap());
         retain_exact(&fence, &exact).unwrap();
+        assert!(retain_exact(&fence, b"different certificate DATA").is_err());
+        let mut conflicting = exact.clone();
+        *conflicting.last_mut().unwrap() ^= 1;
         assert!(matches!(
-            retain_exact(&fence, b"different certificate DATA"),
+            retain_exact(&fence, &conflicting),
             Err(WalletError::JournalRollback)
         ));
+        assert_eq!(read(&fence, exact.len())?.as_slice(), exact.as_slice());
         // Once the context is retained, only the existing authenticated writer
         // resume can reopen. The new imported DATA classifier does not accept it.
         let mut context = generation.to_be_bytes().to_vec();
