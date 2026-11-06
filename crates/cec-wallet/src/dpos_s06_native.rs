@@ -12,6 +12,137 @@ struct Request {
     operation: Staking,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerSession {
+    schema: String,
+    label: String,
+    owner: usize,
+    prepare_request_sha256: String,
+}
+
+fn session_process_start(pid: u32) -> Check<String> {
+    let stat = ck(
+        std::fs::read_to_string(format!("/proc/{pid}/stat")),
+        "S06_SESSION_PROCESS",
+    )?;
+    stat.rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_owned)
+        .ok_or_else(|| "S06_SESSION_PROCESS".into())
+}
+
+fn session_socket(path: &Path) -> Check<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = ck(std::fs::symlink_metadata(path), "S06_SESSION_SOCKET")?;
+    need(
+        metadata.file_type().is_socket()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o777 == 0o600,
+        "S06_SESSION_SOCKET",
+    )?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn session_live(descriptor: &Value, socket: &Path) -> bool {
+    let Some(pid) = descriptor["owner_pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+    else {
+        return false;
+    };
+    pid > 1
+        && session_process_start(pid).is_ok_and(|start| descriptor["owner_start"] == start)
+        && session_socket(socket).is_ok_and(|(dev, ino)| {
+            descriptor["socket_dev"] == dev && descriptor["socket_ino"] == ino
+        })
+}
+
+fn session_command_kind(session: &OwnerSession, request: &Request, plan: Option<&str>) -> Check {
+    need(request.owner == session.owner, "S06_SESSION_OWNER")?;
+    let allowed = if request.label == format!("{}-prepare", session.label) {
+        request.operation.prepares_plan()
+    } else {
+        let matches_plan = |candidate: &str| Some(candidate) == plan;
+        match &request.operation {
+            Staking::Prove { plan } => {
+                request.label == format!("{}-prove", session.label) && matches_plan(plan)
+            }
+            Staking::Submit { plan } => {
+                request.label == format!("{}-submit", session.label) && matches_plan(plan)
+            }
+            Staking::Confirm { plan } => {
+                request.label == format!("{}-confirmed", session.label) && matches_plan(plan)
+            }
+            _ => false,
+        }
+    };
+    need(allowed, "S06_SESSION_ONE_ORIGINAL_PLAN")
+}
+
+fn session_fresh_name(label: &str, name: &str, requests: bool) -> bool {
+    !name.starts_with(&format!("{label}-"))
+        || requests
+            && (name == format!("{label}-prepare.json") || name == format!("{label}-session.json"))
+}
+
+#[test]
+fn resident_session_admits_only_one_plan_and_fresh_original_namespace() {
+    let session = OwnerSession {
+        schema: "cec-dpos-s06-owner-session-v1".into(),
+        label: "one-close".into(),
+        owner: 1,
+        prepare_request_sha256: "11".repeat(32),
+    };
+    let plan = "22".repeat(32);
+    let mut request = Request {
+        schema: "cec-dpos-s06-command-v1".into(),
+        label: "one-close-prepare".into(),
+        owner: 1,
+        operation: Staking::RealizeEntry {
+            fee: 1,
+            claim: "33".repeat(32),
+        },
+    };
+    assert!(session_command_kind(&session, &request, None).is_ok());
+    for (suffix, operation) in [
+        ("prove", Staking::Prove { plan: plan.clone() }),
+        ("submit", Staking::Submit { plan: plan.clone() }),
+        ("confirmed", Staking::Confirm { plan: plan.clone() }),
+    ] {
+        request.label = format!("one-close-{suffix}");
+        request.operation = operation;
+        assert!(session_command_kind(&session, &request, Some(&plan)).is_ok());
+        assert!(session_command_kind(&session, &request, None).is_err());
+        assert!(session_command_kind(&session, &request, Some(&"44".repeat(32))).is_err());
+        request.owner = 0;
+        assert!(session_command_kind(&session, &request, Some(&plan)).is_err());
+        request.owner = 1;
+    }
+    request.operation = Staking::Status;
+    assert!(session_command_kind(&session, &request, Some(&plan)).is_err());
+    for name in ["one-close-prepare.json", "one-close-session.json"] {
+        assert!(session_fresh_name(&session.label, name, true));
+        assert!(!session_fresh_name(&session.label, name, false));
+    }
+    for name in [
+        "one-close-prepare.retained",
+        "one-close-prove.json",
+        "one-close-submit.json",
+        "one-close-prove-candidate.json",
+        "one-close-unknown.json",
+    ] {
+        assert!(!session_fresh_name(&session.label, name, true));
+        assert!(!session_fresh_name(&session.label, name, false));
+    }
+    assert!(session_fresh_name(
+        &session.label,
+        "unrelated-result.json",
+        false
+    ));
+}
+
 fn s06_ready() -> Check<(Instant, NativeReadyHook)> {
     let phase = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
         .map_err(|_| "S06_ORIGINAL_PARENT")?
@@ -391,6 +522,248 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
 }
 
 impl Run {
+    fn s06_session_input(&self) -> Check<(OwnerSession, Value)> {
+        let path =
+            PathBuf::from(std::env::var_os("CEC_DPOS_S06_SESSION").ok_or("S06_SESSION_INPUT")?);
+        let raw = read(&path, 16384)?;
+        let session: OwnerSession = ck(serde_json::from_slice(&raw), "S06_SESSION_INPUT")?;
+        need(
+            session.schema == "cec-dpos-s06-owner-session-v1"
+                && session.owner == 1
+                && self.restored_bob_selected()
+                && !session.label.is_empty()
+                && session.label.len() <= 64
+                && session
+                    .label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && path
+                    == self
+                        .root
+                        .join("requests")
+                        .join(format!("{}-session.json", session.label)),
+            "S06_SESSION_SCOPE",
+        )?;
+        need(
+            read(&self.root.join("restored/bob/restore-complete"), 64)?
+                == b"CEC-S26-RESTORED-REOPENED\n",
+            "S06_SESSION_RESTORED_REOPENED",
+        )?;
+        hash(&session.prepare_request_sha256)?;
+        let prepare = self
+            .root
+            .join("requests")
+            .join(format!("{}-prepare.json", session.label));
+        let prepare_raw = read(&prepare, 16384)?;
+        need(
+            hex::encode(Sha256::digest(&prepare_raw)) == session.prepare_request_sha256,
+            "S06_SESSION_PREPARE_BYTES",
+        )?;
+        let request: Request = ck(serde_json::from_slice(&prepare_raw), "S06_SESSION_PREPARE")?;
+        session_command_kind(&session, &request, None)?;
+        need(
+            request.schema == "cec-dpos-s06-command-v1",
+            "S06_SESSION_PREPARE",
+        )?;
+        let executable = ck(std::env::current_exe(), "S06_SESSION_EXECUTABLE")?;
+        let identity = json!({"schema":"cec-dpos-s06-owner-session-admission-v1", "root":self.root,
+            "owner":session.owner,"label":session.label,"session_input_sha256":hex::encode(Sha256::digest(&raw)),
+            "runtime_sha256":pin(&self.root.join("runtime.json"))?.sha256_hex,
+            "native_manifest_sha256":pin(&self.native.join("manifest.json"))?.sha256_hex,
+            "executable_sha256":pin(&executable)?.sha256_hex,
+            "original_deadline_monotonic_ns":std::env::var("CEC_NAM_PHASE_DEADLINE_NS").map_err(|_| "S06_SESSION_PARENT")?,
+            "network":hex::encode(self.genesis.ledger().context().network),
+            "config":hex::encode(self.genesis.ledger().context().config),
+            "genesis":hex::encode(self.genesis.ledger().genesis_hash())});
+        Ok((session, identity))
+    }
+
+    fn s06_session_attach(&self) -> Check<(OwnerSession, Value)> {
+        need(
+            std::env::var_os("CEC_NAM_NATIVE_READY_FD").is_none()
+                && std::env::var_os("CEC_NAM_NATIVE_READY_DEADLINE_NS").is_none(),
+            "S06_SESSION_CLIENT_NO_READY_CHANNEL",
+        )?;
+        let (session, identity) = self.s06_session_input()?;
+        let descriptor: Value = ck(
+            serde_json::from_slice(&read(
+                &self
+                    .root
+                    .join("results")
+                    .join(format!("{}-session.json", session.label)),
+                16384,
+            )?),
+            "S06_SESSION_ADMISSION",
+        )?;
+        need(
+            descriptor["identity"] == identity
+                && session_live(&descriptor, &self.root.join("owner-1.sock")),
+            "S06_SESSION_ADMISSION",
+        )?;
+        need(
+            !self
+                .root
+                .join("results")
+                .join(format!("{}-session-finished.json", session.label))
+                .exists(),
+            "S06_SESSION_TERMINAL",
+        )?;
+        Ok((session, descriptor))
+    }
+
+    fn s06_owner_session(&self, target: u64) -> Check {
+        let (session, identity) = self.s06_session_input()?;
+        let ready_path = self
+            .root
+            .join("results")
+            .join(format!("{}-session.json", session.label));
+        let finished = self
+            .root
+            .join("results")
+            .join(format!("{}-session-finished.json", session.label));
+        need(
+            !ready_path.exists() && !finished.exists(),
+            "S06_SESSION_FRESH_OWNER_ONLY",
+        )?;
+        for (directory, requests) in [("requests", true), ("results", false)] {
+            for entry in ck(
+                std::fs::read_dir(self.root.join(directory)),
+                "S06_SESSION_NAMESPACE",
+            )? {
+                let entry = ck(entry, "S06_SESSION_NAMESPACE")?;
+                let name = entry.file_name();
+                let name = name.to_str().ok_or("S06_SESSION_NAMESPACE")?;
+                need(
+                    session_fresh_name(&session.label, name, requests),
+                    "S06_SESSION_FRESH_LABELS_ONLY",
+                )?;
+            }
+        }
+        let (end, ready) = s06_ready()?;
+        let deadline = end.min(fees::phase_deadline()?);
+        let actor_label = format!("s06-{}-session", session.label);
+        need(
+            !self
+                .root
+                .join(format!("{actor_label}-config.json"))
+                .exists()
+                && !self.root.join(format!("{actor_label}-actor.json")).exists(),
+            "S06_SESSION_FRESH_OWNER_ONLY",
+        )?;
+        let result = self.actor_until(session.owner, target, false, &actor_label, Some(deadline), Some(ready), |_, actor| {
+            let socket = self.root.join("owner-1.sock");
+            let (dev, ino) = session_socket(&socket)?;
+            save(&ready_path, &json!({"identity":identity,"owner_pid":std::process::id(),
+                "owner_start":session_process_start(std::process::id())?,"socket_dev":dev,"socket_ino":ino,
+                "actor_report":self.root.join(format!("{actor_label}-actor.json"))}))?;
+            while !actor.is_finished() {
+                need(Instant::now() < deadline, "S06_SESSION_PARENT")?;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        });
+        // actor_until has stopped/joined the only wallet owner before export.
+        let report_path = self.root.join(format!("{actor_label}-actor.json"));
+        let report: Value = ck(
+            serde_json::from_slice(&read(&report_path, 65536)?),
+            "S06_SESSION_REPORT",
+        )?;
+        let healthy = result.is_ok() && report["terminal_error"].is_null();
+        let proved = self
+            .root
+            .join("results")
+            .join(format!("{}-prove.json", session.label));
+        let exported = if healthy && proved.exists() {
+            let prepared: Value = ck(
+                serde_json::from_slice(&read(
+                    &self
+                        .root
+                        .join("results")
+                        .join(format!("{}-prepare.json", session.label)),
+                    65536,
+                )?),
+                "S06_SESSION_PLAN",
+            )?;
+            self.s06_export_candidate(
+                session.owner,
+                target,
+                &format!("{}-prove", session.label),
+                prepared["response"]["staking"]["plan"]
+                    .as_str()
+                    .ok_or("S06_SESSION_PLAN")?,
+                Some(deadline),
+            )?;
+            true
+        } else {
+            false
+        };
+        save(
+            &finished,
+            &json!({"schema":"cec-dpos-s06-owner-session-finished-v1","label":session.label,
+            "owner":session.owner,"actor_report":report_path,"healthy":healthy,"candidate_exported":exported,
+            "operation_complete":healthy && exported && self.root.join("results").join(format!("{}-confirmed.json", session.label)).exists()}),
+        )?;
+        result?;
+        need(healthy, "S06_SESSION_OWNER_FAILED")
+    }
+
+    fn s06_owner_session_stop(&self) -> Check {
+        let (session, _) = self.s06_session_attach()?;
+        let client = ck(
+            RuntimeClient::open(
+                &self.root.join("owner-1.sock"),
+                &self.owner(1).join("owner/client"),
+            ),
+            "S06_SESSION_CLIENT",
+        )?;
+        let retained_path = self
+            .root
+            .join("requests")
+            .join(format!("{}-session-stop.retained", session.label));
+        need(
+            !retained_path.exists(),
+            "S06_SESSION_STOP_ALREADY_ATTEMPTED",
+        )?;
+        let stop = ck(client.stop(), "S06_SESSION_STOP_RETAIN")?;
+        ck(
+            setup::write_new(&retained_path, stop.local_request_id().as_bytes()),
+            "S06_SESSION_STOP_RETAIN",
+        )?;
+        let response = ck(client.deliver_once(&stop), "S06_SESSION_STOP_ONCE")?;
+        need(
+            matches!(response.status, ResponseStatus::Stopped),
+            "S06_SESSION_STOP_UNCERTAIN",
+        )
+    }
+
+    fn s06_export_candidate(
+        &self,
+        owner: usize,
+        target: u64,
+        label: &str,
+        plan: &str,
+        parent: Option<Instant>,
+    ) -> Check {
+        let mut owner = self.published_until(owner, &self.config(owner, target, false)?, parent)?;
+        let row = ck(
+            owner.wallet.store.dpos_candidate(&hash(plan)?),
+            "S06_CANDIDATE_RETAINED",
+        )?
+        .ok_or("S06_CANDIDATE_RETAINED")?;
+        let bytes = ck(
+            cec_api::decode(&row.bytes, cec_nam::operation::MAX_CANDIDATE),
+            "S06_CANDIDATE_BYTES",
+        )?;
+        save(
+            &self
+                .root
+                .join("results")
+                .join(format!("{label}-candidate.json")),
+            &json!({"transaction":hex::encode(row.id),
+            "candidate_b64":cec_api::encode(&bytes),"candidate_sha256":hex::encode(Sha256::digest(&bytes))}),
+        )
+    }
+
     fn s06_fee_advice_readonly(&self, target: u64) -> Check {
         let deadline = fees::phase_deadline()?;
         let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
@@ -449,6 +822,49 @@ impl Run {
             request.owner != 0 || !self.root.join("operator-offline.json").exists(),
             "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
         )?;
+        let session = if std::env::var_os("CEC_DPOS_S06_SESSION").is_some() {
+            let (session, descriptor) = self.s06_session_attach()?;
+            let prepared_path = self
+                .root
+                .join("results")
+                .join(format!("{}-prepare.json", session.label));
+            let prepared: Option<Value> = if prepared_path.exists() {
+                Some(ck(
+                    serde_json::from_slice(&read(&prepared_path, 65536)?),
+                    "S06_SESSION_PLAN",
+                )?)
+            } else {
+                None
+            };
+            let plan = prepared
+                .as_ref()
+                .and_then(|row| row["response"]["staking"]["plan"].as_str());
+            session_command_kind(&session, &request, plan)?;
+            if matches!(
+                &request.operation,
+                Staking::Submit { .. } | Staking::Confirm { .. }
+            ) {
+                need(
+                    self.root
+                        .join("results")
+                        .join(format!("{}-prove.json", session.label))
+                        .exists(),
+                    "S06_SESSION_PROOF_REQUIRED",
+                )?;
+            }
+            if matches!(&request.operation, Staking::Confirm { .. }) {
+                need(
+                    self.root
+                        .join("results")
+                        .join(format!("{}-submit.json", session.label))
+                        .exists(),
+                    "S06_SESSION_SUBMISSION_REQUIRED",
+                )?;
+            }
+            Some(descriptor)
+        } else {
+            None
+        };
         if matches!(&request.operation, Staking::Deposit { .. }) {
             need(
                 self.root.join("recovery-kit-check.json").is_file(),
@@ -472,12 +888,13 @@ impl Run {
             _ => None,
         };
         let phase_deadline = fees::phase_deadline()?;
-        let (deadline, ready) = if matches!(&request.operation, Staking::Submit { .. }) {
-            let (end, ready) = s06_ready()?;
-            (end.min(phase_deadline), Some(ready))
-        } else {
-            (phase_deadline, None)
-        };
+        let (deadline, ready) =
+            if session.is_none() && matches!(&request.operation, Staking::Submit { .. }) {
+                let (end, ready) = s06_ready()?;
+                (end.min(phase_deadline), Some(ready))
+            } else {
+                (phase_deadline, None)
+            };
         let original_confirmation = matches!(&request.operation, Staking::Confirm { .. });
         let preparation_absence = if matches!(
             &request.operation,
@@ -526,246 +943,249 @@ impl Run {
             None
         };
         let prepares_plan = request.operation.prepares_plan();
-        self.actor_until(
-            request.owner,
-            target,
-            false,
-            &self.unused_label(&format!("s06-{}", request.label))?,
-            Some(deadline),
-            ready,
-            |client, actor| {
+        let execute = |client: &RuntimeClient, owner_live: &dyn Fn() -> bool| -> Check {
+            need(
+                owner_live() && Instant::now() < deadline,
+                "S06_RETAINED_COMMAND_PARENT",
+            )?;
+            let was_retained = retained_path.exists();
+            let original = if was_retained {
+                let local =
+                    String::from_utf8(read(&retained_path, 32)?).map_err(|_| "S06_RETAINED_ID")?;
+                Some(ck(client.load(&local), "S06_RETAINED")?)
+            } else {
+                None
+            };
+            let history_refused = original.as_ref().is_some_and(|retained| {
+                client
+                    .validate_original_staking_deposit_history_refusal(retained)
+                    .or_else(|_| client.validate_original_staking_adopt_history_refusal(retained))
+                    .is_ok_and(|operation| {
+                        serde_json::to_value(operation).ok()
+                            == serde_json::to_value(&request.operation).ok()
+                    })
+            });
+            let needs_sync = match &request.operation {
+                Staking::Confirm { .. } => true,
+                Staking::Status
+                | Staking::LookupDeposit { .. }
+                | Staking::LookupAdopt { .. }
+                | Staking::Prove { .. }
+                | Staking::Check { .. }
+                | Staking::Submit { .. }
+                | Staking::Sync { .. } => false,
+                _ => !was_retained || history_refused,
+            };
+            // Fresh preparation and Confirm consume newer native state.
+            // Retained queries/proofs/candidates use their selected verified
+            // view; their existing protection and node-admission checks remain.
+            // Explicit Sync owns its requested target without another Sync.
+            if needs_sync {
+                let mut observed = ck(client.status(), "S06_OWNER_VIEW")?;
+                while matches!(observed.status, ResponseStatus::Unknown) {
+                    need(
+                        owner_live() && Instant::now() < deadline,
+                        "S06_HISTORY_PARENT",
+                    )?;
+                    observed = ck(client.status(), "S06_OWNER_VIEW")?;
+                }
                 need(
-                    !actor.is_finished() && Instant::now() < deadline,
-                    "S06_RETAINED_COMMAND_PARENT",
+                    Instant::now() < deadline
+                        && matches!(observed.status, ResponseStatus::Observed),
+                    "S06_OWNER_VIEW_REQUIRED",
                 )?;
-                let was_retained = retained_path.exists();
-                let original = if was_retained {
-                    let local = String::from_utf8(read(&retained_path, 32)?)
-                        .map_err(|_| "S06_RETAINED_ID")?;
-                    Some(ck(client.load(&local), "S06_RETAINED")?)
-                } else {
-                    None
-                };
-                let history_refused = original.as_ref().is_some_and(|retained| {
-                    client
-                        .validate_original_staking_deposit_history_refusal(retained)
-                        .or_else(|_| {
-                            client.validate_original_staking_adopt_history_refusal(retained)
-                        })
-                        .is_ok_and(|operation| {
-                            serde_json::to_value(operation).ok()
-                                == serde_json::to_value(&request.operation).ok()
-                        })
-                });
-                let needs_sync = match &request.operation {
-                    Staking::Confirm { .. } => true,
-                    Staking::Status
-                    | Staking::LookupDeposit { .. }
-                    | Staking::LookupAdopt { .. }
-                    | Staking::Prove { .. }
-                    | Staking::Check { .. }
-                    | Staking::Submit { .. }
-                    | Staking::Sync { .. } => false,
-                    _ => !was_retained || history_refused,
-                };
-                // Fresh preparation and Confirm consume newer native state.
-                // Retained queries/proofs/candidates use their selected verified
-                // view; their existing protection and node-admission checks remain.
-                // Explicit Sync owns its requested target without another Sync.
-                if needs_sync {
-                    let mut observed = ck(client.status(), "S06_OWNER_VIEW")?;
-                    while matches!(observed.status, ResponseStatus::Unknown) {
+                let verified = observed
+                    .payload
+                    .as_ref()
+                    .ok_or("S06_OWNER_VIEW_REQUIRED")?
+                    .verified_height;
+                if verified < target {
+                    let sync = ck(
+                        client.retain(TypedRuntimeCommand::Staking {
+                            operation: Staking::Sync { height: target },
+                        }),
+                        "S06_SYNC_RETAIN",
+                    )?;
+                    let mut synced = ck(client.deliver_once(&sync), "S06_SYNC_ONCE")?;
+                    while matches!(synced.status, ResponseStatus::Unknown) {
                         need(
-                            !actor.is_finished() && Instant::now() < deadline,
+                            owner_live() && Instant::now() < deadline,
                             "S06_HISTORY_PARENT",
                         )?;
-                        observed = ck(client.status(), "S06_OWNER_VIEW")?;
+                        // Observe this one synchronization; never queue another
+                        // Sync or financial request because a reply was lost.
+                        synced = ck(client.query_original(&sync), "S06_SYNC_QUERY_ORIGINAL")?;
                     }
                     need(
                         Instant::now() < deadline
-                            && matches!(observed.status, ResponseStatus::Observed),
-                        "S06_OWNER_VIEW_REQUIRED",
+                            && matches!(synced.status, ResponseStatus::Observed)
+                            && synced
+                                .staking
+                                .as_ref()
+                                .and_then(|s| s["height"].as_u64())
+                                .is_some_and(|height| height >= target),
+                        "S06_AUTHENTICATED_OWNER_HISTORY_REQUIRED",
                     )?;
-                    let verified = observed
-                        .payload
-                        .as_ref()
-                        .ok_or("S06_OWNER_VIEW_REQUIRED")?
-                        .verified_height;
-                    if verified < target {
-                        let sync = ck(
-                            client.retain(TypedRuntimeCommand::Staking {
-                                operation: Staking::Sync { height: target },
-                            }),
-                            "S06_SYNC_RETAIN",
-                        )?;
-                        let mut synced = ck(client.deliver_once(&sync), "S06_SYNC_ONCE")?;
-                        while matches!(synced.status, ResponseStatus::Unknown) {
-                            need(
-                                !actor.is_finished() && Instant::now() < deadline,
-                                "S06_HISTORY_PARENT",
-                            )?;
-                            // Observe this one synchronization; never queue another
-                            // Sync or financial request because a reply was lost.
-                            synced = ck(client.query_original(&sync), "S06_SYNC_QUERY_ORIGINAL")?;
-                        }
-                        need(
-                            Instant::now() < deadline
-                                && matches!(synced.status, ResponseStatus::Observed)
-                                && synced
-                                    .staking
-                                    .as_ref()
-                                    .and_then(|s| s["height"].as_u64())
-                                    .is_some_and(|height| height >= target),
-                            "S06_AUTHENTICATED_OWNER_HISTORY_REQUIRED",
-                        )?;
-                    }
                 }
-                let retained = if let Some(original) = original {
-                    original
-                } else {
-                    let retained = ck(
-                        client.retain(TypedRuntimeCommand::Staking {
-                            operation: request.operation,
-                        }),
-                        "S06_RETAIN",
-                    )?;
-                    ck(
-                        setup::write_new(&retained_path, retained.local_request_id().as_bytes()),
-                        "S06_RETAIN_ID",
-                    )?;
-                    retained
-                };
-                let mut response = if history_refused {
-                    continue_refused_preparation(
-                        client,
-                        &retained,
-                        &self
-                            .root
-                            .join("requests")
-                            .join(format!("{}.history-continuation.json", request.label)),
-                        preparation_absence
-                            .as_ref()
-                            .ok_or("S06_PREPARATION_TERMS_REQUIRED")?,
-                    )?
-                } else if was_retained && original_confirmation {
+            }
+            let retained = if let Some(original) = original {
+                original
+            } else {
+                let retained = ck(
+                    client.retain(TypedRuntimeCommand::Staking {
+                        operation: request.operation,
+                    }),
+                    "S06_RETAIN",
+                )?;
+                ck(
+                    setup::write_new(&retained_path, retained.local_request_id().as_bytes()),
+                    "S06_RETAIN_ID",
+                )?;
+                retained
+            };
+            let mut response = if history_refused {
+                continue_refused_preparation(
+                    client,
+                    &retained,
+                    &self
+                        .root
+                        .join("requests")
+                        .join(format!("{}.history-continuation.json", request.label)),
+                    preparation_absence
+                        .as_ref()
+                        .ok_or("S06_PREPARATION_TERMS_REQUIRED")?,
+                )?
+            } else if was_retained && original_confirmation {
+                ck(
+                    client.continue_original_staking_confirmation(&retained),
+                    "S06_CONTINUE_ORIGINAL_CONFIRMATION",
+                )?
+            } else if was_retained {
+                ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?
+            } else {
+                ck(client.deliver_once(&retained), "S06_DELIVER_ONCE")?
+            };
+            while matches!(response.status, ResponseStatus::Unknown) {
+                need(
+                    owner_live() && Instant::now() < deadline,
+                    "S06_RETAINED_COMMAND_PARENT",
+                )?;
+                // Queries stay read-only. Only the named original Confirm
+                // continuation can finish idempotent private effects here;
+                // a lost prepare never authorizes another randomized plan.
+                response = if original_confirmation {
                     ck(
                         client.continue_original_staking_confirmation(&retained),
                         "S06_CONTINUE_ORIGINAL_CONFIRMATION",
                     )?
-                } else if was_retained {
-                    ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?
                 } else {
-                    ck(client.deliver_once(&retained), "S06_DELIVER_ONCE")?
+                    ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?
                 };
-                while matches!(response.status, ResponseStatus::Unknown) {
+            }
+            need(Instant::now() < deadline, "S06_RETAINED_COMMAND_PARENT")?;
+            need(
+                !matches!(
+                    response.status,
+                    ResponseStatus::Refused | ResponseStatus::Deferred
+                ),
+                "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
+            )?;
+            need(
+                !prepares_plan
+                    || response
+                        .staking
+                        .as_ref()
+                        .is_some_and(|row| row["plan"].is_string()),
+                "S06_PREPARATION_UNRESOLVED_QUERY_ONLY",
+            )?;
+            if let Some((plan, proving)) = &wait {
+                loop {
                     need(
-                        !actor.is_finished() && Instant::now() < deadline,
-                        "S06_RETAINED_COMMAND_PARENT",
+                        owner_live() && Instant::now() < deadline,
+                        "S06_RETAINED_JOB_PARENT",
                     )?;
-                    // Queries stay read-only. Only the named original Confirm
-                    // continuation can finish idempotent private effects here;
-                    // a lost prepare never authorizes another randomized plan.
-                    response = if original_confirmation {
-                        ck(
-                            client.continue_original_staking_confirmation(&retained),
-                            "S06_CONTINUE_ORIGINAL_CONFIRMATION",
-                        )?
-                    } else {
-                        ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?
+                    let status = ck(
+                        client.retain(TypedRuntimeCommand::Staking {
+                            operation: Staking::Status,
+                        }),
+                        "S06_JOB_STATUS_RETAIN",
+                    )?;
+                    let status = ck(client.deliver_once(&status), "S06_JOB_STATUS")?;
+                    let row = status
+                        .staking
+                        .as_ref()
+                        .and_then(|s| s["plans"].as_array())
+                        .and_then(|rows| {
+                            rows.iter()
+                                .find(|r| r["plan"].as_str() == Some(plan.as_str()))
+                        });
+                    let ready = match row {
+                        Some(row) if *proving => row["tx"].is_string(),
+                        Some(row) => match submission_ready(row, plan) {
+                            Ok(ready) => ready,
+                            Err(error) => {
+                                let stamp = ck(
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH),
+                                    "S06_CAPTURE_CLOCK",
+                                )?
+                                .as_nanos();
+                                save(
+                                    &self
+                                        .root
+                                        .join("results")
+                                        .join(format!("{}-deferred-{stamp}.json", request.label,)),
+                                    &json!({"response":response,"status":status.staking}),
+                                )?;
+                                return Err(error);
+                            }
+                        },
+                        None => false,
                     };
-                }
-                need(Instant::now() < deadline, "S06_RETAINED_COMMAND_PARENT")?;
-                need(
-                    !matches!(
-                        response.status,
-                        ResponseStatus::Refused | ResponseStatus::Deferred
-                    ),
-                    "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
-                )?;
-                need(
-                    !prepares_plan
-                        || response
-                            .staking
-                            .as_ref()
-                            .is_some_and(|row| row["plan"].is_string()),
-                    "S06_PREPARATION_UNRESOLVED_QUERY_ONLY",
-                )?;
-                if let Some((plan, proving)) = &wait {
-                    loop {
-                        need(
-                            !actor.is_finished() && Instant::now() < deadline,
-                            "S06_RETAINED_JOB_PARENT",
+                    if ready {
+                        save(
+                            &output,
+                            &json!({"response":response,"status":status.staking}),
                         )?;
-                        let status = ck(
-                            client.retain(TypedRuntimeCommand::Staking {
-                                operation: Staking::Status,
-                            }),
-                            "S06_JOB_STATUS_RETAIN",
-                        )?;
-                        let status = ck(client.deliver_once(&status), "S06_JOB_STATUS")?;
-                        let row = status
-                            .staking
-                            .as_ref()
-                            .and_then(|s| s["plans"].as_array())
-                            .and_then(|rows| {
-                                rows.iter()
-                                    .find(|r| r["plan"].as_str() == Some(plan.as_str()))
-                            });
-                        let ready = match row {
-                            Some(row) if *proving => row["tx"].is_string(),
-                            Some(row) => match submission_ready(row, plan) {
-                                Ok(ready) => ready,
-                                Err(error) => {
-                                    let stamp = ck(
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH),
-                                        "S06_CAPTURE_CLOCK",
-                                    )?
-                                    .as_nanos();
-                                    save(
-                                        &self.root.join("results").join(format!(
-                                            "{}-deferred-{stamp}.json",
-                                            request.label,
-                                        )),
-                                        &json!({"response":response,"status":status.staking}),
-                                    )?;
-                                    return Err(error);
-                                }
-                            },
-                            None => false,
-                        };
-                        if ready {
-                            save(
-                                &output,
-                                &json!({"response":response,"status":status.staking}),
-                            )?;
-                            return Ok(());
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
+                        return Ok(());
                     }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                save(&output, &json!({"response":response}))
-            },
-        )?;
-        if let Some((plan, true)) = wait {
-            let mut owner =
-                self.published(request.owner, &self.config(request.owner, target, false)?)?;
-            let row = ck(
-                owner.wallet.store.dpos_candidate(&hash(&plan)?),
-                "S06_CANDIDATE_RETAINED",
-            )?
-            .ok_or("S06_CANDIDATE_RETAINED")?;
-            let bytes = ck(
-                cec_api::decode(&row.bytes, cec_nam::operation::MAX_CANDIDATE),
-                "S06_CANDIDATE_BYTES",
+            }
+            save(&output, &json!({"response":response}))
+        };
+        if let Some(descriptor) = &session {
+            let client = ck(
+                RuntimeClient::open(
+                    &self.root.join(format!("owner-{}.sock", request.owner)),
+                    &self.owner(request.owner).join("owner/client"),
+                ),
+                "S06_SESSION_CLIENT",
             )?;
-            save(
-                &self
-                    .root
-                    .join("results")
-                    .join(format!("{}-candidate.json", request.label)),
-                &json!({"transaction":hex::encode(row.id),"candidate_b64":cec_api::encode(&bytes),"candidate_sha256":hex::encode(Sha256::digest(&bytes))}),
+            execute(&client, &|| {
+                session_live(descriptor, &self.root.join("owner-1.sock"))
+            })?;
+        } else {
+            self.actor_until(
+                request.owner,
+                target,
+                false,
+                &self.unused_label(&format!("s06-{}", request.label))?,
+                Some(deadline),
+                ready,
+                |client, actor| execute(client, &|| !actor.is_finished()),
             )?;
+        }
+        if session.is_none() {
+            if let Some((plan, true)) = wait {
+                self.s06_export_candidate(
+                    request.owner,
+                    target,
+                    &request.label,
+                    &plan,
+                    Some(deadline),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1209,6 +1629,14 @@ fn native_s06_phase() {
         )?;
         let _selected = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", &root);
         let phase = std::env::var("CEC_DPOS_S06_PHASE").map_err(|_| "S06_PHASE")?;
+        need(
+            std::env::var_os("CEC_DPOS_S06_SESSION").is_none()
+                || matches!(
+                    phase.as_str(),
+                    "owner-session" | "owner-session-stop" | "command"
+                ),
+            "S06_SESSION_PHASE",
+        )?;
         if phase == "identity" {
             return identity(&root);
         }
@@ -1226,6 +1654,8 @@ fn native_s06_phase() {
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "command" => run.s06_command(height),
+            "owner-session" => run.s06_owner_session(height),
+            "owner-session-stop" => run.s06_owner_session_stop(),
             "fee-advice-readonly" => run.s06_fee_advice_readonly(height),
             "transfer" => run.s06_transfer(height, false),
             "transfer-prepare" => run.s06_transfer(height, true),

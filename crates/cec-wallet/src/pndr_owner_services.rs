@@ -1817,9 +1817,8 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        authority
-            .check_current(selected)
-            .map_err(|_| WalletError::RecoveryGuarded)?;
+        // verified_current_head already challenged both providers at this head.
+        // Keep the fresh check below after the potentially long reserve audit.
         let reserve = wallet
             .store
             .prepare_export()?
