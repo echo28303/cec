@@ -1,9 +1,108 @@
-# Selected-output disclosure — CEC-VIEW S01–S06
+# Selected-output disclosure — CEC-VIEW S01–S08
 
 `cec-disclosure` distinguishes candidate association, authenticated receipt,
 owner-secret knowledge and optional nullifier-bound spent status through an
 authenticated cut. All use the unchanged S01 record; S04 adds a separate proof
 attachment. Each stronger claim requires its own checks below.
+
+## Current usage and handoff
+
+Supported origins are original ordinary Transfer outputs, selected as an outgoing
+workflow output or an authenticated incoming transaction output. CEC and admitted
+tokens use full 32-byte asset IDs and integer atomic quantities. No other origin,
+automatic future-note scan or whole-wallet enumeration is supported.
+
+| Operation / mode | Verified claim |
+| --- | --- |
+| `verify` without an attachment | Monetary-checked receipt through F |
+| `verify` with `--control-mode control-only` | Receipt plus owner-secret knowledge at proof generation |
+| `verify` with `--control-mode nullifier` | Knowledge plus selected-note spent status through F |
+| `verify-snapshot` / `verify-grant` | The selected rows and sums in required `receipt-only`, `control-only` or `nullifier` mode |
+
+The owner must already have authenticated history through signed successor R=F+1.
+Preview the exact selection, approve its displayed fields, then export to a new
+absolute file in an existing canonical owned mode0700 directory:
+
+```sh
+cec-wallet disclosure-preview --socket /private/owner.sock \
+  --source incoming --id TX_HEX32 --output-index 0
+cec-wallet disclosure-export --socket /private/owner.sock \
+  --source incoming --id TX_HEX32 --output-index 0 \
+  --preview-digest APPROVED_PREVIEW_HEX32 --out /private/exports/NEW.cecvsp
+cec-disclosure verify --disclosure /private/received/NEW.cecvsp \
+  --profile /independent/public-profile --native-helper /immutable/observer \
+  --genesis /public/engine-genesis.json --genesis-sha256 EXPECTED_ENGINE_SHA256 \
+  --config-hash EXPECTED_CONFIG --blocks /public/exact-prefix --height R \
+  --local-authorization /public/path-bound-permit.json
+```
+
+For a fixed inventory use `snapshot-preview`, approve its **consent digest** for
+generation, and independently convey its distinct manifest digest **M** to the
+auditor. The auditor independently requires the mode and, for proof modes, supplies
+the challenge. Receipt-only forbids a challenge. For example:
+
+```sh
+cec-wallet snapshot-preview --socket /private/owner.sock \
+  --selectors incoming:TX_HEX32:0:false,incoming:TX_HEX32:1:false \
+  --assets CEC_HEX32,TOKEN_HEX32 --creation-start L --creation-end U \
+  --cut F --mode nullifier --challenge AUDITOR_HEX32 --coverage selected-records
+cec-wallet snapshot-generate-encrypted --socket /private/owner.sock \
+  --selectors incoming:TX_HEX32:0:false,incoming:TX_HEX32:1:false \
+  --assets CEC_HEX32,TOKEN_HEX32 --creation-start L --creation-end U \
+  --cut F --mode nullifier --challenge AUDITOR_HEX32 --coverage selected-records \
+  --preview-digest APPROVED_CONSENT_HEX32 --out /private/exports/NEW.cecvag \
+  --audit-key-out /separate/private/keys/NEW.key
+cec-disclosure verify-grant --grant /private/received/NEW.cecvag \
+  --audit-key-file /separate/private/keys/NEW.key --expected-manifest APPROVED_M \
+  --mode nullifier --challenge AUDITOR_HEX32 \
+  --profile /independent/public-profile --native-helper /immutable/observer \
+  --genesis /public/engine-genesis.json --genesis-sha256 EXPECTED_ENGINE_SHA256 \
+  --config-hash EXPECTED_CONFIG --blocks /public/exact-prefix --height R \
+  --local-authorization /public/path-bound-permit.json
+```
+
+Both export parents must be owned mode0700, separate and non-nested; outputs are
+new mode0600 files. Transfer the ciphertext/public material and audit key through
+separately controlled channels. The verifier needs only selected evidence, its
+audit key and independently chosen public initialization/helper/history trust.
+An artifact cannot appoint its own trust or expected M. `snapshot-generate` and
+`verify-snapshot --snapshot FILE` provide the plaintext alternative; protect those
+files and all viewer reports as sensitive data. Use each command's `--help` for
+its complete flags; the contract sections below define attachment and file bounds.
+
+Coverage is always verified only as **SelectedRecords**. Knowledge is at original
+proof generation and spent status only through F. Selected totals are neither
+complete holdings nor available balance, net flow or spendability. No identity,
+lawful provenance or exclusivity is certified. Copied keys/plaintext cannot expire
+or be revoked, nullifiers can remain linkable, and wallet recovery cannot recreate
+a lost independent audit key. Encryption adds no sender authentication.
+
+S07 generated the genuine protected two-payment evidence. S08 integrates source
+DPoS `2a4ec8794e0174b871fe9acb0cb09a684cf6ab15` and support
+`62236b07a25a58c4064b132a4a34ff2d0a66f8a7` into the viewing feature branches.
+Its [handoff report](https://github.com/echo28303/cec-support/blob/codex/viewing-keys/reports/CEC-VIEW/S08/SUMMARY.md)
+identifies the exact candidate, affected regressions and fresh current-verifier
+checks of retained S07 receipts/grants. This is an adoption candidate; canonical
+adoption and activation require separate coordination. Wider pinned DPoS P12
+remains IN_PROGRESS, including recovered-result realization, exact recovered-payout
+spending, final replay/accounting and P13.
+
+For the S08 recheck, build/identify the committed candidate first, then run:
+
+```sh
+python3 -B scripts/view-s08-recheck.py --verifier ABS_FINAL_VERIFIER \
+  --build-record ABS_CURRENT_BUILD_JSON --baseline ABS_S08_PACKET_BASELINE_JSON
+```
+
+The build record binds `source_head`, `source_tree`, `verifier_sha256` and
+`root_lock_sha256` to the final successful build; retain the compiler artifact
+record and command with it. The helper reads original S07 inputs in place, invokes
+the standalone verifier with a cleared environment and writes exclusively to new
+private `.local/view-s08/recheck-01`. It reuses only pure S07 validation helpers.
+It never calls the old mutating S07 runner, rewrites its pins, exports new grants
+or opens owner state. Occupied output refuses; preserve it for diagnosis. This
+supplied-input boundary is not an OS sandbox. The original exporting binaries
+and current verifier retain separate provenance.
 
 ## Current record
 

@@ -606,7 +606,10 @@ For CEC-VIEW development, launch Codex from the configured
 `privacy_coin/cec_subagents/viewing-keys/cec` and sibling `cec-support`
 worktrees. New chain tests select the maintained fast profile with **5 blocks
 per epoch**. Publish only the selected slice's source/support feature commits;
-S04 requires separate selection.
+canonical adoption and activation require separate selection. The
+[current disclosure entry point](../../docs/disclosure/CONTRACT.md#current-usage-and-handoff)
+consolidates supported receipt/control/snapshot modes, independent expectations,
+private audit-key transfer and the S08 candidate boundary.
 
 ## Explicit one-note owner-control disclosure (CEC-VIEW S04)
 
@@ -776,4 +779,8 @@ for complete standalone syntax, all three modes and lifecycle limits. The narrow
 uses the actual snapshot CLI at two authenticated cuts of the same incoming rows,
 before and after a genuine spend. It preserves separate approved M and preview
 consent, frozen R=F+1 owner targets, fresh export keys and per-action financial
-nonmutation. It does not select S08 or expand the production disclosure API.
+nonmutation. S08 merges the explicitly pinned DPoS safeguards and freshly verifies
+those retained receipts/grants with the final candidate in a separate private
+output scope. Original generation remains S07 evidence. See the current entry
+point for the recheck command and pinned handoff location; neither S08 nor the
+original journey completes wider DPoS qualification or authorizes canonical adoption.
