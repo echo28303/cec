@@ -196,6 +196,7 @@ struct AssignedNote {
     amount: Cell,
     owner: Cell,
     cm: Cell,
+    rho: Cell,
 }
 impl Payment {
     fn value(&self, v: Fp) -> Value<Fp> {
@@ -241,7 +242,7 @@ impl Payment {
                 a1.clone(),
                 amount.clone(),
                 own.clone(),
-                rho,
+                rho.clone(),
             ],
         )?;
         Ok(AssignedNote {
@@ -250,6 +251,7 @@ impl Payment {
             amount,
             owner: own,
             cm,
+            rho,
         })
     }
     fn expose_effect(
@@ -323,10 +325,58 @@ impl Circuit<Fp> for Payment {
             poseidon,
         }
     }
-    fn synthesize(&self, c: Config, mut l: impl Layouter<Fp>) -> Result<(), Error> {
+    fn synthesize(&self, c: Config, l: impl Layouter<Fp>) -> Result<(), Error> {
+        self.synthesize_component(c, l, None)
+    }
+}
+impl Payment {
+    pub(crate) fn synthesize_component(
+        &self,
+        c: Config,
+        mut l: impl Layouter<Fp>,
+        swap: Option<&crate::swap::CircuitWitness>,
+    ) -> Result<(), Error> {
         let zero = c.constant(&mut l, Fp::ZERO)?;
         let one = c.constant(&mut l, Fp::ONE)?;
         let minus = c.constant(&mut l, -Fp::ONE)?;
+        // Fixed circuit variants share this exact monetary relation. The ordinary
+        // variant never synthesizes protected-note handling; its VK cannot grant it.
+        let protected = if let Some(s) = swap {
+            let fields = s.intent.fields();
+            let mut cells = Vec::new();
+            for (i, field) in fields.into_iter().enumerate() {
+                let cell = c.load(&mut l, self.value(field))?;
+                if !matches!(i, 9 | 10) {
+                    c.range(
+                        &mut l,
+                        &cell,
+                        if matches!(i, 8 | 13 | 14 | 15 | 16) {
+                            64
+                        } else {
+                            128
+                        },
+                    )?;
+                }
+                cells.push(cell);
+            }
+            let tag = c.constant(&mut l, Fp::from(crate::swap::INTENT_TAG))?;
+            let mut message = vec![tag];
+            message.extend(cells.iter().cloned());
+            let intent = c.hash::<22>(&mut l, message.try_into().map_err(|_| Error::Synthesis)?)?;
+            l.constrain_instance(intent.cell(), c.instance, 20)?;
+            let rho = c.load(&mut l, self.value(s.rho))?;
+            let tag = c.constant(&mut l, Fp::from(crate::swap::ESCROW_TAG))?;
+            let cm = c.hash(&mut l, [tag, intent, rho.clone()])?;
+            l.constrain_instance(cm.cell(), c.instance, 21)?;
+            let tag = c.constant(&mut l, Fp::from(crate::swap::CONSUME_TAG))?;
+            let nf = c.hash(&mut l, [tag, cm.clone()])?;
+            l.constrain_instance(nf.cell(), c.instance, 22)?;
+            let branch = c.constant(&mut l, Fp::from(s.branch as u64))?;
+            l.constrain_instance(branch.cell(), c.instance, 23)?;
+            Some((cells, rho, cm, nf))
+        } else {
+            None
+        };
         let root = c.load(&mut l, self.value(self.root))?;
         l.constrain_instance(root.cell(), c.instance, 0)?;
         let fee = c.load(&mut l, self.value(self.fee))?;
@@ -400,22 +450,39 @@ impl Circuit<Fp> for Payment {
         let mut output_effects = vec![];
         let mut notes = vec![];
         for (i, spend) in self.inputs.iter().enumerate() {
-            let n = self.note(&c, &mut l, &spend.note, &zero, &one, &minus)?;
+            let mut n = self.note(&c, &mut l, &spend.note, &zero, &one, &minus)?;
+            let protected_input =
+                swap.is_some_and(|s| s.branch != crate::swap::Branch::Funding) && i == 0;
+            if protected_input {
+                let (fields, rho, cm, _) = protected.as_ref().ok_or(Error::Synthesis)?;
+                c.equal(&mut l, &n.active, &one)?;
+                c.equal(&mut l, &n.asset[0], &fields[6])?;
+                c.equal(&mut l, &n.asset[1], &fields[7])?;
+                c.equal(&mut l, &n.amount, &fields[8])?;
+                c.equal(&mut l, &n.owner, &zero)?;
+                c.equal(&mut l, &n.rho, rho)?;
+                n.cm = cm.clone();
+            }
             let secret = c.load(&mut l, self.value(spend.secret))?;
-            let inv = c.load(
-                &mut l,
-                secret.value().map(|s| s.invert().unwrap_or(Fp::ZERO)),
-            )?;
-            let valid_secret = c.mac(&mut l, &secret, &inv, &zero)?;
-            let required = c.mac(&mut l, &valid_secret, &n.active, &zero)?;
-            c.equal(&mut l, &required, &n.active)?;
-            let tag = c.constant(&mut l, Fp::from(OWNER_TAG))?;
-            let own = c.hash(&mut l, [tag, secret.clone()])?;
-            let diff = c.mac(&mut l, &own, &minus, &n.owner)?;
-            let authorized = c.mac(&mut l, &diff, &n.active, &zero)?;
-            c.equal(&mut l, &authorized, &zero)?;
-            let tag = c.constant(&mut l, Fp::from(NF_TAG))?;
-            let nf = c.hash(&mut l, [tag, secret, n.cm.clone()])?;
+            let nf = if protected_input {
+                c.equal(&mut l, &secret, &zero)?;
+                protected.as_ref().ok_or(Error::Synthesis)?.3.clone()
+            } else {
+                let inv = c.load(
+                    &mut l,
+                    secret.value().map(|s| s.invert().unwrap_or(Fp::ZERO)),
+                )?;
+                let valid_secret = c.mac(&mut l, &secret, &inv, &zero)?;
+                let required = c.mac(&mut l, &valid_secret, &n.active, &zero)?;
+                c.equal(&mut l, &required, &n.active)?;
+                let tag = c.constant(&mut l, Fp::from(OWNER_TAG))?;
+                let own = c.hash(&mut l, [tag, secret.clone()])?;
+                let diff = c.mac(&mut l, &own, &minus, &n.owner)?;
+                let authorized = c.mac(&mut l, &diff, &n.active, &zero)?;
+                c.equal(&mut l, &authorized, &zero)?;
+                let tag = c.constant(&mut l, Fp::from(NF_TAG))?;
+                c.hash(&mut l, [tag, secret, n.cm.clone()])?
+            };
             self.expose_effect(&c, &mut l, &nf, &n.active, &zero, 2 + i)?;
             input_effects.push(c.mac(&mut l, &nf, &n.active, &zero)?);
             for limb in &n.asset {
@@ -447,7 +514,17 @@ impl Circuit<Fp> for Payment {
             notes.push(n);
         }
         for (i, note) in self.outputs.iter().enumerate() {
-            let n = self.note(&c, &mut l, note, &zero, &one, &minus)?;
+            let mut n = self.note(&c, &mut l, note, &zero, &one, &minus)?;
+            if swap.is_some_and(|s| s.branch == crate::swap::Branch::Funding) && i == 0 {
+                let (fields, rho, cm, _) = protected.as_ref().ok_or(Error::Synthesis)?;
+                c.equal(&mut l, &n.active, &one)?;
+                c.equal(&mut l, &n.asset[0], &fields[6])?;
+                c.equal(&mut l, &n.asset[1], &fields[7])?;
+                c.equal(&mut l, &n.amount, &fields[8])?;
+                c.equal(&mut l, &n.owner, &zero)?;
+                c.equal(&mut l, &n.rho, rho)?;
+                n.cm = cm.clone();
+            }
             self.expose_effect(&c, &mut l, &n.cm, &n.active, &zero, 2 + INPUTS + i)?;
             output_effects.push(c.mac(&mut l, &n.cm, &n.active, &zero)?);
             if i == 0 {
@@ -477,11 +554,69 @@ impl Circuit<Fp> for Payment {
         }
         // Canonical compressed lists map to an active prefix, never holes. The
         // same active cells govern ownership, membership, accounting and effects.
-        for group in [&notes[..INPUTS], &notes[INPUTS..]] {
+        let funding = swap.is_some_and(|s| s.branch == crate::swap::Branch::Funding);
+        // Funding reserves output 1 for optional principal change, independently
+        // of the CEC fee-change prefix beginning at output 2.
+        for group in [
+            &notes[..INPUTS],
+            if funding {
+                &notes[INPUTS + 2..]
+            } else {
+                &notes[INPUTS..]
+            },
+        ] {
             for pair in group.windows(2) {
                 let off = c.mac(&mut l, &pair[0].active, &minus, &one)?;
                 let hole = c.mac(&mut l, &off, &pair[1].active, &zero)?;
                 c.equal(&mut l, &hole, &zero)?;
+            }
+        }
+        if let Some(s) = swap {
+            // Component modes cannot appoint mint, burn, or conditional fee paths.
+            for mode in [&contribution, &mint, &burn] {
+                c.equal(&mut l, mode, &zero)?;
+            }
+            let (fields, _, _, _) = protected.as_ref().ok_or(Error::Synthesis)?;
+            let principal = &fields[8];
+            let first = &notes[0];
+            let payout = &notes[INPUTS];
+            if s.branch == crate::swap::Branch::Funding {
+                for i in 0..2 {
+                    c.equal(&mut l, &first.asset[i], &fields[6 + i])?;
+                }
+                let change = &notes[INPUTS + 1];
+                for i in 0..2 {
+                    let diff = c.mac(&mut l, &fields[6 + i], &minus, &change.asset[i])?;
+                    let violation = c.mac(&mut l, &diff, &change.active, &zero)?;
+                    c.equal(&mut l, &violation, &zero)?;
+                }
+                let exact = c.mac(&mut l, &change.amount, &one, principal)?;
+                c.equal(&mut l, &first.amount, &exact)?;
+            } else {
+                c.equal(&mut l, &payout.active, &one)?;
+                c.equal(&mut l, &payout.amount, principal)?;
+                for i in 0..2 {
+                    c.equal(&mut l, &payout.asset[i], &fields[6 + i])?;
+                }
+                c.equal(
+                    &mut l,
+                    &payout.owner,
+                    &fields[if s.branch == crate::swap::Branch::Claim {
+                        9
+                    } else {
+                        10
+                    }],
+                )?;
+            }
+            // Every fee source is a pre-existing ordinary CEC input. Even CEC
+            // principal has a separate exact principal/change equation above.
+            for n in notes[1..INPUTS]
+                .iter()
+                .chain(notes[INPUTS + if funding { 2 } else { 1 }..].iter())
+            {
+                for limb in &n.asset {
+                    c.equal(&mut l, limb, &zero)?;
+                }
             }
         }
         // A conditional contribution may move only CEC, including its change.

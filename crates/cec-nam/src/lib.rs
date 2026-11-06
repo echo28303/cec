@@ -16,6 +16,7 @@ pub mod private;
 pub mod proof;
 pub mod registry;
 pub mod supply;
+pub mod swap;
 
 pub type Id = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

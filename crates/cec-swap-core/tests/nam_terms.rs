@@ -1,5 +1,6 @@
-//! Synthetic public contexts/descriptors throughout. No native certificate,
-//! proof, chain access, private wallet state or settlement is manufactured.
+//! Synthetic public contexts/descriptors throughout. S02 adapter tests compare
+//! typed intents; genuine NAM proofs have their own cec-nam tests. No native
+//! certificate, chain access, private wallet state or settlement is manufactured.
 use cec_swap_core::{Error, nam_terms::*};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
@@ -662,5 +663,206 @@ fn frozen_synthetic_canonical_and_signature_fixture() {
     assert_eq!(
         hex::encode(Sha256::digest(s.to_json().unwrap())),
         "3fd8d2f138acec4432c0bc31d1ca2e74281745d3bc54fd79fbfa09780e9bd881"
+    );
+}
+
+#[test]
+fn typed_native_approval_compares_fields_and_retains_protection_after_expiry() {
+    use cec_swap_core::nam_intent::{ApprovedNativeIntent, native_intent};
+    let n = key();
+    let e = key();
+    for token in [false, true] {
+        let mut t = terms(&n, &e);
+        if token {
+            t.native_asset[31] = 128;
+        }
+        let local = expected(&t, Role::NativeContributor, &n);
+        let other = expected(&t, Role::ExternalContributor, &e);
+        let agreement = signed(t.clone(), &n, &e);
+        let intent = native_intent(&t).unwrap();
+        assert_eq!(intent.terms, agreement.verify().unwrap());
+        assert_eq!(intent.asset, t.native_asset);
+        assert_eq!(intent.principal, t.native_atoms);
+        assert_eq!(intent.claim_owner.bytes(), t.beneficiaries.native_claim);
+        assert_eq!(intent.refund_owner.bytes(), t.beneficiaries.native_refund);
+        assert_eq!(intent.condition, t.hashlock);
+        assert_eq!(intent.refund_after, t.timing.native_refund);
+        let approved =
+            ApprovedNativeIntent::approve(&agreement, &local, &t.context, &intent, NOW).unwrap();
+        ApprovedNativeIntent::approve(&agreement, &other, &t.context, &intent, NOW).unwrap();
+        approved
+            .check_new_funding(&intent, t.timing.quote_expiry - 1)
+            .unwrap();
+        assert_eq!(
+            approved.check_new_funding(&intent, t.timing.quote_expiry),
+            Err(Error::Deadline)
+        );
+        assert!(approved.intent() == &intent);
+        // No fabricated old clock: protective resolution reads retained approval
+        // without re-running negotiation expiry at all.
+        assert_eq!(approved.intent().refund_after, t.timing.native_refund);
+        assert!(agreement.verify().is_ok());
+        assert!(
+            ApprovedNativeIntent::approve(
+                &agreement,
+                &local,
+                &t.context,
+                &intent,
+                t.timing.native_refund,
+            )
+            .is_err()
+        );
+
+        // Preserve the authenticated terms ID in every attack. Equality must
+        // reject altered monetary/native fields despite that identical digest.
+        macro_rules! refuse {
+            ($change:expr) => {{
+                let mut bad = intent.clone();
+                ($change)(&mut bad);
+                assert!(
+                    ApprovedNativeIntent::approve(&agreement, &local, &t.context, &bad, NOW,)
+                        .is_err()
+                );
+                assert!(approved.check_new_funding(&bad, NOW).is_err());
+            }};
+        }
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.asset[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.principal -= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.claim_owner = intent.refund_owner);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.refund_owner = intent.claim_owner);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.nonce[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.condition[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.refund_after += 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.funding_fee_cap += 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.claim_fee_cap += 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.refund_fee_cap += 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.native_bindings[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.external_bindings[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.context.bootstrap[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.context.genesis[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.context.proof[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.context.policy[31] ^= 1);
+        refuse!(|x: &mut cec_nam::swap::NativeIntent| x.terms[31] ^= 1);
+        let mut wrong_environment = t.context.clone();
+        wrong_environment.configuration[31] ^= 1;
+        assert!(
+            ApprovedNativeIntent::approve(&agreement, &local, &wrong_environment, &intent, NOW,)
+                .is_err()
+        );
+        let mut forged = agreement.clone();
+        forged.acceptance[0] ^= 1;
+        assert!(ApprovedNativeIntent::approve(&forged, &local, &t.context, &intent, NOW).is_err());
+    }
+}
+
+#[test]
+fn native_adapter_binds_signed_core_external_deadline_and_policy_references() {
+    use cec_swap_core::nam_intent::native_intent;
+    let n = key();
+    let e = key();
+    let t = terms(&n, &e);
+    let original = native_intent(&t).unwrap();
+    let mut changed = t.clone();
+    changed.context.engine_genesis[31] ^= 1;
+    assert_ne!(
+        original.native_bindings,
+        native_intent(&changed).unwrap().native_bindings
+    );
+    changed = t.clone();
+    changed.timing.external_refund += 1;
+    assert_ne!(
+        original.external_bindings,
+        native_intent(&changed).unwrap().external_bindings
+    );
+    changed = t.clone();
+    changed.finality_policy[31] ^= 1;
+    assert_ne!(
+        original.external_bindings,
+        native_intent(&changed).unwrap().external_bindings
+    );
+}
+
+#[test]
+#[ignore = "real S01 approval to S02 proof integration; selected explicitly"]
+fn genuine_approved_native_intent_funding() {
+    use cec_nam::{
+        note::{self, FieldBytes, Opening},
+        proof::{NoteTree, SpendWitness},
+        swap::{Artifacts, Branch, EscrowOpening, Expectations, Prover, Verifier},
+    };
+    use cec_swap_core::nam_intent::{ApprovedNativeIntent, native_intent};
+    use std::{sync::Arc, time::Instant};
+
+    // Local Merkle membership and synthetic native environment only. This real
+    // proof establishes component linkage, never authenticated funding/finality.
+    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    let n = key();
+    let e = key();
+    let mut t = terms(&n, &e);
+    t.context.nam.proof = artifacts.nam_artifacts().identity();
+    t.native_asset[31] = 128;
+    t.hashlock = Sha256::digest([77; 32]).into();
+    let local = expected(&t, Role::NativeContributor, &n);
+    let agreement = signed(t.clone(), &n, &e);
+    let supplied = native_intent(&t).unwrap();
+    let approved =
+        ApprovedNativeIntent::approve(&agreement, &local, &t.context, &supplied, NOW).unwrap();
+    approved.check_new_funding(&supplied, NOW).unwrap();
+    let escrow = EscrowOpening::new(approved.intent().clone()).unwrap();
+    let principal_secret = FieldBytes::new(owner(51)).unwrap().field();
+    let fee_secret = FieldBytes::new(owner(52)).unwrap().field();
+    let principal_owner = FieldBytes::from_field(note::owner(principal_secret).unwrap());
+    let fee_owner = FieldBytes::from_field(note::owner(fee_secret).unwrap());
+    let principal = Opening::new(t.native_asset, t.native_atoms + 20, principal_owner).unwrap();
+    let fee_input = Opening::new(note::NATIVE, 17, fee_owner).unwrap();
+    let principal_change = Opening::new(t.native_asset, 20, principal_owner).unwrap();
+    let fee_change = Opening::new(note::NATIVE, 12, fee_owner).unwrap();
+    let tree = NoteTree::new(&[
+        principal.commitment().unwrap(),
+        fee_input.commitment().unwrap(),
+    ])
+    .unwrap();
+    let prover = Prover::new(artifacts.clone()).unwrap();
+    let start = Instant::now();
+    let proof = prover
+        .fund(
+            &escrow,
+            SpendWitness::new(principal, principal_secret, tree.membership(0).unwrap()).unwrap(),
+            vec![SpendWitness::new(fee_input, fee_secret, tree.membership(1).unwrap()).unwrap()],
+            Some(principal_change.clone()),
+            &[fee_change.clone()],
+            5,
+        )
+        .unwrap();
+    let prove_time = start.elapsed();
+    let bytes = proof.encode().unwrap();
+    let verifier = Verifier::new(approved.intent().context.clone(), artifacts.clone()).unwrap();
+    let expectation = Expectations {
+        root: tree.root(),
+        escrow: escrow.commitment().unwrap(),
+        branch: Branch::Funding,
+        native_time: NOW,
+    };
+    let start = Instant::now();
+    let checked = verifier
+        .verify(&bytes, approved.intent(), &expectation)
+        .unwrap();
+    let verify_time = start.elapsed();
+    assert!(checked.statement() == &proof.statement);
+    assert!(checked.statement().outputs[0] == escrow.commitment().unwrap());
+    assert!(checked.statement().outputs[1] == principal_change.commitment().unwrap());
+    assert!(checked.statement().outputs[2] == fee_change.commitment().unwrap());
+    assert_eq!(checked.statement().fee, 5);
+    let mut altered = approved.intent().clone();
+    altered.principal -= 5;
+    assert!(verifier.verify(&bytes, &altered, &expectation).is_err());
+    println!(
+        "signed-S01 -> retained-approval -> real token funding: proof={} component={} prove_ms={} verify_ms={} nam={} component_profile={}",
+        proof.proof.len(),
+        bytes.len(),
+        prove_time.as_millis(),
+        verify_time.as_millis(),
+        hex::encode(artifacts.nam_artifacts().identity()),
+        hex::encode(artifacts.identity()),
     );
 }

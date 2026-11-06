@@ -3,6 +3,7 @@
 pub mod adapter;
 mod amount;
 pub mod engine;
+pub mod nam_intent;
 pub mod nam_terms;
 pub mod private_io;
 #[cfg(feature = "local-fault-tests")]

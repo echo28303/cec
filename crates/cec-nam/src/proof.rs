@@ -54,6 +54,7 @@ impl Artifacts {
                 include_bytes!("lib.rs"),
                 include_bytes!("supply.rs"),
                 include_bytes!("proof.rs"),
+                include_bytes!("swap.rs"),
                 include_bytes!("../Cargo.toml"),
                 include_bytes!("../../../Cargo.lock"),
                 LAYOUT,
@@ -166,9 +167,9 @@ impl NoteTree {
 /// Private owned spending witness. No Debug/serialization; no ledger capability.
 /// As with upstream circuit field temporaries, compiler copies are not erased.
 pub struct SpendWitness {
-    opening: Opening,
-    secret: Fp,
-    membership: Membership,
+    pub(crate) opening: Opening,
+    pub(crate) secret: Fp,
+    pub(crate) membership: Membership,
 }
 impl SpendWitness {
     pub fn new(opening: Opening, secret: Fp, membership: Membership) -> Result<Self> {
@@ -530,7 +531,7 @@ fn prepare_monetary(
     payment.refresh_effects();
     Ok((body, payment))
 }
-fn circuit_note(opening: &Opening) -> Note {
+pub(crate) fn circuit_note(opening: &Opening) -> Note {
     Note {
         active: Fp::ONE,
         asset: note::asset_limbs(opening.asset),
@@ -539,7 +540,7 @@ fn circuit_note(opening: &Opening) -> Note {
         rho: opening.rho.field(),
     }
 }
-fn empty() -> Payment {
+pub(crate) fn empty() -> Payment {
     Payment {
         inputs: std::array::from_fn(|_| Spend {
             note: Note::default(),

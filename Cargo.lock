@@ -792,6 +792,7 @@ name = "cec-swap-core"
 version = "0.1.0"
 dependencies = [
  "age",
+ "cec-nam",
  "ed25519-dalek",
  "hex",
  "libc",
