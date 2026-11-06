@@ -68,8 +68,8 @@ separately controlled channels. The verifier needs only selected evidence, its
 audit key and independently chosen public initialization/helper/history trust.
 An artifact cannot appoint its own trust or expected M. `snapshot-generate` and
 `verify-snapshot --snapshot FILE` provide the plaintext alternative; protect those
-files and all viewer reports as sensitive data. Use each command's `--help` for
-its complete flags; the contract sections below define attachment and file bounds.
+files and all viewer reports as sensitive data. Use `cec-disclosure --help` and
+`cec-wallet --help` for complete flags; the sections below define file bounds.
 
 Coverage is always verified only as **SelectedRecords**. Knowledge is at original
 proof generation and spent status only through F. Selected totals are neither

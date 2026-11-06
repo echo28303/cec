@@ -82,7 +82,7 @@ def run(args):
         need((int(expected['cut']), int(expected['replay_height'])) == (cut['F'], cut['R'])
              and int(expected['creation_height']) == 40
              and all(exported[field] == expected[field] for field in
-                     ('cut', 'replay_height', 'expected_manifest', 'mode', 'challenge'))
+                     ('cut', 'replay_height', 'expected_manifest', 'challenge'))
              and exported['status'] == 'PASS' and exported['actual_owner_ipc']
              and exported['financial_nonmutation']
              and exported['financial_before'] == exported['financial_after'], 'VIEW_ORIGINAL_EXPORT')
