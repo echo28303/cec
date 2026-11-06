@@ -656,6 +656,7 @@ dependencies = [
 name = "cec-disclosure"
 version = "0.1.0"
 dependencies = [
+ "age",
  "cec-abci",
  "cec-core",
  "cec-crypto",

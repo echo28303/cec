@@ -487,6 +487,35 @@ pub fn snapshot_generate(
     preview_digest: [u8; 32],
     destination: &Path,
 ) -> Result<()> {
+    let bytes = collect_snapshot(socket, request, preview_digest)?;
+    PrivateSnapshotOutput::write(destination, &bytes)
+}
+
+/// Collect the approved snapshot privately, then encrypt and publish with a
+/// freshly generated disclosure-only key. Paths and key bytes stay client-local.
+/// The two durable private files cannot be published atomically across parents.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn snapshot_generate_encrypted(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+    audit_key_destination: &Path,
+) -> Result<()> {
+    let outputs = PrivateGrantOutputs::preflight(destination, audit_key_destination)?;
+    let bytes = collect_snapshot(socket, request, preview_digest)?;
+    let grant =
+        cec_disclosure::grant::encrypt_snapshot(&bytes).map_err(|_| ClientError::Invalid)?;
+    outputs.publish(&grant.ciphertext, &grant.audit_key)
+}
+
+/// Shared collection owns no publication path and never persists plaintext.
+#[cfg(feature = "pndr-send-candidate")]
+fn collect_snapshot(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+    preview_digest: [u8; 32],
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
     use rand_core::RngCore;
     let mut token = [0; 32];
@@ -527,7 +556,7 @@ pub fn snapshot_generate(
             runtime_ipc::call(socket, TypedRuntimeCommand::SnapshotCollect { token })
                 .map_err(|_| ClientError::Io)?;
         direct_disclosure_status(&response)?;
-        let job = response.snapshot_job.take().ok_or(ClientError::Context)?;
+        let mut job = response.snapshot_job.take().ok_or(ClientError::Context)?;
         if !job.valid_for(&token) || job.preview_digest != preview_digest {
             return Err(ClientError::Context);
         }
@@ -546,13 +575,85 @@ pub fn snapshot_generate(
                 {
                     return Err(ClientError::Context);
                 }
-                PrivateSnapshotOutput::write(destination, &job.bundle)?;
                 cancel.armed = false;
-                return Ok(());
+                return Ok(zeroize::Zeroizing::new(std::mem::take(&mut job.bundle)));
             }
             ControlJobState::Pending => std::thread::sleep(std::time::Duration::from_millis(50)),
             ControlJobState::Cancelled => return Err(ClientError::RuntimeRefused),
         }
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+struct PrivateGrantOutputs {
+    grant: PathBuf,
+    key: PathBuf,
+    grant_parent: Metadata,
+    key_parent: Metadata,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl PrivateGrantOutputs {
+    fn preflight(grant: &Path, key: &Path) -> Result<Self> {
+        let grant_parent = new_private_binary_path(grant)?;
+        let key_parent = new_private_binary_path(key)?;
+        // Match the independent audit-key reader's exact private-parent
+        // contract, including refusal of sticky/setgid/setuid permission bits.
+        if grant_parent.mode() & 0o7777 != 0o700 || key_parent.mode() & 0o7777 != 0o700 {
+            return Err(ClientError::PrivatePath);
+        }
+        let grant_directory = grant.parent().ok_or(ClientError::PrivatePath)?;
+        let key_directory = key.parent().ok_or(ClientError::PrivatePath)?;
+        if grant_directory.starts_with(key_directory) || key_directory.starts_with(grant_directory)
+        {
+            return Err(ClientError::PrivatePath);
+        }
+        Ok(Self {
+            grant: grant.to_path_buf(),
+            key: key.to_path_buf(),
+            grant_parent,
+            key_parent,
+        })
+    }
+    fn validate_parents(&self) -> Result<()> {
+        for (path, expected) in [
+            (&self.grant, &self.grant_parent),
+            (&self.key, &self.key_parent),
+        ] {
+            let current = private_directory(path.parent().ok_or(ClientError::PrivatePath)?)?;
+            if current.mode() & 0o7777 != 0o700
+                || current.dev() != expected.dev()
+                || current.ino() != expected.ino()
+            {
+                return Err(ClientError::PrivatePath);
+            }
+        }
+        Ok(())
+    }
+    fn publish(&self, ciphertext: &[u8], key: &[u8]) -> Result<()> {
+        let result = (|| {
+            self.validate_parents()?;
+            let mut grant = OwnedPrivateBinary::write(&self.grant, ciphertext, &self.grant_parent)?;
+            let mut key = OwnedPrivateBinary::write(&self.key, key, &self.key_parent)?;
+            // Retain both descriptors until both destinations are checked and
+            // durable. A failure drops only still-identical owned creations.
+            grant.validate()?;
+            key.validate()?;
+            self.validate_parents()?;
+            grant.keep = true;
+            key.keep = true;
+            Ok(())
+        })();
+        if result.is_err()
+            && (fs::symlink_metadata(&self.grant).is_ok()
+                || fs::symlink_metadata(&self.key).is_ok())
+        {
+            eprintln!(
+                "RUNTIME_CLIENT_EXPORT_FAILED_INSPECT_PRIVATE_PATHS grant={} audit_key={}; no completed export or automatic retry",
+                self.grant.display(),
+                self.key.display()
+            );
+        }
+        result
     }
 }
 
@@ -591,64 +692,125 @@ impl PrivateBinaryOutput {
 }
 
 #[cfg(feature = "pndr-send-candidate")]
-fn write_private_binary(path: &Path, bytes: &[u8]) -> Result<()> {
+fn new_private_binary_path(path: &Path) -> Result<Metadata> {
     let parent = path.parent().ok_or(ClientError::PrivatePath)?;
     let parent_identity = private_directory(parent)?;
     let leaf = path.file_name().ok_or(ClientError::PrivatePath)?;
     if !path.is_absolute() || parent.join(leaf).as_os_str() != path.as_os_str() {
         return Err(ClientError::PrivatePath);
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| ClientError::PrivateFile)?;
-    let original = file.metadata().map_err(|_| ClientError::Io)?;
-    let result = (|| {
-        file.set_permissions(Permissions::from_mode(0o600))
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(parent_identity),
+        _ => Err(ClientError::PrivateFile),
+    }
+}
+
+/// A descriptor remains open through validation and any owned-file cleanup.
+#[cfg(feature = "pndr-send-candidate")]
+struct OwnedPrivateBinary {
+    path: PathBuf,
+    parent: Metadata,
+    original: Metadata,
+    file: File,
+    length: u64,
+    keep: bool,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl OwnedPrivateBinary {
+    fn write(path: &Path, bytes: &[u8], parent: &Metadata) -> Result<Self> {
+        let current_parent = private_directory(path.parent().ok_or(ClientError::PrivatePath)?)?;
+        if current_parent.dev() != parent.dev() || current_parent.ino() != parent.ino() {
+            return Err(ClientError::Context);
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| ClientError::PrivateFile)?;
+        let original = file.metadata().map_err(|_| ClientError::Io)?;
+        let mut owned = Self {
+            path: path.to_path_buf(),
+            parent: parent.clone(),
+            original,
+            file,
+            length: bytes.len() as u64,
+            keep: false,
+        };
+        owned
+            .file
+            .set_permissions(Permissions::from_mode(0o600))
             .map_err(|_| ClientError::Io)?;
-        let current = file.metadata().map_err(|_| ClientError::Io)?;
+        let current = owned.file.metadata().map_err(|_| ClientError::Io)?;
         if !current.is_file() || current.uid() != owner() || current.mode() & 0o777 != 0o600 {
             return Err(ClientError::PrivateFile);
         }
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
+        owned
+            .file
+            .write_all(bytes)
+            .and_then(|_| owned.file.sync_all())
             .map_err(|_| ClientError::Io)?;
-        let current_parent = private_directory(parent)?;
-        let current = fs::symlink_metadata(path).map_err(|_| ClientError::Io)?;
-        if current_parent.dev() != parent_identity.dev()
-            || current_parent.ino() != parent_identity.ino()
+        owned.validate()?;
+        sync_directory(path.parent().ok_or(ClientError::PrivatePath)?)?;
+        Ok(owned)
+    }
+    fn validate(&self) -> Result<()> {
+        let parent = private_directory(self.path.parent().ok_or(ClientError::PrivatePath)?)?;
+        let current = fs::symlink_metadata(&self.path).map_err(|_| ClientError::Io)?;
+        let descriptor = self.file.metadata().map_err(|_| ClientError::Io)?;
+        if parent.dev() != self.parent.dev()
+            || parent.ino() != self.parent.ino()
             || !current.is_file()
             || current.uid() != owner()
             || current.mode() & 0o777 != 0o600
-            || current.dev() != original.dev()
-            || current.ino() != original.ino()
-            || current.len() != bytes.len() as u64
+            || current.dev() != self.original.dev()
+            || current.ino() != self.original.ino()
+            || current.len() != self.length
+            || descriptor.dev() != self.original.dev()
+            || descriptor.ino() != self.original.ino()
+            || descriptor.len() != self.length
         {
             return Err(ClientError::Context);
         }
-        sync_directory(parent)
-    })();
-    if result.is_err() {
-        // Keep the created inode open and remove only our failed creation.
-        if let (Ok(current_parent), Ok(current)) =
-            (private_directory(parent), fs::symlink_metadata(path))
-        {
-            if current_parent.dev() == parent_identity.dev()
-                && current_parent.ino() == parent_identity.ino()
+        Ok(())
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl Drop for OwnedPrivateBinary {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        let Some(parent_path) = self.path.parent() else {
+            return;
+        };
+        // Never unlink an existing/substituted path or a file in a changed
+        // parent. Uncertain private artifacts remain for explicit inspection.
+        if let (Ok(parent), Ok(current)) = (
+            private_directory(parent_path),
+            fs::symlink_metadata(&self.path),
+        ) {
+            if parent.dev() == self.parent.dev()
+                && parent.ino() == self.parent.ino()
                 && current.is_file()
                 && current.uid() == owner()
-                && current.dev() == original.dev()
-                && current.ino() == original.ino()
+                && current.dev() == self.original.dev()
+                && current.ino() == self.original.ino()
             {
-                let _ = fs::remove_file(path);
-                let _ = sync_directory(parent);
+                let _ = fs::remove_file(&self.path);
+                let _ = sync_directory(parent_path);
             }
         }
     }
-    result
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn write_private_binary(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = new_private_binary_path(path)?;
+    let mut owned = OwnedPrivateBinary::write(path, bytes, &parent)?;
+    owned.keep = true;
+    Ok(())
 }
 
 fn owner() -> u32 {
@@ -3511,6 +3673,80 @@ mod tests {
         let alias = fixture.directory.join("alias");
         assert!(std::os::unix::fs::symlink(&fifo, &alias).is_ok());
         assert!(read_private_file(&alias, runtime_ipc::MAX_FRAME).is_err());
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn encrypted_snapshot_paths_are_preflighted_before_owner_work() {
+        let fixture = Fixture::new();
+        let grants = fixture.directory.join("grants");
+        let keys = fixture.directory.join("keys");
+        let nested = grants.join("nested");
+        for directory in [&grants, &keys, &nested] {
+            fs::create_dir(directory).unwrap();
+            fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
+        }
+        let grant = grants.join("new.grant");
+        let key = keys.join("new.key");
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_ok());
+        for directory in [&grants, &keys] {
+            fs::set_permissions(directory, Permissions::from_mode(0o1700)).unwrap();
+            assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+            fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(PrivateGrantOutputs::preflight(&grant, &grants.join("same-parent.key")).is_err());
+        assert!(PrivateGrantOutputs::preflight(&grant, &nested.join("nested.key")).is_err());
+        assert!(PrivateGrantOutputs::preflight(&key, &key).is_err());
+        assert!(PrivateGrantOutputs::preflight(Path::new("relative.grant"), &key).is_err());
+        fs::write(&key, b"retained").unwrap();
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+        fs::remove_file(&key).unwrap();
+        let alias = fixture.directory.join("grant-alias");
+        std::os::unix::fs::symlink(&grants, &alias).unwrap();
+        assert!(PrivateGrantOutputs::preflight(&alias.join("aliased.grant"), &key).is_err());
+        std::os::unix::fs::symlink(&key, &grant).unwrap();
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+        fs::remove_file(&grant).unwrap();
+        let c_path = std::ffi::CString::new(grant.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let start = Instant::now();
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        fs::remove_file(&grant).unwrap();
+        fs::set_permissions(&keys, Permissions::from_mode(0o755)).unwrap();
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+        assert!(!grant.exists() && !key.exists());
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn encrypted_snapshot_publication_cleans_only_owned_files() {
+        let fixture = Fixture::new();
+        let grants = fixture.directory.join("grants");
+        let keys = fixture.directory.join("keys");
+        for directory in [&grants, &keys] {
+            fs::create_dir(directory).unwrap();
+            fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
+        }
+        let grant = grants.join("new.grant");
+        let key = keys.join("new.key");
+        let outputs = PrivateGrantOutputs::preflight(&grant, &key).unwrap();
+        fs::set_permissions(&keys, Permissions::from_mode(0o1700)).unwrap();
+        assert!(outputs.publish(b"ciphertext", b"private-key").is_err());
+        assert!(!grant.exists() && !key.exists());
+        fs::set_permissions(&keys, Permissions::from_mode(0o700)).unwrap();
+        // This occupant appeared after the two-path preflight.
+        fs::write(&key, b"unrelated").unwrap();
+        assert!(outputs.publish(b"ciphertext", b"private-key").is_err());
+        assert!(!grant.exists());
+        assert_eq!(fs::read(&key).unwrap(), b"unrelated");
+        let parent = new_private_binary_path(&grant).unwrap();
+        let owned = OwnedPrivateBinary::write(&grant, b"owned", &parent).unwrap();
+        fs::remove_file(&grant).unwrap();
+        fs::write(&grant, b"substituted").unwrap();
+        assert!(owned.validate().is_err());
+        drop(owned);
+        assert_eq!(fs::read(&grant).unwrap(), b"substituted");
     }
 
     #[test]

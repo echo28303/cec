@@ -1070,6 +1070,108 @@ mod tests {
                 .iter()
                 .all(|a| Attachment::decode(a).unwrap().nullifier().is_some())
         );
+        // S06 composition uses the actual client collection/encryption/two-file
+        // publication wrapper. This harness supplies controlled history/owner
+        // selections; real proof bytes still come from the production worker.
+        let grant_directory = root.join("grants");
+        let key_directory = root.join("audit-keys");
+        for directory in [&grant_directory, &key_directory] {
+            fs::create_dir(directory).unwrap();
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let encrypted_preview = runtime_client::snapshot_preview(&socket, req.clone()).unwrap();
+        let grant_path = grant_directory.join("approved.grant");
+        let key_path = key_directory.join("approved.key");
+        runtime_client::snapshot_generate_encrypted(
+            &socket,
+            req.clone(),
+            encrypted_preview.preview_digest,
+            &grant_path,
+            &key_path,
+        )
+        .unwrap();
+        let ciphertext = fs::read(&grant_path).unwrap();
+        let audit_key = cec_disclosure::grant::read_audit_key(&key_path).unwrap();
+        let decrypted = cec_disclosure::grant::decrypt_snapshot(&ciphertext, &audit_key).unwrap();
+        let encrypted_bundle = Bundle::decode(&decrypted).unwrap();
+        assert_eq!(
+            encrypted_bundle.manifest.digest().unwrap(),
+            encrypted_preview.manifest_digest
+        );
+        assert_eq!(encrypted_bundle.manifest.rows.len(), 4);
+        assert_eq!(encrypted_bundle.attachments.len(), 4);
+        for (i, (row, attachment)) in encrypted_bundle
+            .manifest
+            .rows
+            .iter()
+            .zip(&encrypted_bundle.attachments)
+            .enumerate()
+        {
+            let p = snapshot_plan(req.clone()).unwrap();
+            control::verify(
+                &row.disclosure,
+                &p.rows[i].binding,
+                Mode::ControlOnly,
+                snapshot::row_challenge(
+                    req.challenge.unwrap(),
+                    encrypted_preview.manifest_digest,
+                    i as u32,
+                ),
+                &Attachment::decode(attachment).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::metadata(&grant_path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&key_path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&grant_directory).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&key_directory).unwrap().count(), 1);
+        assert!(
+            !ciphertext
+                .windows(decrypted.len())
+                .any(|w| w == decrypted.as_slice())
+        );
+        assert!(
+            !ciphertext
+                .windows(audit_key.len())
+                .any(|w| w == audit_key.as_slice())
+        );
+
+        // Occupy only the second destination after preflight, while the real
+        // owner job is in progress. Ciphertext publication succeeds first; the
+        // failed key publication must remove that owned ciphertext and retain
+        // the unrelated key-path occupant, with no success result or retry.
+        let receipt_request = snapshot_request(SnapshotMode::ReceiptOnly);
+        let failed_preview =
+            runtime_client::snapshot_preview(&socket, receipt_request.clone()).unwrap();
+        let failed_grant = grant_directory.join("failed.grant");
+        let occupied_key = key_directory.join("occupied.key");
+        *gate.0.lock().unwrap() = false;
+        let started_before = started.load(Ordering::SeqCst);
+        let sock = socket.clone();
+        let out = failed_grant.clone();
+        let key = occupied_key.clone();
+        let failed_export = thread::spawn(move || {
+            runtime_client::snapshot_generate_encrypted(
+                &sock,
+                receipt_request,
+                failed_preview.preview_digest,
+                &out,
+                &key,
+            )
+        });
+        wait_until(|| started.load(Ordering::SeqCst) > started_before);
+        fs::write(&occupied_key, b"unrelated-private-destination").unwrap();
+        fs::set_permissions(&occupied_key, fs::Permissions::from_mode(0o600)).unwrap();
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(failed_export.join().unwrap().is_err());
+        assert!(!failed_grant.exists());
+        assert_eq!(
+            fs::read(&occupied_key).unwrap(),
+            b"unrelated-private-destination"
+        );
+        assert_eq!(fs::read_dir(&grant_directory).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&key_directory).unwrap().count(), 2);
         // Mutate actual controlled observation fields before start. Each
         // refusal traverses the production frozen-row equality checks.
         let blocked = root.join("blocked.bin");
@@ -1204,6 +1306,11 @@ mod tests {
             bundle: bytes.clone(),
         })
         .unwrap();
+        assert!(
+            !capture
+                .windows(audit_key.len())
+                .any(|w| w == audit_key.as_slice())
+        );
         let selected_nf = snapshot_plan(req.clone()).unwrap().rows[0]
             .record
             .opening

@@ -3,7 +3,7 @@ use cec_abci::{cli::NamProfileFiles, genesis::ApplicationGenesis, observer::Veri
 use cec_disclosure::{
     SELECTED_OUTPUT_DISCLOSURE_V1_LEN, SelectedOutputDisclosureV1, SpentStatus,
     control::{Attachment, MAX_ATTACHMENT_BYTES, Mode},
-    snapshot, verify_control, verify_receipt,
+    grant, snapshot, verify_control, verify_receipt,
 };
 use serde_json::json;
 use std::{
@@ -44,6 +44,29 @@ output totals are not net flow, complete holdings or available-to-spend. A recei
 manifest digest establishes exact content agreement, not owner authorship. Owner \
 coverage is an assertion; completeness is not independently verified. Snapshots \
 are plaintext. Nullifier disclosure permits lasting spend linkability.";
+const GRANT_HELP: &str = "cec-disclosure verify-grant --grant FILE --audit-key-file ABS \
+--expected-manifest HEX32 --mode receipt-only|control-only|nullifier [--challenge HEX32] \
+--profile DIR --native-helper FILE --genesis FILE --genesis-sha256 HEX32 \
+--config-hash HEX32 --blocks DIR --height R [--local-authorization FILE]\n\n\
+Decrypts one CECVAG01 grant using only the separate native X25519 audit key, \
+then applies the same full snapshot verification and independent expectations \
+as verify-snapshot. No owner socket, wallet database, seed or recovery key is \
+required. The key file contains one canonical native X25519 identity line in an \
+absolute private directory, regular owned mode0600, at most 256 bytes. Grant \
+limit 32768 bytes; authenticated payload 18485 bytes; bundle 18473 bytes.\n\n\
+Confirm approved M and mode independently; use the auditor's challenge in proof \
+modes. Transfer the ciphertext and public verification inputs separately from \
+the key, which requires a separately controlled confidential channel. The audit \
+key opens all approved snapshot fields. Copies of keys, ciphertexts and this \
+sensitive plaintext report can be retained indefinitely and cannot be revoked. \
+A data interval or cut is not key expiry. Wallet recovery cannot recreate an \
+independent audit key. Fresh export keys do not undo disclosed nullifier linkage.\n\n\
+Envelope authentication proves no sender signature, owner identity, provenance \
+or recipient exclusivity. Receipt/control/nullifier claims and selected-coverage \
+limits are unchanged. The public tag, age framing and ciphertext size reveal \
+format/recipient types and may suggest row count or mode; filenames and transfer \
+metadata can reveal more. No padding, anonymity or complete-wallet claim. No \
+decrypted file or persistent viewer cache is created.";
 const SNAPSHOT_FLAGS: &[&str] = &[
     "--snapshot",
     "--expected-manifest",
@@ -184,14 +207,36 @@ fn load_history(
     Ok((genesis, replay))
 }
 fn snapshot_options(
-    mut args: impl Iterator<Item = String>,
+    args: impl Iterator<Item = String>,
 ) -> Result<BTreeMap<String, String>, &'static str> {
-    if args.next().as_deref() != Some("verify-snapshot") {
+    snapshot_input_options(args, false)
+}
+fn grant_options(
+    args: impl Iterator<Item = String>,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    snapshot_input_options(args, true)
+}
+fn snapshot_input_options(
+    mut args: impl Iterator<Item = String>,
+    encrypted: bool,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    let command = if encrypted {
+        "verify-grant"
+    } else {
+        "verify-snapshot"
+    };
+    if args.next().as_deref() != Some(command) {
         return Err("ARGUMENTS");
     }
     let mut values = BTreeMap::new();
     while let Some(key) = args.next() {
-        if !SNAPSHOT_FLAGS.contains(&key.as_str()) {
+        let allowed = if encrypted {
+            SNAPSHOT_FLAGS[1..].contains(&key.as_str())
+                || matches!(key.as_str(), "--grant" | "--audit-key-file")
+        } else {
+            SNAPSHOT_FLAGS.contains(&key.as_str())
+        };
+        if !allowed {
             return Err("ARGUMENTS");
         }
         let value = args
@@ -202,11 +247,19 @@ fn snapshot_options(
             return Err("ARGUMENTS");
         }
     }
-    if SNAPSHOT_FLAGS[..10]
+    if SNAPSHOT_FLAGS[1..10]
         .iter()
         .any(|k| !values.contains_key(*k))
+        || if encrypted {
+            !values.contains_key("--grant") || !values.contains_key("--audit-key-file")
+        } else {
+            !values.contains_key("--snapshot")
+        }
     {
         return Err("ARGUMENTS");
+    }
+    if encrypted && !Path::new(&values["--audit-key-file"]).is_absolute() {
+        return Err("AUDIT_KEY_PATH");
     }
     let mode = snapshot_mode(&values["--mode"])?;
     id(&values["--expected-manifest"])?;
@@ -332,21 +385,31 @@ fn spent_report(status: SpentStatus) -> serde_json::Value {
 }
 fn verify_snapshot(values: BTreeMap<String, String>) -> Result<serde_json::Value, String> {
     let bytes = read_bounded(Path::new(&values["--snapshot"]), snapshot::MAX_BUNDLE_BYTES)?;
+    verify_snapshot_bytes(&values, &bytes, false)
+}
+fn verify_grant(values: BTreeMap<String, String>) -> Result<serde_json::Value, String> {
+    // Reject private-key file/grammar and grant authentication failures before
+    // expensive history work. Never persist or render decrypted untrusted bytes.
+    let key =
+        grant::read_audit_key(Path::new(&values["--audit-key-file"])).map_err(|e| e.to_string())?;
+    let ciphertext = read_bounded(Path::new(&values["--grant"]), grant::MAX_GRANT_BYTES)?;
+    let bytes = grant::decrypt_snapshot(&ciphertext, &key).map_err(|e| e.to_string())?;
+    drop(key);
+    verify_snapshot_bytes(&values, &bytes, true)
+}
+fn verify_snapshot_bytes(
+    values: &BTreeMap<String, String>,
+    bytes: &[u8],
+    encrypted: bool,
+) -> Result<serde_json::Value, String> {
     // Strict bounded grammar before loading trust or doing expensive replay work.
-    snapshot::Bundle::decode(&bytes).map_err(|e| e.to_string())?;
+    snapshot::Bundle::decode(bytes).map_err(|e| e.to_string())?;
     let expected_manifest = id(&values["--expected-manifest"])?;
     let mode = snapshot_mode(&values["--mode"])?;
     let challenge = values.get("--challenge").map(|s| id(s)).transpose()?;
-    let (genesis, replay) = load_history(&values)?;
-    let checked = snapshot::verify(
-        &bytes,
-        expected_manifest,
-        mode,
-        challenge,
-        &replay,
-        &genesis,
-    )
-    .map_err(|e| e.to_string())?;
+    let (genesis, replay) = load_history(values)?;
+    let checked = snapshot::verify(bytes, expected_manifest, mode, challenge, &replay, &genesis)
+        .map_err(|e| e.to_string())?;
     let manifest = checked.manifest();
     let assets = checked
         .totals()
@@ -394,7 +457,13 @@ fn verify_snapshot(values: BTreeMap<String, String>) -> Result<serde_json::Value
         "coverage_assertion_status":if manifest.coverage == snapshot::Coverage::OwnerAssertedSnapshot {
             "owner asserted, completeness not independently verified"
         } else { "exact independently expected selected inventory" },
-        "origin_scope":"ordinary Transfer outputs", "plaintext":true,
+        "origin_scope":"ordinary Transfer outputs", "plaintext":!encrypted,
+        "input_format":if encrypted { "CECVAG01" } else { "CECVSB01" },
+        "input_encryption":if encrypted {
+            json!({"status":"AUTHENTICATED_AGE_ENVELOPE", "sender_authorship":"NOT_ESTABLISHED",
+                "recipient_exclusivity":"NOT_CERTIFIED"})
+        } else { json!({"status":"PLAINTEXT_INPUT"}) },
+        "report_contains_sensitive_plaintext":true,
         "cut_height":manifest.cut_height.to_string(), "cut_state_hash":hex::encode(manifest.cut_state_hash),
         "anchor_height":manifest.anchor_height.to_string(), "anchor_hash":hex::encode(manifest.anchor_block_hash),
         "creation_start":manifest.creation_start.to_string(), "creation_end":manifest.creation_end.to_string(),
@@ -420,13 +489,17 @@ fn verify_snapshot(values: BTreeMap<String, String>) -> Result<serde_json::Value
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        println!("{HELP}\n\n{SNAPSHOT_HELP}");
+        println!("{HELP}\n\n{SNAPSHOT_HELP}\n\n{GRANT_HELP}");
         return;
     }
     let result = if args.first().map(String::as_str) == Some("verify-snapshot") {
         snapshot_options(args.into_iter())
             .map_err(str::to_owned)
             .and_then(verify_snapshot)
+    } else if args.first().map(String::as_str) == Some("verify-grant") {
+        grant_options(args.into_iter())
+            .map_err(str::to_owned)
+            .and_then(verify_grant)
     } else {
         options(args.into_iter())
             .map_err(str::to_owned)
@@ -557,6 +630,121 @@ mod tests {
         }
         base[6] = "unknown".into();
         assert!(snapshot_options(base.into_iter()).is_err());
+    }
+    fn grant_arguments() -> Vec<String> {
+        [
+            "verify-grant",
+            "--grant",
+            "grant",
+            "--audit-key-file",
+            "/private/audit.key",
+            "--expected-manifest",
+            &"ab".repeat(32),
+            "--mode",
+            "receipt-only",
+            "--profile",
+            "p",
+            "--native-helper",
+            "h",
+            "--genesis",
+            "g",
+            "--genesis-sha256",
+            &"00".repeat(32),
+            "--config-hash",
+            &"00".repeat(32),
+            "--blocks",
+            "b",
+            "--height",
+            "2",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+    #[test]
+    fn grant_requires_separate_key_and_all_independent_expectations() {
+        let base = grant_arguments();
+        assert!(grant_options(base.clone().into_iter()).is_ok());
+        for flag in [
+            "--grant",
+            "--audit-key-file",
+            "--expected-manifest",
+            "--mode",
+            "--profile",
+            "--native-helper",
+            "--genesis",
+            "--genesis-sha256",
+            "--config-hash",
+            "--blocks",
+            "--height",
+        ] {
+            let mut missing = base.clone();
+            let index = missing.iter().position(|arg| arg == flag).unwrap();
+            missing.drain(index..index + 2);
+            assert!(grant_options(missing.into_iter()).is_err());
+        }
+        for suffix in [
+            vec!["--snapshot", "plaintext"],
+            vec!["--audit-key", "secret"],
+            vec!["--recipient", "public"],
+            vec!["--grant", "duplicate"],
+            vec!["--challenge", "00"],
+        ] {
+            let mut invalid = base.clone();
+            invalid.extend(suffix.into_iter().map(str::to_owned));
+            assert!(grant_options(invalid.into_iter()).is_err());
+        }
+        let mut relative_key = base.clone();
+        relative_key[4] = "audit.key".into();
+        assert_eq!(
+            grant_options(relative_key.into_iter()).err(),
+            Some("AUDIT_KEY_PATH")
+        );
+        for mode in ["control-only", "nullifier"] {
+            let mut proof = base.clone();
+            proof[8] = mode.into();
+            assert!(grant_options(proof.clone().into_iter()).is_err());
+            proof.extend(["--challenge".into(), "cd".repeat(32)]);
+            assert!(grant_options(proof.clone().into_iter()).is_ok());
+            proof.push("--challenge".into());
+            proof.push("ef".repeat(32));
+            assert!(grant_options(proof.into_iter()).is_err());
+        }
+        let mut unknown = base;
+        unknown[8] = "unknown".into();
+        assert!(grant_options(unknown.into_iter()).is_err());
+    }
+    #[test]
+    fn invalid_private_key_refuses_before_public_history_loading() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            std::env::temp_dir().join(format!("cec-disclosure-grant-key-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let key = directory.join("audit.key");
+        fs::write(&key, b"invalid key\n").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut args = grant_arguments();
+        args[4] = key.to_str().unwrap().to_owned();
+        // The intentionally nonexistent public inputs would otherwise fail at
+        // PROFILE. Private-key rejection yields no report object at all.
+        let values = grant_options(args.into_iter()).unwrap();
+        let failure = verify_grant(values).unwrap_err();
+        assert!(failure.starts_with("GRANT_"));
+        assert!(!failure.contains("invalid key"));
+        fs::remove_file(key).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+    #[test]
+    fn grant_read_is_bounded_before_decryption() {
+        let path =
+            std::env::temp_dir().join(format!("cec-disclosure-grant-read-{}", std::process::id()));
+        fs::write(&path, vec![0; grant::MAX_GRANT_BYTES + 1]).unwrap();
+        assert_eq!(
+            read_bounded(&path, grant::MAX_GRANT_BYTES).err(),
+            Some("INPUT_LENGTH")
+        );
+        fs::remove_file(path).unwrap();
     }
     #[test]
     fn nonregular_input_refuses_without_waiting_for_a_writer() {

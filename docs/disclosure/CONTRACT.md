@@ -1,4 +1,4 @@
-# Selected-output disclosure — CEC-VIEW S01–S05
+# Selected-output disclosure — CEC-VIEW S01–S06
 
 `cec-disclosure` distinguishes candidate association, authenticated receipt,
 owner-secret knowledge and optional nullifier-bound spent status through an
@@ -285,7 +285,7 @@ is read. Perform feature edits, checks and commits in retained
 state. Chain tests always use the maintained fast five-block epoch profile.
 Finalize dependencies and source-bound fixture/worker selection before deriving
 fresh lock-bound NAM artifacts. Publish each selected slice's scoped source and
-support feature commits and verify both full remote SHAs. S05 stops before S06
+support feature commits and verify both full remote SHAs. S06 stops before S07
 and authorizes no canonical promotion, activation or real funds.
 
 The selected S03 integration uses the narrow maintained driver, with independently
@@ -625,5 +625,120 @@ direction. Selected output totals include explicit change and self-payments once
 they are not net flow, income or complete holdings. Unspent-at-F ignores current
 reservations and protection restrictions and is not available-to-spend. The
 report omits owner/rho and is display data, never transferable verification
-authority. The bundle discloses full plaintext openings; encryption/audit-only
-keys require separately selected S06.
+authority. The plaintext bundle discloses full openings. S06 provides the encrypted delivery
+path below; the auditor's verified report is still sensitive plaintext.
+
+
+## S06 encrypted fixed snapshot
+
+The encrypted export reuses the same approved `snapshot-preview`, frozen inventory,
+consent digest, private owner job and exact canonical `CECVSB01` bytes. The client
+collects and validates in zeroizing memory, then generates a new independent
+`age::x25519::Identity::generate()` and encrypts to its single public recipient,
+using `age = 0.12.1` with default features disabled. It never opens a wallet database
+or loads spending, delivery, recovery or wallet wrapping keys. There is no supplied
+recipient, imported generation identity, key reuse option or password mode.
+
+### Export and independent transfer
+
+Create two existing, canonical, owned mode0700 directories in separate non-nested
+locations. Choose new absolute output paths. Do not place the key beside the grant
+or include it in a ciphertext export archive.
+
+```sh
+cec-wallet snapshot-generate-encrypted --socket /private/owner.sock \
+  --selectors incoming:TX_HEX32:0:false,incoming:TX_HEX32:1:true \
+  --assets NATIVE_HEX32,TOKEN_HEX32 --creation-start L --creation-end U \
+  --cut F --mode nullifier --challenge INDEPENDENT_AUDITOR_CHALLENGE_HEX \
+  --coverage selected-records --preview-digest CONSENT_HEX32 \
+  --out /private/exports/NEW.cecvag \
+  --audit-key-out /separate/private/audit-keys/NEW.key
+cec-disclosure verify-grant --grant /private/received/NEW.cecvag \
+  --audit-key-file /separate/private/audit-keys/NEW.key \
+  --expected-manifest APPROVED_MANIFEST_HEX --mode nullifier \
+  --challenge INDEPENDENT_AUDITOR_CHALLENGE_HEX \
+  --profile /independent/public-profile --native-helper /immutable/observer \
+  --genesis /public/engine-genesis.json --genesis-sha256 ENGINE_SHA256 \
+  --config-hash CONFIG_HASH --blocks /public/signed-blocks --height R \
+  --local-authorization /public/permit.json
+```
+
+Use the same selection/mode/challenge/coverage flags as plaintext export. The
+preview notice explains that the separate disclosure key opens all approved fields
+and recipients may retain copies indefinitely. This command adds no actor request,
+proof lifecycle, encrypted IPC message, financial ticket or global IPC allowance.
+
+Transfer the ciphertext and public verification material; deliver the key through
+a separately controlled confidential channel. Convey and confirm approved M and
+required mode independently. The auditor supplies the challenge in proof modes;
+receipt-only forbids it. M arriving only inside or beside the same untrusted
+artifact is not an independent expectation. The standalone viewer requires no
+owner socket, seed, wallet database, recovery state or private signing history.
+No automatic messaging or delivery is performed.
+
+### Exact framing and bounds
+
+| Container | Encoding |
+| --- | --- |
+| Complete grant | Eight ASCII bytes `CECVAG01`, then one raw binary age v1 ciphertext to EOF |
+| Authenticated age plaintext | Eight bytes `CECVAG01`, bundle length u32 LE, exactly that many canonical `CECVSB01` bytes |
+| Private key file | One canonical native age X25519 identity string and exactly one LF |
+
+No external length, grant ID, mode, M, network, interval, cut or recipient identifier
+is added. Complete grant maximum32768 bytes; decrypted payload maximum18485;
+embedded bundle maximum18473; secret file maximum256. Existing four-row/four-asset
+and1625-byte manifest caps remain. Reads are bounded regular-file nonblocking I/O.
+The private key reader additionally requires an absolute canonical private parent,
+owned regular mode0600 file, no symlinks and stable descriptor/path identity.
+Comments, extra lines/identities, noncanonical strings and unsupported keys refuse.
+
+Decryption uses only the supplied X25519 identity and library age syntax handling,
+including permitted unknown/grease stanzas. No plugins, SSH identities, keyrings or
+passphrase callbacks are loaded. Plaintext and serialized keys start in zeroizing
+buffers. The reader authenticates to EOF under a maximum-plus-one bound before
+inner parsing; truncation, wrong tags, changed ciphertext, concatenation, trailing
+bytes, inconsistent lengths and malformed bundles refuse. Authentication is not
+snapshot verification: the existing full S05 verifier must then check independent
+M/mode/challenge, context, scope, every receipt, required proof and authenticated
+history. Any required failure exits nonzero without a success report or partial
+totals. No decrypted bundle file, viewer database or import cache is written.
+
+The verified report labels encrypted input and successful envelope authentication
+separately from its receipt/control/spent facts. Receipt-only checks selected
+monetary-checked output associations; control-only adds knowledge at proof generation;
+nullifier mode also checks status through F. Receipt/control spent totals remain
+unchecked. Coverage remains SelectedRecords; OwnerAssertedSnapshot is an assertion
+with completeness unverified. Unique creating-component fees count once, separate
+from selected totals. No net flow, total wealth, available balance, owner identity,
+lawful provenance, exclusive control or post-F freshness is inferred. Successful
+decryption proves neither sender authorship nor recipient exclusivity.
+
+### Publication and lifecycle limits
+
+Both destinations are preflighted before collection. Exclusive no-follow mode0600
+creation publishes ciphertext first and the separate key second; success requires
+file and directory sync plus final identity checks on both. Failure removes only
+new creations whose retained descriptor/parent/path identities still match. A
+substituted or preexisting file is never unlinked. Uncertain private partial output
+is left in place and reported as failure by path, without content.
+
+Two files in different directories are not atomic. A crash can leave an orphan
+ciphertext or private partial creation without reported success. Do not reuse files
+or keys from an uncertain attempt. After collection, retry requires a fresh preview,
+collection, new paths and fresh identity; there is no retained plaintext retry cache,
+automatic reproving, financial rollback or reservation release.
+
+The key is a bearer capability, with no mathematical expiry or one-use property.
+This exporter generates fresh identities for successive exports; external software
+could encrypt more files to an existing public recipient. Deleting/rotating sender
+keys does not revoke saved keys, ciphertexts, reports or knowledge. A cut/interval
+limits the claim, not key lifetime. Disclosed nullifiers can remain linkable after F.
+Losing every key copy loses that ciphertext; wallet recovery cannot reconstruct it.
+
+The public tag/header expose CEC/age versions, framing/recipient types and ciphertext
+length; size may suggest mode or row count. Filenames, filesystem and transfer
+metadata can reveal more. There is no padding/anonymity claim. Scope, amounts,
+inventory, M, cut and proofs are encrypted; separately shared expectations may expose
+metadata. Zeroization does not defeat host compromise, dumps, swap or deliberate
+copies. Continuous scanning, complete holdings, remote revocation, selective erasure,
+GUI and production activation are outside S06. S07 is a separate integrated journey.

@@ -9,6 +9,7 @@
 
 mod composed;
 pub mod control;
+pub mod grant;
 pub mod snapshot;
 pub use composed::{AuthenticatedControl, ControlVerificationError, SpentStatus, verify_control};
 

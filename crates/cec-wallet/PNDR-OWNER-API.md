@@ -726,3 +726,50 @@ completion dispatcher, frozen-row equality checks, plans/jobs/worker routing and
 private IPC with controlled record/history data, nonempty synthetic financial
 sentinels and real S04 proofs. This is owner-boundary component evidence; the full
 protected-owner journey remains S07 and is not claimed by this harness.
+
+
+### Encrypted snapshot delivery (S06)
+
+```text
+cec-wallet snapshot-generate-encrypted (same snapshot options) \
+  --preview-digest CONSENT_HEX32 --out /ABS/PRIVATE_EXPORTS/NEW.grant \
+  --audit-key-out /ABS/SEPARATE_PRIVATE_KEYS/NEW.key
+```
+
+Reuse the approved snapshot preview; encryption adds no actor command or proof
+lifecycle. Both new absolute destinations are preflighted before owner work.
+Their existing canonical owned directories must be exact mode0700, different
+and non-nested; existing targets, aliases, symlinks and FIFOs refuse. The client
+collects/validates in zeroizing memory, generates a fresh independent age X25519
+identity, then publishes ciphertext first and key second as exclusive durable
+mode0600 files. No wallet database/key loader or intermediate plaintext file is
+used. Ordinary success identifies only the two paths and completed status.
+
+The grant is `CECVAG01` plus raw age ciphertext; authenticated plaintext repeats
+the tag, then a u32 LE bundle length and exact canonical S05 bytes. Maximums:
+32768 grant bytes,18485 plaintext bytes,18473 bundle bytes and256 key-file bytes.
+The key is exactly one canonical native X25519 identity line plus LF. It opens all
+approved fields; it is independent of spending/delivery/recovery/wrapping keys.
+Two-file publication is not atomic: crash/failure can leave private partial output.
+Only still-identical owned creations are cleaned up; uncertain leftovers are
+reported by path. Never reuse an uncertain output/key. A later attempt requires
+a fresh preview/collection, new paths and a fresh key; no financial rollback,
+reservation release, cached plaintext or automatic reproving is introduced.
+
+Transfer ciphertext/public verification inputs separately from the key, delivered
+through a separately controlled confidential channel. Confirm approved M/mode
+independently; proof modes use the auditor's challenge. Standalone
+`cec-disclosure verify-grant --grant FILE --audit-key-file ABS` uses the same
+independent history/expectation arguments and full verifier as `verify-snapshot`,
+after complete authenticated decryption. It needs no owner credentials or socket.
+The verified report is sensitive plaintext; failed authentication, framing, scope,
+context, proof or history produces no success report or partial totals.
+
+Copied keys/ciphertexts/reports can be retained indefinitely and cannot be revoked.
+The interval/cut is no key expiry, and wallet recovery cannot reconstruct this key.
+Fresh export keys do not erase disclosed nullifier linkage. Public framing, size,
+filenames and transfer metadata remain exposed. Encryption establishes no sender
+authorship, recipient exclusivity, complete holdings or stronger monetary claim.
+See [disclosure contract](../../docs/disclosure/CONTRACT.md#s06-encrypted-fixed-snapshot)
+for complete standalone syntax, all three modes and lifecycle limits. S07 remains
+separately selected.

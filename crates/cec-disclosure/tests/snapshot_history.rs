@@ -1,4 +1,4 @@
-//! S05 only: fresh five-block-epoch authenticated creation/spend/successor.
+//! S05/S06: fresh five-block-epoch authenticated creation/spend/successor.
 //! Native signatures are real; no live owner/provider/network is started.
 #![cfg(feature = "pndr-local-network-candidate")]
 use cec_abci::{
@@ -14,6 +14,7 @@ use cec_crypto::NativeCrypto;
 use cec_disclosure::{
     SelectedOutputDisclosureV1,
     control::{self, ControlBinding},
+    grant,
     snapshot::{self, Bundle, Coverage, Manifest, Mode, Role, Row},
     verify_receipt,
 };
@@ -38,7 +39,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
@@ -149,6 +150,15 @@ fn receipt_binding(receipt: &cec_disclosure::AuthenticatedReceipt) -> ControlBin
 #[test]
 #[ignore = "explicit S05 real proofs, fresh signed fast-profile fixture and production replay"]
 fn genuine_snapshot_accounting_at_authenticated_cuts() {
+    fresh_fixture(false);
+}
+#[test]
+#[ignore = "explicit S06 final-profile real proofs, fresh signed fast5 fixture and independent encrypted grants"]
+fn genuine_encrypted_grants_at_authenticated_cuts() {
+    fresh_fixture(true);
+}
+fn fresh_fixture(encrypted: bool) {
+    let slice = if encrypted { "S06" } else { "S05" };
     let helper = PathBuf::from(std::env::var_os("CEC_VIEW_OBSERVER").expect("pinned S06 observer"));
     let native_fixture =
         PathBuf::from(std::env::var_os("CEC_VIEW_NATIVE_FIXTURE").expect("Go fixture test binary"));
@@ -172,18 +182,26 @@ fn genuine_snapshot_accounting_at_authenticated_cuts() {
             cec_core::pndr_dpos_s06_binding::abi(role)
         );
     }
+    let roots = if encrypted {
+        cec_core::pndr_dpos_s06_binding::VIEW_GRANT_ROOTS
+    } else {
+        cec_core::pndr_dpos_s06_binding::VIEW_SNAPSHOT_ROOTS
+    };
     let root = PathBuf::from(
-        std::env::var_os("CEC_VIEW_S05_ROOT")
-            .unwrap_or_else(|| cec_core::pndr_dpos_s06_binding::VIEW_SNAPSHOT_ROOTS[0].into()),
+        std::env::var_os(if encrypted {
+            "CEC_VIEW_S06_ROOT"
+        } else {
+            "CEC_VIEW_S05_ROOT"
+        })
+        .unwrap_or_else(|| roots[0].into()),
     );
     assert!(
-        cec_core::pndr_dpos_s06_binding::VIEW_SNAPSHOT_ROOTS
-            .iter()
-            .any(|s| root == Path::new(s)),
-        "exact independently authorized S05 root"
+        roots.iter().any(|s| root == Path::new(s)),
+        "exact independently authorized {slice} root"
     );
-    if std::env::var_os("CEC_VIEW_S05_CONTINUE").as_deref()
-        == Some(std::ffi::OsStr::new("verify-complete-prefix"))
+    if !encrypted
+        && std::env::var_os("CEC_VIEW_S05_CONTINUE").as_deref()
+            == Some(std::ffi::OsStr::new("verify-complete-prefix"))
     {
         assert!(root.join("completed-schedule.jsonl").is_file());
         assert!(
@@ -212,7 +230,7 @@ fn genuine_snapshot_accounting_at_authenticated_cuts() {
             expected.ledger().staking().unwrap().config().epoch_blocks(),
             5
         );
-        finish_fixture(&root, &helper, &expected);
+        finish_fixture(&root, &helper, &expected, false);
         return;
     }
     assert!(
@@ -225,7 +243,7 @@ fn genuine_snapshot_accounting_at_authenticated_cuts() {
     }
     private_dir(&root);
     let directory = root.canonicalize().unwrap();
-    println!("S05 signed fixture retained at {}", directory.display());
+    println!("{slice} signed fixture retained at {}", directory.display());
     let log = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -370,7 +388,7 @@ fn genuine_snapshot_accounting_at_authenticated_cuts() {
             commission: 0,
             maximum_commission: 0,
             self_bond_minimum: 1,
-            metadata: "CEC-VIEW S05 isolated offline fixture".into(),
+            metadata: format!("CEC-VIEW {slice} isolated offline fixture"),
             sequence: 0,
             paused: false,
             retired: false,
@@ -492,7 +510,7 @@ fn genuine_snapshot_accounting_at_authenticated_cuts() {
         .collect::<Vec<_>>();
     let binding = json!({"capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),"restored_owner_root":directory.join("restored/bob"),"owners":([("alice","p"),("bob","q"),("carol","r")]).into_iter().enumerate().map(|(i,(name,role))|json!({"owner":name,"owner_key_hex":hex::encode(fresh_owner_keys[i]),"owner_root":directory.join("w").join(role),"endpoint_root":directory.join(role)})).collect::<Vec<_>>(),"workers":public_workers});
     assert!(cec_core::pndr_dpos_s06_binding::verify(&binding).is_ok());
-    let nodes=ledger.descriptor().members().iter().enumerate().map(|(i,member)|{let pool=genesis.partition().pools().iter().find(|p|p.registration.consensus==member.comet_public_key).unwrap();let base=37000+i*10;json!({"cec_public_key_hex":hex::encode(member.cec_public_key),"comet_public_key_hex":hex::encode(member.comet_public_key),"transport_peer_id":member.transport_peer_id.to_string(),"engine_node_id":format!("{:040x}",i+1),"api_address":format!("127.0.0.1:{}",base),"abci_address":format!("127.0.0.1:{}",base+1),"engine_rpc":format!("127.0.0.1:{}",base+2),"engine_p2p_address":format!("127.0.0.1:{}",base+3),"transport_address":format!("/ip4/127.0.0.1/tcp/{}",base+4),"engine_config_path":directory.join(format!("native/validators/v{i:03}/config/config.toml")),"engine_config_sha256_hex":hex::encode(sha(format!("S05 offline no service config {i}").as_bytes())),"pool_id_hex":hex::encode(pool.registration.pool),"operator_public_key_hex":hex::encode(pool.registration.operator),"initial_power":u64::try_from(pool.power).unwrap()})}).collect::<Vec<_>>();
+    let nodes=ledger.descriptor().members().iter().enumerate().map(|(i,member)|{let pool=genesis.partition().pools().iter().find(|p|p.registration.consensus==member.comet_public_key).unwrap();let base=37000+i*10;json!({"cec_public_key_hex":hex::encode(member.cec_public_key),"comet_public_key_hex":hex::encode(member.comet_public_key),"transport_peer_id":member.transport_peer_id.to_string(),"engine_node_id":format!("{:040x}",i+1),"api_address":format!("127.0.0.1:{}",base),"abci_address":format!("127.0.0.1:{}",base+1),"engine_rpc":format!("127.0.0.1:{}",base+2),"engine_p2p_address":format!("127.0.0.1:{}",base+3),"transport_address":format!("/ip4/127.0.0.1/tcp/{}",base+4),"engine_config_path":directory.join(format!("native/validators/v{i:03}/config/config.toml")),"engine_config_sha256_hex":hex::encode(sha(format!("{slice} offline no service config {i}").as_bytes())),"pool_id_hex":hex::encode(pool.registration.pool),"operator_public_key_hex":hex::encode(pool.registration.operator),"initial_power":u64::try_from(pool.power).unwrap()})}).collect::<Vec<_>>();
     let authorization=cj::encode(&json!({"schema_version":"cec-dpos-s06-local-network-authorization-v3","run_id":hex::encode(&network[..16]),"network_id_hex":hex::encode(ledger.context().network),"config_hash_hex":hex::encode(ledger.context().config),"genesis_hash_hex":hex::encode(ledger.genesis_hash()),"engine_genesis_sha256_hex":hex::encode(engine_sha),"proof_profile_id_hex":hex::encode(artifacts.identity()),"genesis_artifact_hex":hex::encode(genesis_trust.artifact),"resource_policy_id_hex":hex::encode(policy.id().unwrap()),"descriptor_id_hex":hex::encode(trust.descriptor),"local_profile_hex":hex::encode(cec_core::pndr_s28_capacity::DposS06Local::identity()),"native_artifacts":template["native_artifacts"],"optional_selection":{"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},"pndr_binding":binding,"nodes":nodes})).unwrap();
     ledger
         .authorize_dpos_s06_local(&authorization, engine_sha)
@@ -717,7 +735,7 @@ fn genuine_snapshot_accounting_at_authenticated_cuts() {
         &authorization,
     )
     .unwrap();
-    finish_fixture(&directory, &helper, &expected);
+    finish_fixture(&directory, &helper, &expected, encrypted);
 }
 
 fn run_cli(
@@ -730,15 +748,36 @@ fn run_cli(
     mode: Mode,
     challenge: Option<Id>,
 ) -> std::process::Output {
+    run_snapshot_cli(
+        directory, helper, expected, height, bundle, None, manifest, mode, challenge,
+    )
+}
+fn run_snapshot_cli(
+    directory: &Path,
+    helper: &Path,
+    expected: &ApplicationGenesis,
+    height: u64,
+    input: &Path,
+    audit_key: Option<&Path>,
+    manifest: Id,
+    mode: Mode,
+    challenge: Option<Id>,
+) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cec-disclosure"));
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C")
         .env("RAYON_NUM_THREADS", "2");
-    cmd.arg("verify-snapshot")
-        .arg("--snapshot")
-        .arg(bundle)
-        .arg("--expected-manifest")
+    if let Some(key) = audit_key {
+        cmd.arg("verify-grant")
+            .arg("--grant")
+            .arg(input)
+            .arg("--audit-key-file")
+            .arg(key);
+    } else {
+        cmd.arg("verify-snapshot").arg("--snapshot").arg(input);
+    }
+    cmd.arg("--expected-manifest")
         .arg(hex::encode(manifest))
         .arg("--mode")
         .arg(match mode {
@@ -910,7 +949,7 @@ fn assert_accounting(checked: &snapshot::AuthenticatedSnapshot, cut: u64, mode: 
 
 // This continuation only replays an immutable completed prefix and preserves all
 // generated proofs. It neither reconstructs native keys nor mutates old S04 evidence.
-fn finish_fixture(directory: &Path, helper: &Path, expected: &ApplicationGenesis) {
+fn finish_fixture(directory: &Path, helper: &Path, expected: &ApplicationGenesis, encrypted: bool) {
     let records_bytes = Zeroizing::new(fs::read(directory.join("selected-records.bin")).unwrap());
     let records = records_bytes
         .chunks_exact(cec_disclosure::SELECTED_OUTPUT_DISCLOSURE_V1_LEN)
@@ -973,6 +1012,12 @@ fn finish_fixture(directory: &Path, helper: &Path, expected: &ApplicationGenesis
             base,
         )
     });
+    if encrypted {
+        finish_grants(
+            directory, helper, expected, &short, &full, &nf1, &nf2, &only, &receipt, base,
+        );
+        return;
+    }
     let mut reports = vec![];
     for (name, bundle, history, height) in [
         ("nf-F1", &nf1, &short, 2),
@@ -1339,4 +1384,392 @@ fn finish_fixture(directory: &Path, helper: &Path, expected: &ApplicationGenesis
         "PASS: genuine signed fast5 H1 two-asset self-payment/H2 spend/H3 successor; four independent snapshot modes/cuts and {} refusals",
         refusals.len()
     );
+}
+
+// All grant cases share the one freshly authenticated S06 prefix. This is a
+// delivery/verification composition fixture, not a protected-owner journey.
+fn finish_grants(
+    directory: &Path,
+    helper: &Path,
+    expected: &ApplicationGenesis,
+    short: &VerifiedReplay,
+    full: &VerifiedReplay,
+    nf1: &Bundle,
+    nf2: &Bundle,
+    only: &Bundle,
+    receipt: &Bundle,
+    base: Id,
+) {
+    let grants = directory.join("grants");
+    let keys = directory.join("audit-keys");
+    private_dir(&grants);
+    private_dir(&keys);
+    let mut reports = vec![];
+    for (name, bundle, history, height) in [
+        ("nf-F1", nf1, short, 2),
+        ("nf-F2", nf2, full, 3),
+        ("only-F2", only, full, 3),
+        ("receipt-F2", receipt, full, 3),
+    ] {
+        let bytes = bundle.encode().unwrap();
+        let m = bundle.manifest.digest().unwrap();
+        let challenge = (bundle.manifest.mode != Mode::ReceiptOnly).then_some(base);
+        let checked = snapshot::verify(
+            &bytes,
+            m,
+            bundle.manifest.mode,
+            challenge,
+            history,
+            expected,
+        )
+        .unwrap();
+        assert_accounting(&checked, height - 1, bundle.manifest.mode);
+        let (grant_path, key_path) = stored_grant(&grants, &keys, name, &bytes, false);
+        let key_bytes = grant::read_audit_key(&key_path).unwrap();
+        assert!(
+            grant::decrypt_snapshot(&fs::read(&grant_path).unwrap(), &key_bytes).unwrap() == bytes
+        );
+        let out = run_snapshot_cli(
+            directory,
+            helper,
+            expected,
+            height,
+            &grant_path,
+            Some(&key_path),
+            m,
+            bundle.manifest.mode,
+            challenge,
+        );
+        assert!(
+            out.status.success(),
+            "standalone grant {name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["status"], "AUTHENTICATED_SNAPSHOT");
+        assert_eq!(report["plaintext"], false);
+        assert_eq!(report["input_format"], "CECVAG01");
+        assert_eq!(
+            report["input_encryption"]["status"],
+            "AUTHENTICATED_AGE_ENVELOPE"
+        );
+        assert_eq!(
+            report["input_encryption"]["sender_authorship"],
+            "NOT_ESTABLISHED"
+        );
+        assert_eq!(
+            report["input_encryption"]["recipient_exclusivity"],
+            "NOT_CERTIFIED"
+        );
+        assert_eq!(report["report_contains_sensitive_plaintext"], true);
+        assert_eq!(report["public_cec_fee_total"], "7");
+        assert_eq!(report["rows"].as_array().unwrap().len(), 4);
+        assert_eq!(report["assets"].as_array().unwrap().len(), 2);
+        assert_eq!(report["cut_height"], (height - 1).to_string());
+        assert_eq!(report["anchor_height"], height.to_string());
+        assert_eq!(report["creation_start"], "1");
+        assert_eq!(report["creation_end"], "1");
+        assert_eq!(report["verified_coverage"], "SelectedRecords");
+        assert_eq!(
+            report["coverage"],
+            if bundle.manifest.coverage == Coverage::OwnerAssertedSnapshot {
+                "OwnerAssertedSnapshot"
+            } else {
+                "SelectedRecords"
+            }
+        );
+        for total in report["assets"].as_array().unwrap() {
+            let (output, spent) = if total["asset_id"] == hex::encode(NATIVE) {
+                (993, if height == 3 { 100 } else { 0 })
+            } else {
+                assert_eq!(total["asset_id"], hex::encode([19; 32]));
+                (500, 0)
+            };
+            assert_eq!(total["selected_output_total"], output.to_string());
+            if bundle.manifest.mode == Mode::Nullifier {
+                assert_eq!(
+                    total["selected_unspent_at_cut"],
+                    (output - spent).to_string()
+                );
+                assert_eq!(total["selected_spent_by_cut"], spent.to_string());
+                assert_eq!(report["spent_totals_status"], "CHECKED_AT_CUT");
+            } else {
+                assert!(total["selected_unspent_at_cut"].is_null());
+                assert!(total["selected_spent_by_cut"].is_null());
+                assert_eq!(report["spent_totals_status"], "NOT_CHECKED");
+            }
+        }
+        write(
+            &directory.join(format!("verified-grant-{name}.json")),
+            &out.stdout,
+        );
+        reports.push(report);
+    }
+    // Random ciphertexts alone would not prove new keys: compare both secret
+    // identity lines and derived public recipients without printing either.
+    let bytes = nf2.encode().unwrap();
+    let first = grant::encrypt_snapshot(&bytes).unwrap();
+    let second = grant::encrypt_snapshot(&bytes).unwrap();
+    assert!(first.audit_key != second.audit_key);
+    assert!(first.ciphertext != second.ciphertext);
+    let public = |key: &[u8]| {
+        std::str::from_utf8(&key[..key.len() - 1])
+            .unwrap()
+            .parse::<age::x25519::Identity>()
+            .unwrap()
+            .to_public()
+            .to_string()
+    };
+    assert!(public(&first.audit_key) != public(&second.audit_key));
+    assert!(grant::decrypt_snapshot(&first.ciphertext, &first.audit_key).unwrap() == bytes);
+    assert!(grant::decrypt_snapshot(&second.ciphertext, &second.audit_key).unwrap() == bytes);
+    assert!(grant::decrypt_snapshot(&first.ciphertext, &second.audit_key).is_err());
+    assert!(grant::decrypt_snapshot(&second.ciphertext, &first.audit_key).is_err());
+    // The standalone viewer also refuses a wrong private key before history.
+    let wrong_key_path = keys.join("wrong-key.txt");
+    write(&wrong_key_path, &second.audit_key);
+    assert_refusal(
+        run_snapshot_cli(
+            directory,
+            helper,
+            expected,
+            3,
+            &grants.join("nf-F2.grant"),
+            Some(&wrong_key_path),
+            nf2.manifest.digest().unwrap(),
+            Mode::Nullifier,
+            Some(base),
+        ),
+        "wrong-disclosure-key",
+    );
+
+    let mut refusals = vec!["wrong-disclosure-key".to_owned()];
+    let mut refuse = |name: &str,
+                      bytes: &[u8],
+                      m: Id,
+                      mode: Mode,
+                      challenge: Option<Id>,
+                      malformed: bool,
+                      expected_error: Option<snapshot::Error>| {
+        if let Some(wanted) = expected_error {
+            let actual = snapshot::verify(bytes, m, mode, challenge, full, expected)
+                .err()
+                .expect("invalid snapshot");
+            assert_eq!(
+                actual, wanted,
+                "{name}: must reach selected verification boundary"
+            );
+        }
+        let (grant_path, key_path) = stored_grant(&grants, &keys, name, bytes, malformed);
+        let grant_bytes = fs::read(&grant_path).unwrap();
+        let key = grant::read_audit_key(&key_path).unwrap();
+        if !malformed {
+            assert!(
+                grant::decrypt_snapshot(&grant_bytes, &key)
+                    .unwrap()
+                    .as_slice()
+                    == bytes
+            );
+        }
+        assert_refusal(
+            run_snapshot_cli(
+                directory,
+                helper,
+                expected,
+                3,
+                &grant_path,
+                Some(&key_path),
+                m,
+                mode,
+                challenge,
+            ),
+            name,
+        );
+        refusals.push(name.to_owned());
+    };
+    let m = nf2.manifest.digest().unwrap();
+    refuse(
+        "wrong-independent-M",
+        &bytes,
+        [99; 32],
+        Mode::Nullifier,
+        Some(base),
+        false,
+        Some(snapshot::Error::ExpectedManifest),
+    );
+    refuse(
+        "wrong-independent-mode",
+        &bytes,
+        m,
+        Mode::ControlOnly,
+        Some(base),
+        false,
+        Some(snapshot::Error::Mode),
+    );
+    refuse(
+        "wrong-independent-challenge",
+        &bytes,
+        m,
+        Mode::Nullifier,
+        Some([82; 32]),
+        false,
+        None,
+    );
+    let mut corrupt = nf2.clone();
+    let last = corrupt.attachments[2].len() - 1;
+    corrupt.attachments[2][last] ^= 1;
+    let corrupt_bytes = corrupt.encode().unwrap();
+    assert!(matches!(
+        snapshot::verify(
+            &corrupt_bytes,
+            m,
+            Mode::Nullifier,
+            Some(base),
+            full,
+            expected
+        ),
+        Err(snapshot::Error::Control(_))
+    ));
+    refuse(
+        "corrupt-required-proof",
+        &corrupt_bytes,
+        m,
+        Mode::Nullifier,
+        Some(base),
+        false,
+        None,
+    );
+    let receipt_bytes = receipt.encode().unwrap();
+    let receipt_m = receipt.manifest.digest().unwrap();
+    let mut asset = receipt.clone();
+    asset.manifest.assets = vec![NATIVE];
+    refuse(
+        "receipt-asset-scope-new-M",
+        &asset.encode().unwrap(),
+        asset.manifest.digest().unwrap(),
+        Mode::ReceiptOnly,
+        None,
+        false,
+        Some(snapshot::Error::Scope),
+    );
+    let mut window = receipt.clone();
+    window.manifest.creation_start = 2;
+    window.manifest.creation_end = 2;
+    refuse(
+        "receipt-window-scope-new-M",
+        &window.encode().unwrap(),
+        window.manifest.digest().unwrap(),
+        Mode::ReceiptOnly,
+        None,
+        false,
+        Some(snapshot::Error::Scope),
+    );
+    let mut network = receipt.clone();
+    network.manifest.context.network[0] ^= 1;
+    refuse(
+        "receipt-network-context-new-M",
+        &network.encode().unwrap(),
+        network.manifest.digest().unwrap(),
+        Mode::ReceiptOnly,
+        None,
+        false,
+        Some(snapshot::Error::Context),
+    );
+    let mut extra_asset = receipt.clone();
+    extra_asset.manifest.assets.push([20; 32]);
+    refuse(
+        "extra-approved-asset",
+        &extra_asset.encode().unwrap(),
+        receipt_m,
+        Mode::ReceiptOnly,
+        None,
+        false,
+        Some(snapshot::Error::ExpectedManifest),
+    );
+    // Compare a three-row approval against a coherent fourth real row, keeping
+    // the independent approved M. The cap must not mask inventory checking.
+    let mut subset = receipt.clone();
+    subset.manifest.rows.pop();
+    refuse(
+        "extra-approved-record",
+        &receipt_bytes,
+        subset.manifest.digest().unwrap(),
+        Mode::ReceiptOnly,
+        None,
+        false,
+        Some(snapshot::Error::ExpectedManifest),
+    );
+    let mut malformed = receipt_bytes.clone();
+    malformed[0] ^= 1;
+    refuse(
+        "authenticated-malformed-bundle",
+        &malformed,
+        receipt_m,
+        Mode::ReceiptOnly,
+        None,
+        true,
+        None,
+    );
+    drop(refuse);
+    write(&directory.join("result.json"), &serde_json::to_vec(&json!({
+        "schema":"cec-view-s06-focused-history-v1","status":"PASS",
+        "fixture_scope":"fresh offline signed two-asset monetary history and independent grant processes; controlled fixture, no live owner or services",
+        "profile":"DposS06Local","epoch_blocks":5,"native_headers":3,"monetary_proofs":2,"genesis_owner_proofs":4,
+        "creation_height":1,"spend_height":2,"successor_height":3,"creation_range":[1,1],"selected_rows":4,"selected_assets":2,
+        "selected_cec_output_total":"993","selected_token_output_total":"500","f1_cec_unspent":"993","f2_cec_unspent":"893",
+        "token_unspent":"500","unique_creation_cec_fee":"7","native_funded_fees":"14",
+        "nam_profile":hex::encode(expected.ledger().descriptor().profile_id()),"control_profile":hex::encode(control::profile_identity().unwrap()),
+        "lock_sha256":hex::encode(sha(include_bytes!("../../../Cargo.lock"))),"observer_sha256":hex::encode(sha(&fs::read(helper).unwrap())),
+        "verifier_sha256":hex::encode(sha(&fs::read(env!("CARGO_BIN_EXE_cec-disclosure")).unwrap())),"engine_genesis_sha256":hex::encode(expected.engine_sha256()),
+        "descriptor_id":hex::encode(cec_ledger::descriptor_digest(expected.ledger().descriptor().bytes())),"genesis_artifact":hex::encode(expected.ledger().descriptor().nam_genesis().artifact_identity()),
+        "r2_fresh_proof_checks":short.work().proof_checks,"r3_fresh_proof_checks":full.work().proof_checks,
+        "standalone_results":reports.len(),"standalone_refusals":refusals,
+        "fresh_identity_recipient_and_ciphertext_distinct":true,"both_matching_keys_exact_recovery":true,"both_crossed_keys_refused":true,
+        "standalone_environment":"cleared; PATH LANG RAYON_NUM_THREADS only; no owner socket, wallet, seed or recovery credential"
+    })).unwrap());
+    println!(
+        "PASS: fresh signed fast5 H1/H2/H3; four independent encrypted modes/cuts, key isolation and {} composition refusals",
+        refusals.len()
+    );
+}
+
+fn stored_grant(
+    grants: &Path,
+    keys: &Path,
+    name: &str,
+    bytes: &[u8],
+    malformed: bool,
+) -> (PathBuf, PathBuf) {
+    use age::secrecy::ExposeSecret;
+    let (ciphertext, key) = if malformed {
+        // Test-only bypass: valid age authentication over intentionally invalid
+        // inner S05 bytes must still refuse. No production unverified API.
+        let identity = age::x25519::Identity::generate();
+        let mut payload = Zeroizing::new(b"CECVAG01".to_vec());
+        payload.extend(u32::try_from(bytes.len()).unwrap().to_le_bytes());
+        payload.extend_from_slice(bytes);
+        let mut ciphertext = b"CECVAG01".to_vec();
+        ciphertext.extend(age::encrypt(&identity.to_public(), &payload).unwrap());
+        let serialized = identity.to_string();
+        let mut key = Zeroizing::new(Vec::with_capacity(serialized.expose_secret().len() + 1));
+        key.extend_from_slice(serialized.expose_secret().as_bytes());
+        key.push(b'\n');
+        (ciphertext, key)
+    } else {
+        let encrypted = grant::encrypt_snapshot(bytes).unwrap();
+        (encrypted.ciphertext, encrypted.audit_key)
+    };
+    let grant_path = grants.join(format!("{name}.grant"));
+    let key_path = keys.join(format!("{name}.txt"));
+    write(&grant_path, &ciphertext);
+    write(&key_path, &key);
+    assert_eq!(
+        fs::metadata(&grant_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    (grant_path, key_path)
 }

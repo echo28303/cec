@@ -377,6 +377,9 @@ pub fn run(args: &[String]) -> Result<Outcome> {
             } else {
                 "SelectedRecords only"
             });
+            v["encrypted_delivery_notice"] = json!(
+                "Encrypted export uses a fresh independent disclosure key, delivered separately. It opens all approved fields in this snapshot. Recipients can retain the key, ciphertext and plaintext indefinitely; deleting or rotating your copy cannot revoke theirs."
+            );
             Ok(success(v))
         }
         #[cfg(feature = "pndr-send-candidate")]
@@ -398,6 +401,30 @@ pub fn run(args: &[String]) -> Result<Outcome> {
             Ok(success(
                 json!({"status":"OWNER_SNAPSHOT_EXPORTED","path":destination}),
             ))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "snapshot-generate-encrypted" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = snapshot_request(&mut options)?;
+            let digest = control_hex(take(&mut options, "--preview-digest")?)?;
+            let destination = take(&mut options, "--out")?;
+            let key_destination = take(&mut options, "--audit-key-out")?;
+            if destination.len() > 4096 || key_destination.len() > 4096 {
+                return Err(CliError::Command);
+            }
+            done(&options)?;
+            crate::runtime_client::snapshot_generate_encrypted(
+                socket,
+                request,
+                digest,
+                Path::new(destination),
+                Path::new(key_destination),
+            )?;
+            Ok(success(json!({
+                "status":"OWNER_ENCRYPTED_SNAPSHOT_EXPORTED",
+                "grant_path":destination,
+                "audit_key_path":key_destination
+            })))
         }
         #[cfg(feature = "pndr-send-candidate")]
         "control-preview" => {
@@ -510,7 +537,7 @@ pub fn main_entry() -> ExitCode {
         );
         #[cfg(feature = "pndr-send-candidate")]
         println!(
-            "cec-wallet snapshot-preview --socket ABS --selectors incoming:HEX32:INDEX:false,outgoing:HEX16:INDEX:true --assets HEX32[,HEX32] --creation-start L --creation-end U --cut F --mode receipt-only|control-only|nullifier [--challenge HEX32] [--coverage selected-records|owner-asserted-snapshot]\ncec-wallet snapshot-generate (same options) --preview-digest HEX32 --out NEW_PRIVATE_BUNDLE\nSnapshots: 1-4 explicit rows, 1-4 assets, max18473 binary bytes; proof modes require challenge; receipt-only forbids challenge and owner assertion. Nullifiers reveal lasting spend linkage. No independently verified complete-wallet coverage.\ncec-wallet control-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --mode control-only|nullifier --challenge HEX32\ncec-wallet control-generate (same selection/mode/challenge) --preview-digest HEX32 --out NEW_PRIVATE_ATTACHMENT\nNullifier mode explicitly reveals this note's spend-linking nullifier, potentially indefinitely. Knowledge is at proof generation, not historical ownership at the bound cut. The preview expires after 120 seconds."
+            "cec-wallet snapshot-preview --socket ABS --selectors incoming:HEX32:INDEX:false,outgoing:HEX16:INDEX:true --assets HEX32[,HEX32] --creation-start L --creation-end U --cut F --mode receipt-only|control-only|nullifier [--challenge HEX32] [--coverage selected-records|owner-asserted-snapshot]\ncec-wallet snapshot-generate (same options) --preview-digest HEX32 --out NEW_PRIVATE_BUNDLE\ncec-wallet snapshot-generate-encrypted (same options) --preview-digest HEX32 --out NEW_ABSOLUTE_GRANT --audit-key-out NEW_ABSOLUTE_KEY\nEncrypted grants: max32768 bytes, decrypted payload max18485 bytes, key file max256 bytes. Both outputs must be new in separate non-nested canonical private directories. A fresh independent age X25519 key opens every approved snapshot field; deliver it separately through a confidential channel. Keys are not expiring or revocable; recipients can retain copies indefinitely. Two-file publication is not atomic: a crash can leave private partial files. After an uncertain or failed collected export, obtain a fresh preview and use new paths; never reuse its key. Encryption does not establish sender identity, completeness, balances or provenance.\nSnapshots: 1-4 explicit rows, 1-4 assets, max18473 binary bytes; proof modes require challenge; receipt-only forbids challenge and owner assertion. Nullifiers reveal lasting spend linkage. No independently verified complete-wallet coverage.\ncec-wallet control-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --mode control-only|nullifier --challenge HEX32\ncec-wallet control-generate (same selection/mode/challenge) --preview-digest HEX32 --out NEW_PRIVATE_ATTACHMENT\nNullifier mode explicitly reveals this note's spend-linking nullifier, potentially indefinitely. Knowledge is at proof generation, not historical ownership at the bound cut. The preview expires after 120 seconds."
         );
         return ExitCode::SUCCESS;
     }
