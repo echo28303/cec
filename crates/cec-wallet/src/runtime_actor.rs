@@ -78,7 +78,13 @@ pub(crate) enum Pool {
 }
 /// A ticket is correlation DATA; it cannot authorize a payment, root or proof.
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TicketScope {
+    Durable,
+    Disclosure,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JobTicket {
+    pub scope: TicketScope,
     pub id: [u8; 32],
     pub generation: u64,
 }
@@ -140,6 +146,7 @@ pub(crate) trait Backend: Send + 'static {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError>;
+    fn undelivered_private(&mut self, _command: &TypedRuntimeCommand) {}
     fn select_work(
         &mut self,
         pool: Pool,
@@ -587,7 +594,11 @@ impl LateReadKey {
         match command {
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommand::DisclosurePreview { .. }
-            | TypedRuntimeCommand::DisclosureExport { .. } => None,
+            | TypedRuntimeCommand::DisclosureExport { .. }
+            | TypedRuntimeCommand::ControlPreview { .. }
+            | TypedRuntimeCommand::ControlStart { .. }
+            | TypedRuntimeCommand::ControlCollect { .. }
+            | TypedRuntimeCommand::ControlCancel { .. } => None,
             TypedRuntimeCommand::Status => Some(Self::Status),
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommand::ContactPayment {
@@ -622,7 +633,11 @@ struct LateObservation {
 impl LateObservation {
     fn capture(key: LateReadKey, response: RuntimeResponse) -> Option<Self> {
         #[cfg(feature = "pndr-send-candidate")]
-        if response.disclosure_preview.is_some() || response.disclosure_export.is_some() {
+        if response.disclosure_preview.is_some()
+            || response.disclosure_export.is_some()
+            || response.control_preview.is_some()
+            || response.control_job.is_some()
+        {
             return None;
         }
         if response.status != ResponseStatus::Observed || response.error_code.is_some() {
@@ -865,7 +880,7 @@ fn run<B: Backend>(
                             eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_begin kind={kind} normal_commands={}", stats.normal_commands);
                             std::time::Instant::now()
                         });
-                        match safe_execute(&mut backend, command) {
+                        match safe_execute(&mut backend, command.clone()) {
                             Ok(response) => {
                                 #[cfg(test)]
                                 if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
@@ -888,6 +903,7 @@ fn run<B: Backend>(
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=reply kind={kind} delivered={} normal_commands={}", delivery.is_ok(), stats.normal_commands);
                                 }
                                 if let Err(TrySendError::Disconnected(response)) = delivery {
+                                    backend.undelivered_private(&command);
                                     if backend.retain_late_observations()
                                         && proof_outstanding == 0
                                         && network_outstanding == 0
@@ -1324,6 +1340,7 @@ mod shutdown_race_tests {
             self.selected = true;
             self.persist()?;
             let ticket = JobTicket {
+                scope: TicketScope::Durable,
                 id: [7; 32],
                 generation: 1,
             };
@@ -1680,6 +1697,33 @@ mod late_read_tests {
             })
             .is_none()
         );
+        let request = crate::pndr_control::ControlRequest {
+            selector: selector.clone(),
+            mode: crate::pndr_control::ControlMode::ControlOnly,
+            challenge: [4; 32],
+        };
+        for command in [
+            TypedRuntimeCommand::ControlPreview {
+                request: request.clone(),
+            },
+            TypedRuntimeCommand::ControlStart {
+                request,
+                preview_digest: [5; 32],
+                token: [6; 32],
+            },
+            TypedRuntimeCommand::ControlCollect { token: [6; 32] },
+            TypedRuntimeCommand::ControlCancel { token: [6; 32] },
+        ] {
+            assert!(LateReadKey::command(&command).is_none());
+        }
+        let mut private_response = RuntimeResponse::new(ResponseStatus::Observed);
+        private_response.control_job = Some(crate::pndr_control::ControlJobResponse {
+            token: [6; 32],
+            preview_digest: [5; 32],
+            state: crate::pndr_control::ControlJobState::Pending,
+            attachment: vec![],
+        });
+        assert!(LateObservation::capture(LateReadKey::Status, private_response).is_none());
         let mut response = RuntimeResponse::new(ResponseStatus::Observed);
         response.disclosure_export = Some(crate::pndr_disclosure::DisclosureExport {
             selector,
@@ -1868,6 +1912,7 @@ mod late_read_tests {
                 self.busy = true;
                 return Ok(Some(WorkJob::Network {
                     ticket: JobTicket {
+                        scope: TicketScope::Durable,
                         id: [1; 32],
                         generation: 1,
                     },

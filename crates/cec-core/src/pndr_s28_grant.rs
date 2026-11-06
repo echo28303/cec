@@ -36,6 +36,11 @@ pub const VIEW_S03_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s03/r1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s03/r2",
 ];
+/// Independently authorized S04 signed-history fixtures; no retained state reuse.
+pub const VIEW_S04_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s04/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s04/r2",
+];
 const NAM_S12_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04",

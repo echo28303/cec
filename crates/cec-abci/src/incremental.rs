@@ -456,6 +456,18 @@ impl VerifiedIncremental {
         self.check_current()?;
         result
     }
+    /// Native anchor in this authenticated prefix. The protected selection is
+    /// checked on both sides of the read, as for historical application hashes.
+    pub fn native_block_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
+        self.check_current()?;
+        let result = if height == 0 || height > self.height() {
+            Err(ReplayError::Evidence)
+        } else {
+            evidence_at(&mut self.evidence, &self.evidence_root, height).map(|e| e.block_hash)
+        };
+        self.check_current()?;
+        result
+    }
 }
 
 struct RestoredPublic {

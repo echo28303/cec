@@ -140,6 +140,55 @@ fn disclosure_selector(
 }
 
 #[cfg(feature = "pndr-send-candidate")]
+fn control_request(
+    options: &mut BTreeMap<&str, &str>,
+) -> Result<crate::pndr_control::ControlRequest> {
+    use crate::pndr_control::{ControlMode, ControlRequest};
+    let selector = disclosure_selector(options)?;
+    let mode = match take(options, "--mode")? {
+        "control-only" => ControlMode::ControlOnly,
+        "nullifier" => ControlMode::Nullifier,
+        _ => return Err(CliError::Command),
+    };
+    let challenge = control_hex(take(options, "--challenge")?)?;
+    Ok(ControlRequest {
+        selector,
+        mode,
+        challenge,
+    })
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn control_hex(value: &str) -> Result<[u8; 32]> {
+    if value.len() != 64 || value != value.to_ascii_lowercase() {
+        return Err(CliError::Command);
+    }
+    hex::decode(value)
+        .map_err(|_| CliError::Command)?
+        .try_into()
+        .map_err(|_| CliError::Command)
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn control_preview_value(preview: crate::pndr_control::ControlPreview) -> Result<Value> {
+    let mut value = serde_json::to_value(&preview).map_err(|_| CliError::Evidence)?;
+    value["selection"] = disclosure_preview_value(preview.selection.clone())?;
+    value["request"]["challenge"] = json!(hex::encode(preview.request.challenge));
+    value["proof_profile"] = json!(hex::encode(preview.proof_profile));
+    value["statement_digest"] = json!(hex::encode(preview.statement_digest));
+    value["preview_digest"] = json!(hex::encode(preview.preview_digest));
+    for (field, id) in [
+        ("engine_genesis_sha256", preview.cut.engine_genesis_sha256),
+        ("cut_state_hash", preview.cut.cut_state_hash),
+        ("anchor_block_hash", preview.cut.anchor_block_hash),
+    ] {
+        value["cut"][field] = json!(hex::encode(id));
+    }
+    value["status"] = json!("OWNER_CONTROL_PREVIEW");
+    value["knowledge_time"] =
+        json!("Proof generation; historical cut does not prove past ownership");
+    Ok(value)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
 fn disclosure_preview_value(preview: crate::pndr_disclosure::DisclosurePreview) -> Result<Value> {
     // Explicit preview DTO only: it has neither rho nor encoded opening bytes.
     let mut value = serde_json::to_value(&preview).map_err(|_| CliError::Evidence)?;
@@ -234,6 +283,35 @@ pub fn run(args: &[String]) -> Result<Outcome> {
     let mut options = parse_options(rest)?;
     match command.as_str() {
         #[cfg(feature = "pndr-send-candidate")]
+        "control-preview" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = control_request(&mut options)?;
+            done(&options)?;
+            Ok(success(control_preview_value(
+                crate::runtime_client::control_preview(socket, request)?,
+            )?))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "control-generate" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = control_request(&mut options)?;
+            let digest = control_hex(take(&mut options, "--preview-digest")?)?;
+            let destination = take(&mut options, "--out")?;
+            if destination.len() > 4096 {
+                return Err(CliError::Command);
+            }
+            done(&options)?;
+            crate::runtime_client::control_generate(
+                socket,
+                request,
+                digest,
+                Path::new(destination),
+            )?;
+            Ok(success(
+                json!({"status":"OWNER_CONTROL_EXPORTED","path":destination}),
+            ))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
         "disclosure-preview" => {
             let socket = Path::new(take(&mut options, "--socket")?);
             let selector = disclosure_selector(&mut options)?;
@@ -312,6 +390,10 @@ pub fn main_entry() -> ExitCode {
         #[cfg(feature = "pndr-send-candidate")]
         println!(
             "cec-wallet disclosure-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false]\ncec-wallet disclosure-export --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --preview-digest HEX --out NEW_PRIVATE_BINARY\nOutgoing IDs are 16-byte workflow IDs; incoming IDs are 32-byte transaction IDs. Change requires explicit true. Export reveals asset, amount, owner and rho; preview contains no rho. Destination parent must be owner-owned 0700; existing files/symlinks refuse."
+        );
+        #[cfg(feature = "pndr-send-candidate")]
+        println!(
+            "cec-wallet control-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --mode control-only|nullifier --challenge HEX32\ncec-wallet control-generate (same selection/mode/challenge) --preview-digest HEX32 --out NEW_PRIVATE_ATTACHMENT\nNullifier mode explicitly reveals this note's spend-linking nullifier, potentially indefinitely. Knowledge is at proof generation, not historical ownership at the bound cut. The preview expires after 120 seconds."
         );
         return ExitCode::SUCCESS;
     }

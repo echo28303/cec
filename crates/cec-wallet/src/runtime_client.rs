@@ -326,6 +326,127 @@ pub fn disclosure_export(
     PrivateBinaryOutput::write(destination, &export.record)
 }
 
+/// Preview is a public consent description. It contains no opening, nullifier
+/// or reusable secret, and never enters RuntimeClient's financial persistence.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn control_preview(
+    socket: &Path,
+    request: crate::pndr_control::ControlRequest,
+) -> Result<crate::pndr_control::ControlPreview> {
+    let mut response = runtime_ipc::call(socket, TypedRuntimeCommand::ControlPreview { request })
+        .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    response.control_preview.take().ok_or(ClientError::Context)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+struct ControlCancellation<'a> {
+    socket: &'a Path,
+    token: [u8; 32],
+    armed: bool,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl Drop for ControlCancellation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = runtime_ipc::call(
+                self.socket,
+                TypedRuntimeCommand::ControlCancel { token: self.token },
+            );
+        }
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
+}
+
+/// Explicitly authorize the previewed mode/challenge/cut, then collect through
+/// finite private calls while the sole-owner actor remains responsive. No path
+/// is sent to the daemon. Failures cancel only this process-local disclosure.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn control_generate(
+    socket: &Path,
+    request: crate::pndr_control::ControlRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+) -> Result<()> {
+    use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
+    use rand_core::RngCore;
+    let mut token = [0; 32];
+    rand_core::OsRng
+        .try_fill_bytes(&mut token)
+        .map_err(|_| ClientError::Io)?;
+    if token == [0; 32] {
+        return Err(ClientError::Io);
+    }
+    let mut cancel = ControlCancellation {
+        socket,
+        token,
+        armed: true,
+    };
+    let deadline = std::time::Instant::now() + CONTROL_LIFETIME;
+    let mut response = runtime_ipc::call(
+        socket,
+        TypedRuntimeCommand::ControlStart {
+            request: request.clone(),
+            preview_digest,
+            token,
+        },
+    )
+    .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    let job = response.control_job.take().ok_or(ClientError::Context)?;
+    if !job.valid_for(&token)
+        || job.preview_digest != preview_digest
+        || job.state != ControlJobState::Pending
+    {
+        return Err(ClientError::Context);
+    }
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(ClientError::Deferred);
+        }
+        let mut response = runtime_ipc::call(socket, TypedRuntimeCommand::ControlCollect { token })
+            .map_err(|_| ClientError::Io)?;
+        direct_disclosure_status(&response)?;
+        let job = response.control_job.take().ok_or(ClientError::Context)?;
+        if !job.valid_for(&token) || job.preview_digest != preview_digest {
+            return Err(ClientError::Context);
+        }
+        match job.state {
+            ControlJobState::Ready => {
+                let attachment = cec_disclosure::control::Attachment::decode(&job.attachment)
+                    .map_err(|_| ClientError::Invalid)?;
+                if attachment.mode() != request.mode.proof_mode()
+                    || attachment.profile_identity()
+                        != cec_disclosure::control::profile_identity()
+                            .map_err(|_| ClientError::Invalid)?
+                {
+                    return Err(ClientError::Context);
+                }
+                PrivateControlOutput::write(destination, &job.attachment)?;
+                cancel.armed = false;
+                return Ok(());
+            }
+            ControlJobState::Pending => std::thread::sleep(std::time::Duration::from_millis(50)),
+            ControlJobState::Cancelled => return Err(ClientError::RuntimeRefused),
+        }
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub struct PrivateControlOutput;
+#[cfg(feature = "pndr-send-candidate")]
+impl PrivateControlOutput {
+    pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        let attachment =
+            cec_disclosure::control::Attachment::decode(bytes).map_err(|_| ClientError::Invalid)?;
+        let canonical = attachment.encode().map_err(|_| ClientError::Invalid)?;
+        if canonical.as_slice() != bytes {
+            return Err(ClientError::Invalid);
+        }
+        write_private_binary(path, bytes)
+    }
+}
+
 /// Binary counterpart of PrivateOutput. This path never uses rename/replace.
 #[cfg(feature = "pndr-send-candidate")]
 pub struct PrivateBinaryOutput;
@@ -341,64 +462,69 @@ impl PrivateBinaryOutput {
         if canonical.as_slice() != bytes {
             return Err(ClientError::Invalid);
         }
-        let parent = path.parent().ok_or(ClientError::PrivatePath)?;
-        let parent_identity = private_directory(parent)?;
-        let leaf = path.file_name().ok_or(ClientError::PrivatePath)?;
-        if !path.is_absolute() || parent.join(leaf).as_os_str() != path.as_os_str() {
-            return Err(ClientError::PrivatePath);
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .map_err(|_| ClientError::PrivateFile)?;
-        let original = file.metadata().map_err(|_| ClientError::Io)?;
-        let result = (|| {
-            file.set_permissions(Permissions::from_mode(0o600))
-                .map_err(|_| ClientError::Io)?;
-            let current = file.metadata().map_err(|_| ClientError::Io)?;
-            if !current.is_file() || current.uid() != owner() || current.mode() & 0o777 != 0o600 {
-                return Err(ClientError::PrivateFile);
-            }
-            file.write_all(bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|_| ClientError::Io)?;
-            let current_parent = private_directory(parent)?;
-            let current = fs::symlink_metadata(path).map_err(|_| ClientError::Io)?;
-            if current_parent.dev() != parent_identity.dev()
-                || current_parent.ino() != parent_identity.ino()
-                || !current.is_file()
-                || current.uid() != owner()
-                || current.mode() & 0o777 != 0o600
-                || current.dev() != original.dev()
-                || current.ino() != original.ino()
-                || current.len() != bytes.len() as u64
-            {
-                return Err(ClientError::Context);
-            }
-            sync_directory(parent)
-        })();
-        if result.is_err() {
-            // Keep the created inode open and remove only our failed creation.
-            if let (Ok(current_parent), Ok(current)) =
-                (private_directory(parent), fs::symlink_metadata(path))
-            {
-                if current_parent.dev() == parent_identity.dev()
-                    && current_parent.ino() == parent_identity.ino()
-                    && current.is_file()
-                    && current.uid() == owner()
-                    && current.dev() == original.dev()
-                    && current.ino() == original.ino()
-                {
-                    let _ = fs::remove_file(path);
-                    let _ = sync_directory(parent);
-                }
-            }
-        }
-        result
+        write_private_binary(path, bytes)
     }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn write_private_binary(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or(ClientError::PrivatePath)?;
+    let parent_identity = private_directory(parent)?;
+    let leaf = path.file_name().ok_or(ClientError::PrivatePath)?;
+    if !path.is_absolute() || parent.join(leaf).as_os_str() != path.as_os_str() {
+        return Err(ClientError::PrivatePath);
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| ClientError::PrivateFile)?;
+    let original = file.metadata().map_err(|_| ClientError::Io)?;
+    let result = (|| {
+        file.set_permissions(Permissions::from_mode(0o600))
+            .map_err(|_| ClientError::Io)?;
+        let current = file.metadata().map_err(|_| ClientError::Io)?;
+        if !current.is_file() || current.uid() != owner() || current.mode() & 0o777 != 0o600 {
+            return Err(ClientError::PrivateFile);
+        }
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| ClientError::Io)?;
+        let current_parent = private_directory(parent)?;
+        let current = fs::symlink_metadata(path).map_err(|_| ClientError::Io)?;
+        if current_parent.dev() != parent_identity.dev()
+            || current_parent.ino() != parent_identity.ino()
+            || !current.is_file()
+            || current.uid() != owner()
+            || current.mode() & 0o777 != 0o600
+            || current.dev() != original.dev()
+            || current.ino() != original.ino()
+            || current.len() != bytes.len() as u64
+        {
+            return Err(ClientError::Context);
+        }
+        sync_directory(parent)
+    })();
+    if result.is_err() {
+        // Keep the created inode open and remove only our failed creation.
+        if let (Ok(current_parent), Ok(current)) =
+            (private_directory(parent), fs::symlink_metadata(path))
+        {
+            if current_parent.dev() == parent_identity.dev()
+                && current_parent.ino() == parent_identity.ino()
+                && current.is_file()
+                && current.uid() == owner()
+                && current.dev() == original.dev()
+                && current.ino() == original.ino()
+            {
+                let _ = fs::remove_file(path);
+                let _ = sync_directory(parent);
+            }
+        }
+    }
+    result
 }
 
 fn owner() -> u32 {
@@ -662,6 +788,10 @@ impl RuntimeClient {
             &command,
             TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
+                | TypedRuntimeCommand::ControlPreview { .. }
+                | TypedRuntimeCommand::ControlStart { .. }
+                | TypedRuntimeCommand::ControlCollect { .. }
+                | TypedRuntimeCommand::ControlCancel { .. }
         ) {
             // Opening-bearing reads must never enter retained financial replies.
             return Err(ClientError::Invalid);
@@ -749,6 +879,10 @@ impl RuntimeClient {
             &record.request.command,
             TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
+                | TypedRuntimeCommand::ControlPreview { .. }
+                | TypedRuntimeCommand::ControlStart { .. }
+                | TypedRuntimeCommand::ControlCollect { .. }
+                | TypedRuntimeCommand::ControlCancel { .. }
         ) {
             return Err(ClientError::Invalid);
         }

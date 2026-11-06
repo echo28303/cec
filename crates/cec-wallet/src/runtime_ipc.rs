@@ -46,6 +46,10 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
             command,
             TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
+                | TypedRuntimeCommand::ControlPreview { .. }
+                | TypedRuntimeCommand::ControlStart { .. }
+                | TypedRuntimeCommand::ControlCollect { .. }
+                | TypedRuntimeCommand::ControlCancel { .. }
         )
         || matches!(
             command,
@@ -89,6 +93,24 @@ pub enum TypedRuntimeCommand {
     #[cfg(feature = "pndr-local-network-candidate")]
     Staking {
         operation: crate::dpos_owner::Command,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlPreview {
+        request: crate::pndr_control::ControlRequest,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlStart {
+        request: crate::pndr_control::ControlRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlCollect {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlCancel {
+        token: [u8; 32],
     },
     #[cfg(feature = "pndr-send-candidate")]
     DisclosurePreview {
@@ -247,6 +269,9 @@ fn response_valid_context(
 /// payload associated with the request that crossed this authenticated socket.
 #[cfg(feature = "pndr-send-candidate")]
 fn disclosure_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    if !control_response_valid(response, command) {
+        return false;
+    }
     let requested = matches!(
         command,
         TypedRuntimeCommand::DisclosurePreview { .. }
@@ -291,6 +316,73 @@ fn disclosure_response_valid(response: &RuntimeResponse, command: &TypedRuntimeC
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+fn control_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    use crate::pndr_control::ControlJobState;
+    let requested = matches!(
+        command,
+        TypedRuntimeCommand::ControlPreview { .. }
+            | TypedRuntimeCommand::ControlStart { .. }
+            | TypedRuntimeCommand::ControlCollect { .. }
+            | TypedRuntimeCommand::ControlCancel { .. }
+    );
+    if !requested {
+        return response.control_preview.is_none() && response.control_job.is_none();
+    }
+    if response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+        || response.staking.is_some()
+        || response.disclosure_preview.is_some()
+        || response.disclosure_export.is_some()
+    {
+        return false;
+    }
+    if response.status != ResponseStatus::Observed {
+        return response.control_preview.is_none() && response.control_job.is_none();
+    }
+    if response.error_code.is_some() {
+        return false;
+    }
+    match command {
+        TypedRuntimeCommand::ControlPreview { request } => {
+            response.control_job.is_none()
+                && response
+                    .control_preview
+                    .as_ref()
+                    .is_some_and(|p| p.valid_for(request))
+        }
+        TypedRuntimeCommand::ControlStart {
+            token,
+            preview_digest,
+            ..
+        } => {
+            response.control_preview.is_none()
+                && response.control_job.as_ref().is_some_and(|j| {
+                    j.valid_for(token)
+                        && j.preview_digest == *preview_digest
+                        && j.state == ControlJobState::Pending
+                })
+        }
+        TypedRuntimeCommand::ControlCollect { token } => {
+            response.control_preview.is_none()
+                && response.control_job.as_ref().is_some_and(|j| {
+                    j.valid_for(token)
+                        && matches!(j.state, ControlJobState::Pending | ControlJobState::Ready)
+                })
+        }
+        TypedRuntimeCommand::ControlCancel { token } => {
+            response.control_preview.is_none()
+                && response
+                    .control_job
+                    .as_ref()
+                    .is_some_and(|j| j.valid_for(token) && j.state == ControlJobState::Cancelled)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeResponse {
@@ -313,6 +405,16 @@ pub struct RuntimeResponse {
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub disclosure_export: Option<crate::pndr_disclosure::DisclosureExport>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub control_preview: Option<crate::pndr_control::ControlPreview>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub control_job: Option<crate::pndr_control::ControlJobResponse>,
+    /// Process-local socket delivery liveness, never serialized or client data.
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(skip)]
+    pub(crate) private_control_delivery: Option<Arc<AtomicBool>>,
 }
 
 impl RuntimeResponse {
@@ -332,6 +434,12 @@ impl RuntimeResponse {
             disclosure_preview: None,
             #[cfg(feature = "pndr-send-candidate")]
             disclosure_export: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            control_preview: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            control_job: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            private_control_delivery: None,
         }
     }
     pub fn refused(code: ResponseCode) -> Self {
@@ -432,6 +540,15 @@ impl TypedRuntimeCommand {
             Self::Status | Self::Sync | Self::Stop | Self::Pause | Self::Resume
         )
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn private_control_cancellation(&self) -> Option<Self> {
+        match self {
+            Self::ControlStart { token, .. } | Self::ControlCollect { token } => {
+                Some(Self::ControlCancel { token: *token })
+            }
+            _ => None,
+        }
+    }
     fn id(&self) -> Option<String> {
         self.command_id().map(str::to_owned)
     }
@@ -453,6 +570,12 @@ impl TypedRuntimeCommand {
             Self::DisclosurePreview { selector } | Self::DisclosureExport { selector, .. } => {
                 selector.valid()
             }
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::ControlPreview { request } => request.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::ControlStart { request, token, .. } => request.valid() && *token != [0; 32],
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::ControlCollect { token } | Self::ControlCancel { token } => *token != [0; 32],
             Self::CommandStatus { command_id } => hex_id(command_id, 32),
             Self::ReceivedSpendability { tx_id_hex } => hex_id(tx_id_hex, 64),
             _ => true,
@@ -812,7 +935,14 @@ fn connect_before(path: &Path) -> Result<(UnixStream, cec_core::local_socket::Pi
     Ok((stream, selected))
 }
 
-fn write_response(stream: &mut UnixStream, response: RuntimeResponse) {
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn mark_private_control_undelivered(delivery: &Option<Arc<AtomicBool>>) {
+    if let Some(guard) = delivery {
+        guard.store(false, Ordering::Release);
+    }
+}
+
+fn write_response(stream: &mut UnixStream, response: RuntimeResponse) -> bool {
     let bytes = serde_json::to_vec(&response)
         .ok()
         .map(Zeroizing::new)
@@ -822,9 +952,7 @@ fn write_response(stream: &mut UnixStream, response: RuntimeResponse) {
                 .ok()
                 .map(Zeroizing::new)
         });
-    if let Some(bytes) = bytes {
-        let _ = write_frame(stream, &bytes);
-    }
+    bytes.is_some_and(|bytes| write_frame(stream, &bytes).is_ok())
 }
 
 // Closing a Unix socket with unread second-frame bytes may reset a refusal
@@ -908,6 +1036,8 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     };
     let mut result = result;
     #[cfg(feature = "pndr-send-candidate")]
+    let private_delivery = result.private_control_delivery.clone();
+    #[cfg(feature = "pndr-send-candidate")]
     let disclosure_valid = disclosure_response_valid(&result, &disclosure_context);
     #[cfg(not(feature = "pndr-send-candidate"))]
     let disclosure_valid = true;
@@ -920,7 +1050,23 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     if result.command_id.is_none() {
         result.command_id = id;
     }
-    write_response(&mut stream, result);
+    #[cfg(feature = "pndr-send-candidate")]
+    let invalid_private = !disclosure_valid
+        || result.status != ResponseStatus::Observed
+        || result.error_code.is_some();
+    let delivered = write_response(&mut stream, result);
+    #[cfg(feature = "pndr-send-candidate")]
+    if invalid_private || !delivered {
+        // This signal cannot be dropped by a full command queue. The actor's
+        // next expiry/completion/collection discards the unreachable result.
+        mark_private_control_undelivered(&private_delivery);
+        if let Some(command) = disclosure_context.private_control_cancellation() {
+            let (reply, _) = mpsc::sync_channel(1);
+            let _ = channels.normal.try_send(ActorMessage { command, reply });
+        }
+    }
+    #[cfg(not(feature = "pndr-send-candidate"))]
+    let _ = delivered;
 }
 
 pub struct UnixServer {
@@ -1995,6 +2141,24 @@ enum TypedRuntimeCommandWire {
         operation: crate::dpos_owner::Command,
     },
     #[cfg(feature = "pndr-send-candidate")]
+    ControlPreview {
+        request: crate::pndr_control::ControlRequest,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlStart {
+        request: crate::pndr_control::ControlRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlCollect {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlCancel {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
     DisclosurePreview {
         selector: crate::pndr_disclosure::DisclosureSelector,
     },
@@ -2029,6 +2193,22 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             }
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommandWire::Staking { operation } => Self::Staking { operation },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ControlPreview { request } => Self::ControlPreview { request },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ControlStart {
+                request,
+                preview_digest,
+                token,
+            } => Self::ControlStart {
+                request,
+                preview_digest,
+                token,
+            },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ControlCollect { token } => Self::ControlCollect { token },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ControlCancel { token } => Self::ControlCancel { token },
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommandWire::DisclosurePreview { selector } => {
                 Self::DisclosurePreview { selector }

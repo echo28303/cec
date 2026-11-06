@@ -607,3 +607,63 @@ For CEC-VIEW development, launch Codex from the configured
 worktrees. New chain tests select the maintained fast profile with **5 blocks
 per epoch**. Publish only the selected slice's source/support feature commits;
 S04 requires separate selection.
+
+## Explicit one-note owner-control disclosure (CEC-VIEW S04)
+
+The owner exposes a separate off-chain proof job. It never creates or updates a
+monetary intent, reservation, policy generation, signing record, recovery state,
+financial response or network payment. Its actual NAM secret must match the
+selected opening; a payer's knowledge of its recipient opening is insufficient.
+Historical spent/reserved incoming notes and explicitly selected own change remain
+eligible. This is knowledge at proof generation, not proof of ownership at a past
+height, legal identity, exclusivity or current spendability.
+
+```sh
+cec-wallet control-preview --socket ABS --source incoming --id TRANSACTION_HEX --output-index 0 --mode control-only --challenge CHALLENGE_HEX
+cec-wallet control-generate --socket ABS --source incoming --id TRANSACTION_HEX --output-index 0 --mode control-only --challenge CHALLENGE_HEX --preview-digest PREVIEW_HEX --out NEW_PRIVATE_ATTACHMENT
+```
+
+`--challenge` and `--preview-digest` are exactly 32 lowercase hex bytes. Outgoing
+selection uses a 16-byte workflow ID; incoming uses a 32-byte transaction ID.
+`--include-change true` is required for change. `--mode nullifier` explicitly opts
+in to disclosing the exact selected note nullifier. Preview warns that this can
+link the note to its spend, potentially indefinitely; the historical cut does not
+revoke that capability. A receipt-only or control-only digest cannot authorize
+the nullifier mode. The independently verifying party chooses the challenge and
+manages its reuse; a matching challenge alone is not a freshness clock.
+
+Preview binds the canonical record, owner selection/role, proof identity, mode,
+challenge, actual accepted location and the authenticated F/stateF/R/anchor, with
+R=F+1. The owner obtains engine identity from its loaded ApplicationGenesis and
+freezes the cut. Start and collection recheck the exact selection and authenticated
+prefix; a later unrelated valid head advance does not change the requested cut.
+Missing successor, wrong owner, changed selection/context/prefix and stale consent
+refuse. Preview and job lifetime are 120 seconds; the process holds one pending or
+completed disclosure job. Expiry, cancellation or unreachable replies discard its
+private result. Inflight proof threads finish safely but their cancelled results
+cannot be collected or enter financial/late-observation caches.
+
+The typed private transport uses `control_preview {request}`, `control_start
+{request,preview_digest,token}`, `control_collect {token}` and `control_cancel
+{token}`. `request` contains only selector, mode (`control_only` or `nullifier`) and
+32-byte challenge. The client generates the private random collection token and
+cancels on failure; socket delivery failures also schedule cancellation. Start
+returns only Pending, then bounded collection returns one strict attachment and
+consumes it. Tokens and attachment bytes never appear in ordinary status. These
+commands are rejected by RuntimeClient retain/load financial persistence.
+
+Proving uses the existing bounded actor proof pool with an explicitly separate
+Disclosure ticket scope and process-local state. The worker receives one selected
+record, immutable public binding and a zeroizing owned NAM field secret; it never
+receives a wallet, seed or spending witness. Owned witness and private response
+buffers are cleared on drop. Field temporaries, backend allocations and compiler
+copies cannot be comprehensively erased; this is best-effort memory clearing.
+
+Only the client opens `--out`. It writes the strict separate attachment using
+exclusive no-follow mode0600 creation, full synchronization and an owner-private
+0700 parent; existing files and symlinks refuse. The daemon receives no output
+path. Export the unchanged selected record separately with `disclosure-export`.
+Independent `cec-disclosure verify` combines that exact record and attachment with
+public authenticated history and its independently expected challenge. See
+`docs/disclosure/CONTRACT.md` for proof formats, verifier syntax and spent-at-F
+claim limits. S04 adds no snapshot, balance, continuous viewing or recovery grant.

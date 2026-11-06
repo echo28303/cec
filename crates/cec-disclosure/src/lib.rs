@@ -3,8 +3,13 @@
 //! [`check_candidate`] provides only syntactic association. [`verify_receipt`]
 //! additionally requires independently selected initialization and authenticated
 //! native replay, including the signed successor of the selected execution cut.
-//! Neither result establishes owner control, spent status or completeness.
+//! The separate [`control`] proof and [`verify_control`] compose owner knowledge
+//! and explicitly optional nullifier-bound spent status at that same cut.
 //! See `docs/disclosure/CONTRACT.md` for the wire format and trust boundary.
+
+mod composed;
+pub mod control;
+pub use composed::{AuthenticatedControl, ControlVerificationError, SpentStatus, verify_control};
 
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_core::wire::Context as LedgerContext;

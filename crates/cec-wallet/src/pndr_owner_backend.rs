@@ -1,5 +1,8 @@
 //! Thin S25 binding to the existing sole-owner runtime actor. Workers own only
 //! detached proof inputs or exact encryption inputs; the wallet stays here.
+use crate::pndr_control::{
+    ControlJobs, ControlPlan, ControlProofJob, ControlProofOutput, ControlRequest,
+};
 use crate::pndr_disclosure::{
     DISCLOSED_FIELDS, DisclosureExport, DisclosurePreview, DisclosureRole, DisclosureSelector,
     selection_digest,
@@ -14,8 +17,8 @@ use crate::{
     pndr_request_runtime::{RequestJob, RequestResult, RequestRuntime},
     pndr_seal::{self, PinnedSealWorker},
     runtime_actor::{
-        ActorError, Apply, Backend, DeferReason, JobTicket, Pool, WorkJob, WorkerError,
-        WorkerResult,
+        ActorError, Apply, Backend, DeferReason, JobTicket, Pool, TicketScope, WorkJob,
+        WorkerError, WorkerResult,
     },
     runtime_ipc::{
         ReceivedSpendabilityPayload, ResponseCode, ResponseStatus, RuntimeRequest, RuntimeResponse,
@@ -222,6 +225,7 @@ struct Pending {
     initial_observed: bool,
 }
 pub(crate) enum OwnerProofJob {
+    Control(ControlProofJob),
     Payment {
         intent: PndrProofIntent,
         crypto: Arc<NativeCrypto>,
@@ -230,6 +234,7 @@ pub(crate) enum OwnerProofJob {
     Staking(crate::dpos_owner::DposProofJob),
 }
 pub(crate) enum OwnerProofResult {
+    Control(ControlProofOutput),
     Payment(PndrProofResult),
     #[cfg(feature = "pndr-local-network-candidate")]
     Staking(crate::dpos_owner::DposProofResult),
@@ -307,6 +312,7 @@ pub(crate) struct PndrOwnerBackend {
     discovery_counts: Option<(u16, u16)>,
     discovery_limit: u16,
     last_discovery: Option<(u16, u16)>,
+    control_jobs: ControlJobs,
 }
 // Closed scalar diagnostics only: no identifiers, paths or private payloads.
 fn backend_error_class(error: &WalletError) -> &'static str {
@@ -610,6 +616,7 @@ mod protection_responsiveness_tests {
             }
             Ok(self.job.take().map(|job| WorkJob::Network {
                 ticket: JobTicket {
+                    scope: TicketScope::Durable,
                     id: [7; 32],
                     generation: 1,
                 },
@@ -772,6 +779,7 @@ mod protection_responsiveness_tests {
     fn protection_refresh_requires_the_matching_network_flight() {
         let command = [17; 32];
         let ticket = JobTicket {
+            scope: TicketScope::Durable,
             id: command,
             generation: 9,
         };
@@ -1140,6 +1148,7 @@ impl PndrOwnerBackend {
             discovery_counts: None,
             discovery_limit: api::MAX_ACTIVITY,
             last_discovery: None,
+            control_jobs: ControlJobs::default(),
         })
     }
     /// Only explicit fixture startup supplies this reviewed owner disposition.
@@ -1230,6 +1239,7 @@ impl PndrOwnerBackend {
             .ok_or(WalletError::Limit)?;
         self.persist_policy()?;
         let ticket = JobTicket {
+            scope: TicketScope::Durable,
             id,
             generation: self.policy.generation,
         };
@@ -1850,8 +1860,151 @@ impl PndrOwnerBackend {
             .map_err(|_| WalletError::History)?;
         Ok(())
     }
+    fn prepare_control(&mut self, request: ControlRequest) -> Result<ControlPlan> {
+        let (selection, bytes) = self.selected_disclosure(&request.selector)?;
+        let record = cec_disclosure::SelectedOutputDisclosureV1::decode(&bytes)
+            .map_err(|_| WalletError::Note)?;
+        // Role labels and knowledge of a recipient opening grant no control.
+        let secret = zeroize::Zeroizing::new(self.wallet.nam_secret()?);
+        if secret.is_zero()
+            || cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Note)?
+                != record.opening.owner.field()
+        {
+            return Err(WalletError::Note);
+        }
+        let context = self.view.context();
+        let expected = self.services.genesis();
+        if expected.ledger().context() != context
+            || expected.ledger().genesis_hash() != self.view.genesis_hash()
+        {
+            return Err(WalletError::Network);
+        }
+        let engine_genesis_sha256 = expected.engine_sha256();
+        let (anchor_height, anchor_block_hash) = self
+            .view
+            .selected_native_anchor()
+            .map_err(|_| WalletError::History)?;
+        let cut_height = anchor_height
+            .checked_sub(1)
+            .filter(|f| *f > 0)
+            .ok_or(WalletError::NotSynchronized)?;
+        let (committed_height, transaction_index) = self
+            .view
+            .applied(&record.transaction)
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::History)?;
+        if committed_height == 0 || committed_height > cut_height {
+            return Err(WalletError::NotSynchronized);
+        }
+        let location = self
+            .wallet
+            .store
+            .payment_position(&record.transaction)?
+            .ok_or(WalletError::History)?;
+        let position = location
+            .first_position
+            .checked_add(u64::from(record.output_index))
+            .ok_or(WalletError::Arithmetic)?;
+        let cut_state_hash = self
+            .view
+            .state_hash_at(cut_height)
+            .map_err(|_| WalletError::History)?;
+        let binding = cec_disclosure::control::ControlBinding {
+            context,
+            engine_genesis_sha256,
+            committed_height,
+            transaction_index,
+            position,
+            cut_height,
+            cut_state_hash,
+            anchor_height,
+            anchor_block_hash,
+        };
+        ControlPlan::new(request, selection, record, binding)
+    }
+    /// Revalidate the selected note and immutable authenticated prefix, allowing
+    /// unrelated later blocks without silently selecting a new requested cut.
+    fn recheck_control(
+        &mut self,
+        plan: &ControlPlan,
+    ) -> Result<zeroize::Zeroizing<cec_nam::note::FieldBytes>> {
+        let (selection, bytes) = self.selected_disclosure(&plan.request.selector)?;
+        let canonical = plan.record.encode().map_err(|_| WalletError::Note)?;
+        let location = self
+            .wallet
+            .store
+            .payment_position(&plan.record.transaction)?
+            .ok_or(WalletError::History)?;
+        let position = location
+            .first_position
+            .checked_add(u64::from(plan.record.output_index))
+            .ok_or(WalletError::Arithmetic)?;
+        if self
+            .view
+            .applied(&plan.record.transaction)
+            .map_err(|_| WalletError::History)?
+            != Some((
+                plan.binding.committed_height,
+                plan.binding.transaction_index,
+            ))
+            || position != plan.binding.position
+            || bytes.as_slice() != canonical.as_slice()
+            || selection.preview_digest != plan.preview.selection.preview_digest
+            || self.view.context() != plan.binding.context
+            || self.services.genesis().engine_sha256() != plan.binding.engine_genesis_sha256
+            || self
+                .view
+                .state_hash_at(plan.binding.cut_height)
+                .map_err(|_| WalletError::History)?
+                != plan.binding.cut_state_hash
+            || self
+                .view
+                .native_block_hash_at(plan.binding.anchor_height)
+                .map_err(|_| WalletError::History)?
+                != plan.binding.anchor_block_hash
+        {
+            return Err(WalletError::History);
+        }
+        plan.authorize(self.wallet.nam_secret()?)
+    }
     fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
         match command {
+            TypedRuntimeCommand::ControlPreview { request } => {
+                let plan = self.prepare_control(request)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.control_preview = Some(self.control_jobs.preview(plan));
+                Ok(response)
+            }
+            TypedRuntimeCommand::ControlStart {
+                request,
+                preview_digest,
+                token,
+            } => {
+                let plan = self.control_jobs.prepared(&request, &preview_digest)?;
+                let secret = self.recheck_control(&plan)?;
+                let job = self.control_jobs.start(plan, secret, token)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.control_job = Some(job);
+                response.private_control_delivery = self.control_jobs.delivery_guard(&token);
+                Ok(response)
+            }
+            TypedRuntimeCommand::ControlCollect { token } => {
+                if let Some(plan) = self.control_jobs.collect_plan(&token)? {
+                    if let Err(error) = self.recheck_control(&plan) {
+                        let _ = self.control_jobs.cancel(&token);
+                        return Err(error);
+                    }
+                }
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.private_control_delivery = self.control_jobs.delivery_guard(&token);
+                response.control_job = Some(self.control_jobs.collect(&token)?);
+                Ok(response)
+            }
+            TypedRuntimeCommand::ControlCancel { token } => {
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.control_job = Some(self.control_jobs.cancel(&token)?);
+                Ok(response)
+            }
             TypedRuntimeCommand::DisclosurePreview { selector } => {
                 let (preview, _) = self.selected_disclosure(&selector)?;
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
@@ -2737,10 +2890,29 @@ impl Backend for PndrOwnerBackend {
             }
         }
     }
+    fn undelivered_private(&mut self, command: &TypedRuntimeCommand) {
+        if let Some(TypedRuntimeCommand::ControlCancel { token }) =
+            command.private_control_cancellation()
+        {
+            let _ = self.control_jobs.cancel(&token);
+        }
+    }
     fn select_work(
         &mut self,
         pool: Pool,
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
+        // Expiry clears queued witnesses even while ordinary proof work is paused.
+        self.control_jobs.expire();
+        // Off-chain jobs use the same bounded workers, with no durable ticket,
+        // policy-generation write, reservation or financial continuation.
+        if pool == Pool::Proof && !self.policy.paused {
+            if let Some((ticket, job)) = self.control_jobs.take_work() {
+                return Ok(Some(WorkJob::Proof {
+                    ticket,
+                    job: OwnerProofJob::Control(job),
+                }));
+            }
+        }
         if self.policy.paused || self.inflight.is_some() {
             return Ok(None);
         }
@@ -3199,6 +3371,7 @@ impl Backend for PndrOwnerBackend {
     }
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
         match job {
+            OwnerProofJob::Control(job) => job.run().map(OwnerProofResult::Control),
             OwnerProofJob::Payment { intent, crypto } => {
                 proof_stage("WORKER", || intent.prove_current(&crypto))
                     .map(OwnerProofResult::Payment)
@@ -3270,6 +3443,27 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
     ) -> std::result::Result<Apply, ActorError> {
+        if ticket.scope == TicketScope::Disclosure {
+            let checked = self
+                .control_jobs
+                .active_plan()
+                .is_some_and(|plan| self.recheck_control(&plan).is_ok());
+            let output = match result {
+                WorkerResult::Proof(Ok(OwnerProofResult::Control(output))) if checked => {
+                    Some(output)
+                }
+                _ => None,
+            };
+            self.control_jobs.complete(ticket, output);
+            return Ok(Apply::Applied);
+        }
+        // A control result may never reach monetary apply, even on mismatch.
+        if matches!(
+            &result,
+            WorkerResult::Proof(Ok(OwnerProofResult::Control(_)))
+        ) {
+            return Ok(Apply::StaleRetained);
+        }
         let expected_pool = match &result {
             WorkerResult::Proof(_) => Pool::Proof,
             WorkerResult::Network(_) => Pool::Network,
@@ -3288,6 +3482,9 @@ impl Backend for PndrOwnerBackend {
         }
         let request_work = self.request_work.take();
         let applied = match result {
+            WorkerResult::Proof(Ok(OwnerProofResult::Control(_))) => {
+                return Ok(Apply::StaleRetained);
+            }
             #[cfg(feature = "pndr-local-network-candidate")]
             WorkerResult::Network(Ok(OwnerNetworkResult::StakingSubmitted(result))) => {
                 if self.staking_inflight != Some(ticket.id) || result.plan != ticket.id {
@@ -3566,6 +3763,10 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         _reason: DeferReason,
     ) -> std::result::Result<(), ActorError> {
+        if ticket.scope == TicketScope::Disclosure {
+            self.control_jobs.complete(ticket, None);
+            return Ok(());
+        }
         if self
             .inflight
             .is_some_and(|(expected, _)| expected == ticket)
@@ -3587,6 +3788,7 @@ impl Backend for PndrOwnerBackend {
         Ok(())
     }
     fn cancel_all_durable(&mut self, reason: DeferReason) -> std::result::Result<(), ActorError> {
+        self.control_jobs.clear();
         // Process shutdown invalidates work tickets, not the owner's retained
         // pause preference. Reopening still never resumes a monetary operation
         // from a stored row, but explicit discovery remains usable.

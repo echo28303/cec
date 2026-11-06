@@ -1,7 +1,9 @@
 //! Independent, public-material-only selected-output verification client.
 use cec_abci::{cli::NamProfileFiles, observer::VerifiedReplay};
 use cec_disclosure::{
-    SELECTED_OUTPUT_DISCLOSURE_V1_LEN, SelectedOutputDisclosureV1, verify_receipt,
+    SELECTED_OUTPUT_DISCLOSURE_V1_LEN, SelectedOutputDisclosureV1, SpentStatus,
+    control::{Attachment, MAX_ATTACHMENT_BYTES, Mode},
+    verify_control, verify_receipt,
 };
 use serde_json::json;
 use std::{
@@ -16,11 +18,17 @@ use zeroize::Zeroizing;
 
 const HELP: &str = "cec-disclosure verify --disclosure FILE --profile DIR --native-helper FILE \
 --genesis FILE --genesis-sha256 HEX --config-hash HEX --blocks DIR --height R \
-[--local-authorization FILE]\n\nUses independently selected public initialization and signed history. R >= 2; \
+[--local-authorization FILE] \
+[--control-proof FILE --challenge HEX --control-mode control-only|nullifier]\n\n\
+Uses independently selected public initialization and signed history. R >= 2; \
 the selected Transfer must be included by F = R - 1. No wallet or owner service \
-is required. The 274-byte file alone is not a consensus proof.\n\nSuccess proves the exact monetary-checked output/history association through F, \
-covered by signed successor R. It proves no identity, owner control, unspent \
-status, spendability, balance, completeness, provenance or freshness after F.";
+is required. The 274-byte file alone is not a consensus proof.\n\n\
+Receipt-only verifies the monetary-checked output through F. The optional group \
+requires a separate owner-knowledge proof and an independently expected 32-byte \
+challenge. Nullifier mode additionally checks selected-note spent status through \
+F. Invalid or incomplete required evidence refuses without downgrade. Knowledge \
+is at proof generation, not historical ownership. No identity, exclusivity, \
+spendability, balances, completeness, provenance or freshness after F is proved.";
 const FLAGS: &[&str] = &[
     "--disclosure",
     "--profile",
@@ -31,6 +39,9 @@ const FLAGS: &[&str] = &[
     "--blocks",
     "--height",
     "--local-authorization",
+    "--control-proof",
+    "--challenge",
+    "--control-mode",
 ];
 
 fn options(
@@ -54,6 +65,22 @@ fn options(
     }
     if FLAGS[..8].iter().any(|k| !values.contains_key(*k)) {
         return Err("ARGUMENTS");
+    }
+    let control_count = ["--control-proof", "--challenge", "--control-mode"]
+        .iter()
+        .filter(|key| values.contains_key(**key))
+        .count();
+    if control_count != 0 && control_count != 3 {
+        return Err("CONTROL_ARGUMENTS");
+    }
+    if values
+        .get("--control-mode")
+        .is_some_and(|m| !matches!(m.as_str(), "control-only" | "nullifier"))
+    {
+        return Err("CONTROL_MODE");
+    }
+    if let Some(challenge) = values.get("--challenge") {
+        id(challenge)?;
     }
     Ok(values)
 }
@@ -95,6 +122,19 @@ fn verify(values: BTreeMap<String, String>) -> Result<serde_json::Value, String>
         SELECTED_OUTPUT_DISCLOSURE_V1_LEN,
     )?;
     SelectedOutputDisclosureV1::decode(&bytes).map_err(|e| e.to_string())?;
+    let control_input = values
+        .get("--control-proof")
+        .map(|path| {
+            let attachment = read_bounded(Path::new(path), MAX_ATTACHMENT_BYTES)?;
+            Attachment::decode(&attachment).map_err(|_| "CONTROL_ENCODING")?;
+            let mode = match values["--control-mode"].as_str() {
+                "control-only" => Mode::ControlOnly,
+                "nullifier" => Mode::Nullifier,
+                _ => return Err("CONTROL_MODE"),
+            };
+            Ok::<_, &'static str>((attachment, mode, id(&values["--challenge"])?))
+        })
+        .transpose()?;
     let height = values["--height"].parse::<u64>().map_err(|_| "HEIGHT")?;
     if height == 0 || height > i64::MAX as u64 || height.to_string() != values["--height"] {
         return Err("HEIGHT".into());
@@ -128,10 +168,26 @@ fn verify(values: BTreeMap<String, String>) -> Result<serde_json::Value, String>
         deadline,
     )
     .map_err(|_| "HISTORY")?;
-    let receipt = verify_receipt(&bytes, &replay, &genesis).map_err(|e| e.to_string())?;
+    let controlled = control_input
+        .as_ref()
+        .map(|(attachment, mode, challenge)| {
+            verify_control(&bytes, attachment, *mode, *challenge, &replay, &genesis)
+                .map_err(|e| e.to_string())
+        })
+        .transpose()?;
+    let receipt_only = if controlled.is_none() {
+        Some(verify_receipt(&bytes, &replay, &genesis).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let receipt = controlled
+        .as_ref()
+        .map(|c| c.receipt())
+        .or(receipt_only.as_ref())
+        .ok_or("RECEIPT")?;
     let record = receipt.disclosure();
     let context = receipt.context();
-    Ok(json!({
+    let mut report = json!({
         "schema":"cec-authenticated-receipt-report-v1", "status":"AUTHENTICATED_RECEIPT",
         "asset_id":hex::encode(record.opening.asset), "atomic_amount":record.opening.amount.to_string(),
         "transaction_id":hex::encode(record.transaction), "output_index":record.output_index,
@@ -146,7 +202,52 @@ fn verify(values: BTreeMap<String, String>) -> Result<serde_json::Value, String>
             "proof":hex::encode(record.context.proof), "policy":hex::encode(record.context.policy)},
         "claim":"selected monetary-checked ordinary Transfer output accepted through cut F, covered by authenticated native successor R",
         "unchecked":["identity","owner_control","unspent_status","spendability","balance","completeness","provenance","freshness_after_cut"]
-    }))
+    });
+    if let Some(checked) = controlled {
+        let proof = checked.control();
+        let spent = match checked.spent_status() {
+            SpentStatus::NotChecked => json!({"status":"NOT_CHECKED"}),
+            SpentStatus::Unspent { cut_height } => {
+                json!({"status":"UNSPENT_AT_CUT", "cut_height":cut_height.to_string()})
+            }
+            SpentStatus::Spent {
+                cut_height,
+                height,
+                transaction_index,
+                transaction,
+            } => json!({
+                "status":"SPENT_AT_CUT", "cut_height":cut_height.to_string(),
+                "height":height.to_string(), "transaction_index":transaction_index,
+                "transaction_id":hex::encode(transaction)
+            }),
+        };
+        report["schema"] = json!("cec-authenticated-control-report-v1");
+        report["status"] = json!("AUTHENTICATED_CONTROL");
+        report["receipt_status"] = json!("AUTHENTICATED_RECEIPT");
+        report["owner_control"] = json!({"status":"KNOWLEDGE_AT_PROOF_GENERATION", "mode":values["--control-mode"],
+            "statement_digest":hex::encode(proof.statement_digest()), "challenge":values["--challenge"]});
+        report["nullifier_binding"] = match proof.bound_nullifier() {
+            None => json!({"status":"NOT_DISCLOSED"}),
+            Some(bound) => {
+                json!({"status":"VERIFIED", "nullifier":hex::encode(bound.nullifier().bytes())})
+            }
+        };
+        report["spent_status"] = spent;
+        report["claim"] = json!(
+            "selected authenticated receipt through F and owner-secret knowledge at proof generation; optional proven nullifier status through the same F"
+        );
+        report["unchecked"] = json!([
+            "identity",
+            "historical_ownership",
+            "exclusive_control",
+            "spendability",
+            "balance",
+            "completeness",
+            "provenance",
+            "freshness_after_cut"
+        ]);
+    }
+    Ok(report)
 }
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -189,6 +290,55 @@ mod tests {
         );
         assert!(id(&"A".repeat(64)).is_err());
         assert_eq!(id(&"01".repeat(32)).unwrap(), [1; 32]);
+    }
+    #[test]
+    fn control_input_group_requires_independent_challenge_and_exact_mode() {
+        let base = [
+            "verify",
+            "--disclosure",
+            "r",
+            "--profile",
+            "p",
+            "--native-helper",
+            "h",
+            "--genesis",
+            "g",
+            "--genesis-sha256",
+            "00",
+            "--config-hash",
+            "00",
+            "--blocks",
+            "b",
+            "--height",
+            "2",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert!(options(base.clone().into_iter()).is_ok());
+        for suffix in [
+            vec!["--control-proof", "c"],
+            vec!["--challenge", "00"],
+            vec!["--control-proof", "c", "--challenge", "00"],
+        ] {
+            let mut args = base.clone();
+            args.extend(suffix.into_iter().map(str::to_owned));
+            assert!(options(args.into_iter()).is_err());
+        }
+        for mode in ["control-only", "nullifier", "unknown"] {
+            let mut args = base.clone();
+            args.extend(
+                [
+                    "--control-proof",
+                    "c",
+                    "--control-mode",
+                    mode,
+                    "--challenge",
+                ]
+                .map(str::to_owned),
+            );
+            args.push("ab".repeat(32));
+            assert_eq!(options(args.into_iter()).is_ok(), mode != "unknown");
+        }
     }
     #[test]
     fn nonregular_input_refuses_without_waiting_for_a_writer() {

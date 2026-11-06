@@ -1,9 +1,9 @@
-# Selected-output disclosure — CEC-VIEW S01–S03
+# Selected-output disclosure — CEC-VIEW S01–S04
 
-`cec-disclosure` provides two distinct claims for one private note opening:
-syntactic association with a current NAM `Kind::Transfer` candidate, and an
-authenticated receipt for that output in an independently selected history.
-Both use the unchanged S01 record below.
+`cec-disclosure` distinguishes candidate association, authenticated receipt,
+owner-secret knowledge and optional nullifier-bound spent status through an
+authenticated cut. All use the unchanged S01 record; S04 adds a separate proof
+attachment. Each stronger claim requires its own checks below.
 
 ## Current record
 
@@ -159,15 +159,17 @@ retain NAM's zeroizing Drop. This is best-effort cleanup: compiler/allocator cop
 and caller-owned borrowed input buffers are not guaranteed erased. Explicit export
 or reading the opening accessor reveals private selected note fields.
 
-S01–S03 add no view-key generation, encrypted envelope, monetary mutation, policy
-engine, consensus format, proof relation or public activation. S02 uses one
-concrete full-replay backend. S03 selects inside the existing owner with its real
+Receipt-only export adds no proof or monetary mutation. S02 uses one concrete
+full-replay backend. S03 selects inside the existing owner with its real
 VerifiedIncremental; independent verification still requires full VerifiedReplay.
-Owner-control, nullifier-bound spent-state and scoped audit keys remain later work.
+S04 adds the separate knowledge relation and optional nullifier composition below.
+Scoped snapshots, encrypted viewing keys and public activation remain outside S04.
 
 ## Focused checks
 
-Run `cargo test --locked -p cec-disclosure`. Tests cover the fixed wire format,
+Select `--test selected_output` for the S01 codec/association checks and the
+explicit S04 targets below. Do not automatically run the historical non-staking
+fixture. Tests cover the fixed wire format,
 real commitment binding, every context component, exact candidate identity,
 opening fields, actual output slots, malformed inputs, all current non-Transfer
 kinds, the unproved-candidate boundary and immutable success construction/access.
@@ -283,8 +285,8 @@ is read. Perform feature edits, checks and commits in retained
 state. Chain tests always use the maintained fast five-block epoch profile.
 Finalize dependencies and source-bound fixture/worker selection before deriving
 fresh lock-bound NAM artifacts. Publish each selected slice's scoped source and
-support feature commits and verify both full remote SHAs. S04 requires separate
-selection; S03 does not authorize promotion, activation or real funds.
+support feature commits and verify both full remote SHAs. S04 stops before S05
+and authorizes no canonical promotion, activation or real funds.
 
 The selected S03 integration uses the narrow maintained driver, with independently
 reviewed role selections/plan and the current S06 guard candidate:
@@ -310,3 +312,189 @@ verification driver invokes the standalone executable with only public inputs an
 a minimal environment, and checks altered records, wrong independent trust,
 missing successor and strict record lengths. Retain failed runs at their original
 identity; a passing component test or skipped driver is not this integration.
+
+
+## S04 separate owner-knowledge relation
+
+`control::prove` uses the actual canonical nonzero NAM owner secret, independently
+of the monetary proof. One fixed circuit has public instance order **O,C,m,N**:
+`s*u=1`, `O=Poseidon(OWNER_TAG,s)`, `m*m=m`,
+`T=Poseidon(NF_TAG,s,C)` and `N=m*T`. Both Poseidon computations and all wiring
+are identical in both modes. The verifier derives O and C from the exact selected
+record with current Opening arithmetic. There is no membership, amount-conservation
+or spending-authorization claim in this relation. Those remain receipt/payment
+checks. No secret, seed or spending witness goes to the client/verifier.
+
+Mode0 is control-only: public N is zero and no actual nullifier is carried by the
+attachment. Mode1 discloses only the selected canonical nonzero N and proves that
+it derives from this secret and commitment. The latter permits linking to a future
+spend indefinitely; a historical cut does not revoke that capability.
+
+The proof backend is the pinned Halo2/Pasta/P128Pow5T3 dependency set. Compiled
+parameters, VK and proving material are derived once per process. The separate
+artifact identity binds purpose/version, K/layout/instance order, control source,
+NAM note primitives, disclosure manifest, full root Cargo.lock and the actual
+parameters/VK. No external parameters or VK can appoint verification authority.
+Necessary dependency edges may change NAM's full-lock-bound monetary identity;
+old fixtures must retain their original identities rather than be repinned.
+
+### Canonical statement
+
+`cec_nam::digest` length-frames each ordered part under
+`CEC-VIEW/owner-control/statement/v1`:
+
+1. Compiled S04 artifact identity (32), mode (1), exact canonical record (274).
+2. Core network, config, profile and complete engine-genesis SHA-256 (32 each).
+3. Inclusion height (u64 LE), transaction index (u32 LE), append position (u64 LE).
+4. F (u64 LE), application state hash at F (32), R (u64 LE), native anchor at R (32).
+5. Independently expected verifier challenge (exactly 32 bytes).
+
+Require 1 <= inclusion height <= F and R=F+1 with checked arithmetic. Digest
+bytes enter Blake2b/Challenge255 through `Transcript::common_scalar` as two exact
+128-bit limbs before proof creation/verification. No identity is truncated or
+reduced modulo Fp. A matching digest field alone cannot bind a different proof:
+the digest and public instances are cryptographically bound by the transcript.
+
+A low-level proof over supplied synthetic metadata establishes knowledge for that
+statement only. `verify_control` first obtains a genuine S02 AuthenticatedReceipt
+from the independent ApplicationGenesis/VerifiedReplay, reconstructs the binding,
+and verifies the attachment against that exact record and expected challenge/mode.
+A challenge must be selected independently, preferably unpredictably with managed
+reuse when freshness is needed. A copied proof still verifies for the same
+statement. Knowledge is at proof generation, **not ownership at historical F**.
+
+### Strict attachment
+
+The canonical `CECVCP01` attachment is separate from the unchanged record:
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | ASCII CECVCP01 |
+| 8 | 32 | Separate compiled control artifact identity |
+| 40 | 32 | Canonical statement digest |
+| 72 | 1 | Mode: 0 control-only, 1 nullifier |
+| 73 | 0 or 32 | Canonical nonzero N, present only for mode1 |
+| 73 or 105 | 4 | Proof byte length, u32 LE |
+| 77 or 109 | declared length | Halo2 proof bytes |
+
+The fixed relation currently uses K=9; proof bytes are bounded to 4096 and the
+maximum attachment is 4205 bytes. Decode rejects unknown tags/profiles/modes,
+impossible lengths, truncation, trailing data and zero/noncanonical disclosed N
+before unbounded allocation. Actual verification also rejects leftover proof
+bytes. A payment/DPoS proof cannot serve as this relation's evidence. Neither a
+decoded attachment nor a descriptive JSON report can construct VerifiedControl,
+VerifiedNullifier or AuthenticatedControl; result data are immutable and private
+construction is enforced.
+
+### Combined verification and status
+
+Add the coherent optional group to the existing verifier command:
+
+```sh
+cec-disclosure verify --disclosure /private/exports/note.cecvsp \
+  --profile /independent/public-profile --native-helper /immutable/observer \
+  --genesis /public/engine-genesis.json --genesis-sha256 ENGINE_SHA256 \
+  --config-hash CONFIG_HASH --blocks /public/signed-blocks --height R \
+  --local-authorization /public/permit.json \
+  --control-proof /private/exports/note.cecvcp --challenge CHALLENGE_HEX \
+  --control-mode nullifier
+```
+
+Use `--control-mode control-only` for knowledge without nullifier disclosure.
+All three optional flags are required together. Missing/invalid required evidence,
+wrong challenge/cut or mode mismatch exits nonzero with no partial receipt-only
+success. With no group the existing receipt-only meaning is preserved. The owner
+may be closed; the independent process requires only selected disclosure evidence
+and independently trusted public initialization/history/helper material.
+
+Control reports distinguish `receipt_status`, `owner_control`, `nullifier_binding`
+and `spent_status`. Control-only reports `NOT_DISCLOSED` and `NOT_CHECKED` for the
+last two. Nullifier mode resolves the proven N through this same replay's complete
+`spends` index, `applied` location and checked `CommittedPayment` full nullifier
+membership, without filtering by Transfer or DPoS effects. Missing/inconsistent
+locations refuse. All accepted nullifier consumers share this path.
+
+Although replay has applied R, its signed header authenticates state through
+F=R-1. N absent or consumed only at R means `UNSPENT_AT_CUT` through F; consumption
+at or before F means `SPENT_AT_CUT` with actual height/index/transaction. This says
+nothing about status after F, spendability, identity, exclusive control, balances,
+other holdings, completeness or lawful provenance. Neither receipt nor knowledge
+is invalidated by a later spend. Reports are display data, never verification
+authority.
+
+### Owner preview and generation
+
+Use the existing exclusive owner socket; the client never opens the wallet:
+
+```sh
+cec-wallet control-preview --socket /private/owner/owner.sock \
+  --source incoming --id TRANSACTION_ID_HEX --output-index 0 \
+  --mode control-only --challenge CHALLENGE_HEX
+cec-wallet control-generate --socket /private/owner/owner.sock \
+  --source incoming --id TRANSACTION_ID_HEX --output-index 0 \
+  --mode control-only --challenge CHALLENGE_HEX \
+  --preview-digest CONTROL_PREVIEW_DIGEST_HEX --out /private/exports/note.cecvcp
+```
+
+Choose `--mode nullifier` explicitly in both commands to disclose N. Outgoing
+selection uses the 16-byte workflow ID; incoming uses the 32-byte transaction ID.
+Own change requires its exact output index and `--include-change true`. A payer's
+knowledge of a recipient opening is insufficient: the actual NAM secret must
+match the selected owner. Historical spent/reserved notes remain eligible.
+Export the unchanged record separately with `disclosure-preview`/`disclosure-export`
+using the same selector. Its receipt-only digest cannot authorize either new mode.
+
+Preview identifies the note, asset, amount, record binding, mode, challenge,
+compiled proof identity and frozen authenticated F/R cut. Nullifier preview gives
+an explicit indefinite spend-link warning. Generation must repeat the selection,
+mode/challenge and separate preview digest within 120 seconds. Start and delivery
+recheck the exact record, owner context and authenticated frozen prefix; benign
+head advance preserves that cut. The owner obtains complete engine-genesis identity
+from its already loaded matching ApplicationGenesis.
+
+One bounded process-local job uses existing proof-worker capacity with a distinct
+disclosure ticket scope. There is no durable policy-generation increment, monetary
+intent, reservation/release, reconciliation, recovery update or submission. Only a
+small detached selected-note proof witness goes to the worker. The actor remains
+available for inexpensive commands. Collection uses a private random token and a
+finite deadline; cancellation, disconnect or expiry makes late results unreachable.
+Private responses never enter financial retain/load or actor late-observation
+caches. A cancelled backend proof thread may finish, after which its result is
+discarded. No payment retry or reservation cleanup follows.
+
+The destination stays on the client, with the existing private-directory,
+owner-UID, no-follow/exclusive mode0600 complete-write/sync guarantees. Existing
+files/symlinks refuse. Only the strict selected attachment is published; the
+separately selected record remains necessary for independent verification. Owned
+secret/witness buffers clear on drop. Compiler/backend field temporaries, borrowed
+inputs and allocator copies remain best-effort memory-clearing limits.
+
+### Focused S04 checks
+
+Select the changed targets rather than the historical non-staking fixture:
+
+```sh
+cargo test --release --locked --offline --features pndr-local-network-candidate \
+  -p cec-disclosure --lib --test control --bin cec-disclosure --test selected_output
+cargo test --release --locked --offline --features pndr-local-network-candidate \
+  -p cec-disclosure --doc
+cargo test --release --locked --offline --features pndr-local-network-candidate \
+  -p cec-wallet --lib pndr_control::tests:: -- --test-threads=1
+```
+
+The explicitly ignored `control_history::genuine_control_and_spent_at_authenticated_cut`
+fixture uses only the independently authorized S04 r1/r2 roots and asserts actual
+DposS06Local epoch_blocks=5 before native construction. It requires
+`CEC_VIEW_OBSERVER` (pinned immutable S06 observer), `CEC_VIEW_NATIVE_FIXTURE`
+(the test-only binary built from `tools/engine-observer`, including
+`view_control_fixture_test.go`) and `CEC_VIEW_PUBLIC_PERMIT` (public immutable
+worker selections, never private owner data). Use a finite timeout when running
+`--test control_history -- --ignored --exact genuine_control_and_spent_at_authenticated_cut`.
+The default fresh root must be absent. `CEC_VIEW_S04_CONTINUE=verify-complete-prefix`
+is an explicit read/verify continuation of a completed signed prefix after a
+diagnosed harness failure; it never resets the root or regenerates signing keys.
+It reloads the actual current public profile/permit through production loaders.
+Keep failed logs and original prefix hashes. See the pinned S04 support report for
+actual execution identities and the distinction between fresh construction and
+same-prefix continuation. No live protected-owner journey is implied by this
+fixture or the controlled owner component harness.

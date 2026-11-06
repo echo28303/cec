@@ -31,6 +31,8 @@ pub mod pndr_archive_verifier;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_contact_runtime;
 #[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_control;
+#[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_disclosure;
 #[cfg(feature = "pndr-note-import-candidate")]
 mod pndr_envelope;

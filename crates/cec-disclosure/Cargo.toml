@@ -16,6 +16,11 @@ libc = { version = "=0.2.189", default-features = false }
 hex.workspace = true
 serde_json.workspace = true
 zeroize = ">=1.9.0, <=1.9.1"
+ff = "=0.14.0"
+halo2_proofs = "=0.4.0"
+halo2_gadgets = "=0.6.0"
+pasta_curves = "=0.6.0"
+rand = { version = "=0.10.2", default-features = false, features = ["sys_rng"] }
 
 [dev-dependencies]
 cec-crypto = { path = "../cec-crypto" }
