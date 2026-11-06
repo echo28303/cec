@@ -1466,16 +1466,24 @@ mod current_local_policy_tests {
         let parent = Path::new(PRIVATE_DPOS_S06).parent().unwrap();
         for name in [
             "run-00",
-            "run-01",
             "run-02",
             "run-03",
-            "preflight-01",
+            "run-04",
             "preflight-02",
             "preflight-03",
             "preflight-04",
             "preflight-05",
+            "preflight-06",
         ] {
             let other = parent.join(name);
+            assert!(!is_dpos_s06_root(&other));
+            assert!(current_local_root(&other.join("q/send")).is_none());
+        }
+        let retained = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1",
+        );
+        for name in ["preflight-06", "run-04"] {
+            let other = retained.join(name);
             assert!(!is_dpos_s06_root(&other));
             assert!(current_local_root(&other.join("q/send")).is_none());
         }

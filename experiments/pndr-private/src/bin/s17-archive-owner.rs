@@ -563,14 +563,14 @@ mod tests {
             }
         }
         for refused in [
-            "preflight-01",
             "preflight-02",
             "preflight-03",
             "preflight-04",
             "preflight-05",
-            "run-01",
+            "preflight-06",
             "run-02",
             "run-03",
+            "run-04",
         ] {
             let other = Path::new(DPOS_S06_ROOT)
                 .parent()
@@ -578,6 +578,12 @@ mod tests {
                 .join(refused)
                 .join("q/enrollment");
             assert!(inside(&other).is_err());
+        }
+        let retained = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1",
+        );
+        for name in ["preflight-06", "run-04"] {
+            assert!(inside(&retained.join(name).join("q/enrollment")).is_err());
         }
     }
     #[test]
