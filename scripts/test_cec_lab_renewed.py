@@ -1862,6 +1862,70 @@ class S06StableHistoryTests(unittest.TestCase):
             self.assertEqual(len(events),3)
 
 
+class S06IdentityOnlyPrepareTests(unittest.TestCase):
+    def fixture(self, root):
+        source = DRIVER.with_name('dpos-s06.py')
+        spec = importlib.util.spec_from_file_location('s06_prepare_fixture', source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.ROOTS = (root, root/'unused-primary')
+        root.chmod(0o700)
+        for name in ('captures','history','requests','results','surfaces','w'):
+            (root/name).mkdir(mode=0o700)
+        owners = {'alice':'fixture-owner'}
+        plan = dict(clock=dict(trust_seconds=500,evidence_seconds=600,unbonding_seconds=700),
+                    checkpoint_interval_ms=12000,resource_policy={},optional_selection={})
+        values = {'reviewed-plan.json':plan,
+                  'identity-input.json':dict(schema='cec-dpos-s06-identity-v1',root=str(root)),
+                  'identities.json':dict(owners=owners,admission_key_hex='fixture-admission'),
+                  'owners.json':owners,'limits.json':{},
+                  'plan.json':dict(nam_owners=owners,nam_admission_key_hex='fixture-admission',
+                                   dpos_s06=plan['clock'],local=dict(checkpoint_interval_ms=12000,
+                                   optional_selection={}),resource_policy={}),
+                  'runtime.json':dict(native_directory=str(root/'native'))}
+        for name,value in values.items():module.save(root/name,value)
+        for name in ('p','q','r','s','reserve'):
+            folder = root/'w'/name
+            folder.mkdir(mode=0o700)
+            module.base.put(folder/'setup-secrets',b'x'*224)
+            module.base.put(folder/'setup.lock',b'')
+        identities = module.identity_only(root,plan)
+        module.save(root/'finish-prepare-correction.json',dict(
+            schema='cec-dpos-s06-identity-only-correction-v1',root=str(root),
+            reviewed_plan_sha256=module.sha(root/'reviewed-plan.json'),identity_files=identities))
+        module.save(root/'finish-prepare-cleanup.json',[])
+        return module,plan,identities
+
+    def test_prior_failed_preparation_keeps_exact_identities_and_records(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s06-prepare-') as temporary:
+            root = Path(temporary)
+            module,plan,identities = self.fixture(root)
+            records = {p.name:p.read_bytes() for p in root.glob('finish-prepare-*.json')}
+            self.assertEqual(len(identities),15)
+            self.assertEqual(module.identity_only(root,plan),identities)
+            self.assertEqual({p.name:p.read_bytes() for p in root.glob('finish-prepare-*.json')},records)
+
+    def test_changed_identity_cannot_reuse_failed_preparation(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s06-prepare-') as temporary:
+            root = Path(temporary)
+            module,plan,_ = self.fixture(root)
+            (root/'w/q/setup-secrets').write_bytes(b'y'*224)
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CORRECTION_IDENTITIES$'):
+                module.identity_only(root,plan)
+
+    def test_native_or_provider_enrollment_still_forbids_preparation(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s06-prepare-') as temporary:
+            root = Path(temporary)
+            module,plan,_ = self.fixture(root)
+            for name,code in [('native','S06_IDENTITY_ONLY_PREFLIGHT'),
+                              ('provider-plan','MISSING_FUNDING_CUSTODY_AFTER_PROVIDER_ENROLLMENT')]:
+                marker = root/name
+                marker.mkdir(mode=0o700)
+                with self.subTest(marker=name),self.assertRaisesRegex(RuntimeError,'^'+code+'$'):
+                    module.identity_only(root,plan)
+                marker.rmdir()
+
+
 class S06PayoutRunwayTests(unittest.TestCase):
     def load(self, root, *names):
         source = DRIVER.with_name('dpos-s06.py')

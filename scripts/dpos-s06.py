@@ -7,6 +7,7 @@ import socket
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -91,6 +92,9 @@ def identity_only(root, plan):
     allowed = {'captures','history','requests','results','surfaces','w','reviewed-plan.json',
                'runtime.json','artifact-bindings.json','plan.json','prepare-cleanup.json',
                'identity-input.json','identities.json','owners.json','limits.json'}
+    corrections = [p for p in root.iterdir() if re.fullmatch(
+        r'finish-prepare-(?:correction|cleanup)(?:-[1-9][0-9]*)?\.json', p.name)]
+    allowed.update(p.name for p in corrections)
     need({p.name for p in root.iterdir()} <= allowed, 'S06_IDENTITY_ONLY_FILES')
     for name in ('history','requests','results','surfaces'):
         private_dir(root/name)
@@ -121,7 +125,17 @@ def identity_only(root, plan):
     for path in paths:
         need(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
              and path.stat().st_mode & 0o777 == 0o600, 'S06_ORIGINAL_PRIVATE_IDENTITY_FILE')
-    return {str(path.relative_to(root)):dict(sha256=sha(path),bytes=path.stat().st_size) for path in paths}
+    identities = {str(path.relative_to(root)):dict(sha256=sha(path),bytes=path.stat().st_size) for path in paths}
+    for path in corrections:
+        need(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
+             and path.stat().st_mode & 0o777 == 0o600, 'S06_PRIVATE_PREPARE_RECORD')
+        if path.name.startswith('finish-prepare-correction'):
+            record = read(path)
+            need(record.get('schema') == 'cec-dpos-s06-identity-only-correction-v1'
+                 and record.get('root') == str(root)
+                 and record.get('reviewed_plan_sha256') == sha(root/'reviewed-plan.json')
+                 and record.get('identity_files') == identities, 'S06_ORIGINAL_CORRECTION_IDENTITIES')
+    return identities
 
 
 def replace_prospective(path, value):
@@ -139,8 +153,16 @@ def prepare(args, finish=False):
     if finish:
         identity_files = identity_only(root,plan)
         need(sha(args.plan) == sha(root/'reviewed-plan.json'), 'S06_SAME_REVIEWED_PLAN_BYTES')
+        ordinal = 1
+        while True:
+            suffix = '' if ordinal == 1 else f'-{ordinal}'
+            correction_path = root/f'finish-prepare-correction{suffix}.json'
+            cleanup_path = root/f'finish-prepare-cleanup{suffix}.json'
+            if not any(os.path.lexists(p) for p in (correction_path,cleanup_path)):break
+            ordinal += 1
     else:
         need(root in ROOTS and not os.path.lexists(root),'S06_FRESH_ABSENT_ROOT')
+        cleanup_path = root/'prepare-cleanup.json'
     selected = read(args.roles)
     metadata = selected.pop('_build_metadata')
     need(set(selected) == RUNTIME|WORKERS and isinstance(metadata,dict) and metadata,'S06_EXACT_ROLES')
@@ -172,9 +194,13 @@ def prepare(args, finish=False):
         runtime_build=runtime_id,worker_build=worker_id,coordinator=roles['provider'],
         proof_timeout_seconds=1800,native_ready_parent_seconds=7200,current_discovery=roles['current_discovery'],
         history_address=plan['history_address'],token_hex='01'*32,token_b_hex='02'*32,token_c_hex='03'*32,token_d_hex='04'*32)
+    # Check the compiled launcher binding before changing prospective selections.
+    lab = base.module('s06_initializer',C/'scripts/cec-lab')
+    generator = Path(store.object(runtime['roles']['generator']['sha256']))
+    profile,_,_ = lab.reference_profile_identity(generator,runtime['roles']['generator']['sha256'])
     if finish:
         need(identity_only(root,plan) == identity_files, 'S06_ORIGINAL_IDENTITIES_CHANGED')
-        save(root/'finish-prepare-correction.json',dict(schema='cec-dpos-s06-identity-only-correction-v1',root=str(root),
+        save(correction_path,dict(schema='cec-dpos-s06-identity-only-correction-v1',root=str(root),
             reviewed_plan_sha256=sha(root/'reviewed-plan.json'),identity_files=identity_files,
             originals={name:dict(sha256=sha(root/name),bytes_base64=base64.b64encode((root/name).read_bytes()).decode())
                        for name in ('runtime.json','artifact-bindings.json','plan.json','prepare-cleanup.json')},
@@ -191,9 +217,6 @@ def prepare(args, finish=False):
     capture = base.Capture(root/'captures')
     try:
         if not finish: phase(capture,roles,'identity')
-        lab = base.module('s06_initializer',C/'scripts/cec-lab')
-        generator = Path(store.object(runtime['roles']['generator']['sha256']))
-        profile,_,_ = lab.reference_profile_identity(generator,runtime['roles']['generator']['sha256'])
         value = read(C/'crates/cec-lab/examples/local-plan.json')
         value.update(wallets=list(ROLES),validator_count=4,nam_owners=read(root/'owners.json'),
             nam_admission_key_hex=read(root/'identities.json')['admission_key_hex'],pndr_local_authorization=True,
@@ -219,7 +242,7 @@ def prepare(args, finish=False):
             {**os.environ,'CEC_LAB_REPOSITORY':str(C)},timeout=1800)
     finally:
         stopped = capture.stop()
-        save(root/('finish-prepare-cleanup.json' if finish else 'prepare-cleanup.json'),stopped)
+        save(cleanup_path,stopped)
         if finish:
             need(all(sha(root/name) == row['sha256'] and (root/name).stat().st_size == row['bytes']
                      for name,row in identity_files.items()), 'S06_ORIGINAL_IDENTITIES_CHANGED')
