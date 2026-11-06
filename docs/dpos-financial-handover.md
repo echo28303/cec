@@ -119,12 +119,16 @@ authorization and each live writer recheck remain. Manifest/completion assembly
 does not consume checkpoint history; canonical capture stays in normal owner/
 snapshot steps and final audit rather than adding successor waits inside the gate.
 Completed subset scenario evidence is reused as history, with fresh readiness
-still required at the subsequent dispatch. One explicit same-original held-transfer
-continuation retains the old candidate, Reserve, locks and deadline and consumes a
-separate two-cut allowance without replenishing the old gate. The redundant final
-pre-proof gate is removed: 23 ordinary/scenario gates plus this one continuation
-still have an upper bound of48 completed cuts under T50. No automatic retry loop
-or native/public liveness-policy change follows.
+still required at the subsequent dispatch. Two separately selected same-original
+held-transfer corrections retain the old candidate, Reserve, locks and deadline.
+Each has one durable STARTED marker and its own two-cut allowance; the final
+selection also binds the first selection and consumed marker. No gate is
+replenished. With the redundant final pre-proof gate removed, 23 ordinary/scenario
+gates plus two correction gates have an upper bound of50 completed cuts under
+T50. S06 ordinary Submit alone may retry an exact decoded prequeue NotReady
+envelope up to three calls within the original aggregate I/O allowance, rerunning
+every dispatch/write guard. Uncertain transport errors never retry. Native/public
+liveness policy and prior UNKNOWN outcomes remain unchanged.
 
 Earlier profiles reserve 512 KiB of candidate/dependency capacity per signer and
 2 MiB for the global union, including full weighted certificates. Their report

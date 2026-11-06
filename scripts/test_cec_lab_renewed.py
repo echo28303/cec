@@ -1962,6 +1962,27 @@ class S06FastControllerTests(unittest.TestCase):
             self.assertEqual(runner.readiness_gate(continued)['completed'],[])
             with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_ALREADY_STARTED_QUERY_ORIGINAL$'):
                 ns['transfer_gate'](runner,'held-before-removal')
+            first_started = root/'results/original-transfer-continuation-started.json'
+            preserved = {path:path.read_bytes() for path in [selection,first_started]}
+            final_selection = root/'results/original-transfer-final-continuation.json'
+            final_value = {**value,'schema':'cec-dpos-s06-original-transfer-final-continuation-v1',
+                'first_selection_sha256':ns['sha'](selection),'first_started_sha256':ns['sha'](first_started)}
+            final_selection.write_text(json.dumps({**final_value,'first_started_sha256':'00'*32}))
+            with self.assertRaisesRegex(RuntimeError,'^S06_FINAL_CONTINUATION_PRIOR_ATTEMPT$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            self.assertFalse((root/'results/original-transfer-final-continuation-started.json').exists())
+            final_selection.write_text(json.dumps({**final_value,'deadline_ns':old['deadline_ns']+1}))
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_DEADLINE$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            final_selection.write_text(json.dumps(final_value))
+            final_gate = ns['transfer_gate'](runner,'held-before-removal')
+            self.assertEqual(final_gate,original+'-final-continuation')
+            self.assertEqual(runner.readiness_gate(final_gate)['deadline_ns'],old['deadline_ns'])
+            self.assertEqual(runner.readiness_gate(final_gate)['completed'],[])
+            self.assertEqual(len(runner.readiness_gate(original)['completed']),2)
+            self.assertEqual({path:path.read_bytes() for path in preserved},preserved)
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_ALREADY_STARTED_QUERY_ORIGINAL$'):
+                ns['transfer_gate'](runner,'held-before-removal')
             source = DRIVER.with_name('dpos-s06.py').read_text()
             self.assertNotIn("self.handover('final-current-ready')",source)
 

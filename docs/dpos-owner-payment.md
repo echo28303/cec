@@ -101,10 +101,19 @@ grants current readiness. A single explicit original held-transfer continuation
 may be selected by `results/original-transfer-continuation.json`, bound to the
 original runtime, manifest, request, approval, candidate, Reserve and deadline.
 The old gate/cuts remain intact; the continuation has its own two-cut allowance
-and is recorded before IPC, with no automatic repeat. Removing the redundant
-final pre-proof gate leaves at most 24 logical gates/48 cuts including this one
-continuation, within the unchanged T50 profile. Every actual Submit still runs
-its own fresh dispatch hook.
+and is recorded before IPC, with no automatic repeat. A separately selected final
+continuation (`results/original-transfer-final-continuation.json`) also binds the
+first selection and consumed STARTED marker. Its own one-use marker preserves the
+same original deadline. The 23 ordinary/scenario gates plus these two correction
+gates permit at most 50 cuts, within the unchanged T50 profile.
+
+Only local S06 ordinary Submit retries an exact decoded error envelope with
+`ok=false`, `code=NotReady`, and no data. The node emits this refusal before
+decoding or queueing. Up to three calls share the original I/O allowance in equal
+parts and retain the same request, caller parent, readiness hook and fresh write
+guards. Transport/guard errors, other refusals and malformed replies stop without
+retry; prior UNKNOWN outcomes remain UNKNOWN. Diagnostics expose only fixed API
+codes. Other profiles and request kinds retain one call.
 
 Source implementation and component checks do not establish native timing or
 complete Slice 6 recovery. The executed P11/P12 reports and final S06 map own those

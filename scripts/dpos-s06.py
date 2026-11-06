@@ -732,17 +732,21 @@ class Journey(base.Journey):
     def transfer_gate(self,label):
         root = base.ROOT
         original = 'transfer-'+label
-        selection = root/'results/original-transfer-continuation.json'
+        if label != 'held-before-removal':return original
+        first_selection = root/'results/original-transfer-continuation.json'
+        first_started = root/'results/original-transfer-continuation-started.json'
+        final_selection = root/'results/original-transfer-final-continuation.json'
+        final_started = root/'results/original-transfer-final-continuation-started.json'
+        need((not first_started.exists() or first_selection.is_file())
+             and (not final_started.exists() or final_selection.is_file()),
+             'S06_ORIGINAL_CONTINUATION_SELECTION_MISSING')
+        final = final_selection.exists()
+        selection = final_selection if final else first_selection
         if not selection.exists():return original
         value = read(selection)
-        need(value.get('schema') == 'cec-dpos-s06-original-transfer-continuation-v1'
-             and value.get('label') == 'held-before-removal',
-             'S06_EXACT_ORIGINAL_CONTINUATION_SELECTION')
-        if value.get('label') != label:return original
-        # One explicitly selected same-original continuation, not an automatic
-        # retry loop or network authority. The SDK still owns every permission,
-        # retained outbox/RC and actual-write check. Never reset the old gate.
-        need(label == 'held-before-removal' and value.get('root') == str(root)
+        schema = 'cec-dpos-s06-original-transfer-final-continuation-v1' if final else 'cec-dpos-s06-original-transfer-continuation-v1'
+        need(value.get('schema') == schema and value.get('label') == label
+             and value.get('root') == str(root)
              and value.get('runtime_sha256') == sha(root/'runtime.json')
              and value.get('native_manifest_sha256') == sha(root/'native/manifest.json'),
              'S06_EXACT_ORIGINAL_CONTINUATION_SELECTION')
@@ -755,12 +759,28 @@ class Journey(base.Journey):
         gate = self.readiness_gate(original)
         need(type(value['deadline_ns']) is int and value['deadline_ns'] == gate['deadline_ns'],
              'S06_ORIGINAL_CONTINUATION_DEADLINE')
-        continued = original+'-continuation'
+        if final:
+            # SECOND and FINAL explicit selection. Retain the first attempt's
+            # UNKNOWN history and all old cuts; this never replenishes a gate.
+            need(first_selection.is_file() and first_started.is_file()
+                 and value.get('first_selection_sha256') == sha(first_selection)
+                 and value.get('first_started_sha256') == sha(first_started),
+                 'S06_FINAL_CONTINUATION_PRIOR_ATTEMPT')
+            prior = read(first_selection)
+            need(prior.get('schema') == 'cec-dpos-s06-original-transfer-continuation-v1'
+                 and all(prior.get(key) == value.get(key) for key in
+                     ('label','root','runtime_sha256','native_manifest_sha256','bindings','deadline_ns'))
+                 and read(first_started) == dict(schema='cec-dpos-s06-original-transfer-continuation-started-v1',
+                     selection_sha256=sha(first_selection),gate_label=original+'-continuation',deadline_ns=gate['deadline_ns']),
+                 'S06_FINAL_CONTINUATION_PRIOR_ATTEMPT')
+        continued = original+('-final-continuation' if final else '-continuation')
         exact(root/'results'/f'readiness-gate-{continued}.json',base.encoded(dict(
             schema='cec-dpos-s06-readiness-gate-v1',label=continued,deadline_ns=gate['deadline_ns'])))
-        started = root/'results/original-transfer-continuation-started.json'
+        started = root/'results'/('original-transfer-final-continuation-started.json' if final
+                               else 'original-transfer-continuation-started.json')
         need(not started.exists(),'S06_ORIGINAL_CONTINUATION_ALREADY_STARTED_QUERY_ORIGINAL')
-        save(started,dict(schema='cec-dpos-s06-original-transfer-continuation-started-v1',
+        save(started,dict(schema=('cec-dpos-s06-original-transfer-final-continuation-started-v1' if final
+                                else 'cec-dpos-s06-original-transfer-continuation-started-v1'),
             selection_sha256=sha(selection),gate_label=continued,deadline_ns=gate['deadline_ns']))
         return continued
 
