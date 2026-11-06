@@ -11,11 +11,16 @@ pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subag
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-01/restored/bob";
 pub const VIEW_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S03_ROOTS;
 pub const VIEW_CONTROL_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S04_ROOTS;
+pub const VIEW_SNAPSHOT_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s05/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s05/r2",
+];
 pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
     [RUN_ROOT, PREFLIGHT_ROOT]
         .into_iter()
         .chain(VIEW_ROOTS)
         .chain(VIEW_CONTROL_ROOTS)
+        .chain(VIEW_SNAPSHOT_ROOTS)
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     fixture_roots().any(|allowed| root == std::path::Path::new(allowed))
@@ -102,6 +107,33 @@ mod tests {
                 .as_path()
         ));
         for root in [RUN_ROOT, PREFLIGHT_ROOT].into_iter().chain(VIEW_ROOTS) {
+            assert!(verify(&binding(root)).is_ok());
+        }
+    }
+    #[test]
+    fn view_s05_scope_is_exact_and_keeps_prior_roots_distinct() {
+        for root in VIEW_SNAPSHOT_ROOTS {
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(verify(&binding(root)).is_ok());
+            let mut crossed = binding(root);
+            crossed["restored_owner_root"] =
+                json!(format!("{}/restored/bob", VIEW_CONTROL_ROOTS[0]));
+            assert!(verify(&crossed).is_err());
+            crossed = binding(root);
+            crossed["owners"][0]["owner_root"] = json!(format!("{RUN_ROOT}/w/p"));
+            assert!(verify(&crossed).is_err());
+            assert!(verify(&binding(&format!("{root}-other"))).is_err());
+        }
+        let third = std::path::Path::new(VIEW_SNAPSHOT_ROOTS[0])
+            .parent()
+            .unwrap()
+            .join("r3");
+        assert!(!is_fixture_root(&third));
+        for root in [RUN_ROOT, PREFLIGHT_ROOT]
+            .into_iter()
+            .chain(VIEW_ROOTS)
+            .chain(VIEW_CONTROL_ROOTS)
+        {
             assert!(verify(&binding(root)).is_ok());
         }
     }

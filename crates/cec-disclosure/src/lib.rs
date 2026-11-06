@@ -9,6 +9,7 @@
 
 mod composed;
 pub mod control;
+pub mod snapshot;
 pub use composed::{AuthenticatedControl, ControlVerificationError, SpentStatus, verify_control};
 
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};

@@ -447,6 +447,130 @@ impl PrivateControlOutput {
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+pub fn snapshot_preview(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+) -> Result<crate::pndr_snapshot::SnapshotPreview> {
+    let mut response = runtime_ipc::call(socket, TypedRuntimeCommand::SnapshotPreview { request })
+        .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    response.snapshot_preview.take().ok_or(ClientError::Context)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+struct SnapshotCancellation<'a> {
+    socket: &'a Path,
+    token: [u8; 32],
+    armed: bool,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl Drop for SnapshotCancellation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = runtime_ipc::call(
+                self.socket,
+                TypedRuntimeCommand::SnapshotCancel { token: self.token },
+            );
+        }
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
+}
+
+/// Explicitly authorize the previewed mode/challenge/cut, then collect through
+/// finite private calls while the sole-owner actor remains responsive. No path
+/// is sent to the daemon. Failures cancel only this process-local disclosure.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn snapshot_generate(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+) -> Result<()> {
+    use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
+    use rand_core::RngCore;
+    let mut token = [0; 32];
+    rand_core::OsRng
+        .try_fill_bytes(&mut token)
+        .map_err(|_| ClientError::Io)?;
+    if token == [0; 32] {
+        return Err(ClientError::Io);
+    }
+    let mut cancel = SnapshotCancellation {
+        socket,
+        token,
+        armed: true,
+    };
+    let deadline = std::time::Instant::now() + CONTROL_LIFETIME;
+    let mut response = runtime_ipc::call(
+        socket,
+        TypedRuntimeCommand::SnapshotStart {
+            request: request.clone(),
+            preview_digest,
+            token,
+        },
+    )
+    .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    let job = response.snapshot_job.take().ok_or(ClientError::Context)?;
+    if !job.valid_for(&token)
+        || job.preview_digest != preview_digest
+        || job.state != ControlJobState::Pending
+    {
+        return Err(ClientError::Context);
+    }
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(ClientError::Deferred);
+        }
+        let mut response =
+            runtime_ipc::call(socket, TypedRuntimeCommand::SnapshotCollect { token })
+                .map_err(|_| ClientError::Io)?;
+        direct_disclosure_status(&response)?;
+        let job = response.snapshot_job.take().ok_or(ClientError::Context)?;
+        if !job.valid_for(&token) || job.preview_digest != preview_digest {
+            return Err(ClientError::Context);
+        }
+        match job.state {
+            ControlJobState::Ready => {
+                let bundle = cec_disclosure::snapshot::Bundle::decode(&job.bundle)
+                    .map_err(|_| ClientError::Invalid)?;
+                let manifest = &bundle.manifest;
+                let m = manifest.digest().map_err(|_| ClientError::Invalid)?;
+                if crate::pndr_snapshot::consent(m, &request) != preview_digest
+                    || manifest.mode != request.mode.mode()
+                    || manifest.cut_height != request.cut_height
+                    || manifest.assets != request.assets
+                    || manifest.creation_start != request.creation_start
+                    || manifest.creation_end != request.creation_end
+                {
+                    return Err(ClientError::Context);
+                }
+                PrivateSnapshotOutput::write(destination, &job.bundle)?;
+                cancel.armed = false;
+                return Ok(());
+            }
+            ControlJobState::Pending => std::thread::sleep(std::time::Duration::from_millis(50)),
+            ControlJobState::Cancelled => return Err(ClientError::RuntimeRefused),
+        }
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub struct PrivateSnapshotOutput;
+#[cfg(feature = "pndr-send-candidate")]
+impl PrivateSnapshotOutput {
+    pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        let bundle =
+            cec_disclosure::snapshot::Bundle::decode(bytes).map_err(|_| ClientError::Invalid)?;
+        let canonical = bundle.encode().map_err(|_| ClientError::Invalid)?;
+        if canonical.as_slice() != bytes {
+            return Err(ClientError::Invalid);
+        }
+        write_private_binary(path, bytes)
+    }
+}
+
 /// Binary counterpart of PrivateOutput. This path never uses rename/replace.
 #[cfg(feature = "pndr-send-candidate")]
 pub struct PrivateBinaryOutput;
@@ -792,6 +916,10 @@ impl RuntimeClient {
                 | TypedRuntimeCommand::ControlStart { .. }
                 | TypedRuntimeCommand::ControlCollect { .. }
                 | TypedRuntimeCommand::ControlCancel { .. }
+                | TypedRuntimeCommand::SnapshotPreview { .. }
+                | TypedRuntimeCommand::SnapshotStart { .. }
+                | TypedRuntimeCommand::SnapshotCollect { .. }
+                | TypedRuntimeCommand::SnapshotCancel { .. }
         ) {
             // Opening-bearing reads must never enter retained financial replies.
             return Err(ClientError::Invalid);
@@ -883,6 +1011,10 @@ impl RuntimeClient {
                 | TypedRuntimeCommand::ControlStart { .. }
                 | TypedRuntimeCommand::ControlCollect { .. }
                 | TypedRuntimeCommand::ControlCancel { .. }
+                | TypedRuntimeCommand::SnapshotPreview { .. }
+                | TypedRuntimeCommand::SnapshotStart { .. }
+                | TypedRuntimeCommand::SnapshotCollect { .. }
+                | TypedRuntimeCommand::SnapshotCancel { .. }
         ) {
             return Err(ClientError::Invalid);
         }

@@ -1,4 +1,4 @@
-# Selected-output disclosure — CEC-VIEW S01–S04
+# Selected-output disclosure — CEC-VIEW S01–S05
 
 `cec-disclosure` distinguishes candidate association, authenticated receipt,
 owner-secret knowledge and optional nullifier-bound spent status through an
@@ -285,7 +285,7 @@ is read. Perform feature edits, checks and commits in retained
 state. Chain tests always use the maintained fast five-block epoch profile.
 Finalize dependencies and source-bound fixture/worker selection before deriving
 fresh lock-bound NAM artifacts. Publish each selected slice's scoped source and
-support feature commits and verify both full remote SHAs. S04 stops before S05
+support feature commits and verify both full remote SHAs. S05 stops before S06
 and authorizes no canonical promotion, activation or real funds.
 
 The selected S03 integration uses the narrow maintained driver, with independently
@@ -498,3 +498,132 @@ Keep failed logs and original prefix hashes. See the pinned S04 support report f
 actual execution identities and the distinction between fresh construction and
 same-prefix continuation. No live protected-owner journey is implied by this
 fixture or the controlled owner component harness.
+
+
+## S05 canonical scoped snapshot format
+
+A snapshot contains one nonempty explicit selection of ordinary Transfer outputs
+at one authenticated cut F with successor R=F+1, an inclusive creation-height
+interval 1<=L<=U<=F, and a sorted exact set of full asset IDs. Coverage is
+SelectedRecords, or the explicit owner assertion described by coverage byte1;
+that assertion never establishes independently complete holdings. Roles are
+exporter assertions. All opening fields remain mandatory; the bundle is plaintext.
+
+The following exact v1 grammar is fixed before implementation. All integers are
+unsigned little-endian. Every ID is 32 bytes. There is no alignment or padding,
+optional extension area, external path, cached total or verifier-appointed key.
+
+| Order / offset | Bytes | Manifest field |
+| --- | --- | --- |
+| 0 | 8 | ASCII `CECVSM01` (tag/version/purpose) |
+| 8 | 1 | Uniform mode: 0 receipt-only, 1 control-only, 2 nullifier |
+| 9 | 1 | Coverage: 0 SelectedRecords, 1 OwnerAssertedSnapshot (proof modes only) |
+| 10 | 1 | Origin scope: 0 ordinary Transfer outputs only |
+| 11 | 96 | Core network, config, profile, in that order |
+| 107 | 128 | NAM bootstrap, genesis, proof, policy, in that order |
+| 235 | 32 | Complete engine-genesis SHA-256 |
+| 267 | 8 | Cut F |
+| 275 | 32 | Application state hash at F |
+| 307 | 8 | Signed successor R |
+| 315 | 32 | Native block hash at R |
+| 347 | 8 | Inclusive creation start L |
+| 355 | 8 | Inclusive creation end U |
+| 363 | 1 | Asset count A, 1..=4 |
+| 364 | 32*A | Full asset IDs, strictly unsigned lexicographic sorted |
+| next | 0 or 32 | Current compiled control profile, only for proof modes |
+| next | 1 | Selected row count N, 1..=4 |
+| repeated N times | 275 each | Canonical unchanged 274-byte record, then role byte: 0 outgoing-recipient, 1 incoming-output, 2 change |
+
+Rows are strictly ordered by transaction-ID bytes, then numeric output index.
+Duplicate identities refuse, including aliases; verified append positions must
+also be unique. Record NAM context must equal the manifest context. Actual
+verified asset/creation/context/cut facts must match the manifest. Decoder refuses
+unknown tags/enums/origin, bad counts, invalid records, unsorted/duplicate assets
+or rows, truncation and trailing bytes. The maximum manifest is 1625 bytes.
+
+The bundle is ASCII `CECVSB01` (8 bytes), manifest byte length (u32), exact
+manifest bytes, then exactly N attachment slots for proof modes and no slots for
+receipt-only. Each slot is its byte length (u32) followed by an unchanged strict
+S04 attachment. Its mode/profile must match the manifest. No attachment count or
+trailing bytes are permitted. S04 proof bytes remain bounded to4096, attachments
+to4205; the maximum complete bundle is18473 bytes. Limits are4 rows/4 assets.
+These bounds fit the existing128 KiB JSON private transport, including byte-array
+expansion; capacity refusal precedes proving and publication.
+
+`M = cec_nam::digest(b"CEC-VIEW/snapshot-manifest/v1", &[manifest_bytes])`.
+For canonical zero-based row ordinal i, derive
+`Q_i = cec_nam::digest(b"CEC-VIEW/snapshot-row-challenge/v1", &[base_challenge, M, i_u32_LE])`.
+The digest primitive length-frames every ordered part. M excludes attachments,
+Q_i and derived totals. Independent verification requires the separately approved
+M and required mode, plus an independent base challenge for proof modes. Receipt
+mode requires no challenge and carries no owner-authenticated assertion. M alone
+is content agreement, not an authorship signature.
+
+Verification reuses one production VerifiedReplay and S02 verify_receipt or S04
+verify_control with each Q_i. No new circuit, replay or nullifier index is added.
+Only a complete valid collection yields an opaque immutable verified snapshot.
+Per full asset, checked u128 sums report selected output totals; only nullifier
+mode also reports spent-by-F and unspent-at-F totals. Other modes leave both
+unchecked/absent. Unique represented creating transaction components contribute
+their authenticated public NAM body.fee once to a separate checked CEC fee sum.
+Fees are neither deducted again nor attributed to the exporter; consuming
+transactions, staking totals and unrelated fees are excluded. Selected outputs,
+including change/self-target outputs, are not income, net flow, complete holdings
+or available-to-spend.
+
+Simplification: reuse the existing record, control relation, checked receipt and
+spent-status composition; one bounded complete response avoids paging and new
+serialization/proof frameworks. Focused checks cover strict codec, canonical
+order, manifest/row challenge binding, uniform modes, exact authenticated scope,
+checked accounting and unique creating fees; genuine signed two-asset evidence
+and owner-boundary checks remain distinct from these codec tests.
+
+### Independent snapshot command and report
+
+```sh
+cec-disclosure verify-snapshot --snapshot /private/exports/snapshot.cecvsb \
+  --expected-manifest APPROVED_MANIFEST_HEX --mode nullifier \
+  --challenge INDEPENDENT_AUDITOR_CHALLENGE_HEX \
+  --profile /independent/public-profile --native-helper /immutable/observer \
+  --genesis /public/engine-genesis.json --genesis-sha256 ENGINE_SHA256 \
+  --config-hash CONFIG_HASH --blocks /public/signed-blocks --height R \
+  --local-authorization /public/permit.json
+```
+
+All trust/history flags retain the single-note command's production loaders,
+helper pins, permit and finite replay deadline. One authenticated replay serves
+all rows. `--expected-manifest` and `--mode` are mandatory independent expectations;
+never copy a digest from the received file and call it independently approved.
+`--challenge` is mandatory for `control-only`/`nullifier` and refused in
+`receipt-only`. The mode cannot be downgraded by stripping attachments. A changed
+manifest with a newly approved digest still requires newly bound row proofs.
+
+Limits are four selected rows, four full asset IDs, 1625 manifest bytes and 18473
+bundle bytes. Strict regular-file bounded reading refuses FIFOs and oversized
+input before replay. Grammar/scope/context/receipt/proof failure refuses the whole
+snapshot, exits nonzero and produces no success report or partial totals.
+
+Success prints descriptive `cec-authenticated-snapshot-report-v1` JSON. Each
+asset's `selected_output_total` is a checked `u128` rendered as a decimal string.
+Only nullifier mode supplies `selected_unspent_at_cut` and `selected_spent_by_cut`;
+the other modes use JSON null and `spent_totals_status: NOT_CHECKED`. The selected
+spent and unspent totals partition that asset's selected output total. The report
+lists actual receipt inclusion/output/append positions, one F/stateF/R/anchor,
+full contexts, coverage, and unique represented creating-component public CEC
+fees with their separate sum. A consuming component is not added solely because
+it later spent a selected note. No fee is subtracted from selected output totals,
+and observation of a public fee does not identify who paid it.
+
+The verified coverage boundary is `SelectedRecords` in every mode. An explicitly
+bound `OwnerAssertedSnapshot` remains **owner asserted, completeness not
+independently verified**; it covers only currently known ordinary Transfer
+outputs under the declared filter. A receipt-only manifest hash identifies exact
+approved content and proves neither owner authorship nor completeness. Required
+independently complete-wallet/all-origin coverage is unsupported. Role/change
+labels are exporter assertions and do not affect arithmetic or prove economic
+direction. Selected output totals include explicit change and self-payments once;
+they are not net flow, income or complete holdings. Unspent-at-F ignores current
+reservations and protection restrictions and is not available-to-spend. The
+report omits owner/rho and is display data, never transferable verification
+authority. The bundle discloses full plaintext openings; encryption/audit-only
+keys require separately selected S06.

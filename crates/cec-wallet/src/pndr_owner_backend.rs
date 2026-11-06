@@ -7,6 +7,10 @@ use crate::pndr_disclosure::{
     DISCLOSED_FIELDS, DisclosureExport, DisclosurePreview, DisclosureRole, DisclosureSelector,
     selection_digest,
 };
+use crate::pndr_snapshot::{
+    SnapshotJobs, SnapshotMode, SnapshotPlan, SnapshotProofJob, SnapshotProofOutput,
+    SnapshotRequest,
+};
 use crate::{
     Id, Result, WalletError,
     pndr_api::{self as api, Command, Response},
@@ -226,6 +230,7 @@ struct Pending {
 }
 pub(crate) enum OwnerProofJob {
     Control(ControlProofJob),
+    Snapshot(SnapshotProofJob),
     Payment {
         intent: PndrProofIntent,
         crypto: Arc<NativeCrypto>,
@@ -235,6 +240,7 @@ pub(crate) enum OwnerProofJob {
 }
 pub(crate) enum OwnerProofResult {
     Control(ControlProofOutput),
+    Snapshot(SnapshotProofOutput),
     Payment(PndrProofResult),
     #[cfg(feature = "pndr-local-network-candidate")]
     Staking(crate::dpos_owner::DposProofResult),
@@ -313,6 +319,7 @@ pub(crate) struct PndrOwnerBackend {
     discovery_limit: u16,
     last_discovery: Option<(u16, u16)>,
     control_jobs: ControlJobs,
+    snapshot_jobs: SnapshotJobs,
 }
 // Closed scalar diagnostics only: no identifiers, paths or private payloads.
 fn backend_error_class(error: &WalletError) -> &'static str {
@@ -1149,6 +1156,7 @@ impl PndrOwnerBackend {
             discovery_limit: api::MAX_ACTIVITY,
             last_discovery: None,
             control_jobs: ControlJobs::default(),
+            snapshot_jobs: SnapshotJobs::default(),
         })
     }
     /// Only explicit fixture startup supplies this reviewed owner disposition.
@@ -1861,16 +1869,30 @@ impl PndrOwnerBackend {
         Ok(())
     }
     fn prepare_control(&mut self, request: ControlRequest) -> Result<ControlPlan> {
+        let (r, _) = self
+            .view
+            .selected_native_anchor()
+            .map_err(|_| WalletError::History)?;
+        self.prepare_control_at(request, r.checked_sub(1).ok_or(WalletError::History)?, true)
+    }
+    fn prepare_control_at(
+        &mut self,
+        request: ControlRequest,
+        cut_height: u64,
+        require_owner: bool,
+    ) -> Result<ControlPlan> {
         let (selection, bytes) = self.selected_disclosure(&request.selector)?;
         let record = cec_disclosure::SelectedOutputDisclosureV1::decode(&bytes)
             .map_err(|_| WalletError::Note)?;
         // Role labels and knowledge of a recipient opening grant no control.
-        let secret = zeroize::Zeroizing::new(self.wallet.nam_secret()?);
-        if secret.is_zero()
-            || cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Note)?
-                != record.opening.owner.field()
-        {
-            return Err(WalletError::Note);
+        if require_owner {
+            let secret = zeroize::Zeroizing::new(self.wallet.nam_secret()?);
+            if secret.is_zero()
+                || cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Note)?
+                    != record.opening.owner.field()
+            {
+                return Err(WalletError::Note);
+            }
         }
         let context = self.view.context();
         let expected = self.services.genesis();
@@ -1880,14 +1902,11 @@ impl PndrOwnerBackend {
             return Err(WalletError::Network);
         }
         let engine_genesis_sha256 = expected.engine_sha256();
-        let (anchor_height, anchor_block_hash) = self
+        let anchor_height = cut_height.checked_add(1).ok_or(WalletError::Arithmetic)?;
+        let anchor_block_hash = self
             .view
-            .selected_native_anchor()
+            .native_block_hash_at(anchor_height)
             .map_err(|_| WalletError::History)?;
-        let cut_height = anchor_height
-            .checked_sub(1)
-            .filter(|f| *f > 0)
-            .ok_or(WalletError::NotSynchronized)?;
         let (committed_height, transaction_index) = self
             .view
             .applied(&record.transaction)
@@ -1928,8 +1947,11 @@ impl PndrOwnerBackend {
         &mut self,
         plan: &ControlPlan,
     ) -> Result<zeroize::Zeroizing<cec_nam::note::FieldBytes>> {
+        self.recheck_control_record(plan)?;
+        plan.authorize(self.wallet.nam_secret()?)
+    }
+    fn recheck_control_record(&mut self, plan: &ControlPlan) -> Result<()> {
         let (selection, bytes) = self.selected_disclosure(&plan.request.selector)?;
-        let canonical = plan.record.encode().map_err(|_| WalletError::Note)?;
         let location = self
             .wallet
             .store
@@ -1939,35 +1961,74 @@ impl PndrOwnerBackend {
             .first_position
             .checked_add(u64::from(plan.record.output_index))
             .ok_or(WalletError::Arithmetic)?;
-        if self
-            .view
-            .applied(&plan.record.transaction)
-            .map_err(|_| WalletError::History)?
-            != Some((
-                plan.binding.committed_height,
-                plan.binding.transaction_index,
-            ))
-            || position != plan.binding.position
-            || bytes.as_slice() != canonical.as_slice()
-            || selection.preview_digest != plan.preview.selection.preview_digest
-            || self.view.context() != plan.binding.context
-            || self.services.genesis().engine_sha256() != plan.binding.engine_genesis_sha256
-            || self
-                .view
-                .state_hash_at(plan.binding.cut_height)
-                .map_err(|_| WalletError::History)?
-                != plan.binding.cut_state_hash
-            || self
-                .view
-                .native_block_hash_at(plan.binding.anchor_height)
-                .map_err(|_| WalletError::History)?
-                != plan.binding.anchor_block_hash
-        {
-            return Err(WalletError::History);
+        crate::pndr_snapshot::check_frozen_row(
+            plan,
+            crate::pndr_snapshot::SnapshotObservation {
+                record: bytes,
+                selection_digest: selection.preview_digest,
+                applied: self
+                    .view
+                    .applied(&plan.record.transaction)
+                    .map_err(|_| WalletError::History)?,
+                position,
+                context: self.view.context(),
+                engine_genesis_sha256: self.services.genesis().engine_sha256(),
+                cut_state_hash: self
+                    .view
+                    .state_hash_at(plan.binding.cut_height)
+                    .map_err(|_| WalletError::History)?,
+                anchor_block_hash: self
+                    .view
+                    .native_block_hash_at(plan.binding.anchor_height)
+                    .map_err(|_| WalletError::History)?,
+            },
+        )?;
+        Ok(())
+    }
+    fn prepare_snapshot(&mut self, request: SnapshotRequest) -> Result<SnapshotPlan> {
+        if !request.valid() {
+            return Err(WalletError::Request);
         }
-        plan.authorize(self.wallet.nam_secret()?)
+        let mut rows = Vec::with_capacity(request.selectors.len());
+        for selector in &request.selectors {
+            rows.push(self.prepare_control_at(
+                ControlRequest {
+                    selector: selector.clone(),
+                    mode: request.mode.control(),
+                    challenge: request.challenge.unwrap_or([0; 32]),
+                },
+                request.cut_height,
+                request.mode != SnapshotMode::ReceiptOnly,
+            )?);
+        }
+        SnapshotPlan::new(request, rows)
+    }
+    fn recheck_snapshot(
+        &mut self,
+        plan: &SnapshotPlan,
+    ) -> Result<Vec<zeroize::Zeroizing<cec_nam::note::FieldBytes>>> {
+        let mut secrets = Vec::new();
+        for row in &plan.rows {
+            self.recheck_control_record(row)?;
+            if plan.request.mode != SnapshotMode::ReceiptOnly {
+                secrets.push(row.authorize(self.wallet.nam_secret()?)?);
+            }
+        }
+        Ok(secrets)
     }
     fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
+        if matches!(
+            &command,
+            TypedRuntimeCommand::SnapshotPreview { .. }
+                | TypedRuntimeCommand::SnapshotStart { .. }
+                | TypedRuntimeCommand::SnapshotCollect { .. }
+                | TypedRuntimeCommand::SnapshotCancel { .. }
+        ) {
+            let mut jobs = std::mem::take(&mut self.snapshot_jobs);
+            let response = jobs.execute(command, self);
+            self.snapshot_jobs = jobs;
+            return response;
+        }
         match command {
             TypedRuntimeCommand::ControlPreview { request } => {
                 let plan = self.prepare_control(request)?;
@@ -2891,10 +2952,14 @@ impl Backend for PndrOwnerBackend {
         }
     }
     fn undelivered_private(&mut self, command: &TypedRuntimeCommand) {
-        if let Some(TypedRuntimeCommand::ControlCancel { token }) =
-            command.private_control_cancellation()
-        {
-            let _ = self.control_jobs.cancel(&token);
+        match command.private_control_cancellation() {
+            Some(TypedRuntimeCommand::ControlCancel { token }) => {
+                let _ = self.control_jobs.cancel(&token);
+            }
+            Some(TypedRuntimeCommand::SnapshotCancel { token }) => {
+                let _ = self.snapshot_jobs.cancel(&token);
+            }
+            _ => {}
         }
     }
     fn select_work(
@@ -2903,9 +2968,16 @@ impl Backend for PndrOwnerBackend {
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
         // Expiry clears queued witnesses even while ordinary proof work is paused.
         self.control_jobs.expire();
+        self.snapshot_jobs.expire();
         // Off-chain jobs use the same bounded workers, with no durable ticket,
         // policy-generation write, reservation or financial continuation.
         if pool == Pool::Proof && !self.policy.paused {
+            if let Some((ticket, job)) = self.snapshot_jobs.take_work() {
+                return Ok(Some(WorkJob::Proof {
+                    ticket,
+                    job: OwnerProofJob::Snapshot(job),
+                }));
+            }
             if let Some((ticket, job)) = self.control_jobs.take_work() {
                 return Ok(Some(WorkJob::Proof {
                     ticket,
@@ -3372,6 +3444,7 @@ impl Backend for PndrOwnerBackend {
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
         match job {
             OwnerProofJob::Control(job) => job.run().map(OwnerProofResult::Control),
+            OwnerProofJob::Snapshot(job) => job.run().map(OwnerProofResult::Snapshot),
             OwnerProofJob::Payment { intent, crypto } => {
                 proof_stage("WORKER", || intent.prove_current(&crypto))
                     .map(OwnerProofResult::Payment)
@@ -3443,6 +3516,12 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
     ) -> std::result::Result<Apply, ActorError> {
+        if ticket.scope == TicketScope::Snapshot {
+            let mut jobs = std::mem::take(&mut self.snapshot_jobs);
+            jobs.apply_worker(ticket, result, self);
+            self.snapshot_jobs = jobs;
+            return Ok(Apply::Applied);
+        }
         if ticket.scope == TicketScope::Disclosure {
             let checked = self
                 .control_jobs
@@ -3460,7 +3539,9 @@ impl Backend for PndrOwnerBackend {
         // A control result may never reach monetary apply, even on mismatch.
         if matches!(
             &result,
-            WorkerResult::Proof(Ok(OwnerProofResult::Control(_)))
+            WorkerResult::Proof(Ok(
+                OwnerProofResult::Control(_) | OwnerProofResult::Snapshot(_)
+            ))
         ) {
             return Ok(Apply::StaleRetained);
         }
@@ -3482,7 +3563,9 @@ impl Backend for PndrOwnerBackend {
         }
         let request_work = self.request_work.take();
         let applied = match result {
-            WorkerResult::Proof(Ok(OwnerProofResult::Control(_))) => {
+            WorkerResult::Proof(Ok(
+                OwnerProofResult::Control(_) | OwnerProofResult::Snapshot(_),
+            )) => {
                 return Ok(Apply::StaleRetained);
             }
             #[cfg(feature = "pndr-local-network-candidate")]
@@ -3763,6 +3846,10 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         _reason: DeferReason,
     ) -> std::result::Result<(), ActorError> {
+        if ticket.scope == TicketScope::Snapshot {
+            self.snapshot_jobs.complete(ticket, None);
+            return Ok(());
+        }
         if ticket.scope == TicketScope::Disclosure {
             self.control_jobs.complete(ticket, None);
             return Ok(());
@@ -3789,6 +3876,7 @@ impl Backend for PndrOwnerBackend {
     }
     fn cancel_all_durable(&mut self, reason: DeferReason) -> std::result::Result<(), ActorError> {
         self.control_jobs.clear();
+        self.snapshot_jobs.clear();
         // Process shutdown invalidates work tickets, not the owner's retained
         // pause preference. Reopening still never resumes a monetary operation
         // from a stored row, but explicit discovery remains usable.
@@ -3823,4 +3911,16 @@ fn full_id(value: &str) -> Result<Id> {
         .map_err(|_| WalletError::Request)?
         .try_into()
         .map_err(|_| WalletError::Request)
+}
+
+impl crate::pndr_snapshot::SnapshotSource for PndrOwnerBackend {
+    fn prepare(&mut self, request: SnapshotRequest) -> Result<SnapshotPlan> {
+        self.prepare_snapshot(request)
+    }
+    fn recheck(
+        &mut self,
+        plan: &SnapshotPlan,
+    ) -> Result<Vec<zeroize::Zeroizing<cec_nam::note::FieldBytes>>> {
+        self.recheck_snapshot(plan)
+    }
 }

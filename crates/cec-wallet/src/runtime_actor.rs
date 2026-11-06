@@ -81,6 +81,7 @@ pub(crate) enum Pool {
 pub(crate) enum TicketScope {
     Durable,
     Disclosure,
+    Snapshot,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JobTicket {
@@ -598,7 +599,11 @@ impl LateReadKey {
             | TypedRuntimeCommand::ControlPreview { .. }
             | TypedRuntimeCommand::ControlStart { .. }
             | TypedRuntimeCommand::ControlCollect { .. }
-            | TypedRuntimeCommand::ControlCancel { .. } => None,
+            | TypedRuntimeCommand::ControlCancel { .. }
+            | TypedRuntimeCommand::SnapshotPreview { .. }
+            | TypedRuntimeCommand::SnapshotStart { .. }
+            | TypedRuntimeCommand::SnapshotCollect { .. }
+            | TypedRuntimeCommand::SnapshotCancel { .. } => None,
             TypedRuntimeCommand::Status => Some(Self::Status),
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommand::ContactPayment {
@@ -637,6 +642,8 @@ impl LateObservation {
             || response.disclosure_export.is_some()
             || response.control_preview.is_some()
             || response.control_job.is_some()
+            || response.snapshot_preview.is_some()
+            || response.snapshot_job.is_some()
         {
             return None;
         }
@@ -1716,6 +1723,38 @@ mod late_read_tests {
         ] {
             assert!(LateReadKey::command(&command).is_none());
         }
+        let snapshot = crate::pndr_snapshot::SnapshotRequest {
+            selectors: vec![selector.clone()],
+            assets: vec![[7; 32]],
+            creation_start: 1,
+            creation_end: 1,
+            cut_height: 1,
+            mode: crate::pndr_snapshot::SnapshotMode::ReceiptOnly,
+            challenge: None,
+            owner_asserted: false,
+        };
+        for command in [
+            TypedRuntimeCommand::SnapshotPreview {
+                request: snapshot.clone(),
+            },
+            TypedRuntimeCommand::SnapshotStart {
+                request: snapshot,
+                preview_digest: [5; 32],
+                token: [6; 32],
+            },
+            TypedRuntimeCommand::SnapshotCollect { token: [6; 32] },
+            TypedRuntimeCommand::SnapshotCancel { token: [6; 32] },
+        ] {
+            assert!(LateReadKey::command(&command).is_none());
+        }
+        let mut snapshot_response = RuntimeResponse::new(ResponseStatus::Observed);
+        snapshot_response.snapshot_job = Some(crate::pndr_snapshot::SnapshotJobResponse {
+            token: [6; 32],
+            preview_digest: [5; 32],
+            state: crate::pndr_snapshot::SnapshotJobState::Pending,
+            bundle: vec![],
+        });
+        assert!(LateObservation::capture(LateReadKey::Status, snapshot_response).is_none());
         let mut private_response = RuntimeResponse::new(ResponseStatus::Observed);
         private_response.control_job = Some(crate::pndr_control::ControlJobResponse {
             token: [6; 32],

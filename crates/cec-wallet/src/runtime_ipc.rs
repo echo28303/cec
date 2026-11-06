@@ -50,6 +50,10 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                 | TypedRuntimeCommand::ControlStart { .. }
                 | TypedRuntimeCommand::ControlCollect { .. }
                 | TypedRuntimeCommand::ControlCancel { .. }
+                | TypedRuntimeCommand::SnapshotPreview { .. }
+                | TypedRuntimeCommand::SnapshotStart { .. }
+                | TypedRuntimeCommand::SnapshotCollect { .. }
+                | TypedRuntimeCommand::SnapshotCancel { .. }
         )
         || matches!(
             command,
@@ -93,6 +97,24 @@ pub enum TypedRuntimeCommand {
     #[cfg(feature = "pndr-local-network-candidate")]
     Staking {
         operation: crate::dpos_owner::Command,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotPreview {
+        request: crate::pndr_snapshot::SnapshotRequest,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotStart {
+        request: crate::pndr_snapshot::SnapshotRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotCollect {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotCancel {
+        token: [u8; 32],
     },
     #[cfg(feature = "pndr-send-candidate")]
     ControlPreview {
@@ -269,7 +291,7 @@ fn response_valid_context(
 /// payload associated with the request that crossed this authenticated socket.
 #[cfg(feature = "pndr-send-candidate")]
 fn disclosure_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
-    if !control_response_valid(response, command) {
+    if !control_response_valid(response, command) || !snapshot_response_valid(response, command) {
         return false;
     }
     let requested = matches!(
@@ -383,6 +405,75 @@ fn control_response_valid(response: &RuntimeResponse, command: &TypedRuntimeComm
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+fn snapshot_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    use crate::pndr_snapshot::SnapshotJobState;
+    let requested = matches!(
+        command,
+        TypedRuntimeCommand::SnapshotPreview { .. }
+            | TypedRuntimeCommand::SnapshotStart { .. }
+            | TypedRuntimeCommand::SnapshotCollect { .. }
+            | TypedRuntimeCommand::SnapshotCancel { .. }
+    );
+    if !requested {
+        return response.snapshot_preview.is_none() && response.snapshot_job.is_none();
+    }
+    if response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+        || response.staking.is_some()
+        || response.control_preview.is_some()
+        || response.control_job.is_some()
+        || response.disclosure_preview.is_some()
+        || response.disclosure_export.is_some()
+    {
+        return false;
+    }
+    if response.status != ResponseStatus::Observed {
+        return response.snapshot_preview.is_none() && response.snapshot_job.is_none();
+    }
+    if response.error_code.is_some() {
+        return false;
+    }
+    match command {
+        TypedRuntimeCommand::SnapshotPreview { request } => {
+            response.snapshot_job.is_none()
+                && response
+                    .snapshot_preview
+                    .as_ref()
+                    .is_some_and(|p| p.valid_for(request))
+        }
+        TypedRuntimeCommand::SnapshotStart {
+            token,
+            preview_digest,
+            ..
+        } => {
+            response.snapshot_preview.is_none()
+                && response.snapshot_job.as_ref().is_some_and(|j| {
+                    j.valid_for(token)
+                        && j.preview_digest == *preview_digest
+                        && j.state == SnapshotJobState::Pending
+                })
+        }
+        TypedRuntimeCommand::SnapshotCollect { token } => {
+            response.snapshot_preview.is_none()
+                && response.snapshot_job.as_ref().is_some_and(|j| {
+                    j.valid_for(token)
+                        && matches!(j.state, SnapshotJobState::Pending | SnapshotJobState::Ready)
+                })
+        }
+        TypedRuntimeCommand::SnapshotCancel { token } => {
+            response.snapshot_preview.is_none()
+                && response
+                    .snapshot_job
+                    .as_ref()
+                    .is_some_and(|j| j.valid_for(token) && j.state == SnapshotJobState::Cancelled)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeResponse {
@@ -411,6 +502,12 @@ pub struct RuntimeResponse {
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub control_job: Option<crate::pndr_control::ControlJobResponse>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub snapshot_preview: Option<crate::pndr_snapshot::SnapshotPreview>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub snapshot_job: Option<crate::pndr_snapshot::SnapshotJobResponse>,
     /// Process-local socket delivery liveness, never serialized or client data.
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(skip)]
@@ -438,6 +535,10 @@ impl RuntimeResponse {
             control_preview: None,
             #[cfg(feature = "pndr-send-candidate")]
             control_job: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            snapshot_preview: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            snapshot_job: None,
             #[cfg(feature = "pndr-send-candidate")]
             private_control_delivery: None,
         }
@@ -546,6 +647,9 @@ impl TypedRuntimeCommand {
             Self::ControlStart { token, .. } | Self::ControlCollect { token } => {
                 Some(Self::ControlCancel { token: *token })
             }
+            Self::SnapshotStart { token, .. } | Self::SnapshotCollect { token } => {
+                Some(Self::SnapshotCancel { token: *token })
+            }
             _ => None,
         }
     }
@@ -572,6 +676,12 @@ impl TypedRuntimeCommand {
             }
             #[cfg(feature = "pndr-send-candidate")]
             Self::ControlPreview { request } => request.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::SnapshotPreview { request } => request.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::SnapshotStart { request, token, .. } => request.valid() && *token != [0; 32],
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::SnapshotCollect { token } | Self::SnapshotCancel { token } => *token != [0; 32],
             #[cfg(feature = "pndr-send-candidate")]
             Self::ControlStart { request, token, .. } => request.valid() && *token != [0; 32],
             #[cfg(feature = "pndr-send-candidate")]
@@ -2141,6 +2251,24 @@ enum TypedRuntimeCommandWire {
         operation: crate::dpos_owner::Command,
     },
     #[cfg(feature = "pndr-send-candidate")]
+    SnapshotPreview {
+        request: crate::pndr_snapshot::SnapshotRequest,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotStart {
+        request: crate::pndr_snapshot::SnapshotRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotCollect {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotCancel {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
     ControlPreview {
         request: crate::pndr_control::ControlRequest,
     },
@@ -2195,6 +2323,24 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             TypedRuntimeCommandWire::Staking { operation } => Self::Staking { operation },
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommandWire::ControlPreview { request } => Self::ControlPreview { request },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::SnapshotPreview { request } => {
+                Self::SnapshotPreview { request }
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::SnapshotStart {
+                request,
+                preview_digest,
+                token,
+            } => Self::SnapshotStart {
+                request,
+                preview_digest,
+                token,
+            },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::SnapshotCollect { token } => Self::SnapshotCollect { token },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::SnapshotCancel { token } => Self::SnapshotCancel { token },
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommandWire::ControlStart {
                 request,

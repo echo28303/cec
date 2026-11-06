@@ -140,6 +140,86 @@ fn disclosure_selector(
 }
 
 #[cfg(feature = "pndr-send-candidate")]
+fn snapshot_request(
+    options: &mut BTreeMap<&str, &str>,
+) -> Result<crate::pndr_snapshot::SnapshotRequest> {
+    use crate::pndr_snapshot::{SnapshotMode, SnapshotRequest};
+    let raw = take(options, "--selectors")?;
+    let mut selectors = Vec::new();
+    for item in raw.split(',') {
+        let fields: Vec<_> = item.split(':').collect();
+        if fields.len() != 4 || selectors.len() == cec_disclosure::snapshot::MAX_ROWS {
+            return Err(CliError::Command);
+        }
+        let id = fields[1];
+        let output_index = fields[2].parse().map_err(|_| CliError::Command)?;
+        let include_change = match fields[3] {
+            "true" => true,
+            "false" => false,
+            _ => return Err(CliError::Command),
+        };
+        selectors.push(match fields[0] {
+            "incoming" => crate::pndr_disclosure::DisclosureSelector::Incoming {
+                transaction_id: control_hex(id)?,
+                output_index,
+                include_change,
+            },
+            "outgoing" => crate::pndr_disclosure::DisclosureSelector::Outgoing {
+                workflow_id: {
+                    if id.len() != 32 || id != id.to_ascii_lowercase() {
+                        return Err(CliError::Command);
+                    }
+                    hex::decode(id)
+                        .map_err(|_| CliError::Command)?
+                        .try_into()
+                        .map_err(|_| CliError::Command)?
+                },
+                output_index,
+                include_change,
+            },
+            _ => return Err(CliError::Command),
+        });
+    }
+    let mut assets = take(options, "--assets")?
+        .split(',')
+        .map(control_hex)
+        .collect::<Result<Vec<_>>>()?;
+    assets.sort();
+    let mode = match take(options, "--mode")? {
+        "receipt-only" => SnapshotMode::ReceiptOnly,
+        "control-only" => SnapshotMode::ControlOnly,
+        "nullifier" => SnapshotMode::Nullifier,
+        _ => return Err(CliError::Command),
+    };
+    let challenge = options.remove("--challenge").map(control_hex).transpose()?;
+    let owner_asserted = match options.remove("--coverage").unwrap_or("selected-records") {
+        "selected-records" => false,
+        "owner-asserted-snapshot" => true,
+        _ => return Err(CliError::Command),
+    };
+    let r = SnapshotRequest {
+        selectors,
+        assets,
+        creation_start: take(options, "--creation-start")?
+            .parse()
+            .map_err(|_| CliError::Command)?,
+        creation_end: take(options, "--creation-end")?
+            .parse()
+            .map_err(|_| CliError::Command)?,
+        cut_height: take(options, "--cut")?
+            .parse()
+            .map_err(|_| CliError::Command)?,
+        mode,
+        challenge,
+        owner_asserted,
+    };
+    if !r.valid() {
+        return Err(CliError::Command);
+    }
+    Ok(r)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
 fn control_request(
     options: &mut BTreeMap<&str, &str>,
 ) -> Result<crate::pndr_control::ControlRequest> {
@@ -283,6 +363,43 @@ pub fn run(args: &[String]) -> Result<Outcome> {
     let mut options = parse_options(rest)?;
     match command.as_str() {
         #[cfg(feature = "pndr-send-candidate")]
+        "snapshot-preview" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = snapshot_request(&mut options)?;
+            done(&options)?;
+            let p = crate::runtime_client::snapshot_preview(socket, request)?;
+            let mut v = serde_json::to_value(&p).map_err(|_| CliError::Evidence)?;
+            v["manifest_digest"] = json!(hex::encode(p.manifest_digest));
+            v["preview_digest"] = json!(hex::encode(p.preview_digest));
+            v["status"] = json!("OWNER_SNAPSHOT_PREVIEW");
+            v["coverage_notice"] = json!(if p.request.owner_asserted {
+                "Owner asserted, completeness not independently verified"
+            } else {
+                "SelectedRecords only"
+            });
+            Ok(success(v))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "snapshot-generate" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = snapshot_request(&mut options)?;
+            let digest = control_hex(take(&mut options, "--preview-digest")?)?;
+            let destination = take(&mut options, "--out")?;
+            if destination.len() > 4096 {
+                return Err(CliError::Command);
+            }
+            done(&options)?;
+            crate::runtime_client::snapshot_generate(
+                socket,
+                request,
+                digest,
+                Path::new(destination),
+            )?;
+            Ok(success(
+                json!({"status":"OWNER_SNAPSHOT_EXPORTED","path":destination}),
+            ))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
         "control-preview" => {
             let socket = Path::new(take(&mut options, "--socket")?);
             let request = control_request(&mut options)?;
@@ -393,7 +510,7 @@ pub fn main_entry() -> ExitCode {
         );
         #[cfg(feature = "pndr-send-candidate")]
         println!(
-            "cec-wallet control-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --mode control-only|nullifier --challenge HEX32\ncec-wallet control-generate (same selection/mode/challenge) --preview-digest HEX32 --out NEW_PRIVATE_ATTACHMENT\nNullifier mode explicitly reveals this note's spend-linking nullifier, potentially indefinitely. Knowledge is at proof generation, not historical ownership at the bound cut. The preview expires after 120 seconds."
+            "cec-wallet snapshot-preview --socket ABS --selectors incoming:HEX32:INDEX:false,outgoing:HEX16:INDEX:true --assets HEX32[,HEX32] --creation-start L --creation-end U --cut F --mode receipt-only|control-only|nullifier [--challenge HEX32] [--coverage selected-records|owner-asserted-snapshot]\ncec-wallet snapshot-generate (same options) --preview-digest HEX32 --out NEW_PRIVATE_BUNDLE\nSnapshots: 1-4 explicit rows, 1-4 assets, max18473 binary bytes; proof modes require challenge; receipt-only forbids challenge and owner assertion. Nullifiers reveal lasting spend linkage. No independently verified complete-wallet coverage.\ncec-wallet control-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --mode control-only|nullifier --challenge HEX32\ncec-wallet control-generate (same selection/mode/challenge) --preview-digest HEX32 --out NEW_PRIVATE_ATTACHMENT\nNullifier mode explicitly reveals this note's spend-linking nullifier, potentially indefinitely. Knowledge is at proof generation, not historical ownership at the bound cut. The preview expires after 120 seconds."
         );
         return ExitCode::SUCCESS;
     }

@@ -521,6 +521,7 @@ mod tests {
     /// Synthetic public selection/history input only: this test grants no
     /// AuthenticatedReceipt. It exercises the real owner job/IPC composition.
     fn plan(request: ControlRequest, foreign: bool) -> ControlPlan {
+        let output_index = request.selector.output_index();
         let owner = cec_nam::note::owner(if foreign {
             field(0x27).field()
         } else {
@@ -535,7 +536,7 @@ mod tests {
                 policy: [4; 32],
             },
             transaction: [9; 32],
-            output_index: 0,
+            output_index,
             opening: cec_nam::note::Opening {
                 asset: [0x80; 32],
                 amount: 17,
@@ -575,7 +576,7 @@ mod tests {
         let selection = DisclosurePreview {
             selector: request.selector.clone(),
             transaction_id: [9; 32],
-            output_index: 0,
+            output_index,
             role,
             asset_id: record.opening.asset,
             atomic_amount: "17".into(),
@@ -594,7 +595,7 @@ mod tests {
             engine_genesis_sha256: [12; 32],
             committed_height: 1,
             transaction_index: 0,
-            position: 4,
+            position: 4 + u64::from(output_index),
             cut_height: 1,
             cut_state_hash: [13; 32],
             anchor_height: 2,
@@ -612,6 +613,9 @@ mod tests {
     }
     struct Harness {
         jobs: ControlJobs,
+        snapshots: crate::pndr_snapshot::SnapshotJobs,
+        head: Arc<AtomicUsize>,
+        changed: Arc<AtomicUsize>,
         financial: Arc<Mutex<FinancialSentinels>>,
         original: FinancialSentinels,
         durable_calls: Arc<AtomicUsize>,
@@ -625,11 +629,69 @@ mod tests {
         started: Arc<AtomicUsize>,
     }
     impl Harness {
+        fn snapshot_check(
+            &self,
+            p: &crate::pndr_snapshot::SnapshotPlan,
+        ) -> Result<Vec<Zeroizing<FieldBytes>>> {
+            if self.head.load(Ordering::SeqCst) < p.manifest.anchor_height as usize {
+                return Err(WalletError::History);
+            }
+            // Current controlled data is independently re-resolved; the same
+            // production comparison checks each exact frozen row and prefix.
+            let current = snapshot_plan(p.request.clone())?;
+            let mut secrets = Vec::new();
+            for row in &p.rows {
+                let actual = current
+                    .rows
+                    .iter()
+                    .find(|r| r.request.selector == row.request.selector)
+                    .ok_or(WalletError::History)?;
+                let mut observed = crate::pndr_snapshot::SnapshotObservation {
+                    record: actual.record.encode().unwrap(),
+                    selection_digest: actual.preview.selection.preview_digest,
+                    applied: Some((
+                        actual.binding.committed_height,
+                        actual.binding.transaction_index,
+                    )),
+                    position: actual.binding.position,
+                    context: actual.binding.context,
+                    engine_genesis_sha256: actual.binding.engine_genesis_sha256,
+                    cut_state_hash: actual.binding.cut_state_hash,
+                    anchor_block_hash: actual.binding.anchor_block_hash,
+                };
+                match self.changed.load(Ordering::SeqCst) {
+                    1 => observed.record[170] ^= 1,
+                    2 => observed.position += 1,
+                    3 => observed.context.network = [99; 32],
+                    4 => observed.cut_state_hash = [99; 32],
+                    5 => observed.anchor_block_hash = [99; 32],
+                    _ => {}
+                }
+                crate::pndr_snapshot::check_frozen_row(row, observed)?;
+                if p.request.mode != crate::pndr_snapshot::SnapshotMode::ReceiptOnly {
+                    secrets.push(row.authorize(secret())?)
+                }
+            }
+            Ok(secrets)
+        }
         fn invariant(&self) {
             assert!(*self.financial.lock().unwrap() == self.original);
         }
         fn command(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
             self.invariant();
+            if matches!(
+                &command,
+                TypedRuntimeCommand::SnapshotPreview { .. }
+                    | TypedRuntimeCommand::SnapshotStart { .. }
+                    | TypedRuntimeCommand::SnapshotCollect { .. }
+                    | TypedRuntimeCommand::SnapshotCancel { .. }
+            ) {
+                let mut jobs = std::mem::take(&mut self.snapshots);
+                let result = jobs.execute(command, self);
+                self.snapshots = jobs;
+                self.invariant();
+                return result;
+            }
             let mut response = RuntimeResponse::new(ResponseStatus::Observed);
             match command {
                 TypedRuntimeCommand::ControlPreview { request } => {
@@ -668,6 +730,20 @@ mod tests {
             Ok(response)
         }
     }
+    impl crate::pndr_snapshot::SnapshotSource for Harness {
+        fn prepare(
+            &mut self,
+            request: crate::pndr_snapshot::SnapshotRequest,
+        ) -> Result<crate::pndr_snapshot::SnapshotPlan> {
+            snapshot_plan(request)
+        }
+        fn recheck(
+            &mut self,
+            plan: &crate::pndr_snapshot::SnapshotPlan,
+        ) -> Result<Vec<Zeroizing<FieldBytes>>> {
+            self.snapshot_check(plan)
+        }
+    }
     impl Backend for Harness {
         type ProofJob = HarnessProof;
         type ProofResult = OwnerProofResult;
@@ -687,6 +763,18 @@ mod tests {
         ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError>
         {
             self.invariant();
+            if pool == Pool::Proof {
+                if let Some((ticket, job)) = self.snapshots.take_work() {
+                    return Ok(Some(WorkJob::Proof {
+                        ticket,
+                        job: HarnessProof {
+                            job: OwnerProofJob::Snapshot(job),
+                            gate: self.gate.clone(),
+                            started: self.started.clone(),
+                        },
+                    }));
+                }
+            }
             Ok(if pool == Pool::Proof {
                 self.jobs.take_work().map(|(ticket, job)| WorkJob::Proof {
                     ticket,
@@ -722,6 +810,14 @@ mod tests {
             result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
         ) -> std::result::Result<Apply, ActorError> {
             self.invariant();
+            if ticket.scope == TicketScope::Snapshot {
+                let mut jobs = std::mem::take(&mut self.snapshots);
+                jobs.apply_worker(ticket, result, self);
+                self.snapshots = jobs;
+                self.applied.fetch_add(1, Ordering::SeqCst);
+                self.invariant();
+                return Ok(Apply::Applied);
+            }
             assert!(ticket.scope == TicketScope::Disclosure);
             let output = match result {
                 WorkerResult::Proof(Ok(OwnerProofResult::Control(output))) => Some(output),
@@ -737,7 +833,9 @@ mod tests {
             ticket: JobTicket,
             _: DeferReason,
         ) -> std::result::Result<(), ActorError> {
-            if ticket.scope == TicketScope::Disclosure {
+            if ticket.scope == TicketScope::Snapshot {
+                self.snapshots.complete(ticket, None);
+            } else if ticket.scope == TicketScope::Disclosure {
                 self.jobs.complete(ticket, None);
             } else {
                 self.durable_calls.fetch_add(1, Ordering::SeqCst);
@@ -746,17 +844,387 @@ mod tests {
             Ok(())
         }
         fn undelivered_private(&mut self, command: &TypedRuntimeCommand) {
-            if let Some(TypedRuntimeCommand::ControlCancel { token }) =
-                command.private_control_cancellation()
-            {
-                let _ = self.jobs.cancel(&token);
+            match command.private_control_cancellation() {
+                Some(TypedRuntimeCommand::ControlCancel { token }) => {
+                    let _ = self.jobs.cancel(&token);
+                }
+                Some(TypedRuntimeCommand::SnapshotCancel { token }) => {
+                    let _ = self.snapshots.cancel(&token);
+                }
+                _ => {}
             }
         }
         fn cancel_all_durable(&mut self, _: DeferReason) -> std::result::Result<(), ActorError> {
             self.jobs.clear();
+            self.snapshots.clear();
             self.invariant();
             Ok(())
         }
+    }
+    fn snapshot_request(
+        mode: crate::pndr_snapshot::SnapshotMode,
+    ) -> crate::pndr_snapshot::SnapshotRequest {
+        crate::pndr_snapshot::SnapshotRequest {
+            selectors: (0..4)
+                .rev()
+                .map(|output_index| DisclosureSelector::Incoming {
+                    transaction_id: [9; 32],
+                    output_index,
+                    include_change: false,
+                })
+                .collect(),
+            assets: vec![[0x80; 32], [0x81; 32]],
+            creation_start: 1,
+            creation_end: 1,
+            cut_height: 1,
+            mode,
+            challenge: if mode == crate::pndr_snapshot::SnapshotMode::ReceiptOnly {
+                None
+            } else {
+                Some([0x53; 32])
+            },
+            owner_asserted: false,
+        }
+    }
+    fn snapshot_plan(
+        req: crate::pndr_snapshot::SnapshotRequest,
+    ) -> Result<crate::pndr_snapshot::SnapshotPlan> {
+        if !req.valid() {
+            return Err(WalletError::Request);
+        }
+        let mut rows = Vec::new();
+        for selector in &req.selectors {
+            let index = match selector {
+                DisclosureSelector::Incoming { output_index, .. }
+                | DisclosureSelector::Outgoing { output_index, .. } => *output_index,
+            };
+            let foreign = matches!(
+                selector,
+                DisclosureSelector::Outgoing {
+                    include_change: false,
+                    ..
+                }
+            );
+            let mut p = plan(
+                ControlRequest {
+                    selector: selector.clone(),
+                    mode: req.mode.control(),
+                    challenge: req.challenge.unwrap_or([0; 32]),
+                },
+                foreign,
+            );
+            p.record.output_index = index;
+            p.record.opening.asset = [0x80 + (index % 2) as u8; 32];
+            // Keep disclosed synthetic rho values distinct from the secret marker.
+            p.record.opening.rho = field(0x09 + index as u8);
+            p.binding.position = 4 + u64::from(index);
+            let mut selection = p.preview.selection.clone();
+            selection.output_index = index;
+            selection.asset_id = p.record.opening.asset;
+            selection.commitment = p.record.opening.commitment().unwrap().bytes();
+            selection.preview_digest = pndr_disclosure::selection_digest(
+                selector,
+                selection.role,
+                &p.record.encode().unwrap(),
+                p.binding.context,
+                [8; 32],
+                [11; 32],
+            );
+            rows.push(ControlPlan::new(p.request, selection, p.record, p.binding)?);
+        }
+        crate::pndr_snapshot::SnapshotPlan::new(req, rows)
+    }
+    #[test]
+    fn snapshot_owner_worker_private_ipc_and_financial_isolation() {
+        use crate::pndr_snapshot::{SnapshotJobState, SnapshotMode};
+        use cec_disclosure::snapshot::{self, Bundle};
+        let root = std::env::temp_dir().join(format!("cec-view-snapshot-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.join("owner.sock");
+        let original = FinancialSentinels {
+            reservations: vec![[31; 32]],
+            policy_generation: 73,
+            pending_intent: vec![1, 2, 3],
+            outbox: vec![vec![4, 5, 6]],
+            recovery_protection: vec![7, 8, 9],
+        };
+        let financial = Arc::new(Mutex::new(original.clone()));
+        let durable_calls = Arc::new(AtomicUsize::new(0));
+        let applied = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let head = Arc::new(AtomicUsize::new(2));
+        let changed = Arc::new(AtomicUsize::new(0));
+        let actor = RuntimeActor::start(
+            &socket,
+            Harness {
+                jobs: Default::default(),
+                snapshots: Default::default(),
+                financial: financial.clone(),
+                original: original.clone(),
+                durable_calls: durable_calls.clone(),
+                applied: applied.clone(),
+                started: started.clone(),
+                gate: gate.clone(),
+                head: head.clone(),
+                changed: changed.clone(),
+            },
+        )
+        .unwrap();
+        let req = snapshot_request(SnapshotMode::ControlOnly);
+        let preview = runtime_client::snapshot_preview(&socket, req.clone()).unwrap();
+        assert!(preview.valid_for(&req));
+        assert_eq!(preview.selections.len(), 4);
+        let nf_req = snapshot_request(SnapshotMode::Nullifier);
+        let nf_plan = snapshot_plan(nf_req.clone()).unwrap();
+        assert_ne!(preview.preview_digest, nf_plan.preview.preview_digest);
+        assert!(
+            runtime_ipc::call(
+                &socket,
+                TypedRuntimeCommand::SnapshotStart {
+                    request: nf_req.clone(),
+                    preview_digest: preview.preview_digest,
+                    token: [33; 32]
+                }
+            )
+            .unwrap()
+            .status
+                == ResponseStatus::Refused
+        );
+        let destination = root.join("snapshot.bin");
+        let sock = socket.clone();
+        let out = destination.clone();
+        let request = req.clone();
+        let digest = preview.preview_digest;
+        let generate =
+            thread::spawn(move || runtime_client::snapshot_generate(&sock, request, digest, &out));
+        wait_until(|| started.load(Ordering::SeqCst) == 1);
+        // Real actor remains responsive; selected historical F/R remains frozen.
+        head.store(3, Ordering::SeqCst);
+        let status = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
+        assert!(status.snapshot_job.is_none() && status.snapshot_preview.is_none());
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        generate.join().unwrap().unwrap();
+        let bytes = fs::read(&destination).unwrap();
+        let b = Bundle::decode(&bytes).unwrap();
+        assert_eq!(b.manifest.cut_height, 1);
+        assert_eq!(b.manifest.anchor_height, 2);
+        assert_eq!(b.manifest.digest().unwrap(), preview.manifest_digest);
+        for (i, (row, a)) in b.manifest.rows.iter().zip(&b.attachments).enumerate() {
+            let p = snapshot_plan(req.clone()).unwrap();
+            control::verify(
+                &row.disclosure,
+                &p.rows[i].binding,
+                Mode::ControlOnly,
+                snapshot::row_challenge(req.challenge.unwrap(), preview.manifest_digest, i as u32),
+                &Attachment::decode(a).unwrap(),
+            )
+            .unwrap();
+            assert!(Attachment::decode(a).unwrap().nullifier().is_none());
+        }
+        assert_eq!(fs::metadata(&destination).unwrap().mode() & 0o777, 0o600);
+        assert!(runtime_client::PrivateSnapshotOutput::write(&destination, &bytes).is_err());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&destination, &link).unwrap();
+        assert!(runtime_client::PrivateSnapshotOutput::write(&link, &bytes).is_err());
+        // Later selected foreign-owner row refuses the entire proof inventory.
+        let mut bad = req.clone();
+        bad.selectors[1] = DisclosureSelector::Outgoing {
+            workflow_id: [1; 16],
+            output_index: 2,
+            include_change: false,
+        };
+        assert!(runtime_client::snapshot_preview(&socket, bad.clone()).is_err());
+        bad.mode = SnapshotMode::ReceiptOnly;
+        bad.challenge = None;
+        let receipt_preview = runtime_client::snapshot_preview(&socket, bad.clone()).unwrap();
+        let receipt_path = root.join("receipt.bin");
+        runtime_client::snapshot_generate(
+            &socket,
+            bad,
+            receipt_preview.preview_digest,
+            &receipt_path,
+        )
+        .unwrap();
+        assert!(
+            Bundle::decode(&fs::read(&receipt_path).unwrap())
+                .unwrap()
+                .attachments
+                .is_empty()
+        );
+        let nf_preview = runtime_client::snapshot_preview(&socket, nf_req.clone()).unwrap();
+        let nf_path = root.join("nf.bin");
+        runtime_client::snapshot_generate(
+            &socket,
+            nf_req.clone(),
+            nf_preview.preview_digest,
+            &nf_path,
+        )
+        .unwrap();
+        let nf_bundle = Bundle::decode(&fs::read(&nf_path).unwrap()).unwrap();
+        assert!(
+            nf_bundle
+                .attachments
+                .iter()
+                .all(|a| Attachment::decode(a).unwrap().nullifier().is_some())
+        );
+        // Mutate actual controlled observation fields before start. Each
+        // refusal traverses the production frozen-row equality checks.
+        let blocked = root.join("blocked.bin");
+        for mutation in 1..=5 {
+            let p = runtime_client::snapshot_preview(&socket, req.clone()).unwrap();
+            changed.store(mutation, Ordering::SeqCst);
+            assert!(
+                runtime_client::snapshot_generate(&socket, req.clone(), p.preview_digest, &blocked)
+                    .is_err()
+            );
+            assert!(!blocked.exists());
+            changed.store(0, Ordering::SeqCst);
+        }
+        // A prefix change while the worker is active also refuses delivery.
+        let p = runtime_client::snapshot_preview(&socket, req.clone()).unwrap();
+        *gate.0.lock().unwrap() = false;
+        let started_before = started.load(Ordering::SeqCst);
+        let sock = socket.clone();
+        let out = blocked.clone();
+        let request = req.clone();
+        let generate = thread::spawn(move || {
+            runtime_client::snapshot_generate(&sock, request, p.preview_digest, &out)
+        });
+        wait_until(|| started.load(Ordering::SeqCst) > started_before);
+        changed.store(4, Ordering::SeqCst);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(generate.join().unwrap().is_err());
+        assert!(!blocked.exists());
+        changed.store(0, Ordering::SeqCst);
+        // Exercise whole-worker refusal after a preceding row's genuine
+        // attachment was already built. No partial bundle can escape run().
+        let mut failed_jobs = crate::pndr_snapshot::SnapshotJobs::default();
+        let failed_plan = snapshot_plan(req.clone()).unwrap();
+        let secrets = failed_plan
+            .rows
+            .iter()
+            .map(|r| r.authorize(secret()).unwrap())
+            .collect();
+        failed_jobs.start(failed_plan, secrets, [58; 32]).unwrap();
+        let (failed_ticket, mut failed_job) = failed_jobs.take_work().unwrap();
+        failed_job.replace_secret_for_test(1, field(0x27));
+        assert!(PndrOwnerBackend::prove(OwnerProofJob::Snapshot(failed_job)).is_err());
+        assert!(failed_jobs.complete(failed_ticket, None));
+        assert!(failed_jobs.collect(&[58; 32]).is_err());
+        // Production reachability observer revokes the entire private result.
+        let mut jobs = crate::pndr_snapshot::SnapshotJobs::default();
+        let p = snapshot_plan(req.clone()).unwrap();
+        jobs.preview(p.clone());
+        let secrets = p
+            .rows
+            .iter()
+            .map(|r| r.authorize(secret()).unwrap())
+            .collect();
+        jobs.start(p, secrets, [55; 32]).unwrap();
+        let guard = jobs.delivery_guard(&[55; 32]).unwrap();
+        let (ticket, _) = jobs.take_work().unwrap();
+        assert!(ticket.scope == TicketScope::Snapshot);
+        runtime_ipc::mark_private_control_undelivered(&Some(guard));
+        assert!(jobs.collect(&[55; 32]).is_err());
+        // Reuse the genuine earlier worker output for this identical frozen
+        // statement; a late real result is discarded after reachability loss.
+        assert!(jobs.complete(
+            ticket,
+            Some(crate::pndr_snapshot::SnapshotProofOutput {
+                bundle: Zeroizing::new(bytes.clone())
+            })
+        ));
+        assert!(jobs.collect(&[55; 32]).is_err());
+        let p = runtime_client::snapshot_preview(&socket, req.clone()).unwrap();
+        let token = [56; 32];
+        runtime_ipc::call(
+            &socket,
+            TypedRuntimeCommand::SnapshotStart {
+                request: req.clone(),
+                preview_digest: p.preview_digest,
+                token,
+            },
+        )
+        .unwrap();
+        let cancelled =
+            runtime_ipc::call(&socket, TypedRuntimeCommand::SnapshotCancel { token }).unwrap();
+        assert!(cancelled.snapshot_job.as_ref().unwrap().state == SnapshotJobState::Cancelled);
+        assert!(
+            runtime_ipc::call(&socket, TypedRuntimeCommand::SnapshotCollect { token })
+                .unwrap()
+                .status
+                == ResponseStatus::Refused
+        );
+        let state = root.join("client");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let client = runtime_client::RuntimeClient::open(&socket, &state).unwrap();
+        let before = fs::read(state.join("context.json")).unwrap();
+        for command in [
+            TypedRuntimeCommand::SnapshotPreview {
+                request: req.clone(),
+            },
+            TypedRuntimeCommand::SnapshotStart {
+                request: req.clone(),
+                preview_digest: preview.preview_digest,
+                token: [57; 32],
+            },
+            TypedRuntimeCommand::SnapshotCollect { token: [57; 32] },
+            TypedRuntimeCommand::SnapshotCancel { token: [57; 32] },
+        ] {
+            assert!(client.retain(command).is_err())
+        }
+        assert_eq!(fs::read(state.join("context.json")).unwrap(), before);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+        // Actual maximum encoded IPC envelope, including decimal byte expansion.
+        let mut envelope = RuntimeResponse::new(ResponseStatus::Observed);
+        envelope.snapshot_job = Some(crate::pndr_snapshot::SnapshotJobResponse {
+            token: [255; 32],
+            preview_digest: [255; 32],
+            state: SnapshotJobState::Ready,
+            bundle: vec![255; snapshot::MAX_BUNDLE_BYTES],
+        });
+        let max_encoded = serde_json::to_vec(&envelope).unwrap().len();
+        envelope.snapshot_job.as_mut().unwrap().bundle = fs::read(&nf_path).unwrap();
+        let actual_encoded = serde_json::to_vec(&envelope).unwrap().len();
+        assert!(actual_encoded <= max_encoded);
+        assert!(max_encoded < runtime_ipc::MAX_RESPONSE);
+        eprintln!(
+            "SNAPSHOT_MAX_BINARY={} SNAPSHOT_MAX_ENCODED_IPC={max_encoded} SNAPSHOT_ACTUAL_NF_ENCODED_IPC={actual_encoded}",
+            snapshot::MAX_BUNDLE_BYTES
+        );
+        let capture = serde_json::to_vec(&crate::pndr_snapshot::SnapshotJobResponse {
+            token: [54; 32],
+            preview_digest: preview.preview_digest,
+            state: SnapshotJobState::Ready,
+            bundle: bytes.clone(),
+        })
+        .unwrap();
+        let selected_nf = snapshot_plan(req.clone()).unwrap().rows[0]
+            .record
+            .opening
+            .nullifier(secret().field())
+            .unwrap()
+            .bytes();
+        for private in [secret().bytes().to_vec(), selected_nf.to_vec()] {
+            for form in [
+                private.clone(),
+                hex::encode(&private).into_bytes(),
+                serde_json::to_vec(&private).unwrap(),
+            ] {
+                assert!(!bytes.windows(form.len()).any(|w| w == form));
+                assert!(!capture.windows(form.len()).any(|w| w == form));
+            }
+        }
+        assert!(*financial.lock().unwrap() == original);
+        assert_eq!(durable_calls.load(Ordering::SeqCst), 0);
+        runtime_ipc::call(&socket, TypedRuntimeCommand::Stop).unwrap();
+        actor.join().unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
     fn wait_until(check: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
@@ -793,6 +1261,9 @@ mod tests {
             &socket,
             Harness {
                 jobs: ControlJobs::default(),
+                snapshots: Default::default(),
+                head: Arc::new(AtomicUsize::new(2)),
+                changed: Arc::new(AtomicUsize::new(0)),
                 financial: financial.clone(),
                 original: original.clone(),
                 durable_calls: durable_calls.clone(),

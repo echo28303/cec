@@ -667,3 +667,62 @@ Independent `cec-disclosure verify` combines that exact record and attachment wi
 public authenticated history and its independently expected challenge. See
 `docs/disclosure/CONTRACT.md` for proof formats, verifier syntax and spent-at-F
 claim limits. S04 adds no snapshot, balance, continuous viewing or recovery grant.
+
+### Selected snapshot v1 (S05)
+
+`snapshot-preview` freezes one nonempty explicit inventory at historical cut F,
+using authenticated `state_hash_at(F)` and signed `native_block_hash_at(F+1)`.
+It resolves selectors once, sorts actual transaction/output identities and
+refuses aliases/duplicates, missing records, wrong assets or creation heights.
+All selected outputs must be ordinary Transfer outputs. Unrelated later head
+advance keeps the approved F/R unchanged; changed records or prefix refuse.
+
+```text
+cec-wallet snapshot-preview --socket /ABS/owner.sock \
+  --selectors incoming:TX_HEX32:0:false,incoming:TX_HEX32:1:true \
+  --assets ASSET_HEX32[,ASSET_HEX32] --creation-start L --creation-end U \
+  --cut F --mode receipt-only|control-only|nullifier \
+  [--challenge AUDITOR_HEX32] \
+  [--coverage selected-records|owner-asserted-snapshot]
+cec-wallet snapshot-generate (same options) --preview-digest CONSENT_HEX32 \
+  --out /ABS/PRIVATE_DIRECTORY/NEW_SNAPSHOT.bin
+```
+
+Selectors are comma-separated `incoming:TX_HEX32:INDEX:INCLUDE_CHANGE` or
+`outgoing:WORKFLOW_HEX16:INDEX:INCLUDE_CHANGE`; the boolean is exactly `true`
+or `false`. Asset IDs form an exact set (CLI sorts; duplicates refuse). Bounds
+are 1–4 rows, 1–4 assets, 1,625 manifest bytes and 18,473 complete bundle bytes.
+Capacity refusal occurs before the proof job; there is no truncation or paging.
+Require `1 <= L <= U <= F` and available signed successor R=F+1. There is no
+whole-wallet enumeration or zero-holdings statement.
+
+Proof modes require the independently issued base challenge. Receipt-only
+forbids challenge and owner assertion, permits a retained foreign-recipient
+opening, and calls no owner-secret prover. Control/NF modes require the actual
+owner secret for every row. Nullifier mode needs its own explicit consent and
+warns that spending remains linkable indefinitely. All modes disclose the full
+asset/amount/owner/rho opening; control-only checks no spent status.
+
+The preview includes the manifest digest M and a distinct consent digest binding
+M, base challenge, mode and assertion. Pass only the approved consent digest to
+generate; deliver M separately to the verifier as the expected inventory.
+`OwnerAssertedSnapshot` means **owner asserted, completeness not independently
+verified**, and is allowed only in control/NF modes. Role labels remain exporter
+assertions. Selected output totals are not income or complete wallet holdings;
+unspent-at-cut is not available-to-spend.
+
+One process-local 120-second job uses the bounded proof workers and exact
+`Snapshot` ticket/result routing, distinct from one-note `Disclosure` jobs and
+financial tickets. The owner rechecks the entire selection/prefix before start
+and delivery. Cancellation, expiry, unreachable replies or one failed row
+produce no success bundle. Private replies do not enter retained financial or
+late-observation caches. No reservations, policy generation, intent/outbox,
+protection/recovery state or financial sends change. The client validates the
+complete strict binary bundle and creates one exclusive no-follow mode0600
+file in a private directory; existing files and symlinks refuse.
+
+The controlled owner component harness uses the shared production command and
+completion dispatcher, frozen-row equality checks, plans/jobs/worker routing and
+private IPC with controlled record/history data, nonempty synthetic financial
+sentinels and real S04 proofs. This is owner-boundary component evidence; the full
+protected-owner journey remains S07 and is not claimed by this harness.
