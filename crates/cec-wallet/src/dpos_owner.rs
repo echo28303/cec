@@ -1202,7 +1202,11 @@ impl DposOwnerContext<'_> {
                     "height":self.view.height(),"eligible":true}))
             }
             Command::Submit { plan } => self
-                .prepare_submit(id(&plan)?, services.ok_or(WalletError::RecoveryGuarded)?)?
+                .prepare_submit(
+                    id(&plan)?,
+                    services.ok_or(WalletError::RecoveryGuarded)?,
+                    None,
+                )?
                 .run()
                 .map(|r| r.response),
             Command::Confirm { plan } => self.dpos_confirm(id(&plan)?),
@@ -1920,6 +1924,7 @@ impl DposOwnerContext<'_> {
         &mut self,
         id: Id,
         services: &crate::pndr_owner_services::PndrOwnerServices,
+        parent: Option<std::time::Instant>,
     ) -> Result<DposSubmitJob> {
         self.dpos_gate()?;
         let (tx, bytes) = self.dpos_checked_candidate(id)?;
@@ -1946,6 +1951,10 @@ impl DposOwnerContext<'_> {
             address: self.config.api_address,
             authority,
             selected,
+            deadline: parent.map_or_else(
+                || std::time::Instant::now() + std::time::Duration::from_secs(90),
+                |end| end.min(std::time::Instant::now() + std::time::Duration::from_secs(90)),
+            ),
         })
     }
     pub(crate) fn record_submission(&mut self, result: DposSubmitResult) -> Result<()> {
@@ -2110,6 +2119,7 @@ pub(crate) struct DposSubmitJob {
     address: std::net::SocketAddr,
     authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
     selected: Id,
+    deadline: std::time::Instant,
 }
 pub(crate) struct DposSubmitResult {
     pub(crate) plan: Id,
@@ -2132,23 +2142,221 @@ impl DposSubmitJob {
                 .map_err(|_| cec_api::Code::Unavailable)?;
             Ok(())
         };
-        let response = cec_api::http::post_blocking_guarded(
+        let response = submit_with_readiness_retry(
             self.address,
             &cec_api::Request::SubmitPayment {
                 payment_b64: cec_api::encode(&self.bytes),
             },
-            64 * 1024,
-            std::time::Duration::from_secs(90),
+            self.deadline,
             guard,
-        )
-        .map_err(|_| WalletError::History)?
-        .into_result()
-        .map_err(|_| WalletError::History)?;
+        );
         Ok(DposSubmitResult {
             plan: self.plan,
             tx: self.tx,
             response: json!({"plan":hex::encode(self.plan),"transaction":hex::encode(self.tx),"candidate_sha256":hex::encode(Sha256::digest(&self.bytes)),"submission":response}),
         })
+    }
+}
+
+/// Retry only an observed native readiness refusal. Every attempt sends the
+/// same request through fresh write guards within one absolute 90s job/parent
+/// budget. A timeout, failed guard or malformed reply remains UNKNOWN. Failure
+/// observations retain candidate identity; none releases inputs or proves finality.
+fn submit_with_readiness_retry(
+    address: std::net::SocketAddr,
+    request: &cec_api::Request,
+    deadline: std::time::Instant,
+    mut guard: impl FnMut() -> cec_api::Result<()>,
+) -> Value {
+    use std::time::{Duration, Instant};
+    for attempt in 0..3 {
+        let allowance = deadline.saturating_duration_since(Instant::now());
+        if allowance.is_zero() {
+            return json!({"status":"UNKNOWN","observation":"JOB_DEADLINE"});
+        }
+        match cec_api::http::post_blocking_guarded_local_until(
+            address,
+            request,
+            64 * 1024,
+            (allowance / 2).min(Duration::from_secs(30)),
+            deadline,
+            &mut guard,
+        ) {
+            Ok(reply) => match (reply.ok, reply.code, reply.data) {
+                (true, None, Some(value)) => return value,
+                (false, Some(cec_api::Code::NotReady), None) if attempt < 2 => {
+                    std::thread::sleep(
+                        Duration::from_millis(100)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                (false, Some(code), None) => {
+                    return json!({"status":"DEFERRED","observation":"NATIVE_ERROR_REPLY","api_code":code});
+                }
+                _ => return json!({"status":"UNKNOWN","observation":"MALFORMED_REPLY"}),
+            },
+            Err(code) => {
+                return json!({"status":"UNKNOWN","observation":"TRANSPORT_UNCERTAIN","api_code":code});
+            }
+        }
+    }
+    unreachable!("bounded readiness retry returns its last observation")
+}
+
+#[cfg(test)]
+mod submission_transport_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    fn exchange(replies: Vec<Value>) -> (Value, Vec<Vec<u8>>, usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let header_end = loop {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    raw.push(byte[0]);
+                    if raw.ends_with(b"\r\n\r\n") {
+                        break raw.len();
+                    }
+                };
+                let length: usize = std::str::from_utf8(&raw)
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                raw.resize(header_end + length, 0);
+                stream.read_exact(&mut raw[header_end..]).unwrap();
+                bodies.push(raw[header_end..].to_vec());
+                let reply = serde_json::to_vec(&reply).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                )
+                .unwrap();
+                stream.write_all(&reply).unwrap();
+            }
+            bodies
+        });
+        let request = cec_api::Request::SubmitPayment {
+            payment_b64: "AQID".into(),
+        };
+        let mut guards = 0;
+        let result = submit_with_readiness_retry(
+            address,
+            &request,
+            Instant::now() + Duration::from_secs(5),
+            || {
+                guards += 1;
+                Ok(())
+            },
+        );
+        (result, server.join().unwrap(), guards)
+    }
+
+    #[test]
+    fn not_ready_retries_exact_bytes_with_fresh_guards() {
+        let (result, bodies, guards) = exchange(vec![
+            json!({"ok":false,"code":"NOT_READY","data":null}),
+            json!({"ok":true,"code":null,"data":{"status":"PENDING_UNKNOWN"}}),
+        ]);
+        assert_eq!(result["status"], "PENDING_UNKNOWN");
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
+        assert!(guards >= 4);
+    }
+
+    #[test]
+    fn known_readiness_refusal_stays_bounded_and_visible() {
+        let (result, bodies, _) =
+            exchange(vec![json!({"ok":false,"code":"NOT_READY","data":null}); 3]);
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(result["status"], "DEFERRED");
+        assert_eq!(result["api_code"], "NOT_READY");
+    }
+
+    #[test]
+    fn malformed_envelope_and_other_native_errors_do_not_retry() {
+        for (reply, status, observation) in [
+            (
+                json!({"ok":true,"code":"NOT_READY","data":null}),
+                "UNKNOWN",
+                "MALFORMED_REPLY",
+            ),
+            (
+                json!({"ok":false,"code":"MALFORMED","data":null}),
+                "DEFERRED",
+                "NATIVE_ERROR_REPLY",
+            ),
+            (
+                json!("invalid response data"),
+                "UNKNOWN",
+                "TRANSPORT_UNCERTAIN",
+            ),
+        ] {
+            let (result, bodies, _) = exchange(vec![reply]);
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(result["status"], status);
+            assert_eq!(result["observation"], observation);
+        }
+    }
+
+    #[test]
+    fn failed_guard_and_expired_parent_never_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let request = cec_api::Request::SubmitPayment {
+            payment_b64: "AQID".into(),
+        };
+        let mut guards = 0;
+        let result = submit_with_readiness_retry(
+            address,
+            &request,
+            Instant::now() + Duration::from_secs(1),
+            || {
+                guards += 1;
+                Err(cec_api::Code::Unavailable)
+            },
+        );
+        assert_eq!(result["status"], "UNKNOWN");
+        assert_eq!(guards, 1);
+        let result = submit_with_readiness_retry(address, &request, Instant::now(), || {
+            panic!("expired guard")
+        });
+        assert_eq!(result["observation"], "JOB_DEADLINE");
+        assert!(listener.accept().is_err());
+    }
+
+    #[test]
+    fn slow_guard_cannot_renew_original_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let request = cec_api::Request::SubmitPayment {
+            payment_b64: "AQID".into(),
+        };
+        let end = Instant::now() + Duration::from_millis(40);
+        let result =
+            submit_with_readiness_retry(listener.local_addr().unwrap(), &request, end, || {
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(())
+            });
+        assert_eq!(result["status"], "UNKNOWN");
+        assert!(listener.accept().is_err());
     }
 }
 

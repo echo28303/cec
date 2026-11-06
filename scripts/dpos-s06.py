@@ -73,6 +73,10 @@ def owner_sandbox(argv):
 def phase(capture, roles, name, height=1, **extra):
     root = base.ROOT
     deadline = min(getattr(capture,'deadline_ns',time.monotonic_ns()+7200*10**9), time.monotonic_ns()+7200*10**9)
+    if 'CEC_NAM_PHASE_DEADLINE_NS' in extra:
+        original = int(extra['CEC_NAM_PHASE_DEADLINE_NS'])
+        need(time.monotonic_ns() < original <= deadline, 'S06_UNCHANGED_ORIGINAL_PHASE_DEADLINE')
+        deadline = original
     env = {**os.environ,'RAYON_NUM_THREADS':'4','RUST_TEST_THREADS':'1',
            'CEC_DPOS_S06_ROOT':str(root),'CEC_DPOS_S06_PHASE':name,
            'CEC_DPOS_S06_HEIGHT':str(height),'CEC_NAM_PHASE_DEADLINE_NS':str(deadline),**extra}
@@ -429,6 +433,24 @@ class Journey(base.Journey):
             row = self.continuation['build']['roles']['wallet_test']
             self.roles = {**self.roles,'wallet_test':dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256'])}
         self.plan = policy(root/'reviewed-plan.json')
+        self.readiness_correction = None
+        witness_path = root/'alice-topup-readiness-correction.json'
+        if witness_path.exists():
+            need(root == ROOTS[1] and owner_build is not None and controller_build is not None,
+                 'S06_READINESS_EXACT_CORRECTION_ARTIFACTS')
+            witness = read(witness_path)
+            _,corrected_owner = base.validated_build_selection(store,owner_build)
+            need(corrected_owner['provenance'].get('readiness_correction_sha256') == sha(witness_path)
+                 and witness.get('schema') == 'cec-dpos-s06-observed-readiness-correction-v1'
+                 and witness.get('root') == str(root)
+                 and witness.get('original_runtime_sha256') == sha(root/'runtime.json')
+                 and witness.get('native_manifest_sha256') == sha(root/'native/manifest.json')
+                 and witness.get('native_refusal') == 'NOT_READY'
+                 and witness.get('native_stage') == 'ADMISSION'
+                 and witness.get('native_origin') == 'READINESS_FLAG'
+                 and witness.get('native_node') == 1 and witness.get('native_sequence') == 48,
+                 'S06_READINESS_ORIGINAL_REFUSAL_BINDING')
+            self.readiness_correction = witness
         self.capture.deadline_ns = time.monotonic_ns()+self.plan['controller_seconds']*10**9
         self.active_indices = [1,2,3] if (root/'operator-offline.json').exists() else [0,1,2,3]
         self.ordinal = time.time_ns()
@@ -623,7 +645,15 @@ class Journey(base.Journey):
             previous = read(result)
             need(not preparation or plan_result(previous),'S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL')
             return previous
-        self.step('command',CEC_DPOS_S06_REQUEST=str(path))
+        extra = {}
+        if label == 'alice-topup-submit' and self.readiness_correction is not None:
+            witness = self.readiness_correction
+            need(owner == 0 and operation == dict(op='submit',plan=witness['plan']),
+                 'S06_READINESS_EXACT_ORIGINAL_SUBMIT')
+            extra = dict(CEC_DPOS_S06_READINESS_CORRECTION_ID=self.owner_build,
+                CEC_DPOS_S06_READINESS_CORRECTION_SHA256=sha(root/'alice-topup-readiness-correction.json'),
+                CEC_NAM_PHASE_DEADLINE_NS=str(witness['original_deadline_monotonic_ns']))
+        self.step('command',CEC_DPOS_S06_REQUEST=str(path),**extra)
         value = read(result)
         need(not preparation or plan_result(value),'S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL')
         return value

@@ -12,6 +12,169 @@ struct Request {
     operation: Staking,
 }
 
+fn submission_ready(row: &Value, plan: &str) -> Check<bool> {
+    let reply = &row["submission_reply"];
+    if reply.is_null() {
+        return Ok(false);
+    }
+    let tx = row["tx"].as_str().ok_or("S06_SUBMISSION_IDENTITY")?;
+    hash(tx)?;
+    hash(
+        reply["candidate_sha256"]
+            .as_str()
+            .ok_or("S06_SUBMISSION_IDENTITY")?,
+    )?;
+    need(
+        reply["plan"].as_str() == Some(plan) && reply["transaction"].as_str() == Some(tx),
+        "S06_SUBMISSION_IDENTITY",
+    )?;
+    match reply["submission"]["status"].as_str() {
+        Some("PENDING_UNKNOWN" | "CHECKPOINTED") => {
+            need(
+                reply["submission"]["tx_id_hex"].as_str() == Some(tx),
+                "S06_SUBMISSION_IDENTITY",
+            )?;
+            Ok(true)
+        }
+        Some("DEFERRED" | "UNKNOWN") => Err("S06_SUBMISSION_DEFERRED_QUERY_ORIGINAL".into()),
+        _ => Err("S06_SUBMISSION_IDENTITY".into()),
+    }
+}
+
+#[test]
+fn s06_submission_observation_requires_bound_native_progress_and_refuses_errors() {
+    let plan = "11".repeat(32);
+    let tx = "22".repeat(32);
+    let mut row = json!({"tx":tx,"submission_reply":null});
+    assert!(!submission_ready(&row, &plan).unwrap());
+    row["submission_reply"] = json!({"plan":plan,"transaction":tx,"candidate_sha256":"33".repeat(32),
+        "submission":{"status":"PENDING_UNKNOWN","tx_id_hex":tx}});
+    assert!(submission_ready(&row, &plan).unwrap());
+    for status in ["DEFERRED", "UNKNOWN", "INVENTED_SUCCESS"] {
+        row["submission_reply"]["submission"]["status"] = json!(status);
+        assert!(submission_ready(&row, &plan).is_err());
+    }
+    row["submission_reply"]["submission"]["status"] = json!("CHECKPOINTED");
+    row["submission_reply"]["transaction"] = json!("44".repeat(32));
+    assert!(submission_ready(&row, &plan).is_err());
+}
+
+fn readiness_correction(root: &Path, request: &Request) -> Check<Option<(String, Value)>> {
+    let Some(correction) = std::env::var("CEC_DPOS_S06_READINESS_CORRECTION_ID").ok() else {
+        return Ok(None);
+    };
+    hash(&correction)?;
+    need(
+        root == Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT)
+            && request.owner == 0
+            && request.label == "alice-topup-submit"
+            && matches!(request.operation, Staking::Submit { .. }),
+        "S06_EXACT_READINESS_CORRECTION",
+    )?;
+    let path = root.join("alice-topup-readiness-correction.json");
+    let raw = read(&path, 16384)?;
+    need(
+        std::env::var("CEC_DPOS_S06_READINESS_CORRECTION_SHA256").ok()
+            == Some(hex::encode(Sha256::digest(&raw))),
+        "S06_READINESS_CORRECTION_BYTES",
+    )?;
+    let witness: Value = ck(serde_json::from_slice(&raw), "S06_READINESS_CORRECTION")?;
+    let Staking::Submit { plan } = &request.operation else {
+        unreachable!()
+    };
+    need(
+        witness["schema"] == "cec-dpos-s06-observed-readiness-correction-v1"
+            && witness["root"].as_str() == root.to_str()
+            && witness["plan"].as_str() == Some(plan.as_str())
+            && witness["native_refusal"] == "NOT_READY"
+            && witness["native_stage"] == "ADMISSION"
+            && witness["native_origin"] == "READINESS_FLAG"
+            && witness["native_node"] == 1
+            && witness["native_sequence"] == 48
+            && std::env::var("CEC_NAM_PHASE_DEADLINE_NS").ok()
+                == witness["original_deadline_monotonic_ns"]
+                    .as_u64()
+                    .map(|v| v.to_string()),
+        "S06_READINESS_ORIGINAL_INVOCATION",
+    )?;
+    let local = String::from_utf8(read(
+        &root.join("requests/alice-topup-submit.retained"),
+        32,
+    )?)
+    .map_err(|_| "S06_READINESS_ORIGINAL_ID")?;
+    need(
+        local.len() == 32
+            && local
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "S06_READINESS_ORIGINAL_ID",
+    )?;
+    for (path, field) in [
+        (root.join("runtime.json"), "original_runtime_sha256"),
+        (root.join("native/manifest.json"), "native_manifest_sha256"),
+        (
+            root.join("requests/alice-topup-submit.json"),
+            "original_request_sha256",
+        ),
+        (
+            root.join("requests/alice-topup-submit.retained"),
+            "original_retained_id_sha256",
+        ),
+        (
+            root.join(format!("w/p/client/{local}.request.json")),
+            "original_client_request_sha256",
+        ),
+        (
+            root.join(format!("w/p/client/{local}.receipt.json")),
+            "original_client_receipt_sha256",
+        ),
+        (
+            root.join("results/alice-topup-prove-candidate.json"),
+            "candidate_file_sha256",
+        ),
+        (
+            root.parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .ok_or("S06_READINESS_ROOT")?
+                .join("dpos-s06-finish-session/primary04-topup-admission-diagnostics01.json"),
+            "diagnostics_sha256",
+        ),
+    ] {
+        need(
+            witness[field].as_str() == Some(pin(&path)?.sha256_hex.as_str()),
+            "S06_READINESS_RETAINED_BYTES",
+        )?;
+    }
+    let candidate: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("results/alice-topup-prove-candidate.json"),
+            1024 * 1024,
+        )?),
+        "S06_READINESS_CANDIDATE",
+    )?;
+    need(
+        candidate["transaction"] == witness["transaction"]
+            && candidate["candidate_sha256"] == witness["candidate_sha256"],
+        "S06_READINESS_CANDIDATE",
+    )?;
+    let selection: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join(format!("owner-selection-{correction}.json")),
+            16384,
+        )?),
+        "S06_READINESS_OWNER_SELECTION",
+    )?;
+    need(
+        selection["owner_build_id"].as_str() == Some(correction.as_str())
+            && selection["original_runtime_sha256"] == witness["original_runtime_sha256"]
+            && selection["native_manifest_sha256"] == witness["native_manifest_sha256"],
+        "S06_READINESS_OWNER_SELECTION",
+    )?;
+    Ok(Some((correction, witness)))
+}
+
 fn identity(root: &Path) -> Check {
     need(
         cec_core::pndr_dpos_s06_binding::is_fixture_root(root),
@@ -39,7 +202,10 @@ fn identity(root: &Path) -> Check {
 // The run-02 diagnosis is retained in Git and private evidence only. Presence
 // of either old selector refuses before identities or actors on a fresh fixture.
 fn retired_preparation_selectors_absent(adopt: bool, reconciliation: bool) -> Check {
-    need(!adopt && !reconciliation, "S06_RETIRED_PREPARATION_CORRECTION")
+    need(
+        !adopt && !reconciliation,
+        "S06_RETIRED_PREPARATION_CORRECTION",
+    )
 }
 
 #[test]
@@ -341,7 +507,6 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
             let original = reopened.load(original.local_request_id()).unwrap();
             assert!(continue_refused_preparation(&reopened, &original, &link, &absent).is_err());
             assert_eq!(std::fs::read(&link).unwrap(), child_before);
-
         }
         actor.join().unwrap();
         drop(server);
@@ -423,6 +588,11 @@ impl Run {
             "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
         )?;
         let continued_submit = std::env::var("CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT").ok();
+        let readiness = readiness_correction(&self.root, &request)?;
+        need(
+            continued_submit.is_none() || readiness.is_none(),
+            "S06_ONE_SUBMIT_CORRECTION",
+        )?;
         if let Some(correction) = &continued_submit {
             hash(correction)?;
             need(
@@ -691,7 +861,15 @@ impl Run {
                         std::thread::sleep(Duration::from_millis(200));
                     }
                 }
-                let mut response = if history_refused {
+                let mut response = if let Some((correction, witness)) = &readiness {
+                    need(was_retained, "S06_ORIGINAL_SUBMIT_ALREADY_RETAINED")?;
+                    ck(client.continue_original_staking_readiness_correction(
+                        &retained, correction,
+                        submitted_plan.as_deref().ok_or("S06_READINESS_PLAN")?,
+                        witness["transaction"].as_str().ok_or("S06_READINESS_TX")?,
+                        witness["candidate_sha256"].as_str().ok_or("S06_READINESS_HASH")?,
+                    ), "S06_CONTINUE_ORIGINAL_READINESS")?
+                } else if history_refused {
                     continue_refused_preparation(
                         client,
                         &retained,
@@ -767,13 +945,28 @@ impl Run {
                                 rows.iter()
                                     .find(|r| r["plan"].as_str() == Some(plan.as_str()))
                             });
-                        if row.is_some_and(|r| {
-                            if *proving {
-                                r["tx"].is_string()
-                            } else {
-                                !r["submission_reply"].is_null()
-                            }
-                        }) {
+                        let ready = match row {
+                            Some(row) if *proving => row["tx"].is_string(),
+                            Some(row) => match submission_ready(row, plan) {
+                                Ok(ready) => ready,
+                                Err(error) => {
+                                    let stamp = ck(
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH),
+                                        "S06_CAPTURE_CLOCK",
+                                    )?.as_nanos();
+                                    save(
+                                        &self.root.join("results").join(format!(
+                                            "{}-deferred-{stamp}.json", request.label,
+                                        )),
+                                        &json!({"response":response,"status":status.staking}),
+                                    )?;
+                                    return Err(error);
+                                }
+                            },
+                            None => false,
+                        };
+                        if ready {
                             save(
                                 &output,
                                 &json!({"response":response,"status":status.staking}),

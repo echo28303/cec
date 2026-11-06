@@ -78,6 +78,24 @@ selection or command identity is created. The native controller keeps the owner
 actor alive through the continuation's inclusion observation, then performs the
 ordinary signed follow-on replay and exact private Confirm.
 
+Detached staking submissions retain candidate-bound native error replies and
+transport uncertainty instead of silently losing the worker result. Only a
+canonical native `NOT_READY` reply permits an automatic retry: at most three
+attempts send the same bytes through fresh publication/write guards, within one
+90-second wall deadline capped by the original parent. Each attempt has at most
+30 seconds of I/O. Failed guards, malformed replies and transport errors remain
+`UNKNOWN`; native error replies are `DEFERRED`. Neither releases inputs or proves
+financial finality. The native harness captures either outcome and stops polling
+for success. Signed inclusion and private Confirm remain separate checks.
+
+General submission continuation still refuses a missing submission reply. The
+run-04 fixture has one explicit repair for the old worker's lost `NOT_READY`
+result: the selected owner artifact binds the retained node diagnostic, original
+request/QUEUED receipt, candidate and original phase deadline. Current Check must
+agree before a durable marker consumes its single continuation attempt. Reopen
+only observes that marker. This does not create another candidate, renew a
+service horizon or grant continuation from a missing result alone.
+
 ## Earlier exit-family implementation and evidence
 
 S06-P1/P2/P3/P4 join the existing owner, claim, accountant, scheduler and encrypted

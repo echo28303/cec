@@ -1568,7 +1568,11 @@ impl PndrOwnerBackend {
                     }
                     crate::dpos_owner::Command::Submit { plan } => {
                         let identity = full_id(&plan)?;
-                        let job = owner.prepare_submit(identity, &self.services)?;
+                        let job = owner.prepare_submit(
+                            identity,
+                            &self.services,
+                            self.config.observation_deadline,
+                        )?;
                         self.staking_submit = Some((identity, job));
                         response.status = ResponseStatus::Accepted;
                         serde_json::json!({"plan":plan,"submission":"QUEUED"})
