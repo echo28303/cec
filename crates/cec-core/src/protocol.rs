@@ -99,7 +99,7 @@ pub struct LocalState {
     authority_history: OrdSet<AuthorityTag>,
     authority_snapshots: OrdMap<AuthorityTag, crate::handover::Snapshot>,
     financial_authority: Option<AuthorityTag>,
-    handover_enabled: bool,
+    handover_capacity: Option<crate::handover::Capacity>,
     handover_originated: OrdSet<Id>,
     handover: Option<SealedHandover>,
     handover_count: u8,
@@ -151,7 +151,7 @@ impl LocalState {
                 OrdMap::new()
             },
             financial_authority: roster.authority_tag(),
-            handover_enabled: false,
+            handover_capacity: None,
             handover_originated: OrdSet::new(),
             handover: None,
             handover_count: 0,
@@ -347,7 +347,7 @@ impl LocalState {
     /// terminal or conflicting authority intents cannot be signed again.
     pub fn signing_permitted(&self, phase: Phase, tx: Id) -> bool {
         if !self.financial_ready()
-            || (self.handover_enabled
+            || (self.handover_capacity.is_some()
                 && self
                     .signing_authorities
                     .get(&(phase, tx))

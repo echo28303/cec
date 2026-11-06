@@ -2,7 +2,9 @@
 //! synthetic effects; the store integration supplies the genuine monetary join.
 use cec_core::{
     certificate::{Certificate, Roster, Vote},
-    handover::{Completion, InstallAck, MAX_LOCAL_PAYMENTS, Manifest, Report, Transition},
+    handover::{
+        Capacity, Completion, InstallAck, MAX_LOCAL_PAYMENTS, Manifest, Report, Transition,
+    },
     protocol::{LocalState, Outcome, PaymentFacts},
     wire::{Context, Phase},
 };
@@ -63,6 +65,15 @@ fn reports(
     transition: &Transition,
     cut: u64,
 ) -> Vec<Report> {
+    reports_with_capacity(states, keys, transition, cut, Capacity::Legacy)
+}
+fn reports_with_capacity(
+    states: &mut [LocalState],
+    keys: &[SigningKey],
+    transition: &Transition,
+    cut: u64,
+    capacity: Capacity,
+) -> Vec<Report> {
     states
         .iter_mut()
         .enumerate()
@@ -71,16 +82,27 @@ fn reports(
                 transition: transition.clone(),
                 signer: i as u32,
                 cut,
-                projection: s.seal_handover(transition, i as u32, cut).unwrap(),
+                projection: s
+                    .seal_handover_with_capacity(transition, i as u32, cut, capacity)
+                    .unwrap(),
                 dependencies: vec![],
                 signature: [0; 64],
             };
-            r.signature = keys[i].sign(&r.statement().unwrap()).to_bytes();
+            r.signature = keys[i]
+                .sign(&r.statement_with_capacity(capacity).unwrap())
+                .to_bytes();
             r
         })
         .collect()
 }
 fn completion(manifest: Manifest, keys: &[SigningKey]) -> Completion {
+    completion_with_capacity(manifest, keys, Capacity::Legacy)
+}
+fn completion_with_capacity(
+    manifest: Manifest,
+    keys: &[SigningKey],
+    capacity: Capacity,
+) -> Completion {
     let acks = manifest
         .transition()
         .unwrap()
@@ -89,7 +111,7 @@ fn completion(manifest: Manifest, keys: &[SigningKey]) -> Completion {
         .map(|i| {
             let mut a = InstallAck {
                 transition: manifest.transition().unwrap().clone(),
-                manifest_root: manifest.root().unwrap(),
+                manifest_root: manifest.root_with_capacity(capacity).unwrap(),
                 signer: i,
                 signature: [0; 64],
             };
@@ -632,4 +654,130 @@ fn subset_selection_refuses_expansion_second_removal_reindex_and_old_wire() {
     let mut raw = transition.encode().unwrap();
     raw[b"CEC-HANDOVER-TRANSITION-v".len()] = b'1';
     assert!(Transition::decode(&raw).is_err());
+}
+
+#[test]
+fn selected_s06_signed_ninth_through_eighteenth_cut_preserves_original_continuations() {
+    use cec_core::conditional::ConditionalBinding;
+    let capacity = Capacity::DposS06Local;
+    let keys = keys();
+    let initial = roster(&keys, [70, 10, 10, 10], 1);
+    let mut states = (0..4)
+        .map(|_| {
+            let mut state = LocalState::new(context(), 0, &initial).unwrap();
+            state.enable_handover_with_capacity(capacity).unwrap();
+            state
+        })
+        .collect::<Vec<_>>();
+    let ordinary = payment(60);
+    let mut funding = payment(61);
+    funding.nullifiers = vec![[101; 32]];
+    let binding = ConditionalBinding {
+        context: [4; 32],
+        target: ordinary.tx,
+        contribution: funding.tx,
+        exclusion: [5; 32],
+        slot: 0,
+    };
+    let statement = binding.statement_id().unwrap();
+    let rc = cert(&keys, &initial, &[0], Phase::Reserve, &ordinary).unwrap();
+    let checked = rc.verify(&context(), &initial).unwrap();
+    for state in &mut states {
+        state.reserve(&ordinary).unwrap();
+        state
+            .conditional_publish(&ordinary, &funding, binding, &checked)
+            .unwrap();
+    }
+    let original = states[0]
+        .signing_authority(Phase::ConditionalPublish, statement)
+        .unwrap();
+    let before = (states[0].reserve_count(), states[0].obligated_leaves());
+    let mut old = initial;
+    for cut in 1..=capacity.max_transitions() {
+        let next = roster(&keys, [10, 70, 10, 10], u64::from(cut) + 1);
+        for state in &mut states {
+            state.transition_authority(&next).unwrap();
+        }
+        let transition = Transition::new(context(), &old, &next, [cut; 32]).unwrap();
+        // Wrong-envelope calls cannot create even a durable seal.
+        assert!(
+            states[0]
+                .seal_handover(&transition, 0, u64::from(cut))
+                .is_err()
+        );
+        let reports =
+            reports_with_capacity(&mut states, &keys, &transition, u64::from(cut), capacity);
+        let manifest = Manifest::new_with_capacity(reports, &old, &next, capacity).unwrap();
+        if cut == 9 {
+            let mut alien = manifest.clone();
+            for report in &mut alien.reports {
+                report.transition.context.profile = [250; 32];
+                report.signature = keys[report.signer as usize]
+                    .sign(&report.statement_with_capacity(capacity).unwrap())
+                    .to_bytes();
+            }
+            alien.verify_with_capacity(&old, &next, capacity).unwrap();
+            assert!(
+                states[0]
+                    .install_handover_with_capacity(&alien, 0, capacity)
+                    .is_err()
+            );
+        }
+        let done = completion_with_capacity(manifest.clone(), &keys, capacity);
+        done.verify_with_capacity(&old, &next, capacity).unwrap();
+        for (signer, state) in states.iter_mut().enumerate() {
+            assert!(state.install_handover(&manifest, signer as u32).is_err());
+            state
+                .install_handover_with_capacity(&manifest, signer as u32, capacity)
+                .unwrap();
+            assert!(state.release_handover(&done).is_err());
+            state
+                .release_handover_with_capacity(&done, capacity)
+                .unwrap();
+            state
+                .release_handover_with_capacity(&done, capacity)
+                .unwrap();
+            state.continue_publish(&ordinary, &checked).unwrap();
+            state
+                .continue_conditional_publish(&ordinary, &funding, binding, &checked)
+                .unwrap();
+            assert_eq!(
+                state
+                    .signing_authority(Phase::ConditionalPublish, statement)
+                    .unwrap(),
+                original
+            );
+            assert!(state.continuation_permitted(
+                Phase::Publish,
+                ordinary.tx,
+                next.authority_tag().unwrap()
+            ));
+            assert!(state.continuation_permitted(
+                Phase::ConditionalPublish,
+                statement,
+                next.authority_tag().unwrap()
+            ));
+        }
+        if cut == 8 {
+            let mut fresh = payment(62);
+            fresh.nullifiers = vec![[102; 32]];
+            assert_eq!(states[0].reserve(&fresh), Ok(Outcome::NewIntent));
+        }
+        old = next;
+    }
+    let mut fresh = payment(63);
+    fresh.nullifiers = vec![[103; 32]];
+    assert!(states[0].reserve(&fresh).is_err());
+    assert_eq!(states[0].reserve_count(), before.0 + 1);
+    assert_eq!(states[0].obligated_leaves(), before.1 + 2);
+    let beyond = roster(&keys, [70, 10, 10, 10], 20);
+    for state in &mut states {
+        state.transition_authority(&beyond).unwrap();
+    }
+    let transition = Transition::new(context(), &old, &beyond, [99; 32]).unwrap();
+    assert!(
+        states[0]
+            .seal_handover_with_capacity(&transition, 0, 19, capacity)
+            .is_err()
+    );
 }

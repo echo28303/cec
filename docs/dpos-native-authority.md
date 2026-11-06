@@ -152,10 +152,14 @@ repeating H produces the same response after later commits. Later three-member
 updates omit the already removed key. Stored economic projections and historical
 checkpoint records retain their existing positive-only representation.
 
-The current exact fresh roots are S06-FINISH/v1/preflight-04 and run-03 beneath
-the retained DPoS source checkout. Earlier runs remain preserved and unavailable
-for restart. Run02 signed the wrong next-validator hash because its response
-omitted deletion; a parser correction cannot repair that immutable binding.
+The current exact fresh S06v2 roots are S06-FINISH/v1/preflight-05 and run-04
+beneath the retained DPoS source checkout. The path's v1 names the retained run
+series; the descriptor, authorization and history profile select S06v2. Earlier
+runs remain preserved and unavailable for restart, migration or rebinding. Run02
+signed the wrong next-validator hash because its response omitted deletion.
+Run03 exhausted the useful range of its frozen eight-handover capacity before
+the required payout-note spend. Neither immutable binding can be repaired by
+reinterpreting retained state under the replacement profile.
 These implementation checks do not establish the required fresh native removal,
 financial handover or recovered payout-spend endpoint. The part reports retain
 the actual execution scope.

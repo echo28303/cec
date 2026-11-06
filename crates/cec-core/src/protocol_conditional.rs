@@ -100,7 +100,7 @@ impl LocalState {
             return Err(Error::InvalidCertificate);
         }
         let statement = binding.statement_id()?;
-        if self.handover_enabled && conditional.authority_tag() != self.authority {
+        if self.handover_capacity.is_some() && conditional.authority_tag() != self.authority {
             let tag = conditional.authority_tag().ok_or(Error::InvalidRoster)?;
             if !self.learned.conditional.contains(&binding)
                 || !self.learned.intents.iter().any(|intent| {
@@ -138,11 +138,13 @@ impl LocalState {
     ) -> Result<Outcome> {
         let mut planned = self.clone();
         let result = planned.conditional_publish_inner(target, contribution, binding, reserve)?;
-        if planned.handover_enabled {
+        if planned.handover_capacity.is_some() {
             if planned.handover_originated.len() > crate::handover::MAX_LOCAL_PAYMENTS {
                 return Err(Error::CapacityExhausted);
             }
-            planned.handover_projection()?.encode()?;
+            planned
+                .handover_projection()?
+                .encode_with_capacity(planned.handover_capacity.ok_or(Error::InvalidState)?)?;
         }
         *self = planned;
         Ok(result)
@@ -171,7 +173,7 @@ impl LocalState {
         // A prior authority's RC is usable for NEW financial signing only
         // when the authenticated H01 import carried that exact target and its
         // Reserve authority. Knowing an old roster alone is insufficient.
-        if self.handover_enabled && reserve.authority_tag() != self.authority {
+        if self.handover_capacity.is_some() && reserve.authority_tag() != self.authority {
             let tag = reserve.authority_tag().ok_or(Error::InvalidRoster)?;
             if !self.learned.facts.iter().any(|old| old == target)
                 || !self.learned.intents.iter().any(|intent| {

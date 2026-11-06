@@ -234,7 +234,7 @@ func nativeFixtureMode(t *testing.T, subset bool) (string, string, string, nativ
 		for _, member := range genesis.Validators {
 			roster = append(roster, map[string]string{"comet_public_key_hex": hex.EncodeToString(member.PubKey.Bytes())})
 		}
-		descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": "cec-network-dpos-s06-local-v1", "staking": map[string]string{"local_profile_hex": s06KnownSubsetProfile}, "roster": roster})
+		descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": "cec-network-dpos-s06-local-v2", "staking": map[string]string{"local_profile_hex": s06KnownSubsetProfile}, "roster": roster})
 		genesis.AppState, _ = json.Marshal(map[string]string{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor)})
 	}
 	raw, err := cmtjson.Marshal(genesis)
@@ -695,6 +695,9 @@ func TestS06KnownSubsetVectorsTransitionsAndMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = checkKnownSubsetGenesis(genesis); err != nil {
+		t.Fatal("current S06v2 genesis refused", err)
+	}
 	powers := powersFor(genesis, changed)
 	for _, invalid := range [][]uint64{powers[:3], {0, 0, 1, 1}, {uint64(types.MaxTotalVotingPower), 1, 0, 1}} {
 		if _, err := setForPowersMode(genesis, invalid, true); err == nil {
@@ -732,6 +735,21 @@ func TestS06KnownSubsetVectorsTransitionsAndMode(t *testing.T) {
 	json.Unmarshal(genesis.AppState, &wrapper)
 	encoded, _ := hex.DecodeString(wrapper["network_descriptor_hex"].(string))
 	json.Unmarshal(encoded, &descriptor)
+	staking := descriptor["staking"].(map[string]interface{})
+	for _, retired := range []struct{ name, schema, profile string }{
+		{"v1-schema", "cec-network-dpos-s06-local-v1", s06KnownSubsetProfile},
+		{"v1-schema-and-profile", "cec-network-dpos-s06-local-v1", "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"},
+		{"v1-profile", "cec-network-dpos-s06-local-v2", "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"},
+	} {
+		descriptor["schema_version"], staking["local_profile_hex"] = retired.schema, retired.profile
+		encoded, _ = json.Marshal(descriptor)
+		wrapper["network_descriptor_hex"] = hex.EncodeToString(encoded)
+		genesis.AppState, _ = json.Marshal(wrapper)
+		if checkKnownSubsetGenesis(genesis) == nil {
+			t.Fatal("retired S06 descriptor accepted", retired.name)
+		}
+	}
+	descriptor["schema_version"], staking["local_profile_hex"] = "cec-network-dpos-s06-local-v2", s06KnownSubsetProfile
 	roster := descriptor["roster"].([]interface{})
 	roster[1] = roster[0]
 	encoded, _ = json.Marshal(descriptor)

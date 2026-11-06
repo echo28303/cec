@@ -1864,7 +1864,7 @@ impl PndrOwnerServices {
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Network)?;
         let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
         let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
-        let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v1";
+        let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v2";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";

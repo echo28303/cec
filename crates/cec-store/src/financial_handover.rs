@@ -12,7 +12,7 @@ const LOCAL_DEPENDENCY_BYTES: usize = 512 * 1024;
 const GLOBAL_DEPENDENCY_BYTES: usize = 4 * LOCAL_DEPENDENCY_BYTES;
 
 /// Capacity belongs to the admitted descriptor, never a claimed peer context.
-fn handover_capacity(ledger: &Ledger) -> Capacity {
+pub(super) fn handover_capacity(ledger: &Ledger) -> Capacity {
     if ledger.descriptor().dpos_s06_local() {
         Capacity::DposS06Local
     } else {
@@ -64,7 +64,7 @@ impl FinancialState {
     pub(super) fn new(ledger: &Ledger) -> Result<Self, StoreError> {
         Ok(Self {
             credit: if ledger.descriptor().financial_handover_enabled() {
-                financial_headroom(ledger, cec_core::handover::MAX_TRANSITIONS as usize)?
+                financial_headroom(ledger, handover_capacity(ledger).max_transitions() as usize)?
             } else {
                 0
             },
@@ -1082,8 +1082,9 @@ impl State {
         if self.financial.new_optional {
             self.financial.credit = financial_headroom(
                 &self.ledger,
-                (cec_core::handover::MAX_TRANSITIONS as usize)
-                    .saturating_sub(self.financial.releases.len()),
+                (handover_capacity(&self.ledger).max_transitions() as usize)
+                    .checked_sub(self.financial.releases.len())
+                    .ok_or(StoreError::Integrity)?,
             )?;
         } else if self.financial.completing {
             self.financial.credit = self
@@ -1555,16 +1556,43 @@ impl Inner {
 /// and the complete finite native block domain, without relying on a quorum count.
 /// Native state size is owned by the staking codec; empty consensus/reward/H+2
 /// progress consumes its reserved credit even while financial signing is paused.
+// Three phase continuations per domain candidate per remaining authority,
+// including the current one. Counts duplicate row/event candidate/certificate
+// bytes and 64KiB checked-batch framing; this supplements the old fixed work.
+fn s06_continuation_headroom(candidate: usize, transitions: usize) -> Result<u64, StoreError> {
+    use cec_core::pndr_s28_capacity::DposS06Local;
+    if transitions > DposS06Local::MAX_HANDOVER_TRANSITIONS as usize {
+        return Err(StoreError::Limit);
+    }
+    let candidate = u64::try_from(candidate).map_err(|_| StoreError::Limit)?;
+    let per = candidate
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(2 * DposS06Local::MAX_HANDOVER_CERTIFICATE_BYTES as u64))
+        .and_then(|n| n.checked_add(64 * 1024))
+        .ok_or(StoreError::Limit)?;
+    let authorities = u64::try_from(transitions)
+        .map_err(|_| StoreError::Limit)?
+        .checked_add(1)
+        .ok_or(StoreError::Limit)?;
+    (3u64)
+        .checked_mul(cec_core::handover::MAX_PAYMENTS as u64)
+        .and_then(|n| n.checked_mul(authorities))
+        .and_then(|n| n.checked_mul(per))
+        .ok_or(StoreError::Limit)
+}
 pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<u64, StoreError> {
     let h = |n: usize| u64::try_from(n).map_err(|_| StoreError::Limit);
     let capacity = handover_capacity(ledger);
+    if transitions > capacity.max_transitions() as usize {
+        return Err(StoreError::Limit);
+    }
     let report = h(capacity.max_report_bytes())?;
     let manifest = h(capacity.max_manifest_bytes())?;
     let completion = h(capacity.max_completion_bytes())?;
     let per_transition = report
         .checked_mul(4)
-        .and_then(|n| n.checked_add(manifest * 2))
-        .and_then(|n| n.checked_add(completion * 2))
+        .and_then(|n| n.checked_add(manifest.checked_mul(2)?))
+        .and_then(|n| n.checked_add(completion.checked_mul(2)?))
         .and_then(|n| n.checked_add(64 * 1024))
         .ok_or(StoreError::Limit)?;
     let cert = h(Certificate::max_size(&ledger.cec_roster_at(
@@ -1573,8 +1601,21 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
     let candidates = h(cec_core::handover::MAX_PAYMENTS)?;
     let phase_work = h(capacity.global_dependency_bytes())?
         .checked_mul(16)
-        .and_then(|n| n.checked_add(candidates * (cert * 16 + 64 * 1024)))
+        .and_then(|n| {
+            n.checked_add(candidates.checked_mul(cert.checked_mul(16)?.checked_add(64 * 1024)?)?)
+        })
         .ok_or(StoreError::Limit)?;
+    let continuation = if capacity == Capacity::DposS06Local {
+        if cert > cec_core::pndr_s28_capacity::DposS06Local::MAX_HANDOVER_CERTIFICATE_BYTES as u64 {
+            return Err(StoreError::Configuration);
+        }
+        s06_continuation_headroom(
+            ledger.descriptor().limits().max_transaction_bytes,
+            transitions,
+        )?
+    } else {
+        0
+    };
     let staking = ledger.staking().ok_or(StoreError::Configuration)?;
     let processed = staking
         .height()
@@ -1592,9 +1633,10 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .checked_mul(per_native_block)
         .ok_or(StoreError::Limit)?;
     per_transition
-        .checked_mul(transitions as u64)
+        .checked_mul(u64::try_from(transitions).map_err(|_| StoreError::Limit)?)
         .and_then(|n| n.checked_add(native))
         .and_then(|n| n.checked_add(phase_work))
+        .and_then(|n| n.checked_add(continuation))
         .and_then(|n| n.checked_add(ledger.descriptor().limits().max_checkpoint_bytes as u64 * 8))
         .and_then(|n| n.checked_add(journal_halt_headroom(ledger).ok()?))
         .ok_or(StoreError::Limit)
@@ -2846,7 +2888,7 @@ mod p8_capacity_tests {
         let legacy = Capacity::Legacy;
         let s06 = Capacity::DposS06Local;
         // Current public maxima: 256 facts with three nullifiers and largest
-        // authority, 16384 restrictions, 6912 historical intents, 256 bindings.
+        // authority, 16384 restrictions, 14592 historical intents, 256 bindings.
         let projection = b"CEC-HANDOVER-SAFETY-v3\0".len()
             + 8
             + 8
@@ -2854,34 +2896,263 @@ mod p8_capacity_tests {
             + 4 * 4
             + 256 * (32 + 1 + 3 * 32 + 1 + 41 + 1)
             + 256 * 64 * 75
-            + 256 * 3 * 9 * 73
+            + s06.max_intents() * 73
             + 256 * 129;
         let transition = b"CEC-HANDOVER-TRANSITION-v2\0".len() + 96 + 2 * (40 + 4 * 40) + 32;
         let framing =
             b"CEC-HANDOVER-REPORT-v2\0".len() + 4 + transition + 4 + 8 + 4 + 4 + 256 * 4 + 64;
         assert_eq!(
             projection + framing + s06.global_dependency_bytes(),
-            6006482
+            6567122
         );
         assert!(projection + framing + s06.global_dependency_bytes() <= s06.max_report_bytes());
         assert_eq!(legacy.max_report_bytes(), 4 * 1024 * 1024);
-        assert_eq!(s06.max_report_bytes(), 6 * 1024 * 1024);
+        assert_eq!(projection, 2371128);
+        assert_eq!(
+            projection,
+            cec_core::pndr_s28_capacity::DposS06Local::MAX_HANDOVER_ENCODED_PROJECTION_BYTES
+        );
+        assert_eq!(s06.max_projection_bytes(), 4 * 1024 * 1024);
+        assert_eq!(s06.max_report_bytes(), 13 * 1024 * 1024 / 2);
         // A manifest/completion appears as both row and event in one batch.
         assert!(2 * s06.max_completion_bytes() + 64 * 1024 < codec::MAX_RECORD_BYTES);
         let controls = |c: Capacity| {
-            8 * (4 * c.max_report_bytes()
-                + 2 * c.max_manifest_bytes()
-                + 2 * c.max_completion_bytes())
+            usize::from(c.max_transitions())
+                * (4 * c.max_report_bytes()
+                    + 2 * c.max_manifest_bytes()
+                    + 2 * c.max_completion_bytes())
                 + 16 * c.global_dependency_bytes()
         };
-        assert_eq!(controls(s06) - controls(legacy), 352 * 1024 * 1024);
+        // Control accounting below excludes the unchanged global-dependency term.
+        let control = |c: Capacity| {
+            usize::from(c.max_transitions())
+                * (4 * c.max_report_bytes()
+                    + 2 * c.max_manifest_bytes()
+                    + 2 * c.max_completion_bytes()
+                    + 64 * 1024)
+        };
+        assert_eq!(control(s06), 2455289856);
+        let old_s06_control = 8
+            * (4 * 6 * 1024 * 1024
+                + 2 * (4 * 6 * 1024 * 1024 + 4096)
+                + 2 * (4 * 6 * 1024 * 1024 + 8192)
+                + 64 * 1024);
+        assert_eq!(old_s06_control, 1007353856);
+        assert_eq!(s06_continuation_headroom(67000, 18).unwrap(), 4876821504);
+        assert!(s06_continuation_headroom(67000, 19).is_err());
+        assert!(s06_continuation_headroom(usize::MAX, 18).is_err());
         let journal = 97320359;
-        let credit = 43112422035 + (controls(s06) - controls(legacy)) as u64;
+        let credit = 43112422035
+            + (controls(s06) - controls(legacy)) as u64
+            + s06_continuation_headroom(67000, 18).unwrap();
         assert!(check_journal_headroom(journal, credit, 64 * 1024 * 1024 * 1024).is_ok());
         assert!(check_journal_headroom(journal, credit, journal + credit).is_ok());
         assert!(check_journal_headroom(journal, credit, journal + credit - 1).is_err());
         assert!(check_journal_headroom(u64::MAX, 1, u64::MAX).is_err());
     }
+    #[test]
+    fn s06_maximum_controls_and_continuation_credit_cover_actual_encoded_batches() {
+        use cec_core::pndr_s28_capacity::DposS06Local;
+        use cec_core::{
+            certificate::{AuthorityTag, Certificate, Roster, Vote},
+            conditional::ConditionalBinding,
+            handover::{Report, SafetyProjection},
+            wire::Context,
+        };
+        let capacity = Capacity::DposS06Local;
+        let keys = (1..=4)
+            .map(|n| SigningKey::from_bytes(&[n; 32]))
+            .collect::<Vec<_>>();
+        let members = keys
+            .iter()
+            .map(|k| (k.verifying_key().to_bytes(), 1))
+            .collect::<Vec<_>>();
+        let old = Roster::from_weighted_keys(&members, 1, [4; 32]).unwrap();
+        let next = Roster::from_weighted_keys(&members, 2, [5; 32]).unwrap();
+        let context = Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        let transition = Transition::new(context, &old, &next, [6; 32]).unwrap();
+        let reports = keys
+            .iter()
+            .enumerate()
+            .map(|(signer, key)| {
+                let mut report = Report {
+                    transition: transition.clone(),
+                    signer: signer as u32,
+                    cut: 1,
+                    projection: SafetyProjection::default(),
+                    dependencies: vec![],
+                    signature: [0; 64],
+                };
+                let pieces = capacity
+                    .max_report_bytes()
+                    .div_ceil(cec_core::handover::MAX_DEPENDENCY_BYTES);
+                let base = report.encode_with_capacity(capacity).unwrap().len();
+                let mut remaining = capacity.max_report_bytes() - base - pieces * 4;
+                for _ in 0..pieces {
+                    let length = remaining.min(cec_core::handover::MAX_DEPENDENCY_BYTES);
+                    report.dependencies.push(vec![7; length]);
+                    remaining -= length;
+                }
+                assert_eq!(remaining, 0);
+                report.signature = key
+                    .sign(&report.statement_with_capacity(capacity).unwrap())
+                    .to_bytes();
+                assert_eq!(
+                    report.encode_with_capacity(capacity).unwrap().len(),
+                    capacity.max_report_bytes()
+                );
+                report
+            })
+            .collect();
+        // Framing DATA uses authentic signatures. Deliberately padded dependency
+        // bytes do not claim monetary validity or writer dependency admission.
+        let manifest = Manifest::new_with_capacity(reports, &old, &next, capacity).unwrap();
+        let root = manifest.root_with_capacity(capacity).unwrap();
+        let acks = keys
+            .iter()
+            .enumerate()
+            .map(|(signer, key)| {
+                let mut ack = InstallAck {
+                    transition: transition.clone(),
+                    signer: signer as u32,
+                    manifest_root: root,
+                    signature: [0; 64],
+                };
+                ack.signature = key.sign(&ack.statement().unwrap()).to_bytes();
+                ack
+            })
+            .collect();
+        let completion = Completion { manifest, acks };
+        completion
+            .verify_with_capacity(&old, &next, capacity)
+            .unwrap();
+        let raw = completion.encode_with_capacity(capacity).unwrap();
+        assert!(raw.len() <= capacity.max_completion_bytes());
+        let event = Event::FinancialRelease(raw.clone());
+        let records = vec![
+            Record::new("meta", financial_key(b"release", [8; 32]), raw),
+            Record::new("meta", codec::event_key(1), event.encode().unwrap()),
+        ];
+        let checked = codec::CheckedRecords::new(records.clone()).unwrap();
+        assert_eq!(
+            checked.encoded_len() as usize,
+            codec::encode_records(&records).unwrap().len()
+        );
+        assert!(
+            checked.encoded_len() + 190 <= 2 * capacity.max_completion_bytes() as u64 + 64 * 1024
+        );
+        assert_eq!(2 * capacity.max_completion_bytes() + 64 * 1024, 54607872);
+        // Exercise the actual aggregate codec boundary, including its framing.
+        let mut exact = records;
+        let extra = Record::new("meta", b"boundary".to_vec(), Vec::new());
+        let extra_framing = 1 + 4 + extra.key.len() + 4;
+        let room = codec::MAX_RECORD_BYTES - checked.encoded_len() as usize - extra_framing;
+        exact.push(Record {
+            value: vec![0; room],
+            ..extra
+        });
+        assert_eq!(
+            codec::encode_records(&exact).unwrap().len(),
+            codec::MAX_RECORD_BYTES
+        );
+        exact.last_mut().unwrap().value.push(0);
+        assert!(codec::CheckedRecords::new(exact).is_err());
+
+        let tx = [9; 32];
+        let votes = keys
+            .iter()
+            .enumerate()
+            .map(|(signer, key)| Vote {
+                phase: Phase::Reserve,
+                tx,
+                signer: signer as u32,
+                signature: key
+                    .sign(&old.statement(&context, Phase::Reserve, tx))
+                    .to_bytes(),
+            })
+            .collect::<Vec<_>>();
+        let certificate = Certificate::collect(&context, &old, Phase::Reserve, tx, &votes).unwrap();
+        let rc = certificate.encode().unwrap();
+        assert_eq!(rc.len(), DposS06Local::MAX_HANDOVER_CERTIFICATE_BYTES);
+        let binding = ConditionalBinding {
+            context: [10; 32],
+            target: tx,
+            contribution: [11; 32],
+            exclusion: [12; 32],
+            slot: 0,
+        };
+        let authority: AuthorityTag = old.authority_tag().unwrap();
+        let target = vec![1; 67000];
+        let funding = vec![2; 67000];
+        let event = Event::ConditionalPublish {
+            target: target.clone(),
+            payment: funding.clone(),
+            rc: rc.clone(),
+            binding,
+            authority: Some(authority),
+        };
+        let mut intent = vec![1, 0];
+        intent.extend(0u32.to_le_bytes());
+        intent.extend(old.statement(
+            &context,
+            Phase::ConditionalPublish,
+            binding.statement_id().unwrap(),
+        ));
+        let mut records = vec![
+            Record::new("tx", tx, target),
+            Record::new("tx", binding.contribution, funding),
+            Record::new("rc", keyed_variant(tx, &rc), rc),
+            Record::new(
+                "meta",
+                b"nam/conditional-binding/"
+                    .iter()
+                    .copied()
+                    .chain(binding.statement_id().unwrap())
+                    .collect::<Vec<_>>(),
+                binding.encode().unwrap(),
+            ),
+            Record::new(
+                "meta",
+                continuation_key(
+                    Phase::ConditionalPublish,
+                    binding.statement_id().unwrap(),
+                    authority,
+                ),
+                intent,
+            ),
+        ];
+        for nf in [[13; 32], [14; 32], [15; 32]] {
+            records.push(Record::new("reserve_history", nf, binding.contribution));
+        }
+        for key in [
+            b"reserve_count".as_slice(),
+            b"reserve_budget",
+            b"obligated_leaves",
+        ] {
+            records.push(Record::new("meta", key, 0u64.to_le_bytes()));
+        }
+        records.push(Record::new("meta", b"signing_halted", [0]));
+        // The same actual event and row shapes as apply_conditional, followed
+        // by its journal event; monetary payload bytes here are framing DATA.
+        records.push(Record::new(
+            "meta",
+            codec::event_key(2),
+            event.encode().unwrap(),
+        ));
+        let encoded = codec::encode_records(&records).unwrap();
+        let per = s06_continuation_headroom(67000, 0).unwrap() / (3 * 256);
+        assert!(encoded.len() as u64 + 190 <= per);
+        assert!(check_journal_headroom(0, encoded.len() as u64 + 190, per).is_ok());
+        assert!(
+            check_journal_headroom(0, encoded.len() as u64 + 190, encoded.len() as u64 + 189)
+                .is_err()
+        );
+    }
+
     /// The maintained S06 recovery journey retains both owners' independent
     /// rights together. These DATA rows test the existing projection's bound;
     /// they do not authenticate money, proofs or native inclusion.

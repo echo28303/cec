@@ -52,7 +52,7 @@ fn retired_preparation_selectors_never_authorize_a_fresh_run() {
 
 // Local scheduling only: observe the authenticated target's signed follow-on,
 // retain 100 blocks before the next snapshot, and avoid its H/H+1/E transition.
-// Native readiness, MAX8 admission and exact retained continuation still apply.
+// Native readiness, selected capacity admission and exact retained continuation still apply.
 fn fresh_payout_transfer_epoch_runway(target: u64) -> bool {
     if target == 0 {
         return false;

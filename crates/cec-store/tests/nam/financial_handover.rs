@@ -2,12 +2,27 @@
 //! Genesis allocations, identities and block inputs are synthetic core fixtures;
 //! NativeBlockInput still has to match the complete maintained staking authority.
 use super::*;
-use cec_core::certificate::Roster;
+use cec_core::{certificate::Roster, handover::Capacity};
 use cec_ledger::{ConsensusTime, NativeBlockInput, NativePower};
 use cec_store::VoteOutcome;
 
 pub(super) fn fixture(public: &[Id; 4]) -> Fixture {
     fixture_with_commission(public, false, 1, false, None)
+}
+fn fixture_with_handover_capacity(public: &[Id; 4], capacity: Capacity) -> Fixture {
+    let mut f = fixture(public);
+    if capacity == Capacity::DposS06Local {
+        // Prospectively authenticated PUBLIC component genesis, like the
+        // existing conditional S06 fixture. No runtime permit or state rebind.
+        let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
+        descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v2");
+        descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
+            cec_core::pndr_s28_capacity::DposS06Local::identity()
+        ));
+        f.descriptor = cj::encode(&descriptor).unwrap();
+        f.trust.descriptor = cec_ledger::descriptor_digest(&f.descriptor);
+    }
+    f
 }
 /// Same authenticated fixed-four core fixture, with rates selected prospectively.
 pub(super) fn commissioned_fixture(public: &[Id; 4]) -> Fixture {
@@ -347,24 +362,6 @@ fn certified_entry(writers: &[DurableWriter], bytes: &[u8]) -> Vec<u8> {
     let pc = certificate(&ledger, &roster, Phase::Publish, &votes);
     entry(bytes, &rc, &pc)
 }
-fn claim_bytes(ledger: &Ledger, evidence: &cec_nam::dpos::Evidence) -> Vec<u8> {
-    Candidate {
-        body: cec_nam::operation::Body {
-            context: ledger.descriptor().nam_context().clone(),
-            root: FieldBytes::new(ledger.root()).unwrap(),
-            nullifiers: evidence.statement.nullifiers.clone(),
-            outputs: evidence.statement.payout_commitment.into_iter().collect(),
-            fee: 0,
-            kind: Kind::DposClaim {
-                statement: evidence.statement.encode().unwrap(),
-            },
-        },
-        proof: evidence.proof.clone(),
-        signature: None,
-    }
-    .encode()
-    .unwrap()
-}
 fn request_exits(
     f: &Fixture,
     writers: &[DurableWriter],
@@ -395,9 +392,20 @@ fn request_exits(
         )
         .unwrap();
         let retained = witness.output_claims()[0].clone();
-        let evidence = artifacts.prove(&witness).unwrap();
-        artifacts.verify(&evidence).unwrap();
-        let e = certified_entry(writers, &claim_bytes(&ledger, &evidence));
+        let bytes = f
+            .prover
+            .fund_claim(
+                ledger.descriptor().nam_context(),
+                &artifacts,
+                &witness,
+                vec![],
+                &[],
+                0,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+        let e = certified_entry(writers, &bytes);
         let (ctx, n) = advance(writers, std::slice::from_ref(&e));
         journal.push((ctx, vec![e], n));
 
@@ -433,9 +441,20 @@ fn request_exits(
             FieldBytes::new(ledger.root()).unwrap(),
         )
         .unwrap();
-        let evidence = artifacts.prove(&witness).unwrap();
-        artifacts.verify(&evidence).unwrap();
-        let e = certified_entry(writers, &claim_bytes(&ledger, &evidence));
+        let bytes = f
+            .prover
+            .fund_claim(
+                ledger.descriptor().nam_context(),
+                &artifacts,
+                &witness,
+                vec![],
+                &[],
+                0,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+        let e = certified_entry(writers, &bytes);
         let (ctx, n) = advance(writers, std::slice::from_ref(&e));
         journal.push((ctx, vec![e], n));
     }
@@ -464,10 +483,17 @@ fn interruption_child() {
         &trust,
     )
     .unwrap();
+    let capacity = if ledger.descriptor().dpos_s06_local() {
+        Capacity::DposS06Local
+    } else {
+        Capacity::Legacy
+    };
     let writer = DurableWriter::open_nam_with_limits(config(&root, 3), ledger, limits()).unwrap();
-    let manifest =
-        cec_core::handover::Manifest::decode(&std::fs::read(root.join("manifest.bin")).unwrap())
-            .unwrap();
+    let manifest = cec_core::handover::Manifest::decode_with_capacity(
+        &std::fs::read(root.join("manifest.bin")).unwrap(),
+        capacity,
+    )
+    .unwrap();
     // The child durably installs, then dies before delivering any installation
     // acknowledgement to the parent. No Rust/RocksDB destructor is executed.
     let _withheld_ack = writer.install_financial(&manifest).unwrap();
@@ -477,6 +503,14 @@ fn interruption_child() {
 #[test]
 #[ignore = "genuine four-store S05-P4 handover, six stake claims, NAM proofs and abrupt install/reopen"]
 fn genuine_four_store_handover_continues_original_payment_once() {
+    genuine_handover_with_capacity(Capacity::Legacy);
+}
+#[test]
+#[ignore = "genuine S06 v2 monetary proofs, signed ninth cut and original guarded reopen"]
+fn genuine_s06_ninth_cut_continues_original_payment_and_reopens() {
+    genuine_handover_with_capacity(Capacity::DposS06Local);
+}
+fn genuine_handover_with_capacity(capacity: Capacity) {
     use cec_core::handover::{Completion, Manifest};
     if std::env::var_os("CEC_S05_P4_INSTALL_CHILD").is_some() {
         interruption_child();
@@ -498,7 +532,7 @@ fn genuine_four_store_handover_continues_original_payment_once() {
             .len(),
         4
     );
-    let f = fixture(&public);
+    let f = fixture_with_handover_capacity(&public, capacity);
     let crypto = NativeCrypto::new();
     let initial = f.ledger(&crypto);
     assert!(!initial.descriptor().network_admission_allowed());
@@ -521,6 +555,134 @@ fn genuine_four_store_handover_continues_original_payment_once() {
             .unwrap()
         })
         .collect::<Vec<_>>();
+    if capacity == Capacity::DposS06Local {
+        let status = writers[0].financial_handover_status().unwrap();
+        let initial_bytes =
+            std::fs::metadata(config(&directory.0, 0).identity.join("cec-continuity.bin"))
+                .unwrap()
+                .len();
+        let required = initial_bytes
+            .checked_add(status.reserved_journal_bytes)
+            .unwrap();
+        assert!(required <= 64 * 1024 * 1024 * 1024);
+        // Independent fresh keys, same admitted public genesis and exact-length
+        // initialization batch: creation must retain the same headroom boundary.
+        let probe_root = directory.0.join("headroom-probe");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&probe_root)
+            .unwrap();
+        let mut probe_ids = (0..4)
+            .map(|i| ProvisionedIdentity::provision(&config(&probe_root, i).identity).unwrap())
+            .collect::<Vec<_>>();
+        let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
+        for (row, id) in descriptor["roster"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(&probe_ids)
+        {
+            row["cec_public_key_hex"] = json!(hex::encode(id.public_key()));
+        }
+        let descriptor = cj::encode(&descriptor).unwrap();
+        let trust = InitializationTrust {
+            genesis: f.trust.genesis,
+            descriptor: cec_ledger::descriptor_digest(&descriptor),
+        };
+        let probe = || {
+            Ledger::initialize_nam(
+                &crypto,
+                f.artifacts.clone(),
+                &descriptor,
+                &f.genesis_bytes,
+                &trust,
+            )
+            .unwrap()
+        };
+        let mut short = limits();
+        short.max_journal_bytes = required - 1;
+        assert!(
+            DurableWriter::create_nam_with_limits(
+                config(&probe_root, 0),
+                probe_ids.remove(0),
+                probe(),
+                short
+            )
+            .is_err()
+        );
+        assert!(!config(&probe_root, 0).database.exists());
+        let mut exact = limits();
+        exact.max_journal_bytes = required;
+        let admitted = DurableWriter::create_nam_with_limits(
+            config(&probe_root, 1),
+            probe_ids.remove(0),
+            probe(),
+            exact,
+        )
+        .unwrap();
+        drop(admitted);
+        // Reuse the exact initialization-before-recovery boundary. Construct a
+        // v1-shaped first Initialize DATA frame from this fresh public fixture,
+        // with valid guard checksums and a torn tail. It grants no old startup
+        // authority and is never converted or rebound to the current profile.
+        let cfg = config(&probe_root, 1);
+        let guard_path = cfg.identity.join("cec-continuity.bin");
+        let original = std::fs::read(&guard_path).unwrap();
+        let length = u32::from_le_bytes(original[80..84].try_into().unwrap()) as usize;
+        let mut body = original[84..84 + length].to_vec();
+        let label = b"cec-network-dpos-s06-local-v2";
+        let positions = body
+            .windows(label.len())
+            .enumerate()
+            .filter_map(|(at, raw)| (raw == label).then_some(at))
+            .collect::<Vec<_>>();
+        assert!(!positions.is_empty());
+        for at in positions {
+            body[at + label.len() - 1] = b'1';
+        }
+        let digest = |domain: &[u8], fields: &[&[u8]]| -> Id {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(domain);
+            for field in fields {
+                hash.update((field.len() as u64).to_le_bytes());
+                hash.update(field);
+            }
+            hash.finalize().into()
+        };
+        let event_hash = digest(
+            b"CEC-GUARD-EVENT-1",
+            &[&body[1..9], &body[9..41], &body[77..]],
+        );
+        body[41..73].copy_from_slice(&event_hash);
+        let frame_hash = digest(b"CEC-GUARD-FRAME-1", &[&body]);
+        let mut pending = original[..80].to_vec();
+        pending.extend((length as u32).to_le_bytes());
+        pending.extend(body);
+        pending.extend(frame_hash);
+        pending.extend([41, 0, 0, 0, 2, 1]);
+        std::fs::write(probe_root.join("original-v2-initialization.bin"), &original).unwrap();
+        std::fs::write(&guard_path, &pending).unwrap();
+        std::fs::rename(&cfg.database, probe_root.join("original-v2-initial-db")).unwrap();
+        let before = std::fs::read(&guard_path).unwrap();
+        let names = std::fs::read_dir(&cfg.identity)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(matches!(
+            DurableWriter::open_nam_with_limits(cfg.clone(), probe(), limits()),
+            Err(StoreError::HistoryUnavailable)
+        ));
+        assert_eq!(std::fs::read(&guard_path).unwrap(), before);
+        assert!(!cfg.database.exists());
+        assert_eq!(
+            std::fs::read_dir(&cfg.identity)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            names
+        );
+    }
     let mut wrong_native = native(&initial, 1);
     wrong_native.current[2].power += 1;
     assert!(
@@ -663,6 +825,12 @@ fn genuine_four_store_handover_continues_original_payment_once() {
     let mut tight = limits();
     tight.max_journal_bytes = journal_bytes + credit;
     drop(writers.remove(0));
+    let mut short = tight;
+    short.max_journal_bytes -= 1;
+    assert!(
+        DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), short)
+            .is_err()
+    );
     writers.insert(
         0,
         DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), tight)
@@ -695,10 +863,13 @@ fn genuine_four_store_handover_continues_original_payment_once() {
         assert_eq!(&w.seal_financial(&transition).unwrap(), report);
         assert!(w.pending_votes().unwrap().is_empty());
     }
-    let manifest = Manifest::new(reports.clone(), &old, &target).unwrap();
+    let manifest = Manifest::new_with_capacity(reports.clone(), &old, &target, capacity).unwrap();
     let mut reversed = reports.clone();
     reversed.reverse();
-    assert_eq!(manifest, Manifest::new(reversed, &old, &target).unwrap());
+    assert_eq!(
+        manifest,
+        Manifest::new_with_capacity(reversed, &old, &target, capacity).unwrap()
+    );
     let mut bad = manifest.clone();
     bad.reports[2].signature[0] ^= 1;
     let protected = writers[1].status().unwrap();
@@ -720,7 +891,11 @@ fn genuine_four_store_handover_continues_original_payment_once() {
     }
     std::fs::write(directory.0.join("descriptor.json"), &f.descriptor).unwrap();
     std::fs::write(directory.0.join("genesis.bin"), &f.genesis_bytes).unwrap();
-    std::fs::write(directory.0.join("manifest.bin"), manifest.encode().unwrap()).unwrap();
+    std::fs::write(
+        directory.0.join("manifest.bin"),
+        manifest.encode_with_capacity(capacity).unwrap(),
+    )
+    .unwrap();
     drop(writers.pop().unwrap());
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -764,7 +939,9 @@ fn genuine_four_store_handover_continues_original_payment_once() {
         manifest: manifest.clone(),
         acks,
     };
-    completion.verify(&old, &target).unwrap();
+    completion
+        .verify_with_capacity(&old, &target, capacity)
+        .unwrap();
     let mut bad = completion.clone();
     bad.acks[2].manifest_root[0] ^= 1;
     assert!(writers[1].release_financial(&bad).is_err());
@@ -788,7 +965,7 @@ fn genuine_four_store_handover_continues_original_payment_once() {
         .iter()
         .map(|w| w.seal_financial(&successor).unwrap())
         .collect();
-    let manifest2 = Manifest::new(reports2, &target, &next).unwrap();
+    let manifest2 = Manifest::new_with_capacity(reports2, &target, &next, capacity).unwrap();
     let acks2 = writers
         .iter()
         .map(|w| w.install_financial(&manifest2).unwrap())
@@ -797,7 +974,9 @@ fn genuine_four_store_handover_continues_original_payment_once() {
         manifest: manifest2,
         acks: acks2,
     };
-    completion2.verify(&target, &next).unwrap();
+    completion2
+        .verify_with_capacity(&target, &next, capacity)
+        .unwrap();
     for w in &writers {
         w.release_financial(&completion2).unwrap();
         w.release_financial(&completion).unwrap();
@@ -812,6 +991,60 @@ fn genuine_four_store_handover_continues_original_payment_once() {
         assert!(carried.restriction_count > 0);
     }
     target = next;
+    if capacity == Capacity::DposS06Local {
+        for cut in 3..=9 {
+            // Native checkpoints still authenticate every prospective authority;
+            // no artificial LocalState counter, roster override or native clock.
+            while writers[0]
+                .snapshot()
+                .unwrap()
+                .cec_roster_at(writers[0].snapshot().unwrap().height() + 1)
+                .unwrap()
+                .authority_tag()
+                == target.authority_tag()
+            {
+                let (ctx, n) = advance(&writers, &[]);
+                journal.push((ctx, vec![], n));
+            }
+            let current = writers[0].snapshot().unwrap();
+            let next = current.cec_roster_at(current.height() + 1).unwrap();
+            let transition = writers[0].handover_transition().unwrap();
+            let reports = writers
+                .iter()
+                .map(|w| w.seal_financial(&transition).unwrap())
+                .collect();
+            let manifest = Manifest::new_with_capacity(reports, &target, &next, capacity).unwrap();
+            let acks = writers
+                .iter()
+                .map(|w| w.install_financial(&manifest).unwrap())
+                .collect();
+            let completion = Completion { manifest, acks };
+            completion
+                .verify_with_capacity(&target, &next, capacity)
+                .unwrap();
+            for w in &writers {
+                w.release_financial(&completion).unwrap();
+            }
+            assert!(
+                writers[0].financial_handover_status().unwrap().ready,
+                "cut {cut}"
+            );
+            target = next;
+        }
+        // Reopen every original signing history after the real signed ninth cut
+        // before continuing the exact retained original candidate.
+        let configs = (0..4).map(|i| config(&directory.0, i)).collect::<Vec<_>>();
+        drop(writers);
+        writers = configs
+            .into_iter()
+            .map(|cfg| {
+                DurableWriter::open_nam_with_limits(cfg, f.ledger(&crypto), limits()).unwrap()
+            })
+            .collect();
+        for w in &writers {
+            assert!(w.financial_handover_status().unwrap().ready);
+        }
+    }
     let local_reserves_before = writers[1].status().unwrap().reserve_count;
     let continued_b = vote(
         writers[1]
@@ -960,7 +1193,14 @@ fn genuine_four_store_handover_continues_original_payment_once() {
 struct HandoverDirectory(PathBuf);
 impl HandoverDirectory {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("cec-s05-p4-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "cec-s05-p4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)

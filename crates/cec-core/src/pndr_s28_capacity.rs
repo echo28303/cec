@@ -302,13 +302,38 @@ pub struct DposS06Local;
 impl DposS06Local {
     pub const MEMBERS: usize = 4;
     pub const MIN_ACTIVE_MEMBERS: usize = 3;
-    pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
+    pub const MAX_NATIVE_HEIGHT: u64 = handover_limits::S06_MAX_NATIVE_HEIGHT;
+    pub const EPOCH_BLOCKS: u64 = handover_limits::S06_EPOCH_BLOCKS;
+    pub const MAX_HANDOVER_TRANSITIONS: u8 = handover_limits::S06_MAX_TRANSITIONS;
+    pub const MAX_HANDOVER_INTENTS: usize = handover_limits::S06_MAX_INTENTS;
+    pub const MAX_HANDOVER_PROJECTION_BYTES: usize = handover_limits::S06_MAX_PROJECTION_BYTES;
+    pub const MAX_HANDOVER_ENCODED_PROJECTION_BYTES: usize =
+        handover_limits::S06_MAX_PROJECTION_ENCODED_BYTES;
+    pub const MAX_HANDOVER_REPORT_BYTES: usize = handover_limits::S06_MAX_REPORT_BYTES;
+    pub const MAX_HANDOVER_MANIFEST_BYTES: usize = handover_limits::S06_MAX_MANIFEST_BYTES;
+    pub const MAX_HANDOVER_COMPLETION_BYTES: usize = handover_limits::S06_MAX_COMPLETION_BYTES;
+    pub const MAX_HANDOVER_CERTIFICATE_BYTES: usize = handover_limits::S06_MAX_CERTIFICATE_BYTES;
     pub fn identity() -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"CEC-DPOS-S06-LOCAL-FUNDED-ENTRY-SUBSET-RECOVERY-v1\0");
+        hash.update(b"CEC-DPOS-S06-LOCAL-FUNDED-ENTRY-SUBSET-RECOVERY-v2\0");
         hash.update(NamS12Local::identity());
         hash.update((Self::MEMBERS as u64).to_be_bytes());
         hash.update((Self::MIN_ACTIVE_MEMBERS as u64).to_be_bytes());
+        for bound in [
+            Self::MAX_HANDOVER_TRANSITIONS as u64,
+            Self::MAX_HANDOVER_INTENTS as u64,
+            Self::MAX_HANDOVER_PROJECTION_BYTES as u64,
+            Self::MAX_HANDOVER_REPORT_BYTES as u64,
+            Self::MAX_HANDOVER_MANIFEST_BYTES as u64,
+            Self::MAX_HANDOVER_COMPLETION_BYTES as u64,
+            handover_limits::S06_LOCAL_DEPENDENCY_BYTES as u64,
+            handover_limits::S06_GLOBAL_DEPENDENCY_BYTES as u64,
+            handover_limits::S06_MAX_CERTIFICATE_BYTES as u64,
+            Self::MAX_NATIVE_HEIGHT,
+            Self::EPOCH_BLOCKS,
+        ] {
+            hash.update(bound.to_be_bytes());
+        }
         hash.update(b"CEC-DPOS-S06-PROSPECTIVE-5:6:7-CLOCK-v1\0");
         hash.finalize().into()
     }
@@ -358,9 +383,9 @@ mod native_identity_tests {
         assert_eq!(
             DposS06Local::identity(),
             [
-                0x3e, 0x0a, 0xa0, 0x3c, 0x3f, 0xd7, 0x6b, 0x91, 0xfe, 0x97, 0xa1, 0x44, 0x40, 0x20,
-                0x10, 0xcc, 0x49, 0x3f, 0xe0, 0xa4, 0x40, 0x2d, 0x93, 0x37, 0x0c, 0x19, 0xfb, 0xd8,
-                0x6a, 0xf7, 0x62, 0x17,
+                0xe2, 0xd7, 0xf7, 0x28, 0x4f, 0xf7, 0x46, 0x37, 0x51, 0x7c, 0xa7, 0x1a, 0xfc, 0x0c,
+                0x3a, 0x00, 0xb3, 0x94, 0xa8, 0x03, 0x05, 0x41, 0x65, 0x9b, 0x59, 0x27, 0x53, 0xdf,
+                0x0f, 0x2b, 0x82, 0xb2,
             ]
         );
         assert_ne!(DposS06Local::identity(), NamS12Local::identity());

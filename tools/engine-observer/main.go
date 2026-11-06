@@ -36,7 +36,7 @@ const maxFileBytes int64 = 64 * 1024 * 1024
 const maxReplayBatch int64 = 2048
 const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
-const s06KnownSubsetProfile = "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"
+const s06KnownSubsetProfile = "e2d7f7284ff74637517ca71afc0c3a00b394a8030541659b592753df0f2b82b2"
 
 // The reviewed execution capability is explicit, and the frozen public
 // genesis must independently select exactly this original four-key S06 cohort.
@@ -58,7 +58,7 @@ func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
 		return errors.New("S06 known-subset genesis required")
 	}
 	raw, err := hex.DecodeString(wrapper.Descriptor)
-	if err != nil || hex.EncodeToString(raw) != wrapper.Descriptor || json.Unmarshal(raw, &descriptor) != nil || descriptor.Schema != "cec-network-dpos-s06-local-v1" || descriptor.Staking.Profile != s06KnownSubsetProfile || len(descriptor.Roster) != 4 {
+	if err != nil || hex.EncodeToString(raw) != wrapper.Descriptor || json.Unmarshal(raw, &descriptor) != nil || descriptor.Schema != "cec-network-dpos-s06-local-v2" || descriptor.Staking.Profile != s06KnownSubsetProfile || len(descriptor.Roster) != 4 {
 		return errors.New("S06 known-subset descriptor required")
 	}
 	keys := make(map[string]bool)

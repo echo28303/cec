@@ -566,7 +566,7 @@ impl Node {
                 &self.engine,
                 &keys,
                 if descriptor.dpos_s06_local() {
-                    "cec-dpos-s06-local-network-authorization-v1"
+                    "cec-dpos-s06-local-network-authorization-v2"
                 } else if descriptor.nam_s12_local() {
                     "cec-nam-s12-local-network-authorization-v1"
                 } else {

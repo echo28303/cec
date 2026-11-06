@@ -507,7 +507,7 @@ impl Node {
     pub fn serve(self, stop: Arc<AtomicBool>) -> Result<()> {
         self.serve_inner(stop, false)
     }
-    /// Explicit current-local S28 caller only. Ordinary listeners retain the
+    /// Explicit current-local S28/DPoS caller only. Ordinary listeners retain the
     /// original protocol surface and cannot accept the batch envelope.
     pub fn serve_current_s28_batches(self, stop: Arc<AtomicBool>) -> Result<()> {
         self.serve_inner(stop, true)
@@ -596,7 +596,8 @@ impl Node {
                                 fixed[..9].copy_from_slice(&tag);
                                 read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
                                 if s28_catalog_batch {
-                                    let count = catalog::parse_page_batch_header(declared, &fixed)?;
+                                    let (capacity, count) =
+                                        catalog::parse_page_batch_header(declared, &fixed)?;
                                     let mut requests = Vec::with_capacity(count);
                                     for _ in 0..count {
                                         let mut prefix = [0; 4 + catalog::HEADER];
@@ -624,7 +625,7 @@ impl Node {
                                     if let Some(hook) = &store.hook {
                                         hook(Stage::BeforeWork)?;
                                     }
-                                    let pages = store.handle11_pages(&requests)?;
+                                    let pages = store.handle11_pages(capacity, &requests)?;
                                     let queries = requests.iter()
                                         .map(|(header, _)| header.query).collect::<Vec<_>>();
                                     return Ok(catalog::page_batch_response(&queries, Ok(pages))?

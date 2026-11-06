@@ -86,22 +86,32 @@ inputs, outputs, fees, rewards and financial-owner rights.
 
 ## Finite capacity and versions
 
-The admitted domain is 64 locally originated candidates per signer, at most 256
-across four signers, and eight consecutive handovers. Imported knowledge and
-carried continuations do not consume a second origination allowance or reset a
-local counter. At transition exhaustion fresh origins refuse; current-epoch
-carried completion remains possible. A ninth native authority can advance while
-financial signing stays closed. More transitions require a separately qualified
-contract; this is not full-lifetime native financial liveness.
+The admitted domain is 64 locally originated candidates per signer and at most
+256 across four signers. Earlier profiles permit eight consecutive handovers;
+the replacement S06v2 profile permits eighteen. The selected capacity is immutable
+from authenticated descriptor admission through guarded reopen. Imported knowledge
+and carried continuations do not consume another origination allowance or reset a
+local counter. At the selected transition limit fresh origins refuse; current-epoch
+carried completion remains possible. Native authority can advance while financial
+signing stays closed. This finite contract does not establish full-lifetime native
+financial liveness.
+
+S06v2 retains 240-block epochs and the 4096-block native horizon. Seventeen regular
+epoch cuts are reachable in that domain; eighteen leaves fresh ordinary admission
+open after the final reachable cut. It does not authorize an eighteenth regular
+240-block native cut beyond the horizon. Existing maturity and funding periods
+remain unchanged.
 
 Earlier profiles reserve 512 KiB of candidate/dependency capacity per signer and
 2 MiB for the global union, including full weighted certificates. Their report
-limit remains 4 MiB. The exact admitted S06 local profile reserves 1 MiB per signer
-and 4 MiB for the union, with a 6 MiB report limit. Individual dependencies remain
-bounded by 1 MiB. Manifest and completion bounds include all four selected-size
-reports and acknowledgements even after removal. Facts, restrictions, epoch
-intents, 64/256 candidate counts and eight transitions retain their existing
-bounds. Installation requires full records, not only a root.
+limit remains 4 MiB. S06v2 reserves 1 MiB per signer and 4 MiB for the union, with
+a 6.5 MiB report limit. Individual dependencies remain bounded by 1 MiB. Its
+manifest and completion bounds are 27,267,072 and 27,271,168 bytes, including all
+four original signer slots even after removal. The safety projection keeps its
+4 MiB structural ceiling and permits 14,592 epoch intents. Facts, restrictions
+and 64/256 candidate counts retain their existing bounds. Installation requires
+full records, not only a root. Capacity comes from the admitted descriptor,
+not a peer-supplied context or capacity hint.
 
 This S06 capacity covers the required mixed recovery frontier: 29 completion
 facts with a zero move residual, or 32 with a positive residual, before the twelve
@@ -109,11 +119,14 @@ local terminal commission envelopes and retained historical bytes are added.
 The earlier 512 KiB budget cannot contain that frontier. All three terminal
 operations per pool remain prepaid; no debt, signature, byte or journal check is
 skipped. A report reserves its complete safety projection and framing as well as
-the 4 MiB dependency union; the conservative bound is 6,006,482 bytes, below 6 MiB.
-Limits come from the already admitted descriptor, never an uploaded record's
-claimed context. Earlier profile identities, wire bytes and signature preimages
-are unchanged. Original event histories reopen without migration; derived journal
-credit is checked against the existing configured ceiling before signing.
+the 4 MiB dependency union. The eighteen-transition independent-field projection
+bound is 2,371,128 bytes; the complete report bound is 6,567,122 bytes, below
+6.5 MiB. Earlier profile identities, wire bytes and signature preimages are
+unchanged. S06v2 replaces the experimental S06 descriptor, authorization and
+history-profile identity together. Old S06v1 descriptors, permits and exact roots
+refuse; retained runs and signing histories are preserved without migration or
+rebinding. A new genesis supplied against a retained store refuses before journal
+recovery can repair even an incomplete tail.
 
 Before optional work, the writer reserves all remaining transfer/completion work,
 journal/artifact duplication and guard framing. Funded entries reserve realization,
@@ -123,9 +136,12 @@ those alternatives. Native note, candidate, byte and journal promises remain
 bounded; the CORE finite block-horizon estimator is not a native consensus gate.
 The journal reservation also covers native progress through the existing 4096-block domain using the canonical staking encoded-state
 bound, registry bound and native-input envelope. Durable completion and native
-progress consume this replay-derived credit. Reopen checks remaining credit.
-The test's explicit journal ceiling allocates no disk space and does not increase
-the existing global resource limit.
+progress consume this replay-derived credit. S06v2 also reserves candidate,
+certificate and checked-batch duplication for three phase continuations per
+candidate per remaining authority, including the current authority. The original
+four-slot certificate bound remains reserved after removal. Creation, optional
+admission and reopen check actual journal bytes plus remaining credit against
+the unchanged 64 GiB ceiling. The ceiling allocates no disk space.
 
 `CEC-STORE-DPOS-P4-2` is the current guarded store format. Earlier descriptor/store
 contracts cannot select or convert into it. Earlier artifacts and histories stay

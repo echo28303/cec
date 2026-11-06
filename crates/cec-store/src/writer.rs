@@ -770,7 +770,7 @@ impl State {
         let initial_roster = genesis.cec_roster_at(1)?;
         let mut local = LocalState::new(genesis.context(), genesis.tree_size(), &initial_roster)?;
         if genesis.descriptor().financial_handover_enabled() {
-            local.enable_handover()?;
+            local.enable_handover_with_capacity(financial_handover::handover_capacity(&genesis))?;
         }
         let financial = FinancialState::new(&genesis)?;
         Ok(Self {

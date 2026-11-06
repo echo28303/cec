@@ -18,8 +18,15 @@ impl LocalState {
     /// Selected once from the authenticated P4 core-only descriptor, before
     /// any local financial intent. Earlier admitted profiles retain their limits.
     pub fn enable_handover(&mut self) -> Result<()> {
-        if self.handover_enabled {
-            return Ok(());
+        self.enable_handover_with_capacity(Capacity::Legacy)
+    }
+    pub fn enable_handover_with_capacity(&mut self, selected: Capacity) -> Result<()> {
+        if let Some(current) = self.handover_capacity {
+            return if current == selected {
+                Ok(())
+            } else {
+                Err(Error::InvalidState)
+            };
         }
         if !self.signing_authorities.is_empty()
             || self.handover.is_some()
@@ -36,14 +43,23 @@ impl LocalState {
         {
             return Err(Error::InvalidRoster);
         }
-        self.handover_enabled = true;
+        self.handover_capacity = Some(selected);
+        Ok(())
+    }
+    pub fn handover_capacity(&self) -> Option<Capacity> {
+        self.handover_capacity
+    }
+    fn require_handover_capacity(&self, selected: Capacity) -> Result<()> {
+        if self.handover_capacity != Some(selected) {
+            return Err(Error::InvalidState);
+        }
         Ok(())
     }
     pub fn financial_authority_tag(&self) -> Option<AuthorityTag> {
         self.financial_authority
     }
     pub fn financial_ready(&self) -> bool {
-        !self.handover_enabled
+        self.handover_capacity.is_none()
             || (self.financial_authority == self.authority
                 && self.handover.as_ref().is_none_or(|h| h.released.is_some()))
     }
@@ -57,18 +73,23 @@ impl LocalState {
         // liquid CEC inputs/change; the former zero-funded shape filter would
         // reject that genuine union. PaymentFacts::check still owns the single
         // three-input/seven-output bound for every operation.
-        if prepaid_completion && !self.handover_enabled {
+        if prepaid_completion && self.handover_capacity.is_none() {
             return Err(Error::InvalidState);
         }
         if !self.financial_ready() {
             return Err(Error::RecoveryGuarded);
         }
-        if self.handover_enabled {
+        if self.handover_capacity.is_some() {
             let carried = self.learned.facts.iter().any(|old| old == payment);
             if !carried
                 && !self.handover_originated.contains(&payment.tx)
                 && (self.handover_originated.len() >= handover::MAX_LOCAL_PAYMENTS
-                    || (!prepaid_completion && self.handover_count >= handover::MAX_TRANSITIONS))
+                    || (!prepaid_completion
+                        && self.handover_count
+                            >= self
+                                .handover_capacity
+                                .ok_or(Error::InvalidState)?
+                                .max_transitions()))
             {
                 return Err(Error::CapacityExhausted);
             }
@@ -94,7 +115,7 @@ impl LocalState {
         local_remaining: usize,
         global_remaining: usize,
     ) -> Result<()> {
-        if !self.handover_enabled {
+        if self.handover_capacity.is_none() {
             return Err(Error::InvalidState);
         }
         let local = self
@@ -114,7 +135,8 @@ impl LocalState {
         Ok(())
     }
     pub(super) fn record_handover_origin(&mut self, payment: &PaymentFacts) {
-        if self.handover_enabled && !self.learned.facts.iter().any(|old| old == payment) {
+        if self.handover_capacity.is_some() && !self.learned.facts.iter().any(|old| old == payment)
+        {
             self.handover_originated.insert(payment.tx);
         }
     }
@@ -254,11 +276,11 @@ impl LocalState {
             obligated_leaves: self.obligated_leaves,
             halted: self.halted || self.learned.halted,
         };
-        value.check()?;
+        value.check_with_capacity(self.handover_capacity.unwrap_or(Capacity::Legacy))?;
         Ok(value)
     }
     fn check_transition(&self, t: &Transition) -> Result<()> {
-        if !self.handover_enabled
+        if self.handover_capacity.is_none()
             || t.context != self.context
             || self.authority_snapshots.get(&t.old.tag) != Some(&t.old)
             || self.authority_snapshots.get(&t.target.tag) != Some(&t.target)
@@ -284,8 +306,9 @@ impl LocalState {
         t: &Transition,
         signer: u32,
         cut: u64,
-        _capacity: Capacity,
+        capacity: Capacity,
     ) -> Result<SafetyProjection> {
+        self.require_handover_capacity(capacity)?;
         self.check_transition(t)?;
         if let Some(h) = &self.handover {
             if h.transition == *t && h.signer == signer && h.cut == cut {
@@ -299,7 +322,11 @@ impl LocalState {
             || t.target.tag.effective_height <= t.old.tag.effective_height
             || !t.old.contains_signer(signer)
             || cut == 0
-            || self.handover_count >= handover::MAX_TRANSITIONS
+            || self.handover_count
+                >= self
+                    .handover_capacity
+                    .ok_or(Error::InvalidState)?
+                    .max_transitions()
         {
             return Err(Error::InvalidState);
         }
@@ -323,6 +350,7 @@ impl LocalState {
         own_signer: u32,
         capacity: Capacity,
     ) -> Result<()> {
+        self.require_handover_capacity(capacity)?;
         manifest.verify_bound_with_capacity(capacity)?;
         let t = manifest.transition()?;
         self.check_transition(t)?;
@@ -346,7 +374,13 @@ impl LocalState {
                 Err(Error::InvalidState)
             };
         }
-        let merged = SafetyProjection::merge([self.learned.clone(), manifest.projection()?])?;
+        let merged = SafetyProjection::merge_with_capacity(
+            [
+                self.learned.clone(),
+                manifest.projection_with_capacity(capacity)?,
+            ],
+            capacity,
+        )?;
         for i in &merged.intents {
             if !self.authority_history.contains(&i.authority) {
                 return Err(Error::InvalidRoster);
@@ -383,6 +417,7 @@ impl LocalState {
         completion: &Completion,
         capacity: Capacity,
     ) -> Result<()> {
+        self.require_handover_capacity(capacity)?;
         completion.verify_bound_with_capacity(capacity)?;
         self.check_transition(completion.manifest.transition()?)?;
         let root = completion.manifest.root_with_capacity(capacity)?;
@@ -608,6 +643,41 @@ mod completion_capacity_tests {
             .verify(&context, roster)
             .unwrap()
     }
+    #[test]
+    fn selected_s06_is_immutable_and_fresh_admission_uses_eighteen() {
+        let (legacy, context, _keys, roster) = fixture();
+        let mut selected = LocalState::new(context, 0, &roster).unwrap();
+        selected
+            .enable_handover_with_capacity(Capacity::DposS06Local)
+            .unwrap();
+        selected
+            .enable_handover_with_capacity(Capacity::DposS06Local)
+            .unwrap();
+        assert_eq!(selected.handover_capacity(), Some(Capacity::DposS06Local));
+        assert_eq!(selected.enable_handover(), Err(Error::InvalidState));
+        let mut wrong = legacy;
+        assert_eq!(
+            wrong.enable_handover_with_capacity(Capacity::DposS06Local),
+            Err(Error::InvalidState)
+        );
+        let mut late = LocalState::new(context, 0, &roster).unwrap();
+        late.reserve(&facts(900)).unwrap();
+        assert_eq!(
+            late.enable_handover_with_capacity(Capacity::DposS06Local),
+            Err(Error::InvalidState)
+        );
+        selected.handover_count = handover::MAX_TRANSITIONS;
+        assert_eq!(selected.reserve(&facts(901)), Ok(Outcome::NewIntent));
+        selected.handover_count = Capacity::DposS06Local.max_transitions();
+        assert_eq!(selected.reserve(&facts(902)), Err(Error::CapacityExhausted));
+        assert_eq!(selected.reserve(&facts(901)), Ok(Outcome::ExistingIntent));
+        // Prepaid completion rules and their existing refusal tests are unchanged.
+        assert_eq!(
+            selected.reserve_completion(&facts(903)),
+            Ok(Outcome::NewIntent)
+        );
+    }
+
     #[test]
     fn s06_p3_prepaid_claim_nullifier_keeps_certificate_exclusion_and_leaf_budget() {
         let (mut state, context, keys, roster) = fixture();

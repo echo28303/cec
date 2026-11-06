@@ -424,7 +424,9 @@ fn catalog_until(
         .map_err(|_| Error::Denied)?;
         Ok((head, verifier))
     })?;
-    let current = e.read().grant().capacity == w::Capacity::S28LocalV1 && l::is_s28_path(endpoint);
+    let capacity = e.read().grant().capacity;
+    let current = matches!(capacity, w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1)
+        && l::is_s28_path(endpoint);
     let mut offset = 0;
     while offset < head.count() {
         l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
@@ -449,7 +451,7 @@ fn catalog_until(
                 }
                 let response = l::exchange(
                     endpoint,
-                    &c::page_batch_request(&requests)?,
+                    &c::page_batch_request(capacity, &requests)?,
                     c::PAGE_BATCH_MAX_RESPONSE,
                 )?;
                 for (body, query) in c::page_batch_bodies(&response, &queries)?

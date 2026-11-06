@@ -172,12 +172,12 @@ the current accountant. A public caller flag does not authorize capture or money
 
 The exact S06 native profile keeps these twelve local and forty-eight global
 terminal envelopes and adds every accepted entry, move and exit dependency.
-Its reviewed mixed-state budget is 1 MiB per signer and 4 MiB globally, with
-6 MiB reports and corresponding manifest, completion and journal reservations.
-Earlier profiles retain the 512 KiB/2 MiB dependency and 4 MiB report limits.
-This capacity selection changes no money, fee, maturity, candidate-count or
-handover-count rule and never turns financial readiness into a native consensus
-gate. See [financial capacity](dpos-financial-handover.md#finite-capacity-and-versions).
+Its S06v2 mixed-state budget is 1 MiB per signer and 4 MiB globally, with
+6.5 MiB reports and corresponding manifest, completion and journal reservations.
+The replacement S06v2 identity selects eighteen handovers; earlier profiles keep
+eight and retain their 512 KiB/2 MiB dependency and 4 MiB report limits. Money,
+fees, maturity and candidate counts remain unchanged. Financial readiness remains
+separate from native consensus progress. See [financial capacity](dpos-financial-handover.md#finite-capacity-and-versions).
 
 
 ## P9 original-owner native join

@@ -453,7 +453,7 @@ def require_generated_profile(run: Path, identity: dict) -> dict:
             and app_state.get("schema_version") == "cec-engine-app-state-nam-v1"
             and app_state.get("network_descriptor_hex") == profile_file(run / "network-descriptor.json").hex()
             and app_state.get("nam_genesis_hex") == profile_file(run / "nam-genesis.bin").hex()
-            and descriptor.get("schema_version") == ("cec-network-dpos-s06-local-v1" if s06 else "cec-network-nam-s12-local-v1" if s12 else "cec-network-nam-s10-local-v1" if s10 else "cec-network-dpos-s05-p11-local-v1" if p11 else "cec-network-dpos-s05-p10-local-v1" if p10 else "cec-network-dpos-s05-p9-local-v1" if p9 else "cec-network-dpos-s05-p7-local-v1" if p7 else "cec-network-dpos-s05-p6-local-v1" if p6 else "cec-network-dpos-s05-p5-local-v1" if p5 else "cec-network-dpos-s05-p3-local-v1" if p3 else "cec-network-dpos-i5-local-v1" if dpos else "cec-network-nam-v1")
+            and descriptor.get("schema_version") == ("cec-network-dpos-s06-local-v2" if s06 else "cec-network-nam-s12-local-v1" if s12 else "cec-network-nam-s10-local-v1" if s10 else "cec-network-dpos-s05-p11-local-v1" if p11 else "cec-network-dpos-s05-p10-local-v1" if p10 else "cec-network-dpos-s05-p9-local-v1" if p9 else "cec-network-dpos-s05-p7-local-v1" if p7 else "cec-network-dpos-s05-p6-local-v1" if p6 else "cec-network-dpos-s05-p5-local-v1" if p5 else "cec-network-dpos-s05-p3-local-v1" if p3 else "cec-network-dpos-i5-local-v1" if dpos else "cec-network-nam-v1")
             and (not dpos or descriptor.get("staking") == plan["dpos_i5"]
                  and plan["dpos_i5"].get("local_profile_hex") == identity["dpos_i5_local_profile_hex"]
                  and generated.get("dpos_i5") is True)
@@ -2936,7 +2936,7 @@ def nam_s12_run_path(path):
 
 def dpos_s06_run_path(path):
     base = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1")
-    return Path(path) in (base / "preflight-04/native", base / "run-03/native")
+    return Path(path) in (base / "preflight-05/native", base / "run-04/native")
 
 
 def _current_local_topology(plan):
@@ -3046,7 +3046,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
                 "engine_config_sha256_hex": digest(configuration),
             })
         authorization = {
-            "schema_version": "cec-dpos-s06-local-network-authorization-v1" if dpos_s06 else "cec-nam-s12-local-network-authorization-v1" if nam_s12 else "cec-nam-s10-local-network-authorization-v1" if nam_s10 else "cec-dpos-s05-p11-local-network-authorization-v1" if dpos_p11 else "cec-dpos-s05-p10-local-network-authorization-v1" if dpos_p10 else "cec-dpos-s05-p9-local-network-authorization-v1" if dpos_p9 else "cec-dpos-s05-p7-local-network-authorization-v1" if dpos_p7 else "cec-dpos-s05-p6-local-network-authorization-v1" if dpos_p6 else "cec-dpos-s05-p5-local-network-authorization-v1" if dpos_p5 else "cec-dpos-s05-p3-local-network-authorization-v1" if dpos_p3 else "cec-dpos-i5-local-network-authorization-v1" if dpos_i5 else "cec-nam-local-network-authorization-v1", "run_id": run_id,
+            "schema_version": "cec-dpos-s06-local-network-authorization-v2" if dpos_s06 else "cec-nam-s12-local-network-authorization-v1" if nam_s12 else "cec-nam-s10-local-network-authorization-v1" if nam_s10 else "cec-dpos-s05-p11-local-network-authorization-v1" if dpos_p11 else "cec-dpos-s05-p10-local-network-authorization-v1" if dpos_p10 else "cec-dpos-s05-p9-local-network-authorization-v1" if dpos_p9 else "cec-dpos-s05-p7-local-network-authorization-v1" if dpos_p7 else "cec-dpos-s05-p6-local-network-authorization-v1" if dpos_p6 else "cec-dpos-s05-p5-local-network-authorization-v1" if dpos_p5 else "cec-dpos-s05-p3-local-network-authorization-v1" if dpos_p3 else "cec-dpos-i5-local-network-authorization-v1" if dpos_i5 else "cec-nam-local-network-authorization-v1", "run_id": run_id,
             "network_id_hex": generated["network_id_hex"], "config_hash_hex": generated["config_hash_hex"],
             "genesis_hash_hex": generated["genesis_hash_hex"], "engine_genesis_sha256_hex": genesis_hash,
             "proof_profile_id_hex": generated["profile_id_hex"],

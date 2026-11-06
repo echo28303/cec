@@ -1055,7 +1055,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
     if let Some(config) = &plan.dpos_s06 {
-        descriptor_value["schema_version"] = json!("cec-network-dpos-s06-local-v1");
+        descriptor_value["schema_version"] = json!("cec-network-dpos-s06-local-v2");
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
     if let Some(config) = &plan.nam_s12 {

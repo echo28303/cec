@@ -701,7 +701,7 @@ fn check_admitted_history(
         raw.get("schema_version").and_then(Value::as_str),
         Some(
             "cec-network-dpos-i5-local-v1"
-                | "cec-network-dpos-s06-local-v1"
+                | "cec-network-dpos-s06-local-v2"
                 | "cec-network-dpos-s05-p7-local-v1"
                 | "cec-network-dpos-s05-p9-local-v1"
                 | "cec-network-dpos-s05-p10-local-v1"
@@ -979,7 +979,7 @@ impl DposOwnerContext<'_> {
         let root = if matches!(
             raw["schema_version"].as_str(),
             Some(
-                "cec-network-dpos-s06-local-v1"
+                "cec-network-dpos-s06-local-v2"
                     | "cec-network-dpos-s05-p7-local-v1"
                     | "cec-network-dpos-s05-p9-local-v1"
                     | "cec-network-dpos-s05-p10-local-v1"
@@ -990,7 +990,7 @@ impl DposOwnerContext<'_> {
             let permit = descriptor
                 .local_pndr_authorization()
                 .ok_or(WalletError::Network)?;
-            let s06 = raw["schema_version"] == "cec-network-dpos-s06-local-v1";
+            let s06 = raw["schema_version"] == "cec-network-dpos-s06-local-v2";
             let p10 = raw["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
             let p11 = raw["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
             let s10 = raw["schema_version"] == "cec-network-nam-s10-local-v1";

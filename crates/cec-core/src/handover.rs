@@ -23,10 +23,32 @@ pub enum Capacity {
     DposS06Local,
 }
 impl Capacity {
+    pub const fn max_transitions(self) -> u8 {
+        match self {
+            Self::Legacy => MAX_TRANSITIONS,
+            Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_TRANSITIONS,
+        }
+    }
+    pub const fn max_intents(self) -> usize {
+        match self {
+            Self::Legacy => MAX_INTENTS,
+            Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_INTENTS,
+        }
+    }
+    pub const fn max_projection_bytes(self) -> usize {
+        match self {
+            Self::Legacy => MAX_REPORT_BYTES,
+            Self::DposS06Local => {
+                crate::pndr_s28_capacity::handover_limits::S06_MAX_PROJECTION_BYTES
+            }
+        }
+    }
     pub const fn local_dependency_bytes(self) -> usize {
         match self {
             Self::Legacy => 512 * 1024,
-            Self::DposS06Local => 1024 * 1024,
+            Self::DposS06Local => {
+                crate::pndr_s28_capacity::handover_limits::S06_LOCAL_DEPENDENCY_BYTES
+            }
         }
     }
     pub const fn global_dependency_bytes(self) -> usize {
@@ -35,19 +57,21 @@ impl Capacity {
     pub const fn max_report_bytes(self) -> usize {
         match self {
             Self::Legacy => MAX_REPORT_BYTES,
-            Self::DposS06Local => 6 * 1024 * 1024,
+            Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_REPORT_BYTES,
         }
     }
     pub const fn max_manifest_bytes(self) -> usize {
         match self {
             Self::Legacy => MAX_MANIFEST_BYTES,
-            Self::DposS06Local => SIGNERS * self.max_report_bytes() + 4096,
+            Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_MANIFEST_BYTES,
         }
     }
     pub const fn max_completion_bytes(self) -> usize {
         match self {
             Self::Legacy => MAX_COMPLETION_BYTES,
-            Self::DposS06Local => self.max_manifest_bytes() + 4096,
+            Self::DposS06Local => {
+                crate::pndr_s28_capacity::handover_limits::S06_MAX_COMPLETION_BYTES
+            }
         }
     }
 }
@@ -336,9 +360,12 @@ impl SafetyProjection {
         v.into_iter().collect()
     }
     pub fn check(&self) -> Result<()> {
+        self.check_with_capacity(Capacity::Legacy)
+    }
+    pub fn check_with_capacity(&self, capacity: Capacity) -> Result<()> {
         if self.facts.len() > MAX_PAYMENTS
             || self.restrictions.len() > MAX_RESTRICTIONS
-            || self.intents.len() > MAX_INTENTS
+            || self.intents.len() > capacity.max_intents()
             || self.conditional.len() > MAX_PAYMENTS
         {
             return Err(Error::CapacityExhausted);
@@ -401,7 +428,10 @@ impl SafetyProjection {
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.check()?;
+        self.encode_with_capacity(Capacity::Legacy)
+    }
+    pub fn encode_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
+        self.check_with_capacity(capacity)?;
         let mut out = b"CEC-HANDOVER-SAFETY-v3\0".to_vec();
         out.extend(self.reserve_count.to_le_bytes());
         out.extend(self.obligated_leaves.to_le_bytes());
@@ -444,13 +474,16 @@ impl SafetyProjection {
         for binding in &self.conditional {
             out.extend(binding.encode()?);
         }
-        if out.len() > MAX_REPORT_BYTES {
+        if out.len() > capacity.max_projection_bytes() {
             return Err(Error::CapacityExhausted);
         }
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(raw, MAX_REPORT_BYTES)?;
+        Self::decode_with_capacity(raw, Capacity::Legacy)
+    }
+    pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        let mut r = Reader::new(raw, capacity.max_projection_bytes())?;
         if r.take(b"CEC-HANDOVER-SAFETY-v3\0".len())? != b"CEC-HANDOVER-SAFETY-v3\0" {
             return Err(Error::Malformed);
         }
@@ -499,7 +532,7 @@ impl SafetyProjection {
             });
         }
         let mut intents = vec![];
-        for _ in 0..count(&mut r, MAX_INTENTS)? {
+        for _ in 0..count(&mut r, capacity.max_intents())? {
             intents.push(IntentRecord {
                 phase: r.u8()?.try_into()?,
                 tx: r.fixed()?,
@@ -522,17 +555,20 @@ impl SafetyProjection {
             obligated_leaves,
             halted,
         };
-        v.check()?;
+        v.check_with_capacity(capacity)?;
         Ok(v)
     }
-    pub(crate) fn merge(parts: impl IntoIterator<Item = Self>) -> Result<Self> {
+    pub(crate) fn merge_with_capacity(
+        parts: impl IntoIterator<Item = Self>,
+        capacity: Capacity,
+    ) -> Result<Self> {
         let mut result = Self::default();
         let mut facts = BTreeMap::new();
         let mut restrictions = BTreeSet::new();
         let mut intents = BTreeSet::new();
         let mut conditional = BTreeSet::new();
         for p in parts {
-            p.check()?;
+            p.check_with_capacity(capacity)?;
             for f in p.facts {
                 if facts.insert(f.tx, f.clone()).is_some_and(|old| old != f) {
                     return Err(Error::InvalidState);
@@ -558,7 +594,7 @@ impl SafetyProjection {
                     .insert(binding.contribution, statement)
                     .is_some_and(|old| old != statement);
         }
-        result.check()?;
+        result.check_with_capacity(capacity)?;
         Ok(result)
     }
 }
@@ -586,7 +622,7 @@ impl Report {
         put_bytes(&mut out, &self.transition.encode()?)?;
         out.extend(self.signer.to_le_bytes());
         out.extend(self.cut.to_le_bytes());
-        put_bytes(&mut out, &self.projection.encode()?)?;
+        put_bytes(&mut out, &self.projection.encode_with_capacity(capacity)?)?;
         out.extend((self.dependencies.len() as u32).to_le_bytes());
         for d in &self.dependencies {
             if d.len() > MAX_DEPENDENCY_BYTES {
@@ -622,7 +658,10 @@ impl Report {
         let transition = Transition::decode(r.bytes(1024)?)?;
         let signer = r.u32()?;
         let cut = r.u64()?;
-        let projection = SafetyProjection::decode(r.bytes(MAX_REPORT_BYTES)?)?;
+        let projection = SafetyProjection::decode_with_capacity(
+            r.bytes(capacity.max_projection_bytes())?,
+            capacity,
+        )?;
         let mut dependencies = vec![];
         for _ in 0..count(&mut r, MAX_PAYMENTS)? {
             dependencies.push(r.bytes(MAX_DEPENDENCY_BYTES)?.to_vec())
@@ -700,7 +739,13 @@ impl Manifest {
             .ok_or(Error::InvalidState)
     }
     pub fn projection(&self) -> Result<SafetyProjection> {
-        SafetyProjection::merge(self.reports.iter().map(|r| r.projection.clone()))
+        self.projection_with_capacity(Capacity::Legacy)
+    }
+    pub fn projection_with_capacity(&self, capacity: Capacity) -> Result<SafetyProjection> {
+        SafetyProjection::merge_with_capacity(
+            self.reports.iter().map(|r| r.projection.clone()),
+            capacity,
+        )
     }
     pub fn verify(&self, old: &Roster, target: &Roster) -> Result<()> {
         self.transition()?.verify(old, target)?;
@@ -729,7 +774,7 @@ impl Manifest {
             }
             r.verify_bound_with_capacity(capacity)?;
         }
-        self.projection()?;
+        self.projection_with_capacity(capacity)?;
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -1002,7 +1047,7 @@ mod capacity_tests {
         // Six individually bounded dependencies fill the aggregate envelope.
         // These are signed protocol DATA; monetary dependency verification is
         // independently owned by the durable writer's existing trust boundary.
-        let count = 6;
+        let count = capacity.max_report_bytes().div_ceil(MAX_DEPENDENCY_BYTES);
         let base = report.encode_with_capacity(capacity).unwrap().len();
         let mut remaining = capacity
             .max_report_bytes()
@@ -1027,7 +1072,7 @@ mod capacity_tests {
         assert_eq!(legacy.max_completion_bytes(), MAX_COMPLETION_BYTES);
         assert_eq!(selected.local_dependency_bytes(), 1024 * 1024);
         assert_eq!(selected.global_dependency_bytes(), 4 * 1024 * 1024);
-        assert_eq!(selected.max_report_bytes(), 6 * 1024 * 1024);
+        assert_eq!(selected.max_report_bytes(), 13 * 1024 * 1024 / 2);
         assert_eq!(
             selected.max_manifest_bytes(),
             SIGNERS * selected.max_report_bytes() + 4096
@@ -1095,7 +1140,7 @@ mod capacity_tests {
         let mut reports = vec![];
         for (signer, key) in keys.iter().enumerate() {
             let mut state = LocalState::new(context, 0, &old).unwrap();
-            state.enable_handover().unwrap();
+            state.enable_handover_with_capacity(capacity).unwrap();
             state
                 .reserve(&PaymentFacts {
                     tx: [20 + signer as u8; 32],
@@ -1126,7 +1171,14 @@ mod capacity_tests {
             states.push(state);
         }
         let manifest = Manifest::new_with_capacity(reports, &old, &target, capacity).unwrap();
-        assert_eq!(manifest.projection().unwrap().facts.len(), SIGNERS);
+        assert_eq!(
+            manifest
+                .projection_with_capacity(capacity)
+                .unwrap()
+                .facts
+                .len(),
+            SIGNERS
+        );
         let raw = manifest.encode_with_capacity(capacity).unwrap();
         assert!(raw.len() <= capacity.max_manifest_bytes());
         assert!(raw.len() > MAX_MANIFEST_BYTES);
@@ -1164,6 +1216,57 @@ mod capacity_tests {
                 .unwrap();
             assert!(state.financial_ready());
         }
+    }
+
+    #[test]
+    fn selected_intent_projection_roundtrips_and_one_over_refuses() {
+        let capacity = Capacity::DposS06Local;
+        assert_eq!(Capacity::Legacy.max_transitions(), 8);
+        assert_eq!(capacity.max_transitions(), 18);
+        assert_eq!(capacity.max_intents(), 14592);
+        assert_eq!(capacity.max_projection_bytes(), 4 * 1024 * 1024);
+        assert_eq!(
+            crate::pndr_s28_capacity::DposS06Local::MAX_HANDOVER_ENCODED_PROJECTION_BYTES,
+            2371128
+        );
+        let mut projection = SafetyProjection::default();
+        projection.facts.push(PaymentFacts {
+            tx: [9; 32],
+            nullifiers: vec![],
+            authority: Some(AuthorityClaim::Entitlement { identity: [10; 32] }),
+            output_count: 0,
+        });
+        for height in 1..=capacity.max_intents() as u64 {
+            projection.intents.push(IntentRecord {
+                phase: Phase::Reserve,
+                tx: [9; 32],
+                authority: AuthorityTag {
+                    effective_height: height,
+                    identity: [11; 32],
+                },
+            });
+        }
+        let raw = projection.encode_with_capacity(capacity).unwrap();
+        assert!(raw.len() <= capacity.max_projection_bytes());
+        assert_eq!(
+            SafetyProjection::decode_with_capacity(&raw, capacity).unwrap(),
+            projection
+        );
+        assert!(projection.encode().is_err());
+        assert!(SafetyProjection::decode(&raw).is_err());
+        projection.intents.push(IntentRecord {
+            phase: Phase::Reserve,
+            tx: [9; 32],
+            authority: AuthorityTag {
+                effective_height: capacity.max_intents() as u64 + 1,
+                identity: [11; 32],
+            },
+        });
+        assert!(projection.check_with_capacity(capacity).is_err());
+        assert!(projection.encode_with_capacity(capacity).is_err());
+        let mut oversized = raw;
+        oversized.resize(capacity.max_projection_bytes() + 1, 0);
+        assert!(SafetyProjection::decode_with_capacity(&oversized, capacity).is_err());
     }
 
     #[test]

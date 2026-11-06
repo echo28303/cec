@@ -833,7 +833,7 @@ fn genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets
     // no native network startup or existing profile permission is widened.
     let mut f = fixture(&public);
     let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
-    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v1");
+    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v2");
     descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
         cec_core::pndr_s28_capacity::DposS06Local::identity()
     ));
@@ -1386,8 +1386,8 @@ fn genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets
 }
 
 #[test]
-#[ignore = "genuine claim proofs, eight authenticated handovers and original guarded-store replay"]
-fn genuine_prepaid_public_completion_after_eighth_handover_keeps_optional_closed() {
+#[ignore = "genuine claim proofs, reachable S06 handovers and original guarded-store replay"]
+fn genuine_prepaid_public_completion_after_reachable_s06_handovers_keeps_ordinary_open() {
     use cec_core::handover::Capacity;
     use cec_nam::dpos::{Action, Artifacts as ClaimArtifacts, Witness};
     let directory = Directory::new();
@@ -1402,7 +1402,7 @@ fn genuine_prepaid_public_completion_after_eighth_handover_keeps_optional_closed
         .unwrap();
     let mut f = fixture(&public);
     let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
-    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v1");
+    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v2");
     descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
         cec_core::pndr_s28_capacity::DposS06Local::identity()
     ));
@@ -1514,8 +1514,15 @@ fn genuine_prepaid_public_completion_after_eighth_handover_keeps_optional_closed
     let bytes = claim_bytes(&request);
     advance(&writers, &[certify(&writers, &bytes)]);
     let capacity = Capacity::DposS06Local;
-    for transition_number in 1..=cec_core::handover::MAX_TRANSITIONS {
-        let boundary = u64::from(transition_number) * cec_ledger::staking::EPOCH + 1;
+    // A regular epoch cut 18 would require H4321, beyond the unchanged 4096
+    // native horizon. Exercise every reachable cut and leave a completion block.
+    // Core's signed-context tests separately cover selected 18 and refusal 19.
+    let reachable_transitions =
+        (cec_ledger::staking::MAX_BLOCKS as u64 - 2) / cec_ledger::staking::EPOCH;
+    assert_eq!(reachable_transitions, 17);
+    assert!(reachable_transitions < u64::from(capacity.max_transitions()));
+    for transition_number in 1..=reachable_transitions {
+        let boundary = transition_number * cec_ledger::staking::EPOCH + 1;
         while writers[0].snapshot().unwrap().height() < boundary {
             advance(&writers, &[]);
         }
@@ -1545,7 +1552,7 @@ fn genuine_prepaid_public_completion_after_eighth_handover_keeps_optional_closed
         authority = target;
     }
     let ledger = writers[0].snapshot().unwrap();
-    assert_eq!(ledger.height(), 1921);
+    assert_eq!(ledger.height(), reachable_transitions * cec_ledger::staking::EPOCH + 1);
     let staking = ledger.staking().unwrap();
     let fees_before = staking.funded_fee_atoms();
     let paid_before = staking
@@ -1577,7 +1584,8 @@ fn genuine_prepaid_public_completion_after_eighth_handover_keeps_optional_closed
         .unwrap()
         .identity()
         .unwrap();
-    // Genuine, currently valid new Transfer and new claim remain optional.
+    // A genuine ordinary Transfer needs no future staking epoch. The selected
+    // 18-cut envelope is not exhausted at the final reachable cut 17.
     let position = source(&f, 88);
     let ordinary = f
         .prover
@@ -1593,13 +1601,10 @@ fn genuine_prepaid_public_completion_after_eighth_handover_keeps_optional_closed
             1,
         )
         .unwrap();
-    let new_claim = claim_bytes(&adoption_for(&ledger, &entitlements[1]));
     let mut forged = Candidate::decode(&completion_bytes).unwrap();
     forged.proof[0] ^= 1;
     let forged = forged.encode().unwrap();
     let before = writers[0].status().unwrap();
-    assert!(writers[0].reserve(&ordinary).is_err());
-    assert!(writers[0].reserve(&new_claim).is_err());
     assert!(writers[0].reserve(&forged).is_err());
     assert_eq!(
         writers[0].status().unwrap().durable_sequence,
@@ -1609,6 +1614,8 @@ fn genuine_prepaid_public_completion_after_eighth_handover_keeps_optional_closed
         writers[0].status().unwrap().reserve_count,
         before.reserve_count
     );
+    let ordinary_vote = vote(writers[0].reserve(&ordinary).unwrap());
+    assert_eq!(ordinary_vote.tx, Candidate::decode(&ordinary).unwrap().identity().unwrap());
     let reserves = writers[..3]
         .iter()
         .map(|w| vote(w.reserve(&completion_bytes).unwrap()))

@@ -951,14 +951,20 @@ pub fn page_body(head: &Head, offset: u64, limit: u8) -> Vec<u8> {
     v.push(limit);
     v
 }
-/// Current-S28 transport only. Version 1 remains the distinct GET-only batch.
+/// Current-local S28/DPoS transport only. Version 1 remains the distinct GET-only batch.
 /// Each enclosed frame is an unchanged S11 PAGE request or response; neither
 /// this envelope nor a successful batch confers authority on a later request.
 pub const PAGE_BATCH_MAX_COUNT: usize = super::super::protocol::GET_BATCH_MAX_COUNT;
 pub(crate) const PAGE_BATCH_FIXED: usize = 9 + 32 + 2;
 pub const PAGE_BATCH_MAX_RESPONSE: usize = 16 + PAGE_BATCH_MAX_COUNT * (4 + MAX_RESPONSE11);
-pub fn page_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<Vec<u8>>> {
-    if requests.is_empty() || requests.len() > PAGE_BATCH_MAX_COUNT {
+pub fn page_batch_request(
+    capacity: Capacity,
+    requests: &[Zeroizing<Vec<u8>>],
+) -> Result<Zeroizing<Vec<u8>>> {
+    if !matches!(capacity, Capacity::S28LocalV1 | Capacity::DposI5LocalV1)
+        || requests.is_empty()
+        || requests.len() > PAGE_BATCH_MAX_COUNT
+    {
         return Err(Error::Invalid);
     }
     let mut queries = BTreeSet::new();
@@ -978,7 +984,7 @@ pub fn page_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<V
     let mut out = Zeroizing::new(Vec::with_capacity(4 + length));
     out.extend((length as u32).to_be_bytes());
     out.extend(b"PNDRS28Q\x02");
-    out.extend(Capacity::S28LocalV1.identity());
+    out.extend(capacity.identity());
     out.extend((requests.len() as u16).to_be_bytes());
     for raw in requests {
         out.extend_from_slice(raw);
@@ -988,16 +994,19 @@ pub fn page_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<V
 pub(crate) fn parse_page_batch_header(
     declared: usize,
     raw: &[u8; PAGE_BATCH_FIXED],
-) -> Result<usize> {
+) -> Result<(Capacity, usize)> {
+    let capacity = [Capacity::S28LocalV1, Capacity::DposI5LocalV1]
+        .into_iter()
+        .find(|capacity| raw[9..41] == capacity.identity())
+        .ok_or(Error::Invalid)?;
     let count = u16::from_be_bytes(raw[41..43].try_into().unwrap()) as usize;
     if &raw[..9] != b"PNDRS28Q\x02"
-        || raw[9..41] != Capacity::S28LocalV1.identity()
         || !(1..=PAGE_BATCH_MAX_COUNT).contains(&count)
         || PAGE_BATCH_FIXED + count * (4 + MAX_REQUEST11) != declared
     {
         return Err(Error::Invalid);
     }
-    Ok(count)
+    Ok((capacity, count))
 }
 pub(crate) fn page_batch_response(
     queries: &[Id],
@@ -1114,9 +1123,6 @@ mod batch_tests {
         }
     }
     impl Fixture {
-        fn new(seed: u8) -> Result<(Self, Store)> {
-            Self::new_for_capacity(seed, Capacity::S28LocalV1)
-        }
         fn new_for_capacity(seed: u8, capacity: Capacity) -> Result<(Self, Store)> {
             let mut random = [0; 8];
             getrandom::fill(&mut random).map_err(|_| Error::StorageUnavailable)?;
@@ -1296,6 +1302,7 @@ mod batch_tests {
         }
         fn wire(&self, pages: &[(Header11, [u8; PAGE_REQUEST])]) -> Result<Zeroizing<Vec<u8>>> {
             page_batch_request(
+                self.enrollment.read().grant().capacity,
                 &pages
                     .iter()
                     .map(|(header, body)| request(2, &header.capability, header.query, body))
@@ -1332,204 +1339,241 @@ mod batch_tests {
     }
 
     #[test]
-    fn i5_catalogue_keeps_authenticated_single_pages_and_refuses_nam_batch() -> Result<()> {
-        let (fixture, store) = Fixture::new_for_capacity(27, Capacity::DposI5LocalV1)?;
-        let head = fixture.head(&store)?;
-        let pages = fixture.pages(&head, 8);
-        let before = store.test_oracle()?;
-        assert!(matches!(store.handle11_pages(&pages), Err(Error::Denied)));
-        let mut verifier = Verifier::begin(
-            fixture.enrollment.clone(),
-            head.bytes(),
-            [200; 32],
-            None,
-            &fixture.metrics,
-        )
-        .map_err(|_| Error::Denied)?;
-        for (header, request) in &pages {
-            let body = store.handle11(header, request)?;
-            verifier
-                .accept(&body, header.query, request[HEAD_LEN + 8], &fixture.metrics)
-                .map_err(|_| Error::Denied)?;
+    fn catalogue_batch_binds_both_capacity_identities_and_keeps_single_pages() -> Result<()> {
+        for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
+            let (fixture, store) = Fixture::new_for_capacity(27, capacity)?;
+            let head = fixture.head(&store)?;
+            let pages = fixture.pages(&head, 8);
+            let before = store.test_oracle()?;
+            let metrics = fixture.metrics.snapshot_s11();
+            let other = match capacity {
+                Capacity::S28LocalV1 => Capacity::DposI5LocalV1,
+                Capacity::DposI5LocalV1 => Capacity::S28LocalV1,
+            };
+            let wire = fixture.wire(&pages)?;
+            let mut fixed: [u8; PAGE_BATCH_FIXED] =
+                wire[4..4 + PAGE_BATCH_FIXED].try_into().unwrap();
+            assert_eq!(
+                parse_page_batch_header(wire.len() - 4, &fixed)?,
+                (capacity, 8)
+            );
+            fixed[9..41].copy_from_slice(&other.identity());
+            let (selected, count) = parse_page_batch_header(wire.len() - 4, &fixed)?;
+            assert_eq!(selected, other);
+            assert_eq!(count, 8);
+            assert!(matches!(
+                store.handle11_pages(selected, &pages),
+                Err(Error::Denied)
+            ));
+            fixed[9..41].fill(0);
+            assert!(parse_page_batch_header(wire.len() - 4, &fixed).is_err());
+            assert_eq!(
+                fixture.metrics.snapshot_s11()[metric::CAT_AUDIT],
+                metrics[metric::CAT_AUDIT]
+            );
+            assert_eq!(
+                fixture.metrics.snapshot_s11()[metric::WAL_BARRIER],
+                metrics[metric::WAL_BARRIER]
+            );
+            let mut verifier = Verifier::begin(
+                fixture.enrollment.clone(),
+                head.bytes(),
+                [200; 32],
+                None,
+                &fixture.metrics,
+            )
+            .map_err(|_| Error::Denied)?;
+            for (header, request) in &pages {
+                let body = store.handle11(header, request)?;
+                verifier
+                    .accept(&body, header.query, request[HEAD_LEN + 8], &fixture.metrics)
+                    .map_err(|_| Error::Denied)?;
+            }
+            let verified = verifier.finish().map_err(|_| Error::Denied)?;
+            assert_eq!(verified.count(), head.count());
+            assert_eq!(verified.objects().len(), 8);
+            assert_eq!(store.test_oracle()?, before);
         }
-        let verified = verifier.finish().map_err(|_| Error::Denied)?;
-        assert_eq!(verified.count(), head.count());
-        assert_eq!(verified.objects().len(), 8);
-        assert_eq!(store.test_oracle()?, before);
         Ok(())
     }
 
     #[test]
     fn catalogue_batch_equivalent_prefix_eight_audits_to_one_and_durable_accounting() -> Result<()>
     {
-        let (fixture, store) = Fixture::new(20)?;
-        let head = fixture.head(&store)?;
-        assert_eq!(head.count(), 16);
-        let pages = fixture.pages(&head, 8);
-        let before = store.test_oracle()?;
-        let metrics = fixture.metrics.snapshot_s11();
-        let singles = pages
-            .iter()
-            .map(|(header, body)| store.handle11(header, body))
-            .collect::<Result<Vec<_>>>()?;
-        let after_singles = fixture.metrics.snapshot_s11();
-        assert_eq!(
-            after_singles[metric::CAT_AUDIT] - metrics[metric::CAT_AUDIT],
-            8
-        );
-        assert_eq!(
-            after_singles[metric::WAL_BARRIER] - metrics[metric::WAL_BARRIER],
-            8
-        );
-        assert_eq!(
-            after_singles[metric::READBACK] - metrics[metric::READBACK],
-            64
-        );
-        let batched = store.handle11_pages(&pages)?;
-        let after_batch = fixture.metrics.snapshot_s11();
-        assert_eq!(batched, singles);
-        assert_eq!(
-            after_batch[metric::CAT_AUDIT] - after_singles[metric::CAT_AUDIT],
-            1
-        );
-        assert_eq!(
-            after_batch[metric::WAL_BARRIER] - after_singles[metric::WAL_BARRIER],
-            1
-        );
-        assert_eq!(
-            after_batch[metric::READBACK] - after_singles[metric::READBACK],
-            8
-        );
-        for counter in [
-            metric::RESERVATION,
-            metric::MATERIALIZED,
-            metric::PROTECTED_SET,
-            metric::UNITS_DEBIT,
-            metric::SYNC_BATCH,
-        ] {
-            assert_eq!(after_batch[counter], metrics[counter]);
+        for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
+            let (fixture, store) = Fixture::new_for_capacity(20, capacity)?;
+            let head = fixture.head(&store)?;
+            assert_eq!(head.count(), 16);
+            let pages = fixture.pages(&head, 8);
+            let before = store.test_oracle()?;
+            let metrics = fixture.metrics.snapshot_s11();
+            let singles = pages
+                .iter()
+                .map(|(header, body)| store.handle11(header, body))
+                .collect::<Result<Vec<_>>>()?;
+            let after_singles = fixture.metrics.snapshot_s11();
+            assert_eq!(
+                after_singles[metric::CAT_AUDIT] - metrics[metric::CAT_AUDIT],
+                8
+            );
+            assert_eq!(
+                after_singles[metric::WAL_BARRIER] - metrics[metric::WAL_BARRIER],
+                8
+            );
+            assert_eq!(
+                after_singles[metric::READBACK] - metrics[metric::READBACK],
+                64
+            );
+            let batched = store.handle11_pages(capacity, &pages)?;
+            let after_batch = fixture.metrics.snapshot_s11();
+            assert_eq!(batched, singles);
+            assert_eq!(
+                after_batch[metric::CAT_AUDIT] - after_singles[metric::CAT_AUDIT],
+                1
+            );
+            assert_eq!(
+                after_batch[metric::WAL_BARRIER] - after_singles[metric::WAL_BARRIER],
+                1
+            );
+            assert_eq!(
+                after_batch[metric::READBACK] - after_singles[metric::READBACK],
+                8
+            );
+            for counter in [
+                metric::RESERVATION,
+                metric::MATERIALIZED,
+                metric::PROTECTED_SET,
+                metric::UNITS_DEBIT,
+                metric::SYNC_BATCH,
+            ] {
+                assert_eq!(after_batch[counter], metrics[counter]);
+            }
+            let queries = pages
+                .iter()
+                .map(|(header, _)| header.query)
+                .collect::<Vec<_>>();
+            let response = page_batch_response(&queries, Ok(batched))?;
+            let verified = fixture.verify(&head, &pages, &response)?;
+            assert_eq!(verified.count(), head.count());
+            assert_eq!(verified.objects().len(), 8);
+            assert_eq!(store.test_oracle()?, before);
+            drop(store);
+            let reopened = Store::open_with_clock(
+                &fixture.root.join("namespace"),
+                fixture.metrics.clone(),
+                Arc::new(Clock),
+            )?;
+            assert_eq!(reopened.test_oracle()?, before);
+            assert_eq!(fixture.head(&reopened)?.tail(), head.tail());
+            // A genuine signed retained prefix may end partway through its final
+            // page; batching must preserve the ordinary snapshot semantics.
+            let tail = event_hash(
+                &reopened.required(&event_key(15), MAX_EVENT)?,
+                &fixture.metrics,
+            );
+            let partial = reopened.test_head(fixture.enrollment.clone(), [200; 32], 15, tail)?;
+            let partial_pages = fixture.pages(&partial, 8);
+            let values = reopened.handle11_pages(capacity, &partial_pages)?;
+            assert_eq!(
+                fixture
+                    .verify(
+                        &partial,
+                        &partial_pages,
+                        &page_batch_response(&queries, Ok(values))?
+                    )?
+                    .count(),
+                15
+            );
         }
-        let queries = pages
-            .iter()
-            .map(|(header, _)| header.query)
-            .collect::<Vec<_>>();
-        let response = page_batch_response(&queries, Ok(batched))?;
-        let verified = fixture.verify(&head, &pages, &response)?;
-        assert_eq!(verified.count(), head.count());
-        assert_eq!(verified.objects().len(), 8);
-        assert_eq!(store.test_oracle()?, before);
-        drop(store);
-        let reopened = Store::open_with_clock(
-            &fixture.root.join("namespace"),
-            fixture.metrics.clone(),
-            Arc::new(Clock),
-        )?;
-        assert_eq!(reopened.test_oracle()?, before);
-        assert_eq!(fixture.head(&reopened)?.tail(), head.tail());
-        // A genuine signed retained prefix may end partway through its final
-        // page; batching must preserve the ordinary snapshot semantics.
-        let tail = event_hash(
-            &reopened.required(&event_key(15), MAX_EVENT)?,
-            &fixture.metrics,
-        );
-        let partial = reopened.test_head(fixture.enrollment.clone(), [200; 32], 15, tail)?;
-        let partial_pages = fixture.pages(&partial, 8);
-        let values = reopened.handle11_pages(&partial_pages)?;
-        assert_eq!(
-            fixture
-                .verify(
-                    &partial,
-                    &partial_pages,
-                    &page_batch_response(&queries, Ok(values))?
-                )?
-                .count(),
-            15
-        );
         Ok(())
     }
 
     #[test]
     fn catalogue_batch_refuses_limits_foreign_scope_and_noncontiguous_or_duplicate_pages()
     -> Result<()> {
-        let (fixture, store) = Fixture::new(21)?;
-        let (foreign, foreign_store) = Fixture::new(22)?;
-        let head = fixture.head(&store)?;
-        let foreign_head = foreign.head(&foreign_store)?;
-        let before = store.test_oracle()?;
-        let metrics = fixture.metrics.snapshot_s11();
-        for change in 0..8 {
-            let mut pages = fixture.pages(&head, 2);
-            match change {
-                0 => pages[0].1[HEAD_LEN + 8] = 3,
-                1 => pages[1].0.query = pages[0].0.query,
-                2 => pages[1].1[HEAD_LEN..HEAD_LEN + 8].copy_from_slice(&3u64.to_be_bytes()),
-                3 => pages[1].1[..HEAD_LEN].copy_from_slice(foreign_head.bytes()),
-                4 => pages[0].0.capability = foreign.enrollment.discover().clone(),
-                5 => pages[0].1[HEAD_LEN + 8] = 0,
-                6 => pages[0].1[HEAD_LEN..HEAD_LEN + 8].copy_from_slice(&u64::MAX.to_be_bytes()),
-                _ => pages[0].0.query = [0; 32],
+        for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
+            let (fixture, store) = Fixture::new_for_capacity(21, capacity)?;
+            let (foreign, foreign_store) = Fixture::new_for_capacity(22, capacity)?;
+            let head = fixture.head(&store)?;
+            let foreign_head = foreign.head(&foreign_store)?;
+            let before = store.test_oracle()?;
+            let metrics = fixture.metrics.snapshot_s11();
+            for change in 0..8 {
+                let mut pages = fixture.pages(&head, 2);
+                match change {
+                    0 => pages[0].1[HEAD_LEN + 8] = 3,
+                    1 => pages[1].0.query = pages[0].0.query,
+                    2 => pages[1].1[HEAD_LEN..HEAD_LEN + 8].copy_from_slice(&3u64.to_be_bytes()),
+                    3 => pages[1].1[..HEAD_LEN].copy_from_slice(foreign_head.bytes()),
+                    4 => pages[0].0.capability = foreign.enrollment.discover().clone(),
+                    5 => pages[0].1[HEAD_LEN + 8] = 0,
+                    6 => pages[0].1[HEAD_LEN..HEAD_LEN + 8].copy_from_slice(&u64::MAX.to_be_bytes()),
+                    _ => pages[0].0.query = [0; 32],
+                }
+                assert!(store.handle11_pages(capacity, &pages).is_err());
             }
-            assert!(store.handle11_pages(&pages).is_err());
+            assert!(store.handle11_pages(capacity, &fixture.pages(&head, 9)).is_err());
+            assert!(store.handle11_pages(capacity, &[]).is_err());
+            assert!(fixture.wire(&fixture.pages(&head, 9)).is_err());
+            let after = fixture.metrics.snapshot_s11();
+            assert_eq!(after[metric::CAT_AUDIT], metrics[metric::CAT_AUDIT]);
+            assert_eq!(after[metric::WAL_BARRIER], metrics[metric::WAL_BARRIER]);
+            assert_eq!(store.test_oracle()?, before);
         }
-        assert!(store.handle11_pages(&fixture.pages(&head, 9)).is_err());
-        assert!(store.handle11_pages(&[]).is_err());
-        assert!(fixture.wire(&fixture.pages(&head, 9)).is_err());
-        let after = fixture.metrics.snapshot_s11();
-        assert_eq!(after[metric::CAT_AUDIT], metrics[metric::CAT_AUDIT]);
-        assert_eq!(after[metric::WAL_BARRIER], metrics[metric::WAL_BARRIER]);
-        assert_eq!(store.test_oracle()?, before);
         Ok(())
     }
 
     #[test]
     fn catalogue_batch_response_requires_exact_order_framing_and_signed_pages() -> Result<()> {
-        let (fixture, store) = Fixture::new(23)?;
-        let head = fixture.head(&store)?;
-        let pages = fixture.pages(&head, 8);
-        let queries = pages
-            .iter()
-            .map(|(header, _)| header.query)
-            .collect::<Vec<_>>();
-        let values = store.handle11_pages(&pages)?;
-        let good = page_batch_response(&queries, Ok(values.clone()))?;
-        fixture.verify(&head, &pages, &good)?;
-        for change in 0..4 {
-            let mut raw = good.to_vec();
-            match change {
-                0 => {
-                    raw.pop();
+        for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
+            let (fixture, store) = Fixture::new_for_capacity(23, capacity)?;
+            let head = fixture.head(&store)?;
+            let pages = fixture.pages(&head, 8);
+            let queries = pages
+                .iter()
+                .map(|(header, _)| header.query)
+                .collect::<Vec<_>>();
+            let values = store.handle11_pages(capacity, &pages)?;
+            let good = page_batch_response(&queries, Ok(values.clone()))?;
+            fixture.verify(&head, &pages, &good)?;
+            for change in 0..4 {
+                let mut raw = good.to_vec();
+                match change {
+                    0 => {
+                        raw.pop();
+                    }
+                    1 => raw.push(0),
+                    2 => raw[15] = 7,
+                    _ => raw[12] = 1,
                 }
-                1 => raw.push(0),
-                2 => raw[15] = 7,
-                _ => raw[12] = 1,
+                let length = (raw.len() - 4) as u32;
+                raw[..4].copy_from_slice(&length.to_be_bytes());
+                assert!(page_batch_bodies(&raw, &queries).is_err());
             }
-            let length = (raw.len() - 4) as u32;
-            raw[..4].copy_from_slice(&length.to_be_bytes());
-            assert!(page_batch_bodies(&raw, &queries).is_err());
+            let mut reordered = values.clone();
+            reordered.swap(0, 1);
+            assert!(
+                fixture
+                    .verify(
+                        &head,
+                        &pages,
+                        &page_batch_response(&queries, Ok(reordered))?
+                    )
+                    .is_err()
+            );
+            let mut changed = values;
+            *changed[0].last_mut().unwrap() ^= 1;
+            assert!(
+                fixture
+                    .verify(&head, &pages, &page_batch_response(&queries, Ok(changed))?)
+                    .is_err()
+            );
+            let refusal = page_batch_response(&[], Err(Error::IntegrityFailure))?;
+            assert!(matches!(
+                page_batch_bodies(&refusal, &queries),
+                Err(Error::IntegrityFailure)
+            ));
         }
-        let mut reordered = values.clone();
-        reordered.swap(0, 1);
-        assert!(
-            fixture
-                .verify(
-                    &head,
-                    &pages,
-                    &page_batch_response(&queries, Ok(reordered))?
-                )
-                .is_err()
-        );
-        let mut changed = values;
-        *changed[0].last_mut().unwrap() ^= 1;
-        assert!(
-            fixture
-                .verify(&head, &pages, &page_batch_response(&queries, Ok(changed))?)
-                .is_err()
-        );
-        let refusal = page_batch_response(&[], Err(Error::IntegrityFailure))?;
-        assert!(matches!(
-            page_batch_bodies(&refusal, &queries),
-            Err(Error::IntegrityFailure)
-        ));
         Ok(())
     }
 
@@ -1580,98 +1624,109 @@ mod batch_tests {
     }
     #[test]
     fn catalogue_batch_real_current_server_only_and_strict_ingress() -> Result<()> {
-        let (fixture, store) = Fixture::new(24)?;
-        let head = fixture.head(&store)?;
-        let pages = fixture.pages(&head, 8);
-        let wire = fixture.wire(&pages)?;
-        drop(store);
-        for current in [false, true] {
-            let node = Node::open_with_clock(
-                &fixture.root.join("namespace"),
-                fixture.metrics.clone(),
-                Arc::new(Clock),
-            )?;
-            let socket = fixture.root.join("namespace/m.sock");
-            let stop = Arc::new(AtomicBool::new(false));
-            let run = stop.clone();
-            let server = Server {
-                stop,
-                child: Some(thread::spawn(move || {
-                    if current {
-                        node.serve_current_s28_batches(run)
-                    } else {
-                        node.serve(run)
+        for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
+            let (fixture, store) = Fixture::new_for_capacity(24, capacity)?;
+            let head = fixture.head(&store)?;
+            let pages = fixture.pages(&head, 8);
+            let wire = fixture.wire(&pages)?;
+            drop(store);
+            for current in [false, true] {
+                let node = Node::open_with_clock(
+                    &fixture.root.join("namespace"),
+                    fixture.metrics.clone(),
+                    Arc::new(Clock),
+                )?;
+                let socket = fixture.root.join("namespace/m.sock");
+                let stop = Arc::new(AtomicBool::new(false));
+                let run = stop.clone();
+                let server = Server {
+                    stop,
+                    child: Some(thread::spawn(move || {
+                        if current {
+                            node.serve_current_s28_batches(run)
+                        } else {
+                            node.serve(run)
+                        }
+                    })),
+                };
+                if current {
+                    let raw = exchange(&socket, &wire)?;
+                    fixture.verify(&head, &pages, &raw)?;
+                    for change in 0..5 {
+                        let mut malformed = wire.to_vec();
+                        match change {
+                            0 => malformed[46] = 9,
+                            1 => malformed[13] ^= 1,
+                            2 => malformed[12] = 1,
+                            3 => {
+                                let other = match capacity {
+                                    Capacity::S28LocalV1 => Capacity::DposI5LocalV1,
+                                    Capacity::DposI5LocalV1 => Capacity::S28LocalV1,
+                                };
+                                malformed[13..45].copy_from_slice(&other.identity());
+                            }
+                            _ => malformed[4 + PAGE_BATCH_FIXED + 3] ^= 1,
+                        }
+                        assert!(
+                            exchange(&socket, &malformed)
+                                .and_then(|raw| fixture.verify(&head, &pages, &raw))
+                                .is_err()
+                        );
                     }
-                })),
-            };
-            if current {
-                let raw = exchange(&socket, &wire)?;
-                fixture.verify(&head, &pages, &raw)?;
-                for change in 0..4 {
-                    let mut malformed = wire.to_vec();
-                    match change {
-                        0 => malformed[46] = 9,
-                        1 => malformed[13] ^= 1,
-                        2 => malformed[12] = 1,
-                        _ => malformed[4 + PAGE_BATCH_FIXED + 3] ^= 1,
-                    }
+                    fixture.verify(&head, &pages, &exchange(&socket, &wire)?)?;
+                    // Frozen individual S11 consumers retain their real protocol.
+                    let query = [201; 32];
+                    let single = exchange(
+                        &socket,
+                        &request(1, fixture.enrollment.discover(), query, &[])?,
+                    )?;
+                    Head::verify(
+                        response_body(&single, 1, &query)?,
+                        &fixture.enrollment,
+                        &query,
+                        &fixture.metrics,
+                    )?;
+                } else {
                     assert!(
-                        exchange(&socket, &malformed)
+                        exchange(&socket, &wire)
                             .and_then(|raw| fixture.verify(&head, &pages, &raw))
                             .is_err()
                     );
                 }
-                fixture.verify(&head, &pages, &exchange(&socket, &wire)?)?;
-                // Frozen individual S11 consumers retain their real protocol.
-                let query = [201; 32];
-                let single = exchange(
-                    &socket,
-                    &request(1, fixture.enrollment.discover(), query, &[])?,
-                )?;
-                Head::verify(
-                    response_body(&single, 1, &query)?,
-                    &fixture.enrollment,
-                    &query,
-                    &fixture.metrics,
-                )?;
-            } else {
-                assert!(
-                    exchange(&socket, &wire)
-                        .and_then(|raw| fixture.verify(&head, &pages, &raw))
-                        .is_err()
-                );
+                server.finish()?;
             }
-            server.finish()?;
         }
         Ok(())
     }
     #[test]
     fn catalogue_batch_reaudits_unrequested_objects_between_aggregates() -> Result<()> {
-        let (fixture, store) = Fixture::new(25)?;
-        let head = fixture.head(&store)?;
-        let pages = fixture.pages(&head, 2);
-        assert_eq!(store.handle11_pages(&pages)?.len(), 2);
-        let before = fixture.metrics.snapshot_s11();
-        store
-            .db
-            .put_opt(
-                key(b'O', &[&fixture.namespace, &fixture.objects[7]]),
-                vec![255; 4096],
-                &durability(),
-            )
-            .map_err(|_| Error::StorageUnavailable)?;
-        assert!(matches!(
-            store.handle11_pages(&pages),
-            Err(Error::IntegrityFailure)
-        ));
-        assert_eq!(
-            fixture.metrics.snapshot_s11()[metric::CAT_PAGE],
-            before[metric::CAT_PAGE]
-        );
-        assert!(matches!(
-            store.handle11_pages(&pages),
-            Err(Error::StorageUnavailable)
-        ));
+        for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
+            let (fixture, store) = Fixture::new_for_capacity(25, capacity)?;
+            let head = fixture.head(&store)?;
+            let pages = fixture.pages(&head, 2);
+            assert_eq!(store.handle11_pages(capacity, &pages)?.len(), 2);
+            let before = fixture.metrics.snapshot_s11();
+            store
+                .db
+                .put_opt(
+                    key(b'O', &[&fixture.namespace, &fixture.objects[7]]),
+                    vec![255; 4096],
+                    &durability(),
+                )
+                .map_err(|_| Error::StorageUnavailable)?;
+            assert!(matches!(
+                store.handle11_pages(capacity, &pages),
+                Err(Error::IntegrityFailure)
+            ));
+            assert_eq!(
+                fixture.metrics.snapshot_s11()[metric::CAT_PAGE],
+                before[metric::CAT_PAGE]
+            );
+            assert!(matches!(
+                store.handle11_pages(capacity, &pages),
+                Err(Error::StorageUnavailable)
+            ));
+        }
         Ok(())
     }
 }
@@ -1979,9 +2034,12 @@ impl Store {
     /// The retained discover limit applies separately to every unchanged PAGE.
     pub fn handle11_pages(
         &self,
+        capacity: Capacity,
         requests: &[(Header11, [u8; PAGE_REQUEST])],
     ) -> Result<Vec<Vec<u8>>> {
-        if self.config.capacity != Capacity::S28LocalV1 {
+        if !matches!(capacity, Capacity::S28LocalV1 | Capacity::DposI5LocalV1)
+            || capacity != self.config.capacity
+        {
             return Err(Error::Denied);
         }
         if requests.is_empty() || requests.len() > PAGE_BATCH_MAX_COUNT {

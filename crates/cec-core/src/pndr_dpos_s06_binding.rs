@@ -4,11 +4,11 @@ use crate::{Error, Result, pndr_p6_binding};
 pub use pndr_p6_binding::{Binding, Owner, ROLES, Worker, abi};
 use serde_json::Value;
 
-pub const RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-03";
+pub const RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-04";
 
-pub const PREFLIGHT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-04";
-pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-03/restored/bob";
-pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-04/restored/bob";
+pub const PREFLIGHT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-05";
+pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-04/restored/bob";
+pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-05/restored/bob";
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     [RUN_ROOT, PREFLIGHT_ROOT]
         .into_iter()
@@ -98,10 +98,11 @@ mod tests {
             "preflight-01",
             "preflight-02",
             "preflight-03",
-            "preflight-05",
+            "preflight-04",
+            "cold-05",
             "run-01",
             "run-02",
-            "run-04",
+            "run-03",
         ] {
             let root = format!(
                 "{}/{}",
