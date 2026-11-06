@@ -34,7 +34,7 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 18] = [
+const ROOTS: [&str; 20] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -47,6 +47,8 @@ const ROOTS: [&str; 18] = [
     DPOS_S06_ROOT,
     pndr_private::s28_grant::VIEW_S03_ROOTS[0],
     pndr_private::s28_grant::VIEW_S03_ROOTS[1],
+    pndr_private::s28_grant::VIEW_S07_ROOTS[0],
+    pndr_private::s28_grant::VIEW_S07_ROOTS[1],
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
@@ -282,6 +284,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(DPOS_S06_ROOT)
                 || pndr_private::s28_grant::VIEW_S03_ROOTS
                     .iter()
+                    .chain(pndr_private::s28_grant::VIEW_S07_ROOTS.iter())
                     .any(|root| original_path.starts_with(root))
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
@@ -540,8 +543,21 @@ mod tests {
         for selected in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT]
             .into_iter()
             .chain(pndr_private::s28_grant::VIEW_S03_ROOTS)
+            .chain(pndr_private::s28_grant::VIEW_S07_ROOTS)
         {
             let root = Path::new(selected);
+            let third = root.parent().unwrap().join("r3/q/enrollment");
+            assert!(inside(&third).is_err());
+            assert!(s28_scope(&[&third]).is_err());
+            for other in ROOTS.into_iter().filter(|other| *other != selected) {
+                assert!(
+                    s28_scope(&[
+                        &root.join("q/enrollment"),
+                        &Path::new(other).join("q/enrollment")
+                    ])
+                    .is_err()
+                );
+            }
             let original = root.join("restored/bob/original-inputs/original");
             let backend = root.join("restored/bob/original-inputs/software-backend");
             assert!(s28_scope(&[&original, &backend, &root.join("q/enrollment")]).is_ok());
@@ -768,6 +784,7 @@ mod tests {
         for root in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT]
             .into_iter()
             .chain(pndr_private::s28_grant::VIEW_S03_ROOTS)
+            .chain(pndr_private::s28_grant::VIEW_S07_ROOTS)
         {
             frozen_archive_namespaces(Path::new(root), &worker, &expected);
         }

@@ -19,6 +19,7 @@ pub const VIEW_GRANT_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s06/r1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s06/r2",
 ];
+pub const VIEW_INTEGRATED_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S07_ROOTS;
 pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
     [RUN_ROOT, PREFLIGHT_ROOT]
         .into_iter()
@@ -26,6 +27,7 @@ pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
         .chain(VIEW_CONTROL_ROOTS)
         .chain(VIEW_SNAPSHOT_ROOTS)
         .chain(VIEW_GRANT_ROOTS)
+        .chain(VIEW_INTEGRATED_ROOTS)
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     fixture_roots().any(|allowed| root == std::path::Path::new(allowed))
@@ -172,6 +174,39 @@ mod tests {
             .chain(VIEW_CONTROL_ROOTS)
             .chain(VIEW_SNAPSHOT_ROOTS)
         {
+            assert!(verify(&binding(root)).is_ok());
+        }
+    }
+    #[test]
+    fn view_s07_live_scope_is_exact_and_cannot_cross_any_attempt() {
+        for root in VIEW_INTEGRATED_ROOTS {
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(verify(&binding(root)).is_ok());
+            for other in fixture_roots().filter(|other| *other != root) {
+                for (pointer, path) in [
+                    ("/restored_owner_root", format!("{other}/restored/bob")),
+                    ("/owners/0/owner_root", format!("{other}/w/p")),
+                    ("/owners/0/endpoint_root", format!("{other}/p")),
+                ] {
+                    let mut crossed = binding(root);
+                    *crossed.pointer_mut(pointer).unwrap() = json!(path);
+                    assert!(verify(&crossed).is_err(), "{root}: {pointer} from {other}");
+                }
+            }
+            let mut wrong_capacity = binding(root);
+            wrong_capacity["capacity_id_hex"] = json!(hex::encode(
+                crate::pndr_publication::Capacity::S28LocalV1.identity()
+            ));
+            assert!(verify(&wrong_capacity).is_err());
+            assert!(verify(&binding(&format!("{root}-other"))).is_err());
+        }
+        let third = std::path::Path::new(VIEW_INTEGRATED_ROOTS[0])
+            .parent()
+            .unwrap()
+            .join("r3");
+        assert!(!is_fixture_root(&third));
+        assert!(verify(&binding(third.to_str().unwrap())).is_err());
+        for root in fixture_roots() {
             assert!(verify(&binding(root)).is_ok());
         }
     }

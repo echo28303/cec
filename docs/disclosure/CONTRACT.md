@@ -741,4 +741,35 @@ metadata can reveal more. There is no padding/anonymity claim. Scope, amounts,
 inventory, M, cut and proofs are encrypted; separately shared expectations may expose
 metadata. Zeroization does not defeat host compromise, dumps, swap or deliberate
 copies. Continuous scanning, complete holdings, remote revocation, selective erasure,
-GUI and production activation are outside S06. S07 is a separate integrated journey.
+GUI and production activation remain outside this delivery path.
+
+### S07 protected-owner integration
+
+`scripts/view-s07.py` reuses the maintained DposS06Local initializer and owner
+journey for only the feature checkout's exact `.local/view-s07/r1` and `r2`
+scopes. Actual epoch size is checked as five; block interval stays 12000ms.
+Use `preflight --root ABS`, then `prepare --root ABS --roles ROLES --plan PLAN
+--engine-guard-candidate LOCK`, then `run --root ABS`. Preparation freezes current
+source/build selections before identities. The only fresh correction scope, r2,
+also requires `--correction FILE` documenting the diagnosed r1 failure. Retained
+roots and uncertain financial operations are never reset or automatically retried.
+
+The bounded scenario sends Alice→Bob CEC5/T5 with fee1, exports exactly those two
+incoming rows in nullifier mode, then sends Bob→Carol his authenticated eligible
+CEC total minus fee1. The ordinary input cap and actual retained/committed input
+membership are checked. After inclusion it exports the same historical rows with
+a fresh grant key. Alice's positive change is excluded. Both receipt pairs use
+the real owner IPC; both grants use production `snapshot-preview` and
+`snapshot-generate-encrypted` subprocesses against the protected actor.
+
+At each cut F the owner is synchronized through R=F+1 before its financial
+baseline; the CLI selects F. Financial observations must match within each export
+window, allowing its one two-row snapshot proof job and zero payment/network
+jobs. Separate public prefixes preserve the original F1 claim after the spend.
+After owned services close, `scripts/view-s07-verify.py --root ABS --verifier BIN`
+runs two receipt and two encrypted-grant standalone checks with independently
+approved M/mode/challenges and exact per-cut replay heights. It supplies separate
+audit keys and public trust/history, without owner inputs. Selected CEC unspent
+5→0 and T unspent5 are selected-record claims, with creation fee1 counted once.
+The focused S07 support report records execution results and limitations; this
+driver does not select S08 integration or the full DPoS campaign.

@@ -818,6 +818,7 @@ impl Run {
             need(
                 cec_core::pndr_dpos_s06_binding::VIEW_ROOTS
                     .iter()
+                    .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
                     .any(|root| self.root == Path::new(root)),
                 "VIEW_MULTI_ASSET_SCOPE",
             )?;
@@ -1248,6 +1249,9 @@ fn native_s06_phase() {
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "view-export" => run.view_s03_export(height),
+            "view-s07-profile" => run.view_s07_profile(),
+            "view-s07-export" => run.view_s07_export(height),
+            "view-s07-spend-check" => run.view_s07_spend_check(height),
             "view-profile" => run.view_s03_profile(),
             "command" => run.s06_command(height),
             "fee-advice-readonly" => run.s06_fee_advice_readonly(height),

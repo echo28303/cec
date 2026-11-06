@@ -771,5 +771,9 @@ Fresh export keys do not erase disclosed nullifier linkage. Public framing, size
 filenames and transfer metadata remain exposed. Encryption establishes no sender
 authorship, recipient exclusivity, complete holdings or stronger monetary claim.
 See [disclosure contract](../../docs/disclosure/CONTRACT.md#s06-encrypted-fixed-snapshot)
-for complete standalone syntax, all three modes and lifecycle limits. S07 remains
-separately selected.
+for complete standalone syntax, all three modes and lifecycle limits. The narrow
+[S07 protected-owner integration](../../docs/disclosure/CONTRACT.md#s07-protected-owner-integration)
+uses the actual snapshot CLI at two authenticated cuts of the same incoming rows,
+before and after a genuine spend. It preserves separate approved M and preview
+consent, frozen R=F+1 owner targets, fresh export keys and per-action financial
+nonmutation. It does not select S08 or expand the production disclosure API.

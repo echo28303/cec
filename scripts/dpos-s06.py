@@ -100,7 +100,8 @@ def prepare(args):
     need(paths['driver'] == C/'scripts/cec-lab' and paths['artifact_helper'] == C/'scripts/cec_artifacts.py','S06_MAINTAINED_DRIVER')
     artifacts = base.module('s06_artifacts',C/'scripts/cec_artifacts.py')
     store = artifacts.Store()
-    provenance = dict(scope='fresh S06 continuously running native journey',
+    viewing_slice = 's07' if getattr(args,'view_s07',False) else 's03' if getattr(args,'view_s03',False) else None
+    provenance = dict(scope=f'fresh CEC-VIEW {viewing_slice.upper()} protected owner journey' if viewing_slice else 'fresh S06 continuously running native journey',
         source_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=C,text=True).strip(),
         tracked_diff_sha256=base.hashlib.sha256(subprocess.check_output(['git','diff','--binary','HEAD'],cwd=C)).hexdigest(),
         controller_sha256=sha(Path(__file__)), shared_controller_sha256=sha(C/'scripts/nam-payments.py'),
@@ -115,7 +116,7 @@ def prepare(args):
     # Freeze all public source/role/timing selections before the identity phase.
     # The workspace/build cache is shared. Only the private fixture ancestry
     # owns this permission contract; never change unrelated ancestor modes.
-    parents = (C/'.local/view-s03',) if getattr(args,'view_s03',False) else (PARENT.parent.parent, PARENT.parent, PARENT)
+    parents = (C/f'.local/view-{viewing_slice}',) if viewing_slice else (PARENT.parent.parent, PARENT.parent, PARENT)
     for parent in parents:
         private_dir(parent)
     private_dir(root)
@@ -145,7 +146,7 @@ def prepare(args):
             workers={role:{**roles[role],'abi':abi} for role,abi in base.fee_worker_abis().items()})
         value['consensus_limits'].update(max_transaction_bytes=67000,max_frame_bytes=131072,max_checkpoint_bytes=1048576,max_checkpoint_transactions=64)
         value['local'].update(optional_selection=plan['optional_selection'],checkpoint_interval_ms=plan['checkpoint_interval_ms'],
-            initializer_proof_threads=4 if getattr(args,"view_s03",False) else 8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
+            initializer_proof_threads=4 if viewing_slice else 8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
         save(root/'plan.json',value)
         capture.call('s06-initialize',[sys.executable,'-B',C/'scripts/cec-lab','init','--artifact-build',runtime_id,
             '--input',root/'plan.json','--run',root/'native','--engine-guard-candidate',args.engine_guard_candidate],

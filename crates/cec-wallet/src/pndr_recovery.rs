@@ -4610,6 +4610,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
         cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0],
         cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
+        cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
+        cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4842,6 +4844,8 @@ mod archive_reader_codec_tests {
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
         ] {
             let root = Path::new(selected);
             for child in ["p/c.sock", "q/c.sock", "r/c.sock", "w/p/original"] {
@@ -4854,6 +4858,7 @@ mod archive_reader_codec_tests {
             }
             assert_eq!(s28_archive_roles(root, false), &["p", "q", "r"]);
             assert!(!replacement_archive_projection(root));
+            assert!(s28_archive_run(&root.parent().unwrap().join("r3/p/c.sock")).is_err());
             for invalid in [
                 std::path::PathBuf::from(format!("{selected}-other/p/c.sock")),
                 root.join("../foreign/p/c.sock"),

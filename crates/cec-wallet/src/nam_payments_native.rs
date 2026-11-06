@@ -165,6 +165,8 @@ mod fees;
 mod recovery;
 #[path = "view_s03_native.rs"]
 mod view_s03;
+#[path = "view_s07_native.rs"]
+mod view_s07;
 const FEE_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
 const FEE_PREFLIGHT_ROOT: &str = cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT;
 const RECOVERY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
@@ -187,6 +189,8 @@ fn selected_root() -> Check<PathBuf> {
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
         ]
         .into_iter()
         .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
@@ -578,6 +582,7 @@ impl Run {
         )?;
         if cec_core::pndr_dpos_s06_binding::VIEW_ROOTS
             .iter()
+            .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
             .any(|selected| root == Path::new(selected))
         {
             need(
