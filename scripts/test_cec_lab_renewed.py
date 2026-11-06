@@ -1575,7 +1575,7 @@ class S06FastControllerTests(unittest.TestCase):
         namespace = dict(base=types.SimpleNamespace(ROOT=root,hashlib=hashlib,
             encoded=lambda value:json.dumps(value,sort_keys=True).encode()),need=need,read=lambda p:json.loads(p.read_text()),
             save=save,exact=exact,sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest(),
-            base64=__import__('base64'),re=re,time=time,EPOCH_BLOCKS=5)
+            base64=__import__('base64'),re=re,time=time,EPOCH_BLOCKS=5,Path=Path,json=json)
         exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),namespace)
         return namespace
 
@@ -1758,6 +1758,49 @@ class S06FastControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'^S06_STABLE_HISTORY_HEADROOM$'):
                 ns['step'](runner,'snapshot',height)
             self.assertEqual(events,[])
+
+    def test_history_server_uses_supported_lifetime_and_original_parent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'history').mkdir()
+            for kind,value in [('block',dict(block=dict(header=dict(validators_hash='00',next_validators_hash='00')))),
+                               ('commit',{}),('replay',{})]:
+                (root/'history'/f'{kind}-1.json').write_text(json.dumps(value))
+            worker = root/'history-worker'; worker.write_text('synthetic immutable worker identity')
+            ns = self.load(root,'start_recovery_history')
+            ns['private_dir'] = lambda p:p.mkdir(exist_ok=True)
+            calls = []
+            capture = types.SimpleNamespace(deadline_ns=time.monotonic_ns()+50400*10**9,
+                spawn=lambda label,argv:(calls.append(argv) or types.SimpleNamespace(poll=lambda:None),None))
+            runner = types.SimpleNamespace(history_server=None,capture=capture,
+                roles=dict(history=dict(path=str(worker),sha256_hex=hashlib.sha256(worker.read_bytes()).hexdigest())),
+                runtime=dict(history_address='127.0.0.1:1234'),until=lambda *a,**kw:None)
+            ns['start_recovery_history'](runner,1)
+            self.assertEqual(calls[-1][-2:],['--lifetime-seconds','21600'])
+            runner.history_server = None
+            capture.deadline_ns = time.monotonic_ns()+30*10**9
+            ns['start_recovery_history'](runner,1)
+            self.assertTrue(0 < int(calls[-1][-1]) <= 30)
+            runner.history_server = None; capture.deadline_ns = time.monotonic_ns()-1
+            with self.assertRaisesRegex(RuntimeError,'^S06_HISTORY_PARENT_EXPIRED$'):
+                ns['start_recovery_history'](runner,1)
+            self.assertEqual(len(calls),2)
+
+    def test_controller_correction_admission_is_same_fixture_and_action_bounded(self):
+        roots = (Path('/isolated/preflight-01'),Path('/isolated/run-01'))
+        ns = self.load(roots[0],'main'); events = []
+        ns['ROOTS'] = roots
+        ns['Journey'] = lambda **kw:types.SimpleNamespace(execute_s06=lambda **flags:events.append(flags))
+        class Parser:
+            def add_argument(self,*a,**kw):pass
+            def parse_args(self):return selected
+        ns['argparse'] = types.SimpleNamespace(ArgumentParser=lambda **kw:Parser())
+        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None)
+        ns['main'](); self.assertEqual(events,[dict(cold=True)])
+        for root,action,error in [(roots[0],'run','S06_CONTROLLER_ACTION'),
+                                  (Path('/retired/run-04'),'cold-preflight','S06_EXACT_ROOT')]:
+            selected.root=root; selected.action=action
+            with self.assertRaisesRegex(RuntimeError,'^'+error+'$'):ns['main']()
+        self.assertEqual(events,[dict(cold=True)])
 
     def test_submit_and_transfer_hooks_follow_proof_and_share_logical_gate(self):
         with tempfile.TemporaryDirectory() as temporary:

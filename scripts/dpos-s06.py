@@ -165,21 +165,21 @@ class Journey(base.Journey):
         shared_sha = sha(C/'scripts/nam-payments.py')
         need(build['provenance']['shared_controller_sha256'] == shared_sha,'S06_SHARED_EXECUTING_SOURCE')
         need(owner_build is None or root == ROOTS[1], 'S06_PRIMARY_OWNER_ADAPTER')
-        self.primary_controller = None
-        self.primary_controller_selection = None
+        self.controller_correction = None
+        self.controller_selection = None
         self.owner_build = owner_build
         if controller_build is None:
             need(build['provenance']['controller_sha256'] == sha(Path(__file__)),'S06_EXECUTING_SOURCE')
         else:
-            need(root == ROOTS[1], 'S06_PRIMARY_CONTROLLER_ROOT')
+            need(root in ROOTS, 'S06_CONTROLLER_ROOT')
             _,supplement = base.validated_build_selection(store,controller_build)
-            expected = dict(scope='S06 primary same-state controller correction',root=str(root),runtime_sha256=sha(root/'runtime.json'),
+            expected = dict(scope='S06 same-state controller correction',root=str(root),runtime_sha256=sha(root/'runtime.json'),
                 native_manifest_sha256=sha(root/'native/manifest.json'),
                 original_controller_sha256=build['provenance']['controller_sha256'],shared_controller_sha256=shared_sha)
             need(set(supplement['roles']) == {'s06_controller'}
                  and all(supplement['provenance'].get(key) == value for key,value in expected.items())
-                 and supplement['roles']['s06_controller']['sha256'] == sha(Path(__file__)), 'S06_EXACT_PRIMARY_CONTROLLER_BUILD')
-            self.primary_controller = dict(schema='cec-dpos-s06-primary-controller-selection-v1',
+                 and supplement['roles']['s06_controller']['sha256'] == sha(Path(__file__)), 'S06_EXACT_CONTROLLER_BUILD')
+            self.controller_correction = dict(schema='cec-dpos-s06-controller-selection-v1',
                 build_id=controller_build,build=supplement,controller_sha256=sha(Path(__file__)),
                 owner_build_id=owner_build,
                 supplement_sha256=base.hashlib.sha256(base.encoded(supplement)).hexdigest())
@@ -197,11 +197,11 @@ class Journey(base.Journey):
         need({key:value for key,value in self.roles.items() if key != 'wallet_test'}
              == {key:value for key,value in original_roles.items() if key != 'wallet_test'}
              and (owner_build is not None or self.roles == original_roles), 'S06_EFFECTIVE_SERVICE_ROLE_PINS')
-        if self.primary_controller is not None:
+        if self.controller_correction is not None:
             if owner_build is not None:
-                self.primary_controller['owner_selection_sha256'] = sha(root/f'owner-selection-{owner_build}.json')
-            self.primary_controller_selection = root/f'primary-controller-selection-{controller_build}.json'
-            exact(self.primary_controller_selection,base.encoded(self.primary_controller))
+                self.controller_correction['owner_selection_sha256'] = sha(root/f'owner-selection-{owner_build}.json')
+            self.controller_selection = root/f'controller-selection-{controller_build}.json'
+            exact(self.controller_selection,base.encoded(self.controller_correction))
         self.plan = policy(root/'reviewed-plan.json')
         self.capture.deadline_ns = time.monotonic_ns()+self.plan['controller_seconds']*10**9
         self.active_indices = [1,2,3] if (root/'operator-offline.json').exists() else [0,1,2,3]
@@ -291,10 +291,14 @@ class Journey(base.Journey):
         exact(manifest,base.encoded(dict(schema='cec-retained-checkpoint-history-v3',checkpoint_format=next(iter(formats)),
             archived_height=through,checkpoints=entries,native_validators=vectors)))
         manifest.chmod(0o400)
+        # This immutable DATA server has a six-hour operational cap. Each
+        # refreshed prefix also stays within the original controller parent.
+        lifetime = min(21600,(self.capture.deadline_ns-time.monotonic_ns())//10**9)
+        need(lifetime > 0,'S06_HISTORY_PARENT_EXPIRED')
         if self.history_server is not None:self.capture.stop_one(self.history_server)
         worker = self.roles['history']; need(sha(Path(worker['path'])) == worker['sha256_hex'],'S06_PUBLIC_HISTORY_WORKER')
         self.history_server,_ = self.capture.spawn('s06-public-history',[worker['path'],'--manifest',manifest,'--manifest-sha256',sha(manifest),
-            '--address',self.runtime['history_address'],'--lifetime-seconds',str(self.plan['controller_seconds'])])
+            '--address',self.runtime['history_address'],'--lifetime-seconds',str(lifetime)])
         def ready():
             need(self.history_server.poll() is None,'S06_PUBLIC_HISTORY_TERMINAL')
             return self.run.public_request(self.runtime['history_address'],dict(operation='get_checkpoint',height=through),timeout=5)
@@ -957,7 +961,8 @@ class Journey(base.Journey):
                 self.restore()
                 self.step('recovery-reopen')
                 save(root/'cold-preflight.json',dict(status='PASS',clock=self.plan['clock'],roles=self.roles,
-                    original_kit_checked=True,financial_operations=0,elapsed_seconds=time.monotonic()-began))
+                    original_kit_checked=True,financial_operations=0,elapsed_seconds=time.monotonic()-began,
+                    controller_sha256=sha(Path(__file__)),controller_selection=(dict(path=self.controller_selection.name,sha256=sha(self.controller_selection)) if self.controller_selection else None)))
                 success = True
                 return
             fee = self.plan['offered_fee_atoms']
@@ -1038,7 +1043,7 @@ class Journey(base.Journey):
             save(root/'result.json',dict(status='PASS',scope='genuine funded entry, actual epoch conversion, direct move, subset handover, independent inactive exit, original-kit restore and exact redeemed-note spend',
                 verified_height=final['height'],authenticated_follow_on_height=final['height']+1,fee_atoms=exact_fees,whole_system=final['whole_system'],
                 final_stock_quanta=str(sum(int(row['current_stock']) for row in final['pools'])),final_current_flow_quanta=str(sum(int(row['current_flow']) for row in final['pools'])),original_kit_predates_deposits=True,donor_denied=True,native_members=3,
-                primary_controller_selection=dict(path=self.primary_controller_selection.name,sha256=sha(self.primary_controller_selection)) if self.primary_controller_selection is not None else None,
+                controller_selection=dict(path=self.controller_selection.name,sha256=sha(self.controller_selection)) if self.controller_selection is not None else None,
                 owner_selection=dict(path=f'owner-selection-{self.owner_build}.json',sha256=sha(root/f'owner-selection-{self.owner_build}.json')) if self.owner_build is not None else None,
                 redeemed_payout_nullifier=redemption['payout_nullifier'],clock=self.plan['clock']))
             success = True
@@ -1069,8 +1074,10 @@ def main():
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root
-    need(args.controller_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')),
-         'S06_PRIMARY_CONTROLLER_ACTION')
+    need(args.controller_build is None
+         or (args.root == ROOTS[0] and args.action == 'cold-preflight')
+         or (args.root == ROOTS[1] and args.action in ('run','resume','phase')),
+         'S06_CONTROLLER_ACTION')
     need(args.owner_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')),
          'S06_PRIMARY_OWNER_ACTION')
     if args.action == 'prepare':
@@ -1085,7 +1092,8 @@ def main():
             need((args.action == 'cold-preflight') == (args.root == ROOTS[0]),'S06_COLD_OR_PRIMARY_ROOT')
             if args.root == ROOTS[1]:
                 frozen = read(ROOTS[0]/'cold-preflight.json')
-                need(frozen['status'] == 'PASS' and frozen['clock'] == journey.plan['clock']
+                need(frozen['status'] == 'PASS' and frozen['controller_sha256'] == sha(Path(__file__))
+                     and frozen['clock'] == journey.plan['clock']
                      and frozen['roles'] == journey.runtime['roles'],'S06_COLD_PREFLIGHT_FIRST')
             journey.execute_s06(cold=args.action == 'cold-preflight')
 

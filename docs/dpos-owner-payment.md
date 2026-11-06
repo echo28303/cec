@@ -92,3 +92,11 @@ authorization. A lost reply retains the original candidate and locks.
 Source implementation and component checks do not establish native timing or
 complete Slice 6 recovery. The executed P11/P12 reports and final S06 map own those
 claims at their actual evidence cuts.
+
+Each immutable public-history DATA server runs for at most six hours and within
+the controller's remaining original parent; a longer overall development plan
+does not raise the server's limit. A same-fixture controller correction binds
+the original runtime, native manifest, original/shared controller hashes and the
+exact replacement controller object. It can continue the selected cold preflight
+or main fixture without replacing native/worker roles or private signing history.
+The main run requires the successful cold preflight's exact controller hash.
