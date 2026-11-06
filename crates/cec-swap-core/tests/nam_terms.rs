@@ -450,6 +450,12 @@ fn unsupported_versions_fields_standards_and_routes_refuse() {
     evm(&mut t, true);
     let base = serde_json::to_value(&t).unwrap();
     for (path, value) in [
+        ("/format", json!({"CEC-NAM-SWAP-TERMS-v1":null})),
+        ("/protocol", json!({"whole-sha256-htlc":null})),
+        (
+            "/fees/native_claim/payer",
+            json!({"external-contributor":null}),
+        ),
         ("/format", json!("CEC-SWAP-WHOLE-ORDER-v1")),
         ("/format", json!("CEC-NAM-SWAP-TERMS-v2")),
         ("/protocol", json!("partial-sha256-htlc")),

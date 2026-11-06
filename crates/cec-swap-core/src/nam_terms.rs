@@ -19,26 +19,36 @@ const ACCEPT_DOMAIN: &[u8] = b"CEC-NAM-SWAP-ACCEPT-v1\0";
 const BTC_MAX_MONEY: u128 = 21_000_000 * 100_000_000;
 
 macro_rules! wire_enum {
-    ($name:ident, $variant:ident, $tag:literal) => {
+    ($name:ident { $($variant:ident => $tag:literal),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
         pub enum $name {
-            #[serde(rename = $tag)]
-            $variant,
+            $($variant),+
+        }
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                match value { $($name::$variant => $tag.into()),+ }
+            }
+        }
+        impl TryFrom<String> for $name {
+            type Error = &'static str;
+            fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+                match value.as_str() {
+                    $($tag => Ok(Self::$variant)),+,
+                    _ => Err("SWAP_INVALID_TAG"),
+                }
+            }
         }
     };
 }
-wire_enum!(Format, V1, "CEC-NAM-SWAP-TERMS-v1");
-wire_enum!(Protocol, WholeSha256Htlc, "whole-sha256-htlc");
-wire_enum!(OfferFormat, V1, "CEC-NAM-SWAP-OFFER-v1");
-wire_enum!(AgreementFormat, V1, "CEC-NAM-SWAP-AGREEMENT-v1");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Role {
-    #[serde(rename = "native-contributor")]
-    NativeContributor,
-    #[serde(rename = "external-contributor")]
-    ExternalContributor,
-}
+wire_enum!(Format { V1 => "CEC-NAM-SWAP-TERMS-v1" });
+wire_enum!(Protocol { WholeSha256Htlc => "whole-sha256-htlc" });
+wire_enum!(OfferFormat { V1 => "CEC-NAM-SWAP-OFFER-v1" });
+wire_enum!(AgreementFormat { V1 => "CEC-NAM-SWAP-AGREEMENT-v1" });
+wire_enum!(Role {
+    NativeContributor => "native-contributor",
+    ExternalContributor => "external-contributor",
+});
 impl Role {
     fn other(self) -> Self {
         match self {
