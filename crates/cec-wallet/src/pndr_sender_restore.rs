@@ -116,7 +116,7 @@ fn owner_controls<'a>(pair: &Pair, providers: [&'a CatalogObjects; 2]) -> Result
         for (_, cipher) in objects {
             if cipher.starts_with(tag) && seen.insert(<Id>::from(Sha256::digest(cipher))) {
                 controls.push(cipher.as_slice());
-                if controls.len() > 64 {
+                if controls.len() > pair.capacity.max_transactions() {
                     return Err(WalletError::Limit);
                 }
             }
@@ -130,7 +130,8 @@ fn check_retained_journal(
     committed: &[&Statement],
     retained: &[Statement],
 ) -> Result<()> {
-    if committed.len() > 64 || retained.len() > 64 {
+    let maximum = selected.capacity.max_transactions();
+    if committed.len() > maximum || retained.len() > maximum {
         return Err(WalletError::Limit);
     }
     let mut bindings = BTreeMap::new();
@@ -159,7 +160,7 @@ fn check_retained_journal(
     let mut ancestry = BTreeSet::new();
     let mut head = selected.native.head;
     while head != [0; 32] {
-        if !ancestry.insert(head) || ancestry.len() > 64 {
+        if !ancestry.insert(head) || ancestry.len() > maximum {
             return Err(WalletError::JournalRollback);
         }
         head = *parents.get(&head).ok_or(WalletError::RecoveryGuarded)?;
@@ -461,25 +462,41 @@ impl PinnedArchiveWorker {
         resume_existing: bool,
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
+        macro_rules! archive_stage {
+            ($stage:literal, $result:expr) => {
+                $result.inspect_err(|error| {
+                    // WalletError is a closed class; never emit object/path bytes.
+                    eprintln!(
+                        concat!("PNDR_SENDER_RESTORE stage=", $stage, " class={}"),
+                        error
+                    );
+                })
+            };
+        }
         let selected = current.statement();
         if pair.original != original.0
             || selected.capacity != pair.capacity
             || selected.pair != pair.identity().map_err(|_| WalletError::Network)?
         {
-            return Err(WalletError::Network);
+            return archive_stage!("CONTEXT", Err(WalletError::Network));
         }
-        archive_reader_tag(pair.capacity, archive_codec)?;
-        {
-            s28_archive_authority(private_root, original)?;
-        }
-        let maps = catalog_maps(pair, providers)?;
+        archive_stage!("CODEC", archive_reader_tag(pair.capacity, archive_codec))?;
+        archive_stage!(
+            "LOCAL_AUTHORITY",
+            s28_archive_authority(private_root, original)
+        )?;
+        let maps = archive_stage!("CATALOG", catalog_maps(pair, providers))?;
         for domain in 0..2 {
             for member in &selected.closure[domain].members {
-                maps[domain].get(member).ok_or(WalletError::Artifact)?;
+                archive_stage!(
+                    "CLOSURE",
+                    maps[domain].get(member).ok_or(WalletError::Artifact)
+                )?;
             }
         }
         let mut retained = Vec::new();
-        for cipher in owner_controls(pair, providers)? {
+        let controls = archive_stage!("CONTROLS", owner_controls(pair, providers))?;
+        for cipher in controls {
             let plain = self.open_owner_record_for_capacity(
                 original,
                 backend,
@@ -495,7 +512,10 @@ impl PinnedArchiveWorker {
             .iter()
             .map(Committed::statement)
             .collect::<Vec<_>>();
-        check_retained_journal(selected, &committed, &retained)?;
+        archive_stage!(
+            "JOURNAL",
+            check_retained_journal(selected, &committed, &retained)
+        )?;
         if !retained.contains(selected) {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -663,6 +683,73 @@ mod tests {
         assert!(
             archive_objects(&publication, &publication, &maps, ArchiveCodec::S28LocalV1).is_err()
         );
+    }
+
+    // Framing/journal DATA only: these cases claim no native signature or proof validation.
+    #[test]
+    fn declared_capacity_retains_more_than_64_distinct_controls_and_deduplicates_both_domains() {
+        let mut pair = pair();
+        pair.capacity = Capacity::DposI5LocalV1;
+        let maximum = pair.capacity.max_transactions();
+        assert!(maximum > 64);
+        let objects = (0..=maximum)
+            .map(|index| {
+                let cipher = [S28_CONTROL_TAG, &(index as u64).to_be_bytes()].concat();
+                let mut association = [0; 140];
+                association[..8].copy_from_slice(&(index as u64).to_be_bytes());
+                association[32..36].copy_from_slice(&(cipher.len() as u32).to_be_bytes());
+                association[36..68].copy_from_slice(&Sha256::digest(&cipher));
+                (association, cipher)
+            })
+            .collect::<Vec<_>>();
+        let admitted = &objects[..maximum];
+        catalog_maps(&pair, [admitted, admitted]).unwrap();
+        let controls = owner_controls(&pair, [admitted, admitted]).unwrap();
+        assert_eq!(controls.len(), maximum);
+        for (actual, (_, expected)) in controls.iter().zip(admitted) {
+            assert_eq!(*actual, expected.as_slice());
+        }
+        assert!(matches!(
+            owner_controls(&pair, [&objects, admitted]),
+            Err(WalletError::Limit)
+        ));
+    }
+
+    #[test]
+    fn declared_capacity_admits_linked_retained_journal_beyond_64_and_refuses_overflow() {
+        let (mut pair, mut template, _) = fixture();
+        pair.capacity = Capacity::DposI5LocalV1;
+        template.capacity = pair.capacity;
+        template.pair = pair.identity().unwrap();
+        let maximum = pair.capacity.max_transactions();
+        assert!(maximum > 64);
+        let mut history = Vec::new();
+        let mut previous = [0; 32];
+        for index in 1..=maximum {
+            let mut statement = template.clone();
+            statement.request[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            statement.native.head = [0; 32];
+            statement.native.head[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            statement.native.parent = previous;
+            previous = statement.native.head;
+            let encoded = statement.encode().unwrap();
+            history.push(Statement::parse_for_capacity(&encoded, pair.capacity).unwrap());
+        }
+        let selected = history.last().unwrap();
+        let committed = history.iter().collect::<Vec<_>>();
+        check_retained_journal(selected, &committed, &history).unwrap();
+        let mut overflow = history.clone();
+        overflow.push(selected.clone());
+        assert!(matches!(
+            check_retained_journal(selected, &committed, &overflow),
+            Err(WalletError::Limit)
+        ));
+        let mut committed_overflow = committed.clone();
+        committed_overflow.push(selected);
+        assert!(matches!(
+            check_retained_journal(selected, &committed_overflow, &history),
+            Err(WalletError::Limit)
+        ));
     }
 
     #[test]

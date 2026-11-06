@@ -25,7 +25,7 @@ use cec_abci::{
     pndr_publication::{Authority, Floor},
     pndr_transport::UnixTransport,
 };
-use cec_core::pndr_publication::{Committed, FENCE, Pair, Statement};
+use cec_core::pndr_publication::{Committed, FENCE, PUBLISH, Pair, Statement};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -183,6 +183,56 @@ pub(crate) fn pre_history_resume(destination: &Path) -> Result<bool> {
             std::ffi::OsString::from("original-inputs"),
             std::ffi::OsString::from("engine-genesis.json"),
         ]))
+}
+
+// Phase DATA only. No imported archive, signing history or writer context may
+// exist in this shape. Fresh signed discovery below must independently exclude
+// a prior FENCE before this continuation can enter the ordinary import path.
+fn empty_archive_resume(destination: &Path) -> Result<bool> {
+    let names = fs::read_dir(destination)
+        .map_err(|_| WalletError::Io)?
+        .map(|entry| entry.map(|e| e.file_name()).map_err(|_| WalletError::Io))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let expected: BTreeSet<_> = [
+        "original-inputs",
+        "engine-genesis.json",
+        "history-cache",
+        "observer-verifier",
+        "archive-work",
+    ]
+    .map(std::ffi::OsString::from)
+    .into_iter()
+    .collect();
+    if names != expected {
+        return Ok(false);
+    }
+    resume_private_file(&destination.join("engine-genesis.json"))?;
+    for name in [
+        "original-inputs",
+        "history-cache",
+        "observer-verifier",
+        "archive-work",
+    ] {
+        let path = destination.join(name);
+        safe(&path)?;
+        let metadata = fs::symlink_metadata(&path).map_err(|_| WalletError::Permissions)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7777 != 0o700
+        {
+            return Err(WalletError::Permissions);
+        }
+        if name != "original-inputs"
+            && fs::read_dir(path)
+                .map_err(|_| WalletError::Io)?
+                .next()
+                .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) const IMPORTED_GUARDED_ARCHIVE_WORKER: &str =
@@ -776,6 +826,19 @@ struct Discovery {
     current_raw: Option<Vec<u8>>,
     history: Vec<Committed>,
     providers: [Objects; 2],
+}
+fn require_unfenced_archive_discovery(discovery: &Discovery) -> Result<()> {
+    // Only called after complete signed two-provider discovery. A local empty
+    // workspace cannot establish whether an earlier takeover happened.
+    if discovery.current.statement().kind != PUBLISH
+        || discovery
+            .history
+            .iter()
+            .any(|c| c.statement().kind == FENCE)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
 }
 fn discover(endpoint: &Path, pair: &Pair) -> Result<Discovery> {
     let raw = Zeroizing::new(guarded(protection::coordinator_request_for_capacity(
@@ -2211,13 +2274,18 @@ fn restore_mode(
     // The separately recognized imported phase is still untrusted DATA. Other
     // partial states keep the existing exact-writer resume contract.
     let resume_pre_history = resume_existing && pre_history_resume(&request.destination)?;
-    let s06_guarded_resume = resume_existing
+    let resume_empty_archive = resume_existing
         && !resume_pre_history
+        && recovery_destination.is_some_and(|profile| profile.is_dpos_s06())
+        && empty_archive_resume(&request.destination)?;
+    let resume_before_import = resume_pre_history || resume_empty_archive;
+    let s06_guarded_resume = resume_existing
+        && !resume_before_import
         && recovery_destination.is_some_and(|profile| profile.is_dpos_s06())
         && s06_imported_fence_resume(&request.destination)?;
     let resume_imported_guarded = s06_guarded_resume
         || resume_existing
-            && !resume_pre_history
+            && !resume_before_import
             && if nam_destination {
                 nam_imported_guarded_resume(&request.destination)?
             } else if matches!(request.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
@@ -2229,7 +2297,7 @@ fn restore_mode(
             } else {
                 false
             };
-    let resume_writer = resume_existing && !resume_pre_history && !resume_imported_guarded;
+    let resume_writer = resume_existing && !resume_before_import && !resume_imported_guarded;
     if resume_imported_guarded && recovery_destination.is_none() && !nam_destination {
         let root = Path::new(I5_RESTORE_ROOT);
         if request.destination != root.join("recovery/r")
@@ -2380,11 +2448,13 @@ fn restore_mode(
     }
     let engine_path = request.destination.join("engine-genesis.json");
     if resume_existing {
-        if read(&engine_path, 32 * 1024 * 1024)?.as_slice() != engine.as_slice() {
-            return Err(WalletError::Network);
+        if restore_stage("ENGINE_RETAINED_READ", read(&engine_path, 32 * 1024 * 1024))?.as_slice()
+            != engine.as_slice()
+        {
+            return restore_stage("ENGINE_RETAINED_BINDING", Err(WalletError::Network));
         }
     } else {
-        write(&engine_path, &engine)?;
+        restore_stage("ENGINE_INITIAL_WRITE", write(&engine_path, &engine))?;
     }
     let _helper_pin = restore_stage(
         "HISTORY_HELPER_PIN",
@@ -2392,13 +2462,18 @@ fn restore_mode(
     )?;
     // Original protected pins alone appoint initialization trust. Freshly
     // deriving compiled material does not authorize a changed proof profile.
-    let artifacts =
-        Arc::new(cec_nam::proof::Artifacts::derive().map_err(|_| WalletError::Artifact)?);
-    let trust = current_history.initialization_trust()?;
+    let artifacts = Arc::new(restore_stage(
+        "PROOF_ARTIFACTS_DERIVE",
+        cec_nam::proof::Artifacts::derive().map_err(|_| WalletError::Artifact),
+    )?);
+    let trust = restore_stage(
+        "INITIALIZATION_TRUST",
+        current_history.initialization_trust(),
+    )?;
     if artifacts.identity() != trust.genesis.proof {
-        return Err(WalletError::Network);
+        return restore_stage("ORIGINAL_PROOF_IDENTITY", Err(WalletError::Network));
     }
-    let authorization = current_history.authorization()?;
+    let authorization = restore_stage("ORIGINAL_AUTHORIZATION", current_history.authorization())?;
     let load = if s06 {
         ApplicationGenesis::load_dpos_s06_local_with_cancel
     } else if s12 {
@@ -2412,19 +2487,32 @@ fn restore_mode(
     } else {
         ApplicationGenesis::load_dpos_i5_local_with_cancel
     };
-    let genesis = Arc::new(guarded(load(
-        &request.history_helper.path,
-        &engine_path,
-        engine_hash,
-        original.0[32..64]
-            .try_into()
-            .map_err(|_| WalletError::Artifact)?,
-        artifacts,
-        &trust,
-        &authorization,
-        Arc::new(AtomicBool::new(false)),
-        deadline,
-    ))?);
+    let genesis = Arc::new(guarded(
+        load(
+            &request.history_helper.path,
+            &engine_path,
+            engine_hash,
+            original.0[32..64]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            artifacts,
+            &trust,
+            &authorization,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .inspect_err(|error| {
+            use cec_abci::genesis::BootstrapError;
+            let class = match error {
+                BootstrapError::Native(_) => "Native",
+                BootstrapError::Wrapper(_) => "Wrapper",
+                BootstrapError::Ledger(_) => "Ledger",
+                BootstrapError::Crypto(_) => "Crypto",
+                BootstrapError::Contract => "Contract",
+            };
+            eprintln!("PNDR_OWNER_RESTORE stage=GENESIS_LOAD bootstrap_class={class}");
+        }),
+    )?);
     let context = genesis.ledger().context();
     if original.0[..32] != context.network
         || original.0[32..64] != context.config
@@ -2507,7 +2595,7 @@ fn restore_mode(
     }
     let quarantine = request.destination.join("restored");
     let blocks = request.destination.join("history-cache");
-    if resume_writer || resume_imported_guarded {
+    if resume_writer || resume_imported_guarded || resume_empty_archive {
         restore_stage(
             "HISTORY_CACHE_REOPEN",
             crate::pndr_owner_setup::private_directory(&blocks),
@@ -2676,6 +2764,15 @@ fn restore_mode(
     } else {
         (discover(&request.coordinator, &pair)?, None)
     };
+    if resume_empty_archive {
+        if selected.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        restore_stage(
+            "EMPTY_ARCHIVE_UNFENCED_DISCOVERY",
+            require_unfenced_archive_discovery(&discovered),
+        )?;
+    }
     let selected_pair = selected
         .as_ref()
         .map(|s| s.anchor.pair().clone())
@@ -2834,6 +2931,11 @@ fn restore_mode(
                         .kit
                         .workspace
                         .join("imported-guarded-observer-verifier")
+                } else if resume_empty_archive {
+                    request
+                        .kit
+                        .workspace
+                        .join("empty-archive-observer-verifier")
                 } else {
                     request.destination.join("observer-verifier")
                 },
@@ -2880,18 +2982,29 @@ fn restore_mode(
                 request.archive_codec.into(),
             )?
         } else {
-            directory(&work)?;
-            archive.recover_discovered_sender_archive_for_codec(
-                &original,
-                &inputs.join("software-backend"),
-                &pair,
-                &discovered.current,
-                &discovered.history,
-                [&discovered.providers[0], &discovered.providers[1]],
-                &work,
-                &quarantine,
-                request.archive_codec.into(),
-            )?
+            if resume_empty_archive {
+                restore_stage(
+                    "ARCHIVE_WORK_REOPEN",
+                    crate::pndr_owner_setup::private_directory(&work),
+                )?;
+            } else {
+                restore_stage("ARCHIVE_WORK_CREATE", directory(&work))?;
+            }
+            archive
+                .recover_discovered_sender_archive_for_codec(
+                    &original,
+                    &inputs.join("software-backend"),
+                    &pair,
+                    &discovered.current,
+                    &discovered.history,
+                    [&discovered.providers[0], &discovered.providers[1]],
+                    &work,
+                    &quarantine,
+                    request.archive_codec.into(),
+                )
+                .inspect_err(|error| {
+                    eprintln!("PNDR_OWNER_RESTORE stage=ARCHIVE_IMPORT class={error}");
+                })?
         };
         // Persist before any owner FENCE or activation. Later catalog discovery
         // can still fail; the sole actor must refuse that partial destination
@@ -4141,6 +4254,116 @@ mod tests {
         assert!(!pre_history_resume(&root).unwrap());
         fs::remove_dir(root.join("original-inputs")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn empty_archive_resume_preserves_inputs_and_refuses_added_or_nonempty_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "cec-empty-archive-resume-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        for name in [
+            "original-inputs",
+            "history-cache",
+            "observer-verifier",
+            "archive-work",
+        ] {
+            directory(&root.join(name)).unwrap();
+        }
+        write(
+            &root.join("engine-genesis.json"),
+            b"shape-only; no authority",
+        )
+        .unwrap();
+        let original = root.join("original-inputs/kit-materialized");
+        write(&original, b"retained-original-inputs").unwrap();
+        let before = fs::read(&original).unwrap();
+        assert!(empty_archive_resume(&root).unwrap());
+        for name in ["history-cache", "observer-verifier", "archive-work"] {
+            let retained = root.join(name).join("retained-state");
+            write(&retained, b"must not erase").unwrap();
+            assert!(!empty_archive_resume(&root).unwrap());
+            assert_eq!(fs::read(&retained).unwrap(), b"must not erase");
+            fs::remove_file(retained).unwrap();
+        }
+        for name in ["writer-context", "same-pair-fence", "restored"] {
+            write(&root.join(name), b"later-state").unwrap();
+            assert!(!empty_archive_resume(&root).unwrap());
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        let observer = root.join("observer-verifier");
+        fs::set_permissions(&observer, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            empty_archive_resume(&root),
+            Err(WalletError::Permissions)
+        ));
+        fs::set_permissions(&observer, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(&observer).unwrap();
+        std::os::unix::fs::symlink(root.join("history-cache"), &observer).unwrap();
+        assert!(matches!(
+            empty_archive_resume(&root),
+            Err(WalletError::Permissions)
+        ));
+        assert_eq!(fs::read(original).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_archive_resume_refuses_genuine_signed_current_or_historical_fence() -> Result<()> {
+        use cec_core::pndr_publication as w;
+        let (pair, raw, _) = signed_discovery(w::Capacity::DposI5LocalV1, 2)?;
+        let discovery = decode_discovery(&raw, &pair)?;
+        require_unfenced_archive_discovery(&discovery)?;
+        let previous = discovery.current;
+        let mut statement = previous.statement().clone();
+        statement.kind = w::FENCE;
+        statement.request = [90; 32];
+        statement.native.parent = statement.native.head;
+        statement.next_session = [91; 32];
+        statement.next_grants = [[92; 32], [93; 32]];
+        let fence = sign_test_statement(&pair, statement, &previous)?;
+        let guarded = Discovery {
+            current: fence,
+            current_raw: None,
+            history: vec![previous],
+            providers: [vec![], vec![]],
+        };
+        assert!(matches!(
+            require_unfenced_archive_discovery(&guarded),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        let fence = guarded.current;
+        let (generation, session) = epoch(&fence)?;
+        let mut statement = fence.statement().clone();
+        statement.kind = w::PUBLISH;
+        statement.request = [94; 32];
+        statement.generation = generation;
+        statement.session = session;
+        statement.native.head = [95; 32];
+        statement.native.command_kind = 2;
+        statement.next_session = [0; 32];
+        statement.next_grants = [[0; 32]; 2];
+        statement.expected = [[0; 112]; 2];
+        let mut history = guarded.history;
+        let current = sign_test_statement(&pair, statement, &fence)?;
+        history.push(fence);
+        let guarded = Discovery {
+            current,
+            current_raw: None,
+            history,
+            providers: [vec![], vec![]],
+        };
+        assert!(matches!(
+            require_unfenced_archive_discovery(&guarded),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        Ok(())
     }
 
     fn imported_guarded_fixture() -> PathBuf {

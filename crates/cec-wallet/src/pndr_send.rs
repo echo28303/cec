@@ -18,6 +18,20 @@ pub(crate) enum SubmissionTransport<'a> {
     Local(&'a crate::pndr_owner_runtime::CheckedLocalSelection),
 }
 impl SubmissionTransport<'_> {
+    fn retry_prequeue_notready(
+        &self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        request: &cec_api::Request,
+    ) -> bool {
+        match self {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::Local(_) => {
+                genesis.ledger().descriptor().dpos_s06_local()
+                    && matches!(request, cec_api::Request::SubmitPayment { .. })
+            }
+            _ => false,
+        }
+    }
     fn request_deadline(&self) -> Option<std::time::Instant> {
         match self {
             Self::Private(_) => cec_abci::pndr_transport::current_request_deadline(),
@@ -52,6 +66,45 @@ impl SubmissionTransport<'_> {
             Self::Local(selection) => selection.post_guarded(request, maximum, timeout, guard),
         }
     }
+}
+
+/// Only the exact decoded prequeue refusal permits another local attempt.
+/// Each call reruns the checked transport's readiness and write authorization.
+/// Divide the original I/O allowance rather than granting another allowance;
+/// synchronous guards remain bounded by the same absolute caller parent.
+fn submit_with_prequeue_notready(
+    retry: bool,
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+    mut post: impl FnMut(Duration) -> cec_api::Result<cec_api::Response>,
+) -> cec_api::Result<cec_api::Response> {
+    let attempts = if retry { 3 } else { 1 };
+    let allowance = timeout / attempts;
+    if allowance.is_zero() {
+        return Err(cec_api::Code::Unavailable);
+    }
+    for attempt in 1..=attempts {
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(cec_api::Code::Unavailable);
+        }
+        // Err includes uncertain transport, guard and response-hook failures.
+        // None of those authorize another HTTP request.
+        let response = post(allowance)?;
+        if !response.ok {
+            eprintln!(
+                "PNDR_SUBMIT stage=NATIVE_RESPONSE attempt={attempt} api_code={}",
+                response.code.map_or(0, |code| code as u16)
+            );
+        }
+        if attempt == attempts
+            || response.ok
+            || response.code != Some(cec_api::Code::NotReady)
+            || response.data.is_some()
+        {
+            return Ok(response);
+        }
+    }
+    unreachable!("nonzero bounded attempt count")
 }
 
 /// A previously obtained Reserve is immutable owner evidence. Validate its
@@ -1651,7 +1704,12 @@ impl WalletV2 {
             // Checked transport never changes policy or endpoint on failure.
             // Both HTTP implementations invoke this gate again on every actual
             // write, including later writes after backpressure or reply loss.
-            selection.post_guarded(&request, max_response, timeout, &mut guard)
+            submit_with_prequeue_notready(
+                selection.retry_prequeue_notready(genesis, &request),
+                timeout,
+                deadline,
+                |allowance| selection.post_guarded(&request, max_response, allowance, &mut guard),
+            )
         };
         eprintln!("PNDR_SUBMIT stage=GUARDED_HTTP returned");
         if let Some(error) = guard_failure {
@@ -2151,3 +2209,7 @@ fn verify_nam(view: &VerifiedIncremental, bytes: &[u8]) -> Result<CheckedOwnerOp
 #[cfg(test)]
 #[path = "pndr_fee_tests.rs"]
 mod fee_tests;
+
+#[cfg(test)]
+#[path = "pndr_submit_tests.rs"]
+mod submit_tests;

@@ -113,6 +113,23 @@ cut. Release alone does not imply current readiness. The controller pins one
 canonical transition before the first seal, reconciles every retained pending cut,
 and derives all four membership slots and the committed reference from that pin.
 
+The S06 controller schedules actual dispatch near E-1/E using the active signers'
+native heights. It does not treat that observation as a lease: post-hook owner
+authorization and each live writer recheck remain. Manifest/completion assembly
+does not consume checkpoint history; canonical capture stays in normal owner/
+snapshot steps and final audit rather than adding successor waits inside the gate.
+Completed subset scenario evidence is reused as history, with fresh readiness
+still required at the subsequent dispatch. Two separately selected same-original
+held-transfer corrections retain the old candidate, Reserve, locks and deadline.
+Each has one durable STARTED marker and its own two-cut allowance; the final
+selection also binds the first selection and consumed marker. No gate is
+replenished. With the redundant final pre-proof gate removed, 23 ordinary/scenario
+gates plus two correction gates have an upper bound of50 completed cuts under
+T50. S06 ordinary Submit alone may retry an exact decoded prequeue NotReady
+envelope up to three calls within the original aggregate I/O allowance, rerunning
+every dispatch/write guard. Uncertain transport errors never retry. Native/public
+liveness policy and prior UNKNOWN outcomes remain unchanged.
+
 Earlier profiles reserve 512 KiB of candidate/dependency capacity per signer and
 2 MiB for the global union, including full weighted certificates. Their report
 limit remains 4 MiB. S06v3 reserves 1 MiB per signer and 4 MiB for the union, with
@@ -154,6 +171,12 @@ candidate per remaining authority, including the current authority. The original
 four-slot certificate bound remains reserved after removal. Creation, optional
 admission and reopen check actual journal bytes plus remaining credit against
 the unchanged 64 GiB ceiling. The ceiling allocates no disk space.
+
+The owner archive reader follows that already-selected publication capacity for
+control enumeration, retained journal length and ancestry depth. It does not
+impose an unrelated 64-entry recovery ceiling or truncate authenticated history.
+This reader correction changes neither the capacity identity nor T50; unknown or
+disjoint controls and incomplete signed histories remain guarded.
 
 `CEC-STORE-DPOS-P4-2` is the current guarded store format. Earlier descriptor/store
 contracts cannot select or convert into it. Earlier artifacts and histories stay
