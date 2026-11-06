@@ -1,0 +1,10 @@
+[package]
+name = "cec-disclosure"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cec-nam = { path = "../cec-nam" }
+zeroize = ">=1.9.0, <=1.9.1"

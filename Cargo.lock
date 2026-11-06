@@ -653,6 +653,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cec-disclosure"
+version = "0.1.0"
+dependencies = [
+ "cec-nam",
+ "zeroize",
+]
+
+[[package]]
 name = "cec-lab"
 version = "0.1.0"
 dependencies = [
