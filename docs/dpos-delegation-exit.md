@@ -81,9 +81,11 @@ ordinary signed follow-on replay and exact private Confirm.
 Detached staking submissions retain candidate-bound native error replies and
 transport uncertainty instead of silently losing the worker result. Only a
 canonical native `NOT_READY` reply permits an automatic retry: at most three
-attempts send the same bytes through fresh publication/write guards, within one
-90-second wall deadline capped by the original parent. Each attempt has at most
-30 seconds of I/O. Failed guards, malformed replies and transport errors remain
+attempts send the same bytes through fresh publication/write guards, within the
+unchanged original parent when one exists. Each attempt has at most30 seconds of
+I/O, preserving the original90-second aggregate I/O ceiling. Fresh synchronous
+authorization retains its existing separate transport allowance; no new wall
+deadline is minted or renewed. Failed guards, malformed replies and transport errors remain
 `UNKNOWN`; native error replies are `DEFERRED`. Neither releases inputs or proves
 financial finality. The native harness captures either outcome and stops polling
 for success. Signed inclusion and private Confirm remain separate checks.
