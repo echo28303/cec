@@ -62,6 +62,21 @@ def run(args):
     selected = [Path(row['file']) for row in receipts]
     grants = [Path(item['grant_file']) for item in exports]
     keys = [Path(item['audit_key_file']) for item in exports]
+    original_verification = read(root / 'results/view-s07-verification.json')
+    need(original_verification['status'] == 'PASS', 'VIEW_ORIGINAL_VERIFICATION')
+    supplied = original_verification['supplied_inputs']
+    for paths_used, prior in (
+            (trust, supplied['public_trust']),
+            (expectation_paths, supplied['approved_expectations']),
+            ([Path(item['blocks']) for item in expectations],
+             [entry for group in supplied['histories'] for entry in group])):
+        need([entry for path in paths_used for entry in validation.inventory(path)] == prior,
+             'VIEW_ORIGINAL_INPUT_INVENTORY')
+    for path, prior in zip(selected + grants, supplied['per_process'][:4]):
+        need(prior['expected_result'] == 'PASS' and digest(path) == prior['selected_input'][0]['sha256'],
+             'VIEW_ORIGINAL_SELECTED_BYTES')
+    for path, prior in zip(keys, supplied['per_process'][2:4]):
+        need(digest(path) == prior['audit_key'][0]['sha256'], 'VIEW_ORIGINAL_AUDIT_KEY_BYTES')
     for index, (expected, exported) in enumerate(zip(expectations, exports)):
         cut = baseline['cuts'][index]
         need((int(expected['cut']), int(expected['replay_height'])) == (cut['F'], cut['R'])
@@ -80,7 +95,12 @@ def run(args):
              *(Path(item['blocks']) for item in expectations)]
 
     def inventory():
-        return [entry for path in paths for entry in validation.inventory(path)]
+        entries = [entry for path in paths for entry in validation.inventory(path)]
+        for entry in entries:
+            metadata = Path(entry['path']).stat()
+            entry.update(inode=metadata.st_ino, mode=metadata.st_mode, uid=metadata.st_uid,
+                         mtime_ns=metadata.st_mtime_ns)
+        return entries
 
     before = inventory()
     validation.private_directory(output)

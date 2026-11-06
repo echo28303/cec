@@ -19,8 +19,9 @@ automatic future-note scan or whole-wallet enumeration is supported.
 | `verify` with `--control-mode nullifier` | Knowledge plus selected-note spent status through F |
 | `verify-snapshot` / `verify-grant` | The selected rows and sums in required `receipt-only`, `control-only` or `nullifier` mode |
 
-The owner must already have authenticated history through signed successor R=F+1.
-Preview the exact selection, approve its displayed fields, then export to a new
+The standalone verifier authenticates history through signed successor R=F+1;
+snapshot export also requires the owner synchronized through R. Preview the exact
+selection, approve its displayed fields, then export to a new
 absolute file in an existing canonical owned mode0700 directory:
 
 ```sh
