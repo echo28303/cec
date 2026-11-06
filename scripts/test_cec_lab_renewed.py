@@ -1862,6 +1862,169 @@ class S06StableHistoryTests(unittest.TestCase):
             self.assertEqual(len(events),3)
 
 
+class S06PayoutRunwayTests(unittest.TestCase):
+    def load(self, root, *names):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Journey')
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'exit_reservation_boundary']
+        nodes += [n for n in journey.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        def need(ok, code):
+            if not ok:raise RuntimeError(code)
+        namespace = dict(base=types.SimpleNamespace(ROOT=root, encoded=lambda v:json.dumps(v).encode()),
+            base64=__import__('base64'), need=need, read=lambda p:json.loads(p.read_text()),
+            exact=lambda p,b:p.write_bytes(b))
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), namespace)
+        return namespace
+
+    def test_proof_and_check_precede_220_runway_and_first_handover(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s06-payout-order-') as temporary:
+            root = Path(temporary)
+            (root/'requests').mkdir(); (root/'results').mkdir()
+            ns = self.load(root, 'prepare_staking', 'settle')
+            for label, runway, retained in [('restored-realize-exit',220,False),
+                    ('alice-full-self-exit',120,False), ('bob-pending-topup',100,False),
+                    ('restored-realize-exit',None,True)]:
+                with self.subTest(label=label, retained=retained):
+                    events = []
+                    marker = root/'requests'/f'{label}-submit.retained'
+                    if retained:marker.write_bytes(b'original-retained-command')
+                    def command(name, owner, operation):
+                        suffix = name.rsplit('-',1)[1]; events.append(suffix)
+                        if suffix == 'prepare':return dict(response=dict(staking=dict(plan='11'*32)))
+                        if suffix == 'prove':return dict(status=dict(plans=[dict(plan='11'*32, tx='22'*32)]))
+                        if suffix == 'confirmed':return dict(response=dict(staking=dict(transaction='22'*32,height=1923)))
+                        return {}
+                    runner = types.SimpleNamespace(command=command, height=lambda:1923,
+                        reserve_before_removal=lambda n:events.append(('runway',n)),
+                        handover=lambda retained_continuation=False:events.append(('handover',retained_continuation)),
+                        api=lambda *a,**k:dict(status='CHECKPOINTED',checkpoint_height=1923),
+                        until=lambda *a,**k:1923, history=lambda h:None,
+                        plan=dict(controller_seconds=7200),native_correction_scope=None)
+                    runner.prepare_staking = types.MethodType(ns['prepare_staking'],runner)
+                    result = ns['settle'](runner,label,1,dict(op='realize'))
+                    self.assertEqual(result['transaction'],'22'*32)
+                    expected = ['prepare','prove','check']
+                    if runway is not None:expected.append(('runway',runway))
+                    expected += [('handover',retained),'submit','confirmed']
+                    self.assertEqual(events,expected)
+            self.assertIsNone(ns['exit_reservation_boundary'](1923,220))
+            self.assertEqual(ns['exit_reservation_boundary'](1941,220),2163)
+
+    def test_release8_is_refused_before_new_seal_but_retained_or_sealed_cut_continues(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s06-payout-seal-') as temporary:
+            root = Path(temporary); (root/'results').mkdir()
+            ns = self.load(root,'handover','payout_release_limit')
+            nodes = [dict(comet_public_key_hex=f'{i:064x}',cec_public_key_hex=f'{i+10:064x}') for i in range(3)]
+            vector = dict(validators=[dict(pub_key=dict(value=ns['base64'].b64encode(bytes.fromhex(n['comet_public_key_hex'])).decode()),voting_power=p)
+                for n,p in zip(nodes,(4,3,1))])
+            for i in range(7):(root/'results'/f'handover-{i}.json').write_text('{}')
+            for retained,sealed,ready,done,allowed in [(False,False,False,0,False),
+                    (False,False,False,1,False),(True,False,False,0,True),
+                    (False,True,False,0,True),(False,False,True,0,True),
+                    (False,False,False,2,True)]:
+                with self.subTest(retained=retained,sealed=sealed,ready=ready,done=done):
+                    for index,label in enumerate(('retain-exact-redemption-fee','exact-redeemed-note-onward')):
+                        path = root/'results'/f'{label}.json'
+                        if index < done:path.write_text('{}')
+                        elif path.exists():path.unlink()
+                    events = []
+                    def fee_control(node, operation):
+                        events.append(operation)
+                        if operation == 'status':return dict(financial_ready=ready,sealed=sealed)
+                        raise RuntimeError('TEST_REACHED_ORIGINAL_SEAL')
+                    runner = types.SimpleNamespace(api=lambda *a,**k:vector,height=lambda:2163,
+                        nodes=nodes,fee_control=fee_control,financial_members={n['cec_public_key_hex'] for n in nodes})
+                    runner.payout_release_limit = types.MethodType(ns['payout_release_limit'],runner)
+                    if ready:ns['handover'](runner,retained_continuation=retained)
+                    else:
+                        message = 'TEST_REACHED_ORIGINAL_SEAL' if allowed else 'S06_PAYOUT_BEFORE_NEW_RELEASE8'
+                        with self.assertRaisesRegex(RuntimeError,'^'+message+'$'):
+                            ns['handover'](runner,retained_continuation=retained)
+                    self.assertEqual('seal' in events,allowed and not ready)
+            events = []
+            runner = types.SimpleNamespace(api=lambda *a,**k:vector,height=lambda:2163,
+                nodes=nodes,fee_control=lambda node,op:(events.append(op) or dict(financial_ready=False,sealed=False)))
+            ns['handover'](runner,sealed_only=True)
+            self.assertEqual(events,['status']*3)
+
+    def test_release7_at_1941_refuses_before_wait_on_restart_or_post_handover(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s06-payout-no-wait-') as temporary:
+            root = Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns = self.load(root,'settle','reserve_before_removal','payout_release_limit')
+            for restart in (False,True):
+                with self.subTest(restart=restart):
+                    for path in (root/'results').glob('handover-*.json'):path.unlink()
+                    for i in range(7 if restart else 6):(root/'results'/f'handover-{i}.json').write_text('{}')
+                    height = [1941 if restart else 1923]; events = []
+                    def forbidden(*a,**k):raise AssertionError('wait/history/Submit after release7')
+                    def handover(retained_continuation=False,sealed_only=False):
+                        events.append(('handover',retained_continuation,sealed_only))
+                        if not sealed_only:
+                            (root/'results/handover-7.json').write_text('{}'); height[0]=1941
+                    runner = types.SimpleNamespace(height=lambda:height[0],handover=handover,
+                        until=forbidden,history=forbidden,command=forbidden,
+                        prepare_staking=lambda *a:('11'*32,'22'*32))
+                    for name in ('reserve_before_removal','payout_release_limit'):
+                        setattr(runner,name,types.MethodType(ns[name],runner))
+                    with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_BEFORE_RUNWAY_WAIT$'):
+                        if restart:runner.reserve_before_removal(220)
+                        else:ns['settle'](runner,'restored-realize-exit',1,{})
+                    expected = [(False,True)] if restart else [(False,False),(False,True)]
+                    self.assertEqual([(retained,sealed) for _,retained,sealed in events],expected)
+                    self.assertEqual(height[0],1941)
+
+    def test_sealed_cut_reconciles_before_runway_and_count_are_rechecked(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s06-payout-sealed-wait-') as temporary:
+            root = Path(temporary); (root/'results').mkdir()
+            ns = self.load(root,'reserve_before_removal','payout_release_limit')
+            for reconciled_height in (1941,2163):
+                with self.subTest(reconciled_height=reconciled_height):
+                    for path in (root/'results').glob('handover-*.json'):path.unlink()
+                    for i in range(6):(root/'results'/f'handover-{i}.json').write_text('{}')
+                    height = [1941]; events = []
+                    def forbidden(*a,**k):raise AssertionError('new boundary wait before pending payout')
+                    def handover(retained_continuation=False,sealed_only=False):
+                        self.assertTrue(sealed_only)
+                        events.append('reconcile-original-sealed-cut')
+                        (root/'results/handover-7.json').write_text('{}')
+                        height[0]=reconciled_height
+                    runner = types.SimpleNamespace(height=lambda:height[0],handover=handover,
+                        until=forbidden,history=forbidden)
+                    runner.payout_release_limit = types.MethodType(ns['payout_release_limit'],runner)
+                    if reconciled_height == 1941:
+                        with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_BEFORE_RUNWAY_WAIT$'):
+                            ns['reserve_before_removal'](runner,220)
+                    else:ns['reserve_before_removal'](runner,220)
+                    self.assertEqual(events,['reconcile-original-sealed-cut'])
+                    self.assertEqual(height[0],reconciled_height)
+
+    def test_fresh_payout_checks_epoch_runway_before_and_after_handover(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s06-payout-epoch-') as temporary:
+            root = Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns = self.load(root,'transfer')
+            for label in ('retain-exact-redemption-fee','exact-redeemed-note-onward'):
+                for first,after,retained,expected in [(2061,2061,False,[]),
+                        (2020,2061,False,[('handover',False)]),
+                        (1923,1923,False,[('handover',False),'dispatch']),
+                        (2061,2061,True,[('handover',True),'dispatch'])]:
+                    with self.subTest(label=label, first=first, after=after, retained=retained):
+                        marker = root/'requests'/f'{label}-approval.json'
+                        if retained:marker.write_text('{}')
+                        elif marker.exists():marker.unlink()
+                        events = []; height = [first]
+                        def handover(retained_continuation=False):
+                            events.append(('handover',retained_continuation)); height[0]=after
+                        def step(*a,**k):
+                            events.append('dispatch'); raise RuntimeError('TEST_REACHED_ORIGINAL_TRANSFER')
+                        runner = types.SimpleNamespace(height=lambda:height[0],handover=handover,
+                            step=step,plan=dict(offered_fee_atoms=1))
+                        message = 'TEST_REACHED_ORIGINAL_TRANSFER' if 'dispatch' in expected else 'S06_FRESH_PAYOUT_TRANSFER_HEADROOM'
+                        with self.assertRaisesRegex(RuntimeError,'^'+message+'$'):
+                            ns['transfer'](runner,label,1,2,10)
+                        self.assertEqual(events,expected)
+
+
 class S06ExitRunwayTests(unittest.TestCase):
     def test_original_exit_waits_for_reservation_runway_and_transition_completion(self):
         source = DRIVER.with_name('dpos-s06.py')
@@ -1882,7 +2045,7 @@ class S06ExitRunwayTests(unittest.TestCase):
         for invalid in (0,240,True):
             with self.subTest(runway=invalid),self.assertRaisesRegex(RuntimeError,'^S06_RESERVATION_RUNWAY$'):
                 boundary(1340,invalid)
-        heights = iter([948,963])
+        heights = iter([948,948,963])
         events = []
         def until(observe,predicate,code,seconds):
             self.assertEqual(code,'S06_OLD_AUTHORITY_RESERVATION_RUNWAY')
@@ -1890,9 +2053,11 @@ class S06ExitRunwayTests(unittest.TestCase):
             self.assertTrue(predicate(963))
             events.append(('wait',963))
         runner = types.SimpleNamespace(height=lambda:next(heights),until=until,
+            handover=lambda sealed_only=False:events.append(('sealed-only',sealed_only)),
+            payout_release_limit=lambda:False,
             history=lambda h:events.append(('history',h)),plan=dict(controller_seconds=21600))
         namespace['reserve_before_removal'](runner)
-        self.assertEqual(events,[('wait',963),('history',963)])
+        self.assertEqual(events,[('sealed-only',True),('wait',963),('history',963)])
 
 
 class S06RestoreContinuationTests(unittest.TestCase):

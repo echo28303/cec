@@ -611,7 +611,6 @@ class Journey(base.Journey):
 
     def prepare_staking(self,label,owner,operation):
         root = base.ROOT
-        self.handover()
         retained = root/'requests'/f'{label}-prepare.json'
         operation = read(retained)['operation'] if retained.exists() else operation() if callable(operation) else operation
         prepared = self.command(label+'-prepare',owner,operation)['response']['staking']
@@ -626,15 +625,16 @@ class Journey(base.Journey):
         root = base.ROOT
         if (root/'results'/f'{label}-confirmed.json').exists(): return read(root/'results'/f'{label}-confirmed.json')['response']['staking']
         plan,tx = self.prepare_staking(label,owner,operation)
-        runway = {'alice-full-self-exit':120,'bob-pending-topup':100}.get(label)
-        if runway is not None and not (root/'requests'/f'{label}-submit.retained').exists():
+        retained = (root/'requests'/f'{label}-submit.retained').exists()
+        runway = {'alice-full-self-exit':120,'bob-pending-topup':100,'restored-realize-exit':220}.get(label)
+        if runway is not None and not retained:
             # Recheck after handover work, immediately before first Submit.
             # Every attempted Submit retains its original continuation path.
             while True:
                 self.reserve_before_removal(runway)
                 self.handover()
                 if exit_reservation_boundary(self.height(),runway) is None:break
-        else:self.handover()
+        else:self.handover(retained_continuation=retained)
         self.command(label+'-submit',owner,dict(op='submit',plan=plan))
         if label == 'bob-move' and self.native_correction_scope == 'S06 run-02 financial completion capacity correction':
             self.continue_original_move_submission(label,owner,plan)
@@ -649,10 +649,22 @@ class Journey(base.Journey):
         need(confirmed['transaction'] == tx and confirmed['height'] == at,'S06_AUTHENTICATED_EXACT_CONFIRM')
         return confirmed
 
+    def payout_release_limit(self):
+        completed = list((base.ROOT/'results').glob('handover-*.json'))
+        payouts_done = all((base.ROOT/'results'/f'{label}.json').exists()
+            for label in ('retain-exact-redemption-fee','exact-redeemed-note-onward'))
+        return len(completed) >= 7 and not payouts_done
+
     def reserve_before_removal(self,runway=120):
         while True:
             through = exit_reservation_boundary(self.height(),runway)
             if through is None:return
+            # Reconcile an original sealed cut before considering any wait.
+            # The probe never starts a new cut just to check.
+            self.handover(sealed_only=True)
+            through = exit_reservation_boundary(self.height(),runway)
+            if through is None:return
+            need(not self.payout_release_limit(),'S06_PAYOUT_BEFORE_RUNWAY_WAIT')
             need(through+240 < 4096,'S06_EPOCH_HEADROOM')
             self.until(self.height,lambda h:h>=through,'S06_OLD_AUTHORITY_RESERVATION_RUNWAY',
                        seconds=self.plan['controller_seconds'])
@@ -724,7 +736,7 @@ class Journey(base.Journey):
         self.history(effective+1)
         return effective
 
-    def handover(self):
+    def handover(self,retained_continuation=False,sealed_only=False):
         # The native chain chooses its target first; financial readiness never
         # gates rewards or scheduled membership changes.
         vector = self.api(1,'get_native_validators',height=self.height())
@@ -736,6 +748,12 @@ class Journey(base.Journey):
         need(len(target) == len(native) and len(target) in (3,4),'S06_KNOWN_NATIVE_SUBSET')
         states = [self.fee_control(node,'status') for node in target]
         if all(row['financial_ready'] for row in states): return
+        # Scheduling only: core admission still owns MAX8 and known facts.
+        # An already sealed cut must finish unchanged, including after restart.
+        sealed = any(row.get('sealed') is True for row in states)
+        if sealed_only and not sealed:return
+        if not retained_continuation and not sealed:
+            need(not self.payout_release_limit(),'S06_PAYOUT_BEFORE_NEW_RELEASE8')
         old = [node for node in self.nodes if node['cec_public_key_hex'] in self.financial_members]
         exercise_subset = len(old) == 4 and len(target) == 3
         reports = [self.fee_control(node,'seal')['report_b64'] for node in old[:-1]]
@@ -799,12 +817,13 @@ class Journey(base.Journey):
                  and any(row['origin'] == record['transaction'] and row['asset'] == '00'*32
                      and int(row['amount']) == amount for row in read(intake)['notes']),'S06_RETAINED_TRANSFER_INTAKE')
             return record['transaction']
-        self.handover()
-        if (label in ('retain-exact-redemption-fee','exact-redeemed-note-onward')
-            and not (root/'requests'/f'{label}-approval.json').exists()):
-            # The earlier ordinary intake used 36 blocks; leave room for this
-            # larger recovered archive before admission changes at release8.
-            need(self.height()+100 <= 1920,'S06_FRESH_PAYOUT_TRANSFER_HEADROOM')
+        retained = (root/'requests'/f'{label}-approval.json').exists()
+        fresh_payout = label in ('retain-exact-redemption-fee','exact-redeemed-note-onward') and not retained
+        if fresh_payout:
+            need(exit_reservation_boundary(self.height(),100) is None,'S06_FRESH_PAYOUT_TRANSFER_HEADROOM')
+        self.handover(retained_continuation=retained)
+        if fresh_payout:
+            need(exit_reservation_boundary(self.height(),100) is None,'S06_FRESH_PAYOUT_TRANSFER_HEADROOM')
         self.step('transfer',CEC_DPOS_S06_REQUEST=str(path))
         tx = read(root/'results'/f'{label}.json')['transaction']
         def included():

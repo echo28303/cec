@@ -50,6 +50,58 @@ fn retired_preparation_selectors_never_authorize_a_fresh_run() {
     }
 }
 
+// Local scheduling only: observe the authenticated target's signed follow-on,
+// retain 100 blocks before the next snapshot, and avoid its H/H+1/E transition.
+// Native readiness, MAX8 admission and exact retained continuation still apply.
+fn fresh_payout_transfer_epoch_runway(target: u64) -> bool {
+    if target == 0 {
+        return false;
+    }
+    let Some(observed) = target.checked_add(1) else {
+        return false;
+    };
+    let Some(through) = observed.checked_add(100) else {
+        return false;
+    };
+    let maximum = cec_ledger::staking::MAX_BLOCKS as u64;
+    if observed >= maximum || through > maximum {
+        return false;
+    }
+    let epoch = cec_ledger::staking::EPOCH;
+    let offset = observed % epoch;
+    (observed < epoch || offset >= 3) && epoch - offset >= 100
+}
+
+#[test]
+fn fresh_payout_transfer_epoch_runway_keeps_snapshot_transition_and_horizon() {
+    let snapshot = 8 * cec_ledger::staking::EPOCH;
+    // Inputs below are observed heights; the authenticated target is one less.
+    for (observed, allowed) in [
+        (snapshot - 100, true),
+        (snapshot - 99, false),
+        (snapshot, false),
+        (snapshot + 1, false),
+        (snapshot + 2, false),
+        (snapshot + 3, true),
+        (snapshot + cec_ledger::staking::EPOCH - 100, true),
+        (snapshot + cec_ledger::staking::EPOCH - 99, false),
+    ] {
+        assert_eq!(fresh_payout_transfer_epoch_runway(observed - 1), allowed);
+    }
+    let maximum = cec_ledger::staking::MAX_BLOCKS as u64;
+    let last_follow_on = maximum / cec_ledger::staking::EPOCH * cec_ledger::staking::EPOCH + 3;
+    for target in [
+        0,
+        last_follow_on - 1,
+        maximum - 1,
+        maximum,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        assert!(!fresh_payout_transfer_epoch_runway(target));
+    }
+}
+
 // Only a definitive original history refusal can appoint this one child. The
 // original request/receipt remain intact, and an attempted child is query-only
 // after reopen, including when its dispatch outcome is unknown.
@@ -801,7 +853,7 @@ impl Run {
         self.actor_until(sender, target, true, &self.unused_label(&format!("s06-{label}"))?, Some(fees::phase_deadline()?), None, |client, actor| {
             let fresh_runway = || need(
                 !matches!(label, "retain-exact-redemption-fee" | "exact-redeemed-note-onward")
-                    || target.checked_add(100).is_some_and(|height| height <= 1920),
+                    || fresh_payout_transfer_epoch_runway(target),
                 "S06_FRESH_PAYOUT_TRANSFER_HEADROOM",
             );
             let (command_id, retained) = if approval.exists() {
