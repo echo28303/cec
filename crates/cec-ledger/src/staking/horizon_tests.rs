@@ -524,5 +524,5 @@ fn s06_p7_horizon_counter_codec_bounds_and_current_format() {
     let mut bad = s;
     bad.account_mut(pool).unwrap().completion_carries[0] = MAX_CLAIMS as u32 + 1;
     assert!(bad.encode().is_err());
-    assert!(codec::capacity_bytes(32, 32, 32).unwrap() <= MAX_STATE_BYTES);
+    assert!(codec::capacity_bytes(32, 32, 32, EPOCH).unwrap() <= MAX_STATE_BYTES);
 }

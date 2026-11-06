@@ -2885,6 +2885,45 @@ impl DurableWriter {
     }
 }
 
+impl DurableWriter {
+    /// Read one authenticated transition under the same state lock. This does
+    /// not seal it: the controller distributes these exact bytes to all old slots.
+    pub fn selected_financial_transition(
+        &self,
+    ) -> Result<(cec_core::handover::Transition, bool), StoreError> {
+        let g = self.lock()?;
+        g.state.require_handover()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        let transition = g.state.financial_transition()?;
+        g.state.transition_rosters(&transition)?;
+        let pending = g.state.financial.pending_transition()?;
+        if pending != g.state.local.pending_handover_transition()
+            || pending.is_some_and(|pinned| pinned != &transition)
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok((transition, pending.is_some()))
+    }
+
+    /// Public transition metadata only; no private signing rows are exposed.
+    pub fn pending_financial_transition(
+        &self,
+    ) -> Result<Option<cec_core::handover::Transition>, StoreError> {
+        let g = self.lock()?;
+        g.state.require_handover()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        let pending = g.state.financial.pending_transition()?;
+        if pending != g.state.local.pending_handover_transition() {
+            return Err(StoreError::Integrity);
+        }
+        Ok(pending.cloned())
+    }
+}
+
 #[cfg(test)]
 #[path = "backlog_tests.rs"]
 mod backlog_tests;

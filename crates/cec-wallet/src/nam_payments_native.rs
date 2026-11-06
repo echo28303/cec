@@ -4998,14 +4998,33 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         native_ready_owned_supervisor(peer.pid, peer.uid, &mut stream, deadline)?,
         "NATIVE_READY_OWNED_SUPERVISOR",
     )?;
-    let channel = Arc::new(Mutex::new((stream, false)));
+    // S06 repeats only after an explicit native NOT_READY response. Bind every
+    // scheduling message to this inherited channel and original parent; no
+    // reply can authorize another invocation or extend the deadline.
+    let s06 = std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
+        .is_some_and(|root| cec_core::pndr_dpos_s06_binding::is_fixture_root(Path::new(&root)));
+    let nonce = if s06 {
+        let value =
+            std::env::var("CEC_NAM_NATIVE_READY_NONCE").map_err(|_| "NATIVE_READY_NONCE")?;
+        need(
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "NATIVE_READY_NONCE",
+        )?;
+        Some(hash(&value)?)
+    } else {
+        None
+    };
+    let channel = Arc::new(Mutex::new((stream, 0u8)));
     let ready: NativeReadyHook = Arc::new(move || {
         let mut state = channel.lock().map_err(|_| cec_api::Code::Unavailable)?;
-        let (stream, used) = &mut *state;
-        if *used {
+        let (stream, sequence) = &mut *state;
+        if *sequence >= if s06 { 3 } else { 1 } {
             return Err(cec_api::Code::Unavailable);
         }
-        *used = true;
+        *sequence += 1;
         let left = deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
@@ -5013,8 +5032,13 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         stream
             .set_write_timeout(Some(left))
             .map_err(|_| cec_api::Code::Unavailable)?;
+        let mut request = vec![b'R'];
+        if let Some(nonce) = nonce {
+            request.extend_from_slice(&nonce);
+            request.push(*sequence);
+        }
         stream
-            .write_all(b"R")
+            .write_all(&request)
             .map_err(|_| cec_api::Code::Unavailable)?;
         let left = deadline
             .checked_duration_since(Instant::now())
@@ -5023,11 +5047,12 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         stream
             .set_read_timeout(Some(left))
             .map_err(|_| cec_api::Code::Unavailable)?;
-        let mut go = [0; 1];
+        let mut go = vec![0; request.len()];
         stream
             .read_exact(&mut go)
             .map_err(|_| cec_api::Code::Unavailable)?;
-        if go != *b"G" || Instant::now() >= deadline {
+        request[0] = b'G';
+        if go != request || Instant::now() >= deadline {
             return Err(cec_api::Code::Unavailable);
         }
         Ok(())
@@ -5255,6 +5280,16 @@ fn inherited_native_ready_socket_component() {
     let (_, ready) = channel
         .expect("valid inherited scheduling channel")
         .expect("parent scheduling channel required");
+    if expected == "go-three" {
+        for _ in 0..3 {
+            assert!(
+                ready().is_ok(),
+                "same original parent, nonce and next sequence"
+            );
+        }
+        assert!(ready().is_err(), "fourth scheduling attempt forbidden");
+        return;
+    }
     let succeeds = match expected.as_str() {
         "go" => true,
         "error" => false,

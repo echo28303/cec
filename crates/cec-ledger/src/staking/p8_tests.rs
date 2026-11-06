@@ -263,17 +263,19 @@ fn s06_p8_capacity_counts_accounts_separately_from_four_authorities() {
     let f = fixture_p8();
     let s = &f.state;
     let entitlements = s.genesis.partition().entitlements().len();
-    let bound = codec::capacity_bytes(5, entitlements, 4).unwrap();
+    let bound = codec::capacity_bytes(5, entitlements, 4, s.config.epoch_blocks()).unwrap();
     assert_eq!(s.maximum_encoded_bytes().unwrap(), bound);
     assert_eq!(
-        bound - codec::capacity_bytes(4, entitlements, 4).unwrap(),
+        bound - codec::capacity_bytes(4, entitlements, 4, s.config.epoch_blocks()).unwrap(),
         268
     );
-    assert!(bound < codec::capacity_bytes(5, entitlements, 5).unwrap());
+    assert!(bound < codec::capacity_bytes(5, entitlements, 5, s.config.epoch_blocks()).unwrap());
     assert!(bound <= MAX_STATE_BYTES);
-    assert!(codec::capacity_bytes(5, entitlements, 6).is_err());
-    assert!(codec::capacity_bytes(MAX_CLAIMS + 1, entitlements, 4).is_err());
-    assert!(codec::capacity_bytes(5, MAX_CLAIMS + 1, 4).is_err());
-    assert!(codec::capacity_bytes(5, entitlements, 0).is_err());
+    assert!(codec::capacity_bytes(5, entitlements, 6, s.config.epoch_blocks()).is_err());
+    assert!(
+        codec::capacity_bytes(MAX_CLAIMS + 1, entitlements, 4, s.config.epoch_blocks()).is_err()
+    );
+    assert!(codec::capacity_bytes(5, MAX_CLAIMS + 1, 4, s.config.epoch_blocks()).is_err());
+    assert!(codec::capacity_bytes(5, entitlements, 0, s.config.epoch_blocks()).is_err());
     eprintln!("S06-P8 capacity: registered=5 effective=4 staking_bound={bound}");
 }

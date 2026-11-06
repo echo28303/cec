@@ -1062,6 +1062,148 @@ mod capacity_tests {
     }
 
     #[test]
+    fn s06_pinned_cut_survives_native_advance_and_releases_before_catchup() {
+        let capacity = Capacity::DposS06Local;
+        let (context, keys, old, _) = fixture();
+        let members = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.verifying_key().to_bytes(), if i == 3 { 0 } else { 1 }))
+            .collect::<Vec<_>>();
+        let target = Roster::from_weighted_keys(&members, 2, [5; 32]).unwrap();
+        let latest = Roster::from_weighted_keys(&members, 3, [7; 32]).unwrap();
+        let pinned = Transition::new(context, &old, &target, [6; 32]).unwrap();
+        let catchup = Transition::new(context, &target, &latest, [8; 32]).unwrap();
+        let mut states = Vec::new();
+        let mut reports = Vec::new();
+        for (signer, key) in keys.iter().enumerate() {
+            let mut state = LocalState::new(context, 0, &old).unwrap();
+            state.enable_handover_with_capacity(capacity).unwrap();
+            let payment = PaymentFacts {
+                tx: [20 + signer as u8; 32],
+                nullifiers: vec![[30 + signer as u8; 32]],
+                output_count: 1,
+                authority: None,
+            };
+            state.reserve(&payment).unwrap();
+            state.transition_authority(&target).unwrap();
+            // The first old signer cuts before native advancement, the others
+            // afterwards. All sign precisely the initially selected transition.
+            if signer > 0 {
+                state.transition_authority(&latest).unwrap();
+            }
+            let projection = state
+                .seal_handover_with_capacity(&pinned, signer as u32, 1, capacity)
+                .unwrap();
+            if signer == 0 {
+                state.transition_authority(&latest).unwrap();
+            }
+            assert_eq!(state.pending_handover_transition(), Some(&pinned));
+            let mut wrong = pinned.clone();
+            wrong.reference = [99; 32];
+            assert!(
+                state
+                    .seal_handover_with_capacity(&wrong, signer as u32, 1, capacity)
+                    .is_err()
+            );
+            let overtaking = Transition::new(context, &old, &latest, [9; 32]).unwrap();
+            assert!(
+                state
+                    .seal_handover_with_capacity(&overtaking, signer as u32, 1, capacity)
+                    .is_err()
+            );
+            let mut report = signed_report(&pinned, signer as u32, key);
+            report.projection = projection;
+            report.signature = key
+                .sign(&report.statement_with_capacity(capacity).unwrap())
+                .to_bytes();
+            report
+                .verify_with_capacity(&old, &target, capacity)
+                .unwrap();
+            assert!(
+                report
+                    .verify_with_capacity(&old, &latest, capacity)
+                    .is_err()
+            );
+            reports.push(report);
+            states.push(state);
+        }
+        let manifest = Manifest::new_with_capacity(reports, &old, &target, capacity).unwrap();
+        let completion = complete(manifest, &keys, capacity);
+        for (signer, state) in states.iter_mut().enumerate().take(3) {
+            state
+                .install_handover_with_capacity(&completion.manifest, signer as u32, capacity)
+                .unwrap();
+            state
+                .release_handover_with_capacity(&completion, capacity)
+                .unwrap();
+            state
+                .release_handover_with_capacity(&completion, capacity)
+                .unwrap();
+            assert_eq!(state.pending_handover_transition(), None);
+            assert_eq!(state.financial_authority_tag(), target.authority_tag());
+            assert!(!state.financial_ready());
+        }
+        let mut reports = Vec::new();
+        for (signer, state) in states.iter_mut().enumerate().take(3) {
+            let projection = state
+                .seal_handover_with_capacity(&catchup, signer as u32, 2, capacity)
+                .unwrap();
+            assert_eq!(projection.facts.len(), 4);
+            assert_eq!(
+                projection
+                    .restrictions
+                    .iter()
+                    .filter(|r| r.kind == RESERVE)
+                    .count(),
+                4
+            );
+            let mut report = signed_report(&catchup, signer as u32, &keys[signer]);
+            report.cut = 2;
+            report.projection = projection;
+            report.signature = keys[signer]
+                .sign(&report.statement_with_capacity(capacity).unwrap())
+                .to_bytes();
+            reports.push(report);
+        }
+        let completion = complete(
+            Manifest::new_with_capacity(reports, &target, &latest, capacity).unwrap(),
+            &keys,
+            capacity,
+        );
+        for (signer, state) in states.iter_mut().enumerate().take(3) {
+            state
+                .install_handover_with_capacity(&completion.manifest, signer as u32, capacity)
+                .unwrap();
+            state
+                .release_handover_with_capacity(&completion, capacity)
+                .unwrap();
+            assert!(state.financial_ready());
+        }
+        // The departed fourth slot retains its original unfinished seal.
+        assert_eq!(states[3].pending_handover_transition(), Some(&pinned));
+    }
+
+    #[test]
+    fn transition_codec_is_bounded_closed_and_preserves_original_key_slots() {
+        let (context, _, old, target) = fixture();
+        let transition = Transition::new(context, &old, &target, [6; 32]).unwrap();
+        let raw = transition.encode().unwrap();
+        assert_eq!(Transition::decode(&raw).unwrap(), transition);
+        assert!(Transition::decode(&vec![0; 1025]).is_err());
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert!(Transition::decode(&trailing).is_err());
+        assert!(Transition::decode(&raw[..raw.len() - 1]).is_err());
+        let mut alias = transition.clone();
+        alias.target.members[0].0 = alias.target.members[1].0;
+        assert!(alias.encode().is_err());
+        let mut reordered = transition;
+        reordered.target.members.swap(0, 1);
+        assert!(reordered.encode().is_err());
+    }
+
+    #[test]
     fn capacity_selection_preserves_legacy_signed_bytes_and_roots() {
         let legacy = Capacity::Legacy;
         let selected = Capacity::DposS06Local;
@@ -1072,7 +1214,7 @@ mod capacity_tests {
         assert_eq!(legacy.max_completion_bytes(), MAX_COMPLETION_BYTES);
         assert_eq!(selected.local_dependency_bytes(), 1024 * 1024);
         assert_eq!(selected.global_dependency_bytes(), 4 * 1024 * 1024);
-        assert_eq!(selected.max_report_bytes(), 13 * 1024 * 1024 / 2);
+        assert_eq!(selected.max_report_bytes(), 8_361_170);
         assert_eq!(
             selected.max_manifest_bytes(),
             SIGNERS * selected.max_report_bytes() + 4096
@@ -1222,12 +1364,12 @@ mod capacity_tests {
     fn selected_intent_projection_roundtrips_and_one_over_refuses() {
         let capacity = Capacity::DposS06Local;
         assert_eq!(Capacity::Legacy.max_transitions(), 8);
-        assert_eq!(capacity.max_transitions(), 18);
-        assert_eq!(capacity.max_intents(), 14592);
+        assert_eq!(capacity.max_transitions(), 50);
+        assert_eq!(capacity.max_intents(), 39168);
         assert_eq!(capacity.max_projection_bytes(), 4 * 1024 * 1024);
         assert_eq!(
             crate::pndr_s28_capacity::DposS06Local::MAX_HANDOVER_ENCODED_PROJECTION_BYTES,
-            2371128
+            4_165_176
         );
         let mut projection = SafetyProjection::default();
         projection.facts.push(PaymentFacts {

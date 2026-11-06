@@ -90,8 +90,8 @@ DPOS_I5_GUARD_BINARY_SHA256 = "9b33a1e61a2c7231083f088e6adee829f5463c9b2689b22d4
 # Independently reviewed immutable P11 guard; missing pins refuse before keys.
 # Filled only after the S12 guard routing candidate is built and reviewed.
 # Filled only from the reviewed S06 build before fresh enrollment.
-DPOS_S06_GUARD_CANDIDATE_SHA256 = "d261fb2eabbc3475fbfce649633ada6b91ef34dc1fc90ca305d87ba4edd196f2"
-DPOS_S06_GUARD_BINARY_SHA256 = "880a8711f3b743897251b30b6741e3fbe944d33f8ac539c03029ff3bc521bc71"
+DPOS_S06_GUARD_CANDIDATE_SHA256 = "b2dd252c96f338c5b7dd349e070aea432b89588e0e0288ff50aa3da3108b806c"
+DPOS_S06_GUARD_BINARY_SHA256 = "516b911386423012861c712643b0554f632f8b423a166b7755ed3ac4f9513133"
 NAM_S12_GUARD_CANDIDATE_SHA256 = "97487a916ec86d2251acd739753800e0cb5577a661f1312d0b1c46a2005eb3ce"
 NAM_S12_GUARD_BINARY_SHA256 = "6b2d64e68b54a784caa732ac4a2c54c213902db200328c25e2dc6eaa5b8e0338"
 NAM_S10_GUARD_CANDIDATE_SHA256 = "f73cb0cbc0f22b6608bd5dad9be16c23ff25f7113cc341921330f6dcdd4eab28"
@@ -453,7 +453,7 @@ def require_generated_profile(run: Path, identity: dict) -> dict:
             and app_state.get("schema_version") == "cec-engine-app-state-nam-v1"
             and app_state.get("network_descriptor_hex") == profile_file(run / "network-descriptor.json").hex()
             and app_state.get("nam_genesis_hex") == profile_file(run / "nam-genesis.bin").hex()
-            and descriptor.get("schema_version") == ("cec-network-dpos-s06-local-v2" if s06 else "cec-network-nam-s12-local-v1" if s12 else "cec-network-nam-s10-local-v1" if s10 else "cec-network-dpos-s05-p11-local-v1" if p11 else "cec-network-dpos-s05-p10-local-v1" if p10 else "cec-network-dpos-s05-p9-local-v1" if p9 else "cec-network-dpos-s05-p7-local-v1" if p7 else "cec-network-dpos-s05-p6-local-v1" if p6 else "cec-network-dpos-s05-p5-local-v1" if p5 else "cec-network-dpos-s05-p3-local-v1" if p3 else "cec-network-dpos-i5-local-v1" if dpos else "cec-network-nam-v1")
+            and descriptor.get("schema_version") == ("cec-network-dpos-s06-local-v3" if s06 else "cec-network-nam-s12-local-v1" if s12 else "cec-network-nam-s10-local-v1" if s10 else "cec-network-dpos-s05-p11-local-v1" if p11 else "cec-network-dpos-s05-p10-local-v1" if p10 else "cec-network-dpos-s05-p9-local-v1" if p9 else "cec-network-dpos-s05-p7-local-v1" if p7 else "cec-network-dpos-s05-p6-local-v1" if p6 else "cec-network-dpos-s05-p5-local-v1" if p5 else "cec-network-dpos-s05-p3-local-v1" if p3 else "cec-network-dpos-i5-local-v1" if dpos else "cec-network-nam-v1")
             and (not dpos or descriptor.get("staking") == plan["dpos_i5"]
                  and plan["dpos_i5"].get("local_profile_hex") == identity["dpos_i5_local_profile_hex"]
                  and generated.get("dpos_i5") is True)
@@ -1121,8 +1121,7 @@ class Run:
                  runtime_selection: Path | None = None, runtime_selection_sha256: str | None = None,
                  s28_node_selection: Path | None = None, s28_node_selection_sha256: str | None = None,
                  controller_build_id: str | None = None, controller_build: dict | None = None,
-                 p7_node_selection: Path | None = None, p7_node_selection_sha256: str | None = None,
-                 s06_node_build_id: str | None = None, s06_node_build: dict | None = None):
+                 p7_node_selection: Path | None = None, p7_node_selection_sha256: str | None = None):
         require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
         self._context = context
         self._runtime_binaries = {}
@@ -1131,7 +1130,6 @@ class Run:
         self.runtime_selection = None
         self._s28_node_selection = None
         self._p7_node_selection = None
-        self._s06_node_selection = None
         self._nam_supply_controller = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
@@ -1162,6 +1160,8 @@ class Run:
         self._nam_s12 = type(selected_plan.get("nam_s12")) is dict
         self._dpos_s06 = type(selected_plan.get("dpos_s06")) is dict
         require(not self._dpos_s06 or dpos_s06_run_path(self.path), "DPOS_S06_EXACT_FRESH_ROOT_REQUIRED")
+        require(not self._dpos_s06 or (type(selected_plan["local"].get("checkpoint_interval_ms")) is int
+                and selected_plan["local"]["checkpoint_interval_ms"] == 12000), "DPOS_S06_FAST_CADENCE_REQUIRED")
         require(not self._nam_s12 or nam_s12_run_path(self.path), "NAM_S12_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._nam_s10 or nam_s10_run_path(self.path), "NAM_S10_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._dpos_p9 or p9_run_path(self.path), "DPOS_P9_EXACT_FRESH_ROOT_REQUIRED")
@@ -1225,263 +1225,8 @@ class Run:
                     "P7_NODE_SELECTION_EXCLUSIVE")
             self._select_p7_node(p7_node_selection, p7_node_selection_sha256)
             self.require_active_profile()
-        if s06_node_build_id is not None or s06_node_build is not None:
-            self._select_s06_node_build(s06_node_build_id, s06_node_build)
-            self.require_active_profile()
         if context is not None:
             context.bind(self)
-
-    @staticmethod
-    def _s06_image(path):
-        info = path.lstat()
-        require(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode)
-                and info.st_uid == os.getuid() and not info.st_mode & 0o222
-                and info.st_mode & 0o100, "S06_NODE_OBJECT_MODE")
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-                info.st_ctime_ns, info.st_mode, info.st_uid)
-
-    def _s06_original_context(self):
-        candidate_path = self.path.parent / "results/alice-topup-prove-candidate.json"
-        candidate = read_json(candidate_path)
-        require(type(candidate) is dict
-                and all(type(candidate.get(key)) is str and re.fullmatch(r"[0-9a-f]{64}", candidate[key])
-                        for key in ("candidate_sha256", "transaction")), "S06_NODE_RETAINED_CANDIDATE")
-        return {"scope": "S06 run-01 native proposal preview correction",
-                "native_manifest_sha256": self.manifest_hash, "run_id": self.manifest["run_id"],
-                "original_runtime_sha256": digest(self.path.parent / "runtime.json"),
-                "original_generator_sha256": self.manifest["binaries"]["generator"]["sha256"],
-                "original_driver_sha256": self.manifest["binaries"]["driver"]["sha256"],
-                "original_node_sha256": self.manifest["binaries"]["node"]["sha256"],
-                "engine_genesis_sha256": digest(immutable_file(self.path, "engine-genesis.json")),
-                "local_authorization_sha256": digest(immutable_file(self.path, "pndr-local-authorization.json")),
-                "retained_candidate_file_sha256": digest(candidate_path),
-                "retained_candidate_sha256": candidate["candidate_sha256"],
-                "retained_transaction": candidate["transaction"]}
-
-    def _select_s06_node(self, build_id, build):
-        """One exact same-state preview correction; no run inputs or journals change."""
-        require(ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source")
-                and self.path == ROOT / ".local/CEC-DPoS/S06-FINISH/v1/run-01/native"
-                and self._dpos_s06 is True and self._context is None and self.runtime_selection is None
-                and self._s28_node_selection is None and self._p7_node_selection is None
-                and self._nam_supply_controller is None, "S06_NODE_CORRECTION_SCOPE")
-        self._select_s06_node_artifacts(build_id, build, self._s06_original_context())
-
-    def _s06_capacity_context(self):
-        root = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02")
-        require(ROOT == root.parents[4] and self.path == root / "native", "S06_CAPACITY_CORRECTION_SCOPE")
-        candidate_path = root / "results/bob-move-prove-candidate.json"
-        candidate = read_json(candidate_path)
-        require(type(candidate) is dict
-                and all(type(candidate.get(key)) is str and re.fullmatch(r"[0-9a-f]{64}", candidate[key])
-                        for key in ("candidate_sha256", "transaction")), "S06_NODE_RETAINED_CANDIDATE")
-        return {"scope": "S06 run-02 financial completion capacity correction", "root": str(root),
-                "native_manifest_sha256": self.manifest_hash, "run_id": self.manifest["run_id"],
-                "original_runtime_sha256": digest(root / "runtime.json"),
-                "original_generator_sha256": self.manifest["binaries"]["generator"]["sha256"],
-                "original_driver_sha256": self.manifest["binaries"]["driver"]["sha256"],
-                "original_node_sha256": self.manifest["binaries"]["node"]["sha256"],
-                "engine_genesis_sha256": digest(immutable_file(self.path, "engine-genesis.json")),
-                "local_authorization_sha256": digest(immutable_file(self.path, "pndr-local-authorization.json")),
-                "retained_candidate_file_sha256": digest(candidate_path),
-                "retained_candidate_sha256": candidate["candidate_sha256"],
-                "retained_transaction": candidate["transaction"]}
-
-    def _s06_receipt_context(self):
-        expected = self._s06_capacity_context()
-        witness = immutable_file(self.path.parent, "retained-publication-witness.json")
-        private(witness)
-        value = read_json(witness)
-        require(type(value) is dict and value.get("schema") == "cec-dpos-s06-retained-publication-v1"
-                and value.get("candidate_file_sha256") == expected["retained_candidate_file_sha256"]
-                and value.get("candidate_sha256") == expected["retained_candidate_sha256"]
-                and value.get("transaction") == expected["retained_transaction"], "S06_RETAINED_PUBLICATION_WITNESS")
-        # Evidence identity only: no witness bytes enter a node command or state.
-        expected["scope"] = "S06 run-02 retained publication receipt completion"
-        expected["retained_publication_witness_sha256"] = digest(witness)
-        return expected
-
-    def _s06_prepaid_context(self):
-        expected = self._s06_receipt_context()
-        witness = immutable_file(self.path.parent, "prepaid-completion-witness.json")
-        private(witness)
-        require(stat.S_IMODE(witness.stat().st_mode) == 0o600, "S06_PREPAID_COMPLETION_WITNESS_MODE")
-        # Bind retained evidence only; it is never read into wallet or writer state.
-        expected["scope"] = "S06 run-02 prepaid completion admission correction"
-        expected["prepaid_completion_witness_sha256"] = digest(witness)
-        return expected
-
-    def _s06_claim_reservation_context(self):
-        expected = self._s06_prepaid_context()
-        witness = immutable_file(self.path.parent, "retained-claim-reservation-witness.json")
-        private(witness)
-        require(stat.S_IMODE(witness.stat().st_mode) == 0o600, "S06_CLAIM_RESERVATION_WITNESS_MODE")
-        expected["scope"] = "S06 run-02 claim reservation API correction"
-        expected["retained_claim_reservation_witness_sha256"] = digest(witness)
-        return expected
-
-    def _s06_reservation_certificate_context(self):
-        expected = self._s06_claim_reservation_context()
-        witness = immutable_file(self.path.parent, "retained-reservation-certificate-witness.json")
-        private(witness)
-        require(stat.S_IMODE(witness.stat().st_mode) == 0o600, "S06_RESERVATION_CERTIFICATE_WITNESS_MODE")
-        expected["scope"] = "S06 run-02 durable held reservation certificate correction"
-        expected["retained_reservation_certificate_witness_sha256"] = digest(witness)
-        return expected
-
-    def _select_s06_node_build(self, build_id, build):
-        provenance = build.get("provenance") if type(build) is dict else None
-        scope = provenance.get("scope") if type(provenance) is dict else None
-        if scope == "S06 run-02 financial completion capacity correction":
-            require(self._dpos_s06 is True and self._context is None and self.runtime_selection is None
-                    and self._s28_node_selection is None and self._p7_node_selection is None
-                    and self._nam_supply_controller is None, "S06_CAPACITY_CORRECTION_SCOPE")
-            self._select_s06_node_artifacts(build_id, build, self._s06_capacity_context())
-        elif scope in ("S06 run-02 retained publication receipt completion",
-                       "S06 run-02 prepaid completion admission correction",
-                       "S06 run-02 claim reservation API correction",
-                       "S06 run-02 durable held reservation certificate correction"):
-            require(self._dpos_s06 is True and self._context is None and self.runtime_selection is None
-                    and self._s28_node_selection is None and self._p7_node_selection is None
-                    and self._nam_supply_controller is None, "S06_RECEIPT_CORRECTION_SCOPE")
-            if scope == "S06 run-02 durable held reservation certificate correction":
-                expected = self._s06_reservation_certificate_context()
-            elif scope == "S06 run-02 claim reservation API correction":
-                expected = self._s06_claim_reservation_context()
-            elif scope == "S06 run-02 prepaid completion admission correction":
-                expected = self._s06_prepaid_context()
-            else:
-                expected = self._s06_receipt_context()
-            self._select_s06_node_artifacts(build_id, build, expected)
-        else:
-            self._select_s06_node(build_id, build)
-
-    def _select_s06_node_artifacts(self, build_id, build, expected):
-        """Shared immutable image checks, after an exact correction scope is selected."""
-        require(type(build_id) is str and re.fullmatch(r"[0-9a-f]{64}", build_id)
-                and type(build) is dict and set(build) == {"schema", "roles", "provenance"}
-                and build["schema"] == "cec-artifact-build-v1"
-                and type(build["roles"]) is dict and set(build["roles"]) == {"node", "controller"},
-                "S06_NODE_CORRECTION_BUILD")
-        provenance = build["provenance"]
-        require(type(provenance) is dict and provenance.get("source_dirty") is False
-                and type(provenance.get("source_revision")) is str
-                and re.fullmatch(r"[0-9a-f]{40}", provenance["source_revision"])
-                and type(provenance.get("features")) is list
-                and "pndr-local-network-candidate" in provenance["features"]
-                and all(provenance.get(key) == value for key, value in expected.items()),
-                "S06_NODE_CORRECTION_PROVENANCE")
-        sources = provenance.get("source_expected")
-        mandatory = {"C/scripts/cec-lab", "C/scripts/cec_artifacts.py", "C/Cargo.lock",
-                     "C/crates/cec-node/src/runtime.rs", "C/crates/cec-abci/src/application.rs",
-                     "C/crates/cec-ledger/src/state_view.rs", "C/crates/cec-ledger/src/staking/accountant.rs",
-                     "C/crates/cec-ledger/src/staking/rewards.rs", "C/crates/cec-ledger/src/staking/scheduler.rs",
-                     "C/crates/cec-ledger/src/staking/mod.rs", "C/crates/cec-ledger/src/staking/codec.rs"}
-        if expected["scope"] in ("S06 run-02 financial completion capacity correction",
-                                 "S06 run-02 retained publication receipt completion",
-                                 "S06 run-02 prepaid completion admission correction",
-                                 "S06 run-02 claim reservation API correction",
-                                 "S06 run-02 durable held reservation certificate correction"):
-            mandatory.update({"C/crates/cec-store/src/financial_handover.rs",
-                              "C/crates/cec-store/src/writer.rs", "C/crates/cec-core/src/handover.rs",
-                              "C/crates/cec-core/src/protocol_handover.rs", "C/crates/cec-node/src/dpos_p5.rs"})
-        if expected["scope"] in ("S06 run-02 retained publication receipt completion",
-                                 "S06 run-02 prepaid completion admission correction",
-                                 "S06 run-02 claim reservation API correction",
-                                 "S06 run-02 durable held reservation certificate correction"):
-            mandatory.add("C/crates/cec-node/src/publication.rs")
-        if expected["scope"] in ("S06 run-02 claim reservation API correction",
-                                 "S06 run-02 durable held reservation certificate correction"):
-            mandatory.add("C/crates/cec-node/src/fee_market.rs")
-        if expected["scope"] == "S06 run-02 durable held reservation certificate correction":
-            mandatory.update({"C/crates/cec-store/src/events.rs", "C/crates/cec-store/src/validation.rs",
-                              "C/crates/cec-api/src/dpos_p5.rs", "C/crates/cec-api/src/dpos_p6.rs",
-                              "C/crates/cec-core/src/protocol_conditional.rs"})
-        require(type(sources) is dict and mandatory <= sources.keys() and len(sources) <= 256,
-                "S06_NODE_SOURCE_SCHEMA")
-        for name, expected in sources.items():
-            require(type(name) is str and name.startswith("C/") and type(expected) is str
-                    and re.fullmatch(r"[0-9a-f]{64}", expected), "S06_NODE_SOURCE_SCHEMA")
-            relative = Path(name[2:])
-            require(not relative.is_absolute() and relative.parts and relative.as_posix() == name[2:]
-                    and all(part not in ("..", ".local", ".git") for part in relative.parts)
-                    and (name in mandatory or name == "C/Cargo.toml"
-                         or name.startswith(("C/crates/", "C/scripts/")) and relative.suffix in (".rs", ".toml", ".py")),
-                    "S06_NODE_SOURCE_PATH")
-            source = ROOT / relative
-            require(source.resolve(strict=True) == source and source.is_file() and digest(source) == expected,
-                    "S06_NODE_SOURCE_CHANGED")
-        store = s28_node_artifact_store("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store")
-        _, stored = store.select(build_id)
-        require(stored == build, "S06_NODE_CORRECTION_STORED_BUILD")
-        objects, images = {}, {}
-        for role, row in build["roles"].items():
-            require(type(row) is dict and set(row) == {"sha256", "bytes"}
-                    and type(row["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
-                    and type(row["bytes"]) is int and 0 < row["bytes"] <= (1024**3 if role == "node" else 1024**2),
-                    "S06_NODE_CORRECTION_ROLE")
-            path = store.object(row["sha256"])
-            images[role] = self._s06_image(path)
-            require(images[role][2] == row["bytes"], "S06_NODE_OBJECT_LENGTH")
-            objects[role] = str(path)
-        controller = build["roles"]["controller"]
-        executing = Path(__file__).resolve(strict=True)
-        require(executing in (ROOT / "scripts/cec-lab", Path(objects["controller"]))
-                and digest(executing) == controller["sha256"] == sources["C/scripts/cec-lab"],
-                "S06_NODE_EXECUTING_CONTROLLER")
-        self._s06_node_selection = {"build_id": build_id, "build": json.loads(encoded(build)),
-            "store": store, "objects": objects, "images": images,
-            "node_path": str(self.path / "bin" / ("cec-node-s06-" + build["roles"]["node"]["sha256"]))}
-        self._check_s06_node()
-
-    def _check_s06_node(self):
-        selected = self._s06_node_selection
-        scope = selected["build"]["provenance"]["scope"]
-        if scope == "S06 run-02 durable held reservation certificate correction":
-            expected = self._s06_reservation_certificate_context()
-        elif scope == "S06 run-02 claim reservation API correction":
-            expected = self._s06_claim_reservation_context()
-        elif scope == "S06 run-02 prepaid completion admission correction":
-            expected = self._s06_prepaid_context()
-        elif scope == "S06 run-02 retained publication receipt completion":
-            expected = self._s06_receipt_context()
-        elif scope == "S06 run-02 financial completion capacity correction":
-            expected = self._s06_capacity_context()
-        else:
-            expected = self._s06_original_context()
-        require(digest(self.path / "manifest.json") == self.manifest_hash
-                and all(selected["build"]["provenance"].get(key) == value
-                        for key, value in expected.items()), "S06_NODE_ORIGINAL_CONTEXT_CHANGED")
-        for role, path in selected["objects"].items():
-            require(self._s06_image(Path(path)) == selected["images"][role], "S06_NODE_OBJECT_CHANGED")
-        original = self.manifest["binaries"]["driver"]
-        require(self.manifest.get("driver_sha256") == original["sha256"]
-                and digest(immutable_file(self.path, original["file"])) == original["sha256"],
-                "S06_NODE_ORIGINAL_DRIVER_PIN")
-        return selected["build_id"], selected["build"]["roles"]["controller"]["sha256"]
-
-    def _prepare_s06_node(self, processes):
-        selected = getattr(self, "_s06_node_selection", None)
-        if selected is None:
-            return
-        self._check_s06_node()
-        row = selected["build"]["roles"]["node"]
-        target = Path(selected["node_path"])
-        live = [record for record in processes if self.check_process(record)]
-        if not os.path.lexists(target):
-            require(not live, "S06_NODE_CORRECTION_REQUIRES_STOPPED_RUN")
-            private(target.parent, True)
-            selected["store"].materialize(row["sha256"], target, row["bytes"])
-            # Creating the immutable alias changes the object's link-count/ctime.
-            selected["images"]["node"] = self._s06_image(Path(selected["objects"]["node"]))
-        for record in live:
-            if record["kind"] == "node":
-                require(record.get("executable") == str(target)
-                        and record.get("s06_node_build_id") == selected["build_id"]
-                        and record.get("node_binary_sha256") == row["sha256"]
-                        and record.get("native_launcher_sha256") == selected["build"]["roles"]["controller"]["sha256"],
-                        "S06_NODE_MIXED_RUNNING_IMAGES")
-        self.binary("node")
 
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""
@@ -1492,8 +1237,7 @@ class Run:
                      and self.path == ROOT / ".local/CEC-DPoS/S04-I5/run-r3-01/native"
                      and getattr(self, "_dpos_i5", False) is True)
                  or (getattr(self, "_nam_s10", False) is True and nam_s10_run_path(self.path))
-                 or (getattr(self, "_nam_s12", False) is True and nam_s12_run_path(self.path))
-                 or (getattr(self, "_dpos_s06", False) is True and dpos_s06_run_path(self.path)))
+                 or (getattr(self, "_nam_s12", False) is True and nam_s12_run_path(self.path)))
                 and getattr(self, "_context", None) is None and self.runtime_selection is None
                 and getattr(self, "_s28_node_selection", None) is None,
                 "NAM_SUPPLY_CONTROLLER_SCOPE")
@@ -1973,12 +1717,6 @@ class Run:
         return request(address, body, token=token, timeout=timeout)
 
     def binary(self, name: str) -> str:
-        correction = getattr(self, "_s06_node_selection", None)
-        if name == "node" and correction is not None:
-            self._check_s06_node()
-            path = Path(correction["node_path"])
-            require(self._s06_image(path) == correction["images"]["node"], "S06_NODE_ALIAS_CHANGED")
-            return str(path)
         correction = getattr(self, "_p7_node_selection", None)
         if name == "node" and correction is not None:
             row = correction["value"]["roles"]["node"]
@@ -2003,8 +1741,6 @@ class Run:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
     def binary_sha256(self, name: str) -> str:
-        if name == "node" and getattr(self, "_s06_node_selection", None) is not None:
-            return self._s06_node_selection["build"]["roles"]["node"]["sha256"]
         if name == "node" and getattr(self, "_p7_node_selection", None) is not None:
             return self._p7_node_selection["value"]["roles"]["node"]["sha256"]
         if name == "node" and getattr(self, "_s28_node_selection", None) is not None:
@@ -2041,10 +1777,7 @@ class Run:
         context = getattr(self, "_context", None)
         expected_driver = None
         controller_binding = None
-        if getattr(self, "_s06_node_selection", None) is not None:
-            controller_binding = self._check_s06_node()
-            expected_driver = self.manifest["binaries"]["driver"]["sha256"]
-        elif getattr(self, "_nam_supply_controller", None) is not None:
+        if getattr(self, "_nam_supply_controller", None) is not None:
             controller_binding = self._check_nam_supply_controller()
             expected_driver = self.manifest["binaries"]["driver"]["sha256"]
         elif getattr(self, "_p7_node_selection", None) is not None:
@@ -2421,8 +2154,6 @@ class Run:
     def spawn(self, operator: dict, kind: str, processes: list[dict]) -> dict:
         require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         self.require_reference_signing()
-        if getattr(self, "_s06_node_selection", None) is not None:
-            self._prepare_s06_node(processes)
         name = operator["operator_id"]
         old = self.latest(processes, name, kind)
         if old is not None and self.check_process(old):
@@ -2480,11 +2211,6 @@ class Run:
                       "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                       "executable": executable, "argv": argv, "log": "logs/" + name_log,
                       "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
-            if kind == "node" and getattr(self, "_s06_node_selection", None) is not None:
-                selected = self._s06_node_selection
-                record["s06_node_build_id"] = selected["build_id"]
-                record["node_binary_sha256"] = selected["build"]["roles"]["node"]["sha256"]
-                record["native_launcher_sha256"] = selected["build"]["roles"]["controller"]["sha256"]
             if kind == "node" and getattr(self, "_p7_node_selection", None) is not None:
                 selected = self._p7_node_selection
                 record["p7_node_selection_sha256"] = selected["sha256"]
@@ -2642,7 +2368,6 @@ class Run:
             processes, created = self.processes(), []
             self._prepare_s28_node(processes)
             self._prepare_p7_node(processes)
-            self._prepare_s06_node(processes)
             initial_ids = {r["pid"] for r in processes if self.check_process(r)}
             allowed = set(read_json(self.path / "cpu-envelope.json")["selected_cpus"])
             for record in processes:
@@ -2935,8 +2660,8 @@ def nam_s12_run_path(path):
 
 
 def dpos_s06_run_path(path):
-    base = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1")
-    return Path(path) in (base / "preflight-06/native", base / "run-04/native")
+    base = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1")
+    return Path(path) in (base / "preflight-01/native", base / "run-01/native")
 
 
 def _current_local_topology(plan):
@@ -3046,7 +2771,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
                 "engine_config_sha256_hex": digest(configuration),
             })
         authorization = {
-            "schema_version": "cec-dpos-s06-local-network-authorization-v2" if dpos_s06 else "cec-nam-s12-local-network-authorization-v1" if nam_s12 else "cec-nam-s10-local-network-authorization-v1" if nam_s10 else "cec-dpos-s05-p11-local-network-authorization-v1" if dpos_p11 else "cec-dpos-s05-p10-local-network-authorization-v1" if dpos_p10 else "cec-dpos-s05-p9-local-network-authorization-v1" if dpos_p9 else "cec-dpos-s05-p7-local-network-authorization-v1" if dpos_p7 else "cec-dpos-s05-p6-local-network-authorization-v1" if dpos_p6 else "cec-dpos-s05-p5-local-network-authorization-v1" if dpos_p5 else "cec-dpos-s05-p3-local-network-authorization-v1" if dpos_p3 else "cec-dpos-i5-local-network-authorization-v1" if dpos_i5 else "cec-nam-local-network-authorization-v1", "run_id": run_id,
+            "schema_version": "cec-dpos-s06-local-network-authorization-v3" if dpos_s06 else "cec-nam-s12-local-network-authorization-v1" if nam_s12 else "cec-nam-s10-local-network-authorization-v1" if nam_s10 else "cec-dpos-s05-p11-local-network-authorization-v1" if dpos_p11 else "cec-dpos-s05-p10-local-network-authorization-v1" if dpos_p10 else "cec-dpos-s05-p9-local-network-authorization-v1" if dpos_p9 else "cec-dpos-s05-p7-local-network-authorization-v1" if dpos_p7 else "cec-dpos-s05-p6-local-network-authorization-v1" if dpos_p6 else "cec-dpos-s05-p5-local-network-authorization-v1" if dpos_p5 else "cec-dpos-s05-p3-local-network-authorization-v1" if dpos_p3 else "cec-dpos-i5-local-network-authorization-v1" if dpos_i5 else "cec-nam-local-network-authorization-v1", "run_id": run_id,
             "network_id_hex": generated["network_id_hex"], "config_hash_hex": generated["config_hash_hex"],
             "genesis_hash_hex": generated["genesis_hash_hex"], "engine_genesis_sha256_hex": genesis_hash,
             "proof_profile_id_hex": generated["profile_id_hex"],
@@ -3177,6 +2902,8 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
     nam_s12 = type(plan.get("nam_s12")) is dict
     dpos_s06 = type(plan.get("dpos_s06")) is dict
     require(not dpos_s06 or dpos_s06_run_path(run), "DPOS_S06_EXACT_FRESH_ROOT_REQUIRED")
+    require(not dpos_s06 or (type(plan["local"].get("checkpoint_interval_ms")) is int
+            and plan["local"]["checkpoint_interval_ms"] == 12000), "DPOS_S06_FAST_CADENCE_REQUIRED")
     require(not nam_s12 or nam_s12_run_path(run), "NAM_S12_EXACT_FRESH_ROOT_REQUIRED")
     require(not nam_s10 or nam_s10_run_path(run), "NAM_S10_EXACT_FRESH_ROOT_REQUIRED")
     require(not dpos_p9 or p9_run_path(run), "DPOS_P9_EXACT_FRESH_ROOT_REQUIRED")
@@ -3687,6 +3414,8 @@ def initialize(args) -> dict:
     nam_s12 = type(plan.get("nam_s12")) is dict
     dpos_s06 = type(plan.get("dpos_s06")) is dict
     require(not dpos_s06 or dpos_s06_run_path(Path(args.run_dir).absolute()), "DPOS_S06_EXACT_FRESH_ROOT_REQUIRED")
+    require(not dpos_s06 or (type(plan["local"].get("checkpoint_interval_ms")) is int
+            and plan["local"]["checkpoint_interval_ms"] == 12000), "DPOS_S06_FAST_CADENCE_REQUIRED")
     require(not nam_s12 or nam_s12_run_path(Path(args.run_dir).absolute()), "NAM_S12_EXACT_FRESH_ROOT_REQUIRED")
     require(not nam_s10 or nam_s10_run_path(Path(args.run_dir).absolute()), "NAM_S10_EXACT_FRESH_ROOT_REQUIRED")
     require(not dpos_p9 or p9_run_path(Path(args.run_dir).absolute()), "DPOS_P9_EXACT_FRESH_ROOT_REQUIRED")

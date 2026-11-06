@@ -341,7 +341,7 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		descriptor["schema_version"] = "cec-network-nam-" + slice + "-local-v1"
 	}
 	if slice == "s06" {
-		descriptor["schema_version"] = "cec-network-dpos-s06-local-v2"
+		descriptor["schema_version"] = "cec-network-dpos-s06-local-v3"
 		staking := descriptor["staking"].(map[string]interface{})
 		staking["trust_seconds"], staking["evidence_seconds"], staking["unbonding_seconds"] = 500, 600, 700
 	}
@@ -362,7 +362,10 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		for _, retired := range []struct{ name, schema, profile string }{
 			{"v1-schema", "cec-network-dpos-s06-local-v1", profile},
 			{"v1-schema-and-profile", "cec-network-dpos-s06-local-v1", "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"},
-			{"v1-profile", "cec-network-dpos-s06-local-v2", "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"},
+			{"v2-schema", "cec-network-dpos-s06-local-v2", profile},
+			{"v2-schema-and-profile", "cec-network-dpos-s06-local-v2", "e2d7f7284ff74637517ca71afc0c3a00b394a8030541659b592753df0f2b82b2"},
+			{"v1-profile", "cec-network-dpos-s06-local-v3", "3e0aa03c3fd76b91fe97a144402010cc493fe0a4402d93370c19fbd86af76217"},
+			{"v2-profile", "cec-network-dpos-s06-local-v3", "e2d7f7284ff74637517ca71afc0c3a00b394a8030541659b592753df0f2b82b2"},
 		} {
 			descriptor["schema_version"], staking["local_profile_hex"] = retired.schema, retired.profile
 			setApp()
@@ -370,7 +373,7 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 				t.Fatal("retired S06 descriptor entered a fallback", retired.name)
 			}
 		}
-		descriptor["schema_version"], staking["local_profile_hex"] = "cec-network-dpos-s06-local-v2", profile
+		descriptor["schema_version"], staking["local_profile_hex"] = "cec-network-dpos-s06-local-v3", profile
 		staking["evidence_seconds"] = 601
 		setApp()
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
@@ -460,7 +463,7 @@ func TestNamS12FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 	testDposLaterFrozenDescriptor(t, "s12", namS12Profile)
 }
 
-func TestDposS06V2FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+func TestDposS06V3FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
 	testDposLaterFrozenDescriptor(t, "s06", dposS06Profile)
 }
 

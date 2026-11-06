@@ -275,6 +275,19 @@ state v10 retains immutable entry/target/move results, unbonded stock and dated
 payout provenance, distinguishing share conversion from fixed owned assets. Old formats refuse with no conversion, fallback or retained-run
 restart. Count/byte caps remain unchanged; see the [target contract](dpos-delegation-exit.md#finalized-request-withdraw-above-target-s06-p6--s06-t01).
 
+S06 fast development uses descriptor `cec-network-dpos-s06-local-v3`, permit
+`cec-dpos-s06-local-network-authorization-v3`, history profile
+`dpos-s06-local-v3` and wrapper `cec-pndr-original-dpos-s06-history-source-v3`.
+The selected identity binds five-block epochs, 12,000ms target cadence and the
+bounded financial envelope. S06v1/v2 formats and retained roots refuse without
+conversion, fallback or state reset. The current claim and guarded store encodings
+above remain unchanged; capacity derives from the authenticated selected profile.
+
+Guarded journal v1 tag25 (`LearnReservation`) retains the canonical payment and
+authenticated Reserve certificate as bounded byte strings. FinancialInstall learns
+these certificates durably before ACK. Historical certificate knowledge grants no
+fresh signing eligibility and cannot reconstruct missing private signing history.
+
 Original I5 recovery kits protect HistoryTrust v2 with independent genesis,
 proof, policy and descriptor pins and the canonical original permit. Missing
 current trust refuses restoration before writer takeover or credit. Retained

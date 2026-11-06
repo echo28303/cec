@@ -252,7 +252,7 @@ impl Run {
         save(
             path,
             &json!({"schema":if self.s06_journey() { crate::pndr_owner_restore::DPOS_S06_HISTORY_SOURCE_SCHEMA } else if self.s12_journey() { "cec-pndr-original-nam-s12-history-source-v1" } else { "cec-pndr-original-nam-history-source-v1" },
-            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.s06_journey() { "dpos-s06-local-v2" } else if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
+            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.s06_journey() { "dpos-s06-local-v3" } else if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
                 "source":source,"genesis_artifact_hex":hex::encode(trust.genesis.artifact),
                 "proof_hex":hex::encode(trust.genesis.proof),"policy_hex":hex::encode(trust.genesis.policy),
                 "descriptor_hex":hex::encode(trust.descriptor),

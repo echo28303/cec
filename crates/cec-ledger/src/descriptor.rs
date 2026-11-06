@@ -102,7 +102,7 @@ impl NetworkDescriptor {
             reserve_recovery || v["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let nam_s10 = v["schema_version"] == "cec-network-nam-s10-local-v1";
         let nam_s12 = v["schema_version"] == "cec-network-nam-s12-local-v1";
-        let s06 = v["schema_version"] == "cec-network-dpos-s06-local-v2";
+        let s06 = v["schema_version"] == "cec-network-dpos-s06-local-v3";
         let nam_fee = nam_s10 || nam_s12 || s06;
         let native_financial = nam_fee
             || owner_transfer

@@ -323,6 +323,11 @@ impl Plan {
             .or(self.nam_s10.as_ref())
         {
             let binding = if self.dpos_s06.is_some() {
+                if self.local.checkpoint_interval_ms
+                    != cec_core::pndr_s28_capacity::DposS06Local::BLOCK_INTERVAL_MS
+                {
+                    return Err("LAB_S06_BLOCK_INTERVAL".into());
+                }
                 config.validate_profile(cec_core::pndr_s28_capacity::DposS06Local::identity())?;
                 cec_core::pndr_s28_capacity::S06TimingProfile::from_seconds(
                     config.trust_seconds,
@@ -1055,7 +1060,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
     if let Some(config) = &plan.dpos_s06 {
-        descriptor_value["schema_version"] = json!("cec-network-dpos-s06-local-v2");
+        descriptor_value["schema_version"] = json!("cec-network-dpos-s06-local-v3");
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
     if let Some(config) = &plan.nam_s12 {
@@ -2103,9 +2108,16 @@ mod tests {
         }
         binding["restored_owner_root"] = json!(root.join("restored/bob"));
         value["dpos_s06_binding"] = binding;
+        value["local"]["checkpoint_interval_ms"] =
+            json!(cec_core::pndr_s28_capacity::DposS06Local::BLOCK_INTERVAL_MS);
         let plan: Plan = serde_json::from_value(value).unwrap();
         #[cfg(feature = "pndr-local-network-candidate")]
         assert!(plan.validate().is_ok());
+        for interval in [100, 1_000, 11_999, 12_001, 15_000] {
+            let mut bad = plan.clone();
+            bad.local.checkpoint_interval_ms = interval;
+            assert!(bad.validate().is_err());
+        }
         let mut bad = plan.clone();
         bad.dpos_s06.as_mut().unwrap().evidence_seconds += 1;
         assert!(bad.validate().is_err());

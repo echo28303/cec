@@ -762,7 +762,7 @@ fn genuine_s06_funded_entry_prepare_selected_matches_native_accounting() {
         .map(|i| SigningKey::from_bytes(&[171 + i; 32]))
         .collect::<Vec<_>>();
     let mut descriptor: serde_json::Value = serde_json::from_slice(original.bytes()).unwrap();
-    descriptor["schema_version"] = "cec-network-dpos-s06-local-v2".into();
+    descriptor["schema_version"] = "cec-network-dpos-s06-local-v3".into();
     descriptor["staking"]["local_profile_hex"] =
         hex::encode(cec_core::pndr_s28_capacity::DposS06Local::identity()).into();
     for (member, key) in descriptor["roster"]
@@ -790,9 +790,16 @@ fn genuine_s06_funded_entry_prepare_selected_matches_native_accounting() {
         descriptor: cec_ledger::descriptor_digest(&retired_descriptor),
         ..trust
     };
-    assert!(Ledger::initialize_nam(
-        &crypto, artifacts.clone(), &retired_descriptor, &genesis_bytes, &retired_trust
-    ).is_err());
+    assert!(
+        Ledger::initialize_nam(
+            &crypto,
+            artifacts.clone(),
+            &retired_descriptor,
+            &genesis_bytes,
+            &retired_trust
+        )
+        .is_err()
+    );
     core.ledger =
         Ledger::initialize_nam(&crypto, artifacts, &descriptor, &genesis_bytes, &trust).unwrap();
     core.initial = core.ledger.clone();

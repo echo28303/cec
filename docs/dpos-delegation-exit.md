@@ -90,13 +90,7 @@ deadline is minted or renewed. Failed guards, malformed replies and transport er
 financial finality. The native harness captures either outcome and stops polling
 for success. Signed inclusion and private Confirm remain separate checks.
 
-General submission continuation still refuses a missing submission reply. The
-run-04 fixture has one explicit repair for the old worker's lost `NOT_READY`
-result: the selected owner artifact binds the retained node diagnostic, original
-request/QUEUED receipt, candidate and original phase deadline. Current Check must
-agree before a durable marker consumes its single continuation attempt. Reopen
-only observes that marker. This does not create another candidate, renew a
-service horizon or grant continuation from a missing result alone.
+General submission continuation refuses a missing submission reply.
 
 ## Earlier exit-family implementation and evidence
 
@@ -149,7 +143,8 @@ identity is added to the public continuation statement.
 
 ## Effective accounting and late realization
 
-With 240-block epochs, a request captured at snapshot H schedules E=H+2. H and
+A request captured at snapshot H schedules E=H+2. Epochs are 240 blocks for the
+earlier profiles and five blocks for the selected S06v3 fast profile. H and
 H+1 keep the original reward entitlements. E settlement happens before E rewards,
 without an owner proof or callback. The existing inactive-pool/emitted-backing
 rule remains unchanged. The already emitted voting vector stays fixed even when

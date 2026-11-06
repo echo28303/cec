@@ -491,6 +491,8 @@ struct LocalGuardedState {
     initial_guard_elapsed: Duration,
     native_ready_count: u64,
     native_ready_elapsed: Duration,
+    native_ready_returned: Option<Instant>,
+    first_post_ready_guard: bool,
     guard_code: Option<Code>,
     http_status: Option<u16>,
 }
@@ -510,6 +512,8 @@ impl LocalGuardedDiagnostic {
                 initial_guard_elapsed: Duration::ZERO,
                 native_ready_count: 0,
                 native_ready_elapsed: Duration::ZERO,
+                native_ready_returned: None,
+                first_post_ready_guard: false,
                 guard_code: None,
                 http_status: None,
             }),
@@ -546,6 +550,16 @@ impl LocalGuardedDiagnostic {
             state.guard_elapsed = state.guard_elapsed.saturating_add(elapsed);
             if initial {
                 state.initial_guard_elapsed = state.initial_guard_elapsed.saturating_add(elapsed);
+            } else if !state.first_post_ready_guard {
+                if let Some(ready) = state.native_ready_returned {
+                    state.first_post_ready_guard = true;
+                    eprintln!(
+                        "API_LOCAL_GUARDED_HTTP stage=POST_READY_WRITE_AUTH returned auth_elapsed_ms={} ready_to_write_ms={} authorized={}",
+                        elapsed.as_millis(),
+                        ready.elapsed().as_millis(),
+                        result.is_ok()
+                    );
+                }
             }
             if let Err(code) = result {
                 state.guard_code.get_or_insert(code);
@@ -571,6 +585,9 @@ impl LocalGuardedDiagnostic {
         if let Ok(mut state) = self.state.lock() {
             state.native_ready_count = state.native_ready_count.saturating_add(1);
             state.native_ready_elapsed = state.native_ready_elapsed.saturating_add(elapsed);
+            if result.is_ok() {
+                state.native_ready_returned = Some(Instant::now());
+            }
         }
         eprintln!(
             "API_LOCAL_GUARDED_HTTP stage=NATIVE_READY_HANDOFF returned elapsed_ms={}",

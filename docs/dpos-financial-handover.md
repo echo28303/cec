@@ -88,7 +88,7 @@ inputs, outputs, fees, rewards and financial-owner rights.
 
 The admitted domain is 64 locally originated candidates per signer and at most
 256 across four signers. Earlier profiles permit eight consecutive handovers;
-the replacement S06v2 profile permits eighteen. The selected capacity is immutable
+the S06v3 fast development profile permits fifty. The selected capacity is immutable
 from authenticated descriptor admission through guarded reopen. Imported knowledge
 and carried continuations do not consume another origination allowance or reset a
 local counter. At the selected transition limit fresh origins refuse; current-epoch
@@ -96,19 +96,30 @@ carried completion remains possible. Native authority can advance while financia
 signing stays closed. This finite contract does not establish full-lifetime native
 financial liveness.
 
-S06v2 retains 240-block epochs and the 4096-block native horizon. Seventeen regular
-epoch cuts are reachable in that domain; eighteen leaves fresh ordinary admission
-open after the final reachable cut. It does not authorize an eighteenth regular
-240-block native cut beyond the horizon. Existing maturity and funding periods
-remain unchanged.
+S06v3 selects a 12,000ms target block cadence and five-block epochs within the
+existing 4096-block native domain. H snapshots occur at 5 through 4095; the final
+scheduled E=4097 may remain pending at the endpoint. A final authenticated
+financial F must be at most 4095 so its real signed F+1 also fits. Actual consensus
+timestamps remain observations. Other profiles keep their existing epoch rules;
+local trust/evidence/maturity remain 500/600/700 seconds.
+The controller reserves another successor for a new stable history capture, so
+its newly selected financial steps require F at most 4094.
+
+Financial handovers run just before a dispatch that requires current authority.
+One logical dispatch gate allows at most two completed cuts across its repeated
+readiness callbacks, with the same original deadline and a global fifty-cut ceiling.
+An overtaken cut is released unchanged, followed by a separate current catch-up
+cut. Release alone does not imply current readiness. The controller pins one
+canonical transition before the first seal, reconciles every retained pending cut,
+and derives all four membership slots and the committed reference from that pin.
 
 Earlier profiles reserve 512 KiB of candidate/dependency capacity per signer and
 2 MiB for the global union, including full weighted certificates. Their report
-limit remains 4 MiB. S06v2 reserves 1 MiB per signer and 4 MiB for the union, with
-a 6.5 MiB report limit. Individual dependencies remain bounded by 1 MiB. Its
-manifest and completion bounds are 27,267,072 and 27,271,168 bytes, including all
+limit remains 4 MiB. S06v3 reserves 1 MiB per signer and 4 MiB for the union, with
+an exact 8,361,170-byte report limit. Individual dependencies remain bounded by 1 MiB. Its
+manifest and completion bounds are 33,448,776 and 33,452,872 bytes, including all
 four original signer slots even after removal. The safety projection keeps its
-4 MiB structural ceiling and permits 14,592 epoch intents. Facts, restrictions
+4 MiB structural ceiling and permits 39,168 epoch intents. Facts, restrictions
 and 64/256 candidate counts retain their existing bounds. Installation requires
 full records, not only a root. Capacity comes from the admitted descriptor,
 not a peer-supplied context or capacity hint.
@@ -119,11 +130,12 @@ local terminal commission envelopes and retained historical bytes are added.
 The earlier 512 KiB budget cannot contain that frontier. All three terminal
 operations per pool remain prepaid; no debt, signature, byte or journal check is
 skipped. A report reserves its complete safety projection and framing as well as
-the 4 MiB dependency union. The eighteen-transition independent-field projection
-bound is 2,371,128 bytes; the complete report bound is 6,567,122 bytes, below
-6.5 MiB. Earlier profile identities, wire bytes and signature preimages are
-unchanged. S06v2 replaces the experimental S06 descriptor, authorization and
-history-profile identity together. Old S06v1 descriptors, permits and exact roots
+the 4 MiB dependency union. The fifty-transition independent-field projection
+bound is 4,165,176 bytes, below the 4 MiB structural ceiling. Two full completion
+records plus 64 KiB framing require 66,971,280 bytes, below the 64 MiB checked-batch
+limit. Earlier profile identities, wire bytes and signature preimages are
+unchanged. S06v3 replaces the experimental S06 descriptor, authorization and
+history-profile identity together. Old S06v1/v2 descriptors, permits and exact roots
 refuse; retained runs and signing histories are preserved without migration or
 rebinding. A new genesis supplied against a retained store refuses before journal
 recovery can repair even an incomplete tail.
@@ -136,7 +148,7 @@ those alternatives. Native note, candidate, byte and journal promises remain
 bounded; the CORE finite block-horizon estimator is not a native consensus gate.
 The journal reservation also covers native progress through the existing 4096-block domain using the canonical staking encoded-state
 bound, registry bound and native-input envelope. Durable completion and native
-progress consume this replay-derived credit. S06v2 also reserves candidate,
+progress consume this replay-derived credit. S06v3 also reserves candidate,
 certificate and checked-batch duplication for three phase continuations per
 candidate per remaining authority, including the current authority. The original
 four-slot certificate bound remains reserved after removal. Creation, optional
@@ -202,10 +214,11 @@ ordinary authenticated Sync advances the same owner beyond such an old capture
 before a corrected preparation. A definitive refusal is retained separately from
 any explicitly linked continuation; uncertainty never creates another attempt.
 
-Before its first operator-exit submission, the S06 journey leaves measured time
-for private confirmation and the old-authority entry reservation. If fewer than
-120 blocks remain before the next snapshot, it retains the exact prepared proof
-and candidate through the next effective boundary and handover before submitting.
-This schedules the local demonstration; native clocks, admission and capacity
-rules stay unchanged. An already attempted Submit remains an uncertainty to
-reconcile, never an unsent candidate to defer.
+The fast journey prepares and reserves one exact ordinary payment before the
+operator Exit. Its accepted-note proof remains independent of the claim checkpoint
+changed by Exit. The same payment continues after the four-to-three cut; no new
+proof, input, fee or candidate is selected. Claim realization precedes the Exit
+proof because claim proofs bind the global claim checkpoint. This replaces the
+obsolete 100/120-block runway and held-entry timing routes. Fresh write authorization,
+authenticated current authority and uncertainty locks remain mandatory. Native
+timing and completion require executed integration evidence.

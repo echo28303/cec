@@ -833,7 +833,7 @@ fn genuine_subset_removal_carries_conditional_funding_and_reopens_sparse_targets
     // no native network startup or existing profile permission is widened.
     let mut f = fixture(&public);
     let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
-    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v2");
+    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v3");
     descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
         cec_core::pndr_s28_capacity::DposS06Local::identity()
     ));
@@ -1402,7 +1402,7 @@ fn genuine_prepaid_public_completion_after_reachable_s06_handovers_keeps_ordinar
         .unwrap();
     let mut f = fixture(&public);
     let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
-    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v2");
+    descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v3");
     descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
         cec_core::pndr_s28_capacity::DposS06Local::identity()
     ));
@@ -1514,15 +1514,15 @@ fn genuine_prepaid_public_completion_after_reachable_s06_handovers_keeps_ordinar
     let bytes = claim_bytes(&request);
     advance(&writers, &[certify(&writers, &bytes)]);
     let capacity = Capacity::DposS06Local;
-    // A regular epoch cut 18 would require H4321, beyond the unchanged 4096
-    // native horizon. Exercise every reachable cut and leave a completion block.
-    // Core's signed-context tests separately cover selected 18 and refusal 19.
-    let reachable_transitions =
-        (cec_ledger::staking::MAX_BLOCKS as u64 - 2) / cec_ledger::staking::EPOCH;
-    assert_eq!(reachable_transitions, 17);
-    assert!(reachable_transitions < u64::from(capacity.max_transitions()));
-    for transition_number in 1..=reachable_transitions {
-        let boundary = transition_number * cec_ledger::staking::EPOCH + 1;
+    // Sample 17 sparse cuts every 240 blocks inside the native domain. This
+    // conditional-obligation scenario does not exercise all E5 epochs or T50.
+    // Core's signed-context tests separately cover selected 50 and refusal 51.
+    let sample_stride = 240;
+    let sampled_transitions = (cec_ledger::staking::MAX_BLOCKS as u64 - 2) / sample_stride;
+    assert_eq!(sampled_transitions, 17);
+    assert!(sampled_transitions < u64::from(capacity.max_transitions()));
+    for transition_number in 1..=sampled_transitions {
+        let boundary = transition_number * sample_stride + 1;
         while writers[0].snapshot().unwrap().height() < boundary {
             advance(&writers, &[]);
         }
@@ -1552,7 +1552,7 @@ fn genuine_prepaid_public_completion_after_reachable_s06_handovers_keeps_ordinar
         authority = target;
     }
     let ledger = writers[0].snapshot().unwrap();
-    assert_eq!(ledger.height(), reachable_transitions * cec_ledger::staking::EPOCH + 1);
+    assert_eq!(ledger.height(), sampled_transitions * sample_stride + 1);
     let staking = ledger.staking().unwrap();
     let fees_before = staking.funded_fee_atoms();
     let paid_before = staking
@@ -1615,7 +1615,10 @@ fn genuine_prepaid_public_completion_after_reachable_s06_handovers_keeps_ordinar
         before.reserve_count
     );
     let ordinary_vote = vote(writers[0].reserve(&ordinary).unwrap());
-    assert_eq!(ordinary_vote.tx, Candidate::decode(&ordinary).unwrap().identity().unwrap());
+    assert_eq!(
+        ordinary_vote.tx,
+        Candidate::decode(&ordinary).unwrap().identity().unwrap()
+    );
     let reserves = writers[..3]
         .iter()
         .map(|w| vote(w.reserve(&completion_bytes).unwrap()))

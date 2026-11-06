@@ -21,6 +21,7 @@ pub(super) fn capacity_bytes(
     pool_count: usize,
     entitlements: usize,
     members: usize,
+    epoch_blocks: u64,
 ) -> Result<usize> {
     if pool_count == 0
         || pool_count > MAX_CLAIMS
@@ -28,6 +29,7 @@ pub(super) fn capacity_bytes(
         || members == 0
         || members > 32
         || members > pool_count
+        || epoch_blocks == 0
     {
         return Err(Reject::Bounds);
     }
@@ -42,7 +44,7 @@ pub(super) fn capacity_bytes(
             .ok_or(Reject::Bounds)?,
         4 + 72 * members,                   // Current authority.
         2 * (8 + 8 + 4 + 72 * members + 4), // Pending snapshot framing/authority.
-        (MAX_BLOCKS / EPOCH as usize + 2) * (8 + 4 + 72 * members),
+        history_slots(epoch_blocks) * (8 + 4 + 72 * members),
     ];
     let total = terms
         .into_iter()
@@ -51,6 +53,10 @@ pub(super) fn capacity_bytes(
         return Err(Reject::Bounds);
     }
     Ok(total)
+}
+// Initial authority plus all lifetime epoch targets, with one conservative slot.
+fn history_slots(epoch_blocks: u64) -> usize {
+    (MAX_BLOCKS as u64 / epoch_blocks + 2) as usize
 }
 pub(super) fn config_bytes(c: Config) -> Vec<u8> {
     let mut b = Vec::new();
@@ -149,6 +155,7 @@ impl State {
             } else {
                 self.pools.len().min(32)
             },
+            self.config.epoch_blocks(),
         )
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -757,7 +764,7 @@ impl State {
             }
         }
         s.history.clear();
-        let n = r.count(MAX_BLOCKS + 1)?;
+        let n = r.count(history_slots(s.config.epoch_blocks()))?;
         for _ in 0..n {
             let h = r.u64()?;
             let p = r.powers()?;
@@ -900,7 +907,7 @@ impl State {
             || self.spent.len() > MAX_CLAIMS
             || self.consumed.len() > MAX_CLAIMS
             || self.schedules.len() > 2
-            || self.history.len() > MAX_BLOCKS + 1
+            || self.history.len() > history_slots(self.config.epoch_blocks())
         {
             return Err(Reject::State);
         }

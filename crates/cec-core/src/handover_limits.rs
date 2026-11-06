@@ -10,8 +10,10 @@ pub const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = SIGNERS * MAX_REPORT_BYTES + 4096;
 pub const MAX_COMPLETION_BYTES: usize = MAX_MANIFEST_BYTES + 4096;
 
-// Replacement experimental S06 v2 only. Earlier profiles retain every bound above.
-pub const S06_MAX_TRANSITIONS: u8 = 18;
+// Replacement experimental S06 fast profile only. Earlier profiles retain
+// every bound above. Fifty completed cuts cover the bounded dispatch-time
+// workflow, not a handover at each native epoch in the 4096-block domain.
+pub const S06_MAX_TRANSITIONS: u8 = 50;
 pub const S06_MAX_INTENTS: usize = MAX_PAYMENTS * 3 * (S06_MAX_TRANSITIONS as usize + 1);
 pub const S06_LOCAL_DEPENDENCY_BYTES: usize = 1024 * 1024;
 pub const S06_GLOBAL_DEPENDENCY_BYTES: usize = SIGNERS * S06_LOCAL_DEPENDENCY_BYTES;
@@ -26,10 +28,16 @@ pub const S06_MAX_PROJECTION_ENCODED_BYTES: usize = b"CEC-HANDOVER-SAFETY-v3\0".
     + MAX_PAYMENTS * 64 * 75
     + S06_MAX_INTENTS * 73
     + MAX_PAYMENTS * 129;
-pub const S06_MAX_REPORT_BYTES: usize = 13 * 1024 * 1024 / 2;
+// Fixed report/transition/signature framing plus all 256 dependency lengths.
+// Derive this envelope rather than rounding to 8MiB: two rounded completion
+// records would exceed the existing 64MiB checked-batch ceiling.
+pub const S06_REPORT_FRAMING_BYTES: usize = 1690;
+pub const S06_MAX_REPORT_BYTES: usize =
+    S06_MAX_PROJECTION_ENCODED_BYTES + S06_GLOBAL_DEPENDENCY_BYTES + S06_REPORT_FRAMING_BYTES;
 pub const S06_MAX_MANIFEST_BYTES: usize = SIGNERS * S06_MAX_REPORT_BYTES + 4096;
 pub const S06_MAX_COMPLETION_BYTES: usize = S06_MAX_MANIFEST_BYTES + 4096;
-pub const S06_EPOCH_BLOCKS: u64 = 240;
+pub const S06_EPOCH_BLOCKS: u64 = 5;
+pub const S06_BLOCK_INTERVAL_MS: u64 = 12_000;
 pub const S06_MAX_NATIVE_HEIGHT: u64 = 4096;
 // Original stable four-slot certificate, even after one slot is retired.
 pub const S06_MAX_CERTIFICATE_BYTES: usize = 41 + 40 + 1 + SIGNERS * 64;

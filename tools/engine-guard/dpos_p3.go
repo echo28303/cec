@@ -13,7 +13,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
-const dposS06Profile = "e2d7f7284ff74637517ca71afc0c3a00b394a8030541659b592753df0f2b82b2"
+const dposS06Profile = "7a2ae76220e95f0ca91ad3cd6234b697ed0b53a5502e4dc3704ba5e6bdabffde"
 
 const namS12Profile = "c8bdc86927bd1bbb08e22e8a629e4b5a5fa92c215a546cf5b825ea832f99a866"
 
@@ -78,14 +78,14 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	if json.Unmarshal(raw, &selector) != nil {
 		return nil, nil
 	}
-	if selector.Schema == "cec-network-dpos-s06-local-v1" {
+	if selector.Schema == "cec-network-dpos-s06-local-v1" || selector.Schema == "cec-network-dpos-s06-local-v2" {
 		return nil, errors.New("retired S06 descriptor refused")
 	}
-	if selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1" && selector.Schema != "cec-network-dpos-s05-p10-local-v1" && selector.Schema != "cec-network-dpos-s05-p11-local-v1" && selector.Schema != "cec-network-nam-s10-local-v1" && selector.Schema != "cec-network-nam-s12-local-v1" && selector.Schema != "cec-network-dpos-s06-local-v2" {
+	if selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1" && selector.Schema != "cec-network-dpos-s05-p10-local-v1" && selector.Schema != "cec-network-dpos-s05-p11-local-v1" && selector.Schema != "cec-network-nam-s10-local-v1" && selector.Schema != "cec-network-nam-s12-local-v1" && selector.Schema != "cec-network-dpos-s06-local-v3" {
 		return nil, nil
 	}
 	profile := dposP3Profile
-	if selector.Schema == "cec-network-dpos-s06-local-v2" {
+	if selector.Schema == "cec-network-dpos-s06-local-v3" {
 		profile = dposS06Profile
 	} else if selector.Schema == "cec-network-nam-s12-local-v1" {
 		profile = namS12Profile
@@ -115,7 +115,7 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 		!lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) || len(descriptor.Roster) != 4 || len(genesis.Validators) != 4 {
 		return nil, refused
 	}
-	if descriptor.Schema == "cec-network-dpos-s06-local-v2" {
+	if descriptor.Schema == "cec-network-dpos-s06-local-v3" {
 		unit := descriptor.Staking.Trust / 5
 		if unit == 0 || unit > 86400 || descriptor.Staking.Trust != unit*5 || descriptor.Staking.Evidence != unit*6 || descriptor.Staking.Unbonding != unit*7 {
 			return nil, refused
@@ -155,7 +155,7 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 		return nil, err
 	}
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
-	if descriptor.Schema == "cec-network-dpos-s06-local-v2" {
+	if descriptor.Schema == "cec-network-dpos-s06-local-v3" {
 		schema = "cec-dpos-s06-genesis-pop-v1"
 	} else if descriptor.Schema == "cec-network-nam-s12-local-v1" {
 		schema = "cec-nam-s12-genesis-pop-v1"

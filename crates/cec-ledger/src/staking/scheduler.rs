@@ -241,7 +241,7 @@ impl State {
     }
     pub(super) fn is_snapshot(&self, height: u64) -> bool {
         height >= self.config.initial_height
-            && (height - self.config.initial_height + 1) % EPOCH == 0
+            && (height - self.config.initial_height + 1) % self.config.epoch_blocks() == 0
     }
     pub fn result(&self, request: Id) -> Option<&ExitResult> {
         self.requests.get(&request)?.result.as_ref()

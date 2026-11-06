@@ -39,7 +39,6 @@ pub use target::{TargetSelection, select_target_units};
 pub const MAX_CLAIMS: usize = 4096;
 pub const MAX_BLOCKS: usize = cec_core::pndr_s28_capacity::DposI5Local::MAX_NATIVE_HEIGHT as usize;
 pub const EPOCH: u64 = 240;
-const _: () = assert!(EPOCH == cec_core::pndr_s28_capacity::DposS06Local::EPOCH_BLOCKS);
 pub const TRUST_SECONDS: u64 = 432000;
 pub const EVIDENCE_SECONDS: u64 = 518400;
 pub const UNBONDING_SECONDS: u64 = 604800;
@@ -55,6 +54,15 @@ pub struct Config {
     pub local_profile: Id,
 }
 impl Config {
+    /// Epoch cadence is authenticated by the selected local profile identity.
+    /// Other profiles retain their established 240-block schedule.
+    pub fn epoch_blocks(self) -> u64 {
+        if self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity() {
+            cec_core::pndr_s28_capacity::DposS06Local::EPOCH_BLOCKS
+        } else {
+            EPOCH
+        }
+    }
     pub fn funded_entry(self) -> bool {
         self.local_profile == funded_entry_core_profile()
             || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
@@ -287,6 +295,7 @@ impl State {
             } else {
                 pools.len().min(32)
             },
+            config.epoch_blocks(),
         )?;
         let mut accounts = BTreeMap::new();
         for p in pools {

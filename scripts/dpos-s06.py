@@ -8,6 +8,8 @@ import importlib.util
 import json
 import os
 import re
+import secrets
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -16,8 +18,9 @@ import time
 from datetime import datetime
 
 C = Path(__file__).resolve().parents[1]
-PARENT = C / '.local/CEC-DPoS/S06-FINISH/v1'
-ROOTS = (PARENT/'preflight-06', PARENT/'run-04')
+PARENT = C / '.local/CEC-DPoS/S06-FAST/v1'
+ROOTS = (PARENT/'preflight-01', PARENT/'run-01')
+EPOCH_BLOCKS = 5
 SELECTOR = 'nam_payments_native::dpos_s06::native_s06_phase'
 spec = importlib.util.spec_from_file_location('s06_maintained_lifecycle', C/'scripts/nam-payments.py')
 base = importlib.util.module_from_spec(spec)
@@ -29,35 +32,27 @@ ROLES = ('alice','bob','carol')
 DEVICE_NAMES = ('p','q','r')
 
 
-def exit_reservation_boundary(height,runway=120):
-    """Local journey scheduling; no native rule or authority changes here."""
-    need(type(height) is int and 0 < height < 4096,'S06_RESERVATION_RUNWAY_HEIGHT')
-    need(type(runway) is int and 0 < runway < 240,'S06_RESERVATION_RUNWAY')
-    base,offset = divmod(height,240)
-    base *= 240
-    if base and offset < 3:return base+3
-    # Measured Submit/Confirm and held-entry Prepare/Prove/Reserve need about
-    # 100 blocks. Leave 120 before the removal snapshot in this local fixture.
-    return base+243 if 240-offset < runway else None
-
-
 def policy(path):
     value = read(path)
-    need(value.get('schema') == 'cec-dpos-s06-reviewed-plan-v1', 'S06_REVIEWED_PLAN')
+    need(value.get('schema') == 'cec-dpos-s06-reviewed-plan-v2', 'S06_REVIEWED_PLAN')
     clock = value['clock']
     unit = clock['trust_seconds']//5
     need(type(unit) is int and 0 < unit <= 86400
          and [clock[name] for name in ('trust_seconds','evidence_seconds','unbonding_seconds')] == [5*unit,6*unit,7*unit], 'S06_PROSPECTIVE_5_6_7')
-    need(1 <= value['checkpoint_interval_ms'] <= 60000
+    need(value['checkpoint_interval_ms'] == 12000
          and value['maximum_height'] == 4096
          and value['controller_seconds'] > 7*unit
-         and value['controller_seconds'] <= 21600
+         and value['controller_seconds'] <= 50400
          and type(value['offered_fee_atoms']) is int and value['offered_fee_atoms'] > 0
          and isinstance(value['resource_policy'],dict) and isinstance(value['optional_selection'],dict), 'S06_FINITE_PLAN')
     address = value['history_address'].split(':')
     need(len(address) == 2 and address[0] == '127.0.0.1' and address[1].isdigit()
          and 0 < int(address[1]) < 65536,'S06_LOOPBACK_HISTORY_ROUTE')
-    need(7*unit + 960*value['checkpoint_interval_ms']/1000 < 4096*value['checkpoint_interval_ms']/1000,
+    # A prospective bounded workflow estimate, not a cryptographic speed promise.
+    budget = value['work_budget_seconds']
+    need(type(budget) is int and budget > 0
+         and 7*unit+budget < 4096*12
+         and 7*unit+budget <= value['controller_seconds'],
          'S06_PROSPECTIVE_NATIVE_HEIGHT_HEADROOM')
     return value
 
@@ -70,7 +65,7 @@ def owner_sandbox(argv):
     if (root/'operator-offline.json').exists():args += ['--perms','0700','--tmpfs',str(root/'w/p')]
     return args+list(map(str,argv))
 
-def phase(capture, roles, name, height=1, **extra):
+def phase(capture, roles, name, height=1, native_ready=None, **extra):
     root = base.ROOT
     deadline = min(getattr(capture,'deadline_ns',time.monotonic_ns()+7200*10**9), time.monotonic_ns()+7200*10**9)
     if 'CEC_NAM_PHASE_DEADLINE_NS' in extra:
@@ -80,93 +75,24 @@ def phase(capture, roles, name, height=1, **extra):
     env = {**os.environ,'RAYON_NUM_THREADS':'4','RUST_TEST_THREADS':'1',
            'CEC_DPOS_S06_ROOT':str(root),'CEC_DPOS_S06_PHASE':name,
            'CEC_DPOS_S06_HEIGHT':str(height),'CEC_NAM_PHASE_DEADLINE_NS':str(deadline),**extra}
+    if native_ready is not None:env['CEC_NAM_NATIVE_READY_NONCE'] = secrets.token_hex(32)
     argv = [roles['wallet_test']['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1']
     if (root/'original-owner-offline.json').exists() or (root/'operator-offline.json').exists():
         argv = owner_sandbox(argv)
-    folder = capture.call('s06-'+name,argv,env,timeout=min(7200,max(1,(deadline-time.monotonic_ns())/10**9)))
+    completed_without_ready = False
+    if name == 'transfer' and 'CEC_DPOS_S06_REQUEST' in extra:
+        label = read(Path(extra['CEC_DPOS_S06_REQUEST']))['label']
+        completed_without_ready = (root/'results'/f'{label}.json').is_file()
+    folder = capture.call('s06-'+name,argv,env,completed_without_ready=completed_without_ready,timeout=min(7200,max(.001,(deadline-time.monotonic_ns())/10**9)),
+        native_ready=native_ready,native_ready_deadline_ns=deadline if native_ready is not None else None)
     stdout = (folder/'stdout').read_bytes()
     need(b'1 passed; 0 failed; 0 ignored' in stdout and b'DPOS_S06_PHASE_PASS' in stdout,'S06_EXACT_NONZERO_PHASE')
 
 
-def identity_only(root, plan):
-    """The diagnosed failed initializer has not admitted any native or owner state."""
-    need(root == ROOTS[0] and not os.path.lexists(root/'native'), 'S06_IDENTITY_ONLY_PREFLIGHT')
-    private_dir(root)
-    base.require_pre_provider_enrollment(root)
-    allowed = {'captures','history','requests','results','surfaces','w','reviewed-plan.json',
-               'runtime.json','artifact-bindings.json','plan.json','prepare-cleanup.json',
-               'identity-input.json','identities.json','owners.json','limits.json'}
-    corrections = [p for p in root.iterdir() if re.fullmatch(
-        r'finish-prepare-(?:correction|cleanup)(?:-[1-9][0-9]*)?\.json', p.name)]
-    allowed.update(p.name for p in corrections)
-    need({p.name for p in root.iterdir()} <= allowed, 'S06_IDENTITY_ONLY_FILES')
-    for name in ('history','requests','results','surfaces'):
-        private_dir(root/name)
-        need(not any((root/name).iterdir()), 'S06_IDENTITY_ONLY_NO_HISTORY')
-    for path in (root/'captures').glob('*/process.json'):
-        need(not base.retained_handle_live(read(path)), 'S06_PREPARE_PROCESS_STILL_LIVE')
-    need(read(root/'reviewed-plan.json') == plan, 'S06_SAME_REVIEWED_PLAN')
-    need(read(root/'identity-input.json') == {'schema':'cec-dpos-s06-identity-v1','root':str(root)},
-         'S06_SAME_IDENTITY_INPUT')
-    identities = read(root/'identities.json')
-    owners = read(root/'owners.json')
-    old = read(root/'plan.json')
-    need(identities['owners'] == owners == old['nam_owners']
-         and old['nam_admission_key_hex'] == identities['admission_key_hex']
-         and all(old['dpos_s06'][key] == value for key,value in plan['clock'].items())
-         and old['local']['checkpoint_interval_ms'] == plan['checkpoint_interval_ms']
-         and old['resource_policy'] == plan['resource_policy']
-         and old['local']['optional_selection'] == plan['optional_selection']
-         and read(root/'runtime.json')['native_directory'] == str(root/'native'), 'S06_SAME_PROSPECTIVE_INPUTS')
-    private_dir(root/'w')
-    need({p.name for p in (root/'w').iterdir()} == {'p','q','r','s','reserve'}, 'S06_ORIGINAL_IDENTITIES')
-    paths = [root/name for name in ('identity-input.json','identities.json','owners.json','limits.json','reviewed-plan.json')]
-    for folder in (root/'w').iterdir():
-        private_dir(folder)
-        need({p.name for p in folder.iterdir()} == {'setup-secrets','setup.lock'}, 'S06_IDENTITY_NOT_ENROLLED')
-        need((folder/'setup-secrets').stat().st_size == 224, 'S06_ORIGINAL_IDENTITY_SECRETS')
-        paths.extend(folder.iterdir())
-    for path in paths:
-        need(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
-             and path.stat().st_mode & 0o777 == 0o600, 'S06_ORIGINAL_PRIVATE_IDENTITY_FILE')
-    identities = {str(path.relative_to(root)):dict(sha256=sha(path),bytes=path.stat().st_size) for path in paths}
-    for path in corrections:
-        need(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
-             and path.stat().st_mode & 0o777 == 0o600, 'S06_PRIVATE_PREPARE_RECORD')
-        if path.name.startswith('finish-prepare-correction'):
-            record = read(path)
-            need(record.get('schema') == 'cec-dpos-s06-identity-only-correction-v1'
-                 and record.get('root') == str(root)
-                 and record.get('reviewed_plan_sha256') == sha(root/'reviewed-plan.json')
-                 and record.get('identity_files') == identities, 'S06_ORIGINAL_CORRECTION_IDENTITIES')
-    return identities
-
-
-def replace_prospective(path, value):
-    temporary = path.with_name(path.name+'.finish-prepare')
-    base.put(temporary,base.encoded(value))
-    os.replace(temporary,path)
-    descriptor = os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-    try: os.fsync(descriptor)
-    finally: os.close(descriptor)
-
-
-def prepare(args, finish=False):
+def prepare(args):
     root = args.root
     plan = policy(args.plan)
-    if finish:
-        identity_files = identity_only(root,plan)
-        need(sha(args.plan) == sha(root/'reviewed-plan.json'), 'S06_SAME_REVIEWED_PLAN_BYTES')
-        ordinal = 1
-        while True:
-            suffix = '' if ordinal == 1 else f'-{ordinal}'
-            correction_path = root/f'finish-prepare-correction{suffix}.json'
-            cleanup_path = root/f'finish-prepare-cleanup{suffix}.json'
-            if not any(os.path.lexists(p) for p in (correction_path,cleanup_path)):break
-            ordinal += 1
-    else:
-        need(root in ROOTS and not os.path.lexists(root),'S06_FRESH_ABSENT_ROOT')
-        cleanup_path = root/'prepare-cleanup.json'
+    need(root in ROOTS and not os.path.lexists(root),'S06_FRESH_ABSENT_ROOT')
     selected = read(args.roles)
     metadata = selected.pop('_build_metadata')
     need(set(selected) == RUNTIME|WORKERS and isinstance(metadata,dict) and metadata,'S06_EXACT_ROLES')
@@ -198,29 +124,16 @@ def prepare(args, finish=False):
         runtime_build=runtime_id,worker_build=worker_id,coordinator=roles['provider'],
         proof_timeout_seconds=1800,native_ready_parent_seconds=7200,current_discovery=roles['current_discovery'],
         history_address=plan['history_address'],token_hex='01'*32,token_b_hex='02'*32,token_c_hex='03'*32,token_d_hex='04'*32)
-    # Check the compiled launcher binding before changing prospective selections.
+    # Check the compiled launcher binding before creating owner identities.
     lab = base.module('s06_initializer',C/'scripts/cec-lab')
     generator = Path(store.object(runtime['roles']['generator']['sha256']))
     profile,_,_ = lab.reference_profile_identity(generator,runtime['roles']['generator']['sha256'])
-    if finish:
-        need(identity_only(root,plan) == identity_files, 'S06_ORIGINAL_IDENTITIES_CHANGED')
-        save(correction_path,dict(schema='cec-dpos-s06-identity-only-correction-v1',root=str(root),
-            reviewed_plan_sha256=sha(root/'reviewed-plan.json'),identity_files=identity_files,
-            originals={name:dict(sha256=sha(root/name),bytes_base64=base64.b64encode((root/name).read_bytes()).decode())
-                       for name in ('runtime.json','artifact-bindings.json','plan.json','prepare-cleanup.json')},
-            replacement_runtime_build=runtime_id,replacement_worker_build=worker_id,provenance=provenance))
-        descriptor = os.open(root,os.O_RDONLY|os.O_DIRECTORY)
-        try: os.fsync(descriptor)
-        finally: os.close(descriptor)
-        replace_prospective(root/'artifact-bindings.json',bindings)
-        replace_prospective(root/'runtime.json',runtime_config)
-    else:
-        save(root/'reviewed-plan.json',plan)
-        save(root/'artifact-bindings.json',bindings)
-        save(root/'runtime.json',runtime_config)
+    save(root/'reviewed-plan.json',plan)
+    save(root/'artifact-bindings.json',bindings)
+    save(root/'runtime.json',runtime_config)
     capture = base.Capture(root/'captures')
     try:
-        if not finish: phase(capture,roles,'identity')
+        phase(capture,roles,'identity')
         value = read(C/'crates/cec-lab/examples/local-plan.json')
         value.update(wallets=list(ROLES),validator_count=4,nam_owners=read(root/'owners.json'),
             nam_admission_key_hex=read(root/'identities.json')['admission_key_hex'],pndr_local_authorization=True,
@@ -232,28 +145,17 @@ def prepare(args, finish=False):
         value['consensus_limits'].update(max_transaction_bytes=67000,max_frame_bytes=131072,max_checkpoint_bytes=1048576,max_checkpoint_transactions=64)
         value['local'].update(optional_selection=plan['optional_selection'],checkpoint_interval_ms=plan['checkpoint_interval_ms'],
             initializer_proof_threads=8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
-        if finish:
-            need(value['nam_owners'] == read(root/'plan.json')['nam_owners']
-                 and value['dpos_s06'] == read(root/'plan.json')['dpos_s06'], 'S06_SAME_GENESIS_INPUTS')
-            replace_prospective(root/'plan.json',value)
-            need(all(sha(root/name) == row['sha256'] and (root/name).stat().st_size == row['bytes']
-                     for name,row in identity_files.items()), 'S06_ORIGINAL_IDENTITIES_CHANGED')
-            base.require_pre_provider_enrollment(root)
-            need(not os.path.lexists(root/'native'), 'S06_NATIVE_ABSENT_BEFORE_INIT')
-        else: save(root/'plan.json',value)
+        save(root/'plan.json',value)
         capture.call('s06-initialize',[sys.executable,'-B',C/'scripts/cec-lab','init','--artifact-build',runtime_id,
             '--input',root/'plan.json','--run',root/'native','--engine-guard-candidate',args.engine_guard_candidate],
             {**os.environ,'CEC_LAB_REPOSITORY':str(C)},timeout=1800)
     finally:
         stopped = capture.stop()
-        save(cleanup_path,stopped)
-        if finish:
-            need(all(sha(root/name) == row['sha256'] and (root/name).stat().st_size == row['bytes']
-                     for name,row in identity_files.items()), 'S06_ORIGINAL_IDENTITIES_CHANGED')
+        save(root/'prepare-cleanup.json',stopped)
 
 
 class Journey(base.Journey):
-    def __init__(self, continuation_build=None, controller_build=None, owner_build=None, native_build=None):
+    def __init__(self, controller_build=None, owner_build=None):
         root = base.ROOT
         runtime = read(root/'runtime.json')
         need(runtime.get('schema') == 'cec-dpos-s06-runtime-v1','S06_RUNTIME')
@@ -262,27 +164,12 @@ class Journey(base.Journey):
         _,build = base.validated_build_selection(store,runtime['runtime_build'])
         shared_sha = sha(C/'scripts/nam-payments.py')
         need(build['provenance']['shared_controller_sha256'] == shared_sha,'S06_SHARED_EXECUTING_SOURCE')
-        need(continuation_build is None or controller_build is None, 'S06_ONE_CONTROLLER_SUPPLEMENT')
-        need(owner_build is None or (root == ROOTS[1] and continuation_build is None), 'S06_PRIMARY_OWNER_ADAPTER')
-        need(native_build is None or (root == ROOTS[1] and continuation_build is None), 'S06_PRIMARY_NATIVE_ADAPTER')
-        self.continuation = None
+        need(owner_build is None or root == ROOTS[1], 'S06_PRIMARY_OWNER_ADAPTER')
         self.primary_controller = None
         self.primary_controller_selection = None
         self.owner_build = owner_build
-        self.native_build_id = native_build
-        self.native_correction_scope = None
-        if continuation_build is None and controller_build is None:
+        if controller_build is None:
             need(build['provenance']['controller_sha256'] == sha(Path(__file__)),'S06_EXECUTING_SOURCE')
-        elif continuation_build is not None:
-            need(root == ROOTS[0],'S06_COLD_CONTINUATION_ROOT')
-            _,supplement = base.validated_build_selection(store,continuation_build)
-            expected = dict(scope='S06 cold same-state completion',root=str(root),runtime_sha256=sha(root/'runtime.json'),
-                native_manifest_sha256=sha(root/'native/manifest.json'),
-                original_controller_sha256=build['provenance']['controller_sha256'],shared_controller_sha256=shared_sha)
-            need(set(supplement['roles']) == {'wallet_test','s06_controller'}
-                 and all(supplement['provenance'].get(key) == value for key,value in expected.items())
-                 and supplement['roles']['s06_controller']['sha256'] == sha(Path(__file__)), 'S06_EXACT_COLD_CONTINUATION_BUILD')
-            self.continuation = dict(build_id=continuation_build,build=supplement)
         else:
             need(root == ROOTS[1], 'S06_PRIMARY_CONTROLLER_ROOT')
             _,supplement = base.validated_build_selection(store,controller_build)
@@ -295,7 +182,6 @@ class Journey(base.Journey):
             self.primary_controller = dict(schema='cec-dpos-s06-primary-controller-selection-v1',
                 build_id=controller_build,build=supplement,controller_sha256=sha(Path(__file__)),
                 owner_build_id=owner_build,
-                native_build_id=native_build,
                 supplement_sha256=base.hashlib.sha256(base.encoded(supplement)).hexdigest())
         _,workers = base.validated_build_selection(store,runtime['worker_build'])
         need(set(workers['roles']) == WORKERS,'S06_ORIGINAL_WORKER_ROLE_SET')
@@ -306,121 +192,8 @@ class Journey(base.Journey):
         need(runtime['roles'] == original_roles,'S06_ORIGINAL_ROLE_PINS')
         for name in ('driver','artifact_helper'):
             expected = C/('scripts/cec-lab' if name == 'driver' else 'scripts/cec_artifacts.py')
-            if name != 'driver' or native_build is None:
-                need(sha(expected) == build['roles'][name]['sha256'],'S06_FROZEN_LIFECYCLE')
-        if native_build is None:
-            super().__init__(owner_build=owner_build)
-        else:
-            need(store.root == base.MAIN/'.local/artifact-store', 'S06_NATIVE_CANONICAL_STORE')
-            need(isinstance(native_build,str) and len(native_build) == 64
-                 and all(char in '0123456789abcdef' for char in native_build), 'S06_EXACT_NATIVE_BUILD_ID')
-            # Authenticate metadata/controller before loading it. The new Run
-            # owns the one Store.select that hashes both native role objects.
-            native = artifacts.read_json(store.root/'builds'/f'{native_build}.json')
-            need(isinstance(native,dict) and set(native) == {'schema','roles','provenance'}
-                 and native['schema'] == 'cec-artifact-build-v1'
-                 and base.hashlib.sha256(artifacts.encoded(native)).hexdigest() == native_build, 'S06_NATIVE_BUILD_METADATA')
-            directory = Path(runtime['native_directory'])
-            need(directory == root/'native' and directory.is_dir() and not directory.is_symlink()
-                 and directory.resolve() == directory, 'S06_NATIVE_RETAINED_DIRECTORY')
-            manifest = read(directory/'manifest.json')
-            if root == Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-02'):
-                need(C == Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source'), 'S06_NATIVE_CAPACITY_SOURCE_ROOT')
-                candidate = root/'results/bob-move-prove-candidate.json'
-                retained = read(candidate)
-                scope = native['provenance'].get('scope')
-                need(scope in ('S06 run-02 financial completion capacity correction',
-                               'S06 run-02 retained publication receipt completion',
-                               'S06 run-02 prepaid completion admission correction',
-                               'S06 run-02 claim reservation API correction',
-                               'S06 run-02 durable held reservation certificate correction'),
-                     'S06_NATIVE_CORRECTION_SCOPE')
-                expected = dict(scope=scope,root=str(root),
-                    native_manifest_sha256=sha(directory/'manifest.json'),run_id=manifest['run_id'],
-                    original_runtime_sha256=sha(root/'runtime.json'),
-                    original_generator_sha256=manifest['binaries']['generator']['sha256'],
-                    original_driver_sha256=manifest['binaries']['driver']['sha256'],
-                    original_node_sha256=manifest['binaries']['node']['sha256'],
-                    engine_genesis_sha256=sha(directory/'engine-genesis.json'),
-                    local_authorization_sha256=sha(directory/'pndr-local-authorization.json'),
-                    retained_candidate_file_sha256=sha(candidate),retained_candidate_sha256=retained['candidate_sha256'],
-                    retained_transaction=retained['transaction'])
-                if scope in ('S06 run-02 retained publication receipt completion',
-                             'S06 run-02 prepaid completion admission correction',
-                             'S06 run-02 claim reservation API correction',
-                             'S06 run-02 durable held reservation certificate correction'):
-                    witness = root/'retained-publication-witness.json'
-                    value = read(witness)
-                    need(value.get('schema') == 'cec-dpos-s06-retained-publication-v1'
-                         and value.get('candidate_file_sha256') == sha(candidate)
-                         and value.get('candidate_sha256') == retained['candidate_sha256']
-                         and value.get('transaction') == retained['transaction'],
-                         'S06_RETAINED_PUBLICATION_BINDING')
-                    expected['retained_publication_witness_sha256'] = sha(witness)
-                if scope in ('S06 run-02 prepaid completion admission correction',
-                             'S06 run-02 claim reservation API correction',
-                             'S06 run-02 durable held reservation certificate correction'):
-                    witness = root/'prepaid-completion-witness.json'
-                    need(witness.is_file() and not witness.is_symlink()
-                         and witness.stat().st_mode & 0o777 == 0o600,
-                         'S06_PREPAID_COMPLETION_WITNESS_MODE')
-                    expected['prepaid_completion_witness_sha256'] = sha(witness)
-                if scope in ('S06 run-02 claim reservation API correction',
-                             'S06 run-02 durable held reservation certificate correction'):
-                    witness = root/'retained-claim-reservation-witness.json'
-                    need(witness.is_file() and not witness.is_symlink()
-                         and witness.stat().st_mode & 0o777 == 0o600,
-                         'S06_CLAIM_RESERVATION_WITNESS_MODE')
-                    expected['retained_claim_reservation_witness_sha256'] = sha(witness)
-                if scope == 'S06 run-02 durable held reservation certificate correction':
-                    witness = root/'retained-reservation-certificate-witness.json'
-                    need(witness.is_file() and not witness.is_symlink()
-                         and witness.stat().st_mode & 0o777 == 0o600,
-                         'S06_RESERVATION_CERTIFICATE_WITNESS_MODE')
-                    expected['retained_reservation_certificate_witness_sha256'] = sha(witness)
-            else:
-                candidate = root/'results/alice-topup-prove-candidate.json'
-                retained = read(candidate)
-                expected = dict(scope='S06 run-01 native proposal preview correction',
-                    native_manifest_sha256=sha(directory/'manifest.json'),run_id=manifest['run_id'],
-                    original_runtime_sha256=sha(root/'runtime.json'),
-                    original_generator_sha256=manifest['binaries']['generator']['sha256'],
-                    original_driver_sha256=manifest['binaries']['driver']['sha256'],
-                    original_node_sha256=manifest['binaries']['node']['sha256'],
-                    engine_genesis_sha256=sha(directory/'engine-genesis.json'),
-                    local_authorization_sha256=sha(directory/'pndr-local-authorization.json'),
-                    retained_candidate_file_sha256=sha(candidate),retained_candidate_sha256=retained['candidate_sha256'],
-                    retained_transaction=retained['transaction'])
-            need(set(native['roles']) == {'node','controller'}
-                 and all(native['provenance'].get(key) == value for key,value in expected.items())
-                 and build['roles']['driver']['sha256'] == manifest['binaries']['driver']['sha256']
-                 and native['roles']['controller']['sha256'] == sha(C/'scripts/cec-lab'), 'S06_EXACT_NATIVE_BUILD')
-            self.native_correction_scope = native['provenance']['scope']
-            self.recovery_attempt = None
-            self.owner_recovery_artifact_correction = None
-            self.recovery_deadline_ns = None
-            self.runtime = runtime
-            self.roles = base.select_owner(runtime,owner_build)
-            self.current_discovery_selection = base.select_current_discovery(runtime,self.roles)
-            self.coordinator = base.select_provider_daemon(runtime)
-            need(self.coordinator == runtime['coordinator'] == original_roles['provider'], 'S06_ORIGINAL_PROVIDER_PIN')
-            self.controller_sha256 = native['roles']['controller']['sha256']
-            previous_repository = os.environ.get('CEC_LAB_REPOSITORY')
-            os.environ['CEC_LAB_REPOSITORY'] = str(C)
-            try:
-                self.lab = base.module('s06_native_lab',C/'scripts/cec-lab',immutable=store.object(self.controller_sha256))
-            finally:
-                if previous_repository is None:os.environ.pop('CEC_LAB_REPOSITORY',None)
-                else:os.environ['CEC_LAB_REPOSITORY'] = previous_repository
-            self.native_directory = directory
-            self.run = self.lab.Run(directory,s06_node_build_id=native_build,s06_node_build=native)
-            self.run.enforce_workload_envelope()
-            self.capture = base.Capture(root/'captures')
-            self.provider = None
-            self.history_server = None
-            self.stop_clock = threading.Event()
-            self.clock_thread = None
-            self.clock_error = None
+            need(sha(expected) == build['roles'][name]['sha256'],'S06_FROZEN_LIFECYCLE')
+        super().__init__(owner_build=owner_build)
         need({key:value for key,value in self.roles.items() if key != 'wallet_test'}
              == {key:value for key,value in original_roles.items() if key != 'wallet_test'}
              and (owner_build is not None or self.roles == original_roles), 'S06_EFFECTIVE_SERVICE_ROLE_PINS')
@@ -429,28 +202,7 @@ class Journey(base.Journey):
                 self.primary_controller['owner_selection_sha256'] = sha(root/f'owner-selection-{owner_build}.json')
             self.primary_controller_selection = root/f'primary-controller-selection-{controller_build}.json'
             exact(self.primary_controller_selection,base.encoded(self.primary_controller))
-        if self.continuation is not None:
-            row = self.continuation['build']['roles']['wallet_test']
-            self.roles = {**self.roles,'wallet_test':dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256'])}
         self.plan = policy(root/'reviewed-plan.json')
-        self.readiness_correction = None
-        witness_path = root/'alice-topup-readiness-correction.json'
-        if witness_path.exists():
-            need(root == ROOTS[1] and owner_build is not None and controller_build is not None,
-                 'S06_READINESS_EXACT_CORRECTION_ARTIFACTS')
-            witness = read(witness_path)
-            _,corrected_owner = base.validated_build_selection(store,owner_build)
-            need(corrected_owner['provenance'].get('readiness_correction_sha256') == sha(witness_path)
-                 and witness.get('schema') == 'cec-dpos-s06-observed-readiness-correction-v1'
-                 and witness.get('root') == str(root)
-                 and witness.get('original_runtime_sha256') == sha(root/'runtime.json')
-                 and witness.get('native_manifest_sha256') == sha(root/'native/manifest.json')
-                 and witness.get('native_refusal') == 'NOT_READY'
-                 and witness.get('native_stage') == 'ADMISSION'
-                 and witness.get('native_origin') == 'READINESS_FLAG'
-                 and witness.get('native_node') == 1 and witness.get('native_sequence') == 48,
-                 'S06_READINESS_ORIGINAL_REFUSAL_BINDING')
-            self.readiness_correction = witness
         self.capture.deadline_ns = time.monotonic_ns()+self.plan['controller_seconds']*10**9
         self.active_indices = [1,2,3] if (root/'operator-offline.json').exists() else [0,1,2,3]
         self.ordinal = time.time_ns()
@@ -458,7 +210,7 @@ class Journey(base.Journey):
         public = {row['operator_id']:row for row in read(self.native_directory/'generated-public.json')['validators']}
         self.nodes = [{**row,**public[row['operator_id']]} for row in self.run.manifest['validators']]
         self.financial_members = {row['cec_public_key_hex'] for row in self.nodes}
-        completed = list((root/'results').glob('handover-*.json'))
+        completed = [p for p in (root/'results').glob('handover-*.json') if re.fullmatch(r'handover-[0-9]+',p.stem)]
         if completed:
             last = max(completed,key=lambda p:int(p.stem.split('-')[-1]))
             self.financial_members = {r['cec_key_hex'] for r in read(last)['manifest']['target_members'] if r['power'] > 0}
@@ -605,12 +357,19 @@ class Journey(base.Journey):
                 self.settle(f"entry-residual-refund-{owner}-{residual['claim'][:32]}",owner,
                     dict(op='refund_entry',fee=self.plan['offered_fee_atoms'],claim=residual['claim']))
 
-    def step(self,name,height=None,**extra):
+    def step(self,name,height=None,native_ready_gate=None,**extra):
         height = max(1,self.height()-1) if height is None else height
+        # A new stable capture of signed F+1 also needs its actual successor.
+        need(type(height) is int and 0 < height <= 4094,'S06_STABLE_HISTORY_HEADROOM')
         self.until(self.height,lambda h:h>height,'S06_AUTHENTICATED_F_PLUS_ONE',seconds=120)
         self.history(height+1)
         self.start_recovery_history(height+1)
-        phase(self.capture,self.roles,name,height,**extra)
+        callback = None
+        if native_ready_gate is not None:
+            gate = self.readiness_gate(native_ready_gate)
+            extra['CEC_NAM_PHASE_DEADLINE_NS'] = str(gate['deadline_ns'])
+            callback = lambda deadline:self.handover(native_ready_gate,deadline)
+        phase(self.capture,self.roles,name,height,native_ready=callback,**extra)
 
     def snapshot(self,label,height=None,owners=(1,)):
         root = base.ROOT
@@ -645,15 +404,8 @@ class Journey(base.Journey):
             previous = read(result)
             need(not preparation or plan_result(previous),'S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL')
             return previous
-        extra = {}
-        if label == 'alice-topup-submit' and self.readiness_correction is not None:
-            witness = self.readiness_correction
-            need(owner == 0 and operation == dict(op='submit',plan=witness['plan']),
-                 'S06_READINESS_EXACT_ORIGINAL_SUBMIT')
-            extra = dict(CEC_DPOS_S06_READINESS_CORRECTION_ID=self.owner_build,
-                CEC_DPOS_S06_READINESS_CORRECTION_SHA256=sha(root/'alice-topup-readiness-correction.json'),
-                CEC_NAM_PHASE_DEADLINE_NS=str(witness['original_deadline_monotonic_ns']))
-        self.step('command',CEC_DPOS_S06_REQUEST=str(path),**extra)
+        self.step('command',native_ready_gate=label if operation.get('op') == 'submit' else None,
+                  CEC_DPOS_S06_REQUEST=str(path))
         value = read(result)
         need(not preparation or plan_result(value),'S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL')
         return value
@@ -678,19 +430,7 @@ class Journey(base.Journey):
         root = base.ROOT
         if (root/'results'/f'{label}-confirmed.json').exists(): return read(root/'results'/f'{label}-confirmed.json')['response']['staking']
         plan,tx = self.prepare_staking(label,owner,operation)
-        retained = (root/'requests'/f'{label}-submit.retained').exists()
-        runway = {'alice-full-self-exit':120,'bob-pending-topup':100}.get(label)
-        if runway is not None and not retained:
-            # Recheck after handover work, immediately before first Submit.
-            # Every attempted Submit retains its original continuation path.
-            while True:
-                self.reserve_before_removal(runway)
-                self.handover()
-                if exit_reservation_boundary(self.height(),runway) is None:break
-        else:self.handover(retained_continuation=retained)
         self.command(label+'-submit',owner,dict(op='submit',plan=plan))
-        if label == 'bob-move' and self.native_correction_scope == 'S06 run-02 financial completion capacity correction':
-            self.continue_original_move_submission(label,owner,plan)
         def included():
             rows = [self.api(i,'get_payment_status',tx_id_hex=tx) for i in (1,2,3)]
             heights = {row.get('checkpoint_height') for row in rows if row.get('status') == 'CHECKPOINTED'}
@@ -701,36 +441,6 @@ class Journey(base.Journey):
         confirmed = self.command(label+'-confirmed',owner,dict(op='confirm',plan=plan))['response']['staking']
         need(confirmed['transaction'] == tx and confirmed['height'] == at,'S06_AUTHENTICATED_EXACT_CONFIRM')
         return confirmed
-
-    def reserve_before_removal(self,runway=120):
-        while True:
-            through = exit_reservation_boundary(self.height(),runway)
-            if through is None:return
-            # Reconcile an original sealed cut before considering any wait.
-            # The probe never starts a new cut just to check.
-            self.handover(sealed_only=True)
-            through = exit_reservation_boundary(self.height(),runway)
-            if through is None:return
-            need(through+240 < 4096,'S06_EPOCH_HEADROOM')
-            self.until(self.height,lambda h:h>=through,'S06_OLD_AUTHORITY_RESERVATION_RUNWAY',
-                       seconds=self.plan['controller_seconds'])
-            self.history(through)
-
-    def continue_original_move_submission(self,label,owner,plan):
-        root = base.ROOT
-        need(root == ROOTS[1] and owner == 1 and label == 'bob-move'
-             and self.owner_build is not None and self.native_build_id is not None
-             and self.native_correction_scope == 'S06 run-02 financial completion capacity correction',
-             'S06_EXACT_ORIGINAL_MOVE_CONTINUATION')
-        original = root/'requests'/f'{label}-submit.json'
-        need(read(original) == dict(schema='cec-dpos-s06-command-v1',label=label+'-submit',owner=owner,
-                                    operation=dict(op='submit',plan=plan)), 'S06_ORIGINAL_MOVE_APPROVAL_CHANGED')
-        result = root/'results'/f'{label}-submit-continuation-{self.native_build_id}.json'
-        if not result.exists():
-            self.step('command',CEC_DPOS_S06_REQUEST=str(original),
-                      CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT=self.native_build_id)
-        need(read(result)['transaction'] == read(root/'results'/f'{label}-prove-candidate.json')['transaction'],
-             'S06_CONTINUED_EXACT_MOVE_CANDIDATE')
 
     def claim(self,owner,classes,pool=None):
         status = self.status(owner)
@@ -776,54 +486,157 @@ class Journey(base.Journey):
 
     def boundary(self,after):
         height = after
-        effective = ((height+239)//240)*240+2
-        need(effective+240 < 4096,'S06_EPOCH_HEADROOM')
+        need(type(height) is int and 0 < height <= 4095,'S06_FINITE_FINANCIAL_CUT')
+        effective = ((height+EPOCH_BLOCKS-1)//EPOCH_BLOCKS)*EPOCH_BLOCKS+2
+        need(effective+1 <= 4096,'S06_EPOCH_HEADROOM')
         self.until(self.height,lambda value:value >= effective+1,'S06_ACTUAL_E_BOUNDARY',seconds=self.plan['controller_seconds'])
         self.history(effective+1)
         return effective
 
-    def handover(self,retained_continuation=False,sealed_only=False):
-        # The native chain chooses its target first; financial readiness never
-        # gates rewards or scheduled membership changes.
-        vector = self.api(1,'get_native_validators',height=self.height())
-        vector = vector.get('result',vector)
-        native = {base64.b64decode(row['pub_key']['value'],validate=True).hex() for row in vector['validators']}
-        powers = {base64.b64decode(row['pub_key']['value'],validate=True).hex():int(row['voting_power']) for row in vector['validators']}
-        target = sorted([node for node in self.nodes if node['comet_public_key_hex'] in native],key=lambda n:powers[n['comet_public_key_hex']],reverse=True)
-        need(powers[target[-1]['comet_public_key_hex']]*3 < sum(powers.values()),'S06_LOW_POWER_REOPEN_KEEPS_NATIVE_QUORUM')
-        need(len(target) == len(native) and len(target) in (3,4),'S06_KNOWN_NATIVE_SUBSET')
-        states = [self.fee_control(node,'status') for node in target]
-        if all(row['financial_ready'] for row in states): return
-        # Core admission owns the selected finite capacity and known facts.
-        # An already sealed cut must finish unchanged, including after restart.
-        sealed = any(row.get('sealed') is True for row in states)
-        if sealed_only and not sealed:return
-        old = [node for node in self.nodes if node['cec_public_key_hex'] in self.financial_members]
+    def readiness_gate(self,label,deadline=None):
+        need(isinstance(label,str) and re.fullmatch(r'[a-z0-9-]+',label) is not None,'S06_READINESS_GATE_LABEL')
+        path = base.ROOT/'results'/f'readiness-gate-{label}.json'
+        if not path.exists():
+            limit = min(self.capture.deadline_ns,time.monotonic_ns()+7200*10**9)
+            save(path,dict(schema='cec-dpos-s06-readiness-gate-v1',label=label,deadline_ns=limit))
+        gate = read(path)
+        need(gate.get('schema') == 'cec-dpos-s06-readiness-gate-v1' and gate.get('label') == label
+             and type(gate.get('deadline_ns')) is int,'S06_READINESS_GATE_RECORD')
+        need(time.monotonic_ns() < gate['deadline_ns'] <= self.capture.deadline_ns,'S06_ORIGINAL_READINESS_PARENT_EXPIRED')
+        if deadline is not None:
+            need(abs(deadline-gate['deadline_ns']/10**9) < .000001,'S06_UNCHANGED_NATIVE_READY_DEADLINE')
+        # Completion records carry the gate as well as the cut, so a crash
+        # between release and callback return cannot reset the two-cut budget.
+        completed = [read(p)['pin']['transition_id_hex'] for p in (base.ROOT/'results').glob('handover-*.json')
+                     if re.fullmatch(r'handover-[0-9]+',p.stem) and read(p).get('gate_label') == label]
+        need(len(set(completed)) == len(completed) <= 2,'S06_READINESS_GATE_RECORD')
+        return {**gate,'completed':completed}
+
+    def pinned_transition(self,value):
+        # This view is authenticated by the local control endpoint; every live
+        # signer independently verifies its bytes against committed history.
+        raw = base64.b64decode(value['transition_b64'],validate=True)
+        prefix = b'CEC-HANDOVER-TRANSITION-v2\0'
+        need(len(raw) == len(prefix)+96+2*(40+4*40)+32 and raw.startswith(prefix),'S06_CANONICAL_PIN')
+        digest = base.hashlib.sha256(b'CEC-HANDOVER-ID-v2\0'+len(raw).to_bytes(8,'little')+raw).hexdigest()
+        need(digest == value['transition_id_hex'],'S06_PIN_ID')
+        offset = len(prefix)+96
+        for side in ('old','target'):
+            tag = raw[offset:offset+40]; offset += 40
+            need(tag.hex() == value[side+'_authority_hex'],'S06_PIN_AUTHORITY')
+            members = []
+            for signer in range(4):
+                key = raw[offset:offset+32].hex(); power = int.from_bytes(raw[offset+32:offset+40],'little'); offset += 40
+                need(self.nodes[signer]['cec_public_key_hex'] == key,'S06_PIN_STABLE_SIGNER_SLOT')
+                members.append(dict(signer=signer,key_hex=key,power=power))
+            need(value[side+'_members'] == members
+                 and value[side+'_signers'] == [row['signer'] for row in members if row['power'] > 0],
+                 'S06_PIN_ALL_MATCHING_MEMBERS')
+        target_height = int.from_bytes(bytes.fromhex(value['target_authority_hex'])[:8],'little')
+        need(2 < target_height <= 4095 and (target_height-2)%EPOCH_BLOCKS == 0,'S06_PIN_TARGET_EPOCH')
+        # writer::financial_reference uses target effective_height - 1.
+        return {key:value[key] for key in ('transition_b64','transition_id_hex','old_authority_hex',
+            'target_authority_hex','old_members','target_members','old_signers','target_signers')} | dict(
+                reference_height=target_height-1,target_epoch=(target_height-2)//EPOCH_BLOCKS)
+
+    def handover(self,gate_label,deadline=None):
+        gate = self.readiness_gate(gate_label,deadline)
+        # Bound all control/history/assembly work by the ORIGINAL gate parent.
+        controller_parent = self.capture.deadline_ns
+        self.capture.deadline_ns = min(controller_parent,gate['deadline_ns'])
+        try:
+            while True:
+                gate = self.readiness_gate(gate_label,deadline)
+                available = [n for n in self.nodes if n['cec_public_key_hex'] in self.financial_members]
+                states = [(n,self.fee_control(n,'status')) for n in available]
+                pins = {(row['pending_transition_b64'],row['pending_transition_id_hex'])
+                        for _,row in states if row.get('pending_transition_b64') is not None}
+                need(len(pins) <= 1,'S06_CONFLICTING_PENDING_TRANSITIONS')
+                local = []
+                for path in (base.ROOT/'results').glob('handover-pending-*.json'):
+                    pin = self.pinned_transition(read(path))
+                    if not (base.ROOT/'results'/f"handover-{pin['target_epoch']}.json").exists():local.append(pin)
+                need(len(local) <= 1,'S06_CONFLICTING_LOCAL_PENDING_TRANSITIONS')
+                known = [row for n,row in states if n['cec_public_key_hex'] in self.financial_members]
+                authorities = {row['effective_authority_hex'] for row in known}
+                ready = bool(known) and len(authorities) == 1 and all(
+                    row['financial_ready'] and row['financial_authority_hex'] == row['effective_authority_hex'] for row in known)
+                if ready and not pins and not local:return
+                need(len(gate['completed']) < 2,'S06_READINESS_TWO_CUTS_EXHAUSTED')
+                if pins:
+                    encoded,identifier = next(iter(pins))
+                    views = [self.fee_control(n,'transition') for n,row in states
+                             if row.get('pending_transition_b64') == encoded]
+                    need(views and all(v['transition_b64'] == encoded and v['transition_id_hex'] == identifier for v in views),
+                         'S06_PENDING_PIN_CHANGED')
+                    pin = self.pinned_transition(views[0])
+                    need(not local or local[0] == pin,'S06_PENDING_PIN_CHANGED')
+                elif local:pin = local[0]
+                else:
+                    # Select once only after reconciling every old participant.
+                    pin = self.pinned_transition(self.fee_control(self.nodes[1],'transition'))
+                old = [self.nodes[i] for i in pin['old_signers']]
+                target = [self.nodes[i] for i in pin['target_signers']]
+                need({n['cec_public_key_hex'] for n in old} == self.financial_members,'S06_PIN_OLD_FINANCIAL_MEMBERS')
+                need(all(self.nodes.index(n) in self.active_indices for n in old+target),'S06_NEVER_RESTART_RETIRED_OPERATOR')
+                # Freeze the exact selection durably before the first seal.
+                exact(base.ROOT/'results'/f"handover-pending-{pin['target_epoch']}.json",base.encoded(pin))
+                record = {**self.complete_handover(pin,old,target),'gate_label':gate_label}
+                result = base.ROOT/'results'/f"handover-{pin['target_epoch']}.json"
+                exact(result,base.encoded(record))
+                self.financial_members = {n['cec_public_key_hex'] for n in target}
+                # Release success is distinct from readiness at a newer target.
+                # Reconcile an overtaken cut unchanged, then select catch-up.
+        finally:
+            self.capture.deadline_ns = controller_parent
+
+    def complete_handover(self,pin,old,target):
         exercise_subset = len(old) == 4 and len(target) == 3
-        reports = [self.fee_control(node,'seal')['report_b64'] for node in old[:-1]]
-        before = self.height() if exercise_subset else None
+        # Use the least-powered target for the retained-state reopen check.
+        target = sorted(target,key=lambda n:pin['target_members'][self.nodes.index(n)]['power'],reverse=True)
         if exercise_subset:
-            self.until(self.height,lambda h:h>before,'S06_NATIVE_PROGRESS_WITHHELD_OLD_REPORT',seconds=120)
-            need(all(not self.fee_control(node,'status')['financial_ready'] for node in target),'S06_FINANCIAL_CLOSED_WITHOUT_ALL_OLD')
-        reports.append(self.fee_control(old[-1],'seal')['report_b64'])
-        self.fee_height = self.height()
-        self.history(self.fee_height)
-        manifest = self.fee_assemble(dict(operation='manifest',reports_hex=[base64.b64decode(raw,validate=True).hex() for raw in reports]))
-        need({row['cec_key_hex'] for row in manifest['old_members'] if row['power'] > 0} == self.financial_members
-             and {row['cec_key_hex'] for row in manifest['target_members'] if row['power'] > 0} == {row['cec_public_key_hex'] for row in target},'S06_EXACT_OLD_TARGET_MANIFEST')
-        acks = []
-        for node in target:
-            digest = self.fee_upload(node,'manifest',bytes.fromhex(manifest['manifest_hex']))
-            acks.append(self.fee_control(node,'install',sha256_hex=digest)['ack_b64'])
-        before_ack = None
-        if exercise_subset:
+            powers = [pin['target_members'][self.nodes.index(n)]['power'] for n in target]
+            need(powers[-1]*3 < sum(powers),'S06_LOW_POWER_REOPEN_KEEPS_NATIVE_QUORUM')
+        stage = base.ROOT/'results'/f"handover-stage-{pin['target_epoch']}"
+        self.fee_height = pin['reference_height']
+        self.history(self.fee_height+1)
+        manifest_path = stage.with_name(stage.name+'-manifest.json')
+        if manifest_path.exists():
+            saved = read(manifest_path); manifest,before = saved['manifest'],saved['before']
+        else:
+            reports = [self.fee_control(node,'seal_transition',transition_b64=pin['transition_b64'])['report_b64'] for node in old[:-1]]
+            before = self.height() if exercise_subset else None
+            if exercise_subset:
+                self.until(self.height,lambda h:h>before,'S06_NATIVE_PROGRESS_WITHHELD_OLD_REPORT',seconds=120)
+                need(all(not self.fee_control(node,'status')['financial_ready'] for node in target),'S06_FINANCIAL_CLOSED_WITHOUT_ALL_OLD')
+            reports.append(self.fee_control(old[-1],'seal_transition',transition_b64=pin['transition_b64'])['report_b64'])
+            manifest = self.fee_assemble(dict(operation='manifest',reports_hex=[base64.b64decode(raw,validate=True).hex() for raw in reports]))
+            save(manifest_path,dict(manifest=manifest,before=before))
+        for side in ('old','target'):
+            need(manifest[side+'_members'] == [dict(cec_key_hex=r['key_hex'],power=r['power']) for r in pin[side+'_members']],
+                 'S06_EXACT_PINNED_MANIFEST')
+            tag = manifest[side+'_authority']
+            expected = bytes.fromhex(pin[side+'_authority_hex'])
+            need(tag['effective_height'] == int.from_bytes(expected[:8],'little')
+                 and bytes(tag['identity']).hex() == expected[8:].hex(),'S06_EXACT_PINNED_AUTHORITY')
+        acks_path = stage.with_name(stage.name+'-acks.json')
+        if acks_path.exists():
+            saved = read(acks_path); acks,before_ack = saved['acks'],saved['before_ack']
+        else:
+            acks = []
+            for node in target:
+                digest = self.fee_upload(node,'manifest',bytes.fromhex(manifest['manifest_hex']))
+                acks.append(self.fee_control(node,'install',sha256_hex=digest)['ack_b64'])
+            before_ack = self.height() if exercise_subset else None
+            save(acks_path,dict(acks=acks,before_ack=before_ack))
+        completion_path = stage.with_name(stage.name+'-completion.json')
+        if exercise_subset and not completion_path.exists():
             withheld = acks[-1]
-            before_ack = self.height()
             self.until(self.height,lambda h:h>before_ack,'S06_NATIVE_PROGRESS_WITHHELD_TARGET_ACK',seconds=120)
-            self.history(self.height())
             need(all(not self.fee_control(node,'status')['financial_ready'] for node in target),'S06_FINANCIAL_CLOSED_WITHOUT_ALL_TARGET_ACKS')
             participant = target[-1]
-            # Reopen only the same low-power participant's retained signing stores.
+            # Reopen exactly this retained low-power participant, never slot 0.
+            need(self.nodes.index(participant) != 0,'S06_NEVER_RESTART_RETIRED_OPERATOR')
             with self.run.lock():
                 processes = self.run.processes()
                 engine = self.run.latest(processes,participant['operator_id'],'engine')
@@ -834,17 +647,58 @@ class Journey(base.Journey):
                     self.run.terminate(record); self.run.save_processes(processes)
                 self.run.guard_stopped(engine); self.run.save_processes(processes)
                 need(before_key['key_sha256'] == self.run.native_preflight(participant)['key_sha256'],'S06_ORIGINAL_ACK_SIGNING_HISTORY')
-            self.lifecycle('s06-reopen-ack-participant','start')
+            self.start_native()
             digest = self.fee_upload(participant,'manifest',bytes.fromhex(manifest['manifest_hex']))
             need(self.fee_control(participant,'install',sha256_hex=digest)['ack_b64'] == withheld,'S06_EXACT_DURABLE_TARGET_ACK')
-        complete = self.fee_assemble(dict(operation='completion',manifest_hex=manifest['manifest_hex'],acks_hex=[base64.b64decode(raw,validate=True).hex() for raw in acks]))
+        if completion_path.exists():complete = read(completion_path)
+        else:
+            complete = self.fee_assemble(dict(operation='completion',manifest_hex=manifest['manifest_hex'],acks_hex=[base64.b64decode(raw,validate=True).hex() for raw in acks]))
+            save(completion_path,complete)
         for node in target:
             digest = self.fee_upload(node,'completion',bytes.fromhex(complete['completion_hex']))
             self.fee_control(node,'release',sha256_hex=digest)
-        need(all(self.fee_control(node,'status')['financial_ready'] for node in target),'S06_ALL_TARGET_RELEASED')
-        self.financial_members = {row['cec_public_key_hex'] for row in target}
-        save(base.ROOT/'results'/f'handover-{self.fee_height}.json',dict(manifest=manifest,completion=complete,
-            withheld_old_report_native_before=before,withheld_target_ack_native_before=before_ack,exact_reopened_ack=exercise_subset,after=self.height(),target_members=len(target)))
+        # Overtaking does not invalidate this exact cut's successful release.
+        released = [self.fee_control(node,'status') for node in target]
+        need(all(row['financial_authority_hex'] == pin['target_authority_hex'] for row in released),'S06_PINNED_TARGET_RELEASED')
+        return dict(pin=pin,manifest=manifest,completion=complete,target_epoch=pin['target_epoch'],
+            withheld_old_report_native_before=before,withheld_target_ack_native_before=before_ack,
+            exact_reopened_ack=exercise_subset,after=self.height(),target_members=len(target),
+            pinned_release_success=True,current_ready=all(row['financial_ready'] and
+                row['effective_authority_hex'] == pin['target_authority_hex'] for row in released))
+
+    def prepare_held_transfer(self):
+        root = base.ROOT
+        label = 'held-before-removal'
+        path = root/'requests'/f'{label}.json'
+        reservation = root/'results/outstanding-financial-before-subset.json'
+        need(reservation.exists() or not (root/'requests/alice-full-self-exit-submit.json').exists(),
+             'S06_RESERVE_BEFORE_FIRST_EXIT_SUBMIT')
+        need(self.plan['offered_fee_atoms'] == 1,'S06_HELD_ORDINARY_FEE_ONE')
+        exact(path,base.encoded(dict(schema='cec-dpos-s06-transfer-v1',label=label,owner=1,recipient=2,
+            amount=1,fee=1,required_input=None)))
+        prepared = root/'results'/f'{label}-prepared.json'
+        if not prepared.exists():self.step('transfer-prepare',CEC_DPOS_S06_REQUEST=str(path))
+        candidate = read(prepared)
+        need(candidate.get('schema') == 'cec-dpos-s06-prepared-ordinary-v1'
+             and candidate.get('dispatch') == 'WITHHELD_BEFORE_TCP'
+             and candidate['amount'] == candidate['fee'] == 1,'S06_EXACT_PREPARED_ORDINARY')
+        raw = base64.b64decode(candidate['candidate_b64'],validate=True)
+        need(base.hashlib.sha256(raw).hexdigest() == candidate['candidate_sha256'],'S06_HELD_EXACT_CANDIDATE')
+        if reservation.exists():
+            retained = read(reservation)
+            need(retained['candidate'] == candidate and retained['height'] <= self.height(),
+                 'S06_RETAINED_OUTSTANDING_EXACT_CANDIDATE')
+            return retained
+        self.handover('reserve-'+label)
+        snapshot = self.snapshot('held-reserve-before-removal')
+        need(len(snapshot['power']) == 4,'S06_OLD_RESERVATION_BEFORE_REMOVAL')
+        reserved = self.api(1,'reserve_payment',payment_b64=candidate['candidate_b64'])
+        need(reserved.get('status') == 'RESERVED_NOT_PUBLISHED' and reserved.get('reserve_b64'),
+             'S06_REAL_OUTSTANDING_OLD_RESERVATION')
+        retained = dict(candidate=candidate,reservation=reserved,height=self.height(),
+                        prepared_sha256=sha(prepared),label=label)
+        save(reservation,retained)
+        return retained
 
     def transfer(self,label,owner,recipient,amount,required_input=None):
         root = base.ROOT
@@ -861,14 +715,7 @@ class Journey(base.Journey):
                  and any(row['origin'] == record['transaction'] and row['asset'] == '00'*32
                      and int(row['amount']) == amount for row in read(intake)['notes']),'S06_RETAINED_TRANSFER_INTAKE')
             return record['transaction']
-        retained = (root/'requests'/f'{label}-approval.json').exists()
-        fresh_payout = label in ('retain-exact-redemption-fee','exact-redeemed-note-onward') and not retained
-        if fresh_payout:
-            need(exit_reservation_boundary(self.height(),100) is None,'S06_FRESH_PAYOUT_TRANSFER_HEADROOM')
-        self.handover(retained_continuation=retained)
-        if fresh_payout:
-            need(exit_reservation_boundary(self.height(),100) is None,'S06_FRESH_PAYOUT_TRANSFER_HEADROOM')
-        self.step('transfer',CEC_DPOS_S06_REQUEST=str(path))
+        self.step('transfer',native_ready_gate='transfer-'+label,CEC_DPOS_S06_REQUEST=str(path))
         tx = read(root/'results'/f'{label}.json')['transaction']
         def included():
             row = self.api(1,'get_payment_status',tx_id_hex=tx)
@@ -971,86 +818,6 @@ class Journey(base.Journey):
         self.start_providers()
         self.finish_restore_checks()
 
-    def cold_complete(self):
-        root = base.ROOT
-        need(root == ROOTS[0] and self.continuation is not None
-             and not os.path.lexists(root/'cold-preflight.json'), 'S06_INCOMPLETE_COLD_ONLY')
-        need((root/'restored/bob/restore-complete').read_bytes() == b'CEC-S26-RESTORED-REOPENED\n'
-             and (root/'original-owner-offline.json').is_file(), 'S06_COLD_ALREADY_RESTORED')
-        refusal = read(root/'restored/recovery-stale-writer-refusal.json')
-        checked = read(root/'recovery-kit-check.json')
-        need(refusal.get('status') == checked.get('status') == 'PASS'
-             and refusal.get('selected_original_survivor_denied_stale_header') is True
-             and refusal.get('request_body_dispatched') is False
-             and checked['kit']['sha256_hex'] == sha(root/'saved-recovery/bob-original-kit')
-             and checked['card']['sha256_hex'] == sha(root/'saved-recovery/bob-original-card.json'), 'S06_COLD_ORIGINAL_CHECKS_REQUIRED')
-        stops = list(root.glob('controller-stop-*.json'))
-        need(stops, 'S06_PRIOR_FAILED_CONTROLLER_STOP')
-        prior_stop = max(stops,key=lambda p:int(p.stem.rsplit('-',1)[1]))
-        stopped = read(prior_stop)
-        need(stopped.get('success') is False and stopped.get('clock_error') is None
-             and isinstance(stopped.get('owned_stop'),list), 'S06_PRIOR_FAILED_CONTROLLER_STOP')
-        base.stopped_owned_handles(self.run)
-        through = 0
-        for height in range(1,4097):
-            paths = [root/'history'/f'{stem}-{height}.json' for stem in ('block','commit','replay')]
-            if not all(path.is_file() and not path.is_symlink() for path in paths):break
-            through = height
-        need(through >= 2, 'S06_RETAINED_SIGNED_F_PLUS_ONE')
-        final = through-1
-        self.fee_height = final
-        originals = ('runtime.json','artifact-bindings.json','reviewed-plan.json','plan.json','owners.json',
-                     'identities.json','identity-input.json','native/manifest.json','clock-origin.json',
-                     'saved-recovery/bob-original-kit','saved-recovery/bob-original-card.json',
-                     'recovery-kit-check.json','original-owner-offline.json','restored/bob/restore-complete',
-                     'restored/recovery-stale-writer-refusal.json')
-        original_hashes = {name:sha(root/name) for name in originals}
-        clock_before = int.from_bytes((root/'clock').read_bytes(),'big')
-        need(len((root/'clock').read_bytes()) == 8 and clock_before >= read(root/'clock-origin.json')['unix_seconds'],
-             'S06_ORIGINAL_CLOCK_REQUIRED')
-        results = {}
-        began = time.monotonic()
-        completed = False
-        try:
-            self.clock(resume=True)
-            self.start_providers()
-            self.start_recovery_history(through)
-            for name in ('recovery-import-checks','recovery-reopen'):
-                prior = set(root.glob(f'{name}-s06-at-{final}-*.json'))
-                phase(self.capture,self.roles,name,final)
-                added = set(root.glob(f'{name}-s06-at-{final}-*.json'))-prior
-                need(len(added) == 1, 'S06_COLD_EXACT_CHECK_RESULT')
-                result = added.pop(); value = read(result)
-                need(value.get('status') == 'PASS' and value.get('height') == final
-                     and value.get('original_kit_only') is True and value.get('disk_reopened') is True
-                     and value.get('new_financial_approval_or_proof') is False, 'S06_COLD_AUTHENTICATED_CHECK')
-                results[name] = dict(path=str(result.relative_to(root)),sha256=sha(result))
-            completed = True
-        finally:
-            errors, owned_stop = [], []
-            try: owned_stop = self.capture.stop()
-            except BaseException as problem: errors.append(str(problem))
-            finally:
-                self.stop_clock.set()
-                if self.clock_thread is not None:self.clock_thread.join(3)
-            if self.clock_thread is not None and self.clock_thread.is_alive():errors.append('S06_CLOCK_NOT_STOPPED')
-            if self.clock_error is not None:errors.append(self.clock_error)
-            try: base.stopped_owned_handles(self.run)
-            except BaseException as problem: errors.append(str(problem))
-            cleanup = root/f'cold-complete-stop-{time.time_ns()}.json'
-            save(cleanup,dict(status='PASS' if not errors else 'FAIL',checks_completed=completed,
-                owned_stop=owned_stop,errors=errors,clock_error=self.clock_error,native_restarted=False))
-            need(not errors,'S06_COLD_COMPLETION_CLEANUP')
-        need({name:sha(root/name) for name in originals} == original_hashes, 'S06_COLD_ORIGINAL_INPUTS_UNCHANGED')
-        clock_after = int.from_bytes((root/'clock').read_bytes(),'big')
-        need(clock_after >= clock_before, 'S06_COLD_ORIGINAL_CLOCK_MONOTONIC')
-        save(root/'cold-preflight.json',dict(status='PASS',clock=self.plan['clock'],roles=self.roles,
-            original_kit_checked=True,financial_operations=0,native_restarted=False,
-            verified_height=final,authenticated_follow_on_height=through,retained_history_through=through,
-            original_inputs_sha256=original_hashes,prior_failed_stop_sha256=sha(prior_stop),
-            continuation=self.continuation,results=results,cleanup=dict(path=cleanup.name,sha256=sha(cleanup)),
-            clock_before=clock_before,clock_after=clock_after,elapsed_seconds=time.monotonic()-began))
-
     def native_prefix(self):
         root = base.ROOT
         fee = self.plan['offered_fee_atoms']
@@ -1071,7 +838,8 @@ class Journey(base.Journey):
                 confirmed[label] = result['staking']
             need((root/'operator-offline.json').is_file()
                  and read(root/'operator-offline.json')['never_restart'] is True
-                 and (root/'results/alice-liquid-funding.json').is_file(),
+                 and (root/'results/alice-liquid-funding.json').is_file()
+                 and (root/'results/held-before-removal.json').is_file(),
                  'S06_RETAINED_NATIVE_PREFIX_COMPLETE')
             initial = self.snapshot('initial')
             alice = read(root/'owners.json')['alice']
@@ -1117,40 +885,37 @@ class Journey(base.Journey):
         realized = next(c for c in self.status(1)['claims'] if c['claim'] == realized_id)
         need(realized['units'] == q['shares'],'S06_REALIZATION_RETAINS_IMMUTABLE_E_SHARES')
         bob_move = self.settle('bob-move',1,lambda:self.claim_operation(1,[3],source_pool,'move',destination=target_pool))
+        self.settle('alice-realize-entry',0,lambda:self.claim_operation(0,[12],source_pool,'realize_entry'))
         self.settle('alice-adopt',0,dict(op='adopt',fee=fee,entitlement=own['identity']))
         def original_operator_exit():
             adopted = read(root/'results/alice-adopt-prepare.json')['response']['staking']['outputs'][0]
             operator = next(row for row in self.status(0)['claims'] if row['claim'] == adopted)
             return dict(op='request',fee=fee,claim=operator['claim'],units=operator['units'])
-        # Preparing locks the original claim but cannot enter the epoch
-        # scheduler. Overlap this work with Move's wait; no intervening
-        # claim operation may change its proof anchor before submission.
-        self.prepare_staking('alice-full-self-exit',0,original_operator_exit)
-        # A same-snapshot full operator exit makes this source ineligible
-        # for moving. Authenticate the original Move first, keeping its
-        # private result unrealized for the later earlier-kit recovery.
+        # Authenticate the original Move before the full operator exit,
+        # retaining its private result for the original-kit recovery.
         move_effective = self.boundary(bob_move['height'])
         moved = self.snapshot('move-effective-before-removal',owners=(1,))
         need(len(moved['moves']) == 1 and moved['moves'][0]['quote'] is not None
              and moved['moves'][0]['effective_height'] == move_effective
              and moved['moves'][0]['destination'] == target_pool,
              'S06_ORIGINAL_MOVE_EFFECTIVE_BEFORE_OPERATOR_EXIT')
+        # All earlier claim operations precede this final proof anchor.
+        self.prepare_staking('alice-full-self-exit',0,original_operator_exit)
+        held = self.prepare_held_transfer()
+        exact(root/'results/held-before-exit-submit.json',base.encoded(dict(
+            reservation_sha256=sha(root/'results/outstanding-financial-before-subset.json'),
+            candidate_sha256=held['candidate']['candidate_sha256'],reserved_height=held['height'])))
         operator_exit = self.settle('alice-full-self-exit',0,original_operator_exit)
-        if not (root/'results/alice-realize-entry-confirmed.json').exists():
-            original = root/'requests/alice-realize-entry-prepare.json'
-            action = read(original)['operation'] if original.exists() else self.claim_operation(0,[12],source_pool,'realize_entry')
-            held = self.command('alice-realize-entry-prepare',0,action)['response']['staking']
-            self.command('alice-realize-entry-prove',0,dict(op='prove',plan=held['plan']))
-            if not (root/'results/outstanding-financial-before-subset.json').exists():
-                candidate = read(root/'results/alice-realize-entry-prove-candidate.json')
-                self.handover()
-                reserved = self.api(1,'reserve_payment',payment_b64=candidate['candidate_b64'])
-                need(reserved.get('status') == 'RESERVED_NOT_PUBLISHED' and reserved.get('reserve_b64'),'S06_REAL_OUTSTANDING_OLD_RESERVATION')
-                save(root/'results/outstanding-financial-before-subset.json',dict(plan=held['plan'],candidate=candidate,reservation=reserved,height=self.height()))
         self.snapshot('protected-active-pending-unrealized-move')
-        self.boundary(max(bob_move['height'],operator_exit['height']))
-        self.handover()
-        self.settle('alice-realize-entry',0,dict(op='realize_entry',fee=fee,claim=read(root/'requests/alice-realize-entry-prepare.json')['operation']['claim']))
+        removal = self.boundary(operator_exit['height'])
+        need(held['height'] < removal,'S06_RESERVATION_PREDATES_ACTUAL_REMOVAL')
+        self.handover('post-removal')
+        transaction = self.transfer('held-before-removal',1,2,1)
+        need(transaction == held['candidate']['transaction'],'S06_SAME_HELD_ORDINARY_COMPLETED')
+        for owner in (1,2):
+            notes = read(root/f's06-held-before-removal-received-owner-{owner}-snapshot.json')['notes']
+            need(any(row['origin'] == transaction and row['eligible'] and int(row['amount']) > 0 for row in notes),
+                 'S06_HELD_RECIPIENT_AND_CHANGE_SPENDABLE')
         if not (root/'operator-offline.json').exists():self.refund_entry_residuals(0)
         removed = self.snapshot('removed-operator')
         need(len(removed['power']) == 3,'S06_GENUINE_FOUR_TO_THREE')
@@ -1213,9 +978,7 @@ class Journey(base.Journey):
             need(recovered_move['height'] > move_result['effective_height']
                  and destination['backing']*move_quote['destination_supply'] > move_quote['destination_backing']*destination['supply'],
                  'S06_DESTINATION_EARNS_REAL_REWARDS_BEFORE_PRIVATE_REALIZATION')
-            # Finish the recovered exit and exact payout spend before waiting
-            # for the late entry. Fresh ordinary admission ends at MAX8;
-            # authenticated prepaid claim completions retain their own route.
+            # Keep the recovered exit and exact payout-note spend on their original lineage.
             self.settle('restored-realize-exit',1,lambda:self.claim_operation(1,[7],source_pool,'realize'))
             exit_claim = self.lineage_claim(1,'restored-realize-exit','restored-close-exit',4,source_pool,'close')
             cut = self.snapshot('maturing')
@@ -1259,7 +1022,7 @@ class Journey(base.Journey):
             destination_claim = next(c for c in self.status(1)['claims'] if c['claim'] in moved_ids and c['class'] == 3 and c['pool'] == target_pool)
             need(destination_claim['units'] == move_quote['destination_units'],'S06_MOVE_REALIZATION_DOES_NOT_REPRICE')
             self.boundary(late_deposit['height'])
-            self.handover()
+            self.handover('final-current-ready')
             self.settle('restored-realize-pending',1,lambda:self.claim_operation(1,[12],target_pool,'realize_entry'))
             self.refund_entry_residuals(1)
             self.step('recovery-reopen')
@@ -1267,7 +1030,7 @@ class Journey(base.Journey):
             need(len(final['power']) == 3 and final['latest_reward_atoms'] == 4000000
                  and int(final['funded_subsidy_atoms']) == final['height']*4000000,'S06_ONE_SUBSIDY_PER_SIGNED_BLOCK')
             monetary = read(root/'s06-final-owner-1-snapshot.json')
-            transfers = [read(root/'results'/f'{label}.json') for label in ('alice-liquid-funding','retain-exact-redemption-fee','exact-redeemed-note-onward')]
+            transfers = [read(root/'results'/f'{label}.json') for label in ('alice-liquid-funding','held-before-removal','retain-exact-redemption-fee','exact-redeemed-note-onward')]
             proved_count = len(list((root/'results').glob('*-prove-candidate.json')))
             exact_fees = proved_count*fee + sum(row['fee'] for row in transfers)
             need(int(monetary['fee_holding']) == 0 and int(final['funded_fee_atoms']) == exact_fees,'S06_ALL_ACTUAL_FEES_RECONCILED')
@@ -1277,7 +1040,6 @@ class Journey(base.Journey):
                 final_stock_quanta=str(sum(int(row['current_stock']) for row in final['pools'])),final_current_flow_quanta=str(sum(int(row['current_flow']) for row in final['pools'])),original_kit_predates_deposits=True,donor_denied=True,native_members=3,
                 primary_controller_selection=dict(path=self.primary_controller_selection.name,sha256=sha(self.primary_controller_selection)) if self.primary_controller_selection is not None else None,
                 owner_selection=dict(path=f'owner-selection-{self.owner_build}.json',sha256=sha(root/f'owner-selection-{self.owner_build}.json')) if self.owner_build is not None else None,
-                native_build_id=self.native_build_id,
                 redeemed_payout_nullifier=redemption['payout_nullifier'],clock=self.plan['clock']))
             success = True
         finally:
@@ -1295,7 +1057,7 @@ class Journey(base.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare','finish-prepare','cold-preflight','cold-complete','run','resume','phase'))
+    parser.add_argument('action',choices=('prepare','cold-preflight','run','resume','phase'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
@@ -1303,27 +1065,20 @@ def main():
     parser.add_argument('--phase')
     parser.add_argument('--height',type=int,default=1)
     parser.add_argument('--owner-build')
-    parser.add_argument('--native-build')
-    supplement = parser.add_mutually_exclusive_group()
-    supplement.add_argument('--continuation-build')
-    supplement.add_argument('--controller-build')
+    parser.add_argument('--controller-build')
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root
-    need((args.action == 'cold-complete') == (args.continuation_build is not None), 'S06_EXACT_CONTINUATION_ACTION')
     need(args.controller_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')),
          'S06_PRIMARY_CONTROLLER_ACTION')
-    need(args.owner_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')
-         and args.continuation_build is None), 'S06_PRIMARY_OWNER_ACTION')
-    need(args.native_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')
-         and args.continuation_build is None), 'S06_PRIMARY_NATIVE_ACTION')
-    if args.action in ('prepare','finish-prepare'):
+    need(args.owner_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')),
+         'S06_PRIMARY_OWNER_ACTION')
+    if args.action == 'prepare':
         need(args.roles and args.plan and args.engine_guard_candidate,'S06_PREPARE_INPUTS')
-        prepare(args,finish=args.action == 'finish-prepare')
+        prepare(args)
     else:
-        journey = Journey(continuation_build=args.continuation_build,controller_build=args.controller_build,owner_build=args.owner_build,native_build=args.native_build)
-        if args.action == 'cold-complete':journey.cold_complete()
-        elif args.action == 'phase':
+        journey = Journey(controller_build=args.controller_build,owner_build=args.owner_build)
+        if args.action == 'phase':
             need(args.phase is not None,'S06_EXACT_PHASE')
             phase(journey.capture,journey.roles,args.phase,args.height)
         else:
@@ -1334,4 +1089,8 @@ def main():
                      and frozen['roles'] == journey.runtime['roles'],'S06_COLD_PREFLIGHT_FIRST')
             journey.execute_s06(cold=args.action == 'cold-preflight')
 
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    def terminate_owned(signum, frame):
+        raise SystemExit(128+signum)
+    signal.signal(signal.SIGTERM,terminate_owned)
+    main()

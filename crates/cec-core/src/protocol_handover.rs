@@ -58,6 +58,13 @@ impl LocalState {
     pub fn financial_authority_tag(&self) -> Option<AuthorityTag> {
         self.financial_authority
     }
+    /// An unfinished cut remains pinned even when native authority advances.
+    pub fn pending_handover_transition(&self) -> Option<&Transition> {
+        self.handover
+            .as_ref()
+            .filter(|handover| handover.released.is_none())
+            .map(|handover| &handover.transition)
+    }
     pub fn financial_ready(&self) -> bool {
         self.handover_capacity.is_none()
             || (self.financial_authority == self.authority
@@ -644,7 +651,7 @@ mod completion_capacity_tests {
             .unwrap()
     }
     #[test]
-    fn selected_s06_is_immutable_and_fresh_admission_uses_eighteen() {
+    fn selected_s06_is_immutable_and_fresh_admission_uses_fifty() {
         let (legacy, context, _keys, roster) = fixture();
         let mut selected = LocalState::new(context, 0, &roster).unwrap();
         selected

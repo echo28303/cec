@@ -15,7 +15,7 @@ fn fixture_with_handover_capacity(public: &[Id; 4], capacity: Capacity) -> Fixtu
         // Prospectively authenticated PUBLIC component genesis, like the
         // existing conditional S06 fixture. No runtime permit or state rebind.
         let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
-        descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v2");
+        descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v3");
         descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
             cec_core::pndr_s28_capacity::DposS06Local::identity()
         ));
@@ -506,7 +506,7 @@ fn genuine_four_store_handover_continues_original_payment_once() {
     genuine_handover_with_capacity(Capacity::Legacy);
 }
 #[test]
-#[ignore = "genuine S06 v2 monetary proofs, signed ninth cut and original guarded reopen"]
+#[ignore = "genuine fast S06 monetary proofs, signed ninth cut and original guarded reopen"]
 fn genuine_s06_ninth_cut_continues_original_payment_and_reopens() {
     genuine_handover_with_capacity(Capacity::DposS06Local);
 }
@@ -556,7 +556,13 @@ fn genuine_handover_with_capacity(capacity: Capacity) {
         })
         .collect::<Vec<_>>();
     if capacity == Capacity::DposS06Local {
+        assert_eq!(initial.staking().unwrap().config().epoch_blocks(), 5);
+        assert_eq!(
+            initial.staking().unwrap().maximum_encoded_bytes().unwrap(),
+            6_295_008
+        );
         let status = writers[0].financial_handover_status().unwrap();
+        assert_eq!(status.reserved_journal_bytes, 68_139_165_776);
         let initial_bytes =
             std::fs::metadata(config(&directory.0, 0).identity.join("cec-continuity.bin"))
                 .unwrap()
@@ -621,8 +627,28 @@ fn genuine_handover_with_capacity(capacity: Capacity) {
         )
         .unwrap();
         drop(admitted);
+        let reopened =
+            DurableWriter::open_nam_with_limits(config(&probe_root, 1), probe(), exact).unwrap();
+        assert_eq!(
+            reopened
+                .financial_handover_status()
+                .unwrap()
+                .reserved_journal_bytes,
+            68_139_165_776
+        );
+        assert_eq!(
+            reopened
+                .snapshot()
+                .unwrap()
+                .staking()
+                .unwrap()
+                .maximum_encoded_bytes()
+                .unwrap(),
+            6_295_008
+        );
+        drop(reopened);
         // Reuse the exact initialization-before-recovery boundary. Construct a
-        // v1-shaped first Initialize DATA frame from this fresh public fixture,
+        // retired-v2 first Initialize DATA frame from this fresh public fixture,
         // with valid guard checksums and a torn tail. It grants no old startup
         // authority and is never converted or rebound to the current profile.
         let cfg = config(&probe_root, 1);
@@ -630,7 +656,7 @@ fn genuine_handover_with_capacity(capacity: Capacity) {
         let original = std::fs::read(&guard_path).unwrap();
         let length = u32::from_le_bytes(original[80..84].try_into().unwrap()) as usize;
         let mut body = original[84..84 + length].to_vec();
-        let label = b"cec-network-dpos-s06-local-v2";
+        let label = b"cec-network-dpos-s06-local-v3";
         let positions = body
             .windows(label.len())
             .enumerate()
@@ -638,7 +664,7 @@ fn genuine_handover_with_capacity(capacity: Capacity) {
             .collect::<Vec<_>>();
         assert!(!positions.is_empty());
         for at in positions {
-            body[at + label.len() - 1] = b'1';
+            body[at + label.len() - 1] = b'2';
         }
         let digest = |domain: &[u8], fields: &[&[u8]]| -> Id {
             use sha2::{Digest, Sha256};
@@ -661,9 +687,9 @@ fn genuine_handover_with_capacity(capacity: Capacity) {
         pending.extend(body);
         pending.extend(frame_hash);
         pending.extend([41, 0, 0, 0, 2, 1]);
-        std::fs::write(probe_root.join("original-v2-initialization.bin"), &original).unwrap();
+        std::fs::write(probe_root.join("original-v3-initialization.bin"), &original).unwrap();
         std::fs::write(&guard_path, &pending).unwrap();
-        std::fs::rename(&cfg.database, probe_root.join("original-v2-initial-db")).unwrap();
+        std::fs::rename(&cfg.database, probe_root.join("original-v3-initial-db")).unwrap();
         let before = std::fs::read(&guard_path).unwrap();
         let names = std::fs::read_dir(&cfg.identity)
             .unwrap()
@@ -836,12 +862,57 @@ fn genuine_handover_with_capacity(capacity: Capacity) {
         DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), tight)
             .unwrap(),
     );
+    if capacity == Capacity::DposS06Local {
+        assert_eq!(
+            writers[0].selected_financial_transition().unwrap(),
+            (transition.clone(), false)
+        );
+        assert!(writers[0].pending_financial_transition().unwrap().is_none());
+        let mut wrong_reference = transition.clone();
+        wrong_reference.reference[0] ^= 1;
+        assert!(writers[0].seal_financial(&wrong_reference).is_err());
+    }
     let first_report = writers[0].seal_financial(&transition).unwrap();
+    if capacity == Capacity::DposS06Local {
+        assert_eq!(
+            writers[0].pending_financial_transition().unwrap(),
+            Some(transition.clone())
+        );
+        // Reopen the original signer while its exact cut is still unfinished.
+        drop(writers.remove(0));
+        writers.insert(
+            0,
+            DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), tight)
+                .unwrap(),
+        );
+        assert_eq!(
+            writers[0].selected_financial_transition().unwrap(),
+            (transition.clone(), true)
+        );
+    }
     // Financial sealing never delays the checked H+2 block. A missing signer
     // seals the same authenticated boundary after consensus has progressed.
     while writers[0].snapshot().unwrap().height() < 481 {
         let (ctx, n) = advance(&writers, &[]);
         journal.push((ctx, vec![], n));
+    }
+    if capacity == Capacity::DposS06Local {
+        assert_eq!(
+            writers[0].selected_financial_transition().unwrap(),
+            (transition.clone(), true)
+        );
+        assert_ne!(
+            writers[0]
+                .snapshot()
+                .unwrap()
+                .cec_roster_at(482)
+                .unwrap()
+                .authority_tag(),
+            Some(transition.target.tag)
+        );
+        let mut crossed = transition.clone();
+        crossed.reference[0] ^= 1;
+        assert!(writers[0].seal_financial(&crossed).is_err());
     }
     let mut reports = vec![first_report];
     reports.extend(
@@ -953,6 +1024,9 @@ fn genuine_handover_with_capacity(capacity: Capacity) {
         w.release_financial(&completion).unwrap();
         assert!(!w.financial_handover_status().unwrap().ready);
         assert!(w.reserve(&u).is_err());
+        if capacity == Capacity::DposS06Local {
+            assert!(w.pending_financial_transition().unwrap().is_none());
+        }
     }
     // Native H+2 reached a second target while the first handover was waiting.
     // Finish its explicit monotone successor before allowing any new signature.
@@ -965,6 +1039,16 @@ fn genuine_handover_with_capacity(capacity: Capacity) {
         .iter()
         .map(|w| w.seal_financial(&successor).unwrap())
         .collect();
+    if capacity == Capacity::DposS06Local {
+        for writer in &writers {
+            // A historical cached report cannot bypass a different live cut.
+            assert!(writer.seal_financial(&transition).is_err());
+            assert_eq!(
+                writer.selected_financial_transition().unwrap(),
+                (successor.clone(), true)
+            );
+        }
+    }
     let manifest2 = Manifest::new_with_capacity(reports2, &target, &next, capacity).unwrap();
     let acks2 = writers
         .iter()

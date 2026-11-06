@@ -12,6 +12,19 @@ struct Request {
     operation: Staking,
 }
 
+fn s06_ready() -> Check<(Instant, NativeReadyHook)> {
+    let phase = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+        .map_err(|_| "S06_ORIGINAL_PARENT")?
+        .parse::<u128>()
+        .map_err(|_| "S06_ORIGINAL_PARENT")?;
+    let ready = std::env::var("CEC_NAM_NATIVE_READY_DEADLINE_NS")
+        .map_err(|_| "S06_ORIGINAL_PARENT")?
+        .parse::<u128>()
+        .map_err(|_| "S06_ORIGINAL_PARENT")?;
+    need(ready <= phase, "S06_ORIGINAL_PARENT")?;
+    native_ready_handoff()?.ok_or_else(|| "S06_NATIVE_READY_REQUIRED".into())
+}
+
 fn submission_ready(row: &Value, plan: &str) -> Check<bool> {
     let reply = &row["submission_reply"];
     if reply.is_null() {
@@ -59,122 +72,6 @@ fn s06_submission_observation_requires_bound_native_progress_and_refuses_errors(
     assert!(submission_ready(&row, &plan).is_err());
 }
 
-fn readiness_correction(root: &Path, request: &Request) -> Check<Option<(String, Value)>> {
-    let Some(correction) = std::env::var("CEC_DPOS_S06_READINESS_CORRECTION_ID").ok() else {
-        return Ok(None);
-    };
-    hash(&correction)?;
-    need(
-        root == Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT)
-            && request.owner == 0
-            && request.label == "alice-topup-submit"
-            && matches!(request.operation, Staking::Submit { .. }),
-        "S06_EXACT_READINESS_CORRECTION",
-    )?;
-    let path = root.join("alice-topup-readiness-correction.json");
-    let raw = read(&path, 16384)?;
-    need(
-        std::env::var("CEC_DPOS_S06_READINESS_CORRECTION_SHA256").ok()
-            == Some(hex::encode(Sha256::digest(&raw))),
-        "S06_READINESS_CORRECTION_BYTES",
-    )?;
-    let witness: Value = ck(serde_json::from_slice(&raw), "S06_READINESS_CORRECTION")?;
-    let Staking::Submit { plan } = &request.operation else {
-        unreachable!()
-    };
-    need(
-        witness["schema"] == "cec-dpos-s06-observed-readiness-correction-v1"
-            && witness["root"].as_str() == root.to_str()
-            && witness["plan"].as_str() == Some(plan.as_str())
-            && witness["native_refusal"] == "NOT_READY"
-            && witness["native_stage"] == "ADMISSION"
-            && witness["native_origin"] == "READINESS_FLAG"
-            && witness["native_node"] == 1
-            && witness["native_sequence"] == 48
-            && std::env::var("CEC_NAM_PHASE_DEADLINE_NS").ok()
-                == witness["original_deadline_monotonic_ns"]
-                    .as_u64()
-                    .map(|v| v.to_string()),
-        "S06_READINESS_ORIGINAL_INVOCATION",
-    )?;
-    let local = String::from_utf8(read(
-        &root.join("requests/alice-topup-submit.retained"),
-        32,
-    )?)
-    .map_err(|_| "S06_READINESS_ORIGINAL_ID")?;
-    need(
-        local.len() == 32
-            && local
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-        "S06_READINESS_ORIGINAL_ID",
-    )?;
-    for (path, field) in [
-        (root.join("runtime.json"), "original_runtime_sha256"),
-        (root.join("native/manifest.json"), "native_manifest_sha256"),
-        (
-            root.join("requests/alice-topup-submit.json"),
-            "original_request_sha256",
-        ),
-        (
-            root.join("requests/alice-topup-submit.retained"),
-            "original_retained_id_sha256",
-        ),
-        (
-            root.join(format!("w/p/client/{local}.request.json")),
-            "original_client_request_sha256",
-        ),
-        (
-            root.join(format!("w/p/client/{local}.receipt.json")),
-            "original_client_receipt_sha256",
-        ),
-        (
-            root.join("results/alice-topup-prove-candidate.json"),
-            "candidate_file_sha256",
-        ),
-        (
-            root.parent()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .ok_or("S06_READINESS_ROOT")?
-                .join("dpos-s06-finish-session/primary04-topup-admission-diagnostics01.json"),
-            "diagnostics_sha256",
-        ),
-    ] {
-        need(
-            witness[field].as_str() == Some(pin(&path)?.sha256_hex.as_str()),
-            "S06_READINESS_RETAINED_BYTES",
-        )?;
-    }
-    let candidate: Value = ck(
-        serde_json::from_slice(&read(
-            &root.join("results/alice-topup-prove-candidate.json"),
-            1024 * 1024,
-        )?),
-        "S06_READINESS_CANDIDATE",
-    )?;
-    need(
-        candidate["transaction"] == witness["transaction"]
-            && candidate["candidate_sha256"] == witness["candidate_sha256"],
-        "S06_READINESS_CANDIDATE",
-    )?;
-    let selection: Value = ck(
-        serde_json::from_slice(&read(
-            &root.join(format!("owner-selection-{correction}.json")),
-            16384,
-        )?),
-        "S06_READINESS_OWNER_SELECTION",
-    )?;
-    need(
-        selection["owner_build_id"].as_str() == Some(correction.as_str())
-            && selection["original_runtime_sha256"] == witness["original_runtime_sha256"]
-            && selection["native_manifest_sha256"] == witness["native_manifest_sha256"],
-        "S06_READINESS_OWNER_SELECTION",
-    )?;
-    Ok(Some((correction, witness)))
-}
-
 fn identity(root: &Path) -> Check {
     need(
         cec_core::pndr_dpos_s06_binding::is_fixture_root(root),
@@ -199,72 +96,37 @@ fn identity(root: &Path) -> Check {
     )
 }
 
-// The run-02 diagnosis is retained in Git and private evidence only. Presence
-// of either old selector refuses before identities or actors on a fresh fixture.
-fn retired_preparation_selectors_absent(adopt: bool, reconciliation: bool) -> Check {
+// Retired correction authority remains historical evidence only. Check presence
+// before every phase, including identity, transfer and recovery; empty or
+// non-Unicode values must refuse just like populated selectors.
+const RETIRED_SELECTORS: [&str; 5] = [
+    "CEC_DPOS_S06_ADOPT_REFUSAL_CORRECTION",
+    "CEC_DPOS_S06_RECONCILE_PREPARATION",
+    "CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT",
+    "CEC_DPOS_S06_READINESS_CORRECTION_ID",
+    "CEC_DPOS_S06_READINESS_CORRECTION_SHA256",
+];
+
+fn retired_selectors_absent(present: [bool; 5]) -> Check {
     need(
-        !adopt && !reconciliation,
+        !present[0] && !present[1],
         "S06_RETIRED_PREPARATION_CORRECTION",
+    )?;
+    need(
+        !present[2..].iter().any(|value| *value),
+        "S06_RETIRED_SUBMISSION_CORRECTION",
     )
 }
 
 #[test]
-fn retired_preparation_selectors_never_authorize_a_fresh_run() {
-    assert!(retired_preparation_selectors_absent(false, false).is_ok());
-    for (adopt, reconciliation) in [(true, false), (false, true), (true, true)] {
-        assert!(retired_preparation_selectors_absent(adopt, reconciliation).is_err());
-    }
-}
-
-// Local scheduling only: observe the authenticated target's signed follow-on,
-// retain 100 blocks before the next snapshot, and avoid its H/H+1/E transition.
-// Native readiness, selected capacity admission and exact retained continuation still apply.
-fn fresh_payout_transfer_epoch_runway(target: u64) -> bool {
-    if target == 0 {
-        return false;
-    }
-    let Some(observed) = target.checked_add(1) else {
-        return false;
-    };
-    let Some(through) = observed.checked_add(100) else {
-        return false;
-    };
-    let maximum = cec_ledger::staking::MAX_BLOCKS as u64;
-    if observed >= maximum || through > maximum {
-        return false;
-    }
-    let epoch = cec_ledger::staking::EPOCH;
-    let offset = observed % epoch;
-    (observed < epoch || offset >= 3) && epoch - offset >= 100
-}
-
-#[test]
-fn fresh_payout_transfer_epoch_runway_keeps_snapshot_transition_and_horizon() {
-    let snapshot = 8 * cec_ledger::staking::EPOCH;
-    // Inputs below are observed heights; the authenticated target is one less.
-    for (observed, allowed) in [
-        (snapshot - 100, true),
-        (snapshot - 99, false),
-        (snapshot, false),
-        (snapshot + 1, false),
-        (snapshot + 2, false),
-        (snapshot + 3, true),
-        (snapshot + cec_ledger::staking::EPOCH - 100, true),
-        (snapshot + cec_ledger::staking::EPOCH - 99, false),
-    ] {
-        assert_eq!(fresh_payout_transfer_epoch_runway(observed - 1), allowed);
-    }
-    let maximum = cec_ledger::staking::MAX_BLOCKS as u64;
-    let last_follow_on = maximum / cec_ledger::staking::EPOCH * cec_ledger::staking::EPOCH + 3;
-    for target in [
-        0,
-        last_follow_on - 1,
-        maximum - 1,
-        maximum,
-        u64::MAX - 1,
-        u64::MAX,
-    ] {
-        assert!(!fresh_payout_transfer_epoch_runway(target));
+fn retired_selectors_refuse_every_nonempty_presence_mask() {
+    for mask in 0u8..32 {
+        let present = std::array::from_fn(|index| mask & (1 << index) != 0);
+        assert_eq!(
+            retired_selectors_absent(present).is_ok(),
+            mask == 0,
+            "presence mask {mask}"
+        );
     }
 }
 
@@ -587,22 +449,6 @@ impl Run {
             request.owner != 0 || !self.root.join("operator-offline.json").exists(),
             "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
         )?;
-        let continued_submit = std::env::var("CEC_DPOS_S06_CONTINUE_ORIGINAL_SUBMIT").ok();
-        let readiness = readiness_correction(&self.root, &request)?;
-        need(
-            continued_submit.is_none() || readiness.is_none(),
-            "S06_ONE_SUBMIT_CORRECTION",
-        )?;
-        if let Some(correction) = &continued_submit {
-            hash(correction)?;
-            need(
-                self.root == Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT)
-                    && request.owner == 1
-                    && request.label == "bob-move-submit"
-                    && matches!(&request.operation, Staking::Submit { .. }),
-                "S06_EXACT_ORIGINAL_MOVE_CONTINUATION",
-            )?;
-        }
         if matches!(&request.operation, Staking::Deposit { .. }) {
             need(
                 self.root.join("recovery-kit-check.json").is_file(),
@@ -612,11 +458,7 @@ impl Run {
         let output = self
             .root
             .join("results")
-            .join(if let Some(correction) = &continued_submit {
-                format!("{}-continuation-{correction}.json", request.label)
-            } else {
-                format!("{}.json", request.label)
-            });
+            .join(format!("{}.json", request.label));
         if output.exists() {
             return Ok(());
         }
@@ -629,12 +471,14 @@ impl Run {
             Staking::Submit { plan } => Some((plan.clone(), false)),
             _ => None,
         };
-        let deadline = fees::phase_deadline()?;
-        let original_confirmation = matches!(&request.operation, Staking::Confirm { .. });
-        let submitted_plan = match &request.operation {
-            Staking::Submit { plan } => Some(plan.clone()),
-            _ => None,
+        let phase_deadline = fees::phase_deadline()?;
+        let (deadline, ready) = if matches!(&request.operation, Staking::Submit { .. }) {
+            let (end, ready) = s06_ready()?;
+            (end.min(phase_deadline), Some(ready))
+        } else {
+            (phase_deadline, None)
         };
+        let original_confirmation = matches!(&request.operation, Staking::Confirm { .. });
         let preparation_absence = if matches!(
             &request.operation,
             Staking::Deposit { .. } | Staking::Adopt { .. }
@@ -688,17 +532,13 @@ impl Run {
             false,
             &self.unused_label(&format!("s06-{}", request.label))?,
             Some(deadline),
-            None,
+            ready,
             |client, actor| {
                 need(
                     !actor.is_finished() && Instant::now() < deadline,
                     "S06_RETAINED_COMMAND_PARENT",
                 )?;
                 let was_retained = retained_path.exists();
-                need(
-                    continued_submit.is_none() || was_retained,
-                    "S06_ORIGINAL_SUBMIT_ALREADY_RETAINED",
-                )?;
                 let original = if was_retained {
                     let local = String::from_utf8(read(&retained_path, 32)?)
                         .map_err(|_| "S06_RETAINED_ID")?;
@@ -709,7 +549,9 @@ impl Run {
                 let history_refused = original.as_ref().is_some_and(|retained| {
                     client
                         .validate_original_staking_deposit_history_refusal(retained)
-                        .or_else(|_| client.validate_original_staking_adopt_history_refusal(retained))
+                        .or_else(|_| {
+                            client.validate_original_staking_adopt_history_refusal(retained)
+                        })
                         .is_ok_and(|operation| {
                             serde_json::to_value(operation).ok()
                                 == serde_json::to_value(&request.operation).ok()
@@ -793,83 +635,7 @@ impl Run {
                     )?;
                     retained
                 };
-                if let Some(correction) = &continued_submit {
-                    need(was_retained, "S06_ORIGINAL_SUBMIT_ALREADY_RETAINED")?;
-                    let candidate: Value = ck(
-                        serde_json::from_slice(&read(
-                            &self.root.join("results/bob-move-prove-candidate.json"),
-                            1024 * 1024,
-                        )?),
-                        "S06_ORIGINAL_MOVE_CANDIDATE",
-                    )?;
-                    let tx = candidate["transaction"].as_str().ok_or("S06_ORIGINAL_MOVE_TX")?;
-                    let candidate_hash = candidate["candidate_sha256"].as_str()
-                        .ok_or("S06_ORIGINAL_MOVE_CANDIDATE_HASH")?;
-                    hash(tx)?;
-                    hash(candidate_hash)?;
-                    let response = ck(
-                        client.continue_original_staking_submission(
-                            &retained, correction,
-                            submitted_plan.as_deref().ok_or("S06_ORIGINAL_MOVE_PLAN")?,
-                            tx, candidate_hash,
-                        ),
-                        "S06_CONTINUE_ORIGINAL_SUBMISSION",
-                    )?;
-                    need(
-                        !matches!(response.status, ResponseStatus::Refused | ResponseStatus::Deferred),
-                        "S06_CONTINUED_SUBMISSION_NOT_RELEASED",
-                    )?;
-                    // The old submission reply already exists. Waiting for it
-                    // would stop this actor before its continued worker runs.
-                    // These unsigned node observations only keep the original
-                    // invocation alive; signed replay and Confirm below still
-                    // establish inclusion and private effects independently.
-                    let end = deadline.min(Instant::now() + Duration::from_secs(240));
-                    loop {
-                        need(
-                            !actor.is_finished() && Instant::now() < end,
-                            "S06_ORIGINAL_MOVE_CONTINUATION_INCLUSION_UNCERTAIN",
-                        )?;
-                        let mut heights = Vec::new();
-                        for node in [1, 2, 3] {
-                            let address = ck(
-                                self.manifest["validators"][node]["api_address"]
-                                    .as_str().ok_or("S06_MOVE_API")?.parse(),
-                                "S06_MOVE_API",
-                            )?;
-                            if let Ok(reply) = cec_api::http::post_blocking(
-                                address,
-                                &cec_api::Request::GetPaymentStatus { tx_id_hex: tx.into() },
-                                65536,
-                                Duration::from_secs(2).min(end.saturating_duration_since(Instant::now())),
-                            ) {
-                                if let Ok(value) = reply.into_result() {
-                                    if value["status"] == "CHECKPOINTED" {
-                                        if let Some(height) = value["checkpoint_height"].as_u64() {
-                                            heights.push(height);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if heights.len() == 3 && heights.iter().all(|height| *height == heights[0]) {
-                            save(&output, &json!({"response":response,
-                                "transaction":tx,"observed_checkpoint_height":heights[0],
-                                "scope":"progress only; signed history and original Confirm still required"}))?;
-                            return Ok(());
-                        }
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                }
-                let mut response = if let Some((correction, witness)) = &readiness {
-                    need(was_retained, "S06_ORIGINAL_SUBMIT_ALREADY_RETAINED")?;
-                    ck(client.continue_original_staking_readiness_correction(
-                        &retained, correction,
-                        submitted_plan.as_deref().ok_or("S06_READINESS_PLAN")?,
-                        witness["transaction"].as_str().ok_or("S06_READINESS_TX")?,
-                        witness["candidate_sha256"].as_str().ok_or("S06_READINESS_HASH")?,
-                    ), "S06_CONTINUE_ORIGINAL_READINESS")?
-                } else if history_refused {
+                let mut response = if history_refused {
                     continue_refused_preparation(
                         client,
                         &retained,
@@ -954,10 +720,12 @@ impl Run {
                                         std::time::SystemTime::now()
                                             .duration_since(std::time::UNIX_EPOCH),
                                         "S06_CAPTURE_CLOCK",
-                                    )?.as_nanos();
+                                    )?
+                                    .as_nanos();
                                     save(
                                         &self.root.join("results").join(format!(
-                                            "{}-deferred-{stamp}.json", request.label,
+                                            "{}-deferred-{stamp}.json",
+                                            request.label,
                                         )),
                                         &json!({"response":response,"status":status.staking}),
                                     )?;
@@ -1001,7 +769,7 @@ impl Run {
         }
         Ok(())
     }
-    fn s06_transfer(&self, target: u64) -> Check {
+    fn s06_transfer(&self, target: u64, prepare_only: bool) -> Check {
         let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_REQUEST").ok_or("S06_REQUEST")?);
         let input: Value = ck(
             serde_json::from_slice(&read(&path, 16384)?),
@@ -1043,12 +811,79 @@ impl Run {
             asset_hex: hex::encode(cec_nam::note::NATIVE),
             amount,
         }];
-        self.actor_until(sender, target, true, &self.unused_label(&format!("s06-{label}"))?, Some(fees::phase_deadline()?), None, |client, actor| {
-            let fresh_runway = || need(
-                !matches!(label, "retain-exact-redemption-fee" | "exact-redeemed-note-onward")
-                    || fresh_payout_transfer_epoch_runway(target),
-                "S06_FRESH_PAYOUT_TRANSFER_HEADROOM",
-            );
+        let phase_deadline = fees::phase_deadline()?;
+        let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (deadline, ready): (_, NativeReadyHook) = if prepare_only {
+            need(
+                !approval.exists() && !output.exists(),
+                "S06_PREPARE_FRESH_APPROVAL_REQUIRED",
+            )?;
+            let prepared = prepared.clone();
+            (
+                phase_deadline,
+                Arc::new(move || {
+                    // Normal proof, protection and initial authorization have completed.
+                    // Refuse here, before the first TCP connection. Durable intent,
+                    // candidate and conservative exposure remain for exact continuation.
+                    prepared.store(true, std::sync::atomic::Ordering::Release);
+                    Err(cec_api::Code::Unavailable)
+                }),
+            )
+        } else {
+            let (end, ready) = s06_ready()?;
+            (end.min(phase_deadline), ready)
+        };
+        let prepared_path = self
+            .root
+            .join("results")
+            .join(format!("{label}-prepared.json"));
+        let expected_candidate: Option<Value> = if !prepare_only && prepared_path.exists() {
+            Some(ck(
+                serde_json::from_slice(&read(&prepared_path, 1024 * 1024)?),
+                "S06_PREPARED_CANDIDATE",
+            )?)
+        } else {
+            None
+        };
+        if let Some(expected) = &expected_candidate {
+            let saved: Value = ck(
+                serde_json::from_slice(&read(&approval, 16384)?),
+                "S06_TRANSFER_APPROVAL",
+            )?;
+            let command: [u8; 16] = ck(
+                hex::decode(saved["command"].as_str().ok_or("S06_TRANSFER_ID")?),
+                "S06_TRANSFER_ID",
+            )?
+            .try_into()
+            .map_err(|_| "S06_TRANSFER_ID")?;
+            let mut owner =
+                self.published_until(sender, &self.config(sender, target, true)?, Some(deadline))?;
+            let operation = ck(
+                owner.wallet.store.pndr_workflow_operation(&command),
+                "S06_TRANSFER_OPERATION",
+            )?
+            .ok_or("S06_TRANSFER_OPERATION")?;
+            let outbox = ck(
+                owner.wallet.store.pndr_outbox(&operation.native_command),
+                "S06_TRANSFER_OUTBOX",
+            )?
+            .ok_or("S06_TRANSFER_OUTBOX")?;
+            need(
+                expected["schema"] == "cec-dpos-s06-prepared-ordinary-v1"
+                    && expected["dispatch"] == "WITHHELD_BEFORE_TCP"
+                    && expected["amount"] == amount
+                    && expected["fee"] == fee
+                    && expected["command"] == saved["command"]
+                    && expected["request_sha256"] == saved["request_sha256"]
+                    && expected["transaction"] == hex::encode(outbox.tx)
+                    && expected["candidate_sha256"] == hex::encode(Sha256::digest(&outbox.bytes))
+                    && expected["candidate_b64"] == cec_api::encode(&outbox.bytes)
+                    && operation.delivery().payments() == legs
+                    && operation.delivery().fee == fee,
+                "S06_TRANSFER_EXACT_PREPARED_CANDIDATE",
+            )?;
+        }
+        self.actor_until(sender, target, true, &self.unused_label(&format!("s06-{label}"))?, Some(deadline), Some(ready), |client, actor| {
             let (command_id, retained) = if approval.exists() {
                 let saved: Value = ck(serde_json::from_slice(&read(&approval, 16384)?), "S06_TRANSFER_APPROVAL")?;
                 let retained = ck(client.load(saved["local_request_id"].as_str().ok_or("S06_TRANSFER_RETAINED")?), "S06_TRANSFER_LOAD")?;
@@ -1057,7 +892,6 @@ impl Run {
                     && Some(retained.request_sha256_hex()) == saved["request_sha256"].as_str(), "S06_TRANSFER_EXACT_RETAINED_APPROVAL")?;
                 (command_id, retained)
             } else {
-                fresh_runway()?;
                 let command = Command::Quote { legs:legs.clone(),fee,memo:"S06 exact native owner value".into(),request_id:None };
                 let response = ck(client.contact_payment(command.clone()), "S06_TRANSFER_QUOTE")?;
                 need(response.valid_for(&command), "S06_TRANSFER_WHOLE_QUOTE")?;
@@ -1073,10 +907,7 @@ impl Run {
             let admission = match std::fs::symlink_metadata(receipt) {
                 Ok(_) => client.continue_original_contact_payment(&retained),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // An approval without the durable attempted marker is not
-                    // an attempted payment. Only actual attempts may continue
-                    // after the fresh-admission scheduling window closes.
-                    fresh_runway()?;
+                    // Persist the attempted marker before admitting this original approval.
                     client.deliver_once(&retained)
                 },
                 Err(_) => return Err("S06_TRANSFER_RECEIPT_OBSERVATION".into()),
@@ -1086,9 +917,15 @@ impl Run {
                 Err(ClientError::UnknownQueryOriginal | ClientError::Deferred | ClientError::RuntimeRefused) => (),
                 Err(_) => return Err("S06_TRANSFER_ORIGINAL_ADMISSION".into()),
             }
-            let deadline = fees::phase_deadline()?;
             loop {
+                if prepare_only && prepared.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(());
+                }
                 need(!actor.is_finished() && Instant::now() < deadline, "S06_TRANSFER_PARENT")?;
+                if prepare_only {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 let response = ck(client.query_original(&retained), "S06_TRANSFER_QUERY_ORIGINAL")?;
                 if let Some(Response::Operation {operation}) = response.contact_payment {
                     need(operation.command_id.as_deref() == Some(command_id.as_str())
@@ -1124,6 +961,39 @@ impl Run {
             "S06_TRANSFER_OPERATION",
         )?
         .ok_or("S06_TRANSFER_OPERATION")?;
+        need(
+            operation.delivery().payments() == legs && operation.delivery().fee == fee,
+            "S06_TRANSFER_RETAINED_TERMS",
+        )?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&operation.native_command),
+            "S06_TRANSFER_OUTBOX",
+        )?
+        .ok_or("S06_TRANSFER_OUTBOX")?;
+        let candidate_hash = hex::encode(Sha256::digest(&outbox.bytes));
+        if let Some(expected) = &expected_candidate {
+            need(
+                expected["transaction"] == hex::encode(outbox.tx)
+                    && expected["candidate_sha256"] == candidate_hash
+                    && expected["command"] == saved["command"]
+                    && expected["request_sha256"] == saved["request_sha256"],
+                "S06_TRANSFER_EXACT_PREPARED_CANDIDATE",
+            )?;
+        }
+        if prepare_only {
+            return save(
+                &prepared_path,
+                &json!({
+                    "schema":"cec-dpos-s06-prepared-ordinary-v1",
+                    "command":saved["command"],"request_sha256":saved["request_sha256"],
+                    "transaction":hex::encode(outbox.tx),"candidate_sha256":candidate_hash,
+                    "candidate_b64":cec_api::encode(&outbox.bytes),
+                    "amount":amount,"fee":fee,"dispatch":"WITHHELD_BEFORE_TCP",
+                    "authority":"normal proof, protection and fresh initial authorization",
+                    "original_approval":approval,
+                }),
+            );
+        }
         let intent = ck(
             owner.wallet.store.intent_data(&operation.native_command),
             "S06_TRANSFER_INTENT",
@@ -1211,7 +1081,8 @@ impl Run {
         let entitlements = partition.entitlements().iter().map(|e| json!({"identity":hex::encode(e.identity),
             "owner":hex::encode(e.owner.bytes()),"pool":hex::encode(e.pool),"role":e.role as u8,"amount":e.amount})).collect::<Vec<_>>();
         let mut epoch_funding = Vec::new();
-        for snapshot in (240..=staking.height()).step_by(240) {
+        let epoch = staking.config().epoch_blocks();
+        for snapshot in (epoch..=staking.height()).step_by(epoch as usize) {
             for h in snapshot..=std::cmp::min(snapshot + 2, staking.height()) {
                 let funded = ck(staking.funding_record(h), "S06_EPOCH_FUNDING")?;
                 epoch_funding.push(json!({"height":h,"reward_atoms":funded.reward_atoms,"fee_atoms":funded.fee_atoms,
@@ -1330,10 +1201,7 @@ impl Run {
 #[ignore = "exact fresh S06 controller, original services and signed native history required"]
 fn native_s06_phase() {
     let result = (|| -> Check {
-        retired_preparation_selectors_absent(
-            std::env::var_os("CEC_DPOS_S06_ADOPT_REFUSAL_CORRECTION").is_some(),
-            std::env::var_os("CEC_DPOS_S06_RECONCILE_PREPARATION").is_some(),
-        )?;
+        retired_selectors_absent(RETIRED_SELECTORS.map(|name| std::env::var_os(name).is_some()))?;
         let root = PathBuf::from(std::env::var_os("CEC_DPOS_S06_ROOT").ok_or("S06_ROOT")?);
         need(
             cec_core::pndr_dpos_s06_binding::is_fixture_root(&root),
@@ -1359,7 +1227,8 @@ fn native_s06_phase() {
             "contacts" => run.contacts(),
             "command" => run.s06_command(height),
             "fee-advice-readonly" => run.s06_fee_advice_readonly(height),
-            "transfer" => run.s06_transfer(height),
+            "transfer" => run.s06_transfer(height, false),
+            "transfer-prepare" => run.s06_transfer(height, true),
             "snapshot" => {
                 let label = std::env::var("CEC_DPOS_S06_LABEL").map_err(|_| "S06_LABEL")?;
                 need(

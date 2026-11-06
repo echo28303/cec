@@ -1572,6 +1572,10 @@ impl PndrOwnerBackend {
                             identity,
                             &self.services,
                             self.config.observation_deadline,
+                            match &self.config.release {
+                                ReleaseTarget::Local { selection, .. } => selection.native_ready(),
+                                _ => None,
+                            },
                         )?;
                         self.staking_submit = Some((identity, job));
                         response.status = ResponseStatus::Accepted;

@@ -51,6 +51,19 @@ pub(super) struct FinancialState {
     pub(super) outbox: BTreeMap<u64, AuthorityTag>,
 }
 impl FinancialState {
+    pub(super) fn pending_transition(&self) -> Result<Option<&Transition>, StoreError> {
+        let mut pending: Option<&Transition> = None;
+        for (id, seal) in &self.seals {
+            if self.releases.contains_key(id) {
+                continue;
+            }
+            if pending.is_some_and(|prior| prior != &seal.transition) {
+                return Err(StoreError::Integrity);
+            }
+            pending = Some(&seal.transition);
+        }
+        Ok(pending)
+    }
     fn installed_root(&self, capacity: Capacity) -> Result<Option<Id>, StoreError> {
         let mut latest = None;
         for manifest in self.installs.values() {
@@ -687,16 +700,11 @@ impl State {
         }
         Ok(())
     }
-    fn financial_transition(&self) -> Result<Transition, StoreError> {
+    pub(super) fn financial_transition(&self) -> Result<Transition, StoreError> {
         self.require_handover()?;
         // A newer native target cannot overwrite an unfinished financial cut.
-        if let Some((_, seal)) = self
-            .financial
-            .seals
-            .iter()
-            .find(|(id, _)| !self.financial.releases.contains_key(*id))
-        {
-            return Ok(seal.transition.clone());
+        if let Some(pending) = self.financial.pending_transition()? {
+            return Ok(pending.clone());
         }
         let old = historical_roster(&self.ledger, self.local.financial_authority_tag())?;
         let target = self.ledger.cec_roster_at(
@@ -738,7 +746,10 @@ impl State {
             ],
         ))
     }
-    fn transition_rosters(&self, transition: &Transition) -> Result<(Roster, Roster), StoreError> {
+    pub(super) fn transition_rosters(
+        &self,
+        transition: &Transition,
+    ) -> Result<(Roster, Roster), StoreError> {
         if transition.context != self.ledger.context()
             || transition.reference != self.financial_reference(transition.target.tag)?
         {
@@ -1721,6 +1732,17 @@ impl DurableWriter {
         g.state.require_handover()?;
         if g.failed {
             return Err(StoreError::SigningHalted);
+        }
+        let pending = g.state.financial.pending_transition()?;
+        if capacity == Capacity::DposS06Local
+            && [pending, g.state.local.pending_handover_transition()]
+                .into_iter()
+                .flatten()
+                .any(|pinned| pinned != transition)
+        {
+            // A cached report is historical data, not authority to select a
+            // different cut while the original transition is unfinished.
+            return Err(StoreError::Integrity);
         }
         let id = transition.id()?;
         if let Some(report) = g.state.financial.reports.get(&id) {
@@ -2844,6 +2866,70 @@ fn check_p8_dependency_capacity_with_capacity(
 mod p8_capacity_tests {
     use super::*;
     #[test]
+    fn s06_pending_transition_refuses_conflicting_unreleased_seals() {
+        use cec_core::certificate::Roster;
+        let keys = (1..=4)
+            .map(|n| SigningKey::from_bytes(&[n; 32]))
+            .collect::<Vec<_>>();
+        let members = keys
+            .iter()
+            .map(|key| (key.verifying_key().to_bytes(), 1))
+            .collect::<Vec<_>>();
+        let old = Roster::from_weighted_keys(&members, 1, [4; 32]).unwrap();
+        let report = |height, snapshot, reference| {
+            let target = Roster::from_weighted_keys(&members, height, snapshot).unwrap();
+            let transition = Transition::new(
+                cec_core::wire::Context {
+                    network: [1; 32],
+                    config: [2; 32],
+                    profile: [3; 32],
+                },
+                &old,
+                &target,
+                reference,
+            )
+            .unwrap();
+            let mut report = FinancialReport {
+                transition,
+                signer: 0,
+                cut: 1,
+                projection: Default::default(),
+                dependencies: vec![],
+                signature: [0; 64],
+            };
+            report.signature = keys[0]
+                .sign(
+                    &report
+                        .statement_with_capacity(Capacity::DposS06Local)
+                        .unwrap(),
+                )
+                .to_bytes();
+            report
+                .verify_with_capacity(&old, &target, Capacity::DposS06Local)
+                .unwrap();
+            report
+        };
+        let first = report(7, [5; 32], [6; 32]);
+        let second = report(12, [7; 32], [8; 32]);
+        let first_id = first.transition.id().unwrap();
+        let mut state = FinancialState::default();
+        assert!(state.pending_transition().unwrap().is_none());
+        state.seals.insert(first_id, first.clone());
+        assert_eq!(state.pending_transition().unwrap(), Some(&first.transition));
+        state
+            .seals
+            .insert(second.transition.id().unwrap(), second.clone());
+        assert!(matches!(
+            state.pending_transition(),
+            Err(StoreError::Integrity)
+        ));
+        state.seals.remove(&first_id);
+        assert_eq!(
+            state.pending_transition().unwrap(),
+            Some(&second.transition)
+        );
+    }
+    #[test]
     fn s06_dependency_budget_keeps_terminal_lanes_and_exact_limits() {
         let capacity = Capacity::DposS06Local;
         let per = 17526;
@@ -2885,10 +2971,10 @@ mod p8_capacity_tests {
 
     #[test]
     fn s06_control_budget_reserves_report_framing_and_journal_delta() {
+        use cec_core::pndr_s28_capacity::DposS06Local;
         let legacy = Capacity::Legacy;
         let s06 = Capacity::DposS06Local;
-        // Current public maxima: 256 facts with three nullifiers and largest
-        // authority, 16384 restrictions, 14592 historical intents, 256 bindings.
+        // The independent field maxima still use all four original slots.
         let projection = b"CEC-HANDOVER-SAFETY-v3\0".len()
             + 8
             + 8
@@ -2901,53 +2987,63 @@ mod p8_capacity_tests {
         let transition = b"CEC-HANDOVER-TRANSITION-v2\0".len() + 96 + 2 * (40 + 4 * 40) + 32;
         let framing =
             b"CEC-HANDOVER-REPORT-v2\0".len() + 4 + transition + 4 + 8 + 4 + 4 + 256 * 4 + 64;
-        assert_eq!(
-            projection + framing + s06.global_dependency_bytes(),
-            6567122
-        );
-        assert!(projection + framing + s06.global_dependency_bytes() <= s06.max_report_bytes());
-        assert_eq!(legacy.max_report_bytes(), 4 * 1024 * 1024);
-        assert_eq!(projection, 2371128);
+        assert_eq!(framing, 1690);
+        assert_eq!((s06.max_transitions(), s06.max_intents()), (50, 39_168));
+        assert_eq!(projection, 4_165_176);
         assert_eq!(
             projection,
-            cec_core::pndr_s28_capacity::DposS06Local::MAX_HANDOVER_ENCODED_PROJECTION_BYTES
+            DposS06Local::MAX_HANDOVER_ENCODED_PROJECTION_BYTES
         );
         assert_eq!(s06.max_projection_bytes(), 4 * 1024 * 1024);
-        assert_eq!(s06.max_report_bytes(), 13 * 1024 * 1024 / 2);
-        // A manifest/completion appears as both row and event in one batch.
+        assert_eq!(
+            projection + framing + s06.global_dependency_bytes(),
+            s06.max_report_bytes()
+        );
+        assert_eq!(s06.max_report_bytes(), 8_361_170);
+        assert_eq!(s06.max_manifest_bytes(), 33_448_776);
+        assert_eq!(s06.max_completion_bytes(), 33_452_872);
+        assert_eq!(legacy.max_transitions(), 8);
+        assert_eq!(legacy.max_report_bytes(), 4 * 1024 * 1024);
+        // A fifty-first authority allowance would break both structural and
+        // atomic-record limits. Do not round the selected report up to 8MiB.
+        let next_projection = projection + 256 * 3 * 73;
+        let next_report = next_projection + framing + s06.global_dependency_bytes();
+        let next_completion = 4 * next_report + 8192;
+        assert!(next_projection > s06.max_projection_bytes());
+        assert!(2 * next_completion + 64 * 1024 > codec::MAX_RECORD_BYTES);
+        assert_eq!(2 * s06.max_completion_bytes() + 64 * 1024, 66_971_280);
         assert!(2 * s06.max_completion_bytes() + 64 * 1024 < codec::MAX_RECORD_BYTES);
-        let controls = |c: Capacity| {
-            usize::from(c.max_transitions())
-                * (4 * c.max_report_bytes()
-                    + 2 * c.max_manifest_bytes()
-                    + 2 * c.max_completion_bytes())
-                + 16 * c.global_dependency_bytes()
-        };
-        // Control accounting below excludes the unchanged global-dependency term.
-        let control = |c: Capacity| {
-            usize::from(c.max_transitions())
-                * (4 * c.max_report_bytes()
-                    + 2 * c.max_manifest_bytes()
-                    + 2 * c.max_completion_bytes()
-                    + 64 * 1024)
-        };
-        assert_eq!(control(s06), 2455289856);
-        let old_s06_control = 8
-            * (4 * 6 * 1024 * 1024
-                + 2 * (4 * 6 * 1024 * 1024 + 4096)
-                + 2 * (4 * 6 * 1024 * 1024 + 8192)
+
+        let control = u64::from(s06.max_transitions())
+            * (4 * s06.max_report_bytes()
+                + 2 * s06.max_manifest_bytes()
+                + 2 * s06.max_completion_bytes()
+                + 64 * 1024) as u64;
+        assert_eq!(control, 8_365_675_600);
+        let continuation = s06_continuation_headroom(67_000, 50).unwrap();
+        assert_eq!(continuation, 13_090_415_616);
+        assert!(s06_continuation_headroom(67_000, 51).is_err());
+        assert!(s06_continuation_headroom(usize::MAX, 50).is_err());
+        // Complete five-block native-domain reservation: four original pools
+        // and signer slots, 4096 claim slots, and 821 power-history slots.
+        // Writer fixtures independently check this against the real ledger.
+        let native_state = 6_295_008u64;
+        let native = DposS06Local::MAX_NATIVE_HEIGHT
+            * (native_state
+                + cec_ledger::MAX_REGISTRY_STATE_BYTES as u64
+                + 4 * cec_ledger::NativeBlockInput::MAX_ENCODED_BYTES as u64
                 + 64 * 1024);
-        assert_eq!(old_s06_control, 1007353856);
-        assert_eq!(s06_continuation_headroom(67000, 18).unwrap(), 4876821504);
-        assert!(s06_continuation_headroom(67000, 19).is_err());
-        assert!(s06_continuation_headroom(usize::MAX, 18).is_err());
-        let journal = 97320359;
-        let credit = 43112422035
-            + (controls(s06) - controls(legacy)) as u64
-            + s06_continuation_headroom(67000, 18).unwrap();
-        assert!(check_journal_headroom(journal, credit, 64 * 1024 * 1024 * 1024).is_ok());
-        assert!(check_journal_headroom(journal, credit, journal + credit).is_ok());
-        assert!(check_journal_headroom(journal, credit, journal + credit - 1).is_err());
+        assert_eq!(native, 46_589_149_184);
+        let phase_work = 16 * s06.global_dependency_bytes() as u64
+            + 256 * (16 * DposS06Local::MAX_HANDOVER_CERTIFICATE_BYTES as u64 + 64 * 1024);
+        let credit =
+            control + continuation + native + phase_work + 8 * 1024 * 1024 + 2 * 131_072 + 4096;
+        assert_eq!(credit, 68_139_165_776);
+        let ceiling = 64 * 1024 * 1024 * 1024;
+        let journal = ceiling - credit;
+        assert_eq!(journal, 580_310_960);
+        assert!(check_journal_headroom(journal, credit, ceiling).is_ok());
+        assert!(check_journal_headroom(journal + 1, credit, ceiling).is_err());
         assert!(check_journal_headroom(u64::MAX, 1, u64::MAX).is_err());
     }
     #[test]
@@ -3045,7 +3141,7 @@ mod p8_capacity_tests {
         assert!(
             checked.encoded_len() + 190 <= 2 * capacity.max_completion_bytes() as u64 + 64 * 1024
         );
-        assert_eq!(2 * capacity.max_completion_bytes() + 64 * 1024, 54607872);
+        assert_eq!(2 * capacity.max_completion_bytes() + 64 * 1024, 66_971_280);
         // Exercise the actual aggregate codec boundary, including its framing.
         let mut exact = records;
         let extra = Record::new("meta", b"boundary".to_vec(), Vec::new());

@@ -368,7 +368,7 @@ impl LocalPndrAuthorization {
         }
         let run_id = descriptor::text(&m["run_id"])?;
         let correct_schema = if descriptor.dpos_s06_local() {
-            m["schema_version"] == "cec-dpos-s06-local-network-authorization-v2"
+            m["schema_version"] == "cec-dpos-s06-local-network-authorization-v3"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::DposS06Local::identity()
         } else if descriptor.nam_s12_local() {

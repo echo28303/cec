@@ -23,6 +23,12 @@ pub enum Action {
         tx_id_hex: String,
     },
     Seal {},
+    /// S06 only: select one authenticated cut, or return the unfinished cut.
+    Transition {},
+    /// S06 only: every old participant must seal these same canonical bytes.
+    SealTransition {
+        transition_b64: String,
+    },
     /// A single bounded staging slot; hashes bind complete canonical records.
     Upload {
         record: RecordKind,
@@ -66,6 +72,9 @@ mod tests {
             r#"{"operation":"dpos_p5_control","action":{"kind":"status","ready":true}}"#,
             r#"{"operation":"dpos_p5_control","action":{"kind":"set_weight","weight":70}}"#,
             r#"{"operation":"dpos_p5_control","action":{"kind":"seal","reference":"caller-root"}}"#,
+            r#"{"operation":"dpos_p5_control","action":{"kind":"transition","target_height":5}}"#,
+            r#"{"operation":"dpos_p5_control","action":{"kind":"seal_transition"}}"#,
+            r#"{"operation":"dpos_p5_control","action":{"kind":"seal_transition","transition_b64":"AA==","reference":"caller-root"}}"#,
             r#"{"operation":"dpos_p5_control","action":{"kind":"vote","phase":"recover","payment_b64":"AA==","reservation_b64":null,"continuation":false}}"#,
         ] {
             assert!(serde_json::from_str::<crate::Request>(raw).is_err());

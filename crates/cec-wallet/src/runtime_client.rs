@@ -887,70 +887,6 @@ impl RuntimeClient {
         expected_transaction: &str,
         expected_candidate_sha256: &str,
     ) -> Result<RuntimeResponse> {
-        self.continue_staking_submission(
-            retained,
-            correction_id,
-            expected_plan,
-            expected_transaction,
-            expected_candidate_sha256,
-            false,
-        )
-    }
-
-    /// Fixture-only repair of a diagnosed, independently observed native
-    /// readiness refusal that the old worker failed to retain. The fixture
-    /// must bind that evidence and this exact correction artifact before this
-    /// call. A missing reply alone grants no retry permission. All original
-    /// receipt, current Check and durable single-attempt checks below apply.
-    #[cfg(all(test, feature = "pndr-local-network-candidate"))]
-    pub(crate) fn continue_original_staking_readiness_correction(
-        &self,
-        retained: &RetainedCommand,
-        correction_id: &str,
-        expected_plan: &str,
-        expected_transaction: &str,
-        expected_candidate_sha256: &str,
-    ) -> Result<RuntimeResponse> {
-        self.continue_staking_submission(
-            retained,
-            correction_id,
-            expected_plan,
-            expected_transaction,
-            expected_candidate_sha256,
-            true,
-        )
-    }
-
-    #[cfg(feature = "pndr-local-network-candidate")]
-    fn continue_staking_submission(
-        &self,
-        retained: &RetainedCommand,
-        correction_id: &str,
-        expected_plan: &str,
-        expected_transaction: &str,
-        expected_candidate_sha256: &str,
-        readiness_correction: bool,
-    ) -> Result<RuntimeResponse> {
-        let observation = |response: &RuntimeResponse| -> Result<(String, String, bool)> {
-            if readiness_correction {
-                let row = staking_submission_row(response, expected_plan)?;
-                if row["submission_reply"].is_null() {
-                    if !row["confirmed"].is_null()
-                        || row["tx"].as_str() != Some(expected_transaction)
-                    {
-                        return Err(ClientError::Context);
-                    }
-                    // These are caller-bound expectations, not invented remote
-                    // evidence. The independent current Check below must agree.
-                    return Ok((
-                        expected_transaction.into(),
-                        expected_candidate_sha256.into(),
-                        false,
-                    ));
-                }
-            }
-            staking_submission_observation(response, expected_plan)
-        };
         if ![
             correction_id,
             expected_plan,
@@ -1047,7 +983,8 @@ impl RuntimeClient {
         if observed.status == ResponseStatus::Unknown {
             return Ok(observed);
         }
-        let (transaction, candidate_sha256, terminal) = observation(&observed)?;
+        let (transaction, candidate_sha256, terminal) =
+            staking_submission_observation(&observed, expected_plan)?;
         if transaction != expected_transaction || candidate_sha256 != expected_candidate_sha256 {
             return Err(ClientError::Context);
         }
@@ -1114,7 +1051,8 @@ impl RuntimeClient {
                     if observed.status == ResponseStatus::Unknown {
                         return Ok(observed);
                     }
-                    let (tx, candidate, _) = observation(&observed)?;
+                    let (tx, candidate, _) =
+                        staking_submission_observation(&observed, expected_plan)?;
                     return if tx == binding.transaction && candidate == binding.candidate_sha256 {
                         Ok(observed)
                     } else {
@@ -2205,26 +2143,17 @@ mod tests {
 
     #[cfg(feature = "pndr-local-network-candidate")]
     #[test]
-    fn staking_readiness_correction_keeps_generic_refusal_and_consumes_one_attempt() {
+    fn staking_submission_correction_refuses_missing_native_reply_without_dispatch() {
         let (fixture, client, retained) = original_submission_fixture();
         let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
         let receipt_before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
-        let missing = || {
-            let mut response = submission_status();
-            response.staking.as_mut().unwrap()["plans"][0]["submission_reply"] =
-                serde_json::Value::Null;
-            response
-        };
         let (channels, inbox) = runtime_ipc::bounded_actor_channels();
         let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
         let actor = std::thread::spawn(move || {
-            expect_submission_command(&inbox, "status", missing());
-            expect_submission_command(&inbox, "status", missing());
-            expect_submission_command(&inbox, "check", submission_check());
-            expect_submission_command(&inbox, "status", missing());
-            expect_submission_command(&inbox, "check", submission_check());
-            expect_submission_command(&inbox, "submit", unknown(None));
-            expect_submission_command(&inbox, "status", missing());
+            let mut missing = submission_status();
+            missing.staking.as_mut().unwrap()["plans"][0]["submission_reply"] =
+                serde_json::Value::Null;
+            expect_submission_command(&inbox, "status", missing);
             assert!(
                 inbox
                     .normal
@@ -2239,57 +2168,11 @@ mod tests {
                     &"d4".repeat(32),
                     &"a1".repeat(32),
                     &"b2".repeat(32),
-                    &"c3".repeat(32)
+                    &"c3".repeat(32),
                 )
                 .is_err()
-        );
-        assert!(
-            client
-                .continue_original_staking_readiness_correction(
-                    &retained,
-                    &"d4".repeat(32),
-                    &"a1".repeat(32),
-                    &"b2".repeat(32),
-                    &"e5".repeat(32)
-                )
-                .is_err()
-        );
-        let marker = client.state.join(format!(
-            "{}.staking-submission-correction.json",
-            retained.local_request_id()
-        ));
-        assert!(!marker.exists());
-        assert!(
-            client
-                .continue_original_staking_readiness_correction(
-                    &retained,
-                    &"d4".repeat(32),
-                    &"a1".repeat(32),
-                    &"b2".repeat(32),
-                    &"c3".repeat(32)
-                )
-                .unwrap()
-                .status
-                == ResponseStatus::Unknown
-        );
-        let marker_before = fs::read(&marker).unwrap();
-        let reopened = fixture.client();
-        let retained = reopened.load(retained.local_request_id()).unwrap();
-        assert!(
-            reopened
-                .continue_original_staking_readiness_correction(
-                    &retained,
-                    &"d4".repeat(32),
-                    &"a1".repeat(32),
-                    &"b2".repeat(32),
-                    &"c3".repeat(32)
-                )
-                .unwrap()
-                .status
-                == ResponseStatus::Observed
         );
         actor.join().unwrap();
-        assert_eq!(fs::read(marker).unwrap(), marker_before);
         assert_eq!(
             fs::read(client.request_file(&retained).unwrap()).unwrap(),
             request_before
@@ -2297,6 +2180,15 @@ mod tests {
         assert_eq!(
             fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
             receipt_before
+        );
+        assert!(
+            !client
+                .state
+                .join(format!(
+                    "{}.staking-submission-correction.json",
+                    retained.local_request_id()
+                ))
+                .exists()
         );
     }
 

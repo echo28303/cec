@@ -116,7 +116,7 @@ fn local_api_endpoint(
         } else if matches!(
             manifest["schema_version"].as_str(),
             Some(
-                "cec-dpos-s06-local-network-authorization-v2"
+                "cec-dpos-s06-local-network-authorization-v3"
                     | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
@@ -185,10 +185,10 @@ impl CheckedLocalSelection {
             }
             let raw: serde_json::Value =
                 serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
-            if raw["schema_version"] == "cec-network-dpos-s06-local-v2" {
+            if raw["schema_version"] == "cec-network-dpos-s06-local-v3" {
                 cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
-                "cec-dpos-s06-local-network-authorization-v2"
+                "cec-dpos-s06-local-network-authorization-v3"
             } else if raw["schema_version"] == "cec-network-nam-s12-local-v1" {
                 cec_core::pndr_nam_s12_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
@@ -274,6 +274,9 @@ impl CheckedLocalSelection {
                                 .is_ok()
                     })
                 })
+    }
+    pub(crate) fn native_ready(&self) -> Option<NativeReadyHook> {
+        self.native_ready.clone()
     }
     pub(crate) fn post_guarded<F: FnMut() -> cec_api::Result<()>>(
         &self,
@@ -653,7 +656,7 @@ pub(crate) fn check_selected_runtime_workers(
     }
     let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
     let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
-    let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v2";
+    let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
     let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
     let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
@@ -1058,7 +1061,7 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 let load = if manifest["schema_version"]
-                    == "cec-dpos-s06-local-network-authorization-v2"
+                    == "cec-dpos-s06-local-network-authorization-v3"
                 {
                     ApplicationGenesis::load_dpos_s06_local_with_cancel
                 } else if manifest["schema_version"] == "cec-nam-s12-local-network-authorization-v1"

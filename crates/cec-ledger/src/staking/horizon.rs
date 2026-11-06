@@ -218,8 +218,8 @@ impl State {
                 self.config
                     .initial_height
                     .checked_add(
-                        (offset / EPOCH + 1)
-                            .checked_mul(EPOCH)
+                        (offset / self.config.epoch_blocks() + 1)
+                            .checked_mul(self.config.epoch_blocks())
                             .ok_or(Reject::Bounds)?,
                     )
                     .and_then(|h| h.checked_add(1))
@@ -247,7 +247,7 @@ impl State {
         required = required
             .checked_add(
                 (self.completion_active as usize)
-                    .checked_mul((EPOCH + 3) as usize)
+                    .checked_mul((self.config.epoch_blocks() + 3) as usize)
                     .ok_or(Reject::Bounds)?,
             )
             .ok_or(Reject::Bounds)?;
@@ -277,7 +277,10 @@ impl State {
         for r in self.entries.values().filter(|r| r.result.is_none()) {
             let effective = r.effective_height.unwrap_or(
                 self.config.initial_height
-                    + ((r.accepted_height - self.config.initial_height) / EPOCH + 1) * EPOCH
+                    + ((r.accepted_height - self.config.initial_height)
+                        / self.config.epoch_blocks()
+                        + 1)
+                        * self.config.epoch_blocks()
                     + 1,
             );
             required = required

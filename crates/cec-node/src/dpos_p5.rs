@@ -7,7 +7,7 @@ use cec_api::{
 };
 use cec_core::{
     Id,
-    handover::{Capacity, Completion, Manifest},
+    handover::{Capacity, Completion, Manifest, Transition},
     wire,
 };
 use cec_store::VoteOutcome;
@@ -251,10 +251,14 @@ async fn control_for_profile(
         }
         Action::Status {} => node.read(move |node| {
             let status = node.writer.financial_handover_status().map_err(error::store)?;
+            let pending = node.writer.pending_financial_transition().map_err(error::store)?;
+            let pending_transition_b64 = pending.as_ref().map(|t| t.encode().map(|raw| cec_api::encode(&raw))).transpose().map_err(error::core)?;
+            let pending_transition_id_hex = pending.as_ref().map(|t| t.id().map(hex::encode)).transpose().map_err(error::core)?;
             let tag = |tag: Option<cec_core::certificate::AuthorityTag>| tag.map(|tag| hex::encode(tag.encode()));
             Ok(json!({"consensus_ready":node.ready.load(std::sync::atomic::Ordering::Acquire),
                 "financial_ready":status.ready,"effective_authority_hex":tag(status.effective),
                 "financial_authority_hex":tag(status.financial),"sealed":status.sealed,
+                "pending_transition_b64":pending_transition_b64,"pending_transition_id_hex":pending_transition_id_hex,
                 "installed_root_hex":status.installed.map(hex::encode),"reserved_journal_bytes":status.reserved_journal_bytes,"max_journal_bytes":status.max_journal_bytes,
                 "transport":{"chunk_bytes":CHUNK_BYTES,"staging_slots":1,
                     "max_report_bytes":capacity.max_report_bytes(),
@@ -275,7 +279,22 @@ async fn control_for_profile(
             let received = Staged::append(&mut *node.p5_stage.lock().map_err(|_|Code::SafetyHalt)?, record, hash, total_bytes as usize, offset as usize, &chunk, capacity)?;
             Ok(json!({"received_bytes":received,"complete":received == total_bytes as usize}))
         }
+        Action::Transition {} => {
+            if !node.descriptor.dpos_s06_local() { return Err(Code::WrongProfile); }
+            node.read(move |node| {
+                let (transition, pending) = node.writer.selected_financial_transition().map_err(error::store)?;
+                transition_view(&transition, pending)
+            }).await
+        }
+        Action::SealTransition { transition_b64 } => {
+            if !node.descriptor.dpos_s06_local() { return Err(Code::WrongProfile); }
+            let transition = Transition::decode(&cec_api::decode(&transition_b64, 1024)?).map_err(error::core)?;
+            let writer = node.writer.clone();
+            let report = node.blocking(move || writer.seal_financial(&transition).map_err(error::store)?.encode_with_capacity(capacity).map_err(error::core)).await?;
+            Ok(json!({"report_b64":cec_api::encode(&report)}))
+        }
         Action::Seal {} => {
+            if node.descriptor.dpos_s06_local() { return Err(Code::WrongProfile); }
             let writer = node.writer.clone();
             let report = node.blocking(move || {
                 let transition = writer.handover_transition().map_err(error::store)?;
@@ -339,9 +358,77 @@ async fn control_for_profile(
     }
 }
 
+fn transition_view(transition: &Transition, pending: bool) -> Result<Value> {
+    let members = |snapshot: &cec_core::handover::Snapshot| {
+        snapshot.members.iter().enumerate().map(|(signer, (key, power))| {
+            json!({"signer":signer,"key_hex":hex::encode(key),"power":power})
+        }).collect::<Vec<_>>()
+    };
+    Ok(json!({
+        "transition_b64":cec_api::encode(&transition.encode().map_err(error::core)?),
+        "transition_id_hex":hex::encode(transition.id().map_err(error::core)?),
+        "old_authority_hex":hex::encode(transition.old.tag.encode()),
+        "target_authority_hex":hex::encode(transition.target.tag.encode()),
+        "old_members":members(&transition.old),"target_members":members(&transition.target),
+        "old_signers":transition.old.active_signers().collect::<Vec<_>>(),
+        "target_signers":transition.target.active_signers().collect::<Vec<_>>(),
+        "pending":pending
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_transition_view_preserves_all_slots_and_exact_active_members() {
+        let keys = (1..=4)
+            .map(|n| {
+                libp2p::identity::Keypair::ed25519_from_bytes([n; 32])
+                    .unwrap()
+                    .public()
+                    .try_into_ed25519()
+                    .unwrap()
+                    .to_bytes()
+            })
+            .collect::<Vec<_>>();
+        let old = cec_core::certificate::Roster::from_weighted_keys(
+            &keys.iter().map(|key| (*key, 1)).collect::<Vec<_>>(),
+            1,
+            [7; 32],
+        )
+        .unwrap();
+        let target = cec_core::certificate::Roster::from_weighted_keys(
+            &keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| (*key, if i == 1 { 0 } else { 1 }))
+                .collect::<Vec<_>>(),
+            2,
+            [8; 32],
+        )
+        .unwrap();
+        let transition = Transition::new(
+            cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            &old,
+            &target,
+            [9; 32],
+        )
+        .unwrap();
+        let view = transition_view(&transition, true).unwrap();
+        assert_eq!(view["target_members"].as_array().unwrap().len(), 4);
+        assert_eq!(view["target_signers"], json!([0, 2, 3]));
+        assert_eq!(view["old_signers"], json!([0, 1, 2, 3]));
+        assert_eq!(view["target_members"][1]["power"], 0);
+        assert_eq!(view["target_members"][1]["key_hex"], hex::encode(keys[1]));
+        assert_eq!(view["pending"], true);
+        let raw = cec_api::decode(view["transition_b64"].as_str().unwrap(), 1024).unwrap();
+        assert_eq!(Transition::decode(&raw).unwrap(), transition);
+    }
+
     #[test]
     fn chunk_preflight_uses_the_existing_http_window() {
         let required = CHUNK_BYTES.div_ceil(3) * 4 + 1024;

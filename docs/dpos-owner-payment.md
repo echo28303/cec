@@ -1,4 +1,6 @@
-# Fixed-four protected owner payments (S05-P6)
+# Protected owner payments
+
+## S05-P6 fixed-four development profile
 
 P6 is an explicit loopback development profile. Its distinct native identity,
 descriptor and permit admit ordinary native Transfer only. Compilation alone,
@@ -60,3 +62,33 @@ actual test/run results and remaining gates.
 
 The separate [P7 commission-share path](dpos-commission-prefix.md) uses its own
 permit and original owner. It does not expand this P6 Transfer-only profile.
+
+## S06 fast development profile
+
+The distinct `cec-network-dpos-s06-local-v3` descriptor and
+`cec-dpos-s06-local-network-authorization-v3` permit select funded staking,
+direct moves, known-member subset handover, exit completion and native payments.
+The selected profile binds five-block epochs and a 12,000ms target block cadence.
+Its 50-transition dispatch-time envelope and exact count/byte/journal bounds are
+maintained in [the financial handover contract](dpos-financial-handover.md).
+The existing trust/evidence/maturity clocks and original paid service horizon stay
+unchanged. Public/default admission remains separately gated.
+
+`scripts/dpos-s06.py` constructs only absent fresh roots
+`S06-FAST/v1/preflight-01` and `S06-FAST/v1/run-01` below the retained DPoS source
+checkout. Supported actions are `prepare`, `cold-preflight`, `run`, `resume` and
+`phase`. Retired initializer/correction selectors and S06v1/v2 state refuse;
+old runs, private history and uncertain payments remain retained without restart
+or rebinding. Immutable artifacts are selected before keys or provider obligations.
+
+The journey saves the original kit before staking and protects the complete
+liquid/claim/result graph and required public history. Earlier-kit restore uses
+authenticated discovery with the original owner inaccessible. FENCE interruption,
+resume, original maturity, exact redeemed-note spending and recipient/change
+imports retain their existing contracts. Long proofs may span epochs; an
+authenticated scheduling handoff runs before dispatch, followed by fresh write
+authorization. A lost reply retains the original candidate and locks.
+
+Source implementation and component checks do not establish native timing or
+complete Slice 6 recovery. The executed P11/P12 reports and final S06 map own those
+claims at their actual evidence cuts.

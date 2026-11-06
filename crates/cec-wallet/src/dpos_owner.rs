@@ -701,7 +701,7 @@ fn check_admitted_history(
         raw.get("schema_version").and_then(Value::as_str),
         Some(
             "cec-network-dpos-i5-local-v1"
-                | "cec-network-dpos-s06-local-v2"
+                | "cec-network-dpos-s06-local-v3"
                 | "cec-network-dpos-s05-p7-local-v1"
                 | "cec-network-dpos-s05-p9-local-v1"
                 | "cec-network-dpos-s05-p10-local-v1"
@@ -979,7 +979,7 @@ impl DposOwnerContext<'_> {
         let root = if matches!(
             raw["schema_version"].as_str(),
             Some(
-                "cec-network-dpos-s06-local-v2"
+                "cec-network-dpos-s06-local-v3"
                     | "cec-network-dpos-s05-p7-local-v1"
                     | "cec-network-dpos-s05-p9-local-v1"
                     | "cec-network-dpos-s05-p10-local-v1"
@@ -990,7 +990,7 @@ impl DposOwnerContext<'_> {
             let permit = descriptor
                 .local_pndr_authorization()
                 .ok_or(WalletError::Network)?;
-            let s06 = raw["schema_version"] == "cec-network-dpos-s06-local-v2";
+            let s06 = raw["schema_version"] == "cec-network-dpos-s06-local-v3";
             let p10 = raw["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
             let p11 = raw["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
             let s10 = raw["schema_version"] == "cec-network-nam-s10-local-v1";
@@ -1205,6 +1205,7 @@ impl DposOwnerContext<'_> {
                 .prepare_submit(
                     id(&plan)?,
                     services.ok_or(WalletError::RecoveryGuarded)?,
+                    None,
                     None,
                 )?
                 .run()
@@ -1925,6 +1926,7 @@ impl DposOwnerContext<'_> {
         id: Id,
         services: &crate::pndr_owner_services::PndrOwnerServices,
         parent: Option<std::time::Instant>,
+        native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     ) -> Result<DposSubmitJob> {
         self.dpos_gate()?;
         let (tx, bytes) = self.dpos_checked_candidate(id)?;
@@ -1952,6 +1954,7 @@ impl DposOwnerContext<'_> {
             authority,
             selected,
             parent,
+            native_ready,
         })
     }
     pub(crate) fn record_submission(&mut self, result: DposSubmitResult) -> Result<()> {
@@ -2117,6 +2120,7 @@ pub(crate) struct DposSubmitJob {
     authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
     selected: Id,
     parent: Option<std::time::Instant>,
+    native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
 }
 pub(crate) struct DposSubmitResult {
     pub(crate) plan: Id,
@@ -2146,6 +2150,7 @@ impl DposSubmitJob {
             },
             self.parent,
             guard,
+            self.native_ready.as_deref(),
         );
         Ok(DposSubmitResult {
             plan: self.plan,
@@ -2166,6 +2171,7 @@ fn submit_with_readiness_retry(
     request: &cec_api::Request,
     parent: Option<std::time::Instant>,
     mut guard: impl FnMut() -> cec_api::Result<()>,
+    native_ready: Option<&(dyn Fn() -> cec_api::Result<()> + Send + Sync)>,
 ) -> Value {
     use std::time::{Duration, Instant};
     for attempt in 0..3 {
@@ -2179,8 +2185,17 @@ fn submit_with_readiness_retry(
             }
             None => Duration::from_secs(30),
         };
-        let response = match parent {
-            Some(end) => cec_api::http::post_blocking_guarded_local_until(
+        let response = match (parent, native_ready) {
+            (Some(end), Some(ready)) => cec_api::http::post_blocking_guarded_local_until_ready(
+                address,
+                request,
+                64 * 1024,
+                timeout,
+                end,
+                &mut guard,
+                ready,
+            ),
+            (Some(end), None) => cec_api::http::post_blocking_guarded_local_until(
                 address,
                 request,
                 64 * 1024,
@@ -2188,13 +2203,16 @@ fn submit_with_readiness_retry(
                 end,
                 &mut guard,
             ),
-            None => cec_api::http::post_blocking_guarded(
+            (None, None) => cec_api::http::post_blocking_guarded(
                 address,
                 request,
                 64 * 1024,
                 timeout,
                 &mut guard,
             ),
+            (None, Some(_)) => {
+                return json!({"status":"UNKNOWN","observation":"READY_WITHOUT_PARENT"});
+            }
         };
         match response {
             Ok(reply) => match (reply.ok, reply.code, reply.data) {
@@ -2277,12 +2295,30 @@ mod submission_transport_tests {
         let request = cec_api::Request::SubmitPayment {
             payment_b64: "AQID".into(),
         };
-        let mut guards = 0;
-        let result = submit_with_readiness_retry(address, &request, parent, || {
-            guards += 1;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let guards = AtomicUsize::new(0);
+        let handoffs = AtomicUsize::new(0);
+        let ready = || {
+            assert!(guards.load(Ordering::SeqCst) > handoffs.load(Ordering::SeqCst));
+            handoffs.fetch_add(1, Ordering::SeqCst);
             Ok(())
-        });
-        (result, server.join().unwrap(), guards)
+        };
+        let result = submit_with_readiness_retry(
+            address,
+            &request,
+            parent,
+            || {
+                guards.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            parent.map(|_| &ready as &(dyn Fn() -> cec_api::Result<()> + Send + Sync)),
+        );
+        let bodies = server.join().unwrap();
+        assert_eq!(
+            handoffs.load(Ordering::SeqCst),
+            if parent.is_some() { bodies.len() } else { 0 }
+        );
+        (result, bodies, guards.load(Ordering::SeqCst))
     }
 
     #[test]
@@ -2360,14 +2396,40 @@ mod submission_transport_tests {
                 guards += 1;
                 Err(cec_api::Code::Unavailable)
             },
+            None,
         );
         assert_eq!(result["status"], "UNKNOWN");
         assert_eq!(guards, 1);
-        let result = submit_with_readiness_retry(address, &request, Some(Instant::now()), || {
-            panic!("expired guard")
-        });
+        let result = submit_with_readiness_retry(
+            address,
+            &request,
+            Some(Instant::now()),
+            || panic!("expired guard"),
+            None,
+        );
         assert_eq!(result["observation"], "JOB_DEADLINE");
         assert!(listener.accept().is_err());
+    }
+
+    #[test]
+    fn native_ready_refusal_or_missing_parent_never_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let request = cec_api::Request::SubmitPayment {
+            payment_b64: "AQID".into(),
+        };
+        let refuse = || Err(cec_api::Code::Unavailable);
+        for parent in [None, Some(Instant::now() + Duration::from_secs(1))] {
+            let result = submit_with_readiness_retry(
+                listener.local_addr().unwrap(),
+                &request,
+                parent,
+                || Ok(()),
+                Some(&refuse),
+            );
+            assert_eq!(result["status"], "UNKNOWN");
+            assert!(listener.accept().is_err());
+        }
     }
 
     #[test]
@@ -2386,6 +2448,7 @@ mod submission_transport_tests {
                 std::thread::sleep(Duration::from_millis(60));
                 Ok(())
             },
+            None,
         );
         assert_eq!(result["status"], "UNKNOWN");
         assert!(listener.accept().is_err());

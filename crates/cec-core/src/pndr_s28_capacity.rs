@@ -304,6 +304,7 @@ impl DposS06Local {
     pub const MIN_ACTIVE_MEMBERS: usize = 3;
     pub const MAX_NATIVE_HEIGHT: u64 = handover_limits::S06_MAX_NATIVE_HEIGHT;
     pub const EPOCH_BLOCKS: u64 = handover_limits::S06_EPOCH_BLOCKS;
+    pub const BLOCK_INTERVAL_MS: u64 = handover_limits::S06_BLOCK_INTERVAL_MS;
     pub const MAX_HANDOVER_TRANSITIONS: u8 = handover_limits::S06_MAX_TRANSITIONS;
     pub const MAX_HANDOVER_INTENTS: usize = handover_limits::S06_MAX_INTENTS;
     pub const MAX_HANDOVER_PROJECTION_BYTES: usize = handover_limits::S06_MAX_PROJECTION_BYTES;
@@ -315,7 +316,7 @@ impl DposS06Local {
     pub const MAX_HANDOVER_CERTIFICATE_BYTES: usize = handover_limits::S06_MAX_CERTIFICATE_BYTES;
     pub fn identity() -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"CEC-DPOS-S06-LOCAL-FUNDED-ENTRY-SUBSET-RECOVERY-v2\0");
+        hash.update(b"CEC-DPOS-S06-LOCAL-FAST12S-E5-SUBSET-RECOVERY-v3\0");
         hash.update(NamS12Local::identity());
         hash.update((Self::MEMBERS as u64).to_be_bytes());
         hash.update((Self::MIN_ACTIVE_MEMBERS as u64).to_be_bytes());
@@ -331,6 +332,7 @@ impl DposS06Local {
             handover_limits::S06_MAX_CERTIFICATE_BYTES as u64,
             Self::MAX_NATIVE_HEIGHT,
             Self::EPOCH_BLOCKS,
+            Self::BLOCK_INTERVAL_MS,
         ] {
             hash.update(bound.to_be_bytes());
         }
@@ -381,6 +383,19 @@ mod native_identity_tests {
     #[test]
     fn s06_identity_and_prospective_clock_are_distinct() {
         assert_eq!(
+            DposS06Local::identity(),
+            [
+                0x7a, 0x2a, 0xe7, 0x62, 0x20, 0xe9, 0x5f, 0x0c, 0xa9, 0x1a, 0xd3, 0xcd, 0x62, 0x34,
+                0xb6, 0x97, 0xed, 0x0b, 0x53, 0xa5, 0x50, 0x2e, 0x4d, 0xc3, 0x70, 0x4b, 0xa5, 0xe6,
+                0xbd, 0xab, 0xff, 0xde,
+            ]
+        );
+        assert_eq!(DposS06Local::EPOCH_BLOCKS, 5);
+        assert_eq!(DposS06Local::BLOCK_INTERVAL_MS, 12_000);
+        assert_eq!(DposS06Local::MAX_NATIVE_HEIGHT, 4096);
+        assert_eq!(DposS06Local::MAX_HANDOVER_TRANSITIONS, 50);
+        // The retired S06v2 identity cannot select this replacement envelope.
+        assert_ne!(
             DposS06Local::identity(),
             [
                 0xe2, 0xd7, 0xf7, 0x28, 0x4f, 0xf7, 0x46, 0x37, 0x51, 0x7c, 0xa7, 0x1a, 0xfc, 0x0c,

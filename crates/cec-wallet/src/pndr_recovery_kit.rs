@@ -839,7 +839,7 @@ fn semantic_check(
         crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
     if matches!(
         history.profile.as_str(),
-        "nam-s12-local-v1" | "dpos-s06-local-v2"
+        "nam-s12-local-v1" | "dpos-s06-local-v3"
     ) && (sender.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
         || checked
             .files
