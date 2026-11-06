@@ -566,6 +566,12 @@ class Journey(base.Journey):
                 authorities = {row['effective_authority_hex'] for row in known}
                 ready = bool(known) and len(authorities) == 1 and all(
                     row['financial_ready'] and row['financial_authority_hex'] == row['effective_authority_hex'] for row in known)
+                # Scheduling only, never a lease or replacement for the SDK's
+                # fresh post-hook authorization and every live writer check.
+                # Finish a pending cut unchanged before waiting for a window.
+                if deadline is not None and not pins and not local and not self.dispatch_window(states):
+                    time.sleep(.1)
+                    continue
                 if ready and not pins and not local:return
                 need(len(gate['completed']) < 2,'S06_READINESS_TWO_CUTS_EXHAUSTED')
                 if pins:
@@ -595,6 +601,20 @@ class Journey(base.Journey):
         finally:
             self.capture.deadline_ns = controller_parent
 
+    def dispatch_window(self,states):
+        tags = {row['effective_authority_hex'] for _,row in states}
+        if len(tags) != 1:return False
+        tag = bytes.fromhex(next(iter(tags)))
+        need(len(tag) == 40,'S06_DISPATCH_AUTHORITY_TAG')
+        effective = int.from_bytes(tag[:8],'little')
+        need(0 < effective <= 4095 and tag[8:] != bytes(32),'S06_DISPATCH_AUTHORITY_TAG')
+        heights = [self.api(self.nodes.index(node),'get_health')['height'] for node,_ in states]
+        need(heights and all(type(h) is int and 0 < h <= 4096 for h in heights),
+             'S06_DISPATCH_NATIVE_HEIGHT')
+        # Financial authority is selected for the next native height. Enter
+        # near E-1/E, using the actual signers rather than a lagging observer.
+        return max(heights) <= effective
+
     def complete_handover(self,pin,old,target):
         exercise_subset = len(old) == 4 and len(target) == 3
         # Use the least-powered target for the retained-state reopen check.
@@ -604,7 +624,9 @@ class Journey(base.Journey):
             need(powers[-1]*3 < sum(powers),'S06_LOW_POWER_REOPEN_KEEPS_NATIVE_QUORUM')
         stage = base.ROOT/'results'/f"handover-stage-{pin['target_epoch']}"
         self.fee_height = pin['reference_height']
-        self.history(self.fee_height+1)
+        # Manifest/completion assembly consumes signed reports and ACKs, not
+        # checkpoint history. Live writers authenticate the committed reference.
+        # Keep canonical capture in normal owner/snapshot steps and final audit.
         manifest_path = stage.with_name(stage.name+'-manifest.json')
         if manifest_path.exists():
             saved = read(manifest_path); manifest,before = saved['manifest'],saved['before']
@@ -671,6 +693,77 @@ class Journey(base.Journey):
             pinned_release_success=True,current_ready=all(row['financial_ready'] and
                 row['effective_authority_hex'] == pin['target_authority_hex'] for row in released))
 
+    def subset_witness(self,removal,held):
+        root = base.ROOT
+        path = root/'results/subset-handover-witness.json'
+        def records():
+            rows = [(p,read(p)) for p in (root/'results').glob('handover-*.json')
+                    if re.fullmatch(r'handover-[0-9]+',p.stem) and read(p).get('gate_label') == 'post-removal']
+            return sorted(rows,key=lambda pair:pair[1]['pin']['target_epoch'])
+        rows = records()
+        if not path.exists():
+            if rows and rows[-1][1].get('current_ready') is True:
+                # The earlier controller could reach this actual dispatch only
+                # AFTER its post-removal call returned successfully.
+                need((root/'results/readiness-gate-transfer-held-before-removal.json').is_file(),
+                     'S06_RETAINED_SUBSET_CALL_RETURNED')
+            else:
+                self.handover('post-removal')
+                rows = records()
+        need(0 < len(rows) <= 2 and rows[-1][1].get('current_ready') is True
+             and all(row.get('pinned_release_success') is True for _,row in rows),
+             'S06_COMPLETED_SUBSET_WITNESS')
+        subset = [row for _,row in rows if len(row['pin']['old_signers']) == 4
+                  and row['pin']['target_signers'] == [1,2,3]]
+        need(len(subset) == 1 and subset[0]['exact_reopened_ack'] is True
+             and 0 < subset[0]['withheld_old_report_native_before']
+                 < subset[0]['withheld_target_ack_native_before'] < subset[0]['after'],
+             'S06_NATIVE_PROGRESS_EXACT_SUBSET_ACK')
+        need(all(self.pinned_transition(row['pin']) == row['pin'] for _,row in rows),
+             'S06_CANONICAL_SUBSET_WITNESS_PINS')
+        value = dict(schema='cec-dpos-s06-subset-witness-v1',effective_height=removal,
+            candidate_sha256=held['candidate']['candidate_sha256'],
+            reservation_sha256=sha(root/'results/outstanding-financial-before-subset.json'),
+            operator_exit_confirmation_sha256=sha(root/'results/alice-full-self-exit-confirmed.json'),
+            cuts=[dict(path=p.name,sha256=sha(p)) for p,_ in rows],
+            scope='Completed historical subset witness; actual dispatch still requires fresh readiness')
+        exact(path,base.encoded(value))
+
+    def transfer_gate(self,label):
+        root = base.ROOT
+        original = 'transfer-'+label
+        selection = root/'results/original-transfer-continuation.json'
+        if not selection.exists():return original
+        value = read(selection)
+        need(value.get('schema') == 'cec-dpos-s06-original-transfer-continuation-v1'
+             and value.get('label') == 'held-before-removal',
+             'S06_EXACT_ORIGINAL_CONTINUATION_SELECTION')
+        if value.get('label') != label:return original
+        # One explicitly selected same-original continuation, not an automatic
+        # retry loop or network authority. The SDK still owns every permission,
+        # retained outbox/RC and actual-write check. Never reset the old gate.
+        need(label == 'held-before-removal' and value.get('root') == str(root)
+             and value.get('runtime_sha256') == sha(root/'runtime.json')
+             and value.get('native_manifest_sha256') == sha(root/'native/manifest.json'),
+             'S06_EXACT_ORIGINAL_CONTINUATION_SELECTION')
+        bindings = ('requests/held-before-removal.json','requests/held-before-removal-approval.json',
+            'results/held-before-removal-prepared.json','results/outstanding-financial-before-subset.json',
+            'results/held-before-exit-submit.json','results/readiness-gate-transfer-held-before-removal.json')
+        need(set(value['bindings']) == set(bindings)
+             and all(value['bindings'][name] == sha(root/name) for name in bindings),
+             'S06_UNCHANGED_ORIGINAL_CONTINUATION_BYTES')
+        gate = self.readiness_gate(original)
+        need(type(value['deadline_ns']) is int and value['deadline_ns'] == gate['deadline_ns'],
+             'S06_ORIGINAL_CONTINUATION_DEADLINE')
+        continued = original+'-continuation'
+        exact(root/'results'/f'readiness-gate-{continued}.json',base.encoded(dict(
+            schema='cec-dpos-s06-readiness-gate-v1',label=continued,deadline_ns=gate['deadline_ns'])))
+        started = root/'results/original-transfer-continuation-started.json'
+        need(not started.exists(),'S06_ORIGINAL_CONTINUATION_ALREADY_STARTED_QUERY_ORIGINAL')
+        save(started,dict(schema='cec-dpos-s06-original-transfer-continuation-started-v1',
+            selection_sha256=sha(selection),gate_label=continued,deadline_ns=gate['deadline_ns']))
+        return continued
+
     def prepare_held_transfer(self):
         root = base.ROOT
         label = 'held-before-removal'
@@ -721,7 +814,8 @@ class Journey(base.Journey):
                  and any(row['origin'] == record['transaction'] and row['asset'] == '00'*32
                      and int(row['amount']) == amount for row in read(intake)['notes']),'S06_RETAINED_TRANSFER_INTAKE')
             return record['transaction']
-        self.step('transfer',native_ready_gate='transfer-'+label,CEC_DPOS_S06_REQUEST=str(path))
+        if not (prior.exists() and (root/'results'/f'{label}-inputs.json').exists()):
+            self.step('transfer',native_ready_gate=self.transfer_gate(label),CEC_DPOS_S06_REQUEST=str(path))
         tx = read(root/'results'/f'{label}.json')['transaction']
         def included():
             row = self.api(1,'get_payment_status',tx_id_hex=tx)
@@ -915,7 +1009,7 @@ class Journey(base.Journey):
         self.snapshot('protected-active-pending-unrealized-move')
         removal = self.boundary(operator_exit['height'])
         need(held['height'] < removal,'S06_RESERVATION_PREDATES_ACTUAL_REMOVAL')
-        self.handover('post-removal')
+        self.subset_witness(removal,held)
         transaction = self.transfer('held-before-removal',1,2,1)
         need(transaction == held['candidate']['transaction'],'S06_SAME_HELD_ORDINARY_COMPLETED')
         for owner in (1,2):
@@ -1029,7 +1123,7 @@ class Journey(base.Journey):
             destination_claim = next(c for c in self.status(1)['claims'] if c['claim'] in moved_ids and c['class'] == 3 and c['pool'] == target_pool)
             need(destination_claim['units'] == move_quote['destination_units'],'S06_MOVE_REALIZATION_DOES_NOT_REPRICE')
             self.boundary(late_deposit['height'])
-            self.handover('final-current-ready')
+            # The following original Submit has its own fresh dispatch gate.
             self.settle('restored-realize-pending',1,lambda:self.claim_operation(1,[12],target_pool,'realize_entry'))
             self.refund_entry_residuals(1)
             self.step('recovery-reopen')

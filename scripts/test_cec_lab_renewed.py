@@ -1648,7 +1648,8 @@ class S06FastControllerTests(unittest.TestCase):
                 return dict(pin=pin,manifest=dict(target_members=[dict(cec_key_hex=n['cec_public_key_hex'],power=1) for n in target]),
                             after=50,pinned_release_success=True,current_ready=state['financial'] == state['effective'])
             runner = types.SimpleNamespace(nodes=nodes,active_indices=[0,1,2,3],financial_members={n['cec_public_key_hex'] for n in nodes},
-                capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+100*10**9),fee_control=control,complete_handover=complete)
+                capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+100*10**9),fee_control=control,
+                complete_handover=complete,dispatch_window=lambda states:True)
             for name in ('readiness_gate','pinned_transition'):setattr(runner,name,types.MethodType(ns[name],runner))
             deadline = runner.readiness_gate('same-gate')['deadline_ns']/10**9
             ns['handover'](runner,'same-gate',deadline)
@@ -1707,7 +1708,8 @@ class S06FastControllerTests(unittest.TestCase):
             record = ns['complete_handover'](runner,pin,nodes,nodes)
             self.assertTrue(record['pinned_release_success']); self.assertFalse(record['current_ready'])
             self.assertEqual([v for k,v in events if k == 'seal_transition'],['0','1','2','3'])
-            self.assertIn(('history',7),events)
+            self.assertNotIn(('history',7),events)
+            self.assertEqual(runner.fee_height,6)
             self.assertEqual([v for k,v in events if k == 'assemble'],['manifest','completion'])
             events.clear()
             repeated = ns['complete_handover'](runner,pin,nodes,nodes)
@@ -1853,6 +1855,115 @@ class S06FastControllerTests(unittest.TestCase):
             self.assertLess(source.index("self.settle('alice-realize-entry'"),source.index("self.settle('alice-adopt'"))
             self.assertLess(source.index('held = self.prepare_held_transfer()'),source.index("operator_exit = self.settle('alice-full-self-exit'"))
             self.assertIn("('alice-liquid-funding','held-before-removal','retain-exact-redemption-fee','exact-redeemed-note-onward')",source)
+
+    def test_dispatch_window_uses_actual_signers_next_height_without_a_readiness_lease(self):
+        ns = self.load(Path('/unused'),'dispatch_window')
+        nodes = [dict(operator_id=str(i)) for i in range(4)]
+        tag = (12).to_bytes(8,'little').hex()+'11'*32
+        states = [(node,dict(effective_authority_hex=tag)) for node in nodes[1:]]
+        heights = [999,11,12,11]
+        def api(index,operation):
+            self.assertNotEqual(index,0); self.assertEqual(operation,'get_health')
+            return dict(height=heights[index])
+        runner = types.SimpleNamespace(nodes=nodes,api=api)
+        self.assertTrue(ns['dispatch_window'](runner,states))
+        heights[2] = 13
+        self.assertFalse(ns['dispatch_window'](runner,states))
+        heights[2] = 12
+        states[0][1]['effective_authority_hex'] = (17).to_bytes(8,'little').hex()+'22'*32
+        self.assertFalse(ns['dispatch_window'](runner,states))
+
+    def test_late_dispatch_window_waits_without_spending_or_replacing_a_cut(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'results').mkdir()
+            ns = self.load(root,'readiness_gate','pinned_transition','handover')
+            nodes = [dict(cec_public_key_hex=f'{i+1:064x}',operator_id=str(i)) for i in range(4)]
+            pin = self.pin(nodes,1,7); state = dict(early=False,ready=False); events = []
+            def sleep(unused):events.append('wait'); state['early']=True
+            ns['time'] = types.SimpleNamespace(monotonic_ns=time.monotonic_ns,sleep=sleep)
+            def control(node,kind):
+                if kind == 'transition':return pin
+                return dict(financial_ready=state['ready'],effective_authority_hex=pin['target_authority_hex'],
+                    financial_authority_hex=pin['target_authority_hex'] if state['ready'] else pin['old_authority_hex'])
+            def complete(selected,old,target):
+                self.assertTrue(state['early']); events.append('cut'); state['ready']=True
+                return dict(pin=selected,manifest=dict(target_members=[dict(cec_key_hex=n['cec_public_key_hex'],power=1) for n in target]))
+            runner = types.SimpleNamespace(nodes=nodes,active_indices=[0,1,2,3],
+                financial_members={n['cec_public_key_hex'] for n in nodes},fee_control=control,
+                dispatch_window=lambda rows:state['early'],complete_handover=complete,
+                capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+100*10**9))
+            for name in ['readiness_gate','pinned_transition']:setattr(runner,name,types.MethodType(ns[name],runner))
+            deadline=runner.readiness_gate('dispatch')['deadline_ns']/1e9
+            ns['handover'](runner,'dispatch',deadline)
+            self.assertEqual(events,['wait','cut']); self.assertEqual(len(runner.readiness_gate('dispatch')['completed']),1)
+
+    def test_completed_subset_witness_is_historical_and_refuses_changed_original(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'results').mkdir()
+            ns = self.load(root,'pinned_transition','subset_witness')
+            nodes = [dict(cec_public_key_hex=f'{i+1:064x}',operator_id=str(i)) for i in range(4)]
+            runner = types.SimpleNamespace(nodes=nodes,handover=lambda label:self.fail('completed scenario must not renew readiness'))
+            runner.pinned_transition = types.MethodType(ns['pinned_transition'],runner)
+            first = runner.pinned_transition(self.pin(nodes,1,7,target_powers=(0,3,2,1)))
+            second = runner.pinned_transition(self.pin(nodes,7,12,powers=(0,3,2,1)))
+            for epoch,pin,ready,after in [(1,first,False,12),(2,second,True,14)]:
+                (root/'results'/f'handover-{epoch}.json').write_text(json.dumps(dict(pin=pin,
+                    gate_label='post-removal',pinned_release_success=True,current_ready=ready,after=after,
+                    withheld_old_report_native_before=8 if epoch==1 else None,
+                    withheld_target_ack_native_before=9 if epoch==1 else None,exact_reopened_ack=epoch==1)))
+            for name in ['outstanding-financial-before-subset','alice-full-self-exit-confirmed',
+                         'readiness-gate-transfer-held-before-removal']:
+                (root/'results'/f'{name}.json').write_text('{}')
+            held = dict(candidate=dict(candidate_sha256='ab'*32))
+            ns['subset_witness'](runner,7,held)
+            witness = (root/'results/subset-handover-witness.json').read_bytes()
+            ns['subset_witness'](runner,7,held)
+            self.assertEqual((root/'results/subset-handover-witness.json').read_bytes(),witness)
+            with self.assertRaisesRegex(RuntimeError,'^RETAINED_BYTES_CHANGED$'):
+                ns['subset_witness'](runner,7,dict(candidate=dict(candidate_sha256='cd'*32)))
+            (root/'results/outstanding-financial-before-subset.json').write_text('{"changed":true}')
+            with self.assertRaisesRegex(RuntimeError,'^RETAINED_BYTES_CHANGED$'):
+                ns['subset_witness'](runner,7,held)
+
+    def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ['requests','results','native']:(root/name).mkdir()
+            ns = self.load(root,'readiness_gate','transfer_gate')
+            runner = types.SimpleNamespace(capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+200*10**9))
+            runner.readiness_gate = types.MethodType(ns['readiness_gate'],runner)
+            original = 'transfer-held-before-removal'
+            old = runner.readiness_gate(original)
+            for epoch in [1,2]:
+                (root/'results'/f'handover-{epoch}.json').write_text(json.dumps(dict(
+                    gate_label=original,pin=dict(transition_id_hex=f'{epoch:064x}'))))
+            bindings = ['requests/held-before-removal.json','requests/held-before-removal-approval.json',
+                'results/held-before-removal-prepared.json','results/outstanding-financial-before-subset.json',
+                'results/held-before-exit-submit.json','results/readiness-gate-transfer-held-before-removal.json']
+            for name in ['runtime.json','native/manifest.json',*bindings[:-1]]:(root/name).write_text('{}')
+            value = dict(schema='cec-dpos-s06-original-transfer-continuation-v1',label='held-before-removal',
+                root=str(root),runtime_sha256=ns['sha'](root/'runtime.json'),
+                native_manifest_sha256=ns['sha'](root/'native/manifest.json'),deadline_ns=old['deadline_ns'],
+                bindings={name:ns['sha'](root/name) for name in bindings})
+            selection = root/'results/original-transfer-continuation.json'
+            selection.write_text(json.dumps({**value,'deadline_ns':old['deadline_ns']+1}))
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_DEADLINE$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            selection.write_text(json.dumps(value))
+            original_bytes = (root/'results/outstanding-financial-before-subset.json').read_bytes()
+            (root/'results/outstanding-financial-before-subset.json').write_text('{"changed":true}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_UNCHANGED_ORIGINAL_CONTINUATION_BYTES$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            (root/'results/outstanding-financial-before-subset.json').write_bytes(original_bytes)
+            continued = ns['transfer_gate'](runner,'held-before-removal')
+            self.assertEqual(continued,original+'-continuation')
+            self.assertEqual(runner.readiness_gate(continued)['deadline_ns'],old['deadline_ns'])
+            self.assertEqual(len(runner.readiness_gate(original)['completed']),2)
+            self.assertEqual(runner.readiness_gate(continued)['completed'],[])
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_ALREADY_STARTED_QUERY_ORIGINAL$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            source = DRIVER.with_name('dpos-s06.py').read_text()
+            self.assertNotIn("self.handover('final-current-ready')",source)
 
 
 if __name__ == "__main__":

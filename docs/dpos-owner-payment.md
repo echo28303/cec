@@ -89,6 +89,23 @@ imports retain their existing contracts. Long proofs may span epochs; an
 authenticated scheduling handoff runs before dispatch, followed by fresh write
 authorization. A lost reply retains the original candidate and locks.
 
+Actual dispatch enters near the beginning of the selected next-height authority
+window, using the active signers' native heights. This is scheduling only; fresh
+post-hook authorization and live writer checks remain mandatory. Handover
+manifest/completion assembly consumes signed reports and acknowledgements, so
+the controller does not wait for extra canonical history inside that window.
+Normal snapshots/owner steps and the final stopped audit still collect history.
+
+The completed subset witness is historical and is reused on resume; it never
+grants current readiness. A single explicit original held-transfer continuation
+may be selected by `results/original-transfer-continuation.json`, bound to the
+original runtime, manifest, request, approval, candidate, Reserve and deadline.
+The old gate/cuts remain intact; the continuation has its own two-cut allowance
+and is recorded before IPC, with no automatic repeat. Removing the redundant
+final pre-proof gate leaves at most 24 logical gates/48 cuts including this one
+continuation, within the unchanged T50 profile. Every actual Submit still runs
+its own fresh dispatch hook.
+
 Source implementation and component checks do not establish native timing or
 complete Slice 6 recovery. The executed P11/P12 reports and final S06 map own those
 claims at their actual evidence cuts.
