@@ -99,4 +99,5 @@ does not raise the server's limit. A same-fixture controller correction binds
 the original runtime, native manifest, original/shared controller hashes and the
 exact replacement controller object. It can continue the selected cold preflight
 or main fixture without replacing native/worker roles or private signing history.
-The main run requires the successful cold preflight's exact controller hash.
+The cold preflight binds the original frozen controller hash; same-fixture
+corrections additionally bind the exact replacement controller hash.

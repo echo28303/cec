@@ -162,6 +162,7 @@ class Journey(base.Journey):
         artifacts = base.module('s06_runtime_artifacts',C/'scripts/cec_artifacts.py')
         store = artifacts.Store(create=False)
         _,build = base.validated_build_selection(store,runtime['runtime_build'])
+        self.original_controller_sha256 = build['provenance']['controller_sha256']
         shared_sha = sha(C/'scripts/nam-payments.py')
         need(build['provenance']['shared_controller_sha256'] == shared_sha,'S06_SHARED_EXECUTING_SOURCE')
         need(owner_build is None or root == ROOTS[1], 'S06_PRIMARY_OWNER_ADAPTER')
@@ -693,9 +694,10 @@ class Journey(base.Journey):
             need(retained['candidate'] == candidate and retained['height'] <= self.height(),
                  'S06_RETAINED_OUTSTANDING_EXACT_CANDIDATE')
             return retained
-        self.handover('reserve-'+label)
         snapshot = self.snapshot('held-reserve-before-removal')
         need(len(snapshot['power']) == 4,'S06_OLD_RESERVATION_BEFORE_REMOVAL')
+        # Keep expensive historical/private inspection before the live gate.
+        self.handover('reserve-'+label)
         reserved = self.api(1,'reserve_payment',payment_b64=candidate['candidate_b64'])
         need(reserved.get('status') == 'RESERVED_NOT_PUBLISHED' and reserved.get('reserve_b64'),
              'S06_REAL_OUTSTANDING_OLD_RESERVATION')
@@ -1092,7 +1094,7 @@ def main():
             need((args.action == 'cold-preflight') == (args.root == ROOTS[0]),'S06_COLD_OR_PRIMARY_ROOT')
             if args.root == ROOTS[1]:
                 frozen = read(ROOTS[0]/'cold-preflight.json')
-                need(frozen['status'] == 'PASS' and frozen['controller_sha256'] == sha(Path(__file__))
+                need(frozen['status'] == 'PASS' and frozen['controller_sha256'] == journey.original_controller_sha256
                      and frozen['clock'] == journey.plan['clock']
                      and frozen['roles'] == journey.runtime['roles'],'S06_COLD_PREFLIGHT_FIRST')
             journey.execute_s06(cold=args.action == 'cold-preflight')

@@ -1789,7 +1789,8 @@ class S06FastControllerTests(unittest.TestCase):
         roots = (Path('/isolated/preflight-01'),Path('/isolated/run-01'))
         ns = self.load(roots[0],'main'); events = []
         ns['ROOTS'] = roots
-        ns['Journey'] = lambda **kw:types.SimpleNamespace(execute_s06=lambda **flags:events.append(flags))
+        ns['Journey'] = lambda **kw:types.SimpleNamespace(execute_s06=lambda **flags:events.append(flags),
+            original_controller_sha256='original',plan=dict(clock={}),runtime=dict(roles={}))
         class Parser:
             def add_argument(self,*a,**kw):pass
             def parse_args(self):return selected
@@ -1801,6 +1802,12 @@ class S06FastControllerTests(unittest.TestCase):
             selected.root=root; selected.action=action
             with self.assertRaisesRegex(RuntimeError,'^'+error+'$'):ns['main']()
         self.assertEqual(events,[dict(cold=True)])
+        selected.root=roots[1]; selected.action='resume'
+        frozen=dict(status='PASS',controller_sha256='original',clock={},roles={})
+        ns['read'] = lambda p:frozen
+        ns['main'](); self.assertEqual(events,[dict(cold=True),dict(cold=False)])
+        frozen['controller_sha256']='unbound-replacement'
+        with self.assertRaisesRegex(RuntimeError,'^S06_COLD_PREFLIGHT_FIRST$'):ns['main']()
 
     def test_submit_and_transfer_hooks_follow_proof_and_share_logical_gate(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1835,10 +1842,10 @@ class S06FastControllerTests(unittest.TestCase):
                 self.assertEqual((index,operation,fields),(1,'reserve_payment',dict(payment_b64=candidate['candidate_b64'])))
                 events.append('reserve'); return dict(status='RESERVED_NOT_PUBLISHED',reserve_b64='certificate')
             runner = types.SimpleNamespace(plan=dict(offered_fee_atoms=1),step=step,api=api,height=lambda:20,
-                handover=lambda label:events.append(label),snapshot=lambda label:dict(power=[1,2,3,4]))
+                handover=lambda label:events.append(label),snapshot=lambda label:events.append('snapshot') or dict(power=[1,2,3,4]))
             held = ns['prepare_held_transfer'](runner)
-            self.assertEqual(events,['prepare','reserve-held-before-removal','reserve']); self.assertEqual(held['candidate'],candidate)
-            self.assertEqual(ns['prepare_held_transfer'](runner),held); self.assertEqual(len(events),3)
+            self.assertEqual(events,['prepare','snapshot','reserve-held-before-removal','reserve']); self.assertEqual(held['candidate'],candidate)
+            self.assertEqual(ns['prepare_held_transfer'](runner),held); self.assertEqual(len(events),4)
             (root/'results/outstanding-financial-before-subset.json').unlink()
             (root/'requests/alice-full-self-exit-submit.json').write_text('{}')
             with self.assertRaisesRegex(RuntimeError,'^S06_RESERVE_BEFORE_FIRST_EXIT_SUBMIT$'):ns['prepare_held_transfer'](runner)
