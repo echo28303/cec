@@ -5,17 +5,21 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+pndr-local-network-candidate = ["cec-abci/pndr-local-network-candidate"]
+
 [dependencies]
 cec-abci = { path = "../cec-abci" }
 cec-core = { path = "../cec-core" }
 cec-nam = { path = "../cec-nam" }
+libc = { version = "=0.2.189", default-features = false }
+hex.workspace = true
+serde_json.workspace = true
 zeroize = ">=1.9.0, <=1.9.1"
 
 [dev-dependencies]
 cec-crypto = { path = "../cec-crypto" }
 cec-ledger = { path = "../cec-ledger" }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
-hex.workspace = true
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid", "ed25519", "rand"] }
-serde_json.workspace = true
 sha2.workspace = true

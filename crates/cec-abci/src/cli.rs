@@ -7,6 +7,9 @@ use cec_core::Id;
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path, sync::Arc};
 
+/// Maintained absolute native startup/replay allowance for public readers.
+pub const PUBLIC_NATIVE_WAIT: std::time::Duration = crate::native::DEFAULT_NATIVE_WAIT;
+
 pub type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Current NAM material and independently selected initialization pins. This
@@ -76,6 +79,99 @@ impl NamProfileFiles {
             return Err("NAM dependency lock differs from compiled derivation".into());
         }
         Ok(Self { artifacts, trust })
+    }
+    /// Public-material-only initialization shared by standalone readers and node
+    /// admission. A schema selects the maintained parser, never its authority:
+    /// that loader still checks the exact descriptor, permit and observer pins.
+    /// No wallet, writer, credential or network service is opened here.
+    pub fn load_application(
+        &self,
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        authorization: Option<&[u8]>,
+        deadline: std::time::Instant,
+    ) -> CliResult<ApplicationGenesis> {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(authorization) = authorization {
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
+            {
+                let _ = authorization;
+                return Err("local authorization is unavailable in this build".into());
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            {
+                let permit = cec_core::cj::parse(
+                    authorization,
+                    cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES,
+                )?;
+                let load = match permit.get("schema_version").and_then(|v| v.as_str()) {
+                    Some("cec-dpos-s06-local-network-authorization-v3") => {
+                        ApplicationGenesis::load_dpos_s06_local_with_cancel
+                    }
+                    Some("cec-nam-s12-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_nam_s12_local_with_cancel
+                    }
+                    Some("cec-nam-s10-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_nam_s10_local_with_cancel
+                    }
+                    Some("cec-dpos-s05-p11-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_dpos_p11_local_with_cancel
+                    }
+                    Some("cec-dpos-s05-p10-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_dpos_p10_local_with_cancel
+                    }
+                    Some("cec-dpos-s05-p9-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_dpos_p9_local_with_cancel
+                    }
+                    Some("cec-dpos-s05-p7-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_dpos_p7_local_with_cancel
+                    }
+                    Some("cec-dpos-s05-p6-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_dpos_p6_local_with_cancel
+                    }
+                    Some("cec-dpos-s05-p5-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_dpos_p5_local_with_cancel
+                    }
+                    Some("cec-dpos-s05-p3-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_dpos_p3_local_with_cancel
+                    }
+                    Some("cec-dpos-i5-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_dpos_i5_local_with_cancel
+                    }
+                    Some("cec-nam-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_nam_local_with_cancel
+                    }
+                    _ => return Err("unsupported local authorization".into()),
+                };
+                return Ok(load(
+                    helper,
+                    engine_genesis,
+                    expected_engine_sha256,
+                    expected_config_hash,
+                    self.artifacts(),
+                    self.trust(),
+                    authorization,
+                    cancel,
+                    deadline,
+                )?);
+            }
+        }
+        let genesis = ApplicationGenesis::load_nam_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            self.artifacts(),
+            self.trust(),
+            cancel,
+            deadline,
+        )?;
+        if genesis.ledger().staking().is_some() {
+            return Err("DPoS requires its separate local authorization".into());
+        }
+        Ok(genesis)
     }
     pub fn artifacts(&self) -> Arc<cec_nam::proof::Artifacts> {
         self.artifacts.clone()
@@ -157,38 +253,25 @@ impl NodeOptions {
             .map_err(|_| "invalid identity length")?)
     }
     pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
-        #[cfg(not(feature = "pndr-local-network-candidate"))]
-        if self.values.contains_key("--dpos-local-authorization") {
-            return Err("local DPoS authorization is unavailable in this build".into());
-        }
-        #[cfg(feature = "pndr-local-network-candidate")]
-        if let Some(path) = self.values.get("--dpos-local-authorization") {
-            let metadata = fs::symlink_metadata(path)?;
-            if !metadata.is_file() || metadata.len() > 64 * 1024 {
-                return Err("invalid bounded DPoS authorization".into());
-            }
-            return Ok(Arc::new(ApplicationGenesis::load_dpos_i5_local(
-                self.path("--native-helper")?,
-                self.path("--genesis")?,
-                self.id("--genesis-sha256")?,
-                self.id("--config-hash")?,
-                profile.artifacts(),
-                profile.trust(),
-                &fs::read(path)?,
-            )?));
-        }
-        let genesis = ApplicationGenesis::load_nam(
+        let authorization = self
+            .values
+            .get("--dpos-local-authorization")
+            .map(|path| -> CliResult<Vec<u8>> {
+                let metadata = fs::symlink_metadata(path)?;
+                if !metadata.is_file() || metadata.len() > 64 * 1024 {
+                    return Err("invalid bounded DPoS authorization".into());
+                }
+                Ok(fs::read(path)?)
+            })
+            .transpose()?;
+        Ok(Arc::new(profile.load_application(
             self.path("--native-helper")?,
             self.path("--genesis")?,
             self.id("--genesis-sha256")?,
             self.id("--config-hash")?,
-            profile.artifacts(),
-            profile.trust(),
-        )?;
-        if genesis.ledger().staking().is_some() {
-            return Err("DPoS requires its separate local authorization".into());
-        }
-        Ok(Arc::new(genesis))
+            authorization.as_deref(),
+            std::time::Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )?))
     }
 
     pub fn load_writer(&self, genesis: &ApplicationGenesis) -> CliResult<Arc<DurableWriter>> {

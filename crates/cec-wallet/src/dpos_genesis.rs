@@ -549,6 +549,8 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
         ]
         .iter()
         .any(|root| input.starts_with(root) || output.starts_with(root))
@@ -1640,7 +1642,15 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT)
+            if input.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0])
+            {
+                cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1])
+            {
+                cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT)
                 || output.starts_with(cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT)
             {
                 cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT

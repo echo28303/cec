@@ -1457,6 +1457,11 @@ class S06FreshObserverTests(unittest.TestCase):
         for version in ('v1','v2'):
             for name in ('run-01','run-02','run-03','run-04','preflight-01','preflight-06'):
                 self.assertFalse(namespace['dpos_s06_run_path'](prefix/'S06-FINISH'/version/name/'native'))
+        view = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s03')
+        for name in ('r1','r2'):
+            self.assertTrue(namespace['dpos_s06_run_path'](view/name/'native'))
+        for name in ('r3','r1-copy','r2-extra','r1/../r2'):
+            self.assertFalse(namespace['dpos_s06_run_path'](view/name/'native'))
 
     def test_normal_initializer_selects_s06_lock_and_preserves_legacy_lock(self):
         tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))

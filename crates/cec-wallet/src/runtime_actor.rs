@@ -585,6 +585,9 @@ enum LateReadKey {
 impl LateReadKey {
     fn command(command: &TypedRuntimeCommand) -> Option<Self> {
         match command {
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommand::DisclosurePreview { .. }
+            | TypedRuntimeCommand::DisclosureExport { .. } => None,
             TypedRuntimeCommand::Status => Some(Self::Status),
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommand::ContactPayment {
@@ -618,6 +621,10 @@ struct LateObservation {
 }
 impl LateObservation {
     fn capture(key: LateReadKey, response: RuntimeResponse) -> Option<Self> {
+        #[cfg(feature = "pndr-send-candidate")]
+        if response.disclosure_preview.is_some() || response.disclosure_export.is_some() {
+            return None;
+        }
         if response.status != ResponseStatus::Observed || response.error_code.is_some() {
             return None;
         }
@@ -1651,6 +1658,36 @@ mod late_read_tests {
         os::unix::fs::DirBuilderExt,
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn disclosure_reads_never_enter_late_observation_cache() {
+        let selector = crate::pndr_disclosure::DisclosureSelector::Outgoing {
+            workflow_id: [1; 16],
+            output_index: 0,
+            include_change: false,
+        };
+        assert!(
+            LateReadKey::command(&TypedRuntimeCommand::DisclosurePreview {
+                selector: selector.clone()
+            })
+            .is_none()
+        );
+        assert!(
+            LateReadKey::command(&TypedRuntimeCommand::DisclosureExport {
+                selector: selector.clone(),
+                preview_digest: [2; 32]
+            })
+            .is_none()
+        );
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.disclosure_export = Some(crate::pndr_disclosure::DisclosureExport {
+            selector,
+            preview_digest: [2; 32],
+            record: vec![3; 274],
+        });
+        assert!(LateObservation::capture(LateReadKey::Status, response).is_none());
+    }
 
     struct Model {
         calls: Arc<AtomicUsize>,

@@ -1,4 +1,4 @@
-# Selected-output disclosure — CEC-VIEW S01–S02
+# Selected-output disclosure — CEC-VIEW S01–S03
 
 `cec-disclosure` provides two distinct claims for one private note opening:
 syntactic association with a current NAM `Kind::Transfer` candidate, and an
@@ -159,11 +159,11 @@ retain NAM's zeroizing Drop. This is best-effort cleanup: compiler/allocator cop
 and caller-owned borrowed input buffers are not guaranteed erased. Explicit export
 or reading the opening accessor reveals private selected note fields.
 
-S01–S02 add no view-key generation, encrypted envelope, wallet mutation, policy
+S01–S03 add no view-key generation, encrypted envelope, monetary mutation, policy
 engine, consensus format, proof relation or public activation. S02 uses one
-concrete full-replay backend, without incremental adapters or a new history-token
-framework. S03's owner export/independent CLI and later owner-control,
-nullifier-bound spent-state and scoped audit keys require separately selected work.
+concrete full-replay backend. S03 selects inside the existing owner with its real
+VerifiedIncremental; independent verification still requires full VerifiedReplay.
+Owner-control, nullifier-bound spent-state and scoped audit keys remain later work.
 
 ## Focused checks
 
@@ -180,30 +180,133 @@ Compile-fail examples enforce private construction, immutable opening access and
 the concrete history authority. These are local cryptographic integration checks,
 not live-network liveness, DPoS qualification or public activation.
 
-The genuine test is ignored by default because it derives current artifacts and
-generates a real monetary proof. Build the separate test-only native wrapper with
-the pinned Go toolchain and matching engine module from
-`artifacts/abci-engine-lock.json`. From that engine module, with
-`CEC_VIEW_SOURCE` set to the absolute source checkout, run:
+The S02 signed non-staking fixture is historical component evidence. Do not
+launch it as a new S03 chain test. All new chain tests, including offline signed
+staking histories, must select the maintained **DposS06Local fast profile with
+`epoch_blocks = 5`** and assert the actual genesis configuration before launch.
+The S03 driver uses fresh independently bound viewing roots, current lock-bound
+proof artifacts and genuine owner/provider services; it preserves DPoS state.
+
+## S03 owner selection and publication
+
+The sole-owner actor accepts direct authenticated private reads. The client never
+opens the wallet database. Outgoing selection resolves a workflow ID to the actual
+native outbox and its retained original output; incoming selection joins the
+monetary-checked payment locator/append position to the durable imported note and
+private association. Ordinary Transfer outputs support native CEC and admitted NAM
+asset IDs with integer atomic amounts. Genesis, supply/control/conditional outputs,
+unconfirmed transfers, missing openings and contradictory associations refuse.
+Historical receipts remain eligible after spend or reservation; this read does
+not require spend eligibility or derive a witness.
+
+Use the owner's existing private socket (absolute paths below are examples):
 
 ```sh
-go test -p 2 -trimpath -mod=readonly -c -o "$CEC_VIEW_SOURCE/.local/view-s02/native-fixture.test" "$CEC_VIEW_SOURCE"/tools/engine-observer/*.go
+cec-wallet disclosure-preview --socket /private/owner/owner.sock \
+  --source outgoing --id WORKFLOW_ID_HEX --output-index 0
+cec-wallet disclosure-export --socket /private/owner/owner.sock \
+  --source outgoing --id WORKFLOW_ID_HEX --output-index 0 \
+  --preview-digest PREVIEW_DIGEST_HEX --out /private/exports/payment.cecvsp
+# The recipient selects the same actual transaction/output:
+cec-wallet disclosure-preview --socket /private/recipient/owner.sock \
+  --source incoming --id TRANSACTION_ID_HEX --output-index 0
 ```
 
-Use the maintained Go cache/toolchain settings when available; this command does
-not build or replace the production observer. Then, from the source checkout,
-select the actual pinned production observer and the separate fixture binary:
+Workflow IDs are 16 bytes (32 lowercase hex characters); transaction IDs and
+preview digests are 32 bytes (64 lowercase hex). Preview identifies the source,
+role, transaction/output, asset, atomic amount, commitment and cryptographic
+owner/network context. It announces all mandatory opening fields, including owner
+and rho, without returning raw rho or record bytes. The owner field is not an
+authenticated contact name or recipient-control proof.
+
+Pass the same selector and returned digest to export. The actor resolves and
+checks the retained data again; changed selectors, roles, openings or context
+refuse. The domain-separated digest binds canonical record bytes and owner
+context. Unrelated history advance alone does not expire an immutable selection.
+Change is selected only with `--include-change true` at its exact output index;
+it is never included automatically with another output. There is no field
+redaction: the selected file reveals asset, amount, owner and rho.
+
+The destination stays on the client. Export validates the canonical record and
+creates a new owner-UID file with mode 0600 in a validated owner-private directory,
+using complete write/sync and no-follow creation. Existing files and final
+symlinks refuse without replacement. The private direct response is excluded from
+financial response persistence and late-observation caches. Export success says
+only **selected disclosure exported**. It reserves/releases nothing, changes no
+financial intent, signs/proves/submits nothing and advances no protection state.
+Keep exported openings private and share them only intentionally.
+
+## Standalone authenticated verifier
+
+Build `cec-disclosure` with `--features pndr-local-network-candidate` for authorized
+local profiles. `cec-disclosure --help` describes the exact flags:
 
 ```sh
-CEC_VIEW_NATIVE_FIXTURE="$PWD/.local/view-s02/native-fixture.test" \
-CEC_VIEW_OBSERVER=/absolute/path/to/the/pinned/cec-engine-observer \
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 \
-cargo test --release --locked --offline -p cec-disclosure --test authenticated_receipt -- --ignored --exact genuine_receipt_and_relevant_refusals --nocapture --test-threads=1
+cec-disclosure verify --disclosure /private/exports/payment.cecvsp \
+  --profile /independently/selected/public-profile \
+  --native-helper /immutable/pinned/cec-engine-observer \
+  --genesis /public/engine-genesis.json --genesis-sha256 ENGINE_SHA256 \
+  --config-hash CONFIG_HASH --blocks /public/signed-blocks --height R \
+  --local-authorization /public/selected-local-permit.json
 ```
 
-Finalize the root lockfile before generating evidence: it is part of the compiled
-NAM artifact identity. The fixture uses fresh memory-only signing keys and a
-private `.local/view-s02/run-*` directory; it retains public signed evidence and
-bounded private diagnostics there. It constructs empty block 1, a real Transfer
-in block 2 and empty block 3, evaluating each transition with its actual native
-block hash. No long historical campaign or live service is selected.
+Select all trust inputs independently of the exporter: complete engine-genesis
+hash, configuration, initialization-trust.json, compiled NAM parameters/verifier
+and exact Cargo.lock, local permit and immutable native helper. A disclosure
+cannot select a path, profile, URL, executable or alternative candidate for the
+verifier. Exporter-supplied public material becomes evidence only after these
+checks. A public permit is authorization data, not an owner credential.
+
+The public-only shared `NamProfileFiles::load_application` dispatches to the
+maintained profile-specific genesis loader (also used by node admission), retaining
+every descriptor/permit/helper check. Verification creates no writer/database
+and needs no owner socket, wallet path, seed, recovery key or private credential.
+It uses production VerifiedReplay and unchanged `verify_receipt`; the exporting
+owner may be closed. The bounded 274-byte read rejects short/trailing/unknown
+records. Initialization/replay have a finite deadline. Failures print only bounded
+classes to stderr, exit nonzero and emit no partial success report.
+
+Success prints deterministic `cec-authenticated-receipt-report-v1` JSON with
+status AUTHENTICATED_RECEIPT, selected asset/atomic amount, transaction/output,
+commitment, actual h/index/append position, F and its state hash, R and native
+anchor, engine genesis and both contexts. Hex is lowercase; u64 values use decimal
+strings. Normal output omits raw owner/rho. The descriptive report is not a
+serialized AuthenticatedReceipt and confers no authority on another verifier.
+The precise claim and unchecked categories remain those of S02 above.
+
+## Development and slice boundary
+
+Launch Codex from `/media/echo/WD4TB1/privacy_coin/cec` so its configured AGENTS.md
+is read. Perform feature edits, checks and commits in retained
+`/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec` and sibling
+`cec-support`, both on `codex/viewing-keys`. Preserve active DPoS sessions/private
+state. Chain tests always use the maintained fast five-block epoch profile.
+Finalize dependencies and source-bound fixture/worker selection before deriving
+fresh lock-bound NAM artifacts. Publish each selected slice's scoped source and
+support feature commits and verify both full remote SHAs. S04 requires separate
+selection; S03 does not authorize promotion, activation or real funds.
+
+The selected S03 integration uses the narrow maintained driver, with independently
+reviewed role selections/plan and the current S06 guard candidate:
+
+```sh
+python3 scripts/view-s03.py preflight --root "$VIEW_ROOT"
+python3 scripts/view-s03.py prepare --root "$VIEW_ROOT" \
+  --roles "$VIEW_ROLES" --plan "$VIEW_PLAN" \
+  --engine-guard-candidate "$S06_GUARD_CANDIDATE"
+python3 scripts/view-s03.py run --root "$VIEW_ROOT"
+# All exporting owner handles have closed before this separate verifier run:
+python3 scripts/view-s03-verify.py --root "$VIEW_ROOT" \
+  --verifier /absolute/path/to/cec-disclosure
+```
+
+`VIEW_ROOT` must be the exact authorized viewing-source `.local/view-s03/r1`
+or a diagnosed corrected `r2`; prepare requires absence and never resets an
+existing attempt. The plan/role selection is frozen before initialization. The
+driver checks socket lengths including control endpoints, actual five-block
+staking configuration, genuine protected send/intake/import, exact payer/recipient
+export equality, explicit change and preserved nonempty reservation state. The
+verification driver invokes the standalone executable with only public inputs and
+a minimal environment, and checks altered records, wrong independent trust,
+missing successor and strict record lengths. Retain failed runs at their original
+identity; a passing component test or skipped driver is not this integration.

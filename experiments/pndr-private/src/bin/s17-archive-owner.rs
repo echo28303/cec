@@ -34,7 +34,7 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 16] = [
+const ROOTS: [&str; 18] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -45,6 +45,8 @@ const ROOTS: [&str; 16] = [
     NAM_S12_ROOT,
     DPOS_S06_PREFLIGHT_ROOT,
     DPOS_S06_ROOT,
+    pndr_private::s28_grant::VIEW_S03_ROOTS[0],
+    pndr_private::s28_grant::VIEW_S03_ROOTS[1],
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
@@ -278,6 +280,9 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(NAM_S12_ROOT)
                 || original_path.starts_with(DPOS_S06_PREFLIGHT_ROOT)
                 || original_path.starts_with(DPOS_S06_ROOT)
+                || pndr_private::s28_grant::VIEW_S03_ROOTS
+                    .iter()
+                    .any(|root| original_path.starts_with(root))
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
@@ -532,7 +537,10 @@ mod tests {
     use super::*;
     #[test]
     fn dpos_s06_archive_requires_exact_fresh_fixture_and_original_pair_framing() {
-        for selected in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT] {
+        for selected in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT]
+            .into_iter()
+            .chain(pndr_private::s28_grant::VIEW_S03_ROOTS)
+        {
             let root = Path::new(selected);
             let original = root.join("restored/bob/original-inputs/original");
             let backend = root.join("restored/bob/original-inputs/software-backend");
@@ -757,7 +765,10 @@ mod tests {
         let worker =
             PathBuf::from(std::env::var_os("CEC_S06_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
         let expected = std::env::var("CEC_S06_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
-        for root in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT] {
+        for root in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT]
+            .into_iter()
+            .chain(pndr_private::s28_grant::VIEW_S03_ROOTS)
+        {
             frozen_archive_namespaces(Path::new(root), &worker, &expected);
         }
     }

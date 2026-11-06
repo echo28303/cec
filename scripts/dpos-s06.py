@@ -115,7 +115,8 @@ def prepare(args):
     # Freeze all public source/role/timing selections before the identity phase.
     # The workspace/build cache is shared. Only the private fixture ancestry
     # owns this permission contract; never change unrelated ancestor modes.
-    for parent in (PARENT.parent.parent, PARENT.parent, PARENT):
+    parents = (C/'.local/view-s03',) if getattr(args,'view_s03',False) else (PARENT.parent.parent, PARENT.parent, PARENT)
+    for parent in parents:
         private_dir(parent)
     private_dir(root)
     for name in ('captures','history','requests','results','surfaces'): private_dir(root/name)
@@ -144,7 +145,7 @@ def prepare(args):
             workers={role:{**roles[role],'abi':abi} for role,abi in base.fee_worker_abis().items()})
         value['consensus_limits'].update(max_transaction_bytes=67000,max_frame_bytes=131072,max_checkpoint_bytes=1048576,max_checkpoint_transactions=64)
         value['local'].update(optional_selection=plan['optional_selection'],checkpoint_interval_ms=plan['checkpoint_interval_ms'],
-            initializer_proof_threads=8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
+            initializer_proof_threads=4 if getattr(args,"view_s03",False) else 8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
         save(root/'plan.json',value)
         capture.call('s06-initialize',[sys.executable,'-B',C/'scripts/cec-lab','init','--artifact-build',runtime_id,
             '--input',root/'plan.json','--run',root/'native','--engine-guard-candidate',args.engine_guard_candidate],

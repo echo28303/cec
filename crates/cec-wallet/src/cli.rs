@@ -102,6 +102,64 @@ fn dpos_fixture_error(code: String) -> CliError {
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+fn disclosure_selector(
+    options: &mut BTreeMap<&str, &str>,
+) -> Result<crate::pndr_disclosure::DisclosureSelector> {
+    use crate::pndr_disclosure::DisclosureSelector;
+    let source = take(options, "--source")?;
+    let id = take(options, "--id")?;
+    let index = take(options, "--output-index")?;
+    let output_index = index.parse::<u16>().map_err(|_| CliError::Command)?;
+    if output_index.to_string() != index || id != id.to_ascii_lowercase() {
+        return Err(CliError::Command);
+    }
+    let include_change = match options.remove("--include-change") {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err(CliError::Command),
+    };
+    let bytes = hex::decode(id).map_err(|_| CliError::Command)?;
+    let selector = match source {
+        "outgoing" => DisclosureSelector::Outgoing {
+            workflow_id: bytes.try_into().map_err(|_| CliError::Command)?,
+            output_index,
+            include_change,
+        },
+        "incoming" => DisclosureSelector::Incoming {
+            transaction_id: bytes.try_into().map_err(|_| CliError::Command)?,
+            output_index,
+            include_change,
+        },
+        _ => return Err(CliError::Command),
+    };
+    if !selector.valid() {
+        return Err(CliError::Command);
+    }
+    Ok(selector)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn disclosure_preview_value(preview: crate::pndr_disclosure::DisclosurePreview) -> Result<Value> {
+    // Explicit preview DTO only: it has neither rho nor encoded opening bytes.
+    let mut value = serde_json::to_value(&preview).map_err(|_| CliError::Evidence)?;
+    for (field, bytes) in [
+        ("transaction_id", preview.transaction_id),
+        ("asset_id", preview.asset_id),
+        ("commitment", preview.commitment),
+        ("owner_field", preview.owner_field),
+        ("network", preview.network),
+        ("config", preview.config),
+        ("profile", preview.profile),
+        ("genesis", preview.genesis),
+        ("preview_digest", preview.preview_digest),
+    ] {
+        value[field] = json!(hex::encode(bytes));
+    }
+    value["status"] = json!("SELECTED_DISCLOSURE_PREVIEW");
+    Ok(value)
+}
+
 pub fn run(args: &[String]) -> Result<Outcome> {
     #[cfg(feature = "pndr-local-network-candidate")]
     if args.first().is_some_and(|a| a == "dpos-genesis") {
@@ -175,6 +233,41 @@ pub fn run(args: &[String]) -> Result<Outcome> {
     let (command, rest) = args.split_first().ok_or(CliError::Command)?;
     let mut options = parse_options(rest)?;
     match command.as_str() {
+        #[cfg(feature = "pndr-send-candidate")]
+        "disclosure-preview" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let selector = disclosure_selector(&mut options)?;
+            done(&options)?;
+            let preview = crate::runtime_client::disclosure_preview(socket, selector)?;
+            Ok(success(disclosure_preview_value(preview)?))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "disclosure-export" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let selector = disclosure_selector(&mut options)?;
+            let digest = take(&mut options, "--preview-digest")?;
+            if digest.len() != 64 || digest != digest.to_ascii_lowercase() {
+                return Err(CliError::Command);
+            }
+            let digest = hex::decode(digest)
+                .map_err(|_| CliError::Command)?
+                .try_into()
+                .map_err(|_| CliError::Command)?;
+            let destination = take(&mut options, "--out")?;
+            if destination.len() > 4096 {
+                return Err(CliError::Command);
+            }
+            done(&options)?;
+            crate::runtime_client::disclosure_export(
+                socket,
+                selector,
+                digest,
+                Path::new(destination),
+            )?;
+            Ok(success(
+                json!({"status":"SELECTED_DISCLOSURE_EXPORTED","path":destination}),
+            ))
+        }
         "runtime-command" => {
             use crate::runtime_client::{OperatorResult, PrivateOutput, RuntimeClient};
             let socket = Path::new(take(&mut options, "--socket")?);
@@ -216,6 +309,10 @@ pub fn main_entry() -> ExitCode {
         println!(
             "cec-wallet runtime-command --socket ABS --state PRIVATE_DIR --request PRIVATE_JSON|--query-retained PRIVATE_JSON --out NEW_PRIVATE_JSON"
         );
+        #[cfg(feature = "pndr-send-candidate")]
+        println!(
+            "cec-wallet disclosure-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false]\ncec-wallet disclosure-export --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --preview-digest HEX --out NEW_PRIVATE_BINARY\nOutgoing IDs are 16-byte workflow IDs; incoming IDs are 32-byte transaction IDs. Change requires explicit true. Export reveals asset, amount, owner and rho; preview contains no rho. Destination parent must be owner-owned 0700; existing files/symlinks refuse."
+        );
         return ExitCode::SUCCESS;
     }
     match run(&args) {
@@ -227,5 +324,44 @@ pub fn main_entry() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod disclosure_cli_tests {
+    use super::*;
+    use crate::pndr_disclosure::DisclosureSelector;
+    #[test]
+    fn disclosure_cli_requires_exact_source_ids_and_explicit_change() {
+        fn options<'a>(source: &'a str, id: &'a str) -> BTreeMap<&'static str, &'a str> {
+            BTreeMap::from([("--source", source), ("--id", id), ("--output-index", "0")])
+        }
+        let outgoing = "ab".repeat(16);
+        let incoming = "cd".repeat(32);
+        assert!(matches!(
+            disclosure_selector(&mut options("outgoing", &outgoing)).unwrap(),
+            DisclosureSelector::Outgoing {
+                include_change: false,
+                ..
+            }
+        ));
+        let mut explicit = options("incoming", &incoming);
+        explicit.insert("--include-change", "true");
+        assert!(matches!(
+            disclosure_selector(&mut explicit).unwrap(),
+            DisclosureSelector::Incoming {
+                include_change: true,
+                ..
+            }
+        ));
+        assert!(disclosure_selector(&mut options("outgoing", &incoming)).is_err());
+        assert!(disclosure_selector(&mut options("incoming", &outgoing)).is_err());
+        assert!(disclosure_selector(&mut options("incoming", &incoming.to_uppercase())).is_err());
+        let mut invalid = options("incoming", &incoming);
+        invalid.insert("--include-change", "yes");
+        assert!(disclosure_selector(&mut invalid).is_err());
+        let mut invalid = options("incoming", &incoming);
+        invalid.insert("--output-index", "00");
+        assert!(disclosure_selector(&mut invalid).is_err());
     }
 }

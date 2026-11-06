@@ -811,6 +811,28 @@ impl Run {
             asset_hex: hex::encode(cec_nam::note::NATIVE),
             amount,
         }];
+        // S03 selects one ordinary multi-asset payment through the same real
+        // quote/outbox/protection/submission path; existing S06 requests retain
+        // their single native leg and closed schema.
+        let legs = if let Some(extra) = input.get("additional_asset_hex") {
+            need(
+                cec_core::pndr_dpos_s06_binding::VIEW_ROOTS
+                    .iter()
+                    .any(|root| self.root == Path::new(root)),
+                "VIEW_MULTI_ASSET_SCOPE",
+            )?;
+            let asset = extra.as_str().ok_or("VIEW_MULTI_ASSET_ID")?;
+            need(hash(asset)? == [1; 32], "VIEW_ADMITTED_ASSET")?;
+            let mut legs = legs;
+            legs.push(api::PaymentLeg {
+                root_hex: self.card(recipient, false)?.0,
+                asset_hex: asset.to_owned(),
+                amount,
+            });
+            legs
+        } else {
+            legs
+        };
         let phase_deadline = fees::phase_deadline()?;
         let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (deadline, ready): (_, NativeReadyHook) = if prepare_only {
@@ -1225,6 +1247,8 @@ fn native_s06_phase() {
             "create" => run.create(),
             "protect" => run.protect(),
             "contacts" => run.contacts(),
+            "view-export" => run.view_s03_export(height),
+            "view-profile" => run.view_s03_profile(),
             "command" => run.s06_command(height),
             "fee-advice-readonly" => run.s06_fee_advice_readonly(height),
             "transfer" => run.s06_transfer(height, false),

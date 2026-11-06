@@ -9,10 +9,12 @@ pub const RUN_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-01/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-01/restored/bob";
+pub const VIEW_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S03_ROOTS;
+pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
+    [RUN_ROOT, PREFLIGHT_ROOT].into_iter().chain(VIEW_ROOTS)
+}
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
-    [RUN_ROOT, PREFLIGHT_ROOT]
-        .into_iter()
-        .any(|allowed| root == std::path::Path::new(allowed))
+    fixture_roots().any(|allowed| root == std::path::Path::new(allowed))
 }
 /// The selected destination is data authenticated by the original binding;
 /// a path match never supplies FENCE or writable-owner authority.
@@ -27,8 +29,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
         .remove("restored_owner_root")
         .ok_or(Error::InvalidAuthorization)?;
 
-    [RUN_ROOT, PREFLIGHT_ROOT]
-        .into_iter()
+    fixture_roots()
         .find_map(|root| {
             if selected.as_str() != restored_owner_root(std::path::Path::new(root))?.to_str() {
                 return None;
@@ -54,6 +55,27 @@ mod tests {
             "owners":([("alice","p"),("bob","q"),("carol","r")]).into_iter().enumerate().map(|(i,(owner,role))|
                 json!({"owner":owner,"owner_key_hex":hex::encode([i as u8+1;32]),"owner_root":format!("{root}/w/{role}"),"endpoint_root":format!("{root}/{role}")})).collect::<Vec<_>>(),
             "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()})
+    }
+    #[test]
+    fn view_s03_scope_is_exact_and_cannot_cross_attempts() {
+        for root in VIEW_ROOTS {
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(verify(&binding(root)).is_ok());
+            let mut changed = binding(root);
+            changed["restored_owner_root"] = json!(format!("{RUN_ROOT}/restored/bob"));
+            assert!(verify(&changed).is_err());
+            changed = binding(root);
+            changed["owners"][1]["owner_root"] = json!(format!("{RUN_ROOT}/w/q"));
+            assert!(verify(&changed).is_err());
+            assert!(verify(&binding(&format!("{root}-other"))).is_err());
+        }
+        assert!(!is_fixture_root(
+            std::path::Path::new(VIEW_ROOTS[0])
+                .parent()
+                .unwrap()
+                .join("r3")
+                .as_path()
+        ));
     }
     #[test]
     fn exact_fresh_original_pair_and_destination_refuse_crossed_authority() {

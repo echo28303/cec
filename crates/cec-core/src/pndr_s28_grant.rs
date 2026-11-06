@@ -31,6 +31,11 @@ pub const S06_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-01",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-01",
 ];
+/// Independently authorized CEC-VIEW S03 attempts; no retained DPoS state reuse.
+pub const VIEW_S03_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s03/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s03/r2",
+];
 const NAM_S12_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04",
@@ -781,6 +786,7 @@ pub fn verify_local_endpoint_files(
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
             .iter()
+            .chain(VIEW_S03_ROOTS.iter())
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
@@ -803,6 +809,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .into_iter()
         .chain(NAM_S12_ROOTS)
         .chain(S06_ROOTS)
+        .chain(VIEW_S03_ROOTS)
     {
         for role in ["p", "q", "r"] {
             let root = std::path::Path::new(run).join(role);
@@ -981,7 +988,7 @@ mod tests {
     }
     #[test]
     fn s06_transport_routes_only_exact_fresh_original_endpoints() {
-        for selected in S06_ROOTS {
+        for selected in S06_ROOTS.into_iter().chain(VIEW_S03_ROOTS) {
             let run = std::path::Path::new(selected);
             for role in ["p", "q", "r"] {
                 assert_eq!(

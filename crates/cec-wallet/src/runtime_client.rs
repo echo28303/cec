@@ -274,6 +274,133 @@ impl PrivateOutput {
     }
 }
 
+/// A single explicit private read. It creates no retained financial request or
+/// response file and does not reopen the wallet beside its sole owner actor.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn disclosure_preview(
+    socket: &Path,
+    selector: crate::pndr_disclosure::DisclosureSelector,
+) -> Result<crate::pndr_disclosure::DisclosurePreview> {
+    let mut response =
+        runtime_ipc::call(socket, TypedRuntimeCommand::DisclosurePreview { selector })
+            .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    response
+        .disclosure_preview
+        .take()
+        .ok_or(ClientError::Context)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn direct_disclosure_status(response: &RuntimeResponse) -> Result<()> {
+    match response.status {
+        ResponseStatus::Observed if response.error_code.is_none() => Ok(()),
+        ResponseStatus::Deferred => Err(ClientError::Deferred),
+        ResponseStatus::Unknown => Err(ClientError::Io),
+        _ => Err(ClientError::RuntimeRefused),
+    }
+}
+
+/// Export exactly one selected record, publishing only after canonical decoding
+/// and synchronized exclusive creation. The daemon never receives this path.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn disclosure_export(
+    socket: &Path,
+    selector: crate::pndr_disclosure::DisclosureSelector,
+    preview_digest: [u8; 32],
+    destination: &Path,
+) -> Result<()> {
+    let mut response = runtime_ipc::call(
+        socket,
+        TypedRuntimeCommand::DisclosureExport {
+            selector,
+            preview_digest,
+        },
+    )
+    .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    let export = response
+        .disclosure_export
+        .take()
+        .ok_or(ClientError::Context)?;
+    PrivateBinaryOutput::write(destination, &export.record)
+}
+
+/// Binary counterpart of PrivateOutput. This path never uses rename/replace.
+#[cfg(feature = "pndr-send-candidate")]
+pub struct PrivateBinaryOutput;
+#[cfg(feature = "pndr-send-candidate")]
+impl PrivateBinaryOutput {
+    pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        use cec_disclosure::SelectedOutputDisclosureV1;
+        let record = SelectedOutputDisclosureV1::decode(bytes).map_err(|_| ClientError::Invalid)?;
+        if usize::from(record.output_index) >= cec_nam::note::OUTPUTS {
+            return Err(ClientError::Invalid);
+        }
+        let canonical = record.encode().map_err(|_| ClientError::Invalid)?;
+        if canonical.as_slice() != bytes {
+            return Err(ClientError::Invalid);
+        }
+        let parent = path.parent().ok_or(ClientError::PrivatePath)?;
+        let parent_identity = private_directory(parent)?;
+        let leaf = path.file_name().ok_or(ClientError::PrivatePath)?;
+        if !path.is_absolute() || parent.join(leaf).as_os_str() != path.as_os_str() {
+            return Err(ClientError::PrivatePath);
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| ClientError::PrivateFile)?;
+        let original = file.metadata().map_err(|_| ClientError::Io)?;
+        let result = (|| {
+            file.set_permissions(Permissions::from_mode(0o600))
+                .map_err(|_| ClientError::Io)?;
+            let current = file.metadata().map_err(|_| ClientError::Io)?;
+            if !current.is_file() || current.uid() != owner() || current.mode() & 0o777 != 0o600 {
+                return Err(ClientError::PrivateFile);
+            }
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| ClientError::Io)?;
+            let current_parent = private_directory(parent)?;
+            let current = fs::symlink_metadata(path).map_err(|_| ClientError::Io)?;
+            if current_parent.dev() != parent_identity.dev()
+                || current_parent.ino() != parent_identity.ino()
+                || !current.is_file()
+                || current.uid() != owner()
+                || current.mode() & 0o777 != 0o600
+                || current.dev() != original.dev()
+                || current.ino() != original.ino()
+                || current.len() != bytes.len() as u64
+            {
+                return Err(ClientError::Context);
+            }
+            sync_directory(parent)
+        })();
+        if result.is_err() {
+            // Keep the created inode open and remove only our failed creation.
+            if let (Ok(current_parent), Ok(current)) =
+                (private_directory(parent), fs::symlink_metadata(path))
+            {
+                if current_parent.dev() == parent_identity.dev()
+                    && current_parent.ino() == parent_identity.ino()
+                    && current.is_file()
+                    && current.uid() == owner()
+                    && current.dev() == original.dev()
+                    && current.ino() == original.ino()
+                {
+                    let _ = fs::remove_file(path);
+                    let _ = sync_directory(parent);
+                }
+            }
+        }
+        result
+    }
+}
+
 fn owner() -> u32 {
     unsafe { libc::geteuid() }
 }
@@ -530,6 +657,15 @@ impl RuntimeClient {
     }
 
     pub fn retain(&self, command: TypedRuntimeCommand) -> Result<RetainedCommand> {
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(
+            &command,
+            TypedRuntimeCommand::DisclosurePreview { .. }
+                | TypedRuntimeCommand::DisclosureExport { .. }
+        ) {
+            // Opening-bearing reads must never enter retained financial replies.
+            return Err(ClientError::Invalid);
+        }
         private_directory(&self.state)?;
         let request = RuntimeRequest {
             schema: runtime_ipc::SCHEMA.into(),
@@ -608,6 +744,14 @@ impl RuntimeClient {
         let raw = read_private_file(&self.request_path(local_request_id)?, RECORD_BYTES)?;
         let record: RequestRecord =
             serde_json::from_slice(&raw).map_err(|_| ClientError::Invalid)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(
+            &record.request.command,
+            TypedRuntimeCommand::DisclosurePreview { .. }
+                | TypedRuntimeCommand::DisclosureExport { .. }
+        ) {
+            return Err(ClientError::Invalid);
+        }
         let bytes = encode(&record.request)?;
         if record.schema != REQUEST_SCHEMA
             || record.local_request_id != local_request_id
@@ -1337,6 +1481,22 @@ impl RuntimeClient {
         }
     }
 
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn disclosure_preview(
+        &self,
+        selector: crate::pndr_disclosure::DisclosureSelector,
+    ) -> Result<crate::pndr_disclosure::DisclosurePreview> {
+        disclosure_preview(&self.socket, selector)
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn disclosure_export(
+        &self,
+        selector: crate::pndr_disclosure::DisclosureSelector,
+        preview_digest: [u8; 32],
+        destination: &Path,
+    ) -> Result<()> {
+        disclosure_export(&self.socket, selector, preview_digest, destination)
+    }
     pub fn pause(&self) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::Pause)
     }
@@ -1406,6 +1566,91 @@ mod tests {
         TypedRuntimeCommand::CommandStatus {
             command_id: "01".repeat(16),
         }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn selected_disclosure_binary_is_exact_private_exclusive_and_canonical() {
+        use cec_disclosure::SelectedOutputDisclosureV1;
+        use cec_nam::{
+            note::{FieldBytes, Opening},
+            operation::Context,
+        };
+        let fixture = Fixture::new();
+        let mut field = [0u8; 32];
+        field[0] = 1;
+        let record = SelectedOutputDisclosureV1 {
+            context: Context {
+                bootstrap: [1; 32],
+                genesis: [2; 32],
+                proof: [3; 32],
+                policy: [4; 32],
+            },
+            transaction: [5; 32],
+            output_index: 0,
+            opening: Opening {
+                asset: [0; 32],
+                amount: 7,
+                owner: FieldBytes::new(field).unwrap(),
+                rho: FieldBytes::new(field).unwrap(),
+            },
+        };
+        let bytes = record.encode().unwrap();
+        let destination = fixture.directory.join("selected.cecvsp");
+        PrivateBinaryOutput::write(&destination, &bytes).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), bytes.as_slice());
+        let metadata = fs::symlink_metadata(&destination).unwrap();
+        assert_eq!(metadata.uid(), owner());
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.len(), 274);
+        assert!(PrivateBinaryOutput::write(&destination, &bytes).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), bytes.as_slice());
+        let symlink = fixture.directory.join("symlink.cecvsp");
+        std::os::unix::fs::symlink(&destination, &symlink).unwrap();
+        assert!(PrivateBinaryOutput::write(&symlink, &bytes).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), bytes.as_slice());
+        for invalid in [
+            bytes[..273].to_vec(),
+            [bytes.to_vec(), vec![0]].concat(),
+            vec![0; 274],
+        ] {
+            let refused = fixture.directory.join("invalid.cecvsp");
+            assert!(PrivateBinaryOutput::write(&refused, &invalid).is_err());
+            assert!(!refused.exists());
+        }
+        let public_parent = fixture.directory.join("public");
+        fs::create_dir(&public_parent).unwrap();
+        fs::set_permissions(&public_parent, Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            PrivateBinaryOutput::write(&public_parent.join("selected.cecvsp"), &bytes).is_err()
+        );
+        let selector = crate::pndr_disclosure::DisclosureSelector::Incoming {
+            transaction_id: [5; 32],
+            output_index: 0,
+            include_change: false,
+        };
+        let client = fixture.client();
+        assert!(
+            client
+                .retain(TypedRuntimeCommand::DisclosurePreview {
+                    selector: selector.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            client
+                .retain(TypedRuntimeCommand::DisclosureExport {
+                    selector,
+                    preview_digest: [6; 32]
+                })
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_dir(fixture.directory.join("state"))
+                .unwrap()
+                .count(),
+            1
+        ); // context only
     }
 
     #[cfg(feature = "pndr-send-candidate")]

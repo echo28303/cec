@@ -539,3 +539,71 @@ integrated wallet/API/explorer/native-asset exports and selected carrier
 DNS/redirect/egress failures. New external routes, exports, schemas, capabilities
 or transport modes trigger that review earlier. S31 does not qualify future
 NAM/Tauri integrations, production anonymity or public activation.
+
+## Selected payment disclosure
+
+With `pndr-send-candidate`, the existing owner actor supports direct
+`DisclosurePreview { selector }` and
+`DisclosureExport { selector, preview_digest }` private reads. They use the
+same peer-UID, socket, strict typed-frame, queue and finite reply checks as the
+other owner-local operations. They do not use retained financial commands or
+late-observation responses. The CLI never reopens the encrypted wallet beside
+the owner, and the daemon never receives a destination path.
+
+Select exactly one original outgoing workflow output or authenticated imported
+incoming transaction output. Outgoing workflow IDs are 16 bytes; incoming
+transaction IDs are 32 bytes. Output indices are zero based. All IDs below use
+lowercase hex. `--include-change` defaults to `false`; selecting change requires
+explicit `true` and yields a `change` preview role. Recipient selection never
+implicitly exports siblings or change. Native CEC and admitted NAM assets use
+the actual 32-byte asset ID and integer atomic amount. Unsupported origins,
+missing openings or mismatched authenticated associations refuse. Historical
+export does not require the note to remain currently spendable.
+
+```sh
+cec-wallet disclosure-preview --socket /ABS/PRIVATE/owner.sock \
+  --source outgoing --id WORKFLOW_ID_HEX --output-index 0
+cec-wallet disclosure-preview --socket /ABS/PRIVATE/owner.sock \
+  --source incoming --id TRANSACTION_ID_HEX --output-index 0
+cec-wallet disclosure-export --socket /ABS/PRIVATE/owner.sock \
+  --source outgoing --id WORKFLOW_ID_HEX --output-index 0 \
+  --preview-digest PREVIEW_DIGEST_HEX --out /ABS/PRIVATE/selected.cecvsp
+```
+
+Copy `preview_digest` from the matching preview. Export resolves the retained
+record again and compares a domain-separated digest of the exact canonical
+record, source/output/change intent and owner network/configuration context.
+A changed selector, role, opening or relevant context refuses the previous
+digest. An unrelated history advance does not change the immutable selection.
+The preview identifies the transaction/output, asset, exact decimal atomic
+amount, commitment, owner field and context. It contains neither raw rho nor the
+encoded opening. Its fixed disclosure notice includes `asset`, `amount`,
+`owner` and `rho`: **the exported file reveals the complete opening**. There
+is no field-redaction option, and the digest is local selection data rather
+than a viewing credential or proof of ownership.
+
+The client decodes the complete current canonical record and exclusively
+creates exactly one 274-byte binary CECVSP01 file. The absolute destination's
+existing parent must be owned by the current UID with mode 0700. The new file
+has mode 0600; existing files and final-component symlinks refuse without
+replacement. Complete writing, file sync and directory sync must succeed before
+the CLI reports `SELECTED_DISCLOSURE_EXPORTED`. A failed partial creation is
+removed only when it still matches the client's own inode and private parent.
+The ordinary output contains status/path information, never opening bytes.
+Keep the file private and transfer it only to its intended recipient.
+
+Owner export success establishes only that the selected disclosure was
+exported. Independent authenticated verification additionally needs separately
+selected public trust/profile/genesis/helper pins and signed public history;
+see [disclosure usage](../../docs/disclosure/CONTRACT.md) for the standalone
+verifier's actual invocation and claim limits. The file alone is not a succinct
+consensus proof. Neither export nor authenticated receipt verification proves
+sender identity, owner-secret knowledge, current unspent status, balance,
+complete holdings, clean provenance, future freshness or a scoped viewing key.
+
+For CEC-VIEW development, launch Codex from the configured
+`privacy_coin/cec` root and target the retained
+`privacy_coin/cec_subagents/viewing-keys/cec` and sibling `cec-support`
+worktrees. New chain tests select the maintained fast profile with **5 blocks
+per epoch**. Publish only the selected slice's source/support feature commits;
+S04 requires separate selection.
