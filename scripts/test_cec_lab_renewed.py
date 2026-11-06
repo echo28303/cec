@@ -2146,14 +2146,14 @@ class S06RestoreContinuationTests(unittest.TestCase):
 
 class S06FreshObserverTests(unittest.TestCase):
     """Normal fresh selection; no retained run or executable is opened."""
-    def test_only_fresh_preflight05_and_run04_roots_are_admitted(self):
+    def test_only_fresh_preflight06_and_run04_roots_are_admitted(self):
         tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
         method = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                       and node.name == 'dpos_s06_run_path')
         namespace = dict(Path=Path)
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(DRIVER), 'exec'), namespace)
         base = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1')
-        for name, admitted in [('preflight-05', True), ('run-04', True),
+        for name, admitted in [('preflight-06', True), ('run-04', True), ('preflight-05', False),
                                ('preflight-04', False), ('run-03', False), ('cold-05', False),
                                ('preflight-03', False), ('run-02', False), ('run-01', False)]:
             with self.subTest(root=name):

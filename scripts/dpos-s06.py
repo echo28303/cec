@@ -17,7 +17,7 @@ from datetime import datetime
 
 C = Path(__file__).resolve().parents[1]
 PARENT = C / '.local/CEC-DPoS/S06-FINISH/v1'
-ROOTS = (PARENT/'preflight-05', PARENT/'run-04')
+ROOTS = (PARENT/'preflight-06', PARENT/'run-04')
 SELECTOR = 'nam_payments_native::dpos_s06::native_s06_phase'
 spec = importlib.util.spec_from_file_location('s06_maintained_lifecycle', C/'scripts/nam-payments.py')
 base = importlib.util.module_from_spec(spec)

@@ -20,8 +20,8 @@ const NAM_S10_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S
 const NAM_S12_PREFLIGHT_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 const NAM_S12_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
-const DPOS_S06_PREFLIGHT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-04";
-const DPOS_S06_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-03";
+const DPOS_S06_PREFLIGHT_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[1];
+const DPOS_S06_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[0];
 const DPOS_I5_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 const DPOS_P6_ROOT: &str =
@@ -566,10 +566,11 @@ mod tests {
             "preflight-01",
             "preflight-02",
             "preflight-03",
+            "preflight-04",
             "preflight-05",
             "run-01",
             "run-02",
-            "run-04",
+            "run-03",
         ] {
             let other = Path::new(DPOS_S06_ROOT)
                 .parent()
@@ -736,13 +737,30 @@ mod tests {
     #[test]
     #[ignore = "requires CEC_P11_ARCHIVE_WORKER, CEC_P11_ARCHIVE_WORKER_SHA256 and bubblewrap"]
     fn p11_frozen_binary_accepts_original_and_imported_namespaces_and_refuses_substitution() {
-        use sha2::{Digest, Sha256};
-        use std::{os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
         let worker =
             PathBuf::from(std::env::var_os("CEC_P11_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
         let expected = std::env::var("CEC_P11_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        frozen_archive_namespaces(Path::new(DPOS_P11_ROOT), &worker, &expected);
+    }
+
+    /// Real enrollment/key opening in a mount overlay; no prospective or retained
+    /// fixture, original wallet, provider or financial operation is accessed.
+    #[test]
+    #[ignore = "requires CEC_S06_ARCHIVE_WORKER, CEC_S06_ARCHIVE_WORKER_SHA256 and bubblewrap"]
+    fn s06_frozen_binary_accepts_current_namespaces_and_refuses_retired_roots() {
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_S06_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected = std::env::var("CEC_S06_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        for root in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT] {
+            frozen_archive_namespaces(Path::new(root), &worker, &expected);
+        }
+    }
+
+    fn frozen_archive_namespaces(root: &Path, worker: &Path, expected: &str) {
+        use sha2::{Digest, Sha256};
+        use std::{os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
         assert!(worker.is_absolute() && worker.canonicalize().unwrap() == worker);
-        assert!(!worker.starts_with(Path::new(DPOS_P11_ROOT).parent().unwrap().parent().unwrap()));
+        assert!(!worker.starts_with(root.parent().unwrap().parent().unwrap()));
         let metadata = fs::symlink_metadata(&worker).unwrap();
         assert!(metadata.is_file() && !metadata.file_type().is_symlink());
         assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
@@ -764,7 +782,7 @@ mod tests {
         };
         check_worker();
         let owned = std::env::temp_dir().join(format!(
-            "cec-p11-frozen-archive-{}-{}",
+            "cec-frozen-archive-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -786,22 +804,27 @@ mod tests {
             file.sync_all().unwrap();
         };
         write_private(
-            &owned.join("P11-ARCHIVE-PREFLIGHT"),
+            &owned.join("ARCHIVE-NAMESPACE-PREFLIGHT"),
             b"disposable synthetic backend only\n",
         );
-        for path in [
-            "w",
-            "w/operator",
-            "restored",
-            "restored/operator",
-            "restored/operator/original-inputs",
-        ] {
+        let namespaces = if root == Path::new(DPOS_P11_ROOT) {
+            [
+                ("original", "w/operator"),
+                ("imported", "restored/operator/original-inputs"),
+            ]
+        } else {
+            [
+                ("original", "w/p"),
+                ("imported", "restored/bob/original-inputs"),
+            ]
+        };
+        for (_, path) in namespaces {
             fs::DirBuilder::new()
                 .mode(0o700)
+                .recursive(true)
                 .create(shadow.join(path))
                 .unwrap();
         }
-        let root = Path::new(DPOS_P11_ROOT);
         let encode = |tag: &[u8], role: u8, paths: &[&Path]| {
             let mut raw = tag.to_vec();
             raw.push(role);
@@ -844,10 +867,7 @@ mod tests {
             output
         };
         let context = [1u8; 160];
-        for (name, relative) in [
-            ("original", "w/operator"),
-            ("imported", "restored/operator/original-inputs"),
-        ] {
+        for (name, relative) in namespaces {
             let source = root.join(relative).join("original");
             let backend = root.join(relative).join("software-backend");
             let host_source = shadow.join(relative).join("original");
@@ -905,7 +925,18 @@ mod tests {
             );
             assert_eq!(codec.status.code(), Some(10));
             assert_eq!(codec.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
-            for (other, suffix) in [("run-02", ""), ("run-03", ""), ("run-01", "-other")] {
+            let foreign_runs = if root == Path::new(DPOS_P11_ROOT) {
+                vec![("run-02", ""), ("run-03", ""), ("run-01", "-other")]
+            } else {
+                vec![
+                    ("run-03", ""),
+                    ("preflight-04", ""),
+                    ("preflight-05", ""),
+                    ("run-04", "-other"),
+                    ("preflight-06", "-other"),
+                ]
+            };
+            for (other, suffix) in foreign_runs {
                 let foreign = root
                     .parent()
                     .unwrap()

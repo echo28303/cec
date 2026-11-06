@@ -22,8 +22,8 @@ pub const PRIVATE_NAM_S10: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CE
 pub const PRIVATE_NAM_S12_PREFLIGHT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 pub const PRIVATE_NAM_S12: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
-pub const PRIVATE_DPOS_S06_PREFLIGHT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/preflight-04";
-pub const PRIVATE_DPOS_S06: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1/run-03";
+pub const PRIVATE_DPOS_S06_PREFLIGHT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
+pub const PRIVATE_DPOS_S06: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 pub const PRIVATE_DPOS_I5: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 pub const PRIVATE_DPOS_P6: &str =
@@ -1468,10 +1468,11 @@ mod current_local_policy_tests {
             "run-00",
             "run-01",
             "run-02",
-            "run-04",
+            "run-03",
             "preflight-01",
             "preflight-02",
             "preflight-03",
+            "preflight-04",
             "preflight-05",
         ] {
             let other = parent.join(name);

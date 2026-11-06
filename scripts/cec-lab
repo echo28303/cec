@@ -2936,7 +2936,7 @@ def nam_s12_run_path(path):
 
 def dpos_s06_run_path(path):
     base = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1")
-    return Path(path) in (base / "preflight-05/native", base / "run-04/native")
+    return Path(path) in (base / "preflight-06/native", base / "run-04/native")
 
 
 def _current_local_topology(plan):

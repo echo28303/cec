@@ -152,7 +152,7 @@ repeating H produces the same response after later commits. Later three-member
 updates omit the already removed key. Stored economic projections and historical
 checkpoint records retain their existing positive-only representation.
 
-The current exact fresh S06v2 roots are S06-FINISH/v1/preflight-05 and run-04
+The current exact fresh S06v2 roots are S06-FINISH/v1/preflight-06 and run-04
 beneath the retained DPoS source checkout. The path's v1 names the retained run
 series; the descriptor, authorization and history profile select S06v2. Earlier
 runs remain preserved and unavailable for restart, migration or rebinding. Run02

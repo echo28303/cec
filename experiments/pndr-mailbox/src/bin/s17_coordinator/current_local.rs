@@ -2824,6 +2824,63 @@ fn run_at(raw: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn s06_setup_plan_refuses_retired_and_crossed_namespaces_before_private_reads() {
+        let encode = |root: &Path, changed: Option<(usize, &Path)>| {
+            let mut raw = TAG.to_vec();
+            raw.push(1);
+            for path in [
+                root.to_path_buf(),
+                root.join("clock"),
+                PathBuf::from("/synthetic/archive-worker"),
+            ] {
+                l::blob(&mut raw, path.as_os_str().as_encoded_bytes()).unwrap();
+            }
+            raw.extend([1; 32]);
+            for (index, name) in ["p", "q", "r"].into_iter().enumerate() {
+                for leaf in [
+                    "original",
+                    "recovery-backend",
+                    "receive-key.cipher",
+                    "change-key.cipher",
+                ] {
+                    let path =
+                        if leaf == "original" && changed.is_some_and(|(owner, _)| owner == index) {
+                            changed.unwrap().1.to_path_buf()
+                        } else {
+                            root.join("w").join(name).join(leaf)
+                        };
+                    l::blob(&mut raw, path.as_os_str().as_encoded_bytes()).unwrap();
+                }
+            }
+            raw
+        };
+        for selected in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
+            let root = Path::new(selected);
+            let foreign = Path::new(if selected == l::PRIVATE_DPOS_S06 {
+                l::PRIVATE_DPOS_S06_PREFLIGHT
+            } else {
+                l::PRIVATE_DPOS_S06
+            });
+            for index in 0..3 {
+                for wrong in [
+                    root.join("w").join(["q", "r", "p"][index]).join("original"),
+                    foreign.join("w/p/original"),
+                ] {
+                    assert!(matches!(
+                        Plan::parse(&encode(root, Some((index, &wrong)))),
+                        Err(Error::Invalid)
+                    ));
+                }
+            }
+            for retired in ["preflight-04", "preflight-05", "run-03"] {
+                assert!(matches!(
+                    Plan::parse(&encode(&root.parent().unwrap().join(retired), None)),
+                    Err(Error::Invalid)
+                ));
+            }
+        }
+    }
+    #[test]
     fn dpos_s06_bob_routes_exact_original_pair_without_replacement() {
         for selected in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
             let root = Path::new(selected);
