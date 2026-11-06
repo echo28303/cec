@@ -89,6 +89,19 @@ imports retain their existing contracts. Long proofs may span epochs; an
 authenticated scheduling handoff runs before dispatch, followed by fresh write
 authorization. A lost reply retains the original candidate and locks.
 
+Archive recovery uses the publication limit from the authenticated capacity for
+owner controls, retained transactions and native ancestry. It retains and checks
+the complete journal; an older independent 64-record ceiling must not reject
+publications already admitted under that capacity.
+
+An exact S06 interruption before archive import may resume with the original
+inputs and empty history/verifier/archive work directories preserved. That shape
+is only phase data. The continuation rechecks the original kit and complete signed
+two-provider discovery, and refuses any current or historical FENCE before entering
+the ordinary import/takeover path. It uses a fresh verifier workspace and never
+erases partial state, releases uncertainty locks or renews the service horizon.
+Other partial destinations retain their existing guarded resume/refusal rules.
+
 Actual dispatch enters near the beginning of the selected next-height authority
 window, using the active signers' native heights. This is scheduling only; fresh
 post-hook authorization and live writer checks remain mandatory. Handover

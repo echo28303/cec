@@ -172,6 +172,12 @@ four-slot certificate bound remains reserved after removal. Creation, optional
 admission and reopen check actual journal bytes plus remaining credit against
 the unchanged 64 GiB ceiling. The ceiling allocates no disk space.
 
+The owner archive reader follows that already-selected publication capacity for
+control enumeration, retained journal length and ancestry depth. It does not
+impose an unrelated 64-entry recovery ceiling or truncate authenticated history.
+This reader correction changes neither the capacity identity nor T50; unknown or
+disjoint controls and incomplete signed histories remain guarded.
+
 `CEC-STORE-DPOS-P4-2` is the current guarded store format. Earlier descriptor/store
 contracts cannot select or convert into it. Earlier artifacts and histories stay
 untouched. No journal migration or compatibility fallback is introduced.
