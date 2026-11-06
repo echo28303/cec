@@ -1,0 +1,660 @@
+//! Synthetic public contexts/descriptors throughout. No native certificate,
+//! proof, chain access, private wallet state or settlement is manufactured.
+use cec_swap_core::{Error, nam_terms::*};
+use ed25519_dalek::SigningKey;
+use rand_core::{OsRng, RngCore};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const NOW: u64 = 1_700_000_000;
+
+fn key() -> SigningKey {
+    let mut seed = [0; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_bytes(&seed)
+}
+fn owner(n: u8) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    bytes[0] = n;
+    bytes
+}
+fn terms(native: &SigningKey, external: &SigningKey) -> Terms {
+    Terms {
+        format: Format::V1,
+        protocol: Protocol::WholeSha256Htlc,
+        context: NativeContext {
+            nam: NamContext {
+                bootstrap: [1; 32],
+                genesis: [2; 32],
+                proof: [3; 32],
+                policy: [4; 32],
+            },
+            network: [5; 32],
+            configuration: [6; 32],
+            suite: 1,
+            profile: [7; 32],
+            engine_genesis: [8; 32],
+        },
+        native_asset: [0; 32],
+        native_atoms: 123_456,
+        external: External::Bitcoin {
+            genesis: [9; 32],
+            script_template: [10; 32],
+        },
+        external_atoms: 100_000,
+        external_minimum: 100_000,
+        native_identity: native.verifying_key().to_bytes(),
+        external_identity: external.verifying_key().to_bytes(),
+        beneficiaries: Beneficiaries {
+            native_claim: owner(11),
+            native_refund: owner(12),
+            external_claim: ExternalDestination::BitcoinScript(vec![0, 20, 13]),
+            external_refund: ExternalDestination::BitcoinScript(vec![0, 20, 14]),
+        },
+        fees: Fees {
+            native_funding: NativeFee {
+                ceiling: 11,
+                payer: Role::NativeContributor,
+            },
+            native_claim: NativeFee {
+                ceiling: 12,
+                payer: Role::ExternalContributor,
+            },
+            native_refund: NativeFee {
+                ceiling: 13,
+                payer: Role::NativeContributor,
+            },
+            external_funding: ExternalFee {
+                ceiling: 101,
+                payer: Role::ExternalContributor,
+            },
+            external_claim: ExternalFee {
+                ceiling: 102,
+                payer: Role::NativeContributor,
+            },
+            external_refund: ExternalFee {
+                ceiling: 103,
+                payer: Role::ExternalContributor,
+            },
+            external_withdrawal: ExternalFee {
+                ceiling: 0,
+                payer: Role::NativeContributor,
+            },
+        },
+        timing: Timing {
+            quote_expiry: NOW + 100,
+            last_new_exposure: NOW + 200,
+            native_refund: NOW + 2000,
+            external_refund: NOW + 1000,
+            native_clock_lag: 10,
+            external_clock_lag: 10,
+            clock_uncertainty: 2,
+            max_observation_age: 20,
+            external_resolution: 30,
+            secret_observation: 40,
+            native_claim: 50,
+            native_recovery: 60,
+            external_claim: 70,
+            safety_margin: 80,
+        },
+        hashlock: [15; 32],
+        nonce: [16; 32],
+        execution_policy: [17; 32],
+        finality_policy: [18; 32],
+        asset_behavior_policy: [19; 32],
+    }
+}
+fn evm(t: &mut Terms, token: bool) {
+    t.external = External::Evm {
+        chain_id: 31337,
+        genesis: [20; 32],
+        asset: if token {
+            EvmAsset::Erc20 {
+                token: [21; 20],
+                code_hash: [22; 32],
+                implementation: TokenImplementation::Proxy {
+                    address: [23; 20],
+                    code_hash: [24; 32],
+                },
+            }
+        } else {
+            EvmAsset::NativeCoin {}
+        },
+        escrow: [25; 20],
+        escrow_code_hash: [26; 32],
+        template: [27; 32],
+    };
+    t.beneficiaries.external_claim = ExternalDestination::EvmAddress([28; 20]);
+    t.beneficiaries.external_refund = ExternalDestination::EvmAddress([29; 20]);
+    t.fees.external_withdrawal.ceiling = if token { 0 } else { 104 };
+}
+fn expected(t: &Terms, role: Role, key: &SigningKey) -> ExpectedTerms {
+    ExpectedTerms::new(t, role, key.verifying_key().to_bytes()).unwrap()
+}
+// Deliberately separate actors. Neither signing function receives both keys.
+fn native_offer(t: Terms, native: &SigningKey, e: &ExpectedTerms) -> SignedOffer {
+    SignedOffer::create(t, native, e, NOW).unwrap()
+}
+fn external_accept(o: SignedOffer, external: &SigningKey, e: &ExpectedTerms) -> SignedTerms {
+    o.countersign(external, e, NOW).unwrap()
+}
+fn signed(t: Terms, native: &SigningKey, external: &SigningKey) -> SignedTerms {
+    let n = expected(&t, Role::NativeContributor, native);
+    let e = expected(&t, Role::ExternalContributor, external);
+    external_accept(native_offer(t, native, &n), external, &e)
+}
+
+#[test]
+fn independent_real_signatures_cec_and_non_cec_btc_and_evm_roundtrip() {
+    let n = key();
+    let e = key();
+    for route in 0..3 {
+        let mut t = terms(&n, &e);
+        if route > 0 {
+            evm(&mut t, route == 2);
+            t.native_asset[31] = 128;
+        }
+        let principal = t.native_atoms;
+        let digest = t.digest().unwrap();
+        let n_expected = expected(&t, Role::NativeContributor, &n);
+        let e_expected = expected(&t, Role::ExternalContributor, &e);
+        assert_eq!(Terms::from_canonical(&t.canonical().unwrap()).unwrap(), t);
+        assert_eq!(
+            Terms::from_json(&serde_json::to_vec_pretty(&t).unwrap()).unwrap(),
+            t
+        );
+        let offer = native_offer(t.clone(), &n, &n_expected);
+        assert_eq!(offer.verify_expected(&e_expected, NOW), Ok(digest));
+        let offer = SignedOffer::from_json(&offer.to_json().unwrap()).unwrap();
+        let signed = external_accept(offer, &e, &e_expected);
+        assert_eq!(signed.verify_expected(&n_expected, NOW), Ok(digest));
+        assert_eq!(signed.verify_expected(&e_expected, NOW), Ok(digest));
+        assert_eq!(
+            SignedTerms::from_json(&signed.to_json().unwrap()).unwrap(),
+            signed
+        );
+        assert_eq!(signed.offer.terms.native_atoms, principal);
+        assert_eq!(signed.offer.terms.fees.native_claim.ceiling, 12);
+        // The actual historical parser refuses the new envelope after success.
+        assert!(
+            cec_swap_core::terms::SignedAgreement::from_json(&signed.to_json().unwrap()).is_err()
+        );
+    }
+}
+
+#[test]
+fn either_negotiation_author_preserves_fixed_contributor_roles() {
+    let n = key();
+    let e = key();
+    let t = terms(&n, &e);
+    let ne = expected(&t, Role::NativeContributor, &n);
+    let ee = expected(&t, Role::ExternalContributor, &e);
+    let offer = SignedOffer::create(t.clone(), &e, &ee, NOW).unwrap();
+    assert_eq!(offer.author, Role::ExternalContributor);
+    let signed = offer.countersign(&n, &ne, NOW).unwrap();
+    assert!(signed.verify().is_ok());
+    assert_eq!(
+        signed.offer.terms.fees.native_funding.payer,
+        Role::NativeContributor
+    );
+}
+
+#[test]
+fn wrong_actor_role_expected_context_and_original_offer_signature_refuse() {
+    let n = key();
+    let e = key();
+    let wrong = key();
+    let t = terms(&n, &e);
+    let ne = expected(&t, Role::NativeContributor, &n);
+    let ee = expected(&t, Role::ExternalContributor, &e);
+    assert!(SignedOffer::create(t.clone(), &wrong, &ne, NOW).is_err());
+    assert!(ExpectedTerms::new(&t, Role::NativeContributor, e.verifying_key().to_bytes()).is_err());
+    let offer = native_offer(t.clone(), &n, &ne);
+    assert!(offer.clone().countersign(&n, &ne, NOW).is_err());
+    assert!(offer.clone().countersign(&wrong, &ee, NOW).is_err());
+    let mut altered = t.clone();
+    altered.beneficiaries.native_claim = owner(31);
+    let other = expected(&altered, Role::ExternalContributor, &e);
+    assert!(offer.clone().countersign(&e, &other, NOW).is_err());
+    let mut signed = external_accept(offer, &e, &ee);
+    for sig in [vec![], vec![0; 63], vec![0; 64], vec![0; 65]] {
+        let mut bad = signed.clone();
+        bad.offer.signature = sig.clone();
+        assert!(bad.verify().is_err());
+        let mut bad = signed.clone();
+        bad.acceptance = sig;
+        assert!(bad.verify().is_err());
+    }
+    signed.offer.author = Role::ExternalContributor;
+    assert!(signed.verify().is_err());
+}
+
+#[test]
+fn every_mutable_signed_leaf_is_bound_including_high_asset_bytes() {
+    let n = key();
+    let e = key();
+    let mut t = terms(&n, &e);
+    evm(&mut t, true);
+    let valid = signed(t.clone(), &n, &e);
+    // Recursively mutate every leaf in canonical terms. Structurally valid
+    // changes MUST fail signature verification, independent of expectations.
+    fn leaves(v: &Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    path.push(k.clone());
+                    leaves(v, path, out);
+                    path.pop();
+                }
+            }
+            Value::Array(a) => {
+                // Fixed byte identities are one field. Mutate their high byte;
+                // repeating every byte would test the same binding repeatedly.
+                if let Some(v) = a.last() {
+                    path.push((a.len() - 1).to_string());
+                    leaves(v, path, out);
+                    path.pop();
+                }
+            }
+            _ => out.push(path.clone()),
+        }
+    }
+    let base = serde_json::to_value(&t).unwrap();
+    let mut paths = Vec::new();
+    leaves(&base, &mut Vec::new(), &mut paths);
+    let mut valid_mutations = 0;
+    for path in paths {
+        let pointer = format!("/{}", path.join("/"));
+        let mut changed = base.clone();
+        let value = changed.pointer_mut(&pointer).unwrap();
+        *value = match value {
+            Value::Number(n) => json!(n.as_u64().unwrap() + 1),
+            Value::String(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+                json!((s.parse::<u128>().unwrap() + 1).to_string())
+            }
+            Value::String(s) => json!(format!("{s}-unsupported")),
+            _ => panic!("unexpected leaf"),
+        };
+        if let Ok(mutated) = serde_json::from_slice::<Terms>(&serde_json::to_vec(&changed).unwrap())
+        {
+            if mutated.validate().is_ok() {
+                valid_mutations += 1;
+                let mut bad = valid.clone();
+                bad.offer.terms = mutated;
+                assert_eq!(bad.verify(), Err(Error::Signature), "{pointer}");
+            }
+        }
+    }
+    assert!(
+        valid_mutations > 40,
+        "actual bound leaves: {valid_mutations}"
+    );
+    let mut high = t.clone();
+    high.native_asset[31] = 1;
+    assert_ne!(high.digest().unwrap(), t.digest().unwrap());
+    let mut bad = valid;
+    bad.offer.terms = high;
+    assert_eq!(bad.verify(), Err(Error::Signature));
+}
+
+#[test]
+fn explicit_replay_and_token_native_distinction_refuse() {
+    let n = key();
+    let e = key();
+    let mut t = terms(&n, &e);
+    evm(&mut t, true);
+    let signed = signed(t.clone(), &n, &e);
+    let mutations: [fn(&mut Terms); 8] = [
+        |t| t.context.nam.bootstrap[31] ^= 1,
+        |t| t.context.nam.genesis[31] ^= 1,
+        |t| t.context.nam.proof[31] ^= 1,
+        |t| t.context.nam.policy[31] ^= 1,
+        |t| t.context.engine_genesis[31] ^= 1,
+        |t| {
+            t.external_atoms += 1;
+            t.external_minimum += 1;
+        },
+        |t| {
+            if let External::Evm { chain_id, .. } = &mut t.external {
+                *chain_id += 1
+            }
+        },
+        |t| {
+            if let External::Evm { asset, .. } = &mut t.external {
+                *asset = EvmAsset::NativeCoin {}
+            };
+            t.fees.external_withdrawal.ceiling = 1;
+        },
+    ];
+    for mutate in mutations {
+        let mut bad = signed.clone();
+        mutate(&mut bad.offer.terms);
+        bad.offer.terms.validate().unwrap();
+        assert_eq!(bad.verify(), Err(Error::Signature));
+    }
+    let mut json = serde_json::to_value(&t).unwrap();
+    json["fees"]["external_withdrawal"]["ceiling"] = json!("1");
+    json["external"]["asset"] = json!({"kind":"native-coin","token":vec![1;20]});
+    assert!(Terms::from_json(&serde_json::to_vec(&json).unwrap()).is_err());
+}
+
+#[test]
+fn exact_amounts_fee_relationships_and_checked_bounds() {
+    let n = key();
+    let e = key();
+    let t = terms(&n, &e);
+    let mutations: [fn(&mut Terms); 10] = [
+        |t| t.native_atoms = 0,
+        |t| t.external_atoms = 0,
+        |t| t.external_minimum -= 1,
+        |t| t.external_minimum += 1,
+        |t| t.native_atoms = u64::MAX,
+        |t| t.external_atoms = u128::MAX,
+        |t| t.fees.native_funding.ceiling = u64::MAX,
+        |t| t.fees.external_claim.ceiling = u128::MAX,
+        |t| t.fees.native_claim.payer = Role::NativeContributor,
+        |t| t.fees.external_withdrawal.ceiling = 1,
+    ];
+    for mutate in mutations {
+        let mut bad = t.clone();
+        mutate(&mut bad);
+        assert!(bad.validate().is_err());
+    }
+    // CEC ceilings are a distinct currency and never added to token principal.
+    let mut token = t.clone();
+    token.native_asset[31] = 1;
+    token.native_atoms = u64::MAX;
+    token.validate().unwrap();
+    evm(&mut token, true);
+    token.external_atoms = u128::MAX;
+    token.external_minimum = u128::MAX;
+    token.validate().unwrap();
+    assert_eq!(
+        Terms::from_json(&serde_json::to_vec(&token).unwrap()).unwrap(),
+        token
+    );
+    evm(&mut token, false);
+    assert!(token.validate().is_err());
+    let mut btc = t;
+    btc.external_atoms = 2_100_000_000_000_000;
+    btc.external_minimum = btc.external_atoms;
+    assert!(btc.validate().is_err()); // separate BTC reserve also must fit MAX_MONEY
+    btc.external_atoms -= 306;
+    btc.external_minimum = btc.external_atoms;
+    btc.validate().unwrap();
+    let mut zero = token;
+    zero.external_atoms = 1;
+    zero.external_minimum = 1;
+    zero.fees.native_funding.ceiling = 0;
+    zero.fees.native_claim.ceiling = 0;
+    zero.fees.native_refund.ceiling = 0;
+    zero.validate().unwrap();
+}
+
+#[test]
+fn economic_json_requires_canonical_decimal_strings() {
+    let n = key();
+    let e = key();
+    let t = terms(&n, &e);
+    let base = serde_json::to_value(&t).unwrap();
+    let paths = [
+        "/native_atoms",
+        "/external_atoms",
+        "/external_minimum",
+        "/fees/native_claim/ceiling",
+        "/fees/external_claim/ceiling",
+    ];
+    let malformed = [
+        json!(1),
+        json!(1.5),
+        json!(null),
+        json!(true),
+        json!(""),
+        json!("00"),
+        json!("01"),
+        json!("+1"),
+        json!("-1"),
+        json!("1.0"),
+        json!("1e2"),
+        json!(" 1"),
+        json!("1 "),
+        json!("١"),
+        json!("340282366920938463463374607431768211456"),
+    ];
+    for p in paths {
+        for value in &malformed {
+            let mut bad = base.clone();
+            *bad.pointer_mut(p).unwrap() = value.clone();
+            assert!(
+                Terms::from_json(&serde_json::to_vec(&bad).unwrap()).is_err(),
+                "{p}: {value}"
+            );
+        }
+    }
+    let mut bad = base;
+    bad["native_atoms"] = json!("18446744073709551616");
+    assert!(Terms::from_json(&serde_json::to_vec(&bad).unwrap()).is_err());
+    let bytes = serde_json::to_string(&t).unwrap();
+    let escaped = bytes.replace(
+        "\"native_atoms\":\"123456\"",
+        "\"native_atoms\":\"\\u003123456\"",
+    );
+    assert!(Terms::from_json(escaped.as_bytes()).is_err());
+}
+
+#[test]
+fn unsupported_versions_fields_standards_and_routes_refuse() {
+    let n = key();
+    let e = key();
+    let mut t = terms(&n, &e);
+    evm(&mut t, true);
+    let base = serde_json::to_value(&t).unwrap();
+    for (path, value) in [
+        ("/format", json!("CEC-SWAP-WHOLE-ORDER-v1")),
+        ("/format", json!("CEC-NAM-SWAP-TERMS-v2")),
+        ("/protocol", json!("partial-sha256-htlc")),
+        ("/external/family", json!("xmr")),
+        ("/external/family", json!("solana")),
+        ("/external/family", json!("shielded-zec")),
+        ("/external/asset/kind", json!("erc721")),
+        (
+            "/external/asset/implementation/kind",
+            json!("dynamic-plugin"),
+        ),
+    ] {
+        let mut bad = base.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(
+            Terms::from_json(&serde_json::to_vec(&bad).unwrap()).is_err(),
+            "{path}"
+        );
+    }
+    for p in [
+        "",
+        "/context",
+        "/context/nam",
+        "/fees",
+        "/fees/native_claim",
+        "/timing",
+        "/beneficiaries",
+        "/external",
+        "/external/asset",
+        "/external/asset/implementation",
+    ] {
+        let mut bad = base.clone();
+        bad.pointer_mut(p)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("unsupported".into(), json!(1));
+        assert!(
+            Terms::from_json(&serde_json::to_vec(&bad).unwrap()).is_err(),
+            "{p}"
+        );
+    }
+    let mut direct = base.clone();
+    direct["external"]["asset"]["implementation"] = json!({"kind":"direct","unexpected":1});
+    assert!(Terms::from_json(&serde_json::to_vec(&direct).unwrap()).is_err());
+    direct["external"]["asset"]["implementation"] = json!({"kind":"direct"});
+    assert!(Terms::from_json(&serde_json::to_vec(&direct).unwrap()).is_ok());
+    let s = signed(t, &n, &e);
+    let bytes = s.to_json().unwrap();
+    let mut bad: Value = serde_json::from_slice(&bytes).unwrap();
+    bad["envelope"] = json!("schema-2");
+    assert!(SignedTerms::from_json(&serde_json::to_vec(&bad).unwrap()).is_err());
+    assert!(SignedTerms::from_json(br#"{"schema":1,"terms":{}}"#).is_err());
+    let mut offer: Value = serde_json::to_value(&s.offer).unwrap();
+    offer["signature_scheme"] = json!("other");
+    assert!(SignedOffer::from_json(&serde_json::to_vec(&offer).unwrap()).is_err());
+}
+
+#[test]
+fn complete_bounded_binary_and_json_consumption_and_destinations() {
+    let n = key();
+    let e = key();
+    let mut t = terms(&n, &e);
+    let bytes = t.canonical().unwrap();
+    for end in 0..bytes.len() {
+        assert!(Terms::from_canonical(&bytes[..end]).is_err(), "{end}");
+    }
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(Terms::from_canonical(&trailing).is_err());
+    let mut wrong_domain = bytes.clone();
+    wrong_domain[0] ^= 1;
+    assert!(Terms::from_canonical(&wrong_domain).is_err());
+    let mut over = bytes;
+    over[TERMS_DOMAIN.len()..TERMS_DOMAIN.len() + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(Terms::from_canonical(&over).is_err());
+    let json = serde_json::to_vec(&t).unwrap();
+    for suffix in [b"x".as_slice(), b"{}", b"\0"] {
+        let mut bad = json.clone();
+        bad.extend(suffix);
+        assert!(Terms::from_json(&bad).is_err());
+    }
+    let duplicate = String::from_utf8(json).unwrap().replacen(
+        "\"native_atoms\":",
+        "\"native_atoms\":\"1\",\"native_atoms\":",
+        1,
+    );
+    assert!(Terms::from_json(duplicate.as_bytes()).is_err());
+    let huge = vec![b' '; MAX_ENVELOPE + 1];
+    assert_eq!(Terms::from_json(&huge), Err(Error::Limit));
+    assert_eq!(Terms::from_canonical(&huge), Err(Error::Limit));
+    assert_eq!(SignedOffer::from_json(&huge), Err(Error::Limit));
+    assert_eq!(SignedTerms::from_json(&huge), Err(Error::Limit));
+    t.beneficiaries.external_claim = ExternalDestination::BitcoinScript(vec![1; MAX_DESTINATION]);
+    t.validate().unwrap();
+    t.beneficiaries.external_claim =
+        ExternalDestination::BitcoinScript(vec![1; MAX_DESTINATION + 1]);
+    assert!(t.validate().is_err());
+    t.beneficiaries.external_claim = ExternalDestination::BitcoinScript(vec![]);
+    assert!(t.validate().is_err());
+    t.beneficiaries.external_claim = ExternalDestination::EvmAddress([1; 20]);
+    assert!(t.validate().is_err());
+    t = terms(&n, &e);
+    t.beneficiaries.native_claim = [0; 32];
+    assert!(t.validate().is_err());
+    t.beneficiaries.native_claim = [255; 32];
+    assert!(t.validate().is_err());
+    evm(&mut t, true);
+    t.beneficiaries.native_claim = owner(1);
+    t.beneficiaries.external_claim = ExternalDestination::EvmAddress([0; 20]);
+    assert!(t.validate().is_err());
+    let mut b = serde_json::to_value(terms(&n, &e)).unwrap();
+    b["beneficiaries"]["native_claim"] = json!(vec![1; 31]);
+    assert!(Terms::from_json(&serde_json::to_vec(&b).unwrap()).is_err());
+}
+
+#[test]
+fn exact_expiry_exposure_reveal_and_safety_envelope_boundaries() {
+    let n = key();
+    let e = key();
+    for bitcoin in [true, false] {
+        let mut t = terms(&n, &e);
+        if !bitcoin {
+            evm(&mut t, true);
+        }
+        let p = &t.timing;
+        assert_eq!(t.check_negotiation_time(p.quote_expiry - 1), Ok(()));
+        assert_eq!(
+            t.check_negotiation_time(p.quote_expiry),
+            Err(Error::Deadline)
+        );
+        assert_eq!(
+            t.check_negotiation_time(p.quote_expiry + 1),
+            Err(Error::Deadline)
+        );
+        let cutoff = p.reveal_before(&t.external).unwrap();
+        assert_eq!(t.check_reveal_time(cutoff - 1), Ok(()));
+        assert_eq!(t.check_reveal_time(cutoff), Err(Error::Deadline));
+        assert_eq!(t.check_reveal_time(cutoff + 1), Err(Error::Deadline));
+        let signed = signed(t.clone(), &n, &e);
+        assert!(signed.verify().is_ok());
+        assert!(
+            signed
+                .verify_expected(&expected(&t, Role::NativeContributor, &n), p.quote_expiry)
+                .is_err()
+        );
+        assert!(
+            SignedOffer::create(
+                t.clone(),
+                &n,
+                &expected(&t, Role::NativeContributor, &n),
+                p.quote_expiry
+            )
+            .is_err()
+        );
+        assert!(
+            signed
+                .offer
+                .countersign(
+                    &e,
+                    &expected(&t, Role::ExternalContributor, &e),
+                    p.quote_expiry
+                )
+                .is_err()
+        );
+        t.timing.last_new_exposure = cutoff;
+        assert!(t.validate().is_err());
+        t.timing.last_new_exposure = cutoff - 1;
+        t.validate().unwrap();
+        t.timing.quote_expiry = t.timing.last_new_exposure;
+        assert_eq!(t.check_negotiation_time(cutoff - 1), Err(Error::Deadline));
+        let p = &mut t.timing;
+        let finish = p.external_refund
+            + u64::from(bitcoin)
+            + p.external_clock_lag
+            + p.external_resolution
+            + p.secret_observation
+            + p.native_claim
+            + p.native_recovery
+            + p.safety_margin;
+        p.native_refund = finish + 2 * p.clock_uncertainty;
+        assert!(t.validate().is_err());
+        t.timing.native_refund += 1;
+        t.validate().unwrap();
+        t.timing.external_clock_lag = u64::MAX;
+        assert!(t.validate().is_err());
+        t.timing.external_clock_lag = 10;
+        t.timing.external_refund = u64::MAX;
+        assert!(t.validate().is_err());
+    }
+}
+
+#[test]
+fn frozen_synthetic_canonical_and_signature_fixture() {
+    let n = SigningKey::from_bytes(&[41; 32]);
+    let e = SigningKey::from_bytes(&[42; 32]);
+    let t = terms(&n, &e);
+    let s = signed(t.clone(), &n, &e);
+    // Frozen SHA-256 over exact full canonical frame and complete signed JSON.
+    assert_eq!(
+        hex::encode(t.digest().unwrap()),
+        "831c43e06a3a695ee58fddbf77853727391cb8948972374081bcb7e350d7cfa5"
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(s.to_json().unwrap())),
+        "3fd8d2f138acec4432c0bc31d1ca2e74281745d3bc54fd79fbfa09780e9bd881"
+    );
+}
