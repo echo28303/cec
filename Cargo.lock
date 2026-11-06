@@ -656,7 +656,16 @@ dependencies = [
 name = "cec-disclosure"
 version = "0.1.0"
 dependencies = [
+ "cec-abci",
+ "cec-core",
+ "cec-crypto",
+ "cec-ledger",
  "cec-nam",
+ "ed25519-dalek",
+ "hex",
+ "libp2p-identity",
+ "serde_json",
+ "sha2 0.10.9",
  "zeroize",
 ]
 
