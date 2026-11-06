@@ -424,7 +424,9 @@ fn catalog_until(
         .map_err(|_| Error::Denied)?;
         Ok((head, verifier))
     })?;
-    let current = e.read().grant().capacity == w::Capacity::S28LocalV1 && l::is_s28_path(endpoint);
+    let capacity = e.read().grant().capacity;
+    let current = matches!(capacity, w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1)
+        && l::is_s28_path(endpoint);
     let mut offset = 0;
     while offset < head.count() {
         l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
@@ -449,7 +451,7 @@ fn catalog_until(
                 }
                 let response = l::exchange(
                     endpoint,
-                    &c::page_batch_request(&requests)?,
+                    &c::page_batch_request(capacity, &requests)?,
                     c::PAGE_BATCH_MAX_RESPONSE,
                 )?;
                 for (body, query) in c::page_batch_bodies(&response, &queries)?
@@ -813,16 +815,21 @@ fn parse_original_scopes(raw: &[u8]) -> Result<(w::Capacity, Vec<OriginalReadSco
 }
 
 fn s12_imported_discovery(kit: &Path) -> Option<(PathBuf, bool)> {
-    [l::PRIVATE_NAM_S12_PREFLIGHT, l::PRIVATE_NAM_S12]
-        .into_iter()
-        .find_map(|selected| {
-            let run = Path::new(selected);
-            let inputs = run.join("restored/bob/original-inputs");
-            [("receive-discovery", true), ("change-discovery", false)]
-                .into_iter()
-                .find(|(name, _)| kit.as_os_str() == inputs.join(name).as_os_str())
-                .map(|(_, receive)| (run.join("q"), receive))
-        })
+    [
+        l::PRIVATE_NAM_S12_PREFLIGHT,
+        l::PRIVATE_NAM_S12,
+        l::PRIVATE_DPOS_S06_PREFLIGHT,
+        l::PRIVATE_DPOS_S06,
+    ]
+    .into_iter()
+    .find_map(|selected| {
+        let run = Path::new(selected);
+        let inputs = run.join("restored/bob/original-inputs");
+        [("receive-discovery", true), ("change-discovery", false)]
+            .into_iter()
+            .find(|(name, _)| kit.as_os_str() == inputs.join(name).as_os_str())
+            .map(|(_, receive)| (run.join("q"), receive))
+    })
 }
 
 fn authenticate_sender_original(root: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
@@ -882,7 +889,9 @@ fn authenticate_s12_imported_scopes(
     receiving: Option<&[OriginalReadScope]>,
 ) -> Result<()> {
     let run = l::current_local_root(root).ok_or(Error::Denied)?;
-    l::need(l::is_nam_s12_root(&run) && root.as_os_str() == run.join("q").as_os_str())?;
+    l::need(
+        l::is_bob_same_pair_recovery_root(&run) && root.as_os_str() == run.join("q").as_os_str(),
+    )?;
     imported_original_context(original, own, anchored, w::Capacity::DposI5LocalV1)?;
     if receive {
         authenticate_own_receive_original(root, scopes, own)
@@ -1475,6 +1484,28 @@ mod original_scope_tests {
         Ok(())
     }
 
+    #[test]
+    fn dpos_s06_imported_discovery_routes_only_exact_bob_original_inputs() {
+        for selected in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
+            let root = Path::new(selected);
+            let inputs = root.join("restored/bob/original-inputs");
+            assert_eq!(
+                s12_imported_discovery(&inputs.join("receive-discovery")),
+                Some((root.join("q"), true))
+            );
+            assert_eq!(
+                s12_imported_discovery(&inputs.join("change-discovery")),
+                Some((root.join("q"), false))
+            );
+            for name in [
+                "restored/operator/original-inputs/receive-discovery",
+                "w/q/receive-discovery",
+                "restored/bob/original-inputs/./receive-discovery",
+            ] {
+                assert!(s12_imported_discovery(&root.join(name)).is_none());
+            }
+        }
+    }
     #[test]
     fn current_original_serialization_keeps_profile_bound_wide_counts() -> Result<()> {
         let cap = w::Capacity::S28LocalV1;

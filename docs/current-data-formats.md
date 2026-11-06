@@ -75,6 +75,12 @@ The retained-history service accepts only its current v3 manifest, whose explici
 file contract selects native Comet Result or RPC files and whose records bind
 exact lengths/hashes plus mandatory committed replay metadata. That manifest
 version is distinct from the paged ledger descriptor version below.
+Its optional `native_validators` array pins complete validator-vector bytes by
+height, exact length and SHA-256. A recorded native transition requires its exact
+next-height vector; missing, duplicate or unbound vectors refuse. Serving these
+bytes grants no authority: native replay still verifies membership, powers,
+header hashes and signatures.
+
 
 ## Protected public replay sources
 
@@ -248,7 +254,7 @@ reward blocks; client financial admission and signing remain closed. Complete
 native powers map by key, while validator hashes use the pinned engine's native
 representation. See the [native authority contract](dpos-native-authority.md).
 
-The current DPoS codec is `CECSTK` v3 and includes commission, owned residuals,
+S05-P2 introduced `CECSTK` v3 with commission, owned residuals,
 materialization provenance and replay arithmetic. `DPCM` adds BondedReserve class8;
 `DPCS` adds AdoptCommission action10 using the existing 0-input/1-output proof
 shape. Compiled claim profiles change; old stores/proofs have no conversion or
@@ -261,12 +267,26 @@ store schema `CEC-STORE-DPOS-P2-2`. Journal stage tag 15 retains the complete
 authenticated native input and the original canonical validator update vector; proposal previews
 cannot produce an activatable record. Ordinary NAM stage formats remain unchanged.
 Claim statements bind the outer native root as well as the full NAM context.
-Current canonical claim metadata is `DPCM` v3 (typed Reserve assets and optional target lineage),
-statements are `DPCS` v5 (explicit target64 and full captured-Reserve withdrawal), and private claim/evidence envelopes
-remain `DPCC`/`DPCE` v1. The source-bound proof profile changes with these fields.
-Canonical staking state v8 retains immutable target selection separately from the
-effective exit and explicitly distinguishes share conversion from fixed Reserve assets. Old formats refuse with no conversion, fallback or retained-run
+Current canonical claim metadata is `DPCM` v5 (including pending entry and
+unbonded residual classes), statements are `DPCS` v7 (including funded entry,
+realization and refund), and private claim/evidence envelopes remain `DPCC`/`DPCE`
+v1. The source-bound proof profile changes with these fields. Canonical staking
+state v10 retains immutable entry/target/move results, unbonded stock and dated
+payout provenance, distinguishing share conversion from fixed owned assets. Old formats refuse with no conversion, fallback or retained-run
 restart. Count/byte caps remain unchanged; see the [target contract](dpos-delegation-exit.md#finalized-request-withdraw-above-target-s06-p6--s06-t01).
+
+S06 fast development uses descriptor `cec-network-dpos-s06-local-v3`, permit
+`cec-dpos-s06-local-network-authorization-v3`, history profile
+`dpos-s06-local-v3` and wrapper `cec-pndr-original-dpos-s06-history-source-v3`.
+The selected identity binds five-block epochs, 12,000ms target cadence and the
+bounded financial envelope. S06v1/v2 formats and retained roots refuse without
+conversion, fallback or state reset. The current claim and guarded store encodings
+above remain unchanged; capacity derives from the authenticated selected profile.
+
+Guarded journal v1 tag25 (`LearnReservation`) retains the canonical payment and
+authenticated Reserve certificate as bounded byte strings. FinancialInstall learns
+these certificates durably before ACK. Historical certificate knowledge grants no
+fresh signing eligibility and cannot reconstruct missing private signing history.
 
 Original I5 recovery kits protect HistoryTrust v2 with independent genesis,
 proof, policy and descriptor pins and the canonical original permit. Missing
@@ -298,3 +318,13 @@ current initialization is version4. Removing obsolete fields/indexes changes
 state/source identities. Dependency pruning also changes the lock-bound NAM
 and claim artifact identities. Retained S09/S10 binaries, histories, kits and
 proofs remain at their original identities and are not current-format fixtures.
+
+## Funded staking format boundary
+
+Current staking metadata/statement/state encodings are DPCM v5, DPCS v7 and
+CECSTK v10. The matched NAM monetary relation includes an explicit native staking
+principal debit separate from fees. Deposit's claim and monetary proofs bind one
+completed intent and the same private owner (a fresh blinded binding for
+delegation). Funding remains the ordinary native note path. Unsupported earlier
+claim/state bytes refuse without conversion or reset; retained runs keep their
+original source-bound roles. See the [staking contract](dpos-delegation-exit.md).

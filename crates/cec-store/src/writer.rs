@@ -4,8 +4,8 @@
 mod financial_handover;
 #[path = "publication_index.rs"]
 mod publication_index;
-use financial_handover::FinancialState;
 pub use financial_handover::{FinancialCandidateStatus, FinancialHandoverStatus};
+use financial_handover::{FinancialState, check_journal_headroom};
 use publication_index::PublicationIndex;
 
 use crate::{
@@ -746,7 +746,18 @@ fn assert_record_equivalence(records: &[Record], reference: &[Record], seq: u64,
     );
 }
 fn initialization(genesis: &Ledger, signer: u32, nonce: Id) -> Result<Vec<u8>, StoreError> {
-    let mut b = vec![4];
+    let mut b = if genesis.descriptor().swaps_enabled() {
+        let mut b = vec![5];
+        b.extend(
+            genesis
+                .descriptor()
+                .native_genesis_sha()
+                .ok_or(StoreError::Configuration)?,
+        );
+        b
+    } else {
+        vec![4]
+    };
     b.extend(signer.to_le_bytes());
     b.extend(nonce);
     b.extend(genesis.genesis_hash());
@@ -770,7 +781,7 @@ impl State {
         let initial_roster = genesis.cec_roster_at(1)?;
         let mut local = LocalState::new(genesis.context(), genesis.tree_size(), &initial_roster)?;
         if genesis.descriptor().financial_handover_enabled() {
-            local.enable_handover()?;
+            local.enable_handover_with_capacity(financial_handover::handover_capacity(&genesis))?;
         }
         let financial = FinancialState::new(&genesis)?;
         Ok(Self {
@@ -896,6 +907,7 @@ impl State {
         } else if matches!(
             event,
             Event::Reserve(_)
+                | Event::LearnReservation { .. }
                 | Event::Publish { .. }
                 | Event::Receipt(_)
                 | Event::Stage { .. }
@@ -1019,6 +1031,22 @@ impl State {
                 }
                 records.extend(counter_records(self));
                 outcome = Some(result);
+            }
+            Event::LearnReservation { payment, rc } => {
+                let p = checked
+                    .and_then(|v| v.payment.as_ref())
+                    .ok_or(StoreError::Integrity)?;
+                let cert = checked
+                    .and_then(|v| v.reserve.as_ref())
+                    .ok_or(StoreError::Integrity)?;
+                let tx = *p.tx_id();
+                // Native inclusion already owns terminal exclusion. Learning
+                // public certificate bytes cannot recreate a signing intent.
+                if !self.ledger.applied().contains_key(&tx) {
+                    self.local.learn_reserve(&facts(p), cert)?;
+                }
+                records.push(Record::new("tx", tx, payment.clone()));
+                records.push(Record::new("rc", keyed_variant(tx, rc), rc.clone()));
             }
             Event::FeeGroup(raw) => {
                 let group = cec_core::conditional::FeeGroup::decode(raw)?;
@@ -1503,6 +1531,35 @@ fn recover(store: &mut Store, guard: &mut Guard) -> Result<(), StoreError> {
     compare_database(store, &guard.batches)
 }
 impl Inner {
+    pub(super) fn retain_reservation(
+        &mut self,
+        crypto: &NativeCrypto,
+        event: Event,
+        validated: Validated,
+    ) -> Result<(), StoreError> {
+        self.state.require_handover()?;
+        if self.failed || self.state.integrity_halt || self.state.local.halted() {
+            return Err(StoreError::SigningHalted);
+        }
+        validated.check_current(&self.state.ledger, &event)?;
+        let Event::LearnReservation { payment, rc } = &event else {
+            return Err(StoreError::Integrity);
+        };
+        let p = validated.payment.as_ref().ok_or(StoreError::Integrity)?;
+        let tx = *p.tx_id();
+        if self
+            .store
+            .get("tx", &tx)?
+            .is_some_and(|old| old != *payment)
+        {
+            return Err(StoreError::Integrity);
+        }
+        if self.store.get("rc", &keyed_variant(tx, rc))?.as_deref() == Some(rc.as_slice()) {
+            return Ok(());
+        }
+        self.persist(crypto, event, Some(&validated))?;
+        Ok(())
+    }
     /// Recognize only a completed, exact publication already present in the
     /// authenticated journal and synchronous database. Callers must first plan
     /// the current transition; old signatures never override current policy.
@@ -1855,13 +1912,12 @@ impl DurableWriter {
             reference.assert_derived_indexes();
         }
 
-        if initialized.ledger.descriptor().financial_handover_enabled()
-            && guard
-                .projected_len(&records)?
-                .checked_add(initialized.financial.credit)
-                .is_none_or(|n| n > resources.max_journal_bytes)
-        {
-            return Err(StoreError::Busy);
+        if initialized.ledger.descriptor().financial_handover_enabled() {
+            check_journal_headroom(
+                guard.projected_len(&records)?,
+                initialized.financial.credit,
+                resources.max_journal_bytes,
+            )?;
         }
         // Bind the key before creating a database. Recovery may finish only this
         // exact interrupted initialization; it cannot reset an already-used key.
@@ -1940,13 +1996,12 @@ impl DurableWriter {
             publications.insert(index, batch, &event)?;
         }
 
-        if state.ledger.descriptor().financial_handover_enabled()
-            && guard
-                .len()?
-                .checked_add(state.financial.credit)
-                .is_none_or(|n| n > resources.max_journal_bytes)
-        {
-            return Err(StoreError::Busy);
+        if state.ledger.descriptor().financial_handover_enabled() {
+            check_journal_headroom(
+                guard.len()?,
+                state.financial.credit,
+                resources.max_journal_bytes,
+            )?;
         }
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -2173,7 +2228,11 @@ impl DurableWriter {
         validated.check_current(&g.state.ledger, &event)?;
         g.state.require_fast_path()?;
         let mut planned = g.state.local.clone();
-        let outcome = planned.reserve(&facts(p))?;
+        let outcome = if g.state.p8_completion(p)? {
+            planned.reserve_completion(&facts(p))?
+        } else {
+            planned.reserve(&facts(p))?
+        };
         if outcome == Outcome::AlreadyCheckpointed {
             return Ok(VoteOutcome::AlreadyCheckpointed);
         }
@@ -2200,7 +2259,11 @@ impl DurableWriter {
         let reserve = validated.reserve.as_ref().ok_or(StoreError::Integrity)?;
         let tx = *payment.tx_id();
         let mut planned = g.state.local.clone();
-        let planned_outcome = planned.publish(&facts(payment), reserve)?;
+        let planned_outcome = if g.state.p8_completion(payment)? {
+            planned.publish_completion(&facts(payment), reserve)?
+        } else {
+            planned.publish(&facts(payment), reserve)?
+        };
         if planned_outcome == Outcome::ExistingIntent
             && planned == g.state.local
             && g.completed_publication(&event, tx)?
@@ -2225,6 +2288,19 @@ impl DurableWriter {
                     .tx_id(),
             ),
         }
+    }
+    /// Retain independently authenticated public exclusion evidence. No vote,
+    /// intent, delivery or reserve/leaf counter is created by this operation.
+    pub fn learn_reservation(&self, payment: &[u8], rc: &[u8]) -> Result<(), StoreError> {
+        self.require_network_admission()?;
+        self.check_request_size(payment.len(), rc.len())?;
+        let event = Event::LearnReservation {
+            payment: payment.to_vec(),
+            rc: rc.to_vec(),
+        };
+        let validated = self.prevalidate(&event)?;
+        let mut g = self.lock()?;
+        g.retain_reservation(&self.crypto, event, validated)
     }
     pub fn learn_fee_group(&self, raw: &[u8]) -> Result<(), StoreError> {
         self.require_network_admission()?;
@@ -2817,6 +2893,45 @@ impl DurableWriter {
             entries,
             next: if votes.peek().is_some() { last } else { None },
         })
+    }
+}
+
+impl DurableWriter {
+    /// Read one authenticated transition under the same state lock. This does
+    /// not seal it: the controller distributes these exact bytes to all old slots.
+    pub fn selected_financial_transition(
+        &self,
+    ) -> Result<(cec_core::handover::Transition, bool), StoreError> {
+        let g = self.lock()?;
+        g.state.require_handover()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        let transition = g.state.financial_transition()?;
+        g.state.transition_rosters(&transition)?;
+        let pending = g.state.financial.pending_transition()?;
+        if pending != g.state.local.pending_handover_transition()
+            || pending.is_some_and(|pinned| pinned != &transition)
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok((transition, pending.is_some()))
+    }
+
+    /// Public transition metadata only; no private signing rows are exposed.
+    pub fn pending_financial_transition(
+        &self,
+    ) -> Result<Option<cec_core::handover::Transition>, StoreError> {
+        let g = self.lock()?;
+        g.state.require_handover()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        let pending = g.state.financial.pending_transition()?;
+        if pending != g.state.local.pending_handover_transition() {
+            return Err(StoreError::Integrity);
+        }
+        Ok(pending.cloned())
     }
 }
 

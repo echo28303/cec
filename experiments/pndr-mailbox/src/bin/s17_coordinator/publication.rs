@@ -12,7 +12,8 @@ pub(super) fn retained_native_writer(
 ) -> Result<Zeroizing<Vec<u8>>> {
     l::need(domain < 2)?;
     let raw = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
-    let Some(root) = l::current_local_root(&sender.work).filter(|root| l::is_nam_s12_root(root))
+    let Some(root) =
+        l::current_local_root(&sender.work).filter(|root| l::is_bob_same_pair_recovery_root(root))
     else {
         return Ok(raw);
     };
@@ -819,9 +820,14 @@ fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
             || [l::PRIVATE_DPOS_P10, l::PRIVATE_DPOS_P11]
                 .into_iter()
                 .any(|root| work.as_os_str() == Path::new(root).join("p/send").as_os_str())
-            || [l::PRIVATE_NAM_S12_PREFLIGHT, l::PRIVATE_NAM_S12]
-                .into_iter()
-                .any(|root| work.as_os_str() == Path::new(root).join("q/send").as_os_str());
+            || [
+                l::PRIVATE_NAM_S12_PREFLIGHT,
+                l::PRIVATE_NAM_S12,
+                l::PRIVATE_DPOS_S06_PREFLIGHT,
+                l::PRIVATE_DPOS_S06,
+            ]
+            .into_iter()
+            .any(|root| work.as_os_str() == Path::new(root).join("q/send").as_os_str());
     }
     capacity == w::Capacity::S28LocalV1
         && l::current_local_root(work).is_some_and(|root| {
@@ -1079,6 +1085,11 @@ mod successor_tests {
         check_original_pair_successor(l::PRIVATE_DPOS_P11);
     }
     #[test]
+    fn dpos_s06_bob_successor_requires_exact_pair_epoch_grants_and_head() {
+        check_original_pair_successor(l::PRIVATE_DPOS_S06_PREFLIGHT);
+        check_original_pair_successor(l::PRIVATE_DPOS_S06);
+    }
+    #[test]
     fn authenticated_nam_s12_bob_successor_requires_exact_pair_epoch_grants_and_head() {
         check_original_pair_successor(l::PRIVATE_NAM_S12_PREFLIGHT);
         check_original_pair_successor(l::PRIVATE_NAM_S12);
@@ -1091,7 +1102,11 @@ mod successor_tests {
             w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
                 .unwrap();
         let run = Path::new(selected_root);
-        let role = if l::is_nam_s12_root(run) { "q" } else { "p" };
+        let role = if l::is_bob_same_pair_recovery_root(run) {
+            "q"
+        } else {
+            "p"
+        };
         let work = run.join(role).join("send");
         let parent = statement.native.head;
         let writers = [

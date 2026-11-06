@@ -73,17 +73,19 @@ impl Drop for Directory {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
-struct Fixture {
-    artifacts: Arc<Artifacts>,
-    prover: Prover,
-    genesis: Genesis,
-    genesis_bytes: Vec<u8>,
-    trust: InitializationTrust,
-    descriptor: Vec<u8>,
+pub(crate) struct Fixture {
+    pub(crate) artifacts: Arc<Artifacts>,
+    pub(crate) prover: Prover,
+    pub(crate) genesis: Genesis,
+    pub(crate) genesis_bytes: Vec<u8>,
+    pub(crate) trust: InitializationTrust,
+    pub(crate) descriptor: Vec<u8>,
 }
 impl Fixture {
     fn new(writer_key: Id) -> Self {
-        let artifacts = Arc::new(Artifacts::derive().unwrap());
+        Self::new_with_artifacts(writer_key, Arc::new(Artifacts::derive().unwrap()))
+    }
+    fn new_with_artifacts(writer_key: Id, artifacts: Arc<Artifacts>) -> Self {
         let prover = Prover::new(artifacts.clone()).unwrap();
         // Explicit bounded test policy; these weights are not economic calibration.
         let policy = ResourcePolicy {
@@ -215,7 +217,7 @@ impl Fixture {
             descriptor,
         }
     }
-    fn ledger(&self, crypto: &NativeCrypto) -> Ledger {
+    pub(crate) fn ledger(&self, crypto: &NativeCrypto) -> Ledger {
         Ledger::initialize_nam(
             crypto,
             self.artifacts.clone(),
@@ -2439,7 +2441,7 @@ mod dpos_commission;
 mod dpos_multipool;
 
 #[path = "nam/financial_handover.rs"]
-mod financial_handover;
+pub(crate) mod financial_handover;
 
 #[path = "nam/dpos_prefix.rs"]
 mod dpos_prefix;
@@ -2451,3 +2453,6 @@ mod conditional;
 
 #[path = "nam/funded_supply.rs"]
 mod funded_supply;
+
+#[path = "nam/swaps.rs"]
+pub(crate) mod swaps;

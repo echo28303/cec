@@ -150,7 +150,7 @@ fn self_native_note_and_private_owner_constraints() {
     let payout = witness.payout_opening().unwrap();
     let mut substituted = payout.clone();
     substituted.owner = FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
-    let last = wrong_owner.public.len() - 10;
+    let last = wrong_owner.public.len() - 11;
     wrong_owner.public[last] = substituted.commitment().unwrap().field();
     assert!(
         MockProver::run(14, &wrong_owner, vec![wrong_owner.public.clone()])
@@ -264,7 +264,7 @@ fn merge_two_private_inputs_memberships_and_self_payout_constraints() {
     let mut wrong_beneficiary = circuit.clone();
     let mut substituted = witness.payout_opening().unwrap().clone();
     substituted.owner = FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
-    let payout_index = wrong_beneficiary.public.len() - 10;
+    let payout_index = wrong_beneficiary.public.len() - 11;
     wrong_beneficiary.public[payout_index] = substituted.commitment().unwrap().field();
     refuses(&wrong_beneficiary);
     let mut wrong_amount = circuit.clone();
@@ -444,7 +444,7 @@ fn no_output_reserve_relation_still_requires_owner_secret() {
     use super::proof::Relation;
     let witness = capture_witness();
     let circuit = Relation::<0, 0>::new(&witness).unwrap();
-    assert_eq!(circuit.public.len(), 21);
+    assert_eq!(circuit.public.len(), 24);
     assert!(
         MockProver::run(12, &circuit, vec![circuit.public.clone()])
             .unwrap()
@@ -588,7 +588,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     assert_eq!(statement.target_atoms, Some(2));
     assert_eq!(statement.inputs[0].units, statement.outputs[0].1.units);
     let bytes = statement.encode().unwrap();
-    assert_eq!(&bytes[..6], b"DPCS\x06\x00");
+    assert_eq!(&bytes[..6], b"DPCS\x07\x00");
     assert!(Statement::decode(&bytes).unwrap() == *statement);
     for end in 0..bytes.len() {
         assert!(Statement::decode(&bytes[..end]).is_err());
@@ -616,7 +616,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     reserved.target_lineage = [31; 32];
     let lineage_bytes = reserved.encode().unwrap();
     assert_eq!(lineage_bytes.len(), ordinary_size + 32);
-    assert_eq!(&lineage_bytes[..6], b"DPCM\x04\x01");
+    assert_eq!(&lineage_bytes[..6], b"DPCM\x05\x01");
     assert!(Metadata::decode(&lineage_bytes).unwrap() == reserved);
     let mut noncanonical = lineage_bytes.clone();
     noncanonical[ordinary_size..].fill(0);
@@ -644,7 +644,7 @@ fn target_public_instance_is_constrained_to_u64_and_owner_continues() {
     use super::proof::Relation;
     let witness = target_witness(u64::MAX);
     let circuit = Relation::<1, 1>::new(&witness).unwrap();
-    let target_index = circuit.public.len() - 3;
+    let target_index = circuit.public.len() - 4;
     assert_eq!(circuit.public[target_index], Fp::from(u64::MAX));
     assert!(
         MockProver::run(14, &circuit, vec![circuit.public.clone()])
@@ -792,7 +792,7 @@ fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
         assert_eq!(lock.reserved_slots(), 11);
         assert_eq!(lock.units.get(), if partial { 2 * Q } else { 6 * Q });
         let encoded = statement.encode().unwrap();
-        assert_eq!(&encoded[..6], b"DPCS\x06\x00");
+        assert_eq!(&encoded[..6], b"DPCS\x07\x00");
         assert!(Statement::decode(&encoded).unwrap() == *statement);
         for end in 0..encoded.len() {
             assert!(Statement::decode(&encoded[..end]).is_err());
@@ -826,7 +826,7 @@ fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
     let encoded = full.encode().unwrap();
     assert_eq!(encoded.len(), MAX_METADATA_BYTES);
     assert_eq!(MAX_METADATA_BYTES, 297);
-    assert_eq!(&encoded[..6], b"DPCM\x04\x03");
+    assert_eq!(&encoded[..6], b"DPCM\x05\x03");
     assert!(Metadata::decode(&encoded).unwrap() == full);
     let split = split_metadata(&full, Units::new(2 * Q).unwrap()).unwrap();
     for output in split {
@@ -866,7 +866,7 @@ fn move_relation_constrains_five_bit_actions_and_destination_limbs() {
             .verify()
             .is_ok()
     );
-    for tag in [0u64, 18, 31, 32] {
+    for tag in [0u64, 21, 31, 32] {
         let mut invalid = circuit.clone();
         invalid.public[6] = Fp::from(tag);
         assert!(
@@ -877,7 +877,7 @@ fn move_relation_constrains_five_bit_actions_and_destination_limbs() {
         );
     }
     let mut invalid = circuit;
-    let last = invalid.public.len() - 1;
+    let last = invalid.public.len() - 2;
     invalid.public[last] = Fp::from(u64::MAX) * Fp::from(u64::MAX)
         + Fp::from(u64::MAX)
         + Fp::from(u64::MAX)
@@ -919,4 +919,68 @@ fn genuine_move_owner_proof_binds_destination_units_and_scope() {
     exit.statement.move_destination = None;
     assert!(exit.statement.nullifiers == witness.statement.nullifiers);
     assert_eq!(artifacts.verify(&exit).err(), Some(Reject::Proof));
+}
+
+#[test]
+fn pending_entry_claim_binds_owned_principal_and_refuses_old_formats() {
+    let source = [42; 32];
+    let mut pending = metadata(Class::PendingEntry, 17 * Q);
+    pending.reservation = source;
+    pending.exposures = vec![Exposure::new(source, pending.units)];
+    assert_eq!(pending.reserved_slots(), 11);
+    let witness = Witness::deposit(
+        [3; 32],
+        [8; 32],
+        source,
+        Fp::from(7),
+        pending.clone(),
+        [9; 32],
+        FieldBytes::from_field(Fp::from(9)),
+    )
+    .unwrap();
+    assert_eq!(witness.statement.principal_atoms().unwrap(), 17);
+    let bytes = witness.statement.encode().unwrap();
+    assert!(Statement::decode(&bytes).unwrap() == witness.statement);
+    let mut old = bytes;
+    old[4] = 6;
+    assert!(Statement::decode(&old).is_err());
+    let mut old = pending.encode().unwrap();
+    old[4] = 4;
+    assert!(Metadata::decode(&old).is_err());
+    let circuit = super::proof::Relation::<0, 1>::new(&witness).unwrap();
+    MockProver::run(12, &circuit, vec![circuit.public.clone()])
+        .unwrap()
+        .assert_satisfied();
+    let mut wrong_owner = circuit.clone();
+    wrong_owner.witness.secret = Fp::from(8);
+    assert!(
+        MockProver::run(12, &wrong_owner, vec![wrong_owner.public.clone()])
+            .unwrap()
+            .verify()
+            .is_err()
+    );
+    let mut changed = witness.statement.clone();
+    changed.outputs[0].1.units = Units::new(16 * Q).unwrap();
+    changed.outputs[0].1.exposures[0].basis = changed.outputs[0].1.units;
+    let changed_fields = changed.fields().unwrap();
+    assert!(
+        MockProver::run(12, &circuit, vec![changed_fields])
+            .unwrap()
+            .verify()
+            .is_err()
+    );
+    pending.units = Units::new(17 * Q + 1).unwrap();
+    pending.exposures[0].basis = pending.units;
+    assert!(
+        Witness::deposit(
+            [3; 32],
+            [8; 32],
+            source,
+            Fp::from(7),
+            pending,
+            [9; 32],
+            FieldBytes::from_field(Fp::from(9))
+        )
+        .is_err()
+    );
 }

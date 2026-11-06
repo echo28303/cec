@@ -1,14 +1,13 @@
-//! Protected escrow proof component only. No operation kind or ledger authority.
-//! The caller supplies a separately approved immutable NativeIntent and trusted
-//! root/time expectations. A fixture tree is never authenticated chain state.
+//! Public native protected escrow proofs over the maintained monetary relation.
+//! Immutable verification establishes exact bytes and predicates; committed
+//! backing, time, unspentness and signing obligations belong to common admission.
 use crate::{
     Id, Reader, Reject, Result,
     circuit::{Config, Note, Payment, Spend},
     digest,
     note::{self, FieldBytes, INPUTS, OUTPUTS, Opening},
-    operation::Context,
+    operation::{Body, Candidate, Context, Kind},
     proof::{Membership, SpendWitness},
-    put_bytes,
 };
 use ff::Field;
 use halo2_proofs::{
@@ -28,8 +27,10 @@ pub(crate) const INTENT_TAG: u64 = 0x4e414d20;
 pub(crate) const ESCROW_TAG: u64 = 0x4e414d21;
 pub(crate) const CONSUME_TAG: u64 = 0x4e414d22;
 pub const K: u32 = 15;
-pub const MAX_COMPONENT: usize = 68_000;
-pub const LAYOUT:&[u8] = b"NAM/escrow-v1:depth32:in3:out7:u64:asset128x2;monetary20,intent,protected,consumption,fixed_branch;funding:principal-input0,protected-output0,principal-change1,CEC-fees-rest;resolution:protected-input0,payout-output0,CEC-fees-rest;Poseidon22/3/2;public-preimage32;Blake2b-Challenge255";
+pub const MAX_STATEMENT: usize = 1024;
+/// Shared with the canonical native protobuf Timestamp domain.
+pub const MAX_REFUND_SECONDS: u64 = 253_402_300_799;
+pub const LAYOUT: &[u8] = b"NAM/native-swap-v2:depth32:in3:out7:u64:asset128x2;monetary23,I,C,N,fixed_branch,context128x2,native128x2,refund64,condition128x2;body-intent;slot-nf-sorted-union;nonzero-output-order;private-u64-cap-difference;late-claims;Poseidon22/3/2;SHA256-public-preimage32;Blake2b-Challenge255";
 
 /// All enforced fields, plus exact opaque references compared at the S01 adapter.
 /// Asset/principal/beneficiaries/opening stay out of public component bytes. The
@@ -59,6 +60,7 @@ impl NativeIntent {
             || self.terms == [0; 32]
             || self.nonce == [0; 32]
             || self.condition == [0; 32]
+            || self.refund_after > MAX_REFUND_SECONDS
         {
             return Err(Reject::Bounds);
         }
@@ -162,7 +164,7 @@ impl Branch {
             _ => Err(Reject::Encoding),
         }
     }
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self as usize - 1
     }
 }
@@ -274,7 +276,25 @@ pub struct Artifacts {
 }
 impl Artifacts {
     pub fn derive() -> Result<Self> {
-        let nam = Arc::new(crate::proof::Artifacts::derive()?);
+        Self::with_nam(Arc::new(crate::proof::Artifacts::derive()?))
+    }
+    pub fn shared(nam: Arc<crate::proof::Artifacts>) -> Result<Arc<Self>> {
+        static SHARED: std::sync::OnceLock<std::sync::Mutex<Option<Arc<Artifacts>>>> =
+            std::sync::OnceLock::new();
+        let mut slot = SHARED
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| Reject::Artifact)?;
+        if let Some(a) = slot.as_ref() {
+            if a.nam.identity() == nam.identity() {
+                return Ok(a.clone());
+            }
+        }
+        let a = Arc::new(Self::with_nam(nam)?);
+        *slot = Some(a.clone());
+        Ok(a)
+    }
+    fn with_nam(nam: Arc<crate::proof::Artifacts>) -> Result<Self> {
         let params = Params::new(K);
         let mut keys = Vec::new();
         for b in [Branch::Funding, Branch::Claim, Branch::Refund] {
@@ -331,6 +351,8 @@ impl Artifacts {
 pub struct Statement {
     pub context: Id,
     pub profile: Id,
+    pub native_bindings: Id,
+    pub refund_after: u64,
     pub intent: FieldBytes,
     pub branch: Branch,
     pub root: FieldBytes,
@@ -342,7 +364,14 @@ pub struct Statement {
     pub preimage: Option<Id>,
 }
 impl Statement {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.refund_after > MAX_REFUND_SECONDS
+            || self.intent.is_zero()
+            || self.escrow.is_zero()
+            || self.consumption.is_zero()
+        {
+            return Err(Reject::Bounds);
+        }
         if self.nullifiers.is_empty()
             || self.nullifiers.len() > INPUTS
             || self.outputs.is_empty()
@@ -364,7 +393,7 @@ impl Statement {
             }
         }
         if self.branch == Branch::Funding {
-            if self.outputs[0] != self.escrow {
+            if self.outputs[0] != self.escrow || self.nullifiers.contains(&self.consumption) {
                 return Err(Reject::Shape);
             }
         } else if self.nullifiers[0] != self.consumption {
@@ -374,9 +403,11 @@ impl Statement {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut b = b"NAM-swap-stmt1".to_vec();
+        let mut b = b"NAM-swap-stmt2".to_vec();
         b.extend(self.context);
         b.extend(self.profile);
+        b.extend(self.native_bindings);
+        b.extend(self.refund_after.to_le_bytes());
         b.extend(self.intent.bytes());
         b.push(self.branch as u8);
         b.extend(self.root.bytes());
@@ -398,11 +429,13 @@ impl Statement {
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes);
-        if r.array::<14>()? != *b"NAM-swap-stmt1" {
+        if r.array::<14>()? != *b"NAM-swap-stmt2" {
             return Err(Reject::Encoding);
         }
         let context = r.array()?;
         let profile = r.array()?;
+        let native_bindings = r.array()?;
+        let refund_after = r.u64()?;
         let intent = FieldBytes::new(r.array()?)?;
         let branch = Branch::read(r.byte()?)?;
         let root = FieldBytes::new(r.array()?)?;
@@ -434,6 +467,8 @@ impl Statement {
         let s = Self {
             context,
             profile,
+            native_bindings,
+            refund_after,
             intent,
             branch,
             root,
@@ -449,56 +484,57 @@ impl Statement {
         }
         Ok(s)
     }
-    fn public(&self) -> Result<Vec<Fp>> {
-        let digest = digest(b"NAM/swap-statement", &[&self.encode()?]);
+    pub(crate) fn public(&self, native_intent: Id) -> Result<Vec<Fp>> {
         let mut v = vec![self.root.field(), Fp::from(self.fee)];
         v.extend((0..INPUTS).map(|i| self.nullifiers.get(i).map_or(Fp::ZERO, |x| x.field())));
         v.extend((0..OUTPUTS).map(|i| self.outputs.get(i).map_or(Fp::ZERO, |x| x.field())));
-        v.extend(note::asset_limbs(digest));
-        v.extend([Fp::ZERO; 6]);
+        v.extend(note::asset_limbs(native_intent));
+        v.extend([Fp::ZERO; 9]);
         v.extend([
             self.intent.field(),
             self.escrow.field(),
             self.consumption.field(),
             Fp::from(self.branch as u64),
         ]);
+        v.extend(note::asset_limbs(self.context));
+        v.extend(note::asset_limbs(self.native_bindings));
+        v.push(Fp::from(self.refund_after));
+        let condition = self
+            .preimage
+            .map(|p| {
+                use sha2::{Digest, Sha256};
+                <Id>::from(Sha256::digest(p))
+            })
+            .unwrap_or([0; 32]);
+        v.extend(note::asset_limbs(condition));
         Ok(v)
     }
-}
-/// Untrusted producer value. Only Verifier creates a VerifiedComponent.
-pub struct Evidence {
-    pub statement: Statement,
-    pub proof: Vec<u8>,
-}
-impl Evidence {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.proof.is_empty() || self.proof.len() > crate::operation::MAX_PROOF {
-            return Err(Reject::Proof);
-        }
-        let mut b = b"NAM-swap-proof1".to_vec();
-        put_bytes(&mut b, &self.statement.encode()?)?;
-        put_bytes(&mut b, &self.proof)?;
-        if b.len() > MAX_COMPONENT {
-            return Err(Reject::Bounds);
-        }
-        Ok(b)
+    /// Canonical projection: slot order is proof-owned; native nullifiers are
+    /// sorted unique, while nonzero outputs preserve their original order.
+    pub fn body(&self, context: Context) -> Result<Body> {
+        let mut nullifiers = self.nullifiers.clone();
+        nullifiers.sort_by_key(|n| n.bytes());
+        Ok(Body {
+            context,
+            root: self.root,
+            nullifiers,
+            outputs: self
+                .outputs
+                .iter()
+                .filter(|x| !x.is_zero())
+                .copied()
+                .collect(),
+            fee: self.fee,
+            kind: Kind::Swap {
+                statement: self.encode()?,
+            },
+        })
     }
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_COMPONENT {
-            return Err(Reject::Bounds);
+    pub(crate) fn check_body(&self, body: &Body) -> Result<()> {
+        if self.context != body.context.identity() || self.body(body.context.clone())? != *body {
+            return Err(Reject::Context);
         }
-        let mut r = Reader::new(bytes);
-        if r.array::<15>()? != *b"NAM-swap-proof1" {
-            return Err(Reject::Encoding);
-        }
-        let statement = Statement::decode(&r.bytes(1024)?)?;
-        let proof = r.bytes(crate::operation::MAX_PROOF)?;
-        r.end()?;
-        let e = Self { statement, proof };
-        if e.encode()? != bytes {
-            return Err(Reject::Encoding);
-        }
-        Ok(e)
+        Ok(())
     }
 }
 pub struct Prover {
@@ -533,7 +569,7 @@ impl Prover {
         principal_change: Option<Opening>,
         fee_change: &[Opening],
         fee: u64,
-    ) -> Result<Evidence> {
+    ) -> Result<Candidate> {
         if fee_inputs.len() > 2 || fee_change.len() > 5 {
             return Err(Reject::Shape);
         }
@@ -570,7 +606,7 @@ impl Prover {
         fee_change: &[Opening],
         fee: u64,
         preimage: Option<Id>,
-    ) -> Result<Evidence> {
+    ) -> Result<Candidate> {
         if branch == Branch::Funding || fee_inputs.len() > 2 || fee_change.len() > 6 {
             return Err(Reject::Shape);
         }
@@ -605,7 +641,7 @@ impl Prover {
         payment: Payment,
         fee: u64,
         preimage: Option<Id>,
-    ) -> Result<Evidence> {
+    ) -> Result<Candidate> {
         escrow.intent.validate()?;
         if escrow.intent.context.proof != self.artifacts.nam.identity() {
             return Err(Reject::Artifact);
@@ -622,7 +658,8 @@ impl Prover {
             preimage,
             self.artifacts.identity,
         )?;
-        let public = statement.public()?;
+        let body = statement.body(escrow.intent.context.clone())?;
+        let public = statement.public(body.intent()?)?;
         let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(Vec::new());
         create_proof(
             &self.artifacts.params,
@@ -633,10 +670,13 @@ impl Prover {
             &mut transcript,
         )
         .map_err(|_| Reject::Proof)?;
-        Ok(Evidence {
-            statement,
+        let candidate = Candidate {
+            body,
             proof: transcript.finalize(),
-        })
+            signature: None,
+        };
+        candidate.encode()?;
+        Ok(candidate)
     }
 }
 fn assemble(
@@ -675,6 +715,8 @@ fn assemble(
     let statement = Statement {
         context: escrow.intent.context.identity(),
         profile,
+        native_bindings: escrow.intent.native_bindings,
+        refund_after: escrow.intent.refund_after,
         intent: escrow.intent.commitment()?,
         branch,
         root,
@@ -685,8 +727,10 @@ fn assemble(
         outputs,
         preimage,
     };
-    let public = statement.public()?;
-    payment.intent = note::asset_limbs(digest(b"NAM/swap-statement", &[&statement.encode()?]));
+    let body = statement.body(escrow.intent.context.clone())?;
+    let native_intent = body.intent()?;
+    let public = statement.public(native_intent)?;
+    payment.intent = note::asset_limbs(native_intent);
     let circuit = ComponentCircuit {
         payment,
         escrow: CircuitWitness {
@@ -695,7 +739,7 @@ fn assemble(
             branch,
         },
     };
-    debug_assert_eq!(public.len(), 24);
+    debug_assert_eq!(public.len(), 34);
     Ok((statement, circuit))
 }
 fn assign_spend(payment: &mut Payment, i: usize, input: &SpendWitness) -> Result<()> {
@@ -707,104 +751,56 @@ fn assign_spend(payment: &mut Payment, i: usize, input: &SpendWitness) -> Result
     };
     Ok(())
 }
-/// Supplied by authenticated state in S03. Test callers must label fixture roots
-/// and synthetic native times as expectations, never certificates or finality.
-pub struct Expectations {
-    pub root: FieldBytes,
-    pub escrow: FieldBytes,
-    pub branch: Branch,
-    pub native_time: u64,
+pub(crate) fn verify_native(
+    body: &Body,
+    proof: &[u8],
+    nam: Arc<crate::proof::Artifacts>,
+) -> Result<()> {
+    let Kind::Swap { statement } = &body.kind else {
+        return Err(Reject::Shape);
+    };
+    let s = Statement::decode(statement)?;
+    s.check_body(body)?;
+    let a = Artifacts::shared(nam)?;
+    if s.profile != a.identity {
+        return Err(Reject::Artifact);
+    }
+    let public = s.public(body.intent()?)?;
+    let mut reader = Cursor::new(proof);
+    {
+        let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&mut reader);
+        verify_proof(
+            &a.params,
+            &a.vks[s.branch.index()],
+            SingleVerifier::new(&a.params),
+            &[&[&public]],
+            &mut transcript,
+        )
+        .map_err(|_| Reject::Proof)?;
+    }
+    if reader.position() as usize != proof.len() {
+        return Err(Reject::Proof);
+    }
+    Ok(())
 }
-#[derive(Clone)]
-pub struct VerifiedComponent(Arc<VerifiedInner>);
-struct VerifiedInner {
-    bytes: Arc<[u8]>,
-    statement: Statement,
-    identity: Id,
-}
-impl VerifiedComponent {
-    pub fn bytes(&self) -> &[u8] {
-        &self.0.bytes
-    }
-    pub fn statement(&self) -> &Statement {
-        &self.0.statement
-    }
-    pub fn identity(&self) -> Id {
-        self.0.identity
-    }
-}
-pub struct Verifier {
-    artifacts: Arc<Artifacts>,
-    context: Context,
-}
-impl Verifier {
-    pub fn new(context: Context, artifacts: Arc<Artifacts>) -> Result<Self> {
-        if context.proof != artifacts.nam.identity() {
-            return Err(Reject::Artifact);
-        }
-        Ok(Self { artifacts, context })
-    }
-    pub fn verify(
-        &self,
-        bytes: &[u8],
-        intent: &NativeIntent,
-        expected: &Expectations,
-    ) -> Result<VerifiedComponent> {
-        use sha2::{Digest, Sha256};
-        intent.validate()?;
-        let evidence = Evidence::decode(bytes)?;
-        let s = &evidence.statement;
-        if intent.context != self.context
-            || s.context != self.context.identity()
-            || s.profile != self.artifacts.identity
-            || s.intent != intent.commitment()?
-            || s.root != expected.root
-            || s.escrow != expected.escrow
-            || s.branch != expected.branch
-        {
-            return Err(Reject::Context);
-        }
-        if s.fee > intent.fee_cap(s.branch) {
-            return Err(Reject::Bounds);
-        }
-        match s.branch {
-            Branch::Funding => {}
-            Branch::Claim => {
-                if expected.native_time >= intent.refund_after
-                    || <[u8; 32]>::from(Sha256::digest(s.preimage.ok_or(Reject::Encoding)?))
-                        != intent.condition
-                {
-                    return Err(Reject::Authorization);
-                }
-            }
-            Branch::Refund => {
-                if expected.native_time < intent.refund_after {
-                    return Err(Reject::Authorization);
-                }
-            }
-        }
-        let public = s.public()?;
-        let mut reader = Cursor::new(&evidence.proof);
-        {
-            let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&mut reader);
-            verify_proof(
-                &self.artifacts.params,
-                &self.artifacts.vks[s.branch.index()],
-                SingleVerifier::new(&self.artifacts.params),
-                &[&[&public]],
-                &mut transcript,
-            )
-            .map_err(|_| Reject::Proof)?;
-        }
-        if reader.position() as usize != evidence.proof.len() {
-            return Err(Reject::Proof);
-        }
-        Ok(VerifiedComponent(Arc::new(VerifiedInner {
-            identity: digest(b"NAM/swap-component", &[bytes]),
-            bytes: Arc::from(bytes),
-            statement: evidence.statement,
-        })))
-    }
+/// Single binding grammar shared by trade approval and native descriptor checks.
+pub fn native_bindings(
+    network: Id,
+    configuration: Id,
+    suite: u32,
+    profile: Id,
+    engine_genesis: Id,
+) -> Id {
+    digest(
+        b"CEC-SWAPS/native-bindings/v1",
+        &[
+            &network,
+            &configuration,
+            &suite.to_le_bytes(),
+            &profile,
+            &engine_genesis,
+        ],
+    )
 }
 #[cfg(test)]
 #[path = "swap_tests.rs"]

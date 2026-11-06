@@ -872,9 +872,7 @@ impl Store {
         Ok(())
     }
     pub(crate) fn publication_writer_authority(&self, cap: &Capability12) -> Result<()> {
-        if self.publication_capacity()? == Capacity::DposI5LocalV1 {
-            return Err(Error::Denied);
-        }
+        self.publication_capacity()?;
         // Use the same current authorization as new publication mutations;
         // historical signed credentials must not take the DATA retry path.
         self.publication_auth(cap, &[j::WRITER])?;
@@ -2753,7 +2751,6 @@ impl Header {
         if raw.len() != HEADER
             || &raw[..9] != b"PNDRPUBQ\x01"
             || !(PREPARE..=CURRENT_WRITER_AUTHORITY).contains(&raw[9])
-            || (raw[9] == CURRENT_WRITER_AUTHORITY && capacity == Capacity::DposI5LocalV1)
         {
             return Err(Error::Invalid);
         }
@@ -2784,8 +2781,7 @@ pub fn request_for_capacity(
     capacity: Capacity,
 ) -> Result<Zeroizing<Vec<u8>>> {
     if !(PREPARE..=CURRENT_WRITER_AUTHORITY).contains(&op)
-        || (op == CURRENT_WRITER_AUTHORITY
-            && (!body.is_empty() || capacity == Capacity::DposI5LocalV1))
+        || (op == CURRENT_WRITER_AUTHORITY && !body.is_empty())
         || body.len() > capacity.max_body()
         || HEADER
             .checked_add(body.len())

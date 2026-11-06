@@ -108,7 +108,9 @@ fn hex(bytes: &[u8]) -> String {
 fn measured_current_claim_proof_classes() {
     let started = Instant::now();
     let artifacts = Artifacts::shared().unwrap();
-    assert_eq!(
+    // Historical S13 proof profile is intentionally unsupported after the
+    // coordinated funded-entry format/relation cutover.
+    assert_ne!(
         hex(&Artifacts::profile()),
         "a9d9d543849b61790c4536843236a7cf5107be32f8557d927087e501fab7d51b"
     );

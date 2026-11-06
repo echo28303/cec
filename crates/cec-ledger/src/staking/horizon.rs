@@ -15,6 +15,24 @@ struct Work {
 }
 impl State {
     fn completion_work(&self, metadata: &Metadata) -> Result<Work> {
+        if metadata.class == Class::PendingEntry {
+            return Ok(Work {
+                steps: 6,
+                active: 1,
+                carries: 2,
+                destination_carry: None,
+                unrequested: 0,
+            });
+        }
+        if metadata.class == Class::EntryResidual {
+            return Ok(Work {
+                steps: 1,
+                active: 0,
+                carries: 1,
+                destination_carry: None,
+                unrequested: 0,
+            });
+        }
         if metadata.class == Class::MoveReserved {
             let request = self
                 .requests
@@ -53,7 +71,12 @@ impl State {
             Class::Resolved => (1, 0, 1),
             Class::Mature => (0, 0, 1),
             Class::Active
-                if metadata.target_lineage != [0; 32] || metadata.move_lineage != [0; 32] =>
+                if metadata.target_lineage != [0; 32]
+                    || metadata.move_lineage != [0; 32]
+                    || metadata
+                        .exposures
+                        .first()
+                        .is_some_and(|e| self.entry_by_identity(e.history).is_ok()) =>
             {
                 (4, 1, 1)
             }
@@ -195,8 +218,8 @@ impl State {
                 self.config
                     .initial_height
                     .checked_add(
-                        (offset / EPOCH + 1)
-                            .checked_mul(EPOCH)
+                        (offset / self.config.epoch_blocks() + 1)
+                            .checked_mul(self.config.epoch_blocks())
                             .ok_or(Reject::Bounds)?,
                     )
                     .and_then(|h| h.checked_add(1))
@@ -224,7 +247,7 @@ impl State {
         required = required
             .checked_add(
                 (self.completion_active as usize)
-                    .checked_mul((EPOCH + 3) as usize)
+                    .checked_mul((self.config.epoch_blocks() + 3) as usize)
                     .ok_or(Reject::Bounds)?,
             )
             .ok_or(Reject::Bounds)?;
@@ -251,12 +274,28 @@ impl State {
                 })
                 .ok_or(Reject::Bounds)?;
         }
+        for r in self.entries.values().filter(|r| r.result.is_none()) {
+            let effective = r.effective_height.unwrap_or(
+                self.config.initial_height
+                    + ((r.accepted_height - self.config.initial_height)
+                        / self.config.epoch_blocks()
+                        + 1)
+                        * self.config.epoch_blocks()
+                    + 1,
+            );
+            required = required
+                .checked_add(
+                    usize::try_from(effective.saturating_sub(self.height))
+                        .map_err(|_| Reject::Bounds)?,
+                )
+                .ok_or(Reject::Bounds)?;
+        }
         Ok(required)
     }
     /// Read-only proposal resource preview; this creates no finalized block,
     /// timestamp, result, authority update or serializable state.
     pub fn check_completion_horizon_at(&self, height: u64, extra: usize) -> Result<()> {
-        if !self.config.reserve_withdrawal() {
+        if !self.config.reserve_withdrawal() || self.config.native_financial() {
             return Ok(());
         }
         if height < self.height || height > self.height.checked_add(1).ok_or(Reject::Bounds)? {
@@ -275,7 +314,7 @@ impl State {
         nanos: u32,
         extra: usize,
     ) -> Result<()> {
-        if !self.config.reserve_withdrawal() {
+        if !self.config.reserve_withdrawal() || self.config.native_financial() {
             return Ok(());
         }
         if height < self.height
@@ -293,7 +332,7 @@ impl State {
     }
     /// Extra already-retained block obligations can share this same allowance.
     pub fn check_completion_horizon(&self, extra: usize) -> Result<()> {
-        if !self.config.reserve_withdrawal() {
+        if !self.config.reserve_withdrawal() || self.config.native_financial() {
             return Ok(());
         }
         let terminal = self
@@ -349,6 +388,13 @@ impl State {
         let mut projected = self.clone();
         if projected.in_progress.is_none() && statement.action != Action::AdoptCommission {
             projected.height = projected.height.checked_add(1).ok_or(Reject::Bounds)?;
+        }
+        if statement.action == Action::Deposit {
+            projected.accept_entry(
+                statement.entitlement,
+                [1; 32],
+                statement.outputs[0].1.clone(),
+            )?;
         }
         if matches!(
             statement.action,

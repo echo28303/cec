@@ -345,7 +345,11 @@ class Capture:
 
     def call(self, label, argv, env=None, timeout=300, native_ready=None, native_ready_deadline_ns=None, completed_without_ready=False):
         parent = child = None
-        parent_seconds = 7200 if ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS) else 1800
+        launch_env = dict(os.environ if env is None else env)
+        s06 = 'CEC_DPOS_S06_ROOT' in launch_env
+        if s06:
+            need(launch_env['CEC_DPOS_S06_ROOT'] == str(ROOT), 'NATIVE_READY_ROOT_MISMATCH')
+        parent_seconds = 7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS) else 1800
         if native_ready and native_ready_deadline_ns is None and ROOT != RECOVERY_ROOT:
             native_ready_deadline_ns = self.retained_native_ready_parent(label)
         if ROOT in (RECOVERY_ROOT, *FEE_ROOTS) and hasattr(self, 'deadline_ns'):
@@ -360,7 +364,13 @@ class Capture:
         else:
             deadline_ns = time.monotonic_ns()+min(timeout, parent_seconds)*1_000_000_000 if native_ready else None
         deadline = deadline_ns/1_000_000_000 if deadline_ns is not None else None
-        launch_env = dict(os.environ if env is None else env)
+        nonce = None
+        if native_ready and s06:
+            value = launch_env.get('CEC_NAM_NATIVE_READY_NONCE', '')
+            need(re.fullmatch('[0-9a-f]{64}', value) is not None, 'NATIVE_READY_NONCE')
+            nonce = bytes.fromhex(value)
+        else:
+            launch_env.pop('CEC_NAM_NATIVE_READY_NONCE', None)
         for name in ['CEC_NAM_NATIVE_READY_FD', 'CEC_NAM_NATIVE_READY_DEADLINE_NS',
                      'CEC_NAM_NATIVE_READY_CONTROLLER_PID', 'CEC_NAM_NATIVE_READY_LAUNCHER']:
             launch_env.pop(name, None)
@@ -370,7 +380,7 @@ class Capture:
             launch_env['CEC_NAM_NATIVE_READY_FD'] = str(child.fileno())
             launch_env['CEC_NAM_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
             launch_env['CEC_NAM_NATIVE_READY_CONTROLLER_PID'] = str(os.getpid())
-            s09_bwrap = (ROOT == RECOVERY_ROOT or ROOT in S12_ROOTS) and str(argv[0]) == '/usr/bin/bwrap'
+            s09_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in S12_ROOTS) and str(argv[0]) == '/usr/bin/bwrap'
             if s09_bwrap:
                 launch_env['CEC_NAM_NATIVE_READY_LAUNCHER'] = 'bwrap'
         try:
@@ -394,43 +404,87 @@ class Capture:
                         parent.sendall(b'S09BWRP1'+process.pid.to_bytes(4, 'big'))
                     except (BrokenPipeError, ConnectionResetError):
                         raise RuntimeError('NATIVE_READY_HANDOFF_REFUSED') from None
-                while True:
-                    if process.poll() is not None:
-                        need(completed_without_ready and process.returncode == 0, 'NATIVE_READY_OWNER_TERMINATED')
-                        ready_terminal = True
-                        break
-                    remaining = deadline-time.monotonic()
-                    need(remaining > 0, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
-                    parent.settimeout(min(.25, remaining))
-                    try:
-                        ready = parent.recv(1)
-                    except socket.timeout:
-                        continue
-                    except ConnectionResetError:
-                        ready = b''
-                    if ready == b'':
-                        # An allowed retained continuation can close its unused
-                        # handoff before finishing read-only capture work. Keep
-                        # its original parent while waiting for the actual exit.
+                if s06:
+                    # A single owned invocation may ask again after NOT_READY.
+                    # Keep listening after each reply without renewing its
+                    # parent or treating a closed channel as another request.
+                    sequence = 0
+                    pending = bytearray()
+                    while True:
+                        remaining = deadline-time.monotonic()
+                        need(remaining > 0, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                        parent.settimeout(min(.25, remaining))
                         try:
-                            remaining = max(.001, deadline-time.monotonic())
-                            process.wait(timeout=remaining if completed_without_ready else min(2, remaining))
-                        except subprocess.TimeoutExpired:
-                            if completed_without_ready:
-                                raise RuntimeError('ORIGINAL_NATIVE_READY_PARENT_EXPIRED') from None
-                            pass
-                    if ready == b'' and completed_without_ready and process.poll() == 0:
-                        ready_terminal = True
-                        break
-                    need(ready == b'R', 'NATIVE_READY_HANDOFF_REFUSED')
-                    break
-                if not ready_terminal:
-                    native_ready(deadline)
+                            part = parent.recv(34-len(pending))
+                        except socket.timeout:
+                            if process.poll() is not None:
+                                need(not pending, 'NATIVE_READY_HANDOFF_REFUSED')
+                                if sequence == 0:
+                                    need(completed_without_ready and process.returncode == 0,
+                                         'NATIVE_READY_OWNER_TERMINATED')
+                                    ready_terminal = True
+                                break
+                            continue
+                        except ConnectionResetError:
+                            raise RuntimeError('NATIVE_READY_HANDOFF_REFUSED') from None
+                        if not part:
+                            need(not pending, 'NATIVE_READY_HANDOFF_REFUSED')
+                            if sequence == 0:
+                                need(completed_without_ready, 'NATIVE_READY_HANDOFF_REFUSED')
+                                ready_terminal = True
+                            break
+                        pending.extend(part)
+                        if len(pending) < 34:
+                            continue
+                        need(sequence < 3 and pending == b'R'+nonce+bytes([sequence+1]),
+                             'NATIVE_READY_HANDOFF_REFUSED')
+                        need(process.poll() is None, 'NATIVE_READY_OWNER_TERMINATED')
+                        need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                        native_ready(deadline)
+                        need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                        parent.settimeout(deadline-time.monotonic())
+                        parent.sendall(b'G'+nonce+bytes([sequence+1]))
+                        sequence += 1
+                        pending.clear()
                     need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
-                    parent.settimeout(deadline-time.monotonic())
-                    parent.sendall(b'G')
                 else:
-                    need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                    while True:
+                        if process.poll() is not None:
+                            need(completed_without_ready and process.returncode == 0, 'NATIVE_READY_OWNER_TERMINATED')
+                            ready_terminal = True
+                            break
+                        remaining = deadline-time.monotonic()
+                        need(remaining > 0, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                        parent.settimeout(min(.25, remaining))
+                        try:
+                            ready = parent.recv(1)
+                        except socket.timeout:
+                            continue
+                        except ConnectionResetError:
+                            ready = b''
+                        if ready == b'':
+                            # An allowed retained continuation can close its unused
+                            # handoff before finishing read-only capture work. Keep
+                            # its original parent while waiting for the actual exit.
+                            try:
+                                remaining = max(.001, deadline-time.monotonic())
+                                process.wait(timeout=remaining if completed_without_ready else min(2, remaining))
+                            except subprocess.TimeoutExpired:
+                                if completed_without_ready:
+                                    raise RuntimeError('ORIGINAL_NATIVE_READY_PARENT_EXPIRED') from None
+                                pass
+                        if ready == b'' and completed_without_ready and process.poll() == 0:
+                            ready_terminal = True
+                            break
+                        need(ready == b'R', 'NATIVE_READY_HANDOFF_REFUSED')
+                        break
+                    if not ready_terminal:
+                        native_ready(deadline)
+                        need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                        parent.settimeout(deadline-time.monotonic())
+                        parent.sendall(b'G')
+                    else:
+                        need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
             code = process.wait(timeout=timeout if deadline is None else max(.001, deadline-time.monotonic()))
         except BaseException as error:
             if parent is not None:

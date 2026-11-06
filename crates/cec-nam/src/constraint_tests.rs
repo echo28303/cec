@@ -64,6 +64,10 @@ fn payment(ins: Vec<Note>, outs: Vec<Note>, fee: u64, secret: Fp) -> Payment {
         }),
         outputs: std::array::from_fn(|i| outs.get(i).cloned().unwrap_or_default()),
         fee: Fp::from(fee),
+        stake_principal: Fp::ZERO,
+        stake_owner: Fp::ZERO,
+        stake_blinding: Fp::ZERO,
+        stake_public_owner: Fp::ZERO,
         root: Fp::ZERO,
         nullifiers: [Fp::ZERO; INPUTS],
         commitments: [Fp::ZERO; OUTPUTS],
@@ -590,6 +594,77 @@ fn supply_instances_are_copy_bound() {
                 .verify()
                 .is_err(),
             "supply instance {index}"
+        );
+    }
+}
+
+#[test]
+fn staking_principal_is_native_owned_and_separate_from_exact_fee() {
+    let secret = Fp::from(77);
+    let native = [Fp::ZERO; 2];
+    let mut funded = payment(
+        vec![note(native, 100, secret)],
+        vec![note(native, 37, secret)],
+        3,
+        secret,
+    );
+    funded.contribution = Fp::ONE;
+    funded.stake_principal = Fp::from(60);
+    funded.stake_blinding = random();
+    funded.stake_owner = hash([
+        Fp::from(crate::dpos::ENTRY_OWNER_TAG),
+        owner(secret),
+        funded.stake_blinding,
+    ]);
+    MockProver::run(K, &funded, vec![funded.public()])
+        .unwrap()
+        .assert_satisfied();
+    let mut zero_fee = funded.clone();
+    zero_fee.fee = Fp::ZERO;
+    zero_fee.outputs[0].amount = Fp::from(40);
+    zero_fee.refresh_effects();
+    MockProver::run(K, &zero_fee, vec![zero_fee.public()])
+        .unwrap()
+        .assert_satisfied();
+    let mut self_bond = funded.clone();
+    self_bond.stake_public_owner = Fp::ONE;
+    self_bond.stake_owner = owner(secret);
+    MockProver::run(K, &self_bond, vec![self_bond.public()])
+        .unwrap()
+        .assert_satisfied();
+    let mut refused = vec![];
+    let mut p = funded.clone();
+    p.stake_principal += Fp::ONE;
+    refused.push(p);
+    let mut p = funded.clone();
+    p.fee += Fp::ONE;
+    refused.push(p);
+    let mut p = funded.clone();
+    p.stake_owner = owner(secret);
+    refused.push(p);
+    let mut p = funded.clone();
+    p.stake_blinding += Fp::ONE;
+    refused.push(p);
+    let mut p = funded.clone();
+    p.stake_public_owner = Fp::ONE;
+    refused.push(p);
+    let mut p = funded.clone();
+    p.inputs[0].note.asset = [Fp::ONE, Fp::ZERO];
+    tree(&mut p);
+    refused.push(p);
+    let mut p = funded.clone();
+    p.inputs[0].note.owner = owner(Fp::from(88));
+    tree(&mut p);
+    refused.push(p);
+    let mut p = funded;
+    p.stake_principal = Fp::from(u64::MAX) + Fp::ONE;
+    refused.push(p);
+    for p in refused {
+        assert!(
+            MockProver::run(K, &p, vec![p.public()])
+                .unwrap()
+                .verify()
+                .is_err()
         );
     }
 }

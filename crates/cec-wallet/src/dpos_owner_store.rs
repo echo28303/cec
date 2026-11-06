@@ -246,9 +246,14 @@ impl PlanData {
                     .map_err(|_| WalletError::Note)
             })
             .transpose()?;
+        let needs_funding = fee > 0
+            || statement
+                .principal_atoms()
+                .map_err(|_| WalletError::Artifact)?
+                > 0;
         if intent.anchor != self.native_root
-            || (fee == 0 && (!self.funding.is_empty() || change.is_some()))
-            || (fee > 0 && self.funding.is_empty())
+            || (!needs_funding && (!self.funding.is_empty() || change.is_some()))
+            || (needs_funding && self.funding.is_empty())
             || statement.nullifiers.len() + self.funding.len() > cec_nam::operation::MAX_INPUTS
             || change.is_some_and(|o| o.asset != cec_nam::note::NATIVE)
         {
@@ -321,28 +326,24 @@ impl PlanData {
         descriptor: &cec_ledger::NetworkDescriptor,
     ) -> Result<cec_nam::fees::ResourceUsage> {
         let body = self.candidate_body(descriptor.nam_context())?;
+        let needs_funding = self.fee > 0
+            || self
+                .public()?
+                .principal_atoms()
+                .map_err(|_| WalletError::Artifact)?
+                > 0;
         let proof =
-            cec_nam::proof::encode_claim_proofs(&[1], if self.fee > 0 { &[1] } else { &[] })
+            cec_nam::proof::encode_claim_proofs(&[1], if needs_funding { &[1] } else { &[] })
                 .map_err(|_| WalletError::Artifact)?;
         let candidate = cec_nam::operation::Candidate {
             body,
             proof,
             signature: None,
         };
-        let local =
-            cec_nam::fees::candidate_resources(&candidate).map_err(|_| WalletError::Artifact)?;
-        let full = cec_ledger::fee_market::conservative_transfer_resources(descriptor)
-            .map_err(|_| WalletError::Limit)?;
-        // The common maximum already covers the full MAX_CANDIDATE proof and
-        // both full current quorum certificates. Treating its native-framed
-        // byte ceiling as an entry ceiling adds at most one conservative frame.
-        cec_ledger::fee_market::enclose_resources(
-            &[(local, candidate.body.outputs.len() as u64)],
-            usize::try_from(full.public_bytes).map_err(|_| WalletError::Limit)?,
-            full.auth_signatures,
-            6,
-        )
-        .map_err(|_| WalletError::Limit)
+        // Bound this exact claim body with the maintained full proof ceiling
+        // and quorum framing; a transfer's smaller body is not a claim bound.
+        cec_ledger::fee_market::conservative_enclosed_candidate_resources(descriptor, &candidate)
+            .map_err(|_| WalletError::Limit)
     }
     pub(crate) fn public(&self) -> Result<Statement> {
         Statement::decode(&decode_bytes(
@@ -375,8 +376,18 @@ impl PlanData {
                 .funding
                 .iter()
                 .any(|n| statement.nullifiers.iter().any(|c| c.bytes() == *n))
-            || (self.fee == 0 && (!self.funding.is_empty() || self.fee_change.is_some()))
-            || (self.fee > 0 && self.funding.is_empty())
+            || (self.fee == 0
+                && statement
+                    .principal_atoms()
+                    .map_err(|_| WalletError::Artifact)?
+                    == 0
+                && (!self.funding.is_empty() || self.fee_change.is_some()))
+            || ((self.fee > 0
+                || statement
+                    .principal_atoms()
+                    .map_err(|_| WalletError::Artifact)?
+                    > 0)
+                && self.funding.is_empty())
         {
             return Err(WalletError::Artifact);
         }
@@ -522,7 +533,7 @@ pub(crate) fn move_request_outputs(s: &Statement) -> Result<Vec<cec_nam::dpos::M
 fn target_capacity(
     plans: &[&PlanData],
     confirmed: &std::collections::BTreeSet<Id>,
-) -> Result<(usize, Vec<PrivateClaim>, Vec<CarryGroup>)> {
+) -> Result<(usize, Vec<PrivateClaim>, Vec<CarryGroup>, Vec<PrivateClaim>)> {
     use cec_nam::dpos::{Action, Class};
     let statements = plans
         .iter()
@@ -539,7 +550,10 @@ fn target_capacity(
                 return Err(WalletError::RecoveryGuarded);
             }
         }
-        if matches!(s.action, Action::RealizeTarget | Action::RealizeMove) {
+        if matches!(
+            s.action,
+            Action::RealizeTarget | Action::RealizeMove | Action::RealizeEntry
+        ) {
             let input = plan.inputs.first().ok_or(WalletError::Artifact)?;
             if realizations
                 .insert(private_claim(s, input), index)
@@ -553,7 +567,71 @@ fn target_capacity(
     let mut exits = Vec::new();
     let mut carries = Vec::new();
     let mut active = Vec::new();
+    let mut entry_mature = Vec::new();
     for (plan, s) in plans.iter().zip(&statements) {
+        if s.action == Action::Deposit {
+            let pending = &s.outputs.first().ok_or(WalletError::Artifact)?.1;
+            if s.outputs.len() != 1
+                || !s.inputs.is_empty()
+                || pending.class != Class::PendingEntry
+                || s.principal_atoms().map_err(|_| WalletError::Artifact)? == 0
+            {
+                return Err(WalletError::Artifact);
+            }
+            let group = carry_group(s, pending);
+            let temporary = private_claim(s, plan.outputs.first().ok_or(WalletError::Artifact)?);
+            let Some(index) = realizations.get(&temporary) else {
+                // Realize, complete the Active branch, refund the unbonded
+                // branch, then preserve their possible carry Merge separately.
+                future += 6;
+                carries.extend([group, group]);
+                continue;
+            };
+            let realization = plans[*index];
+            let selected = &statements[*index];
+            if selected.action != Action::RealizeEntry {
+                return Err(WalletError::Artifact);
+            }
+            if !confirmed.contains(&realization.id) {
+                future += 5;
+                carries.extend([group, group]);
+                continue;
+            }
+            for (claim, (_, metadata)) in realization.outputs.iter().zip(&selected.outputs) {
+                let key = private_claim(selected, claim);
+                match metadata.class {
+                    Class::Active => active.push((key, carry_group(selected, metadata))),
+                    Class::EntryResidual => {
+                        carries.push(carry_group(selected, metadata));
+                        let Some(refund_index) = consumers.get(&key) else {
+                            future += 1;
+                            continue;
+                        };
+                        let refund = plans[*refund_index];
+                        let returned = &statements[*refund_index];
+                        let mut expected = metadata.clone();
+                        let (atoms, carry) = expected.units.atoms_and_carry();
+                        expected.class = Class::Mature;
+                        expected.units = carry;
+                        expected.exposures.clear();
+                        if returned.action != Action::RefundEntry
+                            || returned.inputs != vec![metadata.clone()]
+                            || returned.outputs.len() != 1
+                            || returned.outputs[0].1 != expected
+                            || returned.payout_atoms != atoms
+                        {
+                            return Err(WalletError::Artifact);
+                        }
+                        entry_mature.push(private_claim(
+                            returned,
+                            refund.outputs.first().ok_or(WalletError::Artifact)?,
+                        ));
+                    }
+                    _ => return Err(WalletError::Artifact),
+                }
+            }
+            continue;
+        }
         if !matches!(s.action, Action::RequestTarget | Action::RequestMove) {
             continue;
         }
@@ -696,7 +774,7 @@ fn target_capacity(
             _ => return Err(WalletError::Artifact),
         }
     }
-    Ok((future, exits, carries))
+    Ok((future, exits, carries, entry_mature))
 }
 /// Positive captures already promise materialization, a full asset request and
 /// three exit continuations. Follow authenticated result metadata and the exact
@@ -906,7 +984,14 @@ impl WalletStore {
         if change
             .as_ref()
             .is_some_and(|o| o.owner != owner || o.asset != cec_nam::note::NATIVE)
-            || total != u128::from(plan.fee) + u128::from(change.map(|o| o.amount).unwrap_or(0))
+            || total
+                != u128::from(plan.fee)
+                    + u128::from(
+                        plan.public()?
+                            .principal_atoms()
+                            .map_err(|_| WalletError::Artifact)?,
+                    )
+                    + u128::from(change.map(|o| o.amount).unwrap_or(0))
         {
             return Err(WalletError::Note);
         }
@@ -1039,7 +1124,8 @@ impl WalletStore {
                 confirmed.insert(retained.id);
             }
         }
-        let (mut future, target_exits, target_carries) = target_capacity(&all_plans, &confirmed)?;
+        let (mut future, target_exits, target_carries, entry_mature) =
+            target_capacity(&all_plans, &confirmed)?;
         for group in target_carries {
             *carry_counts.entry(group).or_insert(0usize) += 1;
         }
@@ -1082,7 +1168,9 @@ impl WalletStore {
         for group in reserve_carries {
             *carry_counts.entry(group).or_insert(0usize) += 1;
         }
-        let mut mature = std::collections::BTreeSet::new();
+        let mut mature = entry_mature
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
         for exit in target_exits {
             future += match settlements.get(&exit) {
                 None => 2,
@@ -1830,7 +1918,9 @@ mod target_capacity_tests {
         plans: &[&PlanData],
         confirmed: &[&PlanData],
     ) -> (usize, Vec<PrivateClaim>, Vec<CarryGroup>) {
-        target_capacity(plans, &confirmed.iter().map(|p| p.id).collect()).unwrap()
+        let (future, exits, carries, _) =
+            target_capacity(plans, &confirmed.iter().map(|p| p.id).collect()).unwrap();
+        (future, exits, carries)
     }
     fn exit(input: Claim, units: u64) -> Witness {
         let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
@@ -1988,7 +2078,7 @@ mod target_capacity_tests {
         let (b, _, _) = reserve_fixture(1, 1);
         let (c, _, _) = reserve_fixture(2, 1);
         let plans = [&target, &a, &b, &c];
-        let (target_future, _, target_carries) =
+        let (target_future, _, target_carries, _) =
             target_capacity(&plans, &Default::default()).unwrap();
         let (reserve_future, reserve_carries) =
             reserve_capacity(&plans, &Default::default()).unwrap();
@@ -2462,5 +2552,124 @@ mod target_capacity_tests {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod funded_entry_capacity_tests {
+    use super::*;
+    use cec_nam::{
+        dpos::{Action, Artifacts, Class, Exposure, Metadata, Q, Units},
+        genesis_partition::Role,
+        note::FieldBytes,
+        proof::NoteTree,
+    };
+
+    fn root() -> FieldBytes {
+        let mut bytes = [0; 32];
+        bytes[0] = 9;
+        FieldBytes::new(bytes).unwrap()
+    }
+    fn deposit() -> Witness {
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let source = [6; 32];
+        let principal = Units::from_atoms(6).unwrap();
+        let pending = Metadata {
+            pool: [1; 32],
+            role: Role::Delegation,
+            class: Class::PendingEntry,
+            units: principal,
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: source,
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new(source, principal)],
+        };
+        Witness::deposit(
+            [3; 32],
+            [8; 32],
+            source,
+            secret.field(),
+            pending,
+            [9; 32],
+            root(),
+        )
+        .unwrap()
+    }
+    fn continue_claim(input: Claim, outputs: Vec<Metadata>, action: Action) -> Witness {
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let cm = input.commitment([3; 32], Artifacts::profile()).unwrap();
+        let tree = NoteTree::new(&[cm]).unwrap();
+        Witness::continuation(
+            [3; 32],
+            [8; 32],
+            tree.root(),
+            &[input],
+            vec![tree.membership(0).unwrap()],
+            secret.field(),
+            outputs,
+            action,
+            None,
+            [9; 32],
+            root(),
+        )
+        .unwrap()
+    }
+    fn plan(witness: &Witness) -> PlanData {
+        PlanData::from_witness(witness, root().bytes()).unwrap()
+    }
+    #[test]
+    fn funded_entry_private_capacity_keeps_unknown_branches_and_exact_refund() {
+        let deposit = deposit();
+        let pending = plan(&deposit);
+        let mut active = deposit.output_claims()[0].metadata.clone();
+        active.class = Class::Active;
+        active.reservation = [0; 32];
+        active.effective_height = 242;
+        active.units = Units::from_atoms(4).unwrap();
+        active.exposures = vec![Exposure::new([5; 32], active.units)];
+        let mut residual = active.clone();
+        residual.class = Class::EntryResidual;
+        residual.units = Units::new(7).unwrap();
+        residual.exposures = vec![Exposure::new([5; 32], residual.units)];
+        let realized = continue_claim(
+            deposit.output_claims()[0].clone(),
+            vec![active, residual.clone()],
+            Action::RealizeEntry,
+        );
+        let realization = plan(&realized);
+        let none = Default::default();
+        let (future, _, carries, _) = target_capacity(&[&pending], &none).unwrap();
+        assert_eq!((future, carries.len()), (6, 2));
+        let (future, _, carries, _) = target_capacity(&[&pending, &realization], &none).unwrap();
+        assert_eq!((future, carries.len()), (5, 2));
+        let confirmed = std::collections::BTreeSet::from([realization.id]);
+        let (future, _, carries, _) =
+            target_capacity(&[&pending, &realization], &confirmed).unwrap();
+        assert_eq!((future, carries.len()), (5, 2));
+        assert!(check_plan_capacity(26, future + 1).is_ok());
+        assert!(matches!(
+            check_plan_capacity(27, future + 1),
+            Err(WalletError::Limit)
+        ));
+        residual.class = Class::Mature;
+        residual.exposures.clear();
+        assert!(residual.units.get() < Q);
+        let refund = continue_claim(
+            realized.output_claims()[1].clone(),
+            vec![residual],
+            Action::RefundEntry,
+        );
+        let refund = plan(&refund);
+        let (future, _, carries, mature) =
+            target_capacity(&[&pending, &realization, &refund], &confirmed).unwrap();
+        assert_eq!((future, carries.len(), mature.len()), (4, 2, 1));
+        // The retained refund occupies its promised plan even before observation.
+        assert!(check_plan_capacity(27, future + 1).is_ok());
+        assert!(matches!(
+            check_plan_capacity(28, future + 1),
+            Err(WalletError::Limit)
+        ));
     }
 }

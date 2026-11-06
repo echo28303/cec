@@ -1419,3 +1419,6 @@ fn s10_funded_claim_liquid_fee_atomic_writer_and_archive() {
 
 #[path = "pndr_fee_prepared_test.rs"]
 mod fee_prepared;
+
+#[path = "dpos_entry_tests.rs"]
+mod entry;

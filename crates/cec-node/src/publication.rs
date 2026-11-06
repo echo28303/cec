@@ -1,20 +1,25 @@
-//! Bounded publication availability relay, independent of a complete PC.
+//! Bounded publication availability relay and selected S06 receipt completion.
 //!
 //! A retained local PUBLISH vote is the durable eligibility marker. Relay the
 //! exact T and one retained valid RC using the existing PUBLISH_REQUEST; the
 //! receiver performs its normal complete native validation and durable publish.
-//! No new wire type, timeout unlock, certificate import or history pruning.
+//! S06 may assemble a PC from those checked votes and retain the exact receipt.
+//! No new wire type, timeout unlock, owner submission or history pruning.
 use crate::{
     Node, collector, error,
     metrics::{Diagnostic, Origin, Outcome, Stage},
     peer,
 };
-use cec_api::Result;
-use cec_core::wire::{Phase, put_bytes};
+use cec_api::{Code, Result};
+use cec_core::{
+    certificate::{Certificate, Receipt, ReceiptProfile, Roster, Vote},
+    wire::{Context, Phase, put_bytes},
+};
 use cec_network::fixed;
-use cec_store::PublicationArtifact;
-use futures::{StreamExt, stream};
+use cec_store::{ArtifactKind, PublicationArtifact};
+use futures::{Stream, StreamExt, stream};
 use std::{
+    collections::BTreeMap,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -31,6 +36,90 @@ fn rotate_peers<T>(peers: &mut [T], cursor: usize) {
         let first = cursor % peers.len();
         peers.rotate_left(first);
     }
+}
+
+/// Complete only the original signed publication. The caller authenticates the
+/// two roster snapshots separately; an old RC is not a current signing lease.
+/// Candidate proof/economic checks and durability remain with publish_receipt.
+fn receipt_from_publications(
+    context: &Context,
+    current: &Roster,
+    original: &Roster,
+    artifact: &PublicationArtifact,
+    votes: &[Vote],
+    profile: ReceiptProfile,
+) -> Result<Option<Vec<u8>>> {
+    let reserve =
+        Certificate::decode(&artifact.reservation_certificate, original).map_err(error::core)?;
+    let checked = reserve.verify(context, original).map_err(error::core)?;
+    if checked.phase() != Phase::Reserve || checked.tx_id() != artifact.tx {
+        return Err(Code::InvalidCertificate);
+    }
+    let mut unique = BTreeMap::new();
+    for vote in votes {
+        if vote.phase != Phase::Publish || vote.tx != artifact.tx {
+            return Err(Code::InvalidCertificate);
+        }
+        if unique
+            .insert(vote.signer, vote.clone())
+            .is_some_and(|prior| prior != *vote)
+        {
+            return Err(Code::InvalidCertificate);
+        }
+    }
+    if !current.has_quorum(unique.keys().copied()) {
+        return Ok(None);
+    }
+    let publish = Certificate::collect(
+        context,
+        current,
+        Phase::Publish,
+        artifact.tx,
+        &unique.into_values().collect::<Vec<_>>(),
+    )
+    .map_err(error::core)?;
+    Receipt::encode_selected(&artifact.payment, &reserve, &publish, profile)
+        .map(Some)
+        .map_err(error::core)
+}
+
+/// S06 stops acquisition at an actual weighted quorum. Legacy scans still
+/// drain their bounded peer pass. The stream's two-future bound is unchanged.
+async fn publication_votes<S>(
+    roster: &Roster,
+    local: Option<Vote>,
+    replies: &mut S,
+    finish_at_quorum: bool,
+    mut observe: impl FnMut(u32, Origin, &Result<Vote>, usize),
+) -> Result<(usize, Vec<Vote>)>
+where
+    S: Stream<Item = (u32, Origin, Result<Vote>)> + Unpin,
+{
+    let mut votes = BTreeMap::new();
+    if let Some(vote) = local {
+        votes.insert(vote.signer, vote);
+    }
+    let mut accepted = 0;
+    if finish_at_quorum && roster.has_quorum(votes.keys().copied()) {
+        return Ok((accepted, votes.into_values().collect()));
+    }
+    while let Some((index, origin, reply)) = replies.next().await {
+        if let Ok(vote) = &reply {
+            accepted += 1;
+            if finish_at_quorum
+                && votes
+                    .insert(vote.signer, vote.clone())
+                    .is_some_and(|prior| prior != *vote)
+            {
+                return Err(Code::InvalidCertificate);
+            }
+        }
+        observe(index, origin, &reply, accepted);
+        if finish_at_quorum && roster.has_quorum(votes.keys().copied()) {
+            return Ok((accepted, votes.into_values().collect()));
+        }
+    }
+    Ok((accepted, votes.into_values().collect()))
 }
 
 /// One attempt per other roster member, at most two relay request futures. A
@@ -65,6 +154,45 @@ pub(crate) async fn relay_one(
         .collect::<Vec<_>>();
     rotate_peers(&mut peers, peer_cursor);
     let tx = artifact.tx;
+    let finalize = node.descriptor.dpos_s06_local();
+    // Only this exact admitted profile gains terminal recovery. Other profiles
+    // keep the existing availability-only relay behavior.
+    let original_roster = if finalize {
+        Some(node.certificate_roster(&artifact.reservation_certificate)?)
+    } else {
+        None
+    };
+    // Seed the selected acquisition with the actual retained current local
+    // Publish vote. Never wait for a withholding peer before using its power.
+    let local = if finalize {
+        let local_roster = roster.clone();
+        node.read(move |node| {
+            node.require_ready()?;
+            let raw = node
+                .writer
+                .artifacts(ArtifactKind::PublishVote, tx, 1)
+                .map_err(error::store)?
+                .pop();
+            let Some(raw) = raw else { return Ok(None) };
+            let vote = Vote::decode(&raw).map_err(error::core)?;
+            if vote.phase != Phase::Publish
+                || vote.tx != tx
+                || vote.signer != node.writer.signer_index().map_err(error::store)?
+            {
+                return Err(Code::InvalidCertificate);
+            }
+            node.writer
+                .validate_signed_vote_emission(&vote)
+                .map_err(error::store)?;
+            local_roster
+                .verify_vote(&node.context, &vote)
+                .map_err(error::core)?;
+            Ok(Some(vote))
+        })
+        .await?
+    } else {
+        None
+    };
     let mut replies = stream::iter(peers)
         .map(|(index, target)| {
             let node = node.clone();
@@ -89,7 +217,7 @@ pub(crate) async fn relay_one(
                         .await
                         .map_err(error::network)?;
                     origin = Origin::Remote;
-                    peer::parse_vote_with_roster(
+                    let vote = peer::parse_vote_with_roster(
                         &node,
                         &roster,
                         &reply,
@@ -100,28 +228,54 @@ pub(crate) async fn relay_one(
                     if node.current_roster()?.authority_tag() != roster.authority_tag() {
                         return Err(cec_api::Code::NotReady);
                     }
-                    Ok::<(), cec_api::Code>(())
+                    Ok::<Vote, cec_api::Code>(vote)
                 }
                 .await;
                 (index, origin, result)
             }
         })
         .buffer_unordered(PEER_CONCURRENCY);
-    let mut accepted = 0;
-    while let Some((index, origin, reply)) = replies.next().await {
-        // A failed response does not abort this attempt. A withholding prefix
-        // cannot starve later peers across complete scans because their first
-        // position rotates. No reply counts before exact signature checks.
-        if reply.is_ok() {
-            accepted += 1;
+    let (accepted, votes) = publication_votes(
+        &roster,
+        local,
+        &mut replies,
+        finalize,
+        |index, origin, reply, accepted| {
+            let mut diagnostic =
+                Diagnostic::new(Some(tx), Stage::PublicationRelay, origin, Outcome::Started)
+                    .result(reply);
+            diagnostic.peer_index = Some(index);
+            diagnostic.verified_votes = Some(accepted as u32);
+            diagnostic.quorum = Some(roster.quorum() as u32);
+            node.metrics.diagnostic(diagnostic);
+        },
+    )
+    .await?;
+    // Do not poll or await remaining Publish peers once the selected quorum is
+    // present. The common receipt path owns its separate existing relay bounds.
+    drop(replies);
+    if let Some(original) = original_roster {
+        node.require_ready()?;
+        if node.current_roster()?.authority_tag() != roster.authority_tag() {
+            return Err(Code::NotReady);
         }
-        let mut diagnostic =
-            Diagnostic::new(Some(tx), Stage::PublicationRelay, origin, Outcome::Started)
-                .result(&reply);
-        diagnostic.peer_index = Some(index);
-        diagnostic.verified_votes = Some(accepted as u32);
-        diagnostic.quorum = Some(roster.quorum() as u32);
-        node.metrics.diagnostic(diagnostic);
+        if let Some(receipt) = receipt_from_publications(
+            &node.context,
+            &roster,
+            &original,
+            artifact,
+            &votes,
+            node.descriptor.receipt_profile(),
+        )? {
+            node.require_ready()?;
+            if node.current_roster()?.authority_tag() != roster.authority_tag() {
+                return Err(Code::NotReady);
+            }
+            // Common guarded receipt retention precedes any network/native IO.
+            // Cancellation afterwards leaves the existing checkpoint scanner
+            // owning the same retained receipt, without another owner Submit.
+            collector::publish_receipt(node.clone(), tx, receipt).await?;
+        }
     }
     Ok(accepted)
 }
@@ -273,6 +427,367 @@ mod tests {
         sync::mpsc,
         time::{Instant, advance, timeout},
     };
+
+    fn signed_fixture() -> (
+        cec_core::wire::Context,
+        Vec<libp2p::identity::Keypair>,
+        cec_core::certificate::Roster,
+        cec_core::certificate::Roster,
+        PublicationArtifact,
+    ) {
+        use cec_nam::{
+            note::FieldBytes,
+            operation::{Body, Candidate, Context, Kind},
+        };
+        let keys = (11..15)
+            .map(|n| libp2p::identity::Keypair::ed25519_from_bytes([n; 32]).unwrap())
+            .collect::<Vec<_>>();
+        let members = keys
+            .iter()
+            .zip([40, 30, 20, 10])
+            .map(|(key, power)| (key.public().try_into_ed25519().unwrap().to_bytes(), power))
+            .collect::<Vec<_>>();
+        let old = cec_core::certificate::Roster::from_weighted_keys(&members, 1, [4; 32]).unwrap();
+        let current =
+            cec_core::certificate::Roster::from_weighted_keys(&members, 2, [5; 32]).unwrap();
+        let context = cec_core::wire::Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        let field = |n| {
+            let mut raw = [0; 32];
+            raw[0] = n;
+            FieldBytes::new(raw).unwrap()
+        };
+        // Canonical NAM candidate DATA and genuine Ed25519 protocol signatures.
+        // Its opaque proof is deliberately not a monetary-validity fixture;
+        // common guarded receipt retention owns that check in native execution.
+        let candidate = Candidate {
+            body: Body {
+                context: Context {
+                    bootstrap: [1; 32],
+                    genesis: [2; 32],
+                    proof: [3; 32],
+                    policy: [4; 32],
+                },
+                root: field(1),
+                nullifiers: vec![field(2)],
+                outputs: vec![field(3)],
+                fee: 1,
+                kind: Kind::Transfer,
+            },
+            proof: vec![1],
+            signature: None,
+        };
+        let tx = candidate.identity().unwrap();
+        let votes = [0, 1]
+            .into_iter()
+            .map(|signer| {
+                sign(
+                    &keys,
+                    &context,
+                    &current,
+                    signer,
+                    cec_core::wire::Phase::Reserve,
+                    tx,
+                )
+            })
+            .collect::<Vec<_>>();
+        let reserve = cec_core::certificate::Certificate::collect(
+            &context,
+            &current,
+            cec_core::wire::Phase::Reserve,
+            tx,
+            &votes,
+        )
+        .unwrap();
+        let artifact = PublicationArtifact {
+            tx,
+            payment: candidate.encode().unwrap(),
+            reservation_certificate: reserve.encode().unwrap(),
+        };
+        (context, keys, old, current, artifact)
+    }
+    fn sign(
+        keys: &[libp2p::identity::Keypair],
+        context: &cec_core::wire::Context,
+        roster: &cec_core::certificate::Roster,
+        signer: u32,
+        phase: cec_core::wire::Phase,
+        tx: Id,
+    ) -> cec_core::certificate::Vote {
+        cec_core::certificate::Vote {
+            phase,
+            tx,
+            signer,
+            signature: keys[signer as usize]
+                .sign(&roster.statement(context, phase, tx))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        }
+    }
+    #[test]
+    fn s06_checked_publication_quorum_recovers_exact_receipt_without_reserve() {
+        use cec_core::{
+            certificate::{Certificate, Receipt, ReceiptProfile},
+            wire::Phase,
+        };
+        let (context, keys, old, current, mut artifact) = signed_fixture();
+        let local = sign(&keys, &context, &current, 0, Phase::Publish, artifact.tx);
+        let remote = sign(&keys, &context, &current, 1, Phase::Publish, artifact.tx);
+        let original_payment = artifact.payment.clone();
+        let original_rc = artifact.reservation_certificate.clone();
+        assert!(
+            super::receipt_from_publications(
+                &context,
+                &current,
+                &current,
+                &artifact,
+                std::slice::from_ref(&remote),
+                ReceiptProfile::Nam
+            )
+            .unwrap()
+            .is_none()
+        );
+        let votes = [remote.clone(), local.clone()];
+        let receipt = super::receipt_from_publications(
+            &context,
+            &current,
+            &current,
+            &artifact,
+            &votes,
+            ReceiptProfile::Nam,
+        )
+        .unwrap()
+        .unwrap();
+        let checked =
+            Receipt::decode_selected(&receipt, &context, &current, 67000, ReceiptProfile::Nam)
+                .unwrap();
+        assert_eq!(checked.payment, original_payment);
+        assert_eq!(checked.reserve.authority_tag(), current.authority_tag());
+        assert_eq!(checked.publish.authority_tag(), current.authority_tag());
+        assert_eq!(checked.reserve.certificate().encode().unwrap(), original_rc);
+        assert_eq!(artifact.payment, original_payment);
+        assert_eq!(artifact.reservation_certificate, original_rc);
+        // Exact duplicates cannot add voting power or change the receipt.
+        let duplicate = [local.clone(), remote.clone(), remote.clone()];
+        assert_eq!(
+            super::receipt_from_publications(
+                &context,
+                &current,
+                &current,
+                &artifact,
+                &duplicate,
+                ReceiptProfile::Nam
+            )
+            .unwrap()
+            .unwrap(),
+            receipt
+        );
+        assert!(
+            super::receipt_from_publications(
+                &context,
+                &current,
+                &current,
+                &artifact,
+                &[remote.clone(), remote.clone()],
+                ReceiptProfile::Nam
+            )
+            .unwrap()
+            .is_none()
+        );
+        // An authenticated historical RC remains original; its current PC is
+        // a separate signing epoch, never a rewritten Reserve decision.
+        let prior_votes = [0, 1]
+            .into_iter()
+            .map(|i| sign(&keys, &context, &old, i, Phase::Reserve, artifact.tx))
+            .collect::<Vec<_>>();
+        artifact.reservation_certificate =
+            Certificate::collect(&context, &old, Phase::Reserve, artifact.tx, &prior_votes)
+                .unwrap()
+                .encode()
+                .unwrap();
+        let receipt = super::receipt_from_publications(
+            &context,
+            &current,
+            &old,
+            &artifact,
+            &votes,
+            ReceiptProfile::Nam,
+        )
+        .unwrap()
+        .unwrap();
+        let checked = Receipt::decode_selected_resolved(
+            &receipt,
+            &context,
+            &current,
+            67000,
+            ReceiptProfile::Nam,
+            |tag| {
+                if old.authority_tag() == Some(tag) {
+                    Ok(old.clone())
+                } else if current.authority_tag() == Some(tag) {
+                    Ok(current.clone())
+                } else {
+                    Err(cec_core::Error::InvalidRoster)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(checked.reserve.authority_tag(), old.authority_tag());
+        assert_eq!(checked.publish.authority_tag(), current.authority_tag());
+        assert_eq!(
+            checked.reserve.certificate().encode().unwrap(),
+            artifact.reservation_certificate
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn s06_quorum_finishes_before_stalled_peer_deadline() {
+        use cec_core::{
+            certificate::{Receipt, ReceiptProfile},
+            wire::Phase,
+        };
+        use futures::{StreamExt, stream};
+        let (context, keys, _, current, artifact) = signed_fixture();
+        // Local40 + responsive20 + responsive10 is a genuine >2/3 quorum.
+        // The first remote30 withholds beyond the unchanged five-second bound.
+        for selected in [true, false] {
+            let stalled_finished = Arc::new(AtomicBool::new(false));
+            let local = sign(&keys, &context, &current, 0, Phase::Publish, artifact.tx);
+            let remote = [1, 2, 3]
+                .into_iter()
+                .map(|i| sign(&keys, &context, &current, i, Phase::Publish, artifact.tx))
+                .collect::<Vec<_>>();
+            let mut replies = stream::iter(remote)
+                .map(|vote| {
+                    let stalled_finished = stalled_finished.clone();
+                    async move {
+                        if vote.signer == 1 {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            stalled_finished.store(true, Ordering::Release);
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        (vote.signer, crate::metrics::Origin::Remote, Ok(vote))
+                    }
+                })
+                .buffer_unordered(PEER_CONCURRENCY);
+            let started = Instant::now();
+            let mut observed = vec![];
+            let acquisition = timeout(
+                super::PUBLICATION_DEADLINE,
+                super::publication_votes(
+                    &current,
+                    selected.then_some(local),
+                    &mut replies,
+                    selected,
+                    |index, _, _, _| observed.push(index),
+                ),
+            )
+            .await;
+            if selected {
+                let (accepted, votes) = acquisition.unwrap().unwrap();
+                assert_eq!(accepted, 2);
+                assert_eq!(observed, [2, 3]);
+                assert!(Instant::now() - started < super::PUBLICATION_DEADLINE);
+                let receipt = super::receipt_from_publications(
+                    &context,
+                    &current,
+                    &current,
+                    &artifact,
+                    &votes,
+                    ReceiptProfile::Nam,
+                )
+                .unwrap()
+                .unwrap();
+                let checked = Receipt::decode_selected(
+                    &receipt,
+                    &context,
+                    &current,
+                    67000,
+                    ReceiptProfile::Nam,
+                )
+                .unwrap();
+                assert_eq!(checked.payment, artifact.payment);
+            } else {
+                // Legacy availability-only passes retain their existing drain
+                // behavior; the selected terminal path cannot leak into them.
+                assert!(acquisition.is_err());
+            }
+            assert!(!stalled_finished.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn s06_receipt_completion_refuses_forged_stale_wrong_bindings() {
+        use cec_core::{
+            certificate::{Certificate, ReceiptProfile},
+            wire::Phase,
+        };
+        let (context, keys, old, current, artifact) = signed_fixture();
+        let votes = [0, 1]
+            .into_iter()
+            .map(|i| sign(&keys, &context, &current, i, Phase::Publish, artifact.tx))
+            .collect::<Vec<_>>();
+        let attempt = |context: &cec_core::wire::Context,
+                       artifact: &PublicationArtifact,
+                       votes: &[cec_core::certificate::Vote]| {
+            super::receipt_from_publications(
+                context,
+                &current,
+                &current,
+                artifact,
+                votes,
+                ReceiptProfile::Nam,
+            )
+        };
+        let mut forged = votes.clone();
+        forged[0].signature[0] ^= 1;
+        assert!(attempt(&context, &artifact, &forged).is_err());
+        let stale = [
+            sign(&keys, &context, &old, 0, Phase::Publish, artifact.tx),
+            votes[1].clone(),
+        ];
+        assert!(attempt(&context, &artifact, &stale).is_err());
+        let mut wrong_phase = votes.clone();
+        wrong_phase[0].phase = Phase::Reserve;
+        assert!(attempt(&context, &artifact, &wrong_phase).is_err());
+        let mut wrong_tx = votes.clone();
+        wrong_tx[0].tx[0] ^= 1;
+        assert!(attempt(&context, &artifact, &wrong_tx).is_err());
+        let mut wrong_context = context;
+        wrong_context.config[0] ^= 1;
+        assert!(attempt(&wrong_context, &artifact, &votes).is_err());
+        let conflicting = [votes[0].clone(), forged[0].clone(), votes[1].clone()];
+        assert!(attempt(&context, &artifact, &conflicting).is_err());
+        let mut wrong_rc = artifact.clone();
+        wrong_rc.reservation_certificate =
+            Certificate::collect(&context, &current, Phase::Publish, artifact.tx, &votes)
+                .unwrap()
+                .encode()
+                .unwrap();
+        assert!(attempt(&context, &wrong_rc, &votes).is_err());
+        let prior = [0, 1]
+            .into_iter()
+            .map(|i| sign(&keys, &context, &old, i, Phase::Reserve, artifact.tx))
+            .collect::<Vec<_>>();
+        wrong_rc.reservation_certificate =
+            Certificate::collect(&context, &old, Phase::Reserve, artifact.tx, &prior)
+                .unwrap()
+                .encode()
+                .unwrap();
+        assert!(attempt(&context, &wrong_rc, &votes).is_err());
+        let mut changed = artifact.clone();
+        changed.tx[0] ^= 1;
+        assert!(attempt(&context, &changed, &votes).is_err());
+        let mut candidate = cec_nam::operation::Candidate::decode(&artifact.payment).unwrap();
+        candidate.body.fee += 1;
+        changed = artifact.clone();
+        changed.payment = candidate.encode().unwrap();
+        assert!(attempt(&context, &changed, &votes).is_err());
+    }
 
     // This is scheduling evidence only. The immutable row below stands in for
     // an already durable eligible publication; it is deliberately not a valid

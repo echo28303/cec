@@ -21,7 +21,7 @@ use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
 /// One fixed public-input interpretation; changes select a new compiled profile.
-pub const LAYOUT: &[u8] = b"NAM/monetary:depth32:in3:out7:u64:asset128x2:delta128;root,fee,nf3,cm7,intent128x2,cec_only,mint,burn,supply_asset128x2,supply_delta;prefix-zero:unique-effects:funded-controls-mint-claim-v2;Blake2b-Challenge255";
+pub const LAYOUT: &[u8] = b"NAM/monetary:depth32:in3:out7:u64:asset128x2:delta128;root,fee,nf3,cm7,intent128x2,cec_only,mint,burn,supply_asset128x2,supply_delta,stake_principal64,stake_owner_rho_blinded,stake_public_owner;prefix-zero:unique-effects:funded-controls-mint-claim-stake-v3;Blake2b-Challenge255";
 
 /// Deterministically derived public parameters and verifier for the compiled path.
 /// No external material can appoint a different relation. Share this object and
@@ -294,7 +294,15 @@ impl Prover {
         let kind = Kind::DposClaim {
             statement: statement.encode().map_err(|_| Reject::Encoding)?,
         };
-        let (body, funding) = if fee == 0 {
+        let principal = statement.principal_atoms().map_err(|_| Reject::Encoding)?;
+        if principal > 0
+            && inputs
+                .iter()
+                .any(|input| input.opening.owner != witness.output_claims()[0].owner())
+        {
+            return Err(Reject::Authorization);
+        }
+        let (body, funding) = if fee == 0 && principal == 0 {
             if !inputs.is_empty() || !change.is_empty() {
                 return Err(Reject::Shape);
             }
@@ -311,7 +319,7 @@ impl Prover {
             body.validate()?;
             (body, vec![])
         } else {
-            let (body, payment) = prepare_monetary(
+            let (body, mut payment) = prepare_monetary(
                 context,
                 kind,
                 inputs,
@@ -319,6 +327,9 @@ impl Prover {
                 fee,
                 Some(statement.native_root),
             )?;
+            if principal > 0 {
+                payment.stake_blinding = witness.output_claims()[0].rho.field();
+            }
             let candidate = self.prove(body, payment)?;
             (candidate.body, candidate.proof)
         };
@@ -460,11 +471,16 @@ fn prepare_monetary(
             let value = &mut balances.entry(*asset).or_default().1;
             *value = value.checked_add(*amount).ok_or(Reject::Overflow)?;
         }
+        Kind::DposClaim { statement } => {
+            let claim = crate::dpos::Statement::decode(statement).map_err(|_| Reject::Encoding)?;
+            let principal = claim.principal_atoms().map_err(|_| Reject::Encoding)?;
+            balances.entry(note::NATIVE).or_default().1 += u128::from(principal);
+        }
+        Kind::Swap { .. } => return Err(Reject::Shape),
         Kind::Transfer
         | Kind::FeeContribution { .. }
         | Kind::Register { .. }
-        | Kind::Rotate { .. }
-        | Kind::DposClaim { .. } => {}
+        | Kind::Rotate { .. } => {}
         _ => return Err(Reject::Shape),
     }
     if balances
@@ -515,6 +531,14 @@ fn prepare_monetary(
     payment.fee = Fp::from(fee);
     payment.intent = note::asset_limbs(body.intent()?);
     payment.contribution = Fp::from(u64::from(cec_only(&body.kind)));
+    if let Kind::DposClaim { statement } = &body.kind {
+        let claim = crate::dpos::Statement::decode(statement).map_err(|_| Reject::Encoding)?;
+        payment.stake_principal = Fp::from(claim.principal_atoms().map_err(|_| Reject::Encoding)?);
+        if payment.stake_principal != Fp::ZERO {
+            payment.stake_public_owner = Fp::from(u64::from(claim.deposit_public_owner()));
+            payment.stake_owner = claim.genesis_owner.field();
+        }
+    }
     match body.kind {
         Kind::Mint { asset, amount, .. } => {
             payment.mint = Fp::ONE;
@@ -556,6 +580,10 @@ pub(crate) fn empty() -> Payment {
         supply_asset: [Fp::ZERO; 2],
         supply_delta: Fp::ZERO,
         fee: Fp::ZERO,
+        stake_principal: Fp::ZERO,
+        stake_owner: Fp::ZERO,
+        stake_blinding: Fp::ZERO,
+        stake_public_owner: Fp::ZERO,
         root: Fp::ZERO,
         nullifiers: [Fp::ZERO; INPUTS],
         commitments: [Fp::ZERO; OUTPUTS],
@@ -606,6 +634,7 @@ pub fn decode_claim_proofs(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
 fn statement(body: &Body) -> Result<Vec<Fp>> {
     body.validate()?;
     let (contribution, mint, burn, asset, delta) = match body.kind {
+        Kind::Swap { .. } => return Err(Reject::Shape),
         Kind::Transfer => (0, 0, 0, note::NATIVE, 0),
         Kind::FeeContribution { .. }
         | Kind::Register { .. }
@@ -637,6 +666,21 @@ fn statement(body: &Body) -> Result<Vec<Fp>> {
     public.extend([Fp::from(contribution), Fp::from(mint), Fp::from(burn)]);
     public.extend(note::asset_limbs(asset));
     public.push(Fp::from_u128(delta));
+    let principal = claim
+        .as_ref()
+        .map_or(Ok(0), crate::dpos::Statement::principal_atoms)
+        .map_err(|_| Reject::Encoding)?;
+    public.push(Fp::from(principal));
+    public.push(if principal > 0 {
+        claim.as_ref().unwrap().genesis_owner.field()
+    } else {
+        Fp::ZERO
+    });
+    public.push(Fp::from(u64::from(
+        claim
+            .as_ref()
+            .is_some_and(crate::dpos::Statement::deposit_public_owner),
+    )));
     Ok(public)
 }
 
@@ -683,7 +727,7 @@ impl VerifiedOperation {
                 outputs: &self.0.body.outputs,
                 fee: self.0.body.fee,
             },
-            Kind::Transfer => Effects::Payment {
+            Kind::Transfer | Kind::Swap { .. } => Effects::Payment {
                 nullifiers: &self.0.body.nullifiers,
                 outputs: &self.0.body.outputs,
                 fee: self.0.body.fee,
@@ -768,6 +812,7 @@ pub enum Effects<'a> {
 /// state service. S05 can place this call in its existing bounded executor and
 /// cache exact bytes + trusted context + artifact identity, rechecking state.
 pub struct Verifier {
+    swap_bindings: Option<Id>,
     context: Context,
     artifacts: Arc<Artifacts>,
 }
@@ -776,7 +821,17 @@ impl Verifier {
         if context.proof != artifacts.identity() {
             return Err(Reject::Artifact);
         }
-        Ok(Self { context, artifacts })
+        Ok(Self {
+            context,
+            artifacts,
+            swap_bindings: None,
+        })
+    }
+    /// Trusted public native context supplied by the authenticated descriptor
+    /// and exact native-genesis loader. No private trade data is accepted.
+    pub fn with_swap_bindings(mut self, bindings: Id) -> Self {
+        self.swap_bindings = Some(bindings);
+        self
     }
     fn verify_joined(&self, body: &Body, proof: &[u8]) -> Result<()> {
         let public = statement(body)?;
@@ -808,7 +863,8 @@ impl Verifier {
                 return Err(Reject::Context);
             }
             let (claim_proof, funding_proof) = decode_claim_proofs(&candidate.proof)?;
-            if (candidate.body.fee == 0) != funding_proof.is_empty() {
+            let principal = statement.principal_atoms().map_err(|_| Reject::Encoding)?;
+            if (candidate.body.fee == 0 && principal == 0) != funding_proof.is_empty() {
                 return Err(Reject::Shape);
             }
             if !funding_proof.is_empty() {
@@ -824,6 +880,17 @@ impl Verifier {
                     .verify_bound(&evidence, candidate.body.intent()?)
                     .map_err(|_| Reject::Proof)?,
             )
+        } else if matches!(candidate.body.kind, Kind::Swap { .. }) {
+            let Kind::Swap { statement } = &candidate.body.kind else {
+                unreachable!()
+            };
+            if Some(crate::swap::Statement::decode(statement)?.native_bindings)
+                != self.swap_bindings
+            {
+                return Err(Reject::Context);
+            }
+            crate::swap::verify_native(&candidate.body, &candidate.proof, self.artifacts.clone())?;
+            None
         } else {
             self.verify_joined(&candidate.body, &candidate.proof)?;
             None

@@ -46,7 +46,10 @@ fn statement_shape(s: &Statement) -> Result<(usize, usize)> {
     let shape = (s.inputs.len(), s.outputs.len());
     match (s.action, shape) {
         (Action::CaptureReserve, (0, 0))
-        | (Action::Adopt | Action::AdoptCommission | Action::RealizeReserve, (0, 1))
+        | (
+            Action::Adopt | Action::AdoptCommission | Action::RealizeReserve | Action::Deposit,
+            (0, 1),
+        )
         | (Action::Merge, (2, 1)) => Ok(shape),
         (
             Action::Split
@@ -57,10 +60,20 @@ fn statement_shape(s: &Statement) -> Result<(usize, usize)> {
             | Action::RequestExit,
             (1, 1 | 2),
         ) => Ok(shape),
-        (Action::RealizeExit | Action::RequestTarget | Action::RequestReserve, (1, 1))
-        | (Action::RealizeTarget | Action::RequestMove | Action::RealizeMove, (1, 1 | 2)) => {
-            Ok(shape)
-        }
+        (
+            Action::RealizeExit
+            | Action::RequestTarget
+            | Action::RequestReserve
+            | Action::RefundEntry,
+            (1, 1),
+        )
+        | (
+            Action::RealizeTarget
+            | Action::RequestMove
+            | Action::RealizeMove
+            | Action::RealizeEntry,
+            (1, 1 | 2),
+        ) => Ok(shape),
         _ => Err(Reject::Encoding),
     }
 }
@@ -169,14 +182,14 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
         };
         // Target and destination extend every compiled shape, preserving existing
         // metadata, anchor, payout and Reserve indices.
-        if self.public.len() != expected + 3
+        if self.public.len() != expected + 4
             || self.witness.inputs.len() != INPUTS
             || self.witness.memberships.len() != INPUTS
             || self.witness.outputs.len() != OUTPUTS
         {
             return Err(Error::Synthesis);
         }
-        let mut public = Vec::with_capacity(expected + 3);
+        let mut public = Vec::with_capacity(expected + 4);
         for (i, v) in self.public.iter().enumerate() {
             let cell = self.load(&c, &mut l, *v)?;
             let limb = (i >= expected - 7 && i < expected - 5)
@@ -202,10 +215,11 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
             l.constrain_instance(cell.cell(), c.instance, i)?;
             public.push(cell);
         }
-        // Range alone admits unused tags 0 and 18..31. Reject them in the
+        c.boolean(&mut l, &public[expected + 3])?;
+        // Range alone admits unused tags 0 and 21..31. Reject them in the
         // relation too, while keeping one fixed circuit per input/output shape.
         let mut action_product = c.constant(&mut l, Fp::ONE)?;
-        for tag in 1u64..=17 {
+        for tag in 1u64..=20 {
             let tag = c.constant(&mut l, Fp::from(tag))?;
             let delta = c.sub(&mut l, &public[6], &tag)?;
             action_product = c.mul(&mut l, &action_product, &delta)?;
@@ -217,9 +231,11 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
         let tag = c.constant(&mut l, Fp::from(note::OWNER_TAG))?;
         let owner = c.hash(&mut l, [tag, secret.clone()])?;
         if INPUTS == 0 {
-            c.equal(&mut l, &owner, &public[10])?;
+            if OUTPUTS == 0 {
+                c.equal(&mut l, &owner, &public[10])?;
+            }
             if OUTPUTS == 1 {
-                let (cm, _, origin) = self.opening(
+                let (cm, rho, origin) = self.opening(
                     &c,
                     &mut l,
                     &self.witness.outputs[0],
@@ -230,6 +246,34 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
                 c.equal(&mut l, &origin[0], &public[8])?;
                 c.equal(&mut l, &origin[1], &public[9])?;
                 c.equal(&mut l, &cm, &public[11])?;
+                // A deposit publishes only a fresh randomized owner tag. The
+                // same rho is constrained in this pending claim commitment and
+                // privately reused by the native funding proof.
+                let entry_tag = c.constant(&mut l, Fp::from(i2::ENTRY_OWNER_TAG))?;
+                let joined_owner = c.hash(&mut l, [entry_tag, owner.clone(), rho])?;
+                let deposit_tag = c.constant(&mut l, Fp::from(Action::Deposit as u64))?;
+                let difference = c.sub(&mut l, &public[6], &deposit_tag)?;
+                let is_deposit = self.load(
+                    &c,
+                    &mut l,
+                    Fp::from(u64::from(self.witness.statement.action == Action::Deposit)),
+                )?;
+                c.boolean(&mut l, &is_deposit)?;
+                let inverse = c.load(
+                    &mut l,
+                    difference.value().map(|x| x.invert().unwrap_or(Fp::ZERO)),
+                )?;
+                let nonzero = c.mul(&mut l, &difference, &inverse)?;
+                let one = c.constant(&mut l, Fp::ONE)?;
+                let ordinary = c.sub(&mut l, &one, &is_deposit)?;
+                c.equal(&mut l, &nonzero, &ordinary)?;
+                let selected_zero = c.mul(&mut l, &difference, &is_deposit)?;
+                c.equal(&mut l, &selected_zero, &zero)?;
+                let delta = c.sub(&mut l, &joined_owner, &owner)?;
+                let private_mode = c.sub(&mut l, &one, &public[expected + 3])?;
+                let blind_deposit = c.mul(&mut l, &is_deposit, &private_mode)?;
+                let selected = c.mac(&mut l, &delta, &blind_deposit, &owner)?;
+                c.equal(&mut l, &selected, &public[10])?;
             }
         } else {
             let mut rhos = Vec::with_capacity(INPUTS + OUTPUTS);
@@ -393,7 +437,7 @@ pub struct Artifacts {
 impl Artifacts {
     pub fn profile() -> Id {
         digest(b"CEC/DPoS/maintained-private-claim/v1", &[
-            b"Q4096:metadata-v4:move-reserved11:target-lineage256:move-lineage256:statement-v6:request-move16:realize-move17:target64:move-destination256:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action5:valid-actions1-17:full-operation-intent256-transcript:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
+            b"Q4096:metadata-v5:move-reserved11:target-lineage256:move-lineage256:statement-v7:deposit18:realize-entry19:refund-entry20:pending-asset12:entry-residual13:private-native-owner-rho-blinded-join:selfbond-public-owner-mode:request-move16:realize-move17:target64:move-destination256:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action5:valid-actions1-20:full-operation-intent256-transcript:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
             include_bytes!("mod.rs"), include_bytes!("claim.rs"), include_bytes!("units.rs"),
             include_bytes!("proof.rs"), include_bytes!("gadget.rs"), include_bytes!("../note.rs"),
             include_bytes!("../supply.rs"), include_bytes!("../genesis_partition.rs"),

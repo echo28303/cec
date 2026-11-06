@@ -188,6 +188,7 @@ pub struct PagedStateDescriptor {
     registry: Vec<u8>,
     staking: Option<Vec<u8>>,
     native_context: Option<Id>,
+    native_genesis_sha: Option<Id>,
     genesis_rights: Vec<u8>,
     summary: StateSummary,
     tree: TreePageDescriptor,
@@ -202,6 +203,7 @@ impl PagedStateDescriptor {
         if self.context != target.context
             || self.genesis != target.genesis
             || self.height() >= target.height()
+            || self.native_genesis_sha != target.native_genesis_sha
             || self.nam_genesis != target.nam_genesis
             || self.genesis_rights != target.genesis_rights
             || self.summary.genesis_rights_digest != target.summary.genesis_rights_digest
@@ -263,6 +265,9 @@ impl PagedStateDescriptor {
             value["staking"] = json!(hex::encode(staking));
             value["native_context"] = json!(hex::encode(self.native_context.unwrap_or([0; 32])));
         }
+        if let Some(pin) = self.native_genesis_sha {
+            value["native_genesis_sha256"] = json!(hex::encode(pin));
+        }
         value["block_context"] = serde_json::to_value(self.block_context)
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
         encode(&value)
@@ -302,6 +307,9 @@ impl PagedStateDescriptor {
             "indexes",
             "block_context",
         ];
+        if v.get("native_genesis_sha256").is_some() {
+            names.push("native_genesis_sha256");
+        }
         let dpos = v["schema"] == "cec-paged-ledger-dpos-p2-v2";
         if !dpos && v["schema"] != "cec-paged-ledger-nam-v4" {
             return corrupt();
@@ -347,6 +355,7 @@ impl PagedStateDescriptor {
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
         let result = Self {
             context,
+            native_genesis_sha: v.get("native_genesis_sha256").map(id).transpose()?,
             genesis: id(&v["genesis"])?,
             nam_genesis: bytes(&v["nam_genesis"], MAX_GENESIS_BYTES)?,
             registry: bytes(&v["registry"], cec_nam::registry::MAX_STATE_BYTES)?,
@@ -775,6 +784,11 @@ impl PagedLedger {
         measure(&mut observation, Stage::DescriptorSummaryValidation, |_| {
             let head = PagedStateDescriptor {
                 block_context: ledger.block_context(),
+                native_genesis_sha: if ledger.descriptor().swaps_enabled() {
+                    ledger.descriptor().native_genesis_sha()
+                } else {
+                    None
+                },
                 context: ledger.context(),
                 genesis: ledger.genesis_hash(),
                 nam_genesis: ledger.descriptor().nam_genesis().bytes().to_vec(),
@@ -827,6 +841,22 @@ impl PagedLedger {
             page_store::ReadAccess::SharedReadOnly,
         )
     }
+    /// Native-bound reopening reuses the independently checked startup ledger.
+    pub fn open_from_genesis(
+        directory: &Path,
+        genesis: &Ledger,
+        head: &PagedStateDescriptor,
+    ) -> Result<Self> {
+        if genesis.height() != 0 {
+            return Err(LedgerError::Genesis);
+        }
+        Self::open_selected(
+            directory,
+            genesis.descriptor().clone(),
+            head,
+            page_store::ReadAccess::SharedReadOnly,
+        )
+    }
     fn open_selected(
         directory: &Path,
         descriptor: NetworkDescriptor,
@@ -834,7 +864,14 @@ impl PagedLedger {
         access: page_store::ReadAccess,
     ) -> Result<Self> {
         head.check_shape()?;
-        if descriptor.network_id() != head.context.network
+        if (descriptor.swaps_enabled() && descriptor.native_genesis_sha().is_none())
+            || head.native_genesis_sha
+                != if descriptor.swaps_enabled() {
+                    descriptor.native_genesis_sha()
+                } else {
+                    None
+                }
+            || descriptor.network_id() != head.context.network
             || descriptor.profile_id() != head.context.profile
         {
             return corrupt();
@@ -1507,6 +1544,9 @@ impl StateView for PagedLedger {
     }
     fn genesis_hash(&self) -> Id {
         self.head.genesis
+    }
+    fn native_context_identity(&self) -> Option<Id> {
+        self.head.native_context
     }
     fn block_context(&self) -> crate::BlockContext {
         self.head.block_context

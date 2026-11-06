@@ -139,6 +139,20 @@ pub struct BlockEffects {
     pub fee_atoms: u64,
 }
 impl State {
+    pub fn committed_native_context(&self, height: u64) -> Result<crate::BlockContext> {
+        if self.in_progress.is_some() && height == self.height {
+            return Err(Reject::Context);
+        }
+        let b = self.blocks.get(&height).ok_or(Reject::Context)?;
+        Ok(crate::BlockContext {
+            height,
+            engine_hash: Some(b.block),
+            time: Some(crate::ConsensusTime {
+                seconds: i64::try_from(b.seconds).map_err(|_| Reject::Bounds)?,
+                nanos: b.nanos,
+            }),
+        })
+    }
     pub fn funding_record(&self, height: u64) -> Result<BlockFunding> {
         if self.in_progress.is_some() && height == self.height {
             return Err(Reject::Context);
@@ -241,7 +255,7 @@ impl State {
     }
     pub(super) fn is_snapshot(&self, height: u64) -> bool {
         height >= self.config.initial_height
-            && (height - self.config.initial_height + 1) % EPOCH == 0
+            && (height - self.config.initial_height + 1) % self.config.epoch_blocks() == 0
     }
     pub fn result(&self, request: Id) -> Option<&ExitResult> {
         self.requests.get(&request)?.result.as_ref()
@@ -306,6 +320,18 @@ impl State {
             reward_atoms: 0,
             fee_atoms: 0,
         });
+        let entry_ids = next
+            .entries
+            .iter()
+            .filter(|(_, r)| r.effective_height == Some(height) && r.result.is_none())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in entry_ids {
+            let pending = next.entries[&id].pending.clone();
+            let q = entry::apply_entry(&mut next.pools, &pending)?;
+            next.transient_entry_units
+                .insert(id, (pending.pool, pending.role, q.units));
+        }
         // Reuse the same beginning-of-block arithmetic for a hypothetical E,
         // without timestamps, accepted result bytes, or durable authority.
         if let Some(scheduled) = next.schedules.remove(&height) {
@@ -392,6 +418,7 @@ impl State {
                 allocations: BTreeMap::new(),
             },
         );
+        next.settle_entries(height, seconds, nanos, block)?;
         let mut exits = Vec::new();
         if let Some(scheduled) = next.schedules.remove(&height) {
             for id in scheduled.requests {
@@ -549,8 +576,35 @@ impl State {
                 })
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
+            let entry_ids = next
+                .entries
+                .iter()
+                .filter(|(_, r)| r.effective_height.is_none())
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            let entries =
+                entry::projection(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
+            for id in &entries.refused {
+                let r = next.entries.get_mut(id).ok_or(Reject::State)?;
+                r.effective_height = Some(height);
+                r.result = Some(entry::make_result(
+                    *id,
+                    r,
+                    height,
+                    next.seconds,
+                    next.nanos,
+                    next.blocks[&height].block,
+                    None,
+                ));
+            }
+            for id in &entries.scheduled {
+                next.entries
+                    .get_mut(id)
+                    .ok_or(Reject::State)?
+                    .effective_height = Some(effective);
+            }
             let projection =
-                redelegation::projection(&next, &next.pools, &next.current, &ids, height)?;
+                redelegation::projection(&next, &entries.accounts, &next.current, &ids, height)?;
             let powers = projection.powers;
             for id in &projection.no_moves {
                 let r = &next.requests[id];

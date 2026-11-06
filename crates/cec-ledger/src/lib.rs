@@ -2,6 +2,7 @@
 //! No network, database, clock, local reservations, worker cache or peer fetch.
 pub mod descriptor;
 pub mod fee_market;
+pub mod native_context;
 /// Canonical registry bound for callers reserving durable checkpoint capacity.
 pub const MAX_REGISTRY_STATE_BYTES: usize = cec_nam::registry::MAX_STATE_BYTES;
 mod checked_entry;
@@ -1079,6 +1080,17 @@ impl Ledger {
         {
             return Ok(p.payment.clone());
         }
+        if matches!(candidate.body.kind, cec_nam::operation::Kind::Swap { .. }) {
+            return Ok(crypto.verify_nam_swap_operation(
+                bytes,
+                self.descriptor.nam_context(),
+                self.descriptor.nam_artifacts(),
+                self.accepted_roots(),
+                self.registry(),
+                self.descriptor.swap_native_bindings()?,
+                false,
+            )?);
+        }
         Ok(crypto.verify_nam_operation(
             bytes,
             self.descriptor.nam_context(),
@@ -1108,6 +1120,19 @@ impl Ledger {
         {
             return Ok(p.payment.clone());
         }
+        if matches!(candidate.body.kind, cec_nam::operation::Kind::Swap { .. }) {
+            let checked = crypto.verify_nam_swap_operation(
+                bytes,
+                self.descriptor.nam_context(),
+                self.descriptor.nam_artifacts(),
+                self.accepted_roots(),
+                self.registry(),
+                self.descriptor.swap_native_bindings()?,
+                true,
+            )?;
+            self.check_swap_eligibility(&checked)?;
+            return Ok(checked);
+        }
         Ok(crypto.verify_nam_operation_admission(
             bytes,
             self.descriptor.nam_context(),
@@ -1115,6 +1140,32 @@ impl Ledger {
             self.accepted_roots(),
             self.registry(),
         )?)
+    }
+    pub fn check_swap_eligibility(&self, payment: &VerifiedPayment) -> Result<()> {
+        if payment
+            .nam_candidate()
+            .is_some_and(|p| matches!(p.body.kind, cec_nam::operation::Kind::Swap { .. }))
+        {
+            // Fresh promises must still be executable under committed state.
+            // Exact applied retries return their terminal result before this
+            // check. The common fold independently owns final application.
+            if payment
+                .nullifiers()
+                .iter()
+                .any(|n| self.state.spends.contains_key(n))
+                || payment
+                    .commitments()
+                    .iter()
+                    .any(|c| self.state.commitment_membership.contains(c))
+            {
+                return Err(LedgerError::Spent);
+            }
+        }
+        state_view::check_swap_eligibility(
+            &state_view::MemoryView { ledger: self },
+            self.descriptor(),
+            payment,
+        )
     }
     /// Current full-envelope capacity check for the financial writer's locked
     /// admission boundary, using opaque genuinely verified operations.

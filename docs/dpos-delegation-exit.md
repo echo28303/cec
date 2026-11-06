@@ -1,4 +1,98 @@
-# Delegation exit and settlement: maintained core and archive contract
+# Delegation entry, exit and settlement
+
+## Funded entry and current formats
+
+S06-P10 adds `Deposit`, `RealizeEntry` and `RefundEntry` to the maintained
+claim path. One current NAM monetary proof removes exact liquid native principal
+plus the separately authorized fee and retains exact change. Its intent binds
+the claim proof, pool, role and pending ownership. Delegation uses a fresh
+per-entry blinded owner binding; SelfBond must prove the registered financial
+owner. Funding an entry creates neither issuance nor a commission on principal.
+
+`PendingEntry` is owned asset quanta outside backing, rewards and effective
+self-bond. At snapshot H, safe entries schedule E=H+2. Conversion uses the actual
+pre-reward E backing B and supply S: `u=floor(A*S/B)`, `C=ceil(B*u/S)`,
+`R=A-C`. Unsafe optional entries retain an owner-recoverable NO_ENTRY result
+before power emission. No guessed H price, zero-share debit or rewritten emitted
+vector is allowed. The bounded local construction schedules at most one
+positive entry per pool at a boundary; another pending entry receives an owned
+NO_ENTRY result. This grants no public timing or admission guarantee. Late
+realization materializes the immutable result without repricing it or delaying
+its E rewards. New Active exposure starts at that exact
+entry result; it never inherits genesis exposure or earlier offenses.
+
+Unbonded residuals remain outside backing. Their same-owner refund pays whole
+native atoms immediately and transfers only fractional carry into the existing
+held Mature-claim path. It creates no staking maturity or penalty waiver.
+Fresh funding into an empty eligible book receives a new authenticated entry
+identity; earlier held rights stay isolated. Positive-supply/zero-backing entry
+refuses without debiting funds.
+
+The single accountant retains pending/unbonded stock, effective deposits and
+dated payout provenance. Lifetime funding and payout flows use wide integers;
+current-stock limits exclude historical paid value, so payout/redeposit cannot
+count the same money twice. Canonical replay processes the original payout
+heights. Private plans and guarded writers reserve activation, refund, exit,
+carry, native-output and byte/journal work before admission. The finite CORE
+completion rule does not gate native block progress.
+
+Current claim metadata is v5, statement v7 and staking state codec v10, with the
+matched monetary/claim proof profiles. Earlier encodings refuse without migration
+or reset. Retained historical runs keep their original software and evidence.
+The new closed entry-core descriptor and exact local S06 native permit are
+distinct from earlier profiles. Native execution, protected recovery and actual
+recovered spending require their own executed evidence; source wiring alone
+does not establish them. Public/default admission remains disabled.
+
+An owner command uses authenticated local history, not merely its configured
+history target. The S06 adapter synchronizes that selected owner before a fresh
+state-dependent preparation or Confirm and never rewinds an already newer view.
+Proof, Check, Submit and read-only queries reuse their exact selected plan/view;
+submission still checks current protected publication and current node admission.
+A lost Deposit reply
+is resolved by read-only lookup of its exact retained terms and plan; it cannot
+authorize another preparation. `RuntimeClient` has a separate explicit
+continuation for an already attempted Confirm. It binds the original plan,
+request and receipt, then uses the existing exact-witness, idempotent private
+confirmation. It repeats no proof or submission and preserves the first receipt.
+Generic original-operation queries remain read-only. Completed results can be
+reused only after their original request bytes match.
+
+The S06 native adapter can explicitly continue a Deposit whose original receipt
+is an observed `HISTORY_NOT_READY` refusal. It first completes the normal selected
+owner, graph, source and lock audit. A retained plan is reused; an explicit absence
+response must bind the original owner, context and exact approved terms before
+one child request can be retained. Its durable link includes the original request
+and receipt hashes and precedes dispatch. Reopen observes that same child after
+any uncertain delivery. Unknown original outcomes, guarded state and missing
+history never authorize another preparation. Payload-free preparation stage tags
+identify a failed witness, funding, advice, reservation or refresh boundary.
+
+A diagnosed submission continuation uses the original queued Submit receipt and
+the same retained plan and candidate. Read-only Status and Check bind its exact
+transaction and candidate hash. A durable correction marker precedes one explicit
+continuation; reopening that marker only queries the original operation. Unknown,
+refused or deferred original IPC receipts cannot enter this narrow path. The
+original approval and receipt remain unchanged, and no new plan, proof, funding
+selection or command identity is created. The native controller keeps the owner
+actor alive through the continuation's inclusion observation, then performs the
+ordinary signed follow-on replay and exact private Confirm.
+
+Detached staking submissions retain candidate-bound native error replies and
+transport uncertainty instead of silently losing the worker result. Only a
+canonical native `NOT_READY` reply permits an automatic retry: at most three
+attempts send the same bytes through fresh publication/write guards, within the
+unchanged original parent when one exists. Each attempt has at most30 seconds of
+I/O, preserving the original90-second aggregate I/O ceiling. Fresh synchronous
+authorization retains its existing separate transport allowance; no new wall
+deadline is minted or renewed. Failed guards, malformed replies and transport errors remain
+`UNKNOWN`; native error replies are `DEFERRED`. Neither releases inputs or proves
+financial finality. The native harness captures either outcome and stops polling
+for success. Signed inclusion and private Confirm remain separate checks.
+
+General submission continuation refuses a missing submission reply.
+
+## Earlier exit-family implementation and evidence
 
 S06-P1/P2/P3/P4 join the existing owner, claim, accountant, scheduler and encrypted
 archive paths from an adopted Delegation Active claim through Resolved, same-owner
@@ -34,11 +128,11 @@ checks still apply; full delegation exit does not withdraw operator assets or
 erase the earlier held carry.
 
 The shared inventory audit selects its supported actions from the authenticated
-descriptor. P10/P11 live wrappers keep their narrow commission policies. Only the
-closed P8 core domain also accepts Delegation Adopt, RequestExit, RealizeExit,
-the no-observed-evidence Settle and Redeem cases, same-pool/role Mature Merge,
-payout notes and ordinary
-Transfer/change provenance. Live wrappers retain zero ordinary-money inventories.
+descriptor. Earlier commission-only wrappers keep their narrow policies and zero
+ordinary-money inventories. The closed P8 core path established Delegation Adopt,
+RequestExit, RealizeExit, no-observed-evidence Settle/Redeem, same-pool/role Mature
+Merge and payout/ordinary Transfer provenance. The distinct S06 local profile adds
+funded-entry and mixed-money ownership under its own exact permit.
 It verifies retained candidate proofs and joins every private input encoding to
 its accepted producer output and public nullifier successor. Consumed ancestors
 remain `CONSUMED_HISTORY`, with the exact successor, and contribute no current
@@ -49,7 +143,8 @@ identity is added to the public continuation statement.
 
 ## Effective accounting and late realization
 
-With 240-block epochs, a request captured at snapshot H schedules E=H+2. H and
+A request captured at snapshot H schedules E=H+2. Epochs are 240 blocks for the
+earlier profiles and five blocks for the selected S06v3 fast profile. H and
 H+1 keep the original reward entitlements. E settlement happens before E rewards,
 without an owner proof or callback. The existing inactive-pool/emitted-backing
 rule remains unchanged. The already emitted voting vector stays fixed even when
@@ -365,14 +460,18 @@ The joined test is
 Its blocks, times, evidence and archive public envelope are COMPONENT DATA. The
 S06-P5 report records actual amounts, proof counts and the precise removal scope.
 
-## Remaining boundary
+## Current development boundary
 
-S06 remaining groups are broader target inventory where needed, unconverted operator
-Reserve/whole-pool lifecycle where needed, direct redelegation, and separately
-authorized native/financial-membership/protection joins. S07 separately owns positive-evidence
-assessment/slashing/holds and native clock/halt security. No automatic successor,
-new deposit/cohort, live cash-out, mixed live recovery, native/PNDR qualification,
-public activation, release or real-fund use follows from the component result.
+The maintained S06 families include the selected one-claim target, captured Reserve,
+final-share closure, direct moves and funded entry. Each earlier component report
+retains its original evidence scope. Native activation, subset financial handover,
+protected recovery and recovered payout spending require the executed S06 reports;
+compilation or an earlier component result does not establish those endpoints.
+S07 owns positive-evidence penalties, bounded holds and real clock/halt security;
+S08 owns general membership replacement and production handover availability.
+S09 reviews remaining DPoS admission against the completed NAM fee contracts.
+S10/S11 own broader platform/service integration, public-testnet breadth and external
+assurance. Public activation, releases and real-fund use remain separately gated.
 
 ## Finalized-request Withdraw Above Target (S06-P6 / S06-T01)
 
@@ -380,7 +479,8 @@ The owner approved S06-T01 for maintained-core/guarded-archive DEVELOPMENT.
 `RequestTarget` consumes one explicitly selected Active claim and authorizes an
 exact whole-native-atom target T. It is a one-time per-claim instruction. Neither
 a wallet-wide balance nor a balance at effectiveness, redemption or a later time
-is promised. Existing live profiles refuse both target actions.
+is promised. Earlier live profiles retain their original action refusals. The
+distinct S06 local profile requires its own exact authorization and evidence.
 
 At the request's actual finalized operation position, after beginning-of-block
 transitions/evidence and earlier ordered operations but before current rewards,
@@ -438,9 +538,9 @@ C01, primary-four membership and no-observed-evidence restrictions remain.
 
 Simplification: this extends the existing owner/claim/request/scheduler, encrypted
 archive and ordinary spend implementations. There is no target balance ledger,
-second scheduler, watcher or recurring withdrawal service. Remaining groups are
-broader target inventory as needed, unconverted Reserve/whole-pool lifecycle,
-direct redelegation and separately authorized native/membership/protection joins.
+second scheduler, watcher or recurring withdrawal service. The later sections
+describe captured Reserve, final-share closure and direct moves through these
+same maintained paths. Their component evidence grants no native activation.
 
 ## Captured commission Reserve withdrawal (S06-P7 / S06-R01)
 
@@ -558,20 +658,19 @@ checks cover both owners together; zero shares or power cancels no promise.
 Block, time, evidence and delivery inputs remain COMPONENT DATA. This establishes
 completion for a pool already paused at genesis, not live membership removal,
 active commission cleanup, deposit/reopening, a new cohort or whole-network
-termination. Direct redelegation and native/membership/protection joins remain
-separate work. The next direct-redelegation boundary is one same-owner source
-claim and one funded eligible destination, with an atomic move preserving both
-exposures, seven-day source liability, anti-chaining and effective power/rewards.
-Specify that joined contract before implementation; a liquid exit/redeposit is
-not a direct-redelegation substitute.
+termination. Direct redelegation is implemented below at its original core/archive
+scope. Later native membership and protection joins require their own executed
+evidence; the P8 result does not establish live removal.
 
 ## Direct delegation moves (S06-P9, CORE/archive only)
 
 S06-D01 is implemented in the source-bound `reserve_core_profile` domain. The
-existing four financial members and H01 release rules remain unchanged. Native,
-public, default and mixed live admission do not accept the new actions or their
-successors. Metadata v4, statement v6, the five-bit action relation and staking
-codec v9 form one current format; earlier bytes are rejected without migration.
+existing four financial members and H01 release rules remain unchanged within
+that profile. P9 grants no native, public, default or mixed live activation. The
+later distinct S06 profile has separate exact permissions and evidence. P9
+originally used metadata v4, statement v6 and staking codec v9.
+The current matched formats are listed above; historical P9 results retain their
+original source and component scope.
 
 `RequestMove` consumes the original action-independent claim nullifier. Its proof
 binds the exact source metadata, units, destination and full NAM/profile context.

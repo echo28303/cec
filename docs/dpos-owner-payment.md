@@ -1,4 +1,6 @@
-# Fixed-four protected owner payments (S05-P6)
+# Protected owner payments
+
+## S05-P6 fixed-four development profile
 
 P6 is an explicit loopback development profile. Its distinct native identity,
 descriptor and permit admit ordinary native Transfer only. Compilation alone,
@@ -60,3 +62,81 @@ actual test/run results and remaining gates.
 
 The separate [P7 commission-share path](dpos-commission-prefix.md) uses its own
 permit and original owner. It does not expand this P6 Transfer-only profile.
+
+## S06 fast development profile
+
+The distinct `cec-network-dpos-s06-local-v3` descriptor and
+`cec-dpos-s06-local-network-authorization-v3` permit select funded staking,
+direct moves, known-member subset handover, exit completion and native payments.
+The selected profile binds five-block epochs and a 12,000ms target block cadence.
+Its 50-transition dispatch-time envelope and exact count/byte/journal bounds are
+maintained in [the financial handover contract](dpos-financial-handover.md).
+The existing trust/evidence/maturity clocks and original paid service horizon stay
+unchanged. Public/default admission remains separately gated.
+
+`scripts/dpos-s06.py` constructs only absent fresh roots
+`S06-FAST/v1/preflight-01` and `S06-FAST/v1/run-01` below the retained DPoS source
+checkout. Supported actions are `prepare`, `cold-preflight`, `run`, `resume` and
+`phase`. Retired initializer/correction selectors and S06v1/v2 state refuse;
+old runs, private history and uncertain payments remain retained without restart
+or rebinding. Immutable artifacts are selected before keys or provider obligations.
+
+The journey saves the original kit before staking and protects the complete
+liquid/claim/result graph and required public history. Earlier-kit restore uses
+authenticated discovery with the original owner inaccessible. FENCE interruption,
+resume, original maturity, exact redeemed-note spending and recipient/change
+imports retain their existing contracts. Long proofs may span epochs; an
+authenticated scheduling handoff runs before dispatch, followed by fresh write
+authorization. A lost reply retains the original candidate and locks.
+
+Archive recovery uses the publication limit from the authenticated capacity for
+owner controls, retained transactions and native ancestry. It retains and checks
+the complete journal; an older independent 64-record ceiling must not reject
+publications already admitted under that capacity.
+
+An exact S06 interruption before archive import may resume with the original
+inputs and empty history/verifier/archive work directories preserved. That shape
+is only phase data. The continuation rechecks the original kit and complete signed
+two-provider discovery, and refuses any current or historical FENCE before entering
+the ordinary import/takeover path. It uses a fresh verifier workspace and never
+erases partial state, releases uncertainty locks or renews the service horizon.
+Other partial destinations retain their existing guarded resume/refusal rules.
+
+Actual dispatch enters near the beginning of the selected next-height authority
+window, using the active signers' native heights. This is scheduling only; fresh
+post-hook authorization and live writer checks remain mandatory. Handover
+manifest/completion assembly consumes signed reports and acknowledgements, so
+the controller does not wait for extra canonical history inside that window.
+Normal snapshots/owner steps and the final stopped audit still collect history.
+
+The completed subset witness is historical and is reused on resume; it never
+grants current readiness. A single explicit original held-transfer continuation
+may be selected by `results/original-transfer-continuation.json`, bound to the
+original runtime, manifest, request, approval, candidate, Reserve and deadline.
+The old gate/cuts remain intact; the continuation has its own two-cut allowance
+and is recorded before IPC, with no automatic repeat. A separately selected final
+continuation (`results/original-transfer-final-continuation.json`) also binds the
+first selection and consumed STARTED marker. Its own one-use marker preserves the
+same original deadline. The 23 ordinary/scenario gates plus these two correction
+gates permit at most 50 cuts, within the unchanged T50 profile.
+
+Only local S06 ordinary Submit retries an exact decoded error envelope with
+`ok=false`, `code=NotReady`, and no data. The node emits this refusal before
+decoding or queueing. Up to three calls share the original I/O allowance in equal
+parts and retain the same request, caller parent, readiness hook and fresh write
+guards. Transport/guard errors, other refusals and malformed replies stop without
+retry; prior UNKNOWN outcomes remain UNKNOWN. Diagnostics expose only fixed API
+codes. Other profiles and request kinds retain one call.
+
+Source implementation and component checks do not establish native timing or
+complete Slice 6 recovery. The executed P11/P12 reports and final S06 map own those
+claims at their actual evidence cuts.
+
+Each immutable public-history DATA server runs for at most six hours and within
+the controller's remaining original parent; a longer overall development plan
+does not raise the server's limit. A same-fixture controller correction binds
+the original runtime, native manifest, original/shared controller hashes and the
+exact replacement controller object. It can continue the selected cold preflight
+or main fixture without replacing native/worker roles or private signing history.
+The cold preflight binds the original frozen controller hash; same-fixture
+corrections additionally bind the exact replacement controller hash.

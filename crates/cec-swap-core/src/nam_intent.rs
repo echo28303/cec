@@ -1,4 +1,4 @@
-//! S01 approval to S02 typed proof intent. This is an off-chain comparison
+//! S01 approval to the current protected native proof intent. This is an off-chain comparison
 //! boundary, not note authority, authenticated state, or native admission.
 use crate::{Error, Result, nam_terms::*};
 use cec_nam::{digest, note::FieldBytes, operation::Context, swap::NativeIntent};
@@ -8,15 +8,12 @@ use cec_nam::{digest, note::FieldBytes, operation::Context, swap::NativeIntent};
 pub fn native_intent(terms: &Terms) -> Result<NativeIntent> {
     terms.validate()?;
     let c = &terms.context;
-    let native_bindings = digest(
-        b"CEC-SWAPS/native-bindings/v1",
-        &[
-            &c.network,
-            &c.configuration,
-            &c.suite.to_le_bytes(),
-            &c.profile,
-            &c.engine_genesis,
-        ],
+    let native_bindings = cec_nam::swap::native_bindings(
+        c.network,
+        c.configuration,
+        c.suite,
+        c.profile,
+        c.engine_genesis,
     );
     // Fixed tuple order, using S01's strict descriptor and Timing struct codecs.
     // This carries signed external references, not external-chain verification.
@@ -99,7 +96,7 @@ impl ApprovedNativeIntent {
 
     /// Protective resolution uses this previously validated immutable intent.
     /// Quote expiry does not revoke an already funded escrow's protection.
-    /// S03 must independently establish actual funding and current eligibility.
+    /// Native admission independently establishes actual funding and current eligibility.
     pub fn intent(&self) -> &NativeIntent {
         &self.intent
     }

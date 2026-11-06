@@ -163,8 +163,26 @@ impl Validated {
                 v.payment = Some(p);
                 v.reserve = Some(cert);
             }
-            Event::Publish { payment, rc } => {
+            Event::Publish { payment, rc } | Event::LearnReservation { payment, rc } => {
+                if matches!(event, Event::LearnReservation { .. })
+                    && !ledger.descriptor().dpos_s06_local()
+                    && !ledger.descriptor().swaps_enabled()
+                {
+                    return Err(StoreError::Configuration);
+                }
                 let p = native(payment)?;
+                if matches!(event, Event::LearnReservation { .. })
+                    && p.nam_candidate().is_none_or(|c| {
+                        !matches!(
+                            c.body.kind,
+                            cec_nam::operation::Kind::Transfer
+                                | cec_nam::operation::Kind::DposClaim { .. }
+                                | cec_nam::operation::Kind::Swap { .. }
+                        )
+                    })
+                {
+                    return Err(StoreError::Configuration);
+                }
                 if p.nam_candidate().is_some_and(|p| {
                     matches!(
                         p.body.kind,
@@ -174,7 +192,11 @@ impl Validated {
                     return Err(StoreError::Configuration);
                 }
                 let roster = crate::writer::certificate_roster(ledger, rc)?;
-                let rc = Certificate::decode(rc, &roster)?.verify(&ledger.context(), &roster)?;
+                let decoded = Certificate::decode(rc, &roster)?;
+                if decoded.encode()? != *rc {
+                    return Err(StoreError::Configuration);
+                }
+                let rc = decoded.verify(&ledger.context(), &roster)?;
                 if rc.phase() != Phase::Reserve || rc.tx_id() != *p.tx_id() {
                     return Err(StoreError::Core(cec_core::Error::InvalidCertificate));
                 }
@@ -248,6 +270,25 @@ impl Validated {
         }) {
             return Err(StoreError::Configuration);
         }
+        if matches!(event, Event::LearnReservation { .. })
+            && self.payment.as_ref().is_some_and(|p| {
+                !ledger.applied().contains_key(p.tx_id())
+                    && p.nullifiers()
+                        .iter()
+                        .any(|nf| ledger.spends().contains_key(nf))
+            })
+        {
+            return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
+        }
+        if matches!(event, Event::LearnReservation { .. }) {
+            // A verified historical certificate is public exclusion knowledge,
+            // not a fresh execution request. Its exact native proof, domain,
+            // accepted anchor and certificate were authenticated above; current
+            // conflicts are checked here and by LocalState::learn_reserve. An
+            // unrelated claim may change today's staking checkpoint without
+            // invalidating this signed evidence or authorizing its execution.
+            return Ok(());
+        }
         if let Some(target) = &self.target {
             if ledger.applied().contains_key(target.tx_id())
                 || !ledger.accepted_roots().contains(target.anchor())
@@ -268,6 +309,8 @@ impl Validated {
                 .applied()
                 .contains_key(self.payment.as_ref().unwrap().tx_id())
             {
+                ledger
+                    .check_swap_eligibility(self.payment.as_ref().ok_or(StoreError::Integrity)?)?;
                 ledger
                     .registry()
                     .check(candidate)

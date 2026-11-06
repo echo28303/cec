@@ -862,7 +862,7 @@ fn private_pending_parent_matches(
 }
 fn current_nam_sender(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        l::is_current_nam_root(&root)
+        (l::is_current_nam_root(&root) || l::is_dpos_s06_root(&root))
             && ["p", "q", "r"]
                 .iter()
                 .any(|owner| work == root.join(owner).join("send"))
@@ -870,7 +870,8 @@ fn current_nam_sender(work: &Path) -> bool {
 }
 fn s12_same_pair_work(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        l::is_nam_s12_root(&root) && work.as_os_str() == root.join("q/send").as_os_str()
+        l::is_bob_same_pair_recovery_root(&root)
+            && work.as_os_str() == root.join("q/send").as_os_str()
     })
 }
 fn s12_history_parent_matches(
@@ -2897,6 +2898,11 @@ mod startup_pending_tests {
         check_original_pair_published_restart(l::PRIVATE_DPOS_P11)
     }
     #[test]
+    fn dpos_s06_bob_restart_requires_complete_authenticated_successor() -> Result<()> {
+        check_original_pair_published_restart(l::PRIVATE_DPOS_S06_PREFLIGHT)?;
+        check_original_pair_published_restart(l::PRIVATE_DPOS_S06)
+    }
+    #[test]
     fn nam_s12_bob_restart_requires_complete_authenticated_successor() -> Result<()> {
         check_original_pair_published_restart(l::PRIVATE_NAM_S12_PREFLIGHT)?;
         check_original_pair_published_restart(l::PRIVATE_NAM_S12)
@@ -2927,7 +2933,7 @@ mod startup_pending_tests {
         published.native.head = [51; 32];
         published.native.command_kind = 2;
         let current = signed_statement(&pair, published.clone(), 10, false)?;
-        let selected_role = if l::is_nam_s12_root(Path::new(selected_root)) {
+        let selected_role = if l::is_bob_same_pair_recovery_root(Path::new(selected_root)) {
             "q"
         } else {
             "p"
@@ -5361,6 +5367,8 @@ fn published_successor_restart_work(work: &Path) -> bool {
         Path::new(l::PRIVATE_DPOS_P11).join("p/send"),
         Path::new(l::PRIVATE_NAM_S12_PREFLIGHT).join("q/send"),
         Path::new(l::PRIVATE_NAM_S12).join("q/send"),
+        Path::new(l::PRIVATE_DPOS_S06_PREFLIGHT).join("q/send"),
+        Path::new(l::PRIVATE_DPOS_S06).join("q/send"),
     ]
     .iter()
     .any(|selected| work.as_os_str() == selected.as_os_str())

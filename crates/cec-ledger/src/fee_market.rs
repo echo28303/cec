@@ -95,7 +95,7 @@ fn advisory_candidate(
         body.root = claim.native_root;
         body.nullifiers = claim.nullifiers.clone();
         body.outputs = claim.payout_commitment.into_iter().collect();
-        if fee > 0 {
+        if fee > 0 || claim.principal_atoms().map_err(LedgerError::Staking)? > 0 {
             let mut value = 1;
             while body.nullifiers.len() < MAX_INPUTS {
                 let field = advisory_field(value);
@@ -142,7 +142,17 @@ fn bound_advisory_proof(candidate: &mut Candidate) -> Result<()> {
             .checked_sub(24)
             .filter(|n| *n >= 2)
             .ok_or(LedgerError::Capacity)?;
-        let (claim, funding) = if candidate.body.fee == 0 {
+        let funded = candidate.body.fee > 0
+            || match &candidate.body.kind {
+                Kind::DposClaim { statement } => {
+                    cec_nam::dpos::Statement::decode(statement)
+                        .and_then(|claim| claim.principal_atoms())
+                        .map_err(LedgerError::Staking)?
+                        > 0
+                }
+                _ => false,
+            };
+        let (claim, funding) = if !funded {
             (vec![0; payload], vec![])
         } else {
             (vec![0], vec![0; payload - 1])

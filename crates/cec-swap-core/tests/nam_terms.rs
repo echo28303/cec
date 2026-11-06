@@ -783,19 +783,20 @@ fn native_adapter_binds_signed_core_external_deadline_and_policy_references() {
 }
 
 #[test]
-#[ignore = "real S01 approval to S02 proof integration; selected explicitly"]
+#[ignore = "real S01 approval to current native proof integration; selected explicitly"]
 fn genuine_approved_native_intent_funding() {
     use cec_nam::{
         note::{self, FieldBytes, Opening},
         proof::{NoteTree, SpendWitness},
-        swap::{Artifacts, Branch, EscrowOpening, Expectations, Prover, Verifier},
+        swap::{Artifacts, EscrowOpening, Prover},
     };
     use cec_swap_core::nam_intent::{ApprovedNativeIntent, native_intent};
     use std::{sync::Arc, time::Instant};
 
     // Local Merkle membership and synthetic native environment only. This real
-    // proof establishes component linkage, never authenticated funding/finality.
-    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    // proof establishes native candidate linkage, never authenticated funding/finality.
+    let artifacts =
+        Artifacts::shared(Arc::new(cec_nam::proof::Artifacts::derive().unwrap())).unwrap();
     let n = key();
     let e = key();
     let mut t = terms(&n, &e);
@@ -836,28 +837,28 @@ fn genuine_approved_native_intent_funding() {
         .unwrap();
     let prove_time = start.elapsed();
     let bytes = proof.encode().unwrap();
-    let verifier = Verifier::new(approved.intent().context.clone(), artifacts.clone()).unwrap();
-    let expectation = Expectations {
-        root: tree.root(),
-        escrow: escrow.commitment().unwrap(),
-        branch: Branch::Funding,
-        native_time: NOW,
-    };
+    let verifier =
+        cec_nam::proof::Verifier::new(approved.intent().context.clone(), artifacts.nam_artifacts())
+            .unwrap()
+            .with_swap_bindings(approved.intent().native_bindings);
     let start = Instant::now();
-    let checked = verifier
-        .verify(&bytes, approved.intent(), &expectation)
-        .unwrap();
+    let checked = verifier.verify(&bytes).unwrap();
     let verify_time = start.elapsed();
-    assert!(checked.statement() == &proof.statement);
-    assert!(checked.statement().outputs[0] == escrow.commitment().unwrap());
-    assert!(checked.statement().outputs[1] == principal_change.commitment().unwrap());
-    assert!(checked.statement().outputs[2] == fee_change.commitment().unwrap());
-    assert_eq!(checked.statement().fee, 5);
-    let mut altered = approved.intent().clone();
-    altered.principal -= 5;
-    assert!(verifier.verify(&bytes, &altered, &expectation).is_err());
+    assert!(checked.body().outputs[0] == escrow.commitment().unwrap());
+    assert!(checked.body().outputs[1] == principal_change.commitment().unwrap());
+    assert!(checked.body().outputs[2] == fee_change.commitment().unwrap());
+    assert_eq!(checked.body().fee, 5);
+    let mut altered = proof.clone();
+    altered.body.outputs.swap(0, 1);
+    assert!(altered.encode().is_err());
+    let mut altered = proof.clone();
+    altered.proof[0] ^= 1;
+    assert!(verifier.verify(&altered.encode().unwrap()).is_err());
+    let mut altered = proof.clone();
+    altered.proof.push(0);
+    assert!(verifier.verify(&altered.encode().unwrap()).is_err());
     println!(
-        "signed-S01 -> retained-approval -> real token funding: proof={} component={} prove_ms={} verify_ms={} nam={} component_profile={}",
+        "signed-S01 -> retained-approval -> real token funding: proof={} candidate={} prove_ms={} verify_ms={} nam={} swap_profile={}",
         proof.proof.len(),
         bytes.len(),
         prove_time.as_millis(),

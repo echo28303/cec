@@ -881,16 +881,50 @@ fn checked_validator_data(bytes: &[u8], height: u64) -> Result<(), HistoryError>
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| HistoryError::Evidence)?;
     let result = value.get("result").unwrap_or(&value);
+    let validators = result["validators"]
+        .as_array()
+        .ok_or(HistoryError::Evidence)?;
+    let count = validators.len();
     if !value["error"].is_null()
         || result["block_height"]
             .as_str()
             .and_then(|s| s.parse::<u64>().ok())
             != Some(height)
-        || result["count"].as_str() != Some("1")
-        || result["total"].as_str() != Some("1")
-        || result["validators"].as_array().is_none_or(|v| v.len() != 1)
+        || !matches!(count, 1 | 3 | 4)
+        || result["count"].as_str() != Some(count.to_string().as_str())
+        || result["total"].as_str() != Some(count.to_string().as_str())
     {
         return Err(HistoryError::Evidence);
+    }
+    // Multi-member carrier validation never selects membership. The original
+    // admitted genesis and signed native replay own the expected keys/powers.
+    // Reject pagination, duplicate keys and aliases before retaining DATA.
+    if count > 1 {
+        use sha2::{Digest, Sha256};
+        let mut keys = std::collections::BTreeSet::new();
+        let mut total = 0i64;
+        for validator in validators {
+            let key = &validator["pub_key"];
+            let public: [u8; 32] =
+                cec_api::decode(key["value"].as_str().ok_or(HistoryError::Evidence)?, 32)
+                    .map_err(|_| HistoryError::Evidence)?
+                    .try_into()
+                    .map_err(|_| HistoryError::Evidence)?;
+            let power = validator["voting_power"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or(HistoryError::Evidence)?;
+            total = total.checked_add(power).ok_or(HistoryError::Evidence)?;
+            if key["type"] != "tendermint/PubKeyEd25519"
+                || !keys.insert(public)
+                || power <= 0
+                || total > i64::MAX / 8
+                || validator["address"].as_str()
+                    != Some(hex::encode_upper(&Sha256::digest(public)[..20]).as_str())
+            {
+                return Err(HistoryError::Evidence);
+            }
+        }
     }
     // The pinned observer owns exact original-key/address, bounded positive
     // power, signed header hash and commit checks. Rust replay independently
@@ -1753,6 +1787,49 @@ mod inner_limit_tests {
             checked_validator_data(&vec![b' '; MAX_NATIVE_VALIDATORS + 1], 242),
             Err(HistoryError::Evidence)
         );
+    }
+
+    #[test]
+    fn native_validators_complete_s06_subset_data_refuses_truncation_duplicates_and_aliases() {
+        use sha2::{Digest, Sha256};
+        for count in [3usize, 4] {
+            let rows: Vec<_> = (1..=count)
+                .map(|i| {
+                    let key = [i as u8; 32];
+                    serde_json::json!({"address":hex::encode_upper(&Sha256::digest(key)[..20]),
+                    "pub_key":{"type":"tendermint/PubKeyEd25519","value":cec_api::encode(&key)},
+                    "voting_power":"10","proposer_priority":"0"})
+                })
+                .collect();
+            let value = serde_json::json!({"result":{"block_height":"242", "count":count.to_string(),
+                "total":count.to_string(),"validators":rows}});
+            assert!(checked_validator_data(&serde_json::to_vec(&value).unwrap(), 242).is_ok());
+            assert!(
+                checked_validator_data(&serde_json::to_vec(&value["result"]).unwrap(), 242).is_ok()
+            );
+            for (pointer, replacement) in [
+                ("/result/count", serde_json::json!("1")),
+                ("/result/total", serde_json::json!((count + 1).to_string())),
+                ("/result/block_height", serde_json::json!("243")),
+                (
+                    "/result/validators/1",
+                    value["result"]["validators"][0].clone(),
+                ),
+                (
+                    "/result/validators/1/address",
+                    serde_json::json!("00".repeat(20)),
+                ),
+                ("/result/validators/1/voting_power", serde_json::json!("0")),
+            ] {
+                let mut bad = value.clone();
+                *bad.pointer_mut(pointer).unwrap() = replacement;
+                assert_eq!(
+                    checked_validator_data(&serde_json::to_vec(&bad).unwrap(), 242),
+                    Err(HistoryError::Evidence),
+                    "{pointer}"
+                );
+            }
+        }
     }
 
     #[test]

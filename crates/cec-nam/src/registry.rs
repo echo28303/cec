@@ -116,7 +116,10 @@ impl Registry {
                     self.tokens.get(&asset).ok_or(Reject::Authorization)?,
                 )?;
             }
-            Kind::Transfer | Kind::FeeContribution { .. } | Kind::DposClaim { .. } => {}
+            Kind::Transfer
+            | Kind::FeeContribution { .. }
+            | Kind::DposClaim { .. }
+            | Kind::Swap { .. } => {}
             _ => return Err(Reject::Authorization),
         }
         Ok(())
@@ -178,7 +181,10 @@ impl Registry {
                 self.tokens.insert(asset, token);
                 Ok(id)
             }
-            Kind::Transfer | Kind::FeeContribution { .. } | Kind::DposClaim { .. } => Ok(id),
+            Kind::Transfer
+            | Kind::FeeContribution { .. }
+            | Kind::DposClaim { .. }
+            | Kind::Swap { .. } => Ok(id),
             _ => Err(Reject::Authorization),
         }
     }

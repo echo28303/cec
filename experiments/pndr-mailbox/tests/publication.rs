@@ -65,13 +65,14 @@ fn request_publication(
     q: p::Id,
     body: &[u8],
 ) -> R<Vec<u8>> {
-    let raw = v::request_for_capacity(op, cap, q, body, w::Capacity::S28LocalV1)?;
+    let capacity = s.publication_capacity()?;
+    let raw = v::request_for_capacity(op, cap, q, body, capacity)?;
     let h = v::Header::parse_for_capacity(
         raw.len() - 4,
         &raw[4..4 + v::HEADER],
         &s.pin(),
         m,
-        w::Capacity::S28LocalV1,
+        capacity,
     )?;
     s.handle_publication(&h, &raw[4 + v::HEADER..])
 }
@@ -98,6 +99,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new(label: &str) -> R<Self> {
+        Self::for_capacity(label, w::Capacity::S28LocalV1)
+    }
+    fn for_capacity(label: &str, capacity: w::Capacity) -> R<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let parent = std::env::temp_dir().join(format!(
             "pndr-current-publication-{}-{}",
@@ -119,6 +123,7 @@ impl Fixture {
                 session,
                 m.clone(),
                 clock.clone(),
+                capacity,
             )?,
             Self::domain(
                 &parent.join(format!("pub-{label}-b")),
@@ -126,6 +131,7 @@ impl Fixture {
                 session,
                 m.clone(),
                 clock.clone(),
+                capacity,
             )?,
         ];
         let mut original = [0; 160];
@@ -134,7 +140,7 @@ impl Fixture {
             chunk.copy_from_slice(&random()?);
         }
         let pair = w::Pair {
-            capacity: w::Capacity::S28LocalV1,
+            capacity,
             original,
             domains: std::array::from_fn(|i| w::Domain {
                 service: *d[i].e.pin.service(),
@@ -154,6 +160,7 @@ impl Fixture {
         session: p::Id,
         m: Arc<Metrics>,
         clock: Arc<Clock>,
+        capacity: w::Capacity,
     ) -> R<Domain> {
         let namespace = random()?;
         let stage = random()?;
@@ -162,20 +169,24 @@ impl Fixture {
             .into_iter()
             .map(|right| {
                 Ok(p::Grant {
-                    capacity: p::Capacity::S28LocalV1,
+                    capacity,
                     namespace,
                     id: if right == 1 { stage } else { random()? },
                     right,
-                    max_object: w::Capacity::S28LocalV1.max_object() as u32,
+                    max_object: capacity.max_object() as u32,
                     max_bytes: w::S28Local::NAMESPACE_BYTES,
                     max_objects: w::S28Local::NAMESPACE_OBJECTS,
                     generation: 1,
                 })
             })
             .collect::<R<Vec<_>>>()?;
-        // The exact current policy owns reserve, capacity and funding bounds.
-        // Tests never mutate an old policy into a current one.
-        let policy = a::Policy::s28_local(random()?, random()?, ORIGIN)?;
+        // Both local capacities share the S28 namespace/funding envelope; I5
+        // changes the native-history horizon. Select the exact signed policy
+        // before provisioning, rather than mutating an enrolled capacity.
+        let policy = match capacity {
+            w::Capacity::S28LocalV1 => a::Policy::s28_local(random()?, random()?, ORIGIN)?,
+            w::Capacity::DposI5LocalV1 => a::Policy::dpos_i5_local(random()?, random()?, ORIGIN)?,
+        };
         let fields = (1..=3)
             .map(|right| {
                 Ok(a::PermissionFields {
@@ -195,12 +206,7 @@ impl Fixture {
         let lane_id = random()?;
         let lane = j::LaneFields {
             lane: lane_id,
-            config: w::Capacity::S28LocalV1.config_binding(
-                namespace,
-                policy.account,
-                policy.id,
-                lane_id,
-            ),
+            config: capacity.config_binding(namespace, policy.account, policy.id, lane_id),
             writer_generation: 1,
             writer_session: session,
             writer_grant: random()?,
@@ -384,7 +390,7 @@ impl Fixture {
             }
         }
         let s = w::Statement {
-            capacity: w::Capacity::S28LocalV1,
+            capacity: self.pair.capacity,
             pair: wire(self.pair.identity())?,
             request: random()?,
             kind,
@@ -542,6 +548,149 @@ fn publication_abort_before_b_prepare_is_terminal() -> R {
         Err(Error::Stale)
     ))
 }
+/// Actual provider transport over a disposable funded original pair. A valid
+/// current-WRITER success distinguishes a later FENCE refusal from codec denial.
+#[test]
+fn dpos_current_writer_probe_authenticates_before_and_refuses_after_fence() -> R {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        thread,
+        time::Duration,
+    };
+    fn exchange(socket: &Path, raw: &[u8]) -> R<Vec<u8>> {
+        let pinned = mailbox::local_socket::PinnedSocketPath::new(socket)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let mut stream =
+            UnixStream::connect(pinned.kernel_path()).map_err(|_| Error::StorageUnavailable)?;
+        pinned
+            .check_current()
+            .map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .write_all(raw)
+            .map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let mut bytes = Vec::new();
+        stream
+            .take(4096)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::StorageUnavailable)?;
+        Ok(bytes)
+    }
+    fn probe(f: &mut Fixture, current: bool, original: &w::Committed) -> R {
+        drop(f.d[0].store.take());
+        let socket = f.d[0].root.join("m.sock");
+        let node = Node::open_with_clock(&f.d[0].root, f.m.clone(), f.clock.clone())?;
+        let store = node.test_store();
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_stop = stop.clone();
+        let child = thread::spawn(move || node.serve(child_stop));
+        let result = (|| {
+            let capacity = f.pair.capacity;
+            let query = random()?;
+            let request = v::request_for_capacity(
+                v::CURRENT_WRITER_AUTHORITY,
+                &f.d[0].credentials.writer,
+                query,
+                &[],
+                capacity,
+            )?;
+            need(request.len() == v::HEADER + 4)?;
+            need(
+                v::request_for_capacity(
+                    v::CURRENT_WRITER_AUTHORITY,
+                    &f.d[0].credentials.writer,
+                    query,
+                    &[1],
+                    capacity,
+                )
+                .is_err(),
+            )?;
+            let before = (
+                store.test_oracle()?,
+                store.test_publication_oracle()?,
+                store.test_publication_metadata()?,
+                store
+                    .publication_history_data()?
+                    .into_iter()
+                    .map(|tx| tx.encode())
+                    .collect::<R<Vec<_>>>()?,
+            );
+            let metrics = f.m.snapshot();
+            let response = exchange(&socket, &request)?;
+            if current {
+                need(
+                    v::response_body_for_capacity(
+                        &response,
+                        v::CURRENT_WRITER_AUTHORITY,
+                        &query,
+                        capacity,
+                    )?
+                    .is_empty(),
+                )?;
+            } else {
+                let mut denied = 43u32.to_be_bytes().to_vec();
+                denied.extend(b"PNDRS09R\x01");
+                denied.extend([0, 1]);
+                denied.extend([0; 32]);
+                need(response == denied)?;
+            }
+            let after = (
+                store.test_oracle()?,
+                store.test_publication_oracle()?,
+                store.test_publication_metadata()?,
+                store
+                    .publication_history_data()?
+                    .into_iter()
+                    .map(|tx| tx.encode())
+                    .collect::<R<Vec<_>>>()?,
+            );
+            need(before == after)?;
+            let observed = f.m.snapshot();
+            need(
+                observed[metric::BODY_ALLOCS] == metrics[metric::BODY_ALLOCS]
+                    && observed[metric::BODY_LIVE] == metrics[metric::BODY_LIVE],
+            )?;
+            // The original READ credential still retrieves the exact old signed
+            // transaction through the ordinary historical DATA operation.
+            let query = random()?;
+            let request = v::request_for_capacity(
+                v::GET,
+                &f.d[0].credentials.read,
+                query,
+                &wire(original.statement().identity())?,
+                capacity,
+            )?;
+            let response = exchange(&socket, &request)?;
+            let body = v::response_body_for_capacity(&response, v::GET, &query, capacity)?;
+            let historical = v::Transaction::parse(body, &f.pair)?;
+            need(historical.statement == *original.statement() && historical.records.len() == 5)
+        })();
+        stop.store(true, Ordering::SeqCst);
+        let joined = child.join().map_err(|_| Error::StorageUnavailable)?;
+        drop(store);
+        joined?;
+        f.d[0].store = Some(Store::open_with_clock(
+            &f.d[0].root,
+            f.m.clone(),
+            f.clock.clone(),
+        )?);
+        result
+    }
+    let mut fixture = Fixture::for_capacity("dpos-writer-probe", w::Capacity::DposI5LocalV1)?;
+    let original = fixture.bootstrap()?;
+    probe(&mut fixture, true, &original)?;
+    let fence = fixture.statement(w::FENCE)?;
+    fixture.commit(&fence)?;
+    probe(&mut fixture, false, &original)
+}
+
 #[test]
 fn publication_commit_before_fence_retains_historical_decision() -> R {
     let f = Fixture::new("historical")?;

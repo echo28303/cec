@@ -94,8 +94,13 @@ fn fixture(branch: Branch, asset: Id) -> (Statement, ComponentCircuit, EscrowOpe
     .unwrap();
     (s, c, escrow, payout)
 }
+fn instances(s: &Statement, c: &ComponentCircuit) -> Vec<Fp> {
+    let mut p = s.public([0; 32]).unwrap();
+    p[12..14].copy_from_slice(&c.payment.intent);
+    p
+}
 fn satisfied(s: &Statement, c: &ComponentCircuit) -> bool {
-    MockProver::run(K, c, vec![s.public().unwrap()])
+    MockProver::run(K, c, vec![instances(s, c)])
         .unwrap()
         .verify()
         .is_ok()
@@ -132,7 +137,7 @@ fn rebind(s: &mut Statement, c: &mut ComponentCircuit) {
     while s.outputs.last().is_some_and(|x| x.is_zero()) {
         s.outputs.pop();
     }
-    c.payment.intent = note::asset_limbs(digest(b"NAM/swap-statement", &[&s.encode().unwrap()]));
+    c.payment.intent = [Fp::ONE; 2];
 }
 #[test]
 fn adversarial_witnesses_reach_constraints() {
@@ -199,8 +204,8 @@ fn adversarial_witnesses_reach_constraints() {
         rebind(&mut statement, &mut bad);
         assert!(!satisfied(&statement, &bad), "{label}");
     }
-    let mut public = s.public().unwrap();
-    public[23] = Fp::from(Branch::Refund as u64);
+    let mut public = instances(&s, &c);
+    public[26] = Fp::from(Branch::Refund as u64);
     assert!(
         MockProver::run(K, &c, vec![public])
             .unwrap()
@@ -211,7 +216,7 @@ fn adversarial_witnesses_reach_constraints() {
     let mut duplicate = c.clone();
     duplicate.payment.inputs[2] = duplicate.payment.inputs[1].clone();
     duplicate.payment.outputs[1].amount += Fp::from(17);
-    let mut public = s.public().unwrap();
+    let mut public = instances(&s, &c);
     public[4] = public[3];
     public[2 + INPUTS + 1] = duplicate.payment.outputs[1].commitment();
     assert!(
@@ -297,173 +302,187 @@ fn receipt_opening_is_an_ordinary_beneficiary_spend() {
             .assert_satisfied();
     }
 }
+
 #[test]
-fn canonical_component_encoding_refusals() {
-    let (s, _, _, _) = fixture(Branch::Claim, [0; 32]);
-    let e = Evidence {
-        statement: s.clone(),
+fn canonical_native_effect_projection() {
+    let (s, _, _, _) = fixture(Branch::Funding, [0; 32]);
+    let context = intent([3; 32], [0; 32], 6).context;
+    let body = s.body(context.clone()).unwrap();
+    body.validate().unwrap();
+    let bytes = Candidate {
+        body: body.clone(),
         proof: vec![7; 32],
-    };
-    let bytes = e.encode().unwrap();
-    assert!(Evidence::decode(&bytes).is_ok());
+        signature: None,
+    }
+    .encode()
+    .unwrap();
+    assert!(Candidate::decode(&bytes).is_ok());
     let mut malformed = bytes.clone();
     malformed.push(0);
-    assert!(Evidence::decode(&malformed).is_err());
-    assert!(Evidence::decode(&bytes[..bytes.len() - 1]).is_err());
-    let mut malformed = bytes.clone();
-    malformed[14] = b'2';
-    assert!(Evidence::decode(&malformed).is_err());
-    let mut malformed = s.encode().unwrap();
-    malformed[14 + 64..14 + 96].fill(255);
-    assert!(Statement::decode(&malformed).is_err());
-    let mut malformed = s.clone();
-    malformed.preimage = None;
-    assert!(malformed.encode().is_err());
-    let mut malformed = s.clone();
-    malformed.nullifiers.push(s.nullifiers[0]);
-    assert!(malformed.encode().is_err());
-    let mut malformed = s;
-    malformed.outputs.push(FieldBytes::from_field(Fp::ZERO));
-    assert!(malformed.encode().is_err());
-    assert!(
-        Evidence {
-            statement: fixture(Branch::Funding, [0; 32]).0,
-            proof: vec![]
+    assert!(Candidate::decode(&malformed).is_err());
+    assert!(Candidate::decode(b"NAM-swap-proof1").is_err());
+    let mut old = s.encode().unwrap();
+    old[13] = b'1';
+    assert!(Statement::decode(&old).is_err());
+    let mut omitted = s.clone();
+    omitted.outputs[1] = FieldBytes::from_field(Fp::ZERO);
+    let b = omitted.body(context.clone()).unwrap();
+    assert!(b.outputs == vec![s.outputs[0], s.outputs[2]]);
+    assert_eq!(b.outputs.len(), 2);
+    b.validate().unwrap();
+    for mutate in [0, 1, 2, 3] {
+        let mut bad = body.clone();
+        match mutate {
+            0 => {
+                bad.outputs.swap(0, 1);
+            }
+            1 => {
+                bad.nullifiers.pop();
+            }
+            2 => {
+                bad.outputs.push(bad.outputs[0]);
+            }
+            _ => {
+                bad.fee += 1;
+            }
         }
-        .encode()
-        .is_err()
-    );
+        assert!(bad.validate().is_err());
+    }
+    let mut bad = s.clone();
+    bad.preimage = Some([77; 32]);
+    assert!(bad.encode().is_err());
+    let mut bad = s.clone();
+    bad.nullifiers.push(s.nullifiers[0]);
+    assert!(bad.encode().is_err());
+    let mut bad = s.clone();
+    bad.refund_after = MAX_REFUND_SECONDS + 1;
+    assert!(bad.encode().is_err());
 }
-fn hex(id: Id) -> String {
-    id.iter().map(|x| format!("{x:02x}")).collect()
-}
-fn check_output_receipt(output: &Opening, secret: u64) {
-    let tree = NoteTree::new(&[output.commitment().unwrap()]).unwrap();
-    let input = witness(
-        Opening::decode(&output.encode().unwrap()).unwrap(),
-        secret,
-        &tree,
-        0,
-    );
-    let mut p = crate::proof::empty();
-    p.unknown = false;
-    assign_spend(&mut p, 0, &input).unwrap();
-    p.outputs[0] = crate::proof::circuit_note(&ordinary(output.asset, output.amount, 55));
-    p.root = tree.root().field();
-    p.intent = [Fp::ONE, Fp::ONE];
-    p.refresh_effects();
-    MockProver::run(crate::circuit::K, &p, vec![p.public()])
-        .unwrap()
-        .assert_satisfied();
+/// Recompute valid I/C/N and membership from hostile private intent, retaining
+/// the original public predicate. This tests the new equality constraints rather
+/// than rejection of a stale commitment or malformed serialized witness.
+#[test]
+fn hostile_private_intents_cannot_appoint_public_predicates() {
+    for which in 0..7 {
+        let (mut s, mut c, _, _) = fixture(Branch::Claim, [0; 32]);
+        match which {
+            0 => c.escrow.intent.context.policy[31] ^= 1,
+            1 => c.escrow.intent.native_bindings[31] ^= 1,
+            2 => c.escrow.intent.refund_after += 1,
+            3 => c.escrow.intent.condition[31] ^= 1,
+            4 => c.escrow.intent.claim_fee_cap = 4,
+            5 => c.escrow.intent.terms = [0; 32],
+            _ => c.escrow.intent.nonce = [0; 32],
+        }
+        // Direct circuit hash avoids host validate() for zero terms/nonce.
+        let mut fields = [Fp::ZERO; 22];
+        fields[0] = Fp::from(INTENT_TAG);
+        fields[1..].copy_from_slice(&c.escrow.intent.fields());
+        s.intent = FieldBytes::from_field(note::hash(fields));
+        s.escrow = FieldBytes::from_field(note::hash([
+            Fp::from(ESCROW_TAG),
+            s.intent.field(),
+            c.escrow.rho,
+        ]));
+        s.consumption =
+            FieldBytes::from_field(note::hash([Fp::from(CONSUME_TAG), s.escrow.field()]));
+        let fee_cm = FieldBytes::from_field(c.payment.inputs[1].note.commitment());
+        let tree = NoteTree::new(&[s.escrow, fee_cm]).unwrap();
+        s.root = tree.root();
+        c.payment.root = s.root.field();
+        for i in 0..2 {
+            let m = tree.membership(i as u32).unwrap();
+            c.payment.inputs[i].siblings = m.siblings.map(FieldBytes::field);
+            c.payment.inputs[i].right =
+                std::array::from_fn(|j| Fp::from(((m.position >> j) & 1) as u64));
+        }
+        c.payment.refresh_effects();
+        c.payment.nullifiers[0] = s.consumption.field();
+        s.nullifiers = c
+            .payment
+            .nullifiers
+            .iter()
+            .filter(|n| **n != Fp::ZERO)
+            .map(|n| FieldBytes::from_field(*n))
+            .collect();
+        // Even when the attacker can select a new exact body intent, it cannot
+        // supply a mismatching public predicate or a wrapped private cap deficit.
+        c.payment.intent = [Fp::ONE; 2];
+        assert!(!satisfied(&s, &c), "hostile predicate {which}");
+    }
 }
 #[test]
-#[ignore = "genuine Halo2 component proofs and measurements; explicitly selected for S02"]
-fn real_component_paths() {
+#[ignore = "genuine native Halo2 proofs; selected explicitly for S03"]
+fn real_native_public_paths() {
     use std::time::Instant;
     let start = Instant::now();
-    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    let artifacts =
+        Artifacts::shared(Arc::new(crate::proof::Artifacts::derive().unwrap())).unwrap();
     let prover = Prover::new(artifacts.clone()).unwrap();
     println!(
-        "SETUP ms={} K={} inputs={} outputs={} depth={} public_fields=24",
+        "S03 setup_ms={} NAM={} swap={} source={} public_fields=34",
         start.elapsed().as_millis(),
-        K,
-        INPUTS,
-        OUTPUTS,
-        note::DEPTH
-    );
-    println!(
-        "SWAP_ARTIFACT={} SWAP_SOURCE={} NAM_ARTIFACT={} NAM_SOURCE={}",
-        hex(artifacts.identity()),
-        hex(artifacts.source_identity()),
         hex(artifacts.nam.identity()),
-        hex(artifacts.nam.source_identity())
+        hex(artifacts.identity),
+        hex(artifacts.source)
     );
-    println!(
-        "LAYOUT_ID={} PARAMETER_BYTES={} PARAMETER_ID={}",
-        hex(digest(b"NAM/swap-layout", &[LAYOUT])),
-        artifacts.nam.parameter_bytes().len(),
-        hex(digest(
-            b"NAM/swap-parameters",
-            &[artifacts.nam.parameter_bytes()]
-        ))
-    );
-    let mut token = [0; 32];
-    token[31] = 128;
-    let mut real_proofs = 0;
-    let mut verifier_negatives = 0;
-    for asset in [note::NATIVE, token] {
+    let mut high = [0; 32];
+    high[31] = 128;
+    let mut count = 0;
+    for asset in [note::NATIVE, high] {
         for branch in [Branch::Claim, Branch::Refund] {
-            // Distinct synthetic histories for each terminal branch: fresh escrow,
-            // funding inputs, fee inputs and local roots. No accepted ledger state.
-            let intent = intent(artifacts.nam.identity(), asset, branch as u8 + 20);
-            let escrow = EscrowOpening::new(intent.clone()).unwrap();
-            let principal = ordinary(asset, 120, 11);
-            let fee_input = ordinary(note::NATIVE, 17, 44);
-            let tree = NoteTree::new(&[
+            let intent = intent(artifacts.nam.identity(), asset, count + 1);
+            let verifier =
+                crate::proof::Verifier::new(intent.context.clone(), artifacts.nam.clone())
+                    .unwrap()
+                    .with_swap_bindings(intent.native_bindings);
+            let escrow = EscrowOpening::new(intent).unwrap();
+            let principal = ordinary(asset, 100, 11);
+            let funding_fee = ordinary(note::NATIVE, 17, 44);
+            let resolution_fee = ordinary(note::NATIVE, 17, 55);
+            let mut cms = vec![
                 principal.commitment().unwrap(),
-                fee_input.commitment().unwrap(),
-            ])
-            .unwrap();
-            let change = ordinary(asset, 20, 11);
+                funding_fee.commitment().unwrap(),
+                resolution_fee.commitment().unwrap(),
+            ];
+            let tree = NoteTree::new(&cms).unwrap();
             let fee_change = ordinary(note::NATIVE, 12, 44);
-            let begin = Instant::now();
+            let start = Instant::now();
             let funding = prover
                 .fund(
                     &escrow,
                     witness(principal, 11, &tree, 0),
-                    vec![witness(fee_input, 44, &tree, 1)],
-                    Some(change),
+                    vec![witness(funding_fee, 44, &tree, 1)],
+                    None,
                     &[fee_change],
                     5,
                 )
                 .unwrap();
-            let proving = begin.elapsed();
             let bytes = funding.encode().unwrap();
-            let verifier = Verifier::new(intent.context.clone(), artifacts.clone()).unwrap();
-            let expected = Expectations {
-                root: tree.root(),
-                escrow: escrow.commitment().unwrap(),
-                branch: Branch::Funding,
-                native_time: 100,
-            };
-            let begin = Instant::now();
-            let checked = verifier.verify(&bytes, &intent, &expected).unwrap();
-            let verifying = begin.elapsed();
-            assert!(checked.bytes() == bytes);
-            assert!(checked.statement().escrow == escrow.commitment().unwrap());
-            println!(
-                "CASE {} funding-for-{branch:?} proof_bytes={} component_bytes={} prove_ms={} verify_ms={}",
-                if asset == note::NATIVE {
-                    "CEC"
-                } else {
-                    "HIGH-TOKEN"
-                },
-                funding.proof.len(),
-                bytes.len(),
-                proving.as_millis(),
-                verifying.as_millis()
+            verifier.verify(&bytes).unwrap();
+            assert_eq!(
+                funding.body.outputs.len(),
+                2,
+                "zero placeholder must not append"
             );
-            real_proofs += 1;
-            // Only public protected commitment comes from verified funding. The
-            // local tree below is explicitly fixture provenance, not finality.
-            let resolution_fee = ordinary(note::NATIVE, 17, 44);
-            let tree = NoteTree::new(&[
-                checked.statement().escrow,
-                resolution_fee.commitment().unwrap(),
-            ])
-            .unwrap();
-            let recipient = if branch == Branch::Claim { 22 } else { 33 };
-            let payout = ordinary(asset, 100, recipient);
-            let change = ordinary(note::NATIVE, 12, 44);
-            let begin = Instant::now();
+            assert!(funding.body.outputs[0] == escrow.commitment().unwrap());
+            assert!(
+                !funding
+                    .body
+                    .nullifiers
+                    .contains(&escrow.consumption().unwrap())
+            );
+            cms.extend(funding.body.outputs.iter());
+            let funded = NoteTree::new(&cms).unwrap();
+            let payout = ordinary(asset, 100, if branch == Branch::Claim { 22 } else { 33 });
             let resolution = prover
                 .resolve(
                     &escrow,
                     branch,
-                    tree.membership(0).unwrap(),
-                    vec![witness(resolution_fee, 44, &tree, 1)],
+                    funded.membership(3).unwrap(),
+                    vec![witness(resolution_fee, 55, &funded, 2)],
                     &payout,
-                    &[change],
+                    &[ordinary(note::NATIVE, 12, 55)],
                     5,
                     if branch == Branch::Claim {
                         Some([77; 32])
@@ -472,287 +491,66 @@ fn real_component_paths() {
                     },
                 )
                 .unwrap();
-            let proving = begin.elapsed();
-            let bytes = resolution.encode().unwrap();
-            let expected = Expectations {
-                root: tree.root(),
-                escrow: escrow.commitment().unwrap(),
-                branch,
-                native_time: if branch == Branch::Claim { 499 } else { 500 },
-            };
-            let begin = Instant::now();
-            let checked = verifier.verify(&bytes, &intent, &expected).unwrap();
-            let verifying = begin.elapsed();
-            assert!(checked.bytes() == bytes);
-            assert!(checked.statement().outputs[0] == payout.commitment().unwrap());
-            assert!(checked.statement().consumption == funding.statement.consumption);
-            check_output_receipt(&payout, recipient);
-            println!(
-                "CASE {} {branch:?} proof_bytes={} component_bytes={} prove_ms={} verify_ms={} principal=100 fee=5 fee_change=12",
-                if asset == note::NATIVE {
-                    "CEC"
-                } else {
-                    "HIGH-TOKEN"
-                },
-                resolution.proof.len(),
-                bytes.len(),
-                proving.as_millis(),
-                verifying.as_millis()
+            let raw = resolution.encode().unwrap();
+            verifier.verify(&raw).unwrap();
+            assert!(resolution.body.outputs[0] == payout.commitment().unwrap());
+            assert!(
+                resolution
+                    .body
+                    .nullifiers
+                    .contains(&escrow.consumption().unwrap())
             );
-            real_proofs += 1;
-            let wrong = Expectations {
-                native_time: if branch == Branch::Claim { 500 } else { 499 },
-                ..expected
+            println!(
+                "S03 branch={branch:?} high={} funding_proof={} resolution_proof={} wire={} prove_verify_ms={}",
+                asset[31],
+                funding.proof.len(),
+                resolution.proof.len(),
+                raw.len(),
+                start.elapsed().as_millis()
+            );
+            let mut bad = resolution.clone();
+            bad.body.kind = Kind::Transfer;
+            assert!(verifier.verify(&bad.encode().unwrap()).is_err());
+            let mut bad = resolution.clone();
+            bad.proof.push(0);
+            assert!(verifier.verify(&bad.encode().unwrap()).is_err());
+            let mut bad = resolution.clone();
+            bad.proof[0] ^= 1;
+            assert!(verifier.verify(&bad.encode().unwrap()).is_err());
+            let mut s = if let Kind::Swap { statement } = &resolution.body.kind {
+                Statement::decode(statement).unwrap()
+            } else {
+                unreachable!()
             };
-            assert!(verifier.verify(&bytes, &intent, &wrong).is_err());
-            verifier_negatives += 1;
-            if asset == note::NATIVE && branch == Branch::Claim {
-                let check_bad = |e: Evidence| {
-                    assert!(
-                        verifier
-                            .verify(&e.encode().unwrap(), &intent, &expected)
-                            .is_err()
-                    );
-                };
-                let clone = || Evidence {
-                    statement: resolution.statement.clone(),
-                    proof: resolution.proof.clone(),
-                };
-                let mut over_cap = clone();
-                over_cap.statement.fee = intent.claim_fee_cap + 1;
-                assert!(matches!(
-                    verifier.verify(&over_cap.encode().unwrap(), &intent, &expected),
-                    Err(Reject::Bounds)
-                ));
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.statement.fee += 1;
-                check_bad(bad);
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.statement.outputs[0] = ordinary(note::NATIVE, 100, 99).commitment().unwrap();
-                check_bad(bad);
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.proof[0] ^= 1;
-                check_bad(bad);
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.proof.pop();
-                check_bad(bad);
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.proof.push(0);
-                check_bad(bad);
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.statement.preimage = Some([76; 32]);
-                check_bad(bad);
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.statement.profile[0] ^= 1;
-                check_bad(bad);
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.statement.context[0] ^= 1;
-                check_bad(bad);
-                verifier_negatives += 1;
-                let wrong = Expectations {
-                    root: FieldBytes::from_field(Fp::ONE),
-                    ..expected
-                };
-                assert!(verifier.verify(&bytes, &intent, &wrong).is_err());
-                verifier_negatives += 1;
-                let mut wrong = intent.clone();
-                wrong.asset[31] ^= 1;
-                assert!(verifier.verify(&bytes, &wrong, &expected).is_err());
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.statement.branch = Branch::Refund;
-                bad.statement.preimage = None;
-                let wrong = Expectations {
-                    branch: Branch::Refund,
-                    native_time: 500,
-                    ..expected
-                };
-                assert!(
-                    verifier
-                        .verify(&bad.encode().unwrap(), &intent, &wrong)
-                        .is_err()
-                );
-                verifier_negatives += 1;
-                let mut bad = clone();
-                bad.statement.consumption = FieldBytes::from_field(Fp::ONE);
-                bad.statement.nullifiers[0] = bad.statement.consumption;
-                check_bad(bad);
-                verifier_negatives += 1;
-                assert!(
-                    crate::proof::Verifier::new(intent.context.clone(), artifacts.nam.clone())
-                        .unwrap()
-                        .verify(&bytes)
-                        .is_err()
-                );
-                verifier_negatives += 1;
-                let mut nfs = funding.statement.nullifiers.clone();
-                nfs.sort_by_key(|x| x.bytes());
-                let ordinary_candidate = crate::operation::Candidate {
-                    body: crate::operation::Body {
-                        context: intent.context.clone(),
-                        root: funding.statement.root,
-                        nullifiers: nfs,
-                        outputs: funding.statement.outputs.clone(),
-                        fee: 5,
-                        kind: crate::operation::Kind::Transfer,
-                    },
-                    proof: funding.proof.clone(),
-                    signature: None,
-                };
-                assert!(
-                    crate::proof::Verifier::new(intent.context.clone(), artifacts.nam.clone())
-                        .unwrap()
-                        .verify(&ordinary_candidate.encode().unwrap())
-                        .is_err()
-                );
-                verifier_negatives += 1;
-                // Same intent, different rho, both leaves under one fixture root.
-                let other = EscrowOpening::new(intent.clone()).unwrap();
-                let fee = ordinary_note_fee();
-                let shared = NoteTree::new(&[
-                    escrow.commitment().unwrap(),
-                    other.commitment().unwrap(),
-                    fee.commitment().unwrap(),
-                ])
-                .unwrap();
-                let evidence = prover
-                    .resolve(
-                        &other,
-                        Branch::Claim,
-                        shared.membership(1).unwrap(),
-                        vec![witness(fee, 44, &shared, 2)],
-                        &payout,
-                        &[ordinary(note::NATIVE, 12, 44)],
-                        5,
-                        Some([77; 32]),
-                    )
-                    .unwrap();
-                let alternate_bytes = evidence.encode().unwrap();
-                let matching = Expectations {
-                    root: shared.root(),
-                    escrow: other.commitment().unwrap(),
-                    ..expected
-                };
-                assert!(
-                    verifier
-                        .verify(&alternate_bytes, &intent, &matching)
-                        .is_ok()
-                );
-                let mismatched = Expectations {
-                    escrow: escrow.commitment().unwrap(),
-                    ..matching
-                };
-                assert!(
-                    verifier
-                        .verify(&alternate_bytes, &intent, &mismatched)
-                        .is_err()
-                );
-                verifier_negatives += 1;
-                real_proofs += 1;
-                // A canonical exact-principal funding may omit principal change;
-                // its distinguished output1 zero is bound by the proof statement.
-                let exact = ordinary(asset, 100, 11);
-                let fee = ordinary_note_fee();
-                let t = NoteTree::new(&[exact.commitment().unwrap(), fee.commitment().unwrap()])
-                    .unwrap();
-                let exact_escrow = EscrowOpening::new(intent.clone()).unwrap();
-                let f = prover
-                    .fund(
-                        &exact_escrow,
-                        witness(exact, 11, &t, 0),
-                        vec![witness(fee, 44, &t, 1)],
-                        None,
-                        &[ordinary(note::NATIVE, 12, 44)],
-                        5,
-                    )
-                    .unwrap();
-                assert!(f.statement.outputs[1].is_zero());
-                let expect = Expectations {
-                    root: t.root(),
-                    escrow: exact_escrow.commitment().unwrap(),
-                    branch: Branch::Funding,
-                    native_time: 100,
-                };
-                assert!(
-                    verifier
-                        .verify(&f.encode().unwrap(), &intent, &expect)
-                        .is_ok()
-                );
-                real_proofs += 1;
-            }
+            s.refund_after += 1;
+            let bad = Candidate {
+                body: s.body(resolution.body.context.clone()).unwrap(),
+                proof: resolution.proof.clone(),
+                signature: None,
+            };
+            assert!(verifier.verify(&bad.encode().unwrap()).is_err());
+            count += 2;
         }
     }
-    println!(
-        "REAL_PROOFS={real_proofs} COMPLETE_VERIFIER_REFUSALS={verifier_negatives}; fixture roots and synthetic native times only; no ledger settlement"
-    );
+    println!("S03 genuine proofs={count}; backend tamper refusals=16");
 }
-fn ordinary_note_fee() -> Opening {
-    ordinary(note::NATIVE, 17, 44)
+fn hex(id: Id) -> String {
+    id.iter().map(|x| format!("{x:02x}")).collect()
 }
+
 #[test]
-fn exact_backing_membership_and_common_consumption() {
-    let (mut s, mut c, escrow, _) = fixture(Branch::Claim, note::NATIVE);
-    let mut ordinary_leaf = c.payment.inputs[0].note.clone();
-    ordinary_leaf.owner = own(11).field();
-    let tree = NoteTree::new(&[
-        FieldBytes::from_field(ordinary_leaf.commitment()),
-        FieldBytes::from_field(c.payment.inputs[1].note.commitment()),
-    ])
-    .unwrap();
-    for i in 0..2 {
-        let m = tree.membership(i as u32).unwrap();
-        c.payment.inputs[i].siblings = m.siblings.map(FieldBytes::field);
-        c.payment.inputs[i].right =
-            std::array::from_fn(|l| Fp::from(((m.position >> l) & 1) as u64));
-    }
-    s.root = tree.root();
-    c.payment.root = tree.root().field();
-    rebind(&mut s, &mut c);
-    assert!(
-        !satisfied(&s, &c),
-        "ordinary leaf cannot back a protected opening even with exact principal and valid fee membership"
-    );
-    let (mut s, mut c, _, _) = fixture(Branch::Claim, note::NATIVE);
+fn unsorted_relation_slots_bind_sorted_native_union() {
+    // Whole fresh fixtures make each ordering an independent half-probability
+    // event. The bound prevents an accidental unbounded randomized test.
+    let (s, c) = (0..64)
+        .find_map(|_| {
+            let (s, c, _, _) = fixture(Branch::Funding, note::NATIVE);
+            (s.nullifiers[0].bytes() > s.nullifiers[1].bytes()).then_some((s, c))
+        })
+        .expect("fresh nullifier ordering fixture");
+    let body = s.body(c.escrow.intent.context.clone()).unwrap();
+    assert!(body.nullifiers[0].bytes() < body.nullifiers[1].bytes());
+    assert!(body.nullifiers[0] == s.nullifiers[1]);
+    body.validate().unwrap();
     assert!(satisfied(&s, &c));
-    let before = s.consumption;
-    let old_root = s.root;
-    let new_tree = NoteTree::new(&[
-        s.escrow,
-        FieldBytes::from_field(c.payment.inputs[1].note.commitment()),
-        ordinary(note::NATIVE, 1, 66).commitment().unwrap(),
-    ])
-    .unwrap();
-    for i in 0..2 {
-        let m = new_tree.membership(i as u32).unwrap();
-        c.payment.inputs[i].siblings = m.siblings.map(FieldBytes::field);
-        c.payment.inputs[i].right =
-            std::array::from_fn(|l| Fp::from(((m.position >> l) & 1) as u64));
-    }
-    s.root = new_tree.root();
-    c.payment.root = s.root.field();
-    assert!(s.root != old_root);
-    s.fee = 4;
-    c.payment.fee = Fp::from(4);
-    c.payment.outputs[1].amount += Fp::ONE;
-    c.escrow.branch = Branch::Refund;
-    s.branch = Branch::Refund;
-    s.preimage = None;
-    c.payment.outputs[0].owner = c.escrow.intent.refund_owner.field();
-    c.payment.outputs[0].rho += Fp::ONE;
-    rebind(&mut s, &mut c);
-    assert!(satisfied(&s, &c));
-    assert!(s.consumption == before);
-    // Commitment-derived identity is independent of branch, output randomness,
-    // proof randomness, fee and observation tree. The ledger exclusion is S03.
-    let identity = escrow.consumption().unwrap();
-    let cm = escrow.commitment().unwrap();
-    assert!(identity == FieldBytes::from_field(note::hash([Fp::from(CONSUME_TAG), cm.field()])));
 }

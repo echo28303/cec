@@ -676,7 +676,8 @@ Predecessor initialization/profile dispatch and fee burning have been removed
 from the common ledger. Ordinary owner send/protection/import uses the current
 NAM implementation. Current original-kit/contact/field primitives and independent
 external-chain adapters remain for their live purposes. The old native swap and recovery
-monetary paths are removed; no NAM-compatible native swap is implied. Unsupported
+monetary paths are removed. The isolated S03 replacement below implements local
+native settlement; wallet/external execution remains unavailable. Unsupported
 predecessor initialization entry points refuse. The old standalone generators,
 common-ledger proof fixtures
 and orphan generation scripts were removed. Historical reports/private runtime
@@ -685,3 +686,13 @@ data remain untouched.
 The current S11 component checks and S12 native journey establish their recorded
 settlement/replay and owner/private boundaries. No broader campaign, arbitrary
 profile/root, public activation or real-fund authority follows from this contract.
+
+## Local native swap settlement (S03)
+
+The isolated swaps lane joins the reviewed DPoS monetary prefix and admits
+`Kind::Swap` only through `cec-network-swaps-s03-core-v1`. Public predicates,
+exact candidate binding, protected-domain backing, prior-committed refund time,
+retained conflict authority and separate CEC fees are defined in the maintained
+[swap contract](swaps/nam-swap-contract.md). This is local native settlement;
+public admission, user-facing crosschain execution and wallet recovery remain
+disabled. Displaced standalone escrow statements/proof envelopes refuse.

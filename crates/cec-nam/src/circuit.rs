@@ -45,6 +45,10 @@ pub(crate) struct Payment {
     pub(crate) supply_asset: [Fp; 2],
     pub(crate) supply_delta: Fp,
     pub(crate) fee: Fp,
+    pub(crate) stake_principal: Fp,
+    pub(crate) stake_owner: Fp,
+    pub(crate) stake_blinding: Fp,
+    pub(crate) stake_public_owner: Fp,
     pub(crate) root: Fp,
     pub(crate) nullifiers: [Fp; INPUTS],
     pub(crate) commitments: [Fp; OUTPUTS],
@@ -61,7 +65,12 @@ impl Payment {
             self.intent.to_vec(),
             vec![self.contribution, self.mint, self.burn],
             self.supply_asset.to_vec(),
-            vec![self.supply_delta],
+            vec![
+                self.supply_delta,
+                self.stake_principal,
+                self.stake_owner,
+                self.stake_public_owner,
+            ],
         ]
         .concat()
     }
@@ -363,16 +372,51 @@ impl Payment {
             let mut message = vec![tag];
             message.extend(cells.iter().cloned());
             let intent = c.hash::<22>(&mut l, message.try_into().map_err(|_| Error::Synthesis)?)?;
-            l.constrain_instance(intent.cell(), c.instance, 20)?;
+            l.constrain_instance(intent.cell(), c.instance, 23)?;
             let rho = c.load(&mut l, self.value(s.rho))?;
             let tag = c.constant(&mut l, Fp::from(crate::swap::ESCROW_TAG))?;
             let cm = c.hash(&mut l, [tag, intent, rho.clone()])?;
-            l.constrain_instance(cm.cell(), c.instance, 21)?;
+            l.constrain_instance(cm.cell(), c.instance, 24)?;
             let tag = c.constant(&mut l, Fp::from(crate::swap::CONSUME_TAG))?;
             let nf = c.hash(&mut l, [tag, cm.clone()])?;
-            l.constrain_instance(nf.cell(), c.instance, 22)?;
+            l.constrain_instance(nf.cell(), c.instance, 25)?;
             let branch = c.constant(&mut l, Fp::from(s.branch as u64))?;
-            l.constrain_instance(branch.cell(), c.instance, 23)?;
+            l.constrain_instance(branch.cell(), c.instance, 26)?;
+            // Public predicates are copy constraints to the private fields in I.
+            // Each full-width ID uses two independently bounded 128-bit limbs.
+            for (offset, private) in [(27, 0), (28, 1), (29, 17), (30, 18), (31, 13)] {
+                l.constrain_instance(cells[private].cell(), c.instance, offset)?;
+            }
+            for i in 0..2 {
+                let condition = if s.branch == crate::swap::Branch::Claim {
+                    &cells[11 + i]
+                } else {
+                    &zero
+                };
+                l.constrain_instance(condition.cell(), c.instance, 32 + i)?;
+            }
+            // Host intent validation is not consensus authority. Prove positivity
+            // and all nonzero requirements formerly supplied by that validator.
+            for index in [8, 9, 10] {
+                let x = &cells[index];
+                let inv = c.load(&mut l, x.value().map(|v| v.invert().unwrap_or(Fp::ZERO)))?;
+                let product = c.mac(&mut l, x, &inv, &zero)?;
+                c.equal(&mut l, &product, &one)?;
+            }
+            for pair in [[2, 3], [4, 5], [11, 12]] {
+                let a = c.is_equal(&mut l, &cells[pair[0]], &zero, &zero, &one, &minus, None)?;
+                let b = c.is_equal(&mut l, &cells[pair[1]], &zero, &zero, &one, &minus, None)?;
+                let both = c.mac(&mut l, &a, &b, &zero)?;
+                c.equal(&mut l, &both, &zero)?;
+            }
+            // Bounded difference prevents wrapped deficits. Cap selection is a
+            // compiled branch, and the public exact fee is independently u64.
+            let selected = &cells[14 + s.branch.index()];
+            let fee = c.load(&mut l, self.value(self.fee))?;
+            l.constrain_instance(fee.cell(), c.instance, 1)?;
+            c.range(&mut l, &fee, 64)?;
+            let remaining = c.mac(&mut l, &fee, &minus, selected)?;
+            c.range(&mut l, &remaining, 64)?;
             Some((cells, rho, cm, nf))
         } else {
             None
@@ -431,6 +475,40 @@ impl Payment {
         {
             l.constrain_instance(cell.cell(), c.instance, 5 + INPUTS + OUTPUTS + i)?;
         }
+        // Staking principal is a distinct native transfer to an owned pending
+        // entitlement. The verifier binds these public fields to the claim, so
+        // neither a hidden fee increase nor a supply burn can replace principal.
+        let stake_principal = c.load(&mut l, self.value(self.stake_principal))?;
+        c.range(&mut l, &stake_principal, 64)?;
+        l.constrain_instance(stake_principal.cell(), c.instance, 10 + INPUTS + OUTPUTS)?;
+        let stake_owner = c.load(&mut l, self.value(self.stake_owner))?;
+        l.constrain_instance(stake_owner.cell(), c.instance, 11 + INPUTS + OUTPUTS)?;
+        let stake_public_owner = c.load(&mut l, self.value(self.stake_public_owner))?;
+        c.bool(&mut l, &stake_public_owner, &zero)?;
+        l.constrain_instance(stake_public_owner.cell(), c.instance, 12 + INPUTS + OUTPUTS)?;
+        let stake_disabled = c.mac(&mut l, &contribution, &minus, &one)?;
+        let invalid_stake = c.mac(&mut l, &stake_disabled, &stake_principal, &zero)?;
+        c.equal(&mut l, &invalid_stake, &zero)?;
+        let stake_active = c.load(
+            &mut l,
+            stake_principal
+                .value()
+                .map(|p| if *p == Fp::ZERO { Fp::ZERO } else { Fp::ONE }),
+        )?;
+        c.bool(&mut l, &stake_active, &zero)?;
+        let inverse = c.load(
+            &mut l,
+            stake_principal
+                .value()
+                .map(|p| p.invert().unwrap_or(Fp::ZERO)),
+        )?;
+        let positive = c.mac(&mut l, &stake_principal, &inverse, &zero)?;
+        c.equal(&mut l, &positive, &stake_active)?;
+        let inactive = c.mac(&mut l, &stake_active, &minus, &one)?;
+        let disabled = c.mac(&mut l, &inactive, &stake_principal, &zero)?;
+        c.equal(&mut l, &disabled, &zero)?;
+        let owner_disabled = c.mac(&mut l, &inactive, &stake_owner, &zero)?;
+        c.equal(&mut l, &owner_disabled, &zero)?;
         // Mint may consume independently owned CEC solely to fund its fee.
         // Fee-free mint remains genuinely input-free. Every other proof-bearing
         // mode requires a real input; CEC-only controls may consume their full fee.
@@ -480,6 +558,16 @@ impl Payment {
                 let diff = c.mac(&mut l, &own, &minus, &n.owner)?;
                 let authorized = c.mac(&mut l, &diff, &n.active, &zero)?;
                 c.equal(&mut l, &authorized, &zero)?;
+                let blinding = c.load(&mut l, self.value(self.stake_blinding))?;
+                let entry_tag = c.constant(&mut l, Fp::from(crate::dpos::ENTRY_OWNER_TAG))?;
+                let joined_owner = c.hash(&mut l, [entry_tag, n.owner.clone(), blinding])?;
+                let owner_delta = c.mac(&mut l, &joined_owner, &minus, &n.owner)?;
+                let selected_owner =
+                    c.mac(&mut l, &owner_delta, &stake_public_owner, &joined_owner)?;
+                let owner_diff = c.mac(&mut l, &stake_owner, &minus, &selected_owner)?;
+                let selected_owner = c.mac(&mut l, &owner_diff, &stake_active, &zero)?;
+                let wrong_owner = c.mac(&mut l, &selected_owner, &n.active, &zero)?;
+                c.equal(&mut l, &wrong_owner, &zero)?;
                 let tag = c.constant(&mut l, Fp::from(NF_TAG))?;
                 c.hash(&mut l, [tag, secret, n.cm.clone()])?
             };
@@ -572,8 +660,17 @@ impl Payment {
             }
         }
         if let Some(s) = swap {
-            // Component modes cannot appoint mint, burn, or conditional fee paths.
-            for mode in [&contribution, &mint, &burn] {
+            // Fixed swap variants cannot appoint staking, issuance or conditional fee paths.
+            let stake_blinding = c.load(&mut l, self.value(self.stake_blinding))?;
+            c.equal(&mut l, &stake_blinding, &zero)?;
+            for mode in [
+                &contribution,
+                &mint,
+                &burn,
+                &stake_principal,
+                &stake_owner,
+                &stake_public_owner,
+            ] {
                 c.equal(&mut l, mode, &zero)?;
             }
             let (fields, _, _, _) = protected.as_ref().ok_or(Error::Synthesis)?;
@@ -661,7 +758,8 @@ impl Payment {
             let e0 = c.is_equal(&mut l, &key[0], &zero, &zero, &one, &minus, None)?;
             let e1 = c.is_equal(&mut l, &key[1], &zero, &zero, &one, &minus, None)?;
             let is_cec = c.mac(&mut l, &e0, &e1, &zero)?;
-            let fee_term = c.mac(&mut l, &fee, &is_cec, &zero)?;
+            let liquid_debit = c.mac(&mut l, &stake_principal, &one, &fee)?;
+            let fee_term = c.mac(&mut l, &liquid_debit, &is_cec, &zero)?;
             let e0 = c.is_equal(&mut l, &key[0], &supply_asset[0], &zero, &one, &minus, None)?;
             let e1 = c.is_equal(&mut l, &key[1], &supply_asset[1], &zero, &one, &minus, None)?;
             let target = c.mac(&mut l, &e0, &e1, &zero)?;

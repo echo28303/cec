@@ -4,12 +4,12 @@
 //! supplied complete-artifact trust anchor is checked by common initialization;
 //! no predecessor monetary reader or old profile startup route is selected.
 
-use cec_core::{Id, cj};
+use cec_core::Id;
 use cec_crypto::NativeCrypto;
 use cec_ledger::{InitializationTrust, Ledger};
 use cec_nam::proof::Artifacts;
 use prost::Message;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -21,7 +21,7 @@ use tendermint_proto::v0_38::{abci::RequestInitChain, crypto::public_key::Sum};
 
 use crate::native::{NativeError, NativeExecutable, NativeProcess, check_control};
 
-pub const APP_STATE_SCHEMA: &str = "cec-engine-app-state-nam-v1";
+pub use cec_ledger::native_context::APP_STATE_SCHEMA;
 pub const MAX_APPLICATION_FRAME_BYTES: usize = 64 * 1024 * 1024;
 // Bounded room for outer Request/Response framing, native commit/evidence
 // metadata, and CEC transaction results. Offered PrepareProposal transactions
@@ -39,20 +39,7 @@ pub fn application_frame_bytes(
         .ok_or(BootstrapError::Contract)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct GenesisLimits {
-    pub app_state_bytes: usize,
-    pub descriptor_bytes: usize,
-    pub genesis_bytes: usize,
-}
-
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum GenesisError {
-    #[error("ENGINE_GENESIS_ENCODING")]
-    Encoding,
-    #[error("ENGINE_GENESIS_LIMIT")]
-    Limit,
-}
+pub use cec_ledger::native_context::{GenesisError, GenesisLimits};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BootstrapError {
@@ -88,6 +75,12 @@ pub struct ApplicationGenesis {
     transport_frame_bytes: usize,
     initialization_trust: InitializationTrust,
     native_executable: Option<Arc<NativeExecutable>>,
+}
+
+#[derive(Clone, Copy)]
+enum ObserverProfile {
+    Original,
+    S06,
 }
 
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
@@ -329,6 +322,55 @@ impl ApplicationGenesis {
             cancel,
             deadline,
             5,
+        )
+    }
+    /// A separate, descriptor-bound local permit selects S06 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_s06_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_s06_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_s06_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            14,
         )
     }
     /// A separate, descriptor-bound local permit selects NAM-S12 native financial admission. An
@@ -687,7 +729,7 @@ impl ApplicationGenesis {
         deadline: Instant,
         profile: u8,
     ) -> Result<Self, BootstrapError> {
-        let mut genesis = Self::load_nam_with_cancel(
+        let mut genesis = Self::load_nam_with_observer(
             helper,
             engine_genesis,
             expected_engine_sha256,
@@ -696,12 +738,20 @@ impl ApplicationGenesis {
             trusted,
             cancel.clone(),
             deadline,
+            if profile == 14 {
+                ObserverProfile::S06
+            } else {
+                ObserverProfile::Original
+            },
         )?;
         check_control(&cancel, deadline)?;
         if genesis.ledger.staking().is_none() {
             return Err(BootstrapError::Contract);
         }
         match profile {
+            14 => genesis
+                .ledger
+                .authorize_dpos_s06_local(authorization, expected_engine_sha256)?,
             13 => genesis
                 .ledger
                 .authorize_nam_s12_local(authorization, expected_engine_sha256)?,
@@ -730,9 +780,12 @@ impl ApplicationGenesis {
         }
         // NativeExecutable has already pinned the actual open observer against
         // this immutable build lock; bind that same identity to the selected exact permit.
-        let observer_lock: serde_json::Value =
-            serde_json::from_slice(include_bytes!("../../../artifacts/abci-observer-lock.json"))
-                .map_err(|_| BootstrapError::Contract)?;
+        let observer_lock: serde_json::Value = serde_json::from_slice(if profile == 14 {
+            include_bytes!("../../../artifacts/abci-observer-s06-subset-lock.json").as_slice()
+        } else {
+            include_bytes!("../../../artifacts/abci-observer-lock.json").as_slice()
+        })
+        .map_err(|_| BootstrapError::Contract)?;
         let permit = genesis
             .ledger
             .descriptor()
@@ -813,6 +866,30 @@ impl ApplicationGenesis {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, BootstrapError> {
+        Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel,
+            deadline,
+            ObserverProfile::Original,
+        )
+    }
+
+    fn load_nam_with_observer(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        observer: ObserverProfile,
+    ) -> Result<Self, BootstrapError> {
         check_control(&cancel, deadline)?;
         if artifacts.identity() != trusted.genesis.proof {
             return Err(BootstrapError::Contract);
@@ -821,11 +898,14 @@ impl ApplicationGenesis {
         let crypto = Arc::new(NativeCrypto::new());
         check_control(&cancel, deadline)?;
         let hash = hex::encode(expected_engine_sha256);
-        let native_executable = Arc::new(NativeExecutable::pin_controlled(
-            helper,
-            cancel.clone(),
-            deadline,
-        )?);
+        let native_executable = Arc::new(match observer {
+            ObserverProfile::Original => {
+                NativeExecutable::pin_controlled(helper, cancel.clone(), deadline)?
+            }
+            ObserverProfile::S06 => {
+                NativeExecutable::pin_s06_controlled(helper, cancel.clone(), deadline)?
+            }
+        });
         let mut process = NativeProcess::spawn_pinned(
             &native_executable,
             &[
@@ -854,7 +934,7 @@ impl ApplicationGenesis {
         let limits = Self::wrapper_limits();
         let app_state = EngineAppState::decode(&expected.app_state_bytes, limits)?;
         check_control(&cancel, deadline)?;
-        let ledger = Ledger::initialize_nam(
+        let mut ledger = Ledger::initialize_nam(
             &crypto,
             artifacts,
             &app_state.network_descriptor,
@@ -885,7 +965,9 @@ impl ApplicationGenesis {
         }
         if let Some(staking) = ledger.staking() {
             let profile = staking.config().local_profile;
-            let fixed_four = profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
+            let fixed_four = ledger.descriptor().swaps_enabled()
+                || profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
+                || profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
                 || profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
@@ -962,6 +1044,13 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         let transport_frame_bytes = application_frame_bytes(native.len(), native_data_bytes)?;
+        let raw_genesis = std::fs::read(engine_genesis).map_err(|_| BootstrapError::Contract)?;
+        let binding = cec_ledger::native_context::NativeGenesisBinding::verify_bytes(
+            &raw_genesis,
+            expected_engine_sha256,
+            &ledger,
+        )?;
+        ledger.bind_native_genesis(binding)?;
         check_control(&cancel, deadline)?;
         Ok(Self {
             ledger,
@@ -1010,6 +1099,11 @@ impl ApplicationGenesis {
     pub(crate) fn native_executable(&self) -> Option<Arc<NativeExecutable>> {
         self.native_executable.clone()
     }
+    pub(crate) fn s06_subset_native(&self) -> bool {
+        self.native_executable
+            .as_ref()
+            .is_some_and(|e| e.s06_subset())
+    }
     pub fn engine_sha256(&self) -> Id {
         self.engine_sha256
     }
@@ -1029,77 +1123,8 @@ impl ApplicationGenesis {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EngineAppState {
-    pub network_descriptor: Vec<u8>,
-    pub nam_genesis: Vec<u8>,
-    pub config_hash: [u8; 32],
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Wrapper {
-    schema_version: String,
-    network_descriptor_hex: String,
-    nam_genesis_hex: String,
-    config_hash_hex: String,
-}
-
-pub(crate) fn decode_hex(encoded: &str, maximum: usize) -> Result<Vec<u8>, GenesisError> {
-    if encoded.len() / 2 > maximum {
-        return Err(GenesisError::Limit);
-    }
-    if !encoded.len().is_multiple_of(2)
-        || !encoded
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(GenesisError::Encoding);
-    }
-    hex::decode(encoded).map_err(|_| GenesisError::Encoding)
-}
-
-impl EngineAppState {
-    /// Decode current wrapper syntax only. Complete authentication occurs in
-    /// Ledger::initialize_nam with independently supplied InitializationTrust.
-    pub fn decode(raw: &[u8], limits: GenesisLimits) -> Result<Self, GenesisError> {
-        if raw.len() > limits.app_state_bytes {
-            return Err(GenesisError::Limit);
-        }
-        let wrapper: Wrapper = serde_json::from_slice(raw).map_err(|_| GenesisError::Encoding)?;
-        if wrapper.schema_version != APP_STATE_SCHEMA {
-            return Err(GenesisError::Encoding);
-        }
-        let network_descriptor =
-            decode_hex(&wrapper.network_descriptor_hex, limits.descriptor_bytes)?;
-        let nam_genesis = decode_hex(&wrapper.nam_genesis_hex, limits.genesis_bytes)?;
-        let config_hash = decode_hex(&wrapper.config_hash_hex, 32)?
-            .try_into()
-            .map_err(|_| GenesisError::Encoding)?;
-        cj::parse(&network_descriptor, limits.descriptor_bytes)
-            .map_err(|_| GenesisError::Encoding)?;
-        Ok(Self {
-            network_descriptor,
-            nam_genesis,
-            config_hash,
-        })
-    }
-
-    /// Encoding does not replace `decode` and ledger validation at every reader.
-    pub fn encode(&self) -> Result<Vec<u8>, GenesisError> {
-        serde_json::to_vec(&Wrapper {
-            schema_version: APP_STATE_SCHEMA.to_owned(),
-            network_descriptor_hex: hex::encode(&self.network_descriptor),
-            nam_genesis_hex: hex::encode(&self.nam_genesis),
-            config_hash_hex: hex::encode(self.config_hash),
-        })
-        .map_err(|_| GenesisError::Encoding)
-    }
-
-    pub fn chain_id(&self) -> String {
-        format!("cec0-{}", &hex::encode(self.config_hash)[..40])
-    }
-}
+pub use cec_ledger::native_context::EngineAppState;
+pub(crate) use cec_ledger::native_context::decode_hex;
 
 #[cfg(test)]
 mod tests {

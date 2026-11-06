@@ -1,4 +1,5 @@
-//! Source-bound owner composition only. No live command, admission or writer authority.
+//! Shared direct-move composition from authenticated owner history.
+//! The caller retains the separate exact profile, writer and action checks.
 use crate::{Id, Result, WalletError};
 use cec_ledger::staking::State;
 use cec_nam::{

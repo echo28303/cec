@@ -1176,7 +1176,9 @@ fn read_evidence_at(
         while at < head.count() {
             diagnostic.stage = EvidenceStage::PageRead;
             let limit = e.discover().max_page();
-            if pair.capacity == w::Capacity::S28LocalV1 && l::is_s28_path(endpoint) {
+            if matches!(pair.capacity, w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1)
+                && l::is_s28_path(endpoint)
+            {
                 // This owner-evidence boundary still reads its own fresh head
                 // and authenticates every original signed PAGE and raw event.
                 // Only its bounded transport groups change; no cache/fallback.
@@ -1197,7 +1199,7 @@ fn read_evidence_at(
                 let response = diagnostic.exchange(
                     EvidenceStage::PageRead,
                     endpoint,
-                    &c::page_batch_request(&requests)?,
+                    &c::page_batch_request(pair.capacity, &requests)?,
                     c::PAGE_BATCH_MAX_RESPONSE,
                 )?;
                 diagnostic.stage = EvidenceStage::PageVerify;

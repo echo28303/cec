@@ -151,8 +151,8 @@ impl State {
             self.config
                 .initial_height
                 .checked_add(
-                    (offset / EPOCH + 1)
-                        .checked_mul(EPOCH)
+                    (offset / self.config.epoch_blocks() + 1)
+                        .checked_mul(self.config.epoch_blocks())
                         .ok_or(Reject::Bounds)?,
                 )
                 .and_then(|h| h.checked_sub(1))
@@ -167,7 +167,9 @@ impl State {
             if retained == Units::ZERO {
                 first
             } else {
-                first.checked_add(EPOCH).ok_or(Reject::Bounds)?
+                first
+                    .checked_add(self.config.epoch_blocks())
+                    .ok_or(Reject::Bounds)?
             }
         };
         // E=H+2, then realization, Settle, Redeem and ordinary spend.

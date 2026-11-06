@@ -33,6 +33,17 @@ pub(crate) fn open_with_services(
     let raw = secret_store::read_private(configuration, 128 * 1024)?;
     let config: OwnerRuntimeConfig =
         serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+    let s06_root = [
+        cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+        cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+    ]
+    .into_iter()
+    .find(|root| {
+        config.owner_root == Path::new(root)
+            || cec_core::pndr_dpos_s06_binding::restored_owner_root(Path::new(root)).as_ref()
+                == Some(&config.owner_root)
+    });
+    let s06 = s06_root.is_some();
     let p6 = config.owner_root == Path::new(cec_core::pndr_p6_binding::RUN_ROOT);
     let p7 = config.owner_root == Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
     let p9 = config.owner_root == Path::new(cec_core::pndr_p9_binding::RUN_ROOT);
@@ -40,7 +51,9 @@ pub(crate) fn open_with_services(
         || config.owner_root == Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
     let p11 = config.owner_root == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
         || config.owner_root == Path::new(cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT);
-    let root = Path::new(if p11 {
+    let root = Path::new(if let Some(root) = s06_root {
+        root
+    } else if p11 {
         cec_core::pndr_p11_binding::RUN_ROOT
     } else if p10 {
         cec_core::pndr_p10_binding::RUN_ROOT
@@ -108,7 +121,9 @@ pub(crate) fn open_with_services(
     let profile = guarded(cec_abci::cli::NamProfileFiles::load(
         &config.profile_directory,
     ))?;
-    let load = if p11 {
+    let load = if s06 {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_s06_local_with_cancel
+    } else if p11 {
         cec_abci::genesis::ApplicationGenesis::load_dpos_p11_local_with_cancel
     } else if p10 {
         cec_abci::genesis::ApplicationGenesis::load_dpos_p10_local_with_cancel
@@ -159,7 +174,14 @@ pub(crate) fn open_with_services(
         runtime::ArchiveCodecSettings::DposI5LocalV1
     ) && service.current_local_plan.is_none()
         && service.replacement_bootstrap.is_none()
-        && (if p11 {
+        && (if s06 {
+            crate::pndr_owner_services::recovery_same_pair_restore_layout(
+                &service.original.path,
+                &service.endpoint_root,
+                &service.writer_context.path,
+                &config.owner_root,
+            )
+        } else if p11 {
             crate::pndr_owner_services::p11_same_pair_restore_layout(
                 &service.original.path,
                 &service.endpoint_root,
