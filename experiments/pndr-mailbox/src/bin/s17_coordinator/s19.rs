@@ -862,7 +862,7 @@ fn private_pending_parent_matches(
 }
 fn current_nam_sender(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        (l::is_current_nam_root(&root) || l::is_dpos_s06_root(&root))
+        (l::is_current_nam_root(&root) || l::is_dpos_s06_root(&root) || l::is_swaps_s04_root(&root))
             && ["p", "q", "r"]
                 .iter()
                 .any(|owner| work == root.join(owner).join("send"))
