@@ -1376,7 +1376,7 @@ def prepare(args):
 
 
 class Journey:
-    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None, controller_build=None, recovery_attempt=None, archive_verifier_build=None, owner_recovery_artifact_correction=None):
+    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None, controller_build=None, recovery_attempt=None, archive_verifier_build=None, owner_recovery_artifact_correction=None, s04_application_selection=None, s04_application_selection_sha256=None):
         self.recovery_attempt = recovery_attempt
         self.owner_recovery_artifact_correction = owner_recovery_artifact_correction
         self.recovery_deadline_ns = None if recovery_attempt is None else recovery_attempt['deadline_monotonic_ns']
@@ -1411,7 +1411,14 @@ class Journey:
              and not self.native_directory.is_symlink()
              and self.native_directory.resolve() == self.native_directory
              and self.native_directory.parent == ROOT, 'NATIVE_DIRECTORY_CANONICAL_SCOPE')
-        self.run = self.lab.Run(self.native_directory, controller_build_id=controller_id, controller_build=controller_metadata)
+        selected_application = {}
+        if s04_application_selection is not None or s04_application_selection_sha256 is not None:
+            need(s04_application_selection is not None and s04_application_selection_sha256 is not None,
+                 'S04_APPLICATION_SELECTION_PAIR_REQUIRED')
+            selected_application = dict(s04_application_selection=s04_application_selection,
+                                        s04_application_selection_sha256=s04_application_selection_sha256)
+        self.run = self.lab.Run(self.native_directory, controller_build_id=controller_id,
+                               controller_build=controller_metadata, **selected_application)
         # Confine this owned controller before provider/clock/actor descendants;
         # later native starts verify that inherited envelope without narrowing.
         self.run.enforce_workload_envelope()

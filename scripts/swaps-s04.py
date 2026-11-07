@@ -184,18 +184,43 @@ class Journey(base.Journey):
         root = base.ROOT
         runtime = read(root/'runtime.json')
         need(runtime.get('schema') == 'cec-swaps-s04-runtime-v1', 'S04_RUNTIME')
+        selection = root/'s04-application-selection.json'
+        selection_digest = root/'s04-application-selection.sha256'
+        self.application_correction = None
+        selected_application = {}
+        if selection.exists() or selection_digest.exists():
+            need(root == ROOTS[0] and selection.is_file() and selection_digest.is_file()
+                 and not selection.is_symlink() and not selection_digest.is_symlink(),
+                 'S04_EXACT_APPLICATION_SELECTION')
+            expected = selection_digest.read_text().strip()
+            need(len(expected) == 64 and all(c in '0123456789abcdef' for c in expected)
+                 and sha(selection) == expected, 'S04_APPLICATION_SELECTION_DIGEST')
+            self.application_correction = read(selection)
+            selected_application = dict(s04_application_selection=selection,
+                                        s04_application_selection_sha256=expected)
         artifacts = base.module('swaps_s04_runtime_artifacts',C/'scripts/cec_artifacts.py')
         store = artifacts.Store(create=False)
         _,build = base.validated_build_selection(store,runtime['runtime_build'])
         _,workers = base.validated_build_selection(store,runtime['worker_build'])
         need(set(build['roles']) == RUNTIME and set(workers['roles']) == WORKERS, 'S04_FROZEN_ROLE_SETS')
-        for name,row in build['provenance']['source_files'].items():need(sha(C/name) == row['sha256'], 'S04_FROZEN_EXECUTING_SOURCE')
+        if self.application_correction is None:
+            for name,row in build['provenance']['source_files'].items():need(sha(C/name) == row['sha256'], 'S04_FROZEN_EXECUTING_SOURCE')
+        else:
+            corrected = self.application_correction
+            need(corrected.get('original_runtime_sha256') == sha(root/'runtime.json')
+                 and set(build['provenance']['source_files']) <= set(corrected['source_expected']),
+                 'S04_CORRECTION_ORIGINAL_SOURCE_CLOSURE')
         expected = {n:dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256']) for n,row in workers['roles'].items()}
         expected['helper'] = dict(path=str(store.object(build['roles']['helper']['sha256'])),sha256_hex=build['roles']['helper']['sha256'])
         need(runtime['roles'] == expected and runtime['escrow_worker'] == expected['escrow'], 'S04_ORIGINAL_WORKER_PINS')
         for name in ('driver','artifact_helper'):
-            need(sha(C/('scripts/cec-lab' if name == 'driver' else 'scripts/cec_artifacts.py')) == build['roles'][name]['sha256'], 'S04_ORIGINAL_LAUNCHER')
-        super().__init__()
+            original = build['roles'][name]['sha256']
+            selected = original if self.application_correction is None or name != 'driver' else self.application_correction['roles']['driver']['sha256']
+            need(sha(C/('scripts/cec-lab' if name == 'driver' else 'scripts/cec_artifacts.py')) == selected, 'S04_SELECTED_LAUNCHER')
+        super().__init__(**selected_application)
+        if self.application_correction is not None:
+            row = self.application_correction['roles']['wallet_test']
+            self.roles['wallet_test'] = dict(path=row['path'],sha256_hex=row['sha256'])
         self.plan = policy(root/'reviewed-plan.json')
         parent = root/'controller-parent.json'
         boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -213,6 +238,61 @@ class Journey(base.Journey):
         self.active_indices = [0,1,2,3]
         need(len(self.run.manifest['validators']) == 4, 'S04_FIXED_FOUR')
         self.ordinal = time.time_ns()
+
+    def finish_initialization(self):
+        """Complete only the retained pre-writer failure; never rerun genesis."""
+        root, run = base.ROOT, self.run
+        need(root == ROOTS[0] and self.application_correction is not None,
+             'S04_EXPLICIT_AUTHORIZED_APPLICATION_CORRECTION')
+        result = root/'s04-initialization-continuation.json'
+        need(not result.exists() and not (root/'s04-initialization-continuation-started.json').exists(),
+             'S04_INITIALIZATION_CONTINUATION_ALREADY_ENTERED')
+        need(read(run.path/'INIT-FAILED.json') == dict(status='FAIL',error_type='LabError',
+             history_retained=True,never_reinitialize_this_run=True)
+             and (run.path/'logs/native-writer-initialization.log').is_file(),
+             'S04_RETAINED_INITIALIZATION_FAILURE_REQUIRED')
+        need((run.path/'logs/native-writer-initialization.log').read_text().strip()
+             == 'CEC_LAB_FAILURE: ENGINE_GENESIS_CONTRACT_MISMATCH', 'S04_EXACT_PRE_WRITER_FAILURE')
+        need(run.processes() == [] and not any((root/name).exists() for name in
+             ('create-result.json','setup-result.json','provider-plan','original-owner-offline.json'))
+             and not (root/'restored/bob').exists(), 'S04_PRE_ENROLLMENT_CONTINUATION_ONLY')
+        keys, native_journals = [], {}
+        for operator in run.manifest['validators']:
+            folder = run.path/'validators'/operator['operator_id']
+            need(not os.path.lexists(folder/'cec-data') and not os.path.lexists(run.guard_path(operator)),
+                 'S04_ORIGINAL_PRISTINE_WRITERS_ONLY')
+            state = run.native_state(operator)
+            need((state['height'],state['round'],state['step']) == (0,0,0), 'S04_ORIGINAL_NATIVE_H0')
+            native_journals[operator['operator_id']] = state['private_journal']
+            for path in (folder/'identity/cec-signing-key.bin',folder/'comet-home/config/priv_validator_key.json',
+                         folder/'comet-home/config/node_key.json'):
+                keys.append((path,sha(path)))
+        originals = {name:sha(run.path/name) for name in
+            ('manifest.json','manifest.sha256','engine-genesis.json','pndr-local-authorization.json','artifact-build.json','INIT-FAILED.json')}
+        run.require_active_profile()
+        save(root/'s04-initialization-continuation-started.json',dict(
+            schema='cec-swaps-s04-initialization-continuation-v1',selection_sha256=sha(root/'s04-application-selection.json'),
+            original_files=originals,deadline_monotonic_ns=self.capture.deadline_ns,
+            original_keys_retained=True,genesis_regenerated=False))
+        with run.lock():
+            self.capture.call('s04-initialize-original-writers',
+                [run.binary('generator'),'__initialize_swaps_s04_writers',run.path],
+                {**os.environ,'RAYON_NUM_THREADS':'2'},timeout=300)
+            private_dir(run.path/'native-signing-guards')
+            for operator in run.manifest['validators']:
+                run.save_native_guard(operator,run.native_state(operator),False,
+                                      'authorized_original_h0_initialization_continuation',create_only=True)
+            self.capture.call('s04-validate-original-writers',[run.binary('generator'),'__validate',run.path],
+                              {**os.environ,'RAYON_NUM_THREADS':'2'},timeout=120)
+        need(all(sha(path) == digest for path,digest in keys)
+             and all(sha(run.path/name) == digest for name,digest in originals.items()),
+             'S04_ORIGINAL_KEYS_AND_CONTEXT_CHANGED')
+        need(all(run.native_state(operator)['private_journal'] == native_journals[operator['operator_id']]
+                 for operator in run.manifest['validators']), 'S04_ORIGINAL_NATIVE_JOURNAL_CHANGED')
+        save(result,dict(status='PASS',schema='cec-swaps-s04-initialization-continuation-v1',
+            original_manifest_sha256=originals['manifest.json'],original_engine_genesis_sha256=originals['engine-genesis.json'],
+            selection_sha256=sha(root/'s04-application-selection.json'),original_keys_retained=True,
+            original_failure_retained=True,initialized_original_writers=4))
 
     def height(self):return min(self.api(i,'get_health')['height'] for i in self.active_indices)
 
@@ -502,7 +582,7 @@ class Journey(base.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare','preflight','run','resume','phase'))
+    parser.add_argument('action',choices=('prepare','complete-initialization','preflight','run','resume','phase'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
@@ -519,7 +599,9 @@ def main():
         prepare(args)
     else:
         journey = Journey()
-        if args.action == 'phase':
+        if args.action == 'complete-initialization':
+            journey.finish_initialization()
+        elif args.action == 'phase':
             need(args.phase, 'S04_EXACT_PHASE')
             phase(journey.capture,journey.roles,args.phase,args.height)
         elif args.action == 'preflight':

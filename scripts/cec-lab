@@ -1131,7 +1131,8 @@ class Run:
                  runtime_selection: Path | None = None, runtime_selection_sha256: str | None = None,
                  s28_node_selection: Path | None = None, s28_node_selection_sha256: str | None = None,
                  controller_build_id: str | None = None, controller_build: dict | None = None,
-                 p7_node_selection: Path | None = None, p7_node_selection_sha256: str | None = None):
+                 p7_node_selection: Path | None = None, p7_node_selection_sha256: str | None = None,
+                 s04_application_selection: Path | None = None, s04_application_selection_sha256: str | None = None):
         require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
         self._context = context
         self._runtime_binaries = {}
@@ -1140,6 +1141,7 @@ class Run:
         self.runtime_selection = None
         self._s28_node_selection = None
         self._p7_node_selection = None
+        self._s04_application_selection = None
         self._nam_supply_controller = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
@@ -1243,6 +1245,14 @@ class Run:
                     "P7_NODE_SELECTION_EXCLUSIVE")
             self._select_p7_node(p7_node_selection, p7_node_selection_sha256)
             self.require_active_profile()
+        if s04_application_selection is not None or s04_application_selection_sha256 is not None:
+            require(context is None and runtime_selection is None and runtime_selection_sha256 is None
+                    and s28_node_selection is None and s28_node_selection_sha256 is None
+                    and p7_node_selection is None and p7_node_selection_sha256 is None
+                    and controller_build_id is None and controller_build is None,
+                    "SWAPS_S04_APPLICATION_SELECTION_EXCLUSIVE")
+            self._select_s04_application(s04_application_selection, s04_application_selection_sha256)
+            self.require_active_profile()
         if context is not None:
             context.bind(self)
 
@@ -1294,6 +1304,132 @@ class Run:
                 and digest(immutable_file(self.path, driver["file"])) == driver["sha256"],
                 "NAM_SUPPLY_ORIGINAL_DRIVER_PIN")
         return build_id, row["sha256"]
+
+    def _select_s04_application(self, path, expected_sha256):
+        """Explicit same-r1 application correction; original native state is immutable."""
+        scope = ROOT / ".local/CEC-SWAPS/S04/r1"
+        require(ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source")
+                and self.path == scope / "native" and self._swaps_s04 is True
+                and self._context is None and self.runtime_selection is None
+                and self._s28_node_selection is None and self._p7_node_selection is None
+                and self._nam_supply_controller is None and path is not None
+                and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
+                "SWAPS_S04_APPLICATION_SELECTION_SCOPE")
+        path = Path(path)
+        require(path == scope / "s04-application-selection.json", "SWAPS_S04_APPLICATION_SELECTION_PATH")
+        value = s28_node_selection_json(path, expected_sha256)
+        fields = {"schema", "run", "original_manifest_sha256", "original_engine_genesis_sha256",
+                  "original_runtime_sha256", "original_permit_sha256", "artifact_store", "build_id",
+                  "roles", "source_expected", "authorization", "review"}
+        require(type(value) is dict and set(value) == fields
+                and value["schema"] == "cec-swaps-s04-application-correction-v1"
+                and value["run"] == str(self.path)
+                and self.manifest_hash == value["original_manifest_sha256"]
+                    == "d9c7410b2c8460195c86aa9a77599470480199f3a3e1985595a75aa29aabcc7d"
+                and self.manifest["engine_genesis_sha256"] == value["original_engine_genesis_sha256"]
+                    == "bb56a5c92c486c68bf2feb1941de64ae8e2fd6798318278ef58353a6b4b50032"
+                and type(value["build_id"]) is str and re.fullmatch(r"[0-9a-f]{64}", value["build_id"])
+                and type(value["roles"]) is dict
+                and set(value["roles"]) == {"generator", "node", "wallet", "driver", "wallet_test"},
+                "SWAPS_S04_APPLICATION_SELECTION_SCHEMA")
+        context = {key: value[key] for key in ("original_manifest_sha256", "original_engine_genesis_sha256",
+                                             "original_runtime_sha256", "original_permit_sha256")}
+        require(digest(self.path / "manifest.json") == context["original_manifest_sha256"]
+                and digest(self.path / "engine-genesis.json") == context["original_engine_genesis_sha256"]
+                and digest(scope / "runtime.json") == context["original_runtime_sha256"]
+                and digest(immutable_file(self.path, "pndr-local-authorization.json"))
+                    == context["original_permit_sha256"]
+                    == self.manifest["immutable_files_sha256"]["pndr-local-authorization.json"],
+                "SWAPS_S04_APPLICATION_ORIGINAL_CONTEXT")
+        sources = value["source_expected"]
+        mandatory = {"scripts/cec-lab", "scripts/cec_artifacts.py", "Cargo.lock",
+                     "crates/cec-abci/src/genesis.rs", "crates/cec-lab/src/lib.rs", "crates/cec-lab/src/main.rs"}
+        require(type(sources) is dict and mandatory <= sources.keys() and len(sources) <= 256,
+                "SWAPS_S04_APPLICATION_SOURCES")
+        for name, expected in sources.items():
+            require(type(name) is str and type(expected) is str and re.fullmatch(r"[0-9a-f]{64}", expected),
+                    "SWAPS_S04_APPLICATION_SOURCES")
+            relative = Path(name)
+            require(not relative.is_absolute() and relative.parts and relative.as_posix() == name
+                    and all(part not in ("..", ".local", ".git") for part in relative.parts)
+                    and (name in mandatory or name == "Cargo.toml"
+                         or relative.parts[0] in ("crates", "scripts", "artifacts", "docs", "experiments", "tools")
+                            and relative.suffix in (".rs", ".toml", ".py", ".json", ".md", ".go")),
+                    "SWAPS_S04_APPLICATION_SOURCE_PATH")
+            source = ROOT / relative
+            require(source.resolve(strict=True) == source and source.is_file() and digest(source) == expected,
+                    "SWAPS_S04_APPLICATION_SOURCE_CHANGED")
+        authorization = value["authorization"]
+        review = value["review"]
+        require(authorization == "I authorize the continuation."
+                and type(review) is dict and set(review) == {"path", "sha256"}
+                and review["path"] == str(scope / "s04-application-review.json")
+                and type(review["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", review["sha256"]),
+                "SWAPS_S04_APPLICATION_REVIEW")
+        reviewed = s28_node_selection_json(Path(review["path"]), review["sha256"])
+        require(type(reviewed) is dict and reviewed.get("status") == "ACCEPT"
+                and reviewed.get("run") == value["run"] and reviewed.get("build_id") == value["build_id"]
+                and all(reviewed.get(key) == pin for key, pin in context.items())
+                and reviewed.get("source_expected") == sources
+                and reviewed.get("selected_roles") == {role: row.get("sha256") for role, row in value["roles"].items() if type(row) is dict}
+                and reviewed.get("authorization_sha256") == hashlib.sha256(authorization.encode()).hexdigest()
+                and reviewed.get("unchanged_financial_context") is True,
+                "SWAPS_S04_APPLICATION_REVIEW_BINDING")
+        require(type(value["artifact_store"]) is str, "SWAPS_S04_APPLICATION_STORE")
+        previous = self._s04_application_selection
+        if previous is not None:
+            require(previous["sha256"] == expected_sha256 and previous["value"] == value,
+                    "SWAPS_S04_APPLICATION_SELECTION_CHANGED")
+            store = previous["store"]
+        else:
+            store = s28_node_artifact_store(value["artifact_store"])
+        require(str(store.root) == value["artifact_store"], "SWAPS_S04_APPLICATION_STORE")
+        image = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                              info.st_ctime_ns, info.st_mode, info.st_uid)
+        images = {}
+        for role, row in value["roles"].items():
+            require(type(row) is dict and set(row) == {"path", "sha256", "bytes"}
+                    and type(row["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
+                    and type(row["bytes"]) is int and 0 < row["bytes"] <= 1024**3,
+                    "SWAPS_S04_APPLICATION_ROLE")
+            executable = store.object(row["sha256"])
+            info = executable.stat()
+            require(str(executable) == row["path"] and executable.resolve(strict=True) == executable
+                    and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_mode & 0o222 == 0 and info.st_size == row["bytes"],
+                    "SWAPS_S04_APPLICATION_OBJECT")
+            images[role] = image(info)
+        build_path = store.root / "builds" / (value["build_id"] + ".json")
+        build_image = image(build_path.stat())
+        require(build_path.resolve(strict=True) == build_path, "SWAPS_S04_APPLICATION_BUILD_BINDING")
+        if previous is not None:
+            require(build_image == previous["build_image"] and images == previous["images"],
+                    "SWAPS_S04_APPLICATION_OBJECT_CHANGED")
+            build = previous["build"]
+        else:
+            # Store.select performs the one complete five-role byte verification
+            # for this managed startup. Later calls keep its immutable identity.
+            _, build = store.select(value["build_id"])
+            require(build_image == image(build_path.stat())
+                    and all(images[role] == image(store.object(row["sha256"]).stat())
+                            for role, row in value["roles"].items()),
+                    "SWAPS_S04_APPLICATION_OBJECT_CHANGED")
+        provenance = build.get("provenance", {})
+        require(build["roles"] == {role: {"sha256": row["sha256"], "bytes": row["bytes"]}
+                                  for role, row in value["roles"].items()}
+                and provenance.get("source_expected") == sources
+                and all(provenance.get(key) == pin for key, pin in context.items()),
+                "SWAPS_S04_APPLICATION_BUILD_BINDING")
+        driver = value["roles"]["driver"]
+        executing = Path(__file__).resolve(strict=True)
+        require(executing in (ROOT / "scripts/cec-lab", Path(driver["path"]))
+                and executing.stat().st_size == driver["bytes"] and digest(executing) == driver["sha256"]
+                and sources["scripts/cec-lab"] == driver["sha256"],
+                "SWAPS_S04_APPLICATION_EXECUTING_DRIVER")
+        s28_node_selection_json(path, expected_sha256)
+        s28_node_selection_json(Path(review["path"]), review["sha256"])
+        self._s04_application_selection = {"path": str(path), "sha256": expected_sha256, "value": value,
+            "store": store, "build": build, "build_image": build_image, "images": images}
 
     def _select_p7_node(self, path, expected_sha256):
         """Reviewed P7 preview correction; all original financial state stays in place."""
@@ -1735,6 +1871,15 @@ class Run:
         return request(address, body, token=token, timeout=timeout)
 
     def binary(self, name: str) -> str:
+        application = getattr(self, "_s04_application_selection", None)
+        if application is not None and name in ("generator", "node", "wallet", "driver"):
+            row = application["value"]["roles"][name]
+            path = Path(row["path"])
+            require(path.resolve(strict=True) == path and path.is_file()
+                    and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o222 == 0
+                    and path.stat().st_size == row["bytes"] and digest(path) == row["sha256"],
+                    "SWAPS_S04_APPLICATION_OBJECT_CHANGED")
+            return str(path)
         correction = getattr(self, "_p7_node_selection", None)
         if name == "node" and correction is not None:
             row = correction["value"]["roles"]["node"]
@@ -1759,6 +1904,9 @@ class Run:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
     def binary_sha256(self, name: str) -> str:
+        application = getattr(self, "_s04_application_selection", None)
+        if application is not None and name in ("generator", "node", "wallet", "driver"):
+            return application["value"]["roles"][name]["sha256"]
         if name == "node" and getattr(self, "_p7_node_selection", None) is not None:
             return self._p7_node_selection["value"]["roles"]["node"]["sha256"]
         if name == "node" and getattr(self, "_s28_node_selection", None) is not None:
@@ -1795,7 +1943,12 @@ class Run:
         context = getattr(self, "_context", None)
         expected_driver = None
         controller_binding = None
-        if getattr(self, "_nam_supply_controller", None) is not None:
+        if getattr(self, "_s04_application_selection", None) is not None:
+            selected = self._s04_application_selection
+            self._select_s04_application(selected["path"], selected["sha256"])
+            expected_driver = selected["value"]["roles"]["driver"]["sha256"]
+            controller_binding = selected["sha256"]
+        elif getattr(self, "_nam_supply_controller", None) is not None:
             controller_binding = self._check_nam_supply_controller()
             expected_driver = self.manifest["binaries"]["driver"]["sha256"]
         elif getattr(self, "_p7_node_selection", None) is not None:
@@ -1860,6 +2013,7 @@ class Run:
         require(self.manifest.get("profile_id_hex") == generated["profile_id_hex"]
                 and generated.get("config_hash_hex") == self.manifest["config_hash_hex"]
                 and (getattr(self, "runtime_selection", None) is not None
+                     or getattr(self, "_s04_application_selection", None) is not None
                      or self.manifest.get("driver_sha256") == identity["driver_sha256"])
                 and self.binary_sha256("driver") == identity["driver_sha256"]
                 and digest(Path(self.binary("driver"))) == identity["driver_sha256"],
@@ -2158,7 +2312,12 @@ class Run:
             if fields[0] == "Z":
                 return False
             require(fields[19] == record["start_ticks"], "RECORDED_PID_REUSED")
-            require(Path(record["executable"]).parent == self.path / "bin"
+            application = getattr(self, "_s04_application_selection", None)
+            selected_node = (application is not None and record.get("kind") == "node"
+                and record.get("s04_application_selection_sha256") == application["sha256"]
+                and record.get("node_binary_sha256") == application["value"]["roles"]["node"]["sha256"]
+                and record["executable"] == application["value"]["roles"]["node"]["path"])
+            require((Path(record["executable"]).parent == self.path / "bin" or selected_node)
                     and record["argv"] and record["argv"][0] == record["executable"],
                     "RECORDED_PROCESS_OUTSIDE_RUN")
             executable = (proc / "exe").resolve(strict=True)
@@ -2229,6 +2388,10 @@ class Run:
                       "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                       "executable": executable, "argv": argv, "log": "logs/" + name_log,
                       "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
+            if kind == "node" and getattr(self, "_s04_application_selection", None) is not None:
+                selected = self._s04_application_selection
+                record["s04_application_selection_sha256"] = selected["sha256"]
+                record["node_binary_sha256"] = selected["value"]["roles"]["node"]["sha256"]
             if kind == "node" and getattr(self, "_p7_node_selection", None) is not None:
                 selected = self._p7_node_selection
                 record["p7_node_selection_sha256"] = selected["sha256"]
