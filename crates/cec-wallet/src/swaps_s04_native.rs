@@ -447,9 +447,12 @@ impl Run {
             )?;
             request.operation
         };
+        // Escrow discovery opens the original role-1 receive namespace. Other
+        // Swap commands keep the sender/change configuration for their outbox.
+        let change = !matches!(&operation, Swap::ImportEscrow { .. });
         let command = TypedRuntimeCommand::Swap { operation };
         let mut native_observation = None;
-        let outcome = self.actor_until_with_recovery(request.owner, target, true,
+        let outcome = self.actor_until_with_recovery(request.owner, target, change,
             &self.unused_label(&format!("s04-{}", request.label))?, Some(deadline), native_ready,
             None, native_response, |client, actor| {
                 let retained_before = retained_path.exists();
