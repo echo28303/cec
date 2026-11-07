@@ -363,8 +363,9 @@ S04 adds [`swap_owner::Command`](src/swap_owner.rs) through
 [`S04 local selection`](../../docs/swaps/nam-swap-contract.md#selected-s04-local-scope-and-evidence-boundary)
 requires four fixed validators at 12,000ms, loopback APIs, original pinned
 workers/services and exact `CEC-SWAPS/S04/r1`, optional `p1`, or owner-authorized
-`r2` through `r6` in the retained swaps worktree. `r3` is selected next; `r4`–`r6`
-are conditional backups, never automatic retries. This interface is implemented; its native/recovery acceptance
+`r2` through `r8` in the retained swaps worktree. Earlier runs and their guarded
+state remain retained; the owner authorized conditional fresh `r7`/`r8` after
+an identified cause or correction, never automatic retries. This interface is implemented; its native/recovery acceptance
 journeys are pending execution. It grants no external-chain or public authority.
 
 The original S04 binding requires eight pinned worker roles: provider, archive,
@@ -380,7 +381,7 @@ pins the fixed-four helper; standard/S06 observer identities remain separate.
 | --- | --- |
 | `Approve` | Canonical bilateral `agreement_b64`, independently retained `expected_b64`, own `role` and `identity_hex`; current timing and selected native context are checked before retaining `approval_id_hex`. A packet cannot create its own independent approval. |
 | `Fund` | Stable 16-byte hex `command_id`, retained `approval_id_hex`, independently verified `claimant_root_hex` and exact CEC `fee`. New funding rechecks current negotiation/exposure policy. |
-| `ImportEscrow` | Retained claimant `approval_id_hex`, independently verified `funder_root_hex`, actual `funding_tx_hex` and `frame_b64`. Use the original role-1 receive discovery grant/key and pinned current-discovery worker. An empty frame selector discovers the original protected frame; a supplied frame must occur in that authenticated catalog. The checked participant package is joined to actual native funding before retaining a trade. |
+| `ImportEscrow` | Retained claimant `approval_id_hex`, independently verified `funder_root_hex`, actual `funding_tx_hex` and `frame_b64`. First advance authenticated native history through the Fund and a signed successor using normal discovery; `history_target` alone does not request that advance. Use the original role-1 receive discovery grant/key and pinned current-discovery worker. An empty frame selector discovers the original protected frame; a supplied frame must occur in that authenticated catalog. The checked participant package is joined to actual native funding before retaining a trade. |
 | `Claim` | Stable `command_id`, retained `trade_id_hex`, exact `fee`, original `preimage_hex`, and explicit `native_only_test: true`. This selects only the knowingly authorized local native claim. |
 | `Refund` | Stable `command_id`, retained `trade_id_hex` and exact `fee`; authenticated prior committed native maturity and retained conflicts still govern eligibility. |
 | `Continue` | Only the original `command_id`; the owner authenticates original outcome and preserves exact proof, candidate, frames, fee, reservations and exposure history. It cannot regenerate a missing proof or blindly resubmit an uncertain outbox. |

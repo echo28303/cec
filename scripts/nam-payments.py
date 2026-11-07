@@ -38,7 +38,7 @@ S12_PREFLIGHT_ROOT = MAIN / '.local/CEC-NAM/S12/preflight-04'
 S12_ROOTS = (S12_ROOT, S12_PREFLIGHT_ROOT)
 SWAPS_S04_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1')
 SWAPS_S04_PREFLIGHT_ROOT = SWAPS_S04_ROOT.parent / 'p1'
-SWAPS_S04_ROOTS = tuple(SWAPS_S04_ROOT.parent / name for name in ('r1','p1','r2','r3','r4','r5','r6'))
+SWAPS_S04_ROOTS = tuple(SWAPS_S04_ROOT.parent / name for name in ('r1','p1','r2','r3','r4','r5','r6','r7','r8'))
 FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT, *S12_ROOTS)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))

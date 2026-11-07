@@ -24,7 +24,7 @@ base = module('swaps_s04_maintained', C/'scripts/nam-payments.py')
 history_helpers = module('swaps_s04_history_helpers', C/'scripts/dpos-s06.py')
 history_helpers.base = base
 need, read, save, exact, sha, private_dir = base.need, base.read, base.save, base.exact, base.sha, base.private_dir
-ROOTS = tuple(C/'.local/CEC-SWAPS/S04'/name for name in ('r1','p1','r2','r3','r4','r5','r6'))
+ROOTS = tuple(C/'.local/CEC-SWAPS/S04'/name for name in ('r1','p1','r2','r3','r4','r5','r6','r7','r8'))
 RUN_ROOTS = tuple(root for root in ROOTS if root.name != 'p1')
 SELECTOR = 'nam_payments_native::swaps_s04::native_swaps_s04_phase'
 RUNTIME = {'engine','helper','node','wallet','generator','engine_guard','driver','artifact_helper'}
@@ -469,6 +469,9 @@ class Journey(base.Journey):
             value = self.command(name,1,operation)['response']['swap']
         tx, trade = value['transaction_id_hex'], value['trade_id_hex']
         self.included(tx)
+        # Import does not advance history itself. Observe the committed Fund
+        # first, including the funder's spent inputs and ordinary changes.
+        self.snapshot(case+'-funded-history',(1,0))
         imported = self.command(case+'-import',0,dict(op='import_escrow',approval_id_hex=approvals['alice'],
             funder_root_hex=self.root_id(1),funding_tx_hex=tx,frame_b64=''))['response']['swap']
         need(imported['trade_id_hex'] == trade, 'S04_SAME_ORIGINAL_PARTICIPANT_ESCROW')
