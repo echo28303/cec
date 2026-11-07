@@ -2014,6 +2014,10 @@ impl Run {
         actor_label: &str,
         snapshot_label: &str,
     ) -> Check {
+        self.observe_actor(n, target, actor_label)?;
+        self.snapshot(n, target, snapshot_label)
+    }
+    fn observe_actor(&self, n: usize, target: u64, actor_label: &str) -> Check {
         // Current S08/S09 history reconciliation can finish multiple durable
         // publications before import. Reuse the prospectively selected phase
         // allowance; the supervisor still enforces its earlier outer deadline.
@@ -2093,11 +2097,13 @@ impl Run {
                 }
                 Ok(())
             },
-        )?;
-        self.snapshot(n, target, snapshot_label)
+        )
     }
     fn snapshot(&self, n: usize, target: u64, label: &str) -> Check {
         let mut owner = self.published(n, &self.config(n, target, false)?)?;
+        self.snapshot_with_owner(n, target, label, &mut owner)
+    }
+    fn snapshot_with_owner(&self, n: usize, target: u64, label: &str, owner: &mut Owner) -> Check {
         need(
             owner.view.height() == target,
             "CURRENT_AUTHENTICATED_HEIGHT",

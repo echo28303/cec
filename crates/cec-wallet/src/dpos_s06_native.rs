@@ -1439,8 +1439,13 @@ impl Run {
         )
     }
     fn s06_snapshot(&self, target: u64, label: &str, owner: usize) -> Check {
-        self.observe(owner, target, &format!("s06-{label}-owner-{owner}"))?;
+        let snapshot_label = format!("s06-{label}-owner-{owner}");
+        self.observe_actor(owner, target, &snapshot_label)?;
+        // Discovery's actor has stopped and joined. Both fixed-target snapshots
+        // now share one published owner; view queries still check the current
+        // protected selection and attached publication authority.
         let mut state = self.published(owner, &self.config(owner, target, false)?)?;
+        self.snapshot_with_owner(owner, target, &snapshot_label, &mut state)?;
         let staking = ck(state.view.staking(), "S06_STAKING_HISTORY")?.ok_or("S06_STAKING")?;
         let pools = staking.pool_ids().into_iter().map(|id| {
             let pool = ck(staking.pool_for(id), "S06_POOL")?;

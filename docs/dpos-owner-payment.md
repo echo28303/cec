@@ -188,3 +188,10 @@ exact replacement controller object. It can continue the selected cold preflight
 or main fixture without replacing native/worker roles or private signing history.
 The cold preflight binds the original frozen controller hash; same-fixture
 corrections additionally bind the exact replacement controller hash.
+
+
+S06 paired monetary/staking snapshots share one published Owner after ordinary
+discovery has stopped and joined its actor. This removes a duplicate full reopen
+for the same authenticated target. Monetary checks and staking's before/after
+current protected-selection/provider checks still run; this read context is not
+reused for later financial operations. Non-S06 snapshot behavior is unchanged.
