@@ -16,7 +16,7 @@ fn swaps_s04_partial_publication_routes_only_exact_original_senders() {
         assert!(!current_nam_sender(&root.join("x/send")));
         assert!(!current_nam_sender(&root.join("restored/bob/send")));
         assert!(!current_nam_sender(
-            &root.with_file_name("r11").join("q/send")
+            &root.with_file_name("r13").join("q/send")
         ));
     }
 }

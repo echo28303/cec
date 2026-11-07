@@ -4,10 +4,10 @@
 pub mod send_wire;
 #[path = "../../../crates/cec-core/src/pndr_publication.rs"]
 pub mod wire;
-use super::super::{metric, Error, Result};
+use super::super::{Error, Result, metric};
 use super::admission::Association;
 use super::journal::{self as j, Capability12};
-use super::{durability, Store};
+use super::{Store, durability};
 use rocksdb::WriteBatch;
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{Capacity, Id, Pair, Record, Statement};
@@ -3247,7 +3247,7 @@ mod observation_capacity_tests {
 #[cfg(test)]
 mod historical_audit_tests {
     use super::*;
-    use crate::{admission as a, catalog as c, metric, protocol as p, store::Limits, Metrics};
+    use crate::{Metrics, admission as a, catalog as c, metric, protocol as p, store::Limits};
     use std::{os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc};
 
     struct FixedClock;
@@ -4021,13 +4021,15 @@ mod historical_audit_tests {
                         crate::laboratory::s04_publication_deadline(work, capacity, &raw),
                         Err(Error::Invalid)
                     ));
-                    assert!(crate::laboratory::exchange_s04_publication(
-                        work,
-                        capacity,
-                        &server_root.join("absent.sock"),
-                        &raw,
-                    )
-                    .is_err());
+                    assert!(
+                        crate::laboratory::exchange_s04_publication(
+                            work,
+                            capacity,
+                            &server_root.join("absent.sock"),
+                            &raw,
+                        )
+                        .is_err()
+                    );
                 }
                 let mut invalid_op = request.to_vec();
                 invalid_op[13] = 255;
@@ -4039,13 +4041,15 @@ mod historical_audit_tests {
                     ),
                     Err(Error::Invalid)
                 ));
-                assert!(crate::laboratory::exchange_s04_publication(
-                    std::path::Path::new(crate::laboratory::PRIVATE_SWAPS_S04),
-                    pair.capacity,
-                    &server_root.join("absent.sock"),
-                    &invalid_op,
-                )
-                .is_err());
+                assert!(
+                    crate::laboratory::exchange_s04_publication(
+                        std::path::Path::new(crate::laboratory::PRIVATE_SWAPS_S04),
+                        pair.capacity,
+                        &server_root.join("absent.sock"),
+                        &invalid_op,
+                    )
+                    .is_err()
+                );
             }
             let completed = calls.load(Ordering::SeqCst);
             for slow in [false, true] {
@@ -4068,13 +4072,15 @@ mod historical_audit_tests {
                 stream
                     .read_to_end(&mut refusal)
                     .map_err(|_| Error::StorageUnavailable)?;
-                assert!(response_body_for_capacity(
-                    &refusal,
-                    PREPARE,
-                    &statement.request,
-                    pair.capacity
-                )
-                .is_err());
+                assert!(
+                    response_body_for_capacity(
+                        &refusal,
+                        PREPARE,
+                        &statement.request,
+                        pair.capacity
+                    )
+                    .is_err()
+                );
                 assert_eq!(calls.load(Ordering::SeqCst), completed);
             }
             retained.audit_inner()?;
@@ -4659,12 +4665,14 @@ mod historical_audit_tests {
             .db
             .write_opt(batch, &durability())
             .map_err(|_| Error::PersistenceUncertain)?;
-        assert!(store
-            .publication_validate_historical_closure(
-                &closures[2],
-                &mut HistoricalClosureAudit::default()
-            )
-            .is_err());
+        assert!(
+            store
+                .publication_validate_historical_closure(
+                    &closures[2],
+                    &mut HistoricalClosureAudit::default()
+                )
+                .is_err()
+        );
         let mut batch = WriteBatch::default();
         batch.put(&protection_key, &original);
         batch.delete(&object_key);

@@ -1,8 +1,8 @@
 //! Current local provider composition. Private files keep authority out of argv.
 use super::{
-    admission as a, catalog as c, journal as j, protocol as p, publication as v,
+    Error, Metrics, Result, admission as a, catalog as c, journal as j, protocol as p,
+    publication as v,
     store::{Limits, Store},
-    Error, Metrics, Result,
 };
 use std::{
     io::{Read, Write},
@@ -460,11 +460,7 @@ pub(crate) fn write_exchange_request(stream: &mut UnixStream, mut request: &[u8]
 }
 
 pub fn need(b: bool) -> Result<()> {
-    if b {
-        Ok(())
-    } else {
-        Err(Error::Invalid)
-    }
+    if b { Ok(()) } else { Err(Error::Invalid) }
 }
 pub fn random() -> Result<p::Id> {
     let mut id = [0; 32];
@@ -1136,8 +1132,8 @@ pub fn observation_exchange(
     request: &[u8],
     max: usize,
 ) -> std::result::Result<Zeroizing<Vec<u8>>, ObservationExchangeError> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use ObservationExchangeError::{Fault, Unavailable};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     inside(endpoint).map_err(Fault)?;
     super::private_root(endpoint.parent().ok_or(Fault(Error::Denied))?).map_err(Fault)?;
     let meta = match std::fs::symlink_metadata(endpoint) {
@@ -1546,7 +1542,7 @@ mod current_local_policy_tests {
         }
         let parent = Path::new(PRIVATE_SWAPS_S04).parent().unwrap();
         for name in [
-            "r11",
+            "r13",
             "run-00",
             "run-02",
             "run-03",

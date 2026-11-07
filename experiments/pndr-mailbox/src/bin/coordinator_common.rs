@@ -1,7 +1,7 @@
 //! Shared current owner-local coordinator primitives.
 use pndr_mailbox::{
-    admission as a, catalog as c, journal as j, laboratory as l, protocol as p, publication as v,
-    Error, Metrics, Result,
+    Error, Metrics, Result, admission as a, catalog as c, journal as j, laboratory as l,
+    protocol as p, publication as v,
 };
 use std::{
     io::{Read, Write},
@@ -376,14 +376,10 @@ impl Coordinator {
     ) -> Result<a::Association> {
         // Each original expression executes once; only a failure is diagnosed.
         macro_rules! traced {
-            ($stage:literal, $action:expr) => {{
-                s17::deposit_stage(i, ordinal, $stage, || $action)
-            }};
+            ($stage:literal, $action:expr) => {{ s17::deposit_stage(i, ordinal, $stage, || $action) }};
         }
         macro_rules! exchange {
-            ($op:literal, $permission:expr, $request:expr, $body:expr) => {{
-                self.ten(i, $op, $permission, $request, $body)
-            }};
+            ($op:literal, $permission:expr, $request:expr, $body:expr) => {{ self.ten(i, $op, $permission, $request, $body) }};
         }
         let receipt_path = dir.join(format!("receipt-{i}-{ordinal:02}"));
         let q = self.id(&dir.join(format!("request-{i}-{ordinal:02}")))?;
@@ -775,9 +771,7 @@ impl Coordinator {
         plan: Option<&CheckedProtectionPlan>,
     ) -> Result<[u8; 64]> {
         macro_rules! traced {
-            ($stage:literal, $action:expr) => {{
-                s17::deposit_stage(i, batch, $stage, || $action)
-            }};
+            ($stage:literal, $action:expr) => {{ s17::deposit_stage(i, batch, $stage, || $action) }};
         }
         let fields = traced!(
             "protect_fields",
@@ -1288,8 +1282,8 @@ mod catalog_deposit_tests {
     }
 
     #[test]
-    fn late_completion_catalog_recovery_authenticates_old_ticket_and_every_receipt_binding(
-    ) -> Result<()> {
+    fn late_completion_catalog_recovery_authenticates_old_ticket_and_every_receipt_binding()
+    -> Result<()> {
         // Genuine provider signatures and public synthetic ciphertext only.
         // No Store, wallet, provider process or retained fixture is opened.
         let metrics = Metrics::default();
@@ -1364,20 +1358,22 @@ mod catalog_deposit_tests {
         }
         let mut corrupt = ticket_raw;
         *corrupt.last_mut().ok_or(Error::Invalid)? ^= 1;
-        assert!(a::Ticket::verify_retained_request_timing(
-            &corrupt, &pin, &planned, 1000, &metrics
-        )
-        .is_err());
+        assert!(
+            a::Ticket::verify_retained_request_timing(&corrupt, &pin, &planned, 1000, &metrics)
+                .is_err()
+        );
         let mut changed = planned;
         changed.admitted_at = 102;
-        assert!(a::Ticket::verify_retained_request_timing(
-            ticket.bytes(),
-            &pin,
-            &changed,
-            1000,
-            &metrics
-        )
-        .is_err());
+        assert!(
+            a::Ticket::verify_retained_request_timing(
+                ticket.bytes(),
+                &pin,
+                &changed,
+                1000,
+                &metrics
+            )
+            .is_err()
+        );
         Ok(())
     }
 }
@@ -1385,7 +1381,7 @@ mod catalog_deposit_tests {
 #[cfg(test)]
 mod stable_file_tests {
     use super::*;
-    use std::os::unix::fs::{symlink, DirBuilderExt};
+    use std::os::unix::fs::{DirBuilderExt, symlink};
 
     #[test]
     fn retained_archive_uses_exact_length_and_preserves_private_guards() -> Result<()> {

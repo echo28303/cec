@@ -354,11 +354,13 @@ S04 selects only these exact roots beneath the retained swaps worktree:
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r8
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r9
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r10
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r11
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r12
 ```
 
 `r1` through `r8` retain their histories, guarded operations and any committed
 escrows; `p1` is optional focused preflight. The owner authorized conditional
-fresh `r9` and `r10` for the same claim and original-kit refund qualification.
+fresh `r9` through `r12` for the same claim and original-kit refund qualification.
 New fixtures use fresh identities, genesis, wallets and
 original funded services, with prospectively signed 7,200-second refund windows
 and the existing 21,600-second controller limit. Start each backup only after

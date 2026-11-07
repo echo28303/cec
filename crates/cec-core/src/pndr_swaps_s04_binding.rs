@@ -31,6 +31,8 @@ pub const RUN_R7_ROOT: &str = ROOTS[7];
 pub const RUN_R8_ROOT: &str = ROOTS[8];
 pub const RUN_R9_ROOT: &str = ROOTS[9];
 pub const RUN_R10_ROOT: &str = ROOTS[10];
+pub const RUN_R11_ROOT: &str = ROOTS[11];
+pub const RUN_R12_ROOT: &str = ROOTS[12];
 pub const RUN_R2_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r2/restored/bob";
 pub const RUN_R3_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r3/restored/bob";
 pub const RUN_R4_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r4/restored/bob";
@@ -40,12 +42,14 @@ pub const RUN_R7_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/ce
 pub const RUN_R8_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r8/restored/bob";
 pub const RUN_R9_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r9/restored/bob";
 pub const RUN_R10_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r10/restored/bob";
+pub const RUN_R11_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r11/restored/bob";
+pub const RUN_R12_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r12/restored/bob";
 pub const RUN_ROOT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[0];
 
 pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[1];
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1/restored/bob";
-pub const RESTORED_ROOTS: [&str; 11] = [
+pub const RESTORED_ROOTS: [&str; 13] = [
     RESTORED_OWNER_ROOT,
     PREFLIGHT_RESTORED_OWNER_ROOT,
     RUN_R2_RESTORED_OWNER_ROOT,
@@ -57,6 +61,8 @@ pub const RESTORED_ROOTS: [&str; 11] = [
     RUN_R8_RESTORED_OWNER_ROOT,
     RUN_R9_RESTORED_OWNER_ROOT,
     RUN_R10_RESTORED_OWNER_ROOT,
+    RUN_R11_RESTORED_OWNER_ROOT,
+    RUN_R12_RESTORED_OWNER_ROOT,
 ];
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     ROOTS
@@ -181,7 +187,7 @@ mod tests {
         assert!(verify(&binding(crate::pndr_nam_s10_binding::RUN_ROOT)).is_err());
         assert!(verify(&binding(crate::pndr_dpos_s06_binding::RUN_ROOT)).is_err());
         for refused in [
-            "r11",
+            "r13",
             "p2",
             "r1-copy",
             "preflight-02",
