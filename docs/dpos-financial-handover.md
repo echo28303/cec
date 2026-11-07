@@ -245,3 +245,13 @@ proof because claim proofs bind the global claim checkpoint. This replaces the
 obsolete 100/120-block runway and held-entry timing routes. Fresh write authorization,
 authenticated current authority and uncertainty locks remain mandatory. Native
 timing and completion require executed integration evidence.
+
+Each fresh restored-owner plan may keep its existing SDK actor alive under one
+original bounded parent and one submit readiness gate. Proof work creates no
+background handovers. Client commands, signed-history refresh and the real Ready
+callback are serialized; actual inclusion precedes Confirm and actor Stop/join
+precedes candidate export. Partial sessions do not rearm automatically. Existing
+retained plans and the held ordinary transfer keep their original continuation.
+The full fresh certificate/epoch/two-provider dispatch guard remains after Ready
+on every attempt; only its immediately duplicated observation is removed.
+Transition, retry, signing-history and uncertainty limits remain unchanged.

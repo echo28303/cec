@@ -596,6 +596,237 @@ fn id(value: &str) -> Result<Id> {
 fn checked<T>(result: std::result::Result<T, dpos::Reject>) -> Result<T> {
     result.map_err(|_| WalletError::History)
 }
+
+/// Closed informational DTO accepted by the actor's one-shot lost-read handoff.
+/// This checks shape only; current signing/publication authority is never carried.
+pub(crate) fn current_status_observation(value: &Value) -> bool {
+    fn fields(value: &Value, names: &[&str]) -> bool {
+        value.as_object().is_some_and(|object| {
+            object.len() == names.len() && names.iter().all(|name| object.contains_key(*name))
+        })
+    }
+    fn hash(value: &Value) -> bool {
+        value.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+    fn optional(value: &Value, check: impl Fn(&Value) -> bool) -> bool {
+        value.is_null() || check(value)
+    }
+    fn rows(value: &Value, check: impl Fn(&Value) -> bool) -> bool {
+        value.as_array().is_some_and(|rows| rows.iter().all(check))
+    }
+    fn numbers(value: &Value, names: &[&str]) -> bool {
+        names.iter().all(|name| value[*name].as_u64().is_some())
+    }
+    fn hashes(value: &Value, names: &[&str]) -> bool {
+        names.iter().all(|name| hash(&value[*name]))
+    }
+    fn submission(value: &Value, plan: &Value, tx: &Value) -> bool {
+        if value.is_null() {
+            return true;
+        }
+        if !fields(
+            value,
+            &["plan", "transaction", "candidate_sha256", "submission"],
+        ) || &value["plan"] != plan
+            || &value["transaction"] != tx
+            || !hashes(value, &["plan", "transaction", "candidate_sha256"])
+        {
+            return false;
+        }
+        let reply = &value["submission"];
+        match (reply["status"].as_str(), reply["observation"].as_str()) {
+            (Some("PENDING_UNKNOWN"), None) if fields(reply, &["status", "tx_id_hex"]) => {
+                &reply["tx_id_hex"] == tx
+            }
+            (Some(status @ ("PENDING_UNKNOWN" | "CHECKPOINTED")), None) => {
+                // Node::local_status is also the already-checkpointed Submit
+                // reply. Keep its exact DATA shape and the existing 64 KiB
+                // native response bound; receipt bytes grant no authority here.
+                fields(
+                    reply,
+                    &[
+                        "tx_id_hex",
+                        "status",
+                        "receipt_b64",
+                        "checkpoint_height",
+                        "last_error",
+                    ],
+                ) && &reply["tx_id_hex"] == tx
+                    && serde_json::to_vec(reply).is_ok_and(|raw| raw.len() <= 64 * 1024)
+                    && optional(&reply["last_error"], |code| {
+                        serde_json::from_value::<cec_api::Code>(code.clone()).is_ok()
+                    })
+                    && optional(&reply["receipt_b64"], |receipt| {
+                        receipt.as_str().is_some_and(|encoded| {
+                            cec_api::decode(encoded, 64 * 1024).is_ok_and(|raw| !raw.is_empty())
+                        })
+                    })
+                    && if status == "CHECKPOINTED" {
+                        reply["checkpoint_height"]
+                            .as_u64()
+                            .is_some_and(|height| height > 0)
+                    } else {
+                        reply["checkpoint_height"].is_null() && reply["receipt_b64"].is_null()
+                    }
+            }
+            (
+                Some("UNKNOWN"),
+                Some("JOB_DEADLINE" | "READY_WITHOUT_PARENT" | "MALFORMED_REPLY"),
+            ) => fields(reply, &["status", "observation"]),
+            (Some("UNKNOWN"), Some("TRANSPORT_UNCERTAIN"))
+            | (Some("DEFERRED"), Some("NATIVE_ERROR_REPLY")) => {
+                fields(reply, &["status", "observation", "api_code"])
+                    && serde_json::from_value::<cec_api::Code>(reply["api_code"].clone()).is_ok()
+            }
+            _ => false,
+        }
+    }
+    fields(
+        value,
+        &[
+            "schema",
+            "freshness",
+            "height",
+            "claims",
+            "plans",
+            "reserve_results",
+        ],
+    ) && value["schema"] == "cec-dpos-owner-status-v1"
+        && value["freshness"] == "current"
+        && value["height"].as_u64().is_some()
+        && rows(&value["claims"], |claim| {
+            fields(
+                claim,
+                &[
+                    "claim",
+                    "class",
+                    "units",
+                    "pool",
+                    "effective_height",
+                    "exposures",
+                    "locked",
+                ],
+            ) && hashes(claim, &["claim", "pool"])
+                && numbers(claim, &["units", "effective_height"])
+                && claim["class"]
+                    .as_u64()
+                    .is_some_and(|class| (1..=13).contains(&class))
+                && claim["locked"].is_boolean()
+                && rows(&claim["exposures"], |exposure| {
+                    fields(exposure, &["history", "basis", "accounted", "paid", "debt"])
+                        && hash(&exposure["history"])
+                        && numbers(exposure, &["basis", "accounted", "paid", "debt"])
+                })
+        })
+        && rows(&value["plans"], |plan| {
+            fields(
+                plan,
+                &[
+                    "submission_reply",
+                    "plan",
+                    "tx",
+                    "confirmed",
+                    "proof_started",
+                    "action",
+                    "source",
+                    "inputs",
+                    "nullifiers",
+                    "outputs",
+                ],
+            ) && hashes(plan, &["plan", "source"])
+                && optional(&plan["tx"], hash)
+                && optional(&plan["confirmed"], |at| {
+                    at.as_array().is_some_and(|at| {
+                        at.len() == 2
+                            && at[0].as_u64().is_some_and(|height| height > 0)
+                            && at[1]
+                                .as_u64()
+                                .is_some_and(|index| u32::try_from(index).is_ok())
+                    })
+                })
+                && plan["proof_started"].is_boolean()
+                && plan["action"]
+                    .as_u64()
+                    .is_some_and(|action| (1..=20).contains(&action))
+                && ["inputs", "nullifiers", "outputs"]
+                    .iter()
+                    .all(|name| rows(&plan[*name], hash))
+                && submission(&plan["submission_reply"], &plan["plan"], &plan["tx"])
+        })
+        && rows(&value["reserve_results"], |result| {
+            fields(
+                result,
+                &[
+                    "plan",
+                    "transaction",
+                    "index",
+                    "binding",
+                    "profile",
+                    "nam_context",
+                    "identity",
+                    "source",
+                    "statement",
+                    "pool",
+                    "predecessor",
+                    "applied_height",
+                    "applied_seconds",
+                    "applied_nanos",
+                    "block",
+                    "origin",
+                    "origin_height",
+                    "amount",
+                    "units",
+                    "outcome",
+                    "realized_height",
+                ],
+            ) && hashes(
+                result,
+                &[
+                    "plan",
+                    "transaction",
+                    "binding",
+                    "profile",
+                    "nam_context",
+                    "identity",
+                    "source",
+                    "statement",
+                    "pool",
+                    "block",
+                    "origin",
+                ],
+            ) && numbers(
+                result,
+                &[
+                    "predecessor",
+                    "applied_height",
+                    "applied_seconds",
+                    "origin_height",
+                    "amount",
+                    "units",
+                ],
+            ) && result["index"]
+                .as_u64()
+                .is_some_and(|index| u32::try_from(index).is_ok())
+                && result["applied_nanos"]
+                    .as_u64()
+                    .is_some_and(|nanos| nanos < 1_000_000_000)
+                && result["units"] == result["amount"]
+                && result["outcome"]
+                    == if result["amount"] == 0 {
+                        "EMPTY"
+                    } else {
+                        "POSITIVE"
+                    }
+                && optional(&result["realized_height"], |height| {
+                    height.as_u64().is_some()
+                })
+        })
+}
+
 fn result_summary(row: &ResultData, realized_height: Option<u64>) -> Value {
     json!({"plan":hex::encode(row.plan),"transaction":hex::encode(row.transaction),
         "index":row.index,"binding":hex::encode(row.binding),"profile":hex::encode(row.profile),
@@ -1497,7 +1728,7 @@ impl DposOwnerContext<'_> {
             results.push(result_summary(&row, result.realized_height));
         }
         Ok(
-            json!({"schema":"cec-dpos-owner-status-v1","height":self.view.height(),"claims":claims,"plans":plans,"reserve_results":results}),
+            json!({"schema":"cec-dpos-owner-status-v1","freshness":"current","height":self.view.height(),"claims":claims,"plans":plans,"reserve_results":results}),
         )
     }
     fn dpos_prepare(&mut self, command: Command) -> Result<PlanSummary> {

@@ -1987,5 +1987,251 @@ class S06FastControllerTests(unittest.TestCase):
             self.assertNotIn("self.handover('final-current-ready')",source)
 
 
+class S06ControllerReuseTests(unittest.TestCase):
+    load = S06FastControllerTests.load
+
+    def test_prepare_prove_retain_original_terms_without_duplicate_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'requests').mkdir()
+            ns = self.load(root,'prepare_staking'); calls = []
+            plan,tx = '11'*32,'22'*32
+            operation = dict(op='close',fee=1,claim='33'*32)
+            path = root/'requests/original-prepare.json'
+            path.write_text(json.dumps(dict(operation=operation)))
+            def command(label,owner,op):
+                calls.append((label,owner,op))
+                if label.endswith('-prepare'):return dict(response=dict(staking=dict(plan=plan)))
+                if label.endswith('-prove'):return dict(status=dict(plans=[dict(plan='ff'*32,tx='ee'*32),dict(plan=plan,tx=tx)]))
+                self.fail('duplicate Check or financial dispatch')
+            runner = types.SimpleNamespace(command=command)
+            actual = ns['prepare_staking'](runner,'original',1,lambda:self.fail('original terms replaced'))
+            self.assertEqual(actual,(plan,tx))
+            self.assertEqual(calls,[('original-prepare',1,operation),('original-prove',1,dict(op='prove',plan=plan))])
+            self.assertEqual(json.loads(path.read_text()),dict(operation=operation))
+
+    def fixture(self,root):
+        (root/'results').mkdir(); (root/'requests').mkdir()
+        output,pool = '11'*32,'22'*32
+        (root/'results/producer-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(outputs=[output])))))
+        return output,pool
+
+    def test_snapshot_lineage_refuses_wrong_output_class_pool_and_original_request(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); output,pool = self.fixture(root)
+            ns = self.load(root,'lineage_claim'); call = ns['lineage_claim']
+            claim = dict(claim=output,pool=pool,**{'class':4})
+            runner = types.SimpleNamespace(plan=dict(offered_fee_atoms=1))
+            def lineage(rows):return call(runner,'producer','consumer',4,pool,'close',rows)
+            self.assertEqual(lineage([claim]),claim)
+            for rows in [[],[dict(claim,claim='33'*32)],[dict(claim,**{'class':6})],[dict(claim,pool='33'*32)],[claim,claim]]:
+                with self.subTest(rows=rows),self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ORIGINAL_EXIT_LINEAGE_METADATA$'):
+                    lineage(rows)
+            path = root/'requests/consumer-prepare.json'
+            path.write_text(json.dumps(dict(operation=dict(op='close',fee=1,claim=output))))
+            self.assertEqual(lineage([claim]),claim)
+            original = path.read_bytes()
+            path.write_text(json.dumps(dict(operation=dict(op='close',fee=2,claim=output))))
+            wrong = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_ORIGINAL_EXIT_LINEAGE$'):lineage([claim])
+            self.assertEqual(path.read_bytes(),wrong)
+            path.write_bytes(original)
+
+    def tail_block(self,start,end):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        method = next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name == 'execute_s06')
+        matches = []
+        for node in ast.walk(method):
+            for _,value in ast.iter_fields(node):
+                if isinstance(value,list) and any(isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == start for t in n.targets) for n in value):
+                    matches.append(value)
+        self.assertEqual(len(matches),1)
+        body = matches[0]
+        first = next(i for i,n in enumerate(body) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == start for t in n.targets))
+        last = next(i for i,n in enumerate(body[first:],first) if (isinstance(n,ast.FunctionDef) and n.name == end) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == end for t in n.targets)))
+        return compile(ast.Module(body=body[first:last],type_ignores=[]),str(source),'exec')
+
+    def test_reused_cuts_follow_producers_and_keep_original_maturity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); output,pool = self.fixture(root)
+            ns = self.load(root,'lineage_claim'); runner = types.SimpleNamespace(plan=dict(offered_fee_atoms=1))
+            runner.lineage_claim = types.MethodType(ns['lineage_claim'],runner)
+            for label in ('restored-realize-exit','restored-close-exit'):
+                (root/'results'/f'{label}-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(outputs=[output])))))
+            cut = dict(height=20,claims=[dict(claim=output,pool=pool,maturity_seconds='700',**{'class':4})])
+            runner.settle = lambda *args:dict(height=20)
+            runner.snapshot = lambda *args,**kwargs:cut
+            ns.update(self=runner,root=root,source_pool=pool,recovered_move=dict(exits=[dict(maturity_seconds='700')]),fee=1)
+            code = self.tail_block('realized_exit','mature')
+            exec(code,ns)
+            cut['height'] = 19
+            with self.assertRaisesRegex(RuntimeError,'^S06_MATURING_SNAPSHOT_AFTER_REALIZATION$'):exec(code,ns)
+            cut['height'] = 20; cut['claims'][0]['maturity_seconds'] = '701'
+            with self.assertRaisesRegex(RuntimeError,'^S06_REALIZATION_RETAINS_ORIGINAL_MATURITY$'):exec(code,ns)
+            cut['claims'][0]['class'] = 6
+            (root/'s06-retain-exact-redemption-fee-received-owner-1-snapshot.json').write_text(json.dumps(dict(balances={'00'*32:3})))
+            ns.update(closed_exit=dict(height=20),retained_fees=3)
+            code = self.tail_block('selected','redemption')
+            exec(code,ns)
+            cut['height'] = 19
+            with self.assertRaisesRegex(RuntimeError,'^S06_FEE_SELECTION_AFTER_CLOSE$'):exec(code,ns)
+
+
+
+class S06ResidentControllerTests(unittest.TestCase):
+    """Pure protocol/ownership checks; no wallet, service or native qualification."""
+    def restored_fixture(self,root):
+        (root/'restored/bob').mkdir(parents=True)
+        (root/'restored/bob/restore-complete').write_bytes(b'CEC-S26-RESTORED-REOPENED\n')
+        (root/'original-owner-offline.json').write_text('{}')
+
+    def load(self,root,*names):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
+        methods = [n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        def need(ok,code):
+            if not ok:raise RuntimeError(code)
+        def save(path,value):
+            with path.open('xb') as stream:stream.write(json.dumps(value,sort_keys=True).encode())
+        def exact(path,raw):
+            if path.exists():need(path.read_bytes() == raw,'RETAINED_BYTES_CHANGED')
+            else:path.write_bytes(raw)
+        ns = dict(base=types.SimpleNamespace(ROOT=root,hashlib=hashlib,encoded=lambda v:json.dumps(v,sort_keys=True).encode()),
+            need=need,save=save,exact=exact,read=lambda p:json.loads(p.read_text()),
+            sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest(),time=time,re=re,
+            threading=__import__('threading'),base64=__import__('base64'))
+        exec(compile(ast.Module(body=methods,type_ignores=[]),str(source),'exec'),ns)
+        return ns
+
+    def test_fresh_owner_only_and_any_original_namespace_refuses_residency(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns=self.load(root,'resident_fresh','settle_resident'); runner=types.SimpleNamespace()
+            runner.resident_fresh=types.MethodType(ns['resident_fresh'],runner)
+            self.assertFalse(runner.resident_fresh('new-close',1))
+            self.restored_fixture(root)
+            self.assertTrue(runner.resident_fresh('new-close',1))
+            self.assertFalse(runner.resident_fresh('new-close',0))
+            for folder,name in [('requests','new-close-prepare.json'),('requests','new-close-prove.retained'),
+                                ('results','new-close-prove.json'),('results','new-close.json')]:
+                path=root/folder/name; path.write_text('{}')
+                self.assertFalse(runner.resident_fresh('new-close',1))
+                with self.assertRaisesRegex(RuntimeError,'^S06_RESIDENT_REQUIRES_FRESH_PLAN$'):
+                    ns['settle_resident'](runner,'new-close',1,{})
+                path.unlink()
+            marker=root/'restored/bob/restore-complete'; marker.write_bytes(b'incomplete\n')
+            with self.assertRaisesRegex(RuntimeError,'^S06_EXACT_RESTORED_OWNER_MARKER$'):
+                runner.resident_fresh('new-close',1)
+
+    def test_serial_clients_original_parent_ready_inclusion_stop_join_export(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            self.restored_fixture(root)
+            ns=self.load(root,'resident_fresh','settle_resident'); threading=ns['threading']
+            stopped,submit,handed=threading.Event(),threading.Event(),threading.Event()
+            events=[]; parent=time.monotonic_ns()+30*10**9
+            plan,tx='11'*32,'22'*32; raw=b'one-exact-candidate'
+            process=types.SimpleNamespace(poll=lambda:0)
+            def spawn(label,argv,env=None,*args,**kwargs):
+                events.append(('spawn',label)); return process,root
+            def forbidden_stop(process):self.fail('healthy SDK Stop/join must not signal process')
+            capture=types.SimpleNamespace(deadline_ns=parent,spawn=spawn,stop_one=forbidden_stop)
+            original_spawn=capture.spawn
+            def phase(cap,roles,name,height,native_ready=None,**extra):
+                self.assertEqual(extra['CEC_NAM_PHASE_DEADLINE_NS'],str(parent))
+                session=Path(extra['CEC_DPOS_S06_SESSION']); label=json.loads(session.read_text())['label']
+                cap.spawn(name,[],dict(CEC_DPOS_S06_PHASE=name))
+                if name=='owner-session':
+                    self.assertIsNotNone(native_ready)
+                    ns['save'](root/'results'/f'{label}-session.json',dict(identity=dict(
+                        schema='cec-dpos-s06-owner-session-admission-v1',label=label,owner=1,root=str(root),
+                        session_input_sha256=ns['sha'](session),original_deadline_monotonic_ns=str(parent))))
+                    self.assertTrue(submit.wait(5)); native_ready(parent/1e9); handed.set()
+                    self.assertTrue(stopped.wait(5)); events.append(('owner','joined'))
+                    ns['save'](root/'results'/f'{label}-prove-candidate.json',dict(transaction=tx,
+                        candidate_b64=ns['base64'].b64encode(raw).decode(),candidate_sha256=hashlib.sha256(raw).hexdigest()))
+                    ns['save'](root/'results'/f'{label}-session-finished.json',dict(
+                        schema='cec-dpos-s06-owner-session-finished-v1',label=label,owner=1,
+                        healthy=True,candidate_exported=True,operation_complete=True))
+                    events.append(('owner','exported')); return
+                self.assertIsNone(native_ready)
+                if name=='owner-session-stop':events.append(('client','stop')); stopped.set(); return
+                request=ns['read'](Path(extra['CEC_DPOS_S06_REQUEST'])); op=request['operation']['op']
+                events.append(('client',op))
+                if op=='close':value=dict(response=dict(status='observed',staking=dict(plan=plan)))
+                elif op=='prove':value=dict(status=dict(plans=[dict(plan=plan,tx=tx)]))
+                elif op=='submit':
+                    submit.set(); self.assertTrue(handed.wait(5)); value={}
+                elif op=='confirm':
+                    self.assertEqual(height,10); value=dict(response=dict(staking=dict(transaction=tx,height=9)))
+                else:self.fail(op)
+                ns['save'](root/'results'/f"{request['label']}.json",value)
+            ns['phase']=phase
+            runner=types.SimpleNamespace(capture=capture,roles={},height=lambda:10,
+                history=lambda h:events.append(('history',h)),start_recovery_history=lambda h:events.append(('history-server',h)),
+                readiness_gate=lambda label:dict(deadline_ns=parent),
+                handover=lambda label,end:events.append(('ready',(label,end))),
+                api=lambda *a,**k:dict(status='CHECKPOINTED',checkpoint_height=9))
+            def until(observe,predicate,*args,**kwargs):
+                result=observe(); self.assertTrue(predicate(result)); return result
+            runner.until=until; runner.resident_fresh=types.MethodType(ns['resident_fresh'],runner)
+            result=ns['settle_resident'](runner,'new-close',1,dict(op='close',fee=1,claim='33'*32))
+            self.assertEqual(result,dict(transaction=tx,height=9))
+            self.assertEqual([v for k,v in events if k=='client'],['close','prove','submit','confirm','stop'])
+            self.assertEqual([v for k,v in events if k=='ready'],[('new-close-submit',parent/1e9)])
+            self.assertLess(events.index(('client','stop')),events.index(('owner','joined')))
+            self.assertLess(events.index(('owner','joined')),events.index(('owner','exported')))
+            self.assertIs(capture.spawn,original_spawn); self.assertEqual(capture.deadline_ns,parent)
+
+    def test_expired_parent_refuses_actor_before_spawn_and_restores_capture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            self.restored_fixture(root)
+            ns=self.load(root,'resident_fresh','settle_resident')
+            def spawn(*args,**kwargs):self.fail('expired parent spawned actor')
+            original=time.monotonic_ns()+30*10**9
+            capture=types.SimpleNamespace(deadline_ns=original,spawn=spawn)
+            runner=types.SimpleNamespace(capture=capture,roles={},height=lambda:10,history=lambda h:None,
+                start_recovery_history=lambda h:None,readiness_gate=lambda label:dict(deadline_ns=time.monotonic_ns()-1))
+            runner.resident_fresh=types.MethodType(ns['resident_fresh'],runner)
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_RESIDENT_PARENT_EXPIRED$'):
+                ns['settle_resident'](runner,'new-close',1,dict(op='close'))
+            self.assertIs(capture.spawn,spawn); self.assertEqual(capture.deadline_ns,original)
+
+    def test_partial_resident_stages_never_enter_ordinary_or_new_resident_path(self):
+        for stage in ('before-prepare','prepared','proved','unknown-submit'):
+            with self.subTest(stage=stage),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+                ns=self.load(root,'settle')
+                (root/'requests/new-close-session.json').write_text('{}')
+                if stage!='before-prepare':(root/'results/new-close-prepare.json').write_text('{}')
+                if stage in ('proved','unknown-submit'):(root/'results/new-close-prove.json').write_text('{}')
+                if stage=='unknown-submit':(root/'requests/new-close-submit.retained').write_text('original-unknown')
+                preserved={p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()}
+                def forbidden(*args,**kwargs):self.fail('partial session created or dispatched another operation')
+                runner=types.SimpleNamespace(resident_fresh=forbidden,settle_resident=forbidden,
+                    prepare_staking=forbidden,command=forbidden)
+                with self.assertRaisesRegex(RuntimeError,'^S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL$'):
+                    ns['settle'](runner,'new-close',1,{})
+                self.assertEqual({p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()},preserved)
+
+    def test_confirmed_resident_without_join_export_witness_is_query_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns=self.load(root,'settle')
+            (root/'requests/new-close-session.json').write_text('{}')
+            confirmed=dict(response=dict(staking=dict(transaction='11'*32,height=9)))
+            (root/'results/new-close-confirmed.json').write_text(json.dumps(confirmed))
+            runner=types.SimpleNamespace(resident_fresh=lambda *a:self.fail('completed namespace redispatched'))
+            with self.assertRaisesRegex(RuntimeError,'^S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL$'):
+                ns['settle'](runner,'new-close',1,{})
+            (root/'results/new-close-session-finished.json').write_text(json.dumps(dict(operation_complete=True)))
+            with self.assertRaisesRegex(RuntimeError,'^S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL$'):
+                ns['settle'](runner,'new-close',1,{})
+            (root/'results/new-close-prove-candidate.json').write_text('{}')
+            self.assertEqual(ns['settle'](runner,'new-close',1,{}),confirmed['response']['staking'])
+
+
 if __name__ == "__main__":
     unittest.main()

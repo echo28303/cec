@@ -573,6 +573,8 @@ fn reply(message: ActorMessage, response: RuntimeResponse) {
 #[derive(PartialEq, Eq)]
 enum LateReadKey {
     Status,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    StakingStatus,
     #[cfg(feature = "pndr-send-candidate")]
     Contact(String),
     #[cfg(feature = "pndr-send-candidate")]
@@ -586,6 +588,10 @@ impl LateReadKey {
     fn command(command: &TypedRuntimeCommand) -> Option<Self> {
         match command {
             TypedRuntimeCommand::Status => Some(Self::Status),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Status,
+            } => Some(Self::StakingStatus),
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Contact { root_hex },
@@ -629,6 +635,14 @@ impl LateObservation {
                     return None;
                 }
                 expected.payload = Some(payload.clone());
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            LateReadKey::StakingStatus => {
+                let status = response.staking.as_ref()?;
+                if !crate::dpos_owner::current_status_observation(status) {
+                    return None;
+                }
+                expected.staking = Some(status.clone());
             }
             #[cfg(feature = "pndr-send-candidate")]
             LateReadKey::Contact(root) => {
@@ -711,6 +725,12 @@ impl LateObservation {
             if operation.freshness != crate::pndr_api::Freshness::Guarded {
                 operation.freshness = crate::pndr_api::Freshness::Cached;
             }
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let LateReadKey::StakingStatus = &key {
+            // Only this informational DTO crosses the lost-read handoff.
+            // Later commands still execute their own current authority checks.
+            expected.staking.as_mut()?["freshness"] = serde_json::json!("cached");
         }
         Some(Self {
             key,
@@ -1740,6 +1760,51 @@ mod late_read_tests {
         });
         response
     }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn staking_status(generation: u64) -> RuntimeResponse {
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.staking = Some(serde_json::json!({
+            "schema":"cec-dpos-owner-status-v1", "freshness":"current", "height":7 + generation,
+            "claims":[{"claim":"11".repeat(32), "class":5, "units":10, "pool":"22".repeat(32),
+                "effective_height":7, "locked":false,
+                "exposures":[{"history":"33".repeat(32), "basis":10, "accounted":0, "paid":0, "debt":0}]}],
+            "plans":[{"plan":"44".repeat(32), "tx":"55".repeat(32), "confirmed":null,
+                "proof_started":true, "action":9, "source":"66".repeat(32),
+                "inputs":["11".repeat(32)], "nullifiers":["77".repeat(32)], "outputs":["88".repeat(32)],
+                "submission_reply":{"plan":"44".repeat(32), "transaction":"55".repeat(32),
+                    "candidate_sha256":"99".repeat(32),
+                    "submission":{"status":"PENDING_UNKNOWN", "tx_id_hex":"55".repeat(32)}}}],
+            "reserve_results":[{"plan":"aa".repeat(32), "transaction":"bb".repeat(32), "index":0,
+                "binding":"cc".repeat(32), "profile":"dd".repeat(32), "nam_context":"ee".repeat(32),
+                "identity":"ff".repeat(32), "source":"11".repeat(32), "statement":"22".repeat(32),
+                "pool":"33".repeat(32), "predecessor":0, "applied_height":5, "applied_seconds":100,
+                "applied_nanos":0, "block":"44".repeat(32), "origin":"55".repeat(32), "origin_height":4,
+                "amount":10, "units":10, "outcome":"POSITIVE", "realized_height":null}]
+        }));
+        response
+    }
+    fn assert_status_observation(response: RuntimeResponse, generation: u64, cached: bool) {
+        assert!(response.status == ResponseStatus::Observed);
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(staking) = response.staking {
+            let mut expected = staking_status(generation).staking.unwrap();
+            expected["freshness"] = serde_json::json!(if cached { "cached" } else { "current" });
+            assert_eq!(staking, expected);
+            return;
+        }
+        let payload = response.payload.unwrap();
+        assert_eq!(payload.generation, generation);
+        assert!(
+            payload.sync_phase
+                == if cached {
+                    SyncPhase::Cached
+                } else {
+                    SyncPhase::VerifiedTarget
+                }
+        );
+    }
+
     impl Backend for Model {
         type ProofJob = ();
         type NetworkJob = ();
@@ -1807,6 +1872,22 @@ mod late_read_tests {
                 }
                 self.discovery_passes.fetch_add(1, Ordering::SeqCst);
                 return Ok(RuntimeResponse::new(ResponseStatus::Accepted));
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if matches!(
+                &request.command,
+                TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::Status
+                }
+            ) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.slow.swap(false, Ordering::SeqCst) {
+                    self.entered.try_send(()).map_err(|_| ActorError::Backend)?;
+                    self.release
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| ActorError::Backend)?;
+                }
+                return Ok(staking_status(self.generation));
             }
             if matches!(request.command, TypedRuntimeCommand::Status) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1933,6 +2014,16 @@ mod late_read_tests {
 
     #[test]
     fn actual_late_status_is_cached_once_and_invalidated_by_command_and_worker() {
+        late_status_actor(TypedRuntimeCommand::Status);
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn actual_late_staking_status_is_cached_once_and_invalidated_by_command_and_worker() {
+        late_status_actor(TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Status,
+        });
+    }
+    fn late_status_actor(command: TypedRuntimeCommand) {
         let root = std::env::temp_dir().join(format!(
             "cec-late-read-{}-{}",
             std::process::id(),
@@ -1969,18 +2060,21 @@ mod late_read_tests {
             },
         )
         .unwrap();
+        let channels = actor.channels();
+        let lane = if matches!(&command, TypedRuntimeCommand::Status) {
+            &channels.control
+        } else {
+            &channels.normal
+        };
         let late = || {
             slow.store(true, Ordering::SeqCst);
             let (reply, receiver) = mpsc::sync_channel(1);
             drop(receiver);
-            actor
-                .channels()
-                .control
-                .try_send(ActorMessage {
-                    command: TypedRuntimeCommand::Status,
-                    reply,
-                })
-                .unwrap_or_else(|_| panic!("LATE_STATUS_DELIVERY"));
+            lane.try_send(ActorMessage {
+                command: command.clone(),
+                reply,
+            })
+            .unwrap_or_else(|_| panic!("LATE_STATUS_DELIVERY"));
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             // Model a lost receiver directly; the real Status reply budget is
             // longer than this test-owned gate. Cache retrieval still uses IPC.
@@ -1996,40 +2090,240 @@ mod late_read_tests {
         let (gone, receiver) = mpsc::sync_channel(1);
         drop(receiver);
         assert!(
-            actor
-                .channels()
-                .control
-                .try_send(ActorMessage {
-                    command: TypedRuntimeCommand::Status,
-                    reply: gone,
-                })
-                .is_ok()
+            lane.try_send(ActorMessage {
+                command: command.clone(),
+                reply: gone,
+            })
+            .is_ok()
         );
-        let cached = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
-        assert!(cached.status == ResponseStatus::Observed);
-        assert!(cached.payload.unwrap().sync_phase == SyncPhase::Cached);
+        let cached = runtime_ipc::call(&socket, command.clone()).unwrap();
+        assert_status_observation(cached, 0, true);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let fresh = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
-        assert!(fresh.payload.unwrap().sync_phase == SyncPhase::VerifiedTarget);
+        let fresh = runtime_ipc::call(&socket, command.clone()).unwrap();
+        assert_status_observation(fresh, 0, false);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         late();
         runtime_ipc::call(&socket, TypedRuntimeCommand::Resume).unwrap();
-        let fresh = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
-        assert_eq!(fresh.payload.as_ref().unwrap().generation, 1);
-        assert!(fresh.payload.unwrap().sync_phase == SyncPhase::VerifiedTarget);
+        let fresh = runtime_ipc::call(&socket, command.clone()).unwrap();
+        assert_status_observation(fresh, 1, false);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         late();
         job.store(true, Ordering::SeqCst);
         applied_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let fresh = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
-        assert_eq!(fresh.payload.as_ref().unwrap().generation, 2);
-        assert!(fresh.payload.unwrap().sync_phase == SyncPhase::VerifiedTarget);
+        let fresh = runtime_ipc::call(&socket, command.clone()).unwrap();
+        assert_status_observation(fresh, 2, false);
         assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert!(actor.shutdown().unwrap().result.is_ok());
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn late_staking_status_requires_closed_current_informational_shape() {
+        use crate::dpos_owner::Command;
+        assert!(
+            LateReadKey::command(&TypedRuntimeCommand::Staking {
+                operation: Command::Status,
+            })
+            .is_some()
+        );
+        for operation in [
+            Command::Prove {
+                plan: "44".repeat(32),
+            },
+            Command::Check {
+                plan: "44".repeat(32),
+            },
+            Command::Submit {
+                plan: "44".repeat(32),
+            },
+            Command::Confirm {
+                plan: "44".repeat(32),
+            },
+            Command::Realize {
+                fee: 1,
+                claim: "11".repeat(32),
+            },
+            Command::Sync { height: 8 },
+        ] {
+            assert!(LateReadKey::command(&TypedRuntimeCommand::Staking { operation }).is_none());
+        }
+        let original = staking_status(0);
+        let cached =
+            LateObservation::capture(LateReadKey::StakingStatus, original.clone()).unwrap();
+        assert_status_observation(cached.response, 0, true);
+        for (pointer, changed) in [
+            ("/schema", serde_json::json!("different")),
+            ("/freshness", serde_json::json!("cached")),
+            ("/height", serde_json::json!(-1)),
+            ("/claims/0/claim", serde_json::json!("bad")),
+            ("/claims/0/exposures/0/debt", serde_json::json!("0")),
+            ("/plans/0/action", serde_json::json!(255)),
+            ("/plans/0/confirmed", serde_json::json!([1])),
+            (
+                "/plans/0/submission_reply/transaction",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "/plans/0/submission_reply/submission/status",
+                serde_json::json!("AUTHORIZED"),
+            ),
+            (
+                "/reserve_results/0/outcome",
+                serde_json::json!("AUTHORIZED"),
+            ),
+        ] {
+            let mut response = original.clone();
+            *response
+                .staking
+                .as_mut()
+                .unwrap()
+                .pointer_mut(pointer)
+                .unwrap() = changed;
+            assert!(
+                LateObservation::capture(LateReadKey::StakingStatus, response).is_none(),
+                "{pointer}"
+            );
+        }
+        for pointer in [
+            "",
+            "/claims/0",
+            "/claims/0/exposures/0",
+            "/plans/0",
+            "/plans/0/submission_reply",
+            "/plans/0/submission_reply/submission",
+            "/reserve_results/0",
+        ] {
+            let mut response = original.clone();
+            response
+                .staking
+                .as_mut()
+                .unwrap()
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("authority".into(), serde_json::json!(true));
+            assert!(
+                LateObservation::capture(LateReadKey::StakingStatus, response).is_none(),
+                "{pointer}"
+            );
+        }
+        let mut missing = original.clone();
+        missing
+            .staking
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("freshness");
+        assert!(LateObservation::capture(LateReadKey::StakingStatus, missing).is_none());
+        for field in 0..5 {
+            let mut response = original.clone();
+            match field {
+                0 => response.status = ResponseStatus::Accepted,
+                1 => response.error_code = Some(ResponseCode::QueryCommand),
+                2 => response.command_id = Some("11".repeat(16)),
+                3 => response.payload = status(0).payload,
+                _ => {
+                    response.staking =
+                        Some(serde_json::json!({"plan":"44".repeat(32), "submission":"QUEUED"}))
+                }
+            }
+            assert!(LateObservation::capture(LateReadKey::StakingStatus, response).is_none());
+        }
+        let mut oversized = original;
+        let value = oversized.staking.as_mut().unwrap();
+        value["plans"] = serde_json::Value::Array(vec![value["plans"][0].clone(); 512]);
+        assert!(serde_json::to_vec(&oversized).unwrap().len() > runtime_ipc::MAX_RESPONSE);
+        assert!(LateObservation::capture(LateReadKey::StakingStatus, oversized).is_none());
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn late_staking_status_accepts_exact_node_status_data_and_refuses_changed_fields() {
+        use serde_json::json;
+        let full = json!({
+            "tx_id_hex":"55".repeat(32), "status":"CHECKPOINTED",
+            "receipt_b64":cec_api::encode(b"retained receipt DATA"),
+            "checkpoint_height":7, "last_error":null,
+        });
+        let response = |submission: serde_json::Value| {
+            let mut response = staking_status(0);
+            response.staking.as_mut().unwrap()["plans"][0]["submission_reply"]["submission"] =
+                submission;
+            response
+        };
+        let check = |submission: serde_json::Value| {
+            LateObservation::capture(LateReadKey::StakingStatus, response(submission))
+        };
+        // These are the exact shapes emitted by local_status, including an
+        // optional retained receipt and a known previous failure. They remain
+        // informational bytes; this test makes no receipt/finality claim.
+        for receipt in [full["receipt_b64"].clone(), json!(null)] {
+            for error in [json!(null), json!("NOT_READY")] {
+                let mut submission = full.clone();
+                submission["receipt_b64"] = receipt.clone();
+                submission["last_error"] = error;
+                let mut expected = response(submission.clone());
+                expected.staking.as_mut().unwrap()["freshness"] = json!("cached");
+                assert_eq!(
+                    serde_json::to_vec(&check(submission).unwrap().response).unwrap(),
+                    serde_json::to_vec(&expected).unwrap(),
+                );
+            }
+        }
+        let mut pending = full.clone();
+        pending["status"] = json!("PENDING_UNKNOWN");
+        pending["checkpoint_height"] = json!(null);
+        pending["receipt_b64"] = json!(null);
+        assert!(check(pending.clone()).is_some());
+        pending["checkpoint_height"] = json!(7);
+        assert!(check(pending.clone()).is_none());
+        pending["checkpoint_height"] = json!(null);
+        pending["receipt_b64"] = full["receipt_b64"].clone();
+        assert!(check(pending).is_none());
+        assert!(check(json!({"tx_id_hex":"55".repeat(32),"status":"CHECKPOINTED"})).is_none());
+        for (field, value) in [
+            ("tx_id_hex", json!("66".repeat(32))),
+            ("status", json!("FINAL_NOT_YET_SPENDABLE")),
+            ("checkpoint_height", json!(null)),
+            ("checkpoint_height", json!(0)),
+            ("checkpoint_height", json!(-1)),
+            ("checkpoint_height", json!("7")),
+            ("receipt_b64", json!(true)),
+            ("receipt_b64", json!("")),
+            ("receipt_b64", json!("AA")),
+            (
+                "receipt_b64",
+                json!(cec_api::encode(&vec![1; 64 * 1024 + 1])),
+            ),
+            ("last_error", json!("UNRECOGNIZED_ERROR")),
+            ("last_error", json!(20)),
+            ("last_error", json!({"authority":true})),
+        ] {
+            let mut changed = full.clone();
+            changed[field] = value;
+            assert!(check(changed).is_none(), "{field}");
+        }
+        for field in [
+            "tx_id_hex",
+            "status",
+            "receipt_b64",
+            "checkpoint_height",
+            "last_error",
+        ] {
+            let mut changed = full.clone();
+            changed.as_object_mut().unwrap().remove(field);
+            assert!(check(changed).is_none(), "{field}");
+        }
+        let mut extra = full;
+        extra["authority"] = json!(true);
+        assert!(check(extra).is_none());
+    }
+
     #[cfg(feature = "pndr-send-candidate")]
     #[test]
     fn actual_late_quote_preserves_exact_bytes_once_and_rejects_changed_request() {

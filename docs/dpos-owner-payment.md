@@ -89,6 +89,32 @@ imports retain their existing contracts. Long proofs may span epochs; an
 authenticated scheduling handoff runs before dispatch, followed by fresh write
 authorization. A lost reply retains the original candidate and locks.
 
+After completed restore, a wholly fresh Bob claim plan uses one bounded owner
+actor for Prepare, Prove, Submit and Confirm. Existing retained command namespaces
+keep their established continuation. The controller refreshes actual signed
+inclusion history before Confirm, then stops and joins the actor before its
+single candidate export. Startup, commands, readiness and export share the same
+original parent. A partial resident session refuses before ordinary fallback or
+rearming and requires original-state reconciliation.
+
+The required maturing snapshot and paired transfer snapshot also supply exact
+claim lineage. Their heights must follow the producing confirmations; realized
+withdrawal maturity must equal the original recovered Exit maturity. Fresh
+Prepare/Submit retain spent, locked, proof and authorization checks. Submit owns
+the same candidate validation previously repeated by a standalone Check phase.
+Completion preflight authenticates the full current certificate, epoch and both
+providers, then rechecks freshness after reserve calculation. The post-readiness
+dispatch guard likewise retains full fresh verification on every actual attempt.
+Immediately adjacent duplicate provider observations are removed; no freshness
+result is cached across requests.
+
+An informational staking-status read that completes after its receiver times out
+may be handed off once to the next identical read, explicitly marked `cached`.
+The existing actor slot retains only a closed, bounded response while no work is
+pending; a different command, work selection or completion invalidates it. It
+does not repeat the original operation or grant current signing/spending
+authority. The fixed IPC reply windows and every fresh financial guard remain.
+
 Archive recovery uses the publication limit from the authenticated capacity for
 owner controls, retained transactions and native ancestry. It retains and checks
 the complete journal; an older independent 64-record ceiling must not reject

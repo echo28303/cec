@@ -79,7 +79,7 @@ def phase(capture, roles, name, height=1, native_ready=None, **extra):
     argv = [roles['wallet_test']['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1']
     if (root/'original-owner-offline.json').exists() or (root/'operator-offline.json').exists():
         argv = owner_sandbox(argv)
-    completed_without_ready = False
+    completed_without_ready = name == 'owner-session'
     if name == 'transfer' and 'CEC_DPOS_S06_REQUEST' in extra:
         label = read(Path(extra['CEC_DPOS_S06_REQUEST']))['label']
         completed_without_ready = (root/'results'/f'{label}.json').is_file()
@@ -428,12 +428,148 @@ class Journey(base.Journey):
         plan = prepared['plan']
         proved = self.command(label+'-prove',owner,dict(op='prove',plan=plan))
         tx = next(row['tx'] for row in proved['status']['plans'] if row['plan'] == plan)
-        self.command(label+'-check',owner,dict(op='check',plan=plan))
         return plan,tx
+
+    def resident_fresh(self,label,owner):
+        # Only newly requested Bob plans. Any original namespace retains its
+        # exact established continuation, including the pre-held operator exit.
+        need(re.fullmatch(r'[a-z0-9-]+',label) is not None,'S06_RESIDENT_LABEL')
+        restored = base.ROOT/'restored/bob/restore-complete'
+        if owner != 1 or not (base.ROOT/'original-owner-offline.json').is_file() or not restored.is_file():return False
+        need(restored.read_bytes() == b'CEC-S26-RESTORED-REOPENED\n','S06_EXACT_RESTORED_OWNER_MARKER')
+        return not any(
+            (base.ROOT/folder/f'{label}.json').exists()
+            or next((base.ROOT/folder).glob(label+'-*'),None) is not None
+            for folder in ('requests','results'))
+
+    def settle_resident(self,label,owner,operation):
+        root = base.ROOT
+        need(self.resident_fresh(label,owner),'S06_RESIDENT_REQUIRES_FRESH_PLAN')
+        operation = operation() if callable(operation) else operation
+        prepare = root/'requests'/f'{label}-prepare.json'
+        exact(prepare,base.encoded(dict(schema='cec-dpos-s06-command-v1',label=label+'-prepare',owner=owner,operation=operation)))
+        session = root/'requests'/f'{label}-session.json'
+        save(session,dict(schema='cec-dpos-s06-owner-session-v1',label=label,owner=owner,prepare_request_sha256=sha(prepare)))
+        target = max(1,self.height()-1)
+        need(target <= 4094,'S06_STABLE_HISTORY_HEADROOM')
+        self.history(target+1); self.start_recovery_history(target+1)
+        gate_label = label+'-submit'
+        gate = self.readiness_gate(gate_label)
+        deadline = gate['deadline_ns']
+        capture = self.capture
+        original_parent,original_spawn = capture.deadline_ns,capture.spawn
+        boundary = threading.RLock()
+        owned = []
+        outcome = {}
+        finished = threading.Event()
+        worker = None
+        ready_path = root/'results'/f'{label}-session.json'
+        closed_path = root/'results'/f'{label}-session-finished.json'
+        common = dict(CEC_DPOS_S06_SESSION=str(session),CEC_NAM_PHASE_DEADLINE_NS=str(deadline))
+        def remaining():
+            left = (deadline-time.monotonic_ns())/10**9
+            need(left > 0,'S06_ORIGINAL_RESIDENT_PARENT_EXPIRED')
+            return left
+        def serialized_spawn(name,argv,env=None,*args,**kwargs):
+            with boundary:
+                process,folder = original_spawn(name,argv,env,*args,**kwargs)
+                if env is not None and env.get('CEC_DPOS_S06_PHASE') == 'owner-session':owned.append(process)
+                return process,folder
+        def native_ready(parent):
+            with boundary:self.handover(gate_label,parent)
+        def owner_worker():
+            try:phase(capture,self.roles,'owner-session',target,native_ready=native_ready,**common)
+            except BaseException as problem:outcome['error'] = problem
+            finally:finished.set()
+        def client(name,operation,height):
+            remaining()
+            need(not finished.is_set(),'S06_RESIDENT_OWNER_TERMINAL')
+            request = root/'requests'/f'{name}.json'
+            exact(request,base.encoded(dict(schema='cec-dpos-s06-command-v1',label=name,owner=owner,operation=operation)))
+            phase(capture,self.roles,'command',height,CEC_DPOS_S06_REQUEST=str(request),**common)
+            return read(root/'results'/f'{name}.json')
+        capture.deadline_ns = deadline
+        capture.spawn = serialized_spawn
+        try:
+            remaining()
+            worker = threading.Thread(target=owner_worker,name='s06-owner-'+label)
+            worker.start()
+            while True:
+                remaining()
+                if finished.is_set():
+                    if 'error' in outcome:raise outcome['error']
+                    raise RuntimeError('S06_RESIDENT_OWNER_TERMINAL')
+                try:ready = read(ready_path)
+                except (OSError,ValueError):ready = None
+                if ready is not None:
+                    identity = ready.get('identity',{})
+                    need(identity.get('schema') == 'cec-dpos-s06-owner-session-admission-v1'
+                         and identity.get('label') == label and identity.get('owner') == owner
+                         and identity.get('root') == str(root)
+                         and identity.get('session_input_sha256') == sha(session)
+                         and identity.get('original_deadline_monotonic_ns') == str(deadline),
+                         'S06_EXACT_RESIDENT_ADMISSION')
+                    break
+                time.sleep(.1)
+            prepared = client(label+'-prepare',operation,target)['response']
+            plan = prepared.get('staking',{}).get('plan')
+            need(prepared.get('status') == 'observed' and isinstance(plan,str)
+                 and re.fullmatch(r'[0-9a-f]{64}',plan) is not None,'S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL')
+            proved = client(label+'-prove',dict(op='prove',plan=plan),target)
+            tx = next(row['tx'] for row in proved['status']['plans'] if row['plan'] == plan)
+            need(isinstance(tx,str) and re.fullmatch(r'[0-9a-f]{64}',tx) is not None,'S06_EXACT_RESIDENT_PROOF')
+            client(label+'-submit',dict(op='submit',plan=plan),target)
+            def included():
+                rows = [self.api(i,'get_payment_status',tx_id_hex=tx) for i in (1,2,3)]
+                heights = {row.get('checkpoint_height') for row in rows if row.get('status') == 'CHECKPOINTED'}
+                return next(iter(heights)) if len(heights) == 1 and all(row.get('status') == 'CHECKPOINTED' for row in rows) else None
+            at = self.until(included,lambda h:h is not None,'S06_GENUINE_INCLUSION',seconds=min(240,remaining()))
+            self.until(self.height,lambda h:h >= at+1,'S06_SIGNED_FOLLOW_ON',seconds=min(240,remaining()))
+            with boundary:
+                self.history(at+1); self.start_recovery_history(at+1)
+            confirmed = client(label+'-confirmed',dict(op='confirm',plan=plan),at+1)['response']['staking']
+            need(confirmed['transaction'] == tx and confirmed['height'] == at,'S06_AUTHENTICATED_EXACT_CONFIRM')
+        finally:
+            try:
+                if worker is not None and worker.ident is not None:
+                    if not finished.is_set() and ready_path.exists() and time.monotonic_ns() < deadline:
+                        # Existing retained SDK Stop. This client never opens a wallet.
+                        try:phase(capture,self.roles,'owner-session-stop',target,**common)
+                        except BaseException as problem:outcome.setdefault('stop_error',problem)
+                    worker.join(timeout=max(0,(deadline-time.monotonic_ns())/10**9))
+                    if worker.is_alive():
+                        # Only the captured resident group, never global cleanup.
+                        # Serialize against the last real Ready callback first.
+                        with boundary:
+                            for process in owned:capture.stop_one(process)
+                        worker.join()
+            finally:
+                capture.spawn = original_spawn
+                capture.deadline_ns = original_parent
+        if 'error' in outcome:raise outcome['error']
+        if 'stop_error' in outcome:raise outcome['stop_error']
+        closed = read(closed_path)
+        need(closed.get('schema') == 'cec-dpos-s06-owner-session-finished-v1'
+             and closed.get('label') == label and closed.get('owner') == owner
+             and closed.get('healthy') is True and closed.get('candidate_exported') is True
+             and closed.get('operation_complete') is True,'S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL')
+        candidate = read(root/'results'/f'{label}-prove-candidate.json')
+        need(candidate['transaction'] == tx and base.hashlib.sha256(base64.b64decode(
+            candidate['candidate_b64'],validate=True)).hexdigest() == candidate['candidate_sha256'],
+            'S06_EXACT_RESIDENT_CANDIDATE_EXPORT')
+        return confirmed
 
     def settle(self,label,owner,operation):
         root = base.ROOT
-        if (root/'results'/f'{label}-confirmed.json').exists(): return read(root/'results'/f'{label}-confirmed.json')['response']['staking']
+        if (root/'results'/f'{label}-confirmed.json').exists():
+            if (root/'requests'/f'{label}-session.json').exists():
+                closed = root/'results'/f'{label}-session-finished.json'
+                need(closed.is_file() and read(closed).get('operation_complete') is True
+                     and (root/'results'/f'{label}-prove-candidate.json').is_file(),
+                     'S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL')
+            return read(root/'results'/f'{label}-confirmed.json')['response']['staking']
+        need(not (root/'requests'/f'{label}-session.json').exists(),'S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL')
+        if self.resident_fresh(label,owner):return self.settle_resident(label,owner,operation)
         plan,tx = self.prepare_staking(label,owner,operation)
         self.command(label+'-submit',owner,dict(op='submit',plan=plan))
         def included():
@@ -462,11 +598,11 @@ class Journey(base.Journey):
         if op == 'move':operation['units'] = max(1,claim['units']//2)
         return operation
 
-    def lineage_claim(self,owner,producer,consumer,claim_class,pool,op):
+    def lineage_claim(self,producer,consumer,claim_class,pool,op,claims):
         root = base.ROOT
         outputs = read(root/'results'/f'{producer}-prepare.json')['response']['staking']['outputs']
         need(len(outputs) == 1 and isinstance(outputs[0],str), 'S06_EXACT_ORIGINAL_EXIT_LINEAGE_OUTPUT')
-        claims = [row for row in self.status(owner)['claims'] if row['claim'] == outputs[0]]
+        claims = [row for row in claims if row['claim'] == outputs[0]]
         need(len(claims) == 1 and claims[0]['class'] == claim_class and claims[0]['pool'] == pool,
              'S06_EXACT_ORIGINAL_EXIT_LINEAGE_METADATA')
         retained = root/'requests'/f'{consumer}-prepare.json'
@@ -1100,16 +1236,19 @@ class Journey(base.Journey):
                  and destination['backing']*move_quote['destination_supply'] > move_quote['destination_backing']*destination['supply'],
                  'S06_DESTINATION_EARNS_REAL_REWARDS_BEFORE_PRIVATE_REALIZATION')
             # Keep the recovered exit and exact payout-note spend on their original lineage.
-            self.settle('restored-realize-exit',1,lambda:self.claim_operation(1,[7],source_pool,'realize'))
-            exit_claim = self.lineage_claim(1,'restored-realize-exit','restored-close-exit',4,source_pool,'close')
+            realized_exit = self.settle('restored-realize-exit',1,lambda:self.claim_operation(1,[7],source_pool,'realize'))
             cut = self.snapshot('maturing')
-            maturity = int(next(c['maturity_seconds'] for c in cut['claims'] if c['claim'] == exit_claim['claim']))
+            need(cut['height'] >= realized_exit['height'],'S06_MATURING_SNAPSHOT_AFTER_REALIZATION')
+            exit_claim = self.lineage_claim('restored-realize-exit','restored-close-exit',4,source_pool,'close',claims=cut['claims'])
+            maturity = int(exit_claim['maturity_seconds'])
+            need(maturity == int(recovered_move['exits'][0]['maturity_seconds']),
+                 'S06_REALIZATION_RETAINS_ORIGINAL_MATURITY')
             def mature():
                 checkpoint = self.api(1,'get_checkpoint',height=self.height()-1)
                 block = json.loads(checkpoint.block); header = block.get('result',block)['block']['header']
                 return int(datetime.fromisoformat(header['time'].replace('Z','+00:00')).timestamp()) >= maturity
             self.until(mature,bool,'S06_ACTUAL_FINALIZED_MATURITY',seconds=self.plan['controller_seconds'])
-            self.settle('restored-close-exit',1,dict(op='close',fee=fee,claim=exit_claim['claim']))
+            closed_exit = self.settle('restored-close-exit',1,dict(op='close',fee=fee,claim=exit_claim['claim']))
             self.snapshot('redemption-fee-before')
             available = int(read(root/'s06-redemption-fee-before-owner-1-snapshot.json')['balances']['00'*32])
             retained_fees = 4*fee-1
@@ -1119,9 +1258,10 @@ class Journey(base.Journey):
             # its possible residual refund. The verified onward change supplies
             # the last atom; no replacement funding is needed.
             self.transfer('retain-exact-redemption-fee',1,2,available-fee-retained_fees)
-            self.snapshot('redemption-fee-selected')
-            need(int(read(root/'s06-redemption-fee-selected-owner-1-snapshot.json')['balances']['00'*32]) == retained_fees,'S06_EXACT_FEE_BEFORE_REDEMPTION')
-            mature_claim = self.lineage_claim(1,'restored-close-exit','restored-redeem',6,source_pool,'redeem')
+            selected = self.snapshot('retain-exact-redemption-fee-received',owners=(1,2))
+            need(selected['height'] >= closed_exit['height'],'S06_FEE_SELECTION_AFTER_CLOSE')
+            need(int(read(root/'s06-retain-exact-redemption-fee-received-owner-1-snapshot.json')['balances']['00'*32]) == retained_fees,'S06_EXACT_FEE_BEFORE_REDEMPTION')
+            mature_claim = self.lineage_claim('restored-close-exit','restored-redeem',6,source_pool,'redeem',claims=selected['claims'])
             redemption = self.settle('restored-redeem',1,dict(op='redeem',fee=fee,claim=mature_claim['claim']))
             need(redemption['payout_atoms'] > fee+1 and redemption['payout_atoms']-1 > after_redeem_fees
                  and redemption['payout_nullifier'],'S06_USABLE_REDEEMED_NOTE')
