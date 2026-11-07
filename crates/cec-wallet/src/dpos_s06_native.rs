@@ -2026,7 +2026,31 @@ impl Run {
                 (command_id, retained)
             } else {
                 let command = Command::Quote { legs:legs.clone(),fee,memo:"S06 exact native owner value".into(),request_id:None };
-                let response = ck(client.contact_payment(command.clone()), "S06_TRANSFER_QUOTE")?;
+                let quote_started = Instant::now();
+                let mut observations = 0u32;
+                let response = loop {
+                    need(!actor.is_finished() && Instant::now() < deadline, "S06_TRANSFER_QUOTE_PARENT")?;
+                    observations += 1;
+                    match client.contact_payment(command.clone()) {
+                        Ok(response) => {
+                            eprintln!("S06_TRANSFER_QUOTE status=observed observations={observations} elapsed_ms={}", quote_started.elapsed().as_millis());
+                            break response;
+                        }
+                        Err(ClientError::UnknownQueryOriginal) => {
+                            // Quote is informational. Observe these exact terms
+                            // through the resident actor's existing late-result
+                            // cache; no approval or financial command exists yet.
+                            // Confirm still checks current policy and expiry.
+                            eprintln!("S06_TRANSFER_QUOTE status=unknown observations={observations} elapsed_ms={}", quote_started.elapsed().as_millis());
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        Err(error) => {
+                            // Closed client classes only, never private payloads.
+                            eprintln!("S06_TRANSFER_QUOTE status=error class={error} observations={observations} elapsed_ms={}", quote_started.elapsed().as_millis());
+                            return Err("S06_TRANSFER_QUOTE".into());
+                        }
+                    }
+                };
                 need(response.valid_for(&command), "S06_TRANSFER_WHOLE_QUOTE")?;
                 let Response::Quote {quote} = response else { return Err("S06_TRANSFER_QUOTE_RESPONSE".into()); };
                 let id = ck(client.new_contact_command_id(), "S06_TRANSFER_ID")?;
