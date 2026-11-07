@@ -114,6 +114,13 @@ dispatch guard likewise retains full fresh verification on every actual attempt.
 Immediately adjacent duplicate provider observations are removed; no freshness
 result is cached across requests.
 
+Wallet context validation reads its observed floor, private floor and current
+height together from the same authenticated history root. It retains fresh
+selected-head/provider checks before and after the batch, including failed
+reads, and compares both retained floors independently. Equal heights reuse
+only the immutable hash within that call; later commands and distinct spend,
+proof, protection and write boundaries retain their own checks.
+
 An informational staking-status read that completes after its receiver times out
 may be handed off once to the next identical read, explicitly marked `cached`.
 The existing actor slot retains only a closed, bounded response while no work is

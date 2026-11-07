@@ -60,17 +60,24 @@ impl WalletV2 {
         if meta.seed_only_guard || meta.contradiction_guard {
             return Err(WalletError::RecoveryGuarded);
         }
-        for floor in [&meta.observed_floor, &meta.private_floor]
-            .into_iter()
-            .flatten()
-        {
-            if floor.height > view.height()
-                || view.state_hash_at(floor.height).map_err(history)? != floor.state_hash
-            {
+        let height = view.height();
+        let floors = [meta.observed_floor.as_ref(), meta.private_floor.as_ref()];
+        if floors.into_iter().flatten().any(|floor| floor.height > height) {
+            return Err(WalletError::History);
+        }
+        let hashes = view
+            .state_hashes_at([
+                floors[0].map_or(height, |floor| floor.height),
+                floors[1].map_or(height, |floor| floor.height),
+                height,
+            ])
+            .map_err(history)?;
+        // Compare both retained floors even when they share one history height.
+        for (floor, hash) in floors.into_iter().zip(hashes) {
+            if floor.is_some_and(|floor| floor.state_hash != hash) {
                 return Err(WalletError::History);
             }
         }
-        view.state_hash_at(view.height()).map_err(history)?;
         Ok(PaymentContext {
             network_id: context.network,
             config_hash: context.config,
