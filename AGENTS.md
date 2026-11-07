@@ -1,6 +1,6 @@
 # CEC engineering instructions
 
-Updated 2026-10-24. Applies to CEC development, including PNDR, NAM, wallets, swaps, and supporting tools.
+Updated 2026-11-07. Applies to CEC development, including DPoS, PNDR, NAM, wallets, swaps, and supporting tools.
 
 ## 1. Default: pre-testnet development
 
@@ -55,6 +55,8 @@ These are selection rules, not a new mandatory matrix. One existing case can cov
 - Reuse compatible fixtures, caches, and applicable prior results. Rerun checks only when the edit could invalidate their evidence. Never relabel old results as fresh execution.
 - Broad suites, long fuzzing, soak tests, large validator matrices, repeated crash permutations, and peak-load benchmarks require a concrete unresolved risk or an expressly active qualification.
 - Before an expensive run, identify the question it will answer and the smallest run that can answer it. Resolve known fixture, configuration, capacity, and launch problems first.
+- Measure slow components separately before another long integration run. Distinguish startup, wallet opening/audit, provider discovery, history fetch/replay, proving, protection/publication, readiness, IPC, confirmation and export; outer phase time is not proof-generation time. Use existing timings or minimal private counters, not a general profiling framework.
+- Start with the smallest meaningful case that passes within a declared budget, then add one component or size dimension at a time. Reuse unchanged results and fixtures. Diagnose the first addition that exceeds its budget before expanding further; do not increase limits to conceal a bottleneck. An unchanged stage without meaningful progress for 15 minutes needs diagnosis, while a necessary progressing actor may continue under its existing authority.
 - Retry a failed expensive attempt only after a correction, new hypothesis, or identified transient cause. Repeated setup failures call for focused diagnosis, not another complete network launch.
 - Stop when the requested behavior works, the identified risks and affected integration have adequate evidence, and no known material defect remains in the changed path. Additional passing tests are not a separate objective.
 
@@ -74,6 +76,25 @@ Repeated validation may be consolidated only when the remaining check owns the s
 
 ## 6. Reuse builds and keep operational work light
 
+### Rust build parallelism
+
+- **Standing owner default: select 16 Cargo build jobs per Rust build, with 16 as the per-build maximum.** This applies across CEC sessions, branches, worktrees, helpers, and subagents. Do not default to 2–4 jobs because an older example or session used that value. No repeated permission is needed.
+- Set `CARGO_BUILD_JOBS=16` in each build invocation or its launching wrapper environment. For direct Cargo commands, use `-j 16` / `--jobs 16`; keep explicit command-line limits consistent with the selected budget. Apply this to commands that compile Rust, including `build`, `check`, `test`, `clippy`, and `run`. Inspect the relevant wrapper/configuration for stale lower overrides; a shell export from a previous tool invocation may not persist.
+- Reduce the budget only for an observed CPU, memory, or I/O constraint, a smaller execution environment, competing heavy work, or an explicit current instruction. State the concrete reason once and restore 16 when the constraint ends. Coordinate simultaneous builds against actual host capacity; do not multiply 16 across agents without accounting for combined load or start duplicate builds.
+- Build jobs are separate from runtime test threads, prover workers, and validator counts. Configure those for their own resource and correctness needs. Sixteen is a concurrency budget; dependency ordering, linking, and available work can leave fewer jobs active.
+
+Examples of the default command shape; select the actual package, target, profile, and features required by the task:
+
+```sh
+CARGO_BUILD_JOBS=16 cargo build -j 16 <task-specific options>
+CARGO_BUILD_JOBS=16 cargo test -j 16 <task-specific options>
+CARGO_BUILD_JOBS=16 python3 <build-or-test-wrapper> <task-specific options>
+```
+
+The angle-bracket fields are placeholders, not literal shell arguments. If a lower budget is justified, use that same value in the environment and Cargo options. For `cargo test`, put Cargo's `-j` before `--`; test-harness options after `--` do not set build parallelism.
+
+### Reuse and runtime hygiene
+
 - Reuse compatible Cargo targets, dependency caches, public fixtures, and existing helpers. Avoid routine `cargo clean`, duplicate build trees, or a new framework for a one-off experiment.
 - Ordinary development checks may use normal local build outputs. Do not publish every intermediate binary as a qualification artifact.
 - Managed lab runs still use `scripts/cec_artifacts.py`, `CEC_ARTIFACT_STORE` or the main checkout's `.local/artifact-store`, and [the artifact guide](crates/cec-lab/ARTIFACTS.md). Respect their actual pinning contracts; do not bypass them to shorten a run.
@@ -81,6 +102,22 @@ Repeated validation may be consolidated only when the remaining check owns the s
 - Never overwrite an executable in use or hard-link mutable build outputs into frozen artifacts. Keep source and artifact identities honest when reusing evidence.
 - Share executable objects and public fixtures; isolate private wallet/signing state, databases, and logs. Preserve important historical evidence and enough diagnostics to explain failures, without repeatedly packaging or re-auditing it.
 - Use practical timeouts and clear process ownership. Stop owned services and child processes after work. Delete only verified disposable owned data after checking retention needs and active use.
+
+### Required PNDR provider optimization for relevant testing
+
+Use the provider read-reuse implementation introduced by CEC commit [`9c89aef34c1eeb4cd7424935f3481f694a6da9d6`](https://github.com/echo28303/cec/commit/9c89aef34c1eeb4cd7424935f3481f694a6da9d6), **or a verified equivalent or successor**, for future DPoS, PNDR, NAM, wallet, swap, and recovery tests that exercise this provider. This is a minimum implementation baseline, not an instruction to check out that old commit or change unrelated test paths.
+
+- **Check the selected source before an expensive relevant run.** A quick ancestry check is `git merge-base --is-ancestor 9c89aef34c1eeb4cd7424935f3481f694a6da9d6 HEAD`. Account for cherry-picks, refactors, and later reverts; verify the relevant implementation, not just the commit's presence. The original changes are in `experiments/pndr-mailbox/src/{store,admission,publication}.rs`, with batch regressions in `get_batch_tests.rs`. If absent, carry forward the focused change within the active task's scope and file ownership before running; do not merge unrelated branch work or reset retained state. An exact historical reproduction may retain its old binaries when explicitly required, but must be labeled as such.
+- **Check what will actually execute.** Use provider binaries and source-including workers built from that verified source with the task's required profile, features, and locks. Rebuild only affected outputs and create/select matching immutable artifacts through the existing artifact workflow when needed. A current source checkout does not update a frozen provider, an already running process, or a manifest pinned to older bytes. Preserve historical artifacts and runs; do not replace executables in use or silently change an existing run's bindings. Resolve missing source or artifact provenance before the affected run; continue independent authorized work if an exact pin or ownership conflict prevents adoption.
+- **Preserve the optimization's trust boundary.** It reuses authenticated object bytes, receipts, and audit metadata within the same locked request/audit; it does not authorize a persistent cache of mutable state or skipped audits. Keep the complete fresh audit, corruption detection, response limits, current authorization, accounting, and WAL/durability checks. The commit requires no new optimization flag; preserve existing feature and admission controls.
+- **Keep performance evidence scoped.** Todd reports **83.6% fewer cached read bytes** and **43.4% less elapsed time** in the focused case. These are not whole-network throughput claims or mandatory thresholds for every test. The commit includes the ignored `funded_provider_read_cost` measurement. Use focused correctness/regression coverage under §4; rerun performance measurements only for a relevant change or suspected regression, with matched conditions and no competing heavy work. Do not add the benchmark to every DPoS run.
+
+### Reuse the current wallet and provider paths
+
+- Preserve the later provider improvements: bounded parallel object audits, object/receipt reuse within one fresh locked audit, and bounded publication-certificate batches. Completed-history groups are reusable only when both providers return identical full signed terminal certificates for every item. Discard incomplete groups before scalar reconciliation; retain pending/quarantine handling, response limits and final fresh authority checks. Do not cache mutable authority across requests.
+- Use existing resident-owner execution, exact in-flight status polling, paired snapshots and confirmed public-candidate export where applicable. Avoid reopening a wallet just to report progress or export an already confirmed public candidate. Keep candidate identity/context/digest joins, spent/evidence checks, provider freshness, proof verification and required two-copy protection.
+- Batch history-context reads under fresh checks at both edges, preserving each recovery floor and anti-rewind comparison. A cached query result or a missing row in a stopped store is observation only; neither establishes current financial authority or resolves UNKNOWN. Lost replies continue through the exact original query/lookup path.
+- Keep component improvements separate from whole-run claims. The retained startup measurement fell about 161 to 123 seconds after certificate batching; it does not establish the remaining financial journey's duration. Before a bounded continuation, include startup, reconciliation and remaining recovery/spend/reopen work in the original deadline, block, service-horizon and handover budgets. Use explicit supplements for compatible frozen-role changes; never overwrite running executables or silently extend enrolled limits.
 
 ## 7. Delegate useful work, not ceremony
 
