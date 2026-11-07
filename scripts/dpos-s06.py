@@ -1457,6 +1457,16 @@ class Journey(base.Journey):
                 save(root/f'controller-stop-{time.time_ns()}.json',dict(success=success,owned_stop=stopped,clock_error=self.clock_error))
 
 
+def require_unbound_owner_ipc(root):
+    # Fail before native/provider startup. Actual actor bind still owns the
+    # race check; stopped endpoint reconciliation must be explicit and guarded.
+    owners = (1,2) if (root/'operator-offline.json').is_file() else (0,1,2)
+    for owner in owners:
+        for suffix in ('sock','sock.control'):
+            need(not os.path.lexists(root/f'owner-{owner}.{suffix}'),
+                 'S06_OWNER_IPC_RECONCILIATION_REQUIRED')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=('prepare','cold-preflight','run','resume','phase'))
@@ -1490,6 +1500,8 @@ def main():
         need(args.roles and args.plan and args.engine_guard_candidate,'S06_PREPARE_INPUTS')
         prepare(args)
     else:
+        if args.root == ROOTS[1] and args.action in ('run','resume'):
+            require_unbound_owner_ipc(args.root)
         journey = Journey(controller_build=args.controller_build,owner_build=args.owner_build,
                           provider_daemon_build=args.provider_daemon_build)
         journey.fee_continuation = args.fee_continuation

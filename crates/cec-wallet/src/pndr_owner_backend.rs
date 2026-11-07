@@ -2426,7 +2426,16 @@ impl Backend for PndrOwnerBackend {
             .as_ref()
             .and_then(|authority| authority.diagnostic_position().ok());
         let selection = self.view.selection_hash();
-        if let Err(error) = self.wallet.refresh_view(&mut self.view) {
+        #[cfg(test)]
+        let refresh_started = Instant::now();
+        let refreshed = self.wallet.refresh_view(&mut self.view);
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_OWNER_REFRESH stage=EXECUTE_BEFORE elapsed_ms={} ok={}",
+            refresh_started.elapsed().as_millis(),
+            refreshed.is_ok()
+        );
+        if let Err(error) = refreshed {
             if let (Some(authority), Some(before)) = (protection_authority.as_ref(), before) {
                 if unavailable_current_refresh(authority, before, selection, &error) {
                     let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
@@ -2446,9 +2455,16 @@ impl Backend for PndrOwnerBackend {
         // Workflow/contact commits advance the same encrypted joint selection.
         // Keep the genuine native view bound to that selected head before a
         // later signing/import job; this creates no new financial observation.
-        self.wallet
-            .refresh_view(&mut self.view)
-            .map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
+        #[cfg(test)]
+        let refresh_started = Instant::now();
+        let refreshed = self.wallet.refresh_view(&mut self.view);
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_OWNER_REFRESH stage=EXECUTE_AFTER elapsed_ms={} ok={}",
+            refresh_started.elapsed().as_millis(),
+            refreshed.is_ok()
+        );
+        refreshed.map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
@@ -3255,9 +3271,16 @@ impl Backend for PndrOwnerBackend {
             }
             _ => Err(WalletError::RecoveryGuarded),
         };
-        self.wallet
-            .refresh_view(&mut self.view)
-            .map_err(|_| ActorError::Backend)?;
+        #[cfg(test)]
+        let refresh_started = Instant::now();
+        let refreshed = self.wallet.refresh_view(&mut self.view);
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_OWNER_REFRESH stage=APPLY_RESULT elapsed_ms={} ok={}",
+            refresh_started.elapsed().as_millis(),
+            refreshed.is_ok()
+        );
+        refreshed.map_err(|_| ActorError::Backend)?;
         match applied {
             Ok(()) => Ok(Apply::Applied),
             Err(error) => {

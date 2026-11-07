@@ -1608,6 +1608,37 @@ class S06FastControllerTests(unittest.TestCase):
             transition_id_hex=hashlib.sha256(b'CEC-HANDOVER-ID-v2\0'+len(raw).to_bytes(8,'little')+raw).hexdigest(),pending=False)
         return value
 
+    def test_existing_owner_ipc_refuses_before_expensive_resume(self):
+        import argparse
+        import socket
+        with tempfile.TemporaryDirectory(prefix='cec-s06-ipc-') as temporary:
+            root = Path(temporary)
+            ns = self.load(root,'require_unbound_owner_ipc','main')
+            constructor = mock.Mock(side_effect=RuntimeError('JOURNEY_REACHED'))
+            ns.update(os=os,argparse=argparse,ROOTS=(root/'cold',root),
+                      Journey=constructor,__doc__='disposable preflight')
+            def resume():
+                with mock.patch.object(sys,'argv',['dpos-s06.py','resume','--root',str(root)]):
+                    ns['main']()
+            with self.assertRaisesRegex(RuntimeError,'^JOURNEY_REACHED$'):
+                resume()
+            constructor.assert_called_once()
+            constructor.reset_mock()
+            endpoint = root/'owner-1.sock'
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
+                listener.bind(str(endpoint))
+                inode = endpoint.lstat().st_ino
+                with self.assertRaisesRegex(RuntimeError,'^S06_OWNER_IPC_RECONCILIATION_REQUIRED$'):
+                    resume()
+                constructor.assert_not_called()
+                self.assertEqual(endpoint.lstat().st_ino,inode)
+            # Closing the listener leaves the exact stale entry that previously
+            # cost a full native/provider startup before the actor refused.
+            with self.assertRaisesRegex(RuntimeError,'^S06_OWNER_IPC_RECONCILIATION_REQUIRED$'):
+                resume()
+            constructor.assert_not_called()
+            self.assertEqual(endpoint.lstat().st_ino,inode)
+
     def test_fast_plan_cadence_and_prospective_budget(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); ns = self.load(root,'policy'); path = root/'plan.json'
