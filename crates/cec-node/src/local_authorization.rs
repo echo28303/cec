@@ -196,6 +196,24 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .ok_or(Code::FastPathDisabled)?
         .manifest();
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
+    if descriptor.dpos_s06_local() {
+        let binding = cec_core::pndr_dpos_s06_binding::verify(&manifest["pndr_binding"])
+            .map_err(|_| Code::WrongProfile)?;
+        let root = binding.owners[0]
+            .endpoint_root
+            .parent()
+            .ok_or(Code::WrongProfile)?;
+        let native = root.join("native");
+        if config.engine_genesis != native.join("engine-genesis.json")
+            || config.profile_dir != native.join("profile")
+            || !config.database.starts_with(native.join("validators"))
+            || !config.identity.starts_with(native.join("validators"))
+            || !config.transport_key.starts_with(native.join("validators"))
+        {
+            return Err(Code::WrongProfile);
+        }
+    }
+
     if text(&manifest["run_id"])? != config.anchor_sync.run_id {
         return Err(Code::WrongNetwork);
     }

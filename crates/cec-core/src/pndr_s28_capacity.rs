@@ -295,6 +295,82 @@ impl NamS12Local {
     }
 }
 
+/// S06 native format and stable original key slots. The selected clock is
+/// separately encoded in the authenticated descriptor; this identity is data,
+/// never startup, financial-signing or public admission authority.
+pub struct DposS06Local;
+impl DposS06Local {
+    pub const MEMBERS: usize = 4;
+    pub const MIN_ACTIVE_MEMBERS: usize = 3;
+    pub const MAX_NATIVE_HEIGHT: u64 = handover_limits::S06_MAX_NATIVE_HEIGHT;
+    pub const EPOCH_BLOCKS: u64 = handover_limits::S06_EPOCH_BLOCKS;
+    pub const BLOCK_INTERVAL_MS: u64 = handover_limits::S06_BLOCK_INTERVAL_MS;
+    pub const MAX_HANDOVER_TRANSITIONS: u8 = handover_limits::S06_MAX_TRANSITIONS;
+    pub const MAX_HANDOVER_INTENTS: usize = handover_limits::S06_MAX_INTENTS;
+    pub const MAX_HANDOVER_PROJECTION_BYTES: usize = handover_limits::S06_MAX_PROJECTION_BYTES;
+    pub const MAX_HANDOVER_ENCODED_PROJECTION_BYTES: usize =
+        handover_limits::S06_MAX_PROJECTION_ENCODED_BYTES;
+    pub const MAX_HANDOVER_REPORT_BYTES: usize = handover_limits::S06_MAX_REPORT_BYTES;
+    pub const MAX_HANDOVER_MANIFEST_BYTES: usize = handover_limits::S06_MAX_MANIFEST_BYTES;
+    pub const MAX_HANDOVER_COMPLETION_BYTES: usize = handover_limits::S06_MAX_COMPLETION_BYTES;
+    pub const MAX_HANDOVER_CERTIFICATE_BYTES: usize = handover_limits::S06_MAX_CERTIFICATE_BYTES;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S06-LOCAL-FAST12S-E5-SUBSET-RECOVERY-v3\0");
+        hash.update(NamS12Local::identity());
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        hash.update((Self::MIN_ACTIVE_MEMBERS as u64).to_be_bytes());
+        for bound in [
+            Self::MAX_HANDOVER_TRANSITIONS as u64,
+            Self::MAX_HANDOVER_INTENTS as u64,
+            Self::MAX_HANDOVER_PROJECTION_BYTES as u64,
+            Self::MAX_HANDOVER_REPORT_BYTES as u64,
+            Self::MAX_HANDOVER_MANIFEST_BYTES as u64,
+            Self::MAX_HANDOVER_COMPLETION_BYTES as u64,
+            handover_limits::S06_LOCAL_DEPENDENCY_BYTES as u64,
+            handover_limits::S06_GLOBAL_DEPENDENCY_BYTES as u64,
+            handover_limits::S06_MAX_CERTIFICATE_BYTES as u64,
+            Self::MAX_NATIVE_HEIGHT,
+            Self::EPOCH_BLOCKS,
+            Self::BLOCK_INTERVAL_MS,
+        ] {
+            hash.update(bound.to_be_bytes());
+        }
+        hash.update(b"CEC-DPOS-S06-PROSPECTIVE-5:6:7-CLOCK-v1\0");
+        hash.finalize().into()
+    }
+}
+
+/// Prospective accelerated local clock. Choosing a value does not authorize
+/// enrollment; it must be selected after preflight and frozen in genesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S06TimingProfile {
+    pub unit_seconds: u64,
+}
+impl S06TimingProfile {
+    pub fn from_seconds(trust: u64, evidence: u64, unbonding: u64) -> Option<Self> {
+        let unit = trust.checked_div(5)?;
+        (unit > 0
+            && unit <= 86400
+            && trust == unit * 5
+            && evidence == unit * 6
+            && unbonding == unit * 7)
+            .then_some(Self { unit_seconds: unit })
+    }
+    pub fn seconds(self) -> Option<[u64; 3]> {
+        Self::from_seconds(
+            self.unit_seconds.checked_mul(5)?,
+            self.unit_seconds.checked_mul(6)?,
+            self.unit_seconds.checked_mul(7)?,
+        )?;
+        Some([
+            self.unit_seconds * 5,
+            self.unit_seconds * 6,
+            self.unit_seconds * 7,
+        ])
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;
@@ -304,6 +380,45 @@ pub const CONTROL_SEALED: usize = S28Local::CONTROL_SEALED_BYTES;
 #[cfg(test)]
 mod native_identity_tests {
     use super::*;
+    #[test]
+    fn s06_identity_and_prospective_clock_are_distinct() {
+        assert_eq!(
+            DposS06Local::identity(),
+            [
+                0x7a, 0x2a, 0xe7, 0x62, 0x20, 0xe9, 0x5f, 0x0c, 0xa9, 0x1a, 0xd3, 0xcd, 0x62, 0x34,
+                0xb6, 0x97, 0xed, 0x0b, 0x53, 0xa5, 0x50, 0x2e, 0x4d, 0xc3, 0x70, 0x4b, 0xa5, 0xe6,
+                0xbd, 0xab, 0xff, 0xde,
+            ]
+        );
+        assert_eq!(DposS06Local::EPOCH_BLOCKS, 5);
+        assert_eq!(DposS06Local::BLOCK_INTERVAL_MS, 12_000);
+        assert_eq!(DposS06Local::MAX_NATIVE_HEIGHT, 4096);
+        assert_eq!(DposS06Local::MAX_HANDOVER_TRANSITIONS, 50);
+        // The retired S06v2 identity cannot select this replacement envelope.
+        assert_ne!(
+            DposS06Local::identity(),
+            [
+                0xe2, 0xd7, 0xf7, 0x28, 0x4f, 0xf7, 0x46, 0x37, 0x51, 0x7c, 0xa7, 0x1a, 0xfc, 0x0c,
+                0x3a, 0x00, 0xb3, 0x94, 0xa8, 0x03, 0x05, 0x41, 0x65, 0x9b, 0x59, 0x27, 0x53, 0xdf,
+                0x0f, 0x2b, 0x82, 0xb2,
+            ]
+        );
+        assert_ne!(DposS06Local::identity(), NamS12Local::identity());
+        assert_ne!(DposS06Local::identity(), DposP11Local::identity());
+        for unit in [1, 100, 600, 86400] {
+            let clock = S06TimingProfile::from_seconds(5 * unit, 6 * unit, 7 * unit).unwrap();
+            assert_eq!(clock.seconds(), Some([5 * unit, 6 * unit, 7 * unit]));
+            assert!(S06TimingProfile::from_seconds(5 * unit, 6 * unit + 1, 7 * unit).is_none());
+        }
+        for clock in [
+            [0, 0, 0],
+            [6, 7, 8],
+            [432005, 518406, 604807],
+            [u64::MAX; 3],
+        ] {
+            assert!(S06TimingProfile::from_seconds(clock[0], clock[1], clock[2]).is_none());
+        }
+    }
     #[test]
     fn s12_native_identity_is_distinct_and_matches_native_guard() {
         assert_eq!(

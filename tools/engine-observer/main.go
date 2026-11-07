@@ -36,6 +36,59 @@ const maxFileBytes int64 = 64 * 1024 * 1024
 const maxReplayBatch int64 = 2048
 const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
+const s06KnownSubsetProfile = "7a2ae76220e95f0ca91ad3cd6234b697ed0b53a5502e4dc3704ba5e6bdabffde"
+
+// The reviewed execution capability is explicit, and the frozen public
+// genesis must independently select exactly this original four-key S06 cohort.
+func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
+	var wrapper struct {
+		Schema     string `json:"schema_version"`
+		Descriptor string `json:"network_descriptor_hex"`
+	}
+	var descriptor struct {
+		Schema string `json:"schema_version"`
+		Roster []struct {
+			Consensus string `json:"comet_public_key_hex"`
+		} `json:"roster"`
+		Staking struct {
+			Profile string `json:"local_profile_hex"`
+		} `json:"staking"`
+	}
+	if genesis == nil || len(genesis.Validators) != 4 || json.Unmarshal(genesis.AppState, &wrapper) != nil || wrapper.Schema != "cec-engine-app-state-nam-v1" || len(wrapper.Descriptor) > 2*1024*1024 {
+		return errors.New("S06 known-subset genesis required")
+	}
+	raw, err := hex.DecodeString(wrapper.Descriptor)
+	if err != nil || hex.EncodeToString(raw) != wrapper.Descriptor || json.Unmarshal(raw, &descriptor) != nil || descriptor.Schema != "cec-network-dpos-s06-local-v3" || descriptor.Staking.Profile != s06KnownSubsetProfile || len(descriptor.Roster) != 4 {
+		return errors.New("S06 known-subset descriptor required")
+	}
+	keys := make(map[string]bool)
+	for _, member := range genesis.Validators {
+		keys[hex.EncodeToString(member.PubKey.Bytes())] = true
+	}
+	for _, member := range descriptor.Roster {
+		if !keys[member.Consensus] {
+			return errors.New("S06 original genesis key mismatch")
+		}
+		delete(keys, member.Consensus)
+	}
+	if len(keys) != 0 {
+		return errors.New("S06 original genesis key mismatch")
+	}
+	return nil
+}
+
+func knownSubsetTransition(old, next *types.ValidatorSet) error {
+	if old == nil || next == nil || len(old.Validators) < 3 || len(old.Validators) > 4 || len(next.Validators) < 3 || len(next.Validators) > len(old.Validators) {
+		return errors.New("invalid S06 known-subset transition")
+	}
+	for _, member := range next.Validators {
+		_, prior := old.GetByAddress(member.Address)
+		if prior == nil || !bytes.Equal(prior.PubKey.Bytes(), member.PubKey.Bytes()) {
+			return errors.New("S06 removed genesis key cannot return")
+		}
+	}
+	return nil
+}
 
 func readBounded(path string) ([]byte, error) {
 	f, err := os.Open(path)
@@ -238,6 +291,9 @@ func decodePrefix(in io.Reader) (*nativePrefix, error) {
 }
 
 func prefixState(prefix nativePrefix, genesis *types.GenesisDoc, validators *types.ValidatorSet, sha string) (types.BlockID, time.Time, []byte, error) {
+	return prefixStateMode(prefix, genesis, validators, sha, false)
+}
+func prefixStateMode(prefix nativePrefix, genesis *types.GenesisDoc, validators *types.ValidatorSet, sha string, subset bool) (types.BlockID, time.Time, []byte, error) {
 	empty := types.BlockID{}
 	if prefix.Schema != "cec-native-prefix-v2" || prefix.Height < 1 || prefix.GenesisSHA != sha || prefix.ChainID != genesis.ChainID ||
 		prefix.ConsensusHash != hex.EncodeToString(genesis.ConsensusParams.Hash()) ||
@@ -245,13 +301,18 @@ func prefixState(prefix nativePrefix, genesis *types.GenesisDoc, validators *typ
 		prefix.TimeNanos < 0 || prefix.TimeNanos >= 1000000000 || prefix.TimeSeconds < -62135596800 || prefix.TimeSeconds > 253402300799 {
 		return empty, time.Time{}, nil, errors.New("prefix context mismatch")
 	}
-	current, err := setForPowers(genesis, prefix.CurrentPowers)
+	current, err := setForPowersMode(genesis, prefix.CurrentPowers, subset)
 	if err != nil || prefix.ValidatorsHash != hex.EncodeToString(current.Hash()) {
 		return empty, time.Time{}, nil, errors.New("invalid prefix current authority")
 	}
-	next, err := setForPowers(genesis, prefix.NextPowers)
+	next, err := setForPowersMode(genesis, prefix.NextPowers, subset)
 	if err != nil || prefix.NextValidatorsHash != hex.EncodeToString(next.Hash()) {
 		return empty, time.Time{}, nil, errors.New("invalid prefix next authority")
+	}
+	if subset {
+		if err := knownSubsetTransition(current, next); err != nil {
+			return empty, time.Time{}, nil, err
+		}
 	}
 	hash, e1 := hex.DecodeString(prefix.BlockHash)
 	parts, e2 := hex.DecodeString(prefix.PartSetHash)
@@ -284,22 +345,39 @@ func powersFor(genesis *types.GenesisDoc, set *types.ValidatorSet) []uint64 {
 	return powers
 }
 func setForPowers(genesis *types.GenesisDoc, powers []uint64) (*types.ValidatorSet, error) {
+	return setForPowersMode(genesis, powers, false)
+}
+func setForPowersMode(genesis *types.GenesisDoc, powers []uint64, subset bool) (*types.ValidatorSet, error) {
+	if subset {
+		if err := checkKnownSubsetGenesis(genesis); err != nil {
+			return nil, err
+		}
+	}
 	if len(powers) != len(genesis.Validators) {
 		return nil, errors.New("incomplete authority vector")
 	}
-	vals := make([]*types.Validator, len(powers))
+	vals := make([]*types.Validator, 0, len(powers))
 	var total uint64
 	for i, key := range genesisKeys(genesis) {
 		power := powers[i]
+		if subset && power == 0 {
+			continue
+		}
 		if power == 0 || power > uint64(types.MaxTotalVotingPower)-total {
 			return nil, errors.New("invalid native voting power")
 		}
 		total += power
-		vals[i] = types.NewValidator(key.PubKey, int64(power))
+		vals = append(vals, types.NewValidator(key.PubKey, int64(power)))
+	}
+	if subset && len(vals) < 3 {
+		return nil, errors.New("S06 requires at least three original validators")
 	}
 	return types.NewValidatorSet(vals), nil
 }
 func loadNextValidators(directory string, height int64, genesis *types.GenesisDoc, hash []byte) (*types.ValidatorSet, uint64, error) {
+	return loadNextValidatorsMode(directory, height, genesis, hash, false)
+}
+func loadNextValidatorsMode(directory string, height int64, genesis *types.GenesisDoc, hash []byte, subset bool) (*types.ValidatorSet, uint64, error) {
 	raw, err := readBounded(filepath.Join(directory, fmt.Sprintf("validators-%d.json", height)))
 	if err != nil {
 		return nil, 0, err
@@ -308,16 +386,23 @@ func loadNextValidators(directory string, height int64, genesis *types.GenesisDo
 	if err = decodeResult(raw, &result); err != nil {
 		return nil, 0, err
 	}
-	if result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || result.Count != len(genesis.Validators) || result.Count > maxValidators {
+	if result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || (result.Count != len(genesis.Validators) && !(subset && result.Count == 3)) || result.Count > maxValidators {
 		return nil, 0, errors.New("incomplete exact-height native validators export")
 	}
 	byKey := make(map[string]uint64)
+	known := make(map[string]bool)
+	for _, key := range genesisKeys(genesis) {
+		known[string(key.PubKey.Bytes())] = true
+	}
 	var total uint64
 	for _, v := range result.Validators {
 		if v == nil || v.PubKey == nil || v.PubKey.Type() != "ed25519" || len(v.PubKey.Bytes()) != 32 || !bytes.Equal(v.Address, v.PubKey.Address()) || v.VotingPower <= 0 || uint64(v.VotingPower) > uint64(types.MaxTotalVotingPower)-total {
 			return nil, 0, errors.New("invalid native validator export")
 		}
 		key := string(v.PubKey.Bytes())
+		if !known[key] {
+			return nil, 0, errors.New("unknown original native validator")
+		}
 		if _, exists := byKey[key]; exists {
 			return nil, 0, errors.New("duplicate native validator export")
 		}
@@ -328,7 +413,7 @@ func loadNextValidators(directory string, height int64, genesis *types.GenesisDo
 	for i, key := range genesisKeys(genesis) {
 		powers[i] = byKey[string(key.PubKey.Bytes())]
 	}
-	set, err := setForPowers(genesis, powers)
+	set, err := setForPowersMode(genesis, powers, subset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -368,6 +453,9 @@ func run(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64
 }
 
 func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer) error {
+	return runFromMode(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, prefix, out, false)
+}
+func runFromMode(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer, subset bool) error {
 	startHeight := int64(0)
 	if prefix != nil {
 		startHeight = prefix.Height
@@ -387,6 +475,11 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 	if err != nil {
 		return err
 	}
+	if subset {
+		if err := checkKnownSubsetGenesis(genesis); err != nil {
+			return err
+		}
+	}
 	publicKeys := make([]string, len(genesis.Validators))
 	for i, validator := range genesis.Validators {
 		publicKeys[i] = hex.EncodeToString(validator.PubKey.Bytes())
@@ -397,15 +490,15 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 	previousTime := genesis.GenesisTime
 	previousResults := types.NewResults(nil).Hash()
 	if prefix != nil {
-		previousID, previousTime, previousResults, err = prefixState(*prefix, genesis, validators, expectedGenesisSHA)
+		previousID, previousTime, previousResults, err = prefixStateMode(*prefix, genesis, validators, expectedGenesisSHA, subset)
 		if err != nil {
 			return err
 		}
-		previousValidators, err = setForPowers(genesis, prefix.CurrentPowers)
+		previousValidators, err = setForPowersMode(genesis, prefix.CurrentPowers, subset)
 		if err != nil {
 			return err
 		}
-		nextValidators, err = setForPowers(genesis, prefix.NextPowers)
+		nextValidators, err = setForPowersMode(genesis, prefix.NextPowers, subset)
 		if err != nil {
 			return err
 		}
@@ -451,8 +544,13 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 		validators = nextValidators
 		var validatorBytes uint64
 		if !bytes.Equal(block.NextValidatorsHash, validators.Hash()) {
-			nextValidators, validatorBytes, err = loadNextValidators(blockDirectory, height+1, genesis, block.NextValidatorsHash)
+			nextValidators, validatorBytes, err = loadNextValidatorsMode(blockDirectory, height+1, genesis, block.NextValidatorsHash, subset)
 			if err != nil {
+				return err
+			}
+		}
+		if subset {
+			if err := knownSubsetTransition(validators, nextValidators); err != nil {
 				return err
 			}
 		}
@@ -649,6 +747,9 @@ func inspectPrefix(genesisFile, expectedSHA string, out io.Writer) error {
 // RPC supplies bytes only; the ABCI request hash/time/height and the application
 // scheduler's key powers are independent trust anchors for this inspection.
 func inspectFinalizedBlock(genesisFile, sha, rpc, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer) error {
+	return inspectFinalizedBlockMode(genesisFile, sha, rpc, expectedHash, height, seconds, nanos, input, out, false)
+}
+func inspectFinalizedBlockMode(genesisFile, sha, rpc, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer, subset bool) error {
 	raw, err := readBounded(genesisFile)
 	if err != nil || digest(raw) != sha {
 		return errors.New("engine genesis digest mismatch")
@@ -684,11 +785,11 @@ func inspectFinalizedBlock(genesisFile, sha, rpc, expectedHash string, height, s
 	if decoder.Decode(&authority) != nil || decoder.Decode(new(interface{})) != io.EOF {
 		return errors.New("invalid finalized authority")
 	}
-	current, err := setForPowers(genesis, authority.Current)
+	current, err := setForPowersMode(genesis, authority.Current, subset)
 	if err != nil {
 		return err
 	}
-	next, err := setForPowers(genesis, authority.Next)
+	next, err := setForPowersMode(genesis, authority.Next, subset)
 	if err != nil {
 		return err
 	}
@@ -698,9 +799,19 @@ func inspectFinalizedBlock(genesisFile, sha, rpc, expectedHash string, height, s
 			return errors.New("initial block has no last-commit authority")
 		}
 	} else {
-		last, err = setForPowers(genesis, authority.Last)
+		last, err = setForPowersMode(genesis, authority.Last, subset)
 		if err != nil {
 			return err
+		}
+	}
+	if subset {
+		if err := knownSubsetTransition(current, next); err != nil {
+			return err
+		}
+		if last != nil {
+			if err := knownSubsetTransition(last, current); err != nil {
+				return err
+			}
 		}
 	}
 	appHash, err := hex.DecodeString(authority.AppHash)
@@ -811,8 +922,22 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	seconds := flags.Int64("time-seconds", 0, "ABCI finalized seconds")
 	nanos := flags.Int("time-nanos", 0, "ABCI finalized nanos")
 	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
+	subset := flags.Bool("s06-known-subset", false, "reviewed S06 original-key subset verifier capability")
 	if flags.Parse(arguments) != nil || flags.NArg() != 0 {
 		return errors.New("invalid observer arguments")
+	}
+	if *subset {
+		raw, err := readBounded(*genesis)
+		if err != nil || digest(raw) != *genesisSHA {
+			return errors.New("S06 known-subset genesis digest mismatch")
+		}
+		doc, _, err := loadGenesis(raw)
+		if err != nil {
+			return err
+		}
+		if err = checkKnownSubsetGenesis(doc); err != nil {
+			return err
+		}
 	}
 	replayArgument := false
 	flags.Visit(func(f *flag.Flag) {
@@ -828,7 +953,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		if *inspect || *inspectPrefixOnly || *suffix || *streamV2 || *blocks != "" {
 			return errors.New("invalid finalized inspection mode")
 		}
-		return inspectFinalizedBlock(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output)
+		return inspectFinalizedBlockMode(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output, *subset)
 	}
 	suppliedFinalizedArgument := false
 	flags.Visit(func(f *flag.Flag) {
@@ -861,7 +986,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 			prefix, err = decodePrefix(input)
 		}
 		if err == nil {
-			err = runFrom(*genesis, *genesisSHA, *blocks, *height, prefix, output)
+			err = runFromMode(*genesis, *genesisSHA, *blocks, *height, prefix, output, *subset)
 		}
 	}
 	return err

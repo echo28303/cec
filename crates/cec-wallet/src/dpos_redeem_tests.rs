@@ -278,6 +278,20 @@ pub(super) fn run(
     assert_eq!(payout.position, initial_tree);
     assert!(payout.opening().unwrap() == *opening);
     assert!(store.dpos_confirm_rows(&plan, tx, at, None, None).is_err());
+    let before_lookup = store.generation();
+    assert!(
+        store
+            .dpos_check_confirmed_funded_rows(
+                &plan,
+                tx,
+                at,
+                Some((&payout, &association)),
+                None,
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(store.generation(), before_lookup);
     let wallet_id = store
         .engine
         .component_export(
@@ -299,6 +313,27 @@ pub(super) fn run(
     store
         .dpos_confirm_rows(&plan, tx, at, Some((&payout, &association)), None)
         .unwrap();
+    assert_eq!(store.generation(), generation);
+    store
+        .dpos_check_confirmed_funded_rows(&plan, tx, at, Some((&payout, &association)), None, None)
+        .unwrap();
+    assert!(
+        store
+            .dpos_check_confirmed_funded_rows(&plan, tx, at, None, None, None)
+            .is_err()
+    );
+    assert!(
+        store
+            .dpos_check_confirmed_funded_rows(
+                &plan,
+                tx,
+                (at.0 + 1, at.1),
+                Some((&payout, &association)),
+                None,
+                None
+            )
+            .is_err()
+    );
     assert_eq!(store.generation(), generation);
     assert!(store.nam_note(&payout.nullifier).unwrap().as_ref() == Some(&payout));
     assert_eq!(core.commitment(payout.position).unwrap(), payout.commitment);

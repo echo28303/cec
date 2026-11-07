@@ -1261,19 +1261,51 @@ pub(crate) fn coordinator_request_for_capacity(
         },
         capacity,
     );
-    if matches!(op, 40..=42)
+    if let Some(deadline) = coordinator_s06_fence_deadline(endpoint, op, capacity) {
+        // Original-pair takeover authenticates the complete inventory before
+        // and after FENCE. Keep the restore invocation's original expiry;
+        // neither a connection nor incremental I/O grants another interval.
+        let budget = coordinator_budget_until(deadline)?;
+        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
+            .map_err(|_| Error::Authority)?;
+        coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true, Some(deadline))
+    } else if matches!(op, 40..=42)
         || capacity == Capacity::S28LocalV1 && op == 43
         || matches!(op, 45 | 46)
     {
         let budget = coordinator_remaining_budget(timeout)?;
         let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
             .map_err(|_| Error::Authority)?;
-        coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
+        coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true, None)
     } else {
         let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
             .map_err(|_| Error::Authority)?;
         coordinator_exchange(stream, op, body, capacity, timeout)
     }
+}
+fn coordinator_s06_fence_deadline(
+    endpoint: &std::path::Path,
+    op: u8,
+    capacity: Capacity,
+) -> Option<std::time::Instant> {
+    if capacity != Capacity::DposI5LocalV1
+        || op != 33
+        || ![
+            cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+            cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+        ]
+        .iter()
+        .any(|root| endpoint.as_os_str() == std::path::Path::new(root).join("q/c.sock").as_os_str())
+    {
+        return None;
+    }
+    coordinator_parent_deadline()
+}
+fn coordinator_budget_until(deadline: std::time::Instant) -> Result<std::time::Duration> {
+    deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|budget| !budget.is_zero())
+        .ok_or(Error::Authority)
 }
 fn coordinator_remaining_budget(timeout: std::time::Duration) -> Result<std::time::Duration> {
     let budget = coordinator_parent_deadline()
@@ -1346,7 +1378,7 @@ fn coordinator_exchange(
     capacity: Capacity,
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>> {
-    coordinator_exchange_with_deadline(stream, op, body, capacity, timeout, false)
+    coordinator_exchange_with_deadline(stream, op, body, capacity, timeout, false, None)
 }
 
 struct CoordinatorDeadlineStream {
@@ -1428,10 +1460,18 @@ fn coordinator_exchange_with_deadline(
     capacity: Capacity,
     budget: std::time::Duration,
     absolute: bool,
+    original_deadline: Option<std::time::Instant>,
 ) -> Result<Vec<u8>> {
     use std::io::{Read, Write};
+    // Re-admit after connect, before setup or any request bytes. Only the exact
+    // S06 FENCE caller supplies this fixed parent; other paths keep their waits.
+    let budget = match original_deadline {
+        Some(deadline) => coordinator_budget_until(deadline)?,
+        None => budget,
+    };
     let timeout = Some(budget);
     let diagnostic = cfg!(test)
+        || original_deadline.is_some()
         || (capacity == Capacity::DposI5LocalV1 && op == 45 && body.get(32) == Some(&35));
     let setup_started = std::time::Instant::now();
     stream
@@ -1452,10 +1492,17 @@ fn coordinator_exchange_with_deadline(
             Error::Authority
         })?;
     let started = std::time::Instant::now();
+    let deadline = match original_deadline {
+        Some(deadline) => {
+            coordinator_budget_until(deadline)?;
+            Some(deadline)
+        }
+        None => absolute.then(|| started + budget),
+    };
     let mut stream = CoordinatorDeadlineStream {
         inner: stream,
-        deadline: absolute.then(|| started + budget),
-        write_deadline: absolute.then(|| started + budget.min(std::time::Duration::from_secs(10))),
+        deadline,
+        write_deadline: deadline.map(|end| end.min(started + std::time::Duration::from_secs(10))),
     };
     let exchange_deadline = stream.deadline;
     let io_failure = |stage, error: &std::io::Error| {
@@ -2695,7 +2742,7 @@ mod evidence_wire_tests {
             os::unix::net::UnixStream,
             time::Duration,
         };
-        for op in [18, 21, 24, 32, 34, 35, 40, 41, 42, 43] {
+        for op in [18, 21, 24, 32, 33, 34, 35, 40, 41, 42, 43] {
             for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
                 let seconds = if capacity == Capacity::S28LocalV1 && op == 43 {
                     7200
@@ -2749,37 +2796,148 @@ mod evidence_wire_tests {
         }
     }
     #[test]
+    fn coordinator_s06_fence_deadline_is_exact_and_preserves_original_expiry() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            path::Path,
+            time::{Duration, Instant},
+        };
+        let roots = [
+            cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+            cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+        ];
+        for root in roots {
+            let endpoint = Path::new(root).join("q/c.sock");
+            assert_eq!(
+                coordinator_s06_fence_deadline(&endpoint, 33, Capacity::DposI5LocalV1),
+                None
+            );
+            assert_eq!(
+                coordinator_timeout(33, Capacity::DposI5LocalV1),
+                Duration::from_secs(120)
+            );
+            let original = Instant::now() + Duration::from_secs(300);
+            let _scope = coordinator_request_scope(original);
+            assert_eq!(
+                coordinator_s06_fence_deadline(&endpoint, 33, Capacity::DposI5LocalV1),
+                Some(original)
+            );
+            let remaining = coordinator_budget_until(original).unwrap();
+            assert!(remaining > Duration::from_secs(120) && remaining <= Duration::from_secs(300));
+            for (path, op, capacity) in [
+                (
+                    Path::new(root).join("p/c.sock"),
+                    33,
+                    Capacity::DposI5LocalV1,
+                ),
+                (endpoint.join(".."), 33, Capacity::DposI5LocalV1),
+                (endpoint.clone(), 32, Capacity::DposI5LocalV1),
+                (endpoint.clone(), 41, Capacity::DposI5LocalV1),
+                (endpoint.clone(), 33, Capacity::S28LocalV1),
+            ] {
+                assert_eq!(coordinator_s06_fence_deadline(&path, op, capacity), None);
+            }
+            let _cannot_widen = coordinator_request_scope(original + Duration::from_secs(300));
+            assert_eq!(
+                coordinator_s06_fence_deadline(&endpoint, 33, Capacity::DposI5LocalV1),
+                Some(original)
+            );
+            let expired = Instant::now() - Duration::from_secs(1);
+            let _expired = coordinator_request_scope(expired);
+            let deadline =
+                coordinator_s06_fence_deadline(&endpoint, 33, Capacity::DposI5LocalV1).unwrap();
+            assert_eq!(deadline, expired);
+            assert_eq!(coordinator_budget_until(deadline), Err(Error::Authority));
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            assert_eq!(
+                coordinator_exchange_with_deadline(
+                    client,
+                    33,
+                    b"",
+                    Capacity::DposI5LocalV1,
+                    Duration::from_secs(120),
+                    true,
+                    Some(deadline),
+                ),
+                Err(Error::Authority)
+            );
+            let mut dispatched = vec![];
+            peer.read_to_end(&mut dispatched).unwrap();
+            assert!(dispatched.is_empty());
+        }
+        // One valid fixed-deadline exchange preserves the exact original wire
+        // request and consumes one framed response, without retry.
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"PNDR-NATIVE-COORD-RESULT-v1\n\0\0\0\0\0\0\0\0\x02OK")
+            .unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(
+            coordinator_exchange_with_deadline(
+                client,
+                33,
+                b"",
+                Capacity::DposI5LocalV1,
+                Duration::from_secs(120),
+                true,
+                Some(Instant::now() + Duration::from_secs(2)),
+            ),
+            Ok(b"OK".to_vec())
+        );
+        let mut dispatched = vec![];
+        peer.read_to_end(&mut dispatched).unwrap();
+        let mut expected = b"PNDR-NATIVE-COORD-v1\n".to_vec();
+        expected.push(33);
+        expected.extend(0u64.to_be_bytes());
+        assert_eq!(dispatched, expected);
+    }
+
+    #[test]
     fn coordinator_socket_reply_deadline_is_terminal_without_application_retry() {
         use std::{
             io::Read,
             os::unix::net::UnixStream,
             time::{Duration, Instant},
         };
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let worker = std::thread::spawn(move || {
-            let started = Instant::now();
-            let result = coordinator_exchange(
-                client,
-                18,
-                b"component",
-                Capacity::S28LocalV1,
-                Duration::from_millis(40),
-            );
-            (result, started.elapsed())
-        });
-        let mut request = vec![];
-        peer.read_to_end(&mut request).unwrap();
-        let mut expected = b"PNDR-NATIVE-COORD-v1\n".to_vec();
-        expected.push(18);
-        expected.extend(9u64.to_be_bytes());
-        expected.extend(b"component");
-        assert_eq!(request, expected);
-        // Keep the peer open without replying: exercise the real kernel read
-        // timeout, with a short private test budget instead of a long sleep.
-        let (result, elapsed) = worker.join().unwrap();
-        assert_eq!(result, Err(Error::Authority));
-        assert!(elapsed < Duration::from_secs(2));
+        for op in [18, 33] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let worker = std::thread::spawn(move || {
+                let started = Instant::now();
+                let result = if op == 33 {
+                    coordinator_exchange_with_deadline(
+                        client,
+                        op,
+                        b"component",
+                        Capacity::DposI5LocalV1,
+                        Duration::from_secs(120),
+                        true,
+                        Some(started + Duration::from_millis(40)),
+                    )
+                } else {
+                    coordinator_exchange(
+                        client,
+                        op,
+                        b"component",
+                        Capacity::S28LocalV1,
+                        Duration::from_millis(40),
+                    )
+                };
+                (result, started.elapsed())
+            });
+            let mut request = vec![];
+            peer.read_to_end(&mut request).unwrap();
+            let mut expected = b"PNDR-NATIVE-COORD-v1\n".to_vec();
+            expected.push(op);
+            expected.extend(9u64.to_be_bytes());
+            expected.extend(b"component");
+            assert_eq!(request, expected);
+            // Keep the peer open without replying: exercise the real kernel read
+            // timeout, with a short private test budget instead of a long sleep.
+            let (result, elapsed) = worker.join().unwrap();
+            assert_eq!(result, Err(Error::Authority));
+            assert!(elapsed < Duration::from_secs(2));
+        }
     }
 
     #[test]

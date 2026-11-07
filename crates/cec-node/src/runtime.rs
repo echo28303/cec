@@ -328,6 +328,9 @@ fn load_admitted_genesis(
                 .get("schema_version")
                 .and_then(|value| value.as_str())
             {
+                Some("cec-dpos-s06-local-network-authorization-v3") => {
+                    ApplicationGenesis::load_dpos_s06_local
+                }
                 Some("cec-nam-s12-local-network-authorization-v1") => {
                     ApplicationGenesis::load_nam_s12_local
                 }

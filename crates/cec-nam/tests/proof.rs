@@ -791,3 +791,145 @@ fn complete_supply_forms() {
     // Synthetic authenticated-state substitutes are not used: this test proves
     // cryptographic composition only, and makes no native settlement claim.
 }
+
+#[test]
+#[ignore = "genuine joined funded staking proof; run bounded in release"]
+fn genuine_funded_entry_joins_principal_fee_change_and_private_owner() {
+    use cec_nam::{
+        dpos::{Class, Exposure, Metadata, Q, Units, Witness},
+        genesis_partition::Role,
+    };
+    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    let context = Context {
+        bootstrap: [1; 32],
+        genesis: [2; 32],
+        proof: artifacts.identity(),
+        policy: [4; 32],
+    };
+    let prover = Prover::new(artifacts.clone()).unwrap();
+    let verifier = Verifier::new(context.clone(), artifacts).unwrap();
+    let claims = cec_nam::dpos::Artifacts::shared().unwrap();
+    for (role, fee) in [(Role::Delegation, 3), (Role::SelfBond, 0)] {
+        let note = opening(NATIVE, 100, 11);
+        let tree = NoteTree::new(&[note.commitment().unwrap()]).unwrap();
+        let source = [42; 32];
+        let units = Units::new(60 * Q).unwrap();
+        let pending = Metadata {
+            pool: [9; 32],
+            role,
+            class: Class::PendingEntry,
+            units,
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: source,
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new(source, units)],
+        };
+        let witness = Witness::deposit(
+            [3; 32],
+            [8; 32],
+            source,
+            Fp::from(11),
+            pending,
+            context.identity(),
+            tree.root(),
+        )
+        .unwrap();
+        assert_eq!(witness.statement.principal_atoms().unwrap(), 60);
+        if role == Role::Delegation {
+            assert!(witness.statement.genesis_owner != owner(11));
+        } else {
+            assert!(witness.statement.genesis_owner == owner(11));
+        }
+        let inputs = || {
+            vec![
+                SpendWitness::new(note.clone(), Fp::from(11), tree.membership(0).unwrap()).unwrap(),
+            ]
+        };
+        let change = opening(NATIVE, 40 - fee, 11);
+        let candidate = prover
+            .fund_claim(&context, &claims, &witness, inputs(), &[change], fee)
+            .unwrap();
+        let bytes = candidate.encode().unwrap();
+        let checked = verifier.verify(&bytes).unwrap();
+        assert_eq!(checked.body().fee, fee);
+        assert_eq!(
+            checked
+                .dpos_claim()
+                .unwrap()
+                .statement()
+                .principal_atoms()
+                .unwrap(),
+            60
+        );
+        assert_eq!(
+            checked
+                .body()
+                .claim_funding_nullifiers(&witness.statement)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            checked
+                .body()
+                .claim_funding_outputs(&witness.statement)
+                .unwrap()
+                .len(),
+            1
+        );
+        for tamper in 0..5 {
+            let mut changed = candidate.clone();
+            let mut statement = witness.statement.clone();
+            match tamper {
+                0 => statement.outputs[0].1.pool = [10; 32],
+                1 => {
+                    statement.outputs[0].1.role = if role == Role::Delegation {
+                        Role::SelfBond
+                    } else {
+                        Role::Delegation
+                    }
+                }
+                2 => {
+                    statement.outputs[0].1.units = Units::new(59 * Q).unwrap();
+                    statement.outputs[0].1.exposures[0].basis = statement.outputs[0].1.units;
+                }
+                3 => statement.genesis_owner = owner(88),
+                _ => changed.body.fee += 1,
+            }
+            changed.body.kind = Kind::DposClaim {
+                statement: statement.encode().unwrap(),
+            };
+            assert!(verifier.verify(&changed.encode().unwrap()).is_err());
+        }
+        let (claim_proof, _) = cec_nam::proof::decode_claim_proofs(&candidate.proof).unwrap();
+        let mut missing = candidate.clone();
+        missing.proof = cec_nam::proof::encode_claim_proofs(&claim_proof, &[]).unwrap();
+        assert_eq!(
+            verifier.verify(&missing.encode().unwrap()).err(),
+            Some(Reject::Shape)
+        );
+        assert!(
+            prover
+                .fund_claim(
+                    &context,
+                    &claims,
+                    &witness,
+                    inputs(),
+                    &[opening(NATIVE, 40, 11)],
+                    fee + 1
+                )
+                .is_err()
+        );
+        let wrong = opening(A, 100, 11);
+        let wrong_tree = NoteTree::new(&[wrong.commitment().unwrap()]).unwrap();
+        let wrong_input =
+            SpendWitness::new(wrong, Fp::from(11), wrong_tree.membership(0).unwrap()).unwrap();
+        assert!(
+            prover
+                .fund_claim(&context, &claims, &witness, vec![wrong_input], &[], fee)
+                .is_err()
+        );
+    }
+}

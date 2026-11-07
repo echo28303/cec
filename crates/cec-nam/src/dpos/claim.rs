@@ -26,6 +26,14 @@ pub const MAX_STATEMENT_BYTES: usize =
 pub const EXIT_SECONDS: u64 = 604800;
 pub(crate) const CLAIM_TAG: u64 = 0x49324311;
 pub(crate) const NF_TAG: u64 = 0x49324312;
+pub(crate) const ENTRY_OWNER_TAG: u64 = 0x49324313;
+pub(crate) fn entry_owner_tag(owner: FieldBytes, rho: FieldBytes) -> FieldBytes {
+    FieldBytes::from_field(note::hash([
+        Fp::from(ENTRY_OWNER_TAG),
+        owner.field(),
+        rho.field(),
+    ]))
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     Pending = 1,
@@ -43,12 +51,20 @@ pub enum Class {
     ReserveReserved = 10,
     /// Source share units reserved for one direct move.
     MoveReserved = 11,
+    /// Owned native asset quanta pending conversion at the effective boundary.
+    PendingEntry = 12,
+    /// Never-bonded owned asset quanta, refundable without staking maturity.
+    EntryResidual = 13,
 }
 impl Class {
     pub fn is_reserved(self) -> bool {
         matches!(
             self,
-            Self::Reserved | Self::TargetReserved | Self::ReserveReserved | Self::MoveReserved
+            Self::Reserved
+                | Self::TargetReserved
+                | Self::ReserveReserved
+                | Self::MoveReserved
+                | Self::PendingEntry
         )
     }
     pub fn is_shares(self) -> bool {
@@ -117,7 +133,19 @@ impl Metadata {
         {
             return Err(Reject::Bounds);
         }
-        let mut b = b"DPCM\x04\x00".to_vec();
+        if matches!(self.class, Class::PendingEntry | Class::EntryResidual)
+            && (self.units == Units::ZERO
+                || self.maturity_seconds != 0
+                || self.target_lineage != [0; 32]
+                || self.move_lineage != [0; 32]
+                || self.exposures.len() != 1
+                || self.exposures[0].basis != self.units
+                || (self.class == Class::PendingEntry
+                    && self.exposures[0].history != self.reservation))
+        {
+            return Err(Reject::Bounds);
+        }
+        let mut b = b"DPCM\x05\x00".to_vec();
         b[5] = u8::from(self.target_lineage != [0; 32])
             | (u8::from(self.move_lineage != [0; 32]) << 1);
         b.extend(self.pool);
@@ -159,7 +187,7 @@ impl Metadata {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 105 || b.len() > MAX_METADATA_BYTES || &b[..5] != b"DPCM\x04" || b[5] > 3 {
+        if b.len() < 105 || b.len() > MAX_METADATA_BYTES || &b[..5] != b"DPCM\x05" || b[5] > 3 {
             return Err(Reject::Encoding);
         }
         let count = b[104] as usize;
@@ -197,6 +225,8 @@ impl Metadata {
                 9 => Class::TargetReserved,
                 10 => Class::ReserveReserved,
                 11 => Class::MoveReserved,
+                12 => Class::PendingEntry,
+                13 => Class::EntryResidual,
                 _ => return Err(Reject::Encoding),
             },
             units: Units::decode(&b[40..48])?,
@@ -231,7 +261,11 @@ impl Metadata {
     /// mature-carry merge.
     /// Mature merges free two/use one reserve.
     pub fn reserved_slots(&self) -> u32 {
-        if self.class.is_shares() {
+        if self.class == Class::PendingEntry {
+            11
+        } else if self.class == Class::EntryResidual {
+            2
+        } else if self.class.is_shares() {
             (MAX_HISTORIES - self.exposures.len()) as u32 + 5
         } else if self.class == Class::MoveReserved {
             // Two realization appends, a destination Active with one local
@@ -319,12 +353,22 @@ pub enum Action {
     RequestMove = 16,
     /// Materialize the immutable move result without repricing.
     RealizeMove = 17,
+    /// Debit exact liquid CEC principal and retain its same-owner pending right.
+    Deposit = 18,
+    /// Materialize the accepted activation result without repricing.
+    RealizeEntry = 19,
+    /// Return never-bonded principal without a staking maturity delay.
+    RefundEntry = 20,
 }
 impl Action {
     pub fn owner_association(self) -> bool {
         matches!(
             self,
-            Self::Adopt | Self::AdoptCommission | Self::CaptureReserve | Self::RealizeReserve
+            Self::Adopt
+                | Self::AdoptCommission
+                | Self::CaptureReserve
+                | Self::RealizeReserve
+                | Self::Deposit
         )
     }
 }
@@ -378,6 +422,8 @@ pub struct Statement {
     pub target_atoms: Option<u64>,
     /// Present exactly for RequestMove; the reserved output authenticates units.
     pub move_destination: Option<Id>,
+    /// Genesis association owner; for Deposit, a fresh owner tag blinded by
+    /// the pending claim rho. Deposit never publishes its stable private owner.
     pub genesis_owner: FieldBytes,
     pub root: FieldBytes,
     pub nullifiers: Vec<FieldBytes>,
@@ -458,7 +504,9 @@ impl Statement {
         }
         let shape = (self.inputs.len(), self.outputs.len());
         let valid = match self.action {
-            Action::Adopt | Action::AdoptCommission | Action::RealizeReserve => shape == (0, 1),
+            Action::Adopt | Action::AdoptCommission | Action::RealizeReserve | Action::Deposit => {
+                shape == (0, 1)
+            }
             Action::CaptureReserve => shape == (0, 0),
             Action::Split => shape == (1, 2),
             Action::AttachSelectedHistory | Action::RequestExit => {
@@ -468,10 +516,14 @@ impl Statement {
             | Action::Redeem
             | Action::Settle
             | Action::RealizeExit
-            | Action::RequestReserve => shape == (1, 1),
+            | Action::RequestReserve
+            | Action::RefundEntry => shape == (1, 1),
             Action::Merge => shape == (2, 1),
             Action::RequestTarget => shape == (1, 1),
-            Action::RealizeTarget | Action::RequestMove | Action::RealizeMove => {
+            Action::RealizeTarget
+            | Action::RequestMove
+            | Action::RealizeMove
+            | Action::RealizeEntry => {
                 matches!(shape, (1, 1) | (1, 2))
             }
         };
@@ -480,9 +532,23 @@ impl Statement {
             || self.payout_atoms > crate::supply::TOTAL_CEC as u64
             || ((self.payout_atoms > 0) != self.payout_commitment.is_some())
             || self.payout_commitment.is_some_and(|cm| cm.is_zero())
-            || (self.payout_atoms > 0 && !matches!(self.action, Action::Redeem | Action::Merge))
+            || (self.payout_atoms > 0
+                && !matches!(
+                    self.action,
+                    Action::Redeem | Action::Merge | Action::RefundEntry
+                ))
         {
             return Err(Reject::Encoding);
+        }
+        if self.action == Action::Deposit {
+            let metadata = &self.outputs[0].1;
+            if metadata.class != Class::PendingEntry
+                || metadata.reservation != self.entitlement
+                || metadata.units.get() % Q != 0
+                || self.principal_atoms()? == 0
+            {
+                return Err(Reject::Encoding);
+            }
         }
         let mut fields = [
             note::asset_limbs(self.binding).to_vec(),
@@ -552,11 +618,30 @@ impl Statement {
         // an authorized zero target from the inactive zero on ordinary actions.
         fields.push(Fp::from(self.target_atoms.unwrap_or(0)));
         fields.extend(note::asset_limbs(self.move_destination.unwrap_or([0; 32])));
+        fields.push(Fp::from(u64::from(self.deposit_public_owner())));
         Ok(fields)
+    }
+    pub fn deposit_public_owner(&self) -> bool {
+        self.action == Action::Deposit
+            && self
+                .outputs
+                .first()
+                .is_some_and(|(_, metadata)| metadata.role == Role::SelfBond)
+    }
+    /// Exact native principal removed from liquid notes; fee is independent.
+    pub fn principal_atoms(&self) -> Result<u64> {
+        if self.action != Action::Deposit {
+            return Ok(0);
+        }
+        let metadata = &self.outputs.first().ok_or(Reject::Encoding)?.1;
+        if metadata.class != Class::PendingEntry || metadata.units.get() % Q != 0 {
+            return Err(Reject::Encoding);
+        }
+        Ok(metadata.units.get() / Q)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPCS\x06\x00".to_vec();
+        let mut b = b"DPCS\x07\x00".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -617,7 +702,7 @@ impl Statement {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x06\x00" {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x07\x00" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {
@@ -630,6 +715,9 @@ impl Statement {
             15 => Action::RequestReserve,
             16 => Action::RequestMove,
             17 => Action::RealizeMove,
+            18 => Action::Deposit,
+            19 => Action::RealizeEntry,
+            20 => Action::RefundEntry,
             2 => Action::Split,
             3 => Action::AttachSelectedHistory,
             4 => Action::Exit,
@@ -968,6 +1056,35 @@ impl Witness {
             payout: None,
             statement,
         })
+    }
+    /// Fresh funded pending entitlement. Funding and fee proof is joined by NAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deposit(
+        binding: Id,
+        checkpoint: Id,
+        source: Id,
+        secret: Fp,
+        metadata: Metadata,
+        nam_context: Id,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        let mut witness = Self::adoption(
+            binding,
+            checkpoint,
+            source,
+            secret,
+            metadata,
+            nam_context,
+            native_root,
+        )?;
+        witness.statement.action = Action::Deposit;
+        witness.statement.genesis_owner = if witness.statement.deposit_public_owner() {
+            witness.outputs[0].owner
+        } else {
+            entry_owner_tag(witness.outputs[0].owner, witness.outputs[0].rho)
+        };
+        witness.statement.fields()?;
+        Ok(witness)
     }
     /// Post-reward projection; only the common finalized reducer grants economic adoption.
     #[allow(clippy::too_many_arguments)]
@@ -1336,7 +1453,14 @@ impl Witness {
                 return Err(Reject::Authorization);
             }
         }
-        if statement.action.owner_association() && statement.genesis_owner != owner {
+        let association =
+            if statement.action == Action::Deposit && !statement.deposit_public_owner() {
+                let output = outputs.first().ok_or(Reject::Authorization)?;
+                entry_owner_tag(owner, output.rho)
+            } else {
+                owner
+            };
+        if statement.action.owner_association() && statement.genesis_owner != association {
             return Err(Reject::Authorization);
         }
         match &payout {

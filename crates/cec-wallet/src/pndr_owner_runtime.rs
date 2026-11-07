@@ -116,7 +116,8 @@ fn local_api_endpoint(
         } else if matches!(
             manifest["schema_version"].as_str(),
             Some(
-                "cec-dpos-s05-p6-local-network-authorization-v1"
+                "cec-dpos-s06-local-network-authorization-v3"
+                    | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
                     | "cec-dpos-s05-p10-local-network-authorization-v1"
@@ -184,7 +185,11 @@ impl CheckedLocalSelection {
             }
             let raw: serde_json::Value =
                 serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
-            if raw["schema_version"] == "cec-network-nam-s12-local-v1" {
+            if raw["schema_version"] == "cec-network-dpos-s06-local-v3" {
+                cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-dpos-s06-local-network-authorization-v3"
+            } else if raw["schema_version"] == "cec-network-nam-s12-local-v1" {
                 cec_core::pndr_nam_s12_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
                 "cec-nam-s12-local-network-authorization-v1"
@@ -269,6 +274,9 @@ impl CheckedLocalSelection {
                                 .is_ok()
                     })
                 })
+    }
+    pub(crate) fn native_ready(&self) -> Option<NativeReadyHook> {
+        self.native_ready.clone()
     }
     pub(crate) fn post_guarded<F: FnMut() -> cec_api::Result<()>>(
         &self,
@@ -648,11 +656,12 @@ pub(crate) fn check_selected_runtime_workers(
     }
     let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
     let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
+    let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
     let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
     let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
     let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-    let recovery = p10 || p11 || s12;
+    let recovery = p10 || p11 || s12 || s06;
     if !s10
         && !p7
         && !p9
@@ -664,7 +673,9 @@ pub(crate) fn check_selected_runtime_workers(
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = if s12 {
+    let binding = if s06 {
+        cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if s12 {
         cec_core::pndr_nam_s12_binding::verify(&permit.manifest()["pndr_binding"])
     } else if s10 {
         cec_core::pndr_nam_s10_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1050,7 +1061,10 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 let load = if manifest["schema_version"]
-                    == "cec-nam-s12-local-network-authorization-v1"
+                    == "cec-dpos-s06-local-network-authorization-v3"
+                {
+                    ApplicationGenesis::load_dpos_s06_local_with_cancel
+                } else if manifest["schema_version"] == "cec-nam-s12-local-network-authorization-v1"
                 {
                     ApplicationGenesis::load_nam_s12_local_with_cancel
                 } else if manifest["schema_version"] == "cec-nam-s10-local-network-authorization-v1"
@@ -1149,6 +1163,24 @@ impl OwnerRuntimeHandle {
             worker: PinnedContactWorker::pin(&contact_pin.path, contact_pin.sha256)
                 .map_err(|_| Error::ArtifactPin)?,
         };
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let staking_config = if genesis.ledger().descriptor().dpos_s06_local() {
+            let ReleaseSettings::Local { api_address, .. } = &config.release else {
+                return Err(Error::Configuration);
+            };
+            Some(crate::cli::Config {
+                wallet_dir: config.wallet_directory.clone(),
+                api_address: api_address.parse().map_err(|_| Error::Configuration)?,
+                native_observer: helper.path.clone(),
+                engine_genesis_file: config.engine_genesis.path.clone(),
+                history_cache: config.history_blocks.clone(),
+                public_pages_v2: Some(config.public_pages.clone()),
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let staking_config = None;
         let service = config.services;
         let nam_restored_receive =
             matches!(service.archive_codec, ArchiveCodecSettings::S28LocalV1)
@@ -1354,6 +1386,8 @@ impl OwnerRuntimeHandle {
             services,
             PndrOwnerBackendConfig {
                 crypto: genesis.crypto(),
+                staking_config,
+                staking_genesis: genesis.clone(),
                 seal_worker: Arc::new(
                     PinnedSealWorker::pin(&seal_pin.path, seal_pin.sha256)
                         .map_err(|_| Error::ArtifactPin)?,

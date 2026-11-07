@@ -53,6 +53,21 @@ struct BuildLock {
     engine_lock_sha256: String,
     replay_protocol: String,
 }
+#[derive(Deserialize)]
+struct S06SubsetLock {
+    #[serde(flatten)]
+    build: BuildLock,
+    capability: String,
+}
+impl S06SubsetLock {
+    fn validate(&self) -> Result<(), NativeError> {
+        self.build.validate()?;
+        if self.capability != "cec-dpos-s06-known-subset-v1" {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(())
+    }
+}
 
 impl BuildLock {
     fn validate(&self) -> Result<(), NativeError> {
@@ -225,8 +240,13 @@ const _: () = assert!(2 * 1024 * 21 + 4096 <= MAX_NATIVE_PREFIX_BYTES);
 
 /// An inspected executable inode retained for one managed application startup.
 /// Only this module can construct it; path replacement cannot change its FD.
+enum ObserverExecution {
+    Original,
+    S06KnownSubset,
+}
 pub(crate) struct NativeExecutable {
     file: File,
+    execution: ObserverExecution,
 }
 impl NativeExecutable {
     pub(crate) fn pin_controlled(
@@ -246,7 +266,35 @@ impl NativeExecutable {
             &cancel,
             deadline,
         )?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            execution: ObserverExecution::Original,
+        })
+    }
+    pub(crate) fn pin_s06_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let lock: S06SubsetLock = serde_json::from_slice(include_bytes!(
+            "../../../artifacts/abci-observer-s06-subset-lock.json"
+        ))?;
+        lock.validate()?;
+        let mut work = VerifierPinWork::default();
+        let file = inspect_executable_controlled(
+            binary,
+            &lock.build.binary_sha256,
+            &mut work,
+            &cancel,
+            deadline,
+        )?;
+        Ok(Self {
+            file,
+            execution: ObserverExecution::S06KnownSubset,
+        })
+    }
+    pub(crate) fn s06_subset(&self) -> bool {
+        matches!(self.execution, ObserverExecution::S06KnownSubset)
     }
 }
 
@@ -326,9 +374,13 @@ impl NativeProcess {
         if prefix.is_some_and(|bytes| bytes.len() > MAX_NATIVE_PREFIX_BYTES) {
             return Err(NativeError::Limit);
         }
+        let mut selected_arguments = arguments.to_vec();
+        if executable.s06_subset() {
+            selected_arguments.push(std::ffi::OsStr::new("--s06-known-subset"));
+        }
         Self::spawn_inspected(
             executable.file.try_clone()?,
-            arguments,
+            &selected_arguments,
             prefix,
             VerifierPinWork::default(),
             cancel,
@@ -624,6 +676,22 @@ impl Drop for NativeProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s06_subset_lock_requires_reviewed_mode_and_engine_binding() {
+        let raw = include_bytes!("../../../artifacts/abci-observer-s06-subset-lock.json");
+        let lock: S06SubsetLock = serde_json::from_slice(raw).unwrap();
+        lock.validate().unwrap();
+        for change in 0..4 {
+            let mut wrong: S06SubsetLock = serde_json::from_slice(raw).unwrap();
+            match change {
+                0 => wrong.build.replay_protocol = "unknown".into(),
+                1 => wrong.capability.push('x'),
+                2 => wrong.build.engine_lock_sha256 = "00".repeat(32),
+                _ => wrong.build.status = "UNVERIFIED".into(),
+            }
+            assert!(wrong.validate().is_err());
+        }
+    }
     use std::sync::atomic::AtomicU64;
     mod frames {
         use super::*;
@@ -781,6 +849,7 @@ mod tests {
         // This is an owned IO-only executable fixture, never a replay verifier.
         let executable = NativeExecutable {
             file: inspect_executable(&path, &hex::encode(Sha256::digest(&raw)), &mut work).unwrap(),
+            execution: ObserverExecution::Original,
         };
         std::fs::copy("/bin/false", &replacement).unwrap();
         std::fs::rename(&replacement, &path).unwrap();

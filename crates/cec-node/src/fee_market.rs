@@ -200,6 +200,15 @@ async fn retain_submit(node: Arc<Node>, group: FeeGroup, submit: bool) -> Result
     submitted?;
     Ok(raw)
 }
+/// Syntactic routing only. Every accepted route still passes node validation
+/// and the existing quorum collector's independently guarded writer votes.
+fn reserve_claim_only(candidate: &cec_nam::operation::Candidate, s06: bool) -> Result<bool> {
+    match &candidate.body.kind {
+        cec_nam::operation::Kind::Transfer if !candidate.body.nullifiers.is_empty() => Ok(false),
+        cec_nam::operation::Kind::DposClaim { .. } if s06 => Ok(true),
+        _ => Err(Code::Malformed),
+    }
+}
 pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Value> {
     enabled(&node)?;
     let _permit = node
@@ -209,11 +218,7 @@ pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Valu
         .map_err(|_| Code::Busy)?;
     let payment = cec_api::decode(&payment_b64, node.descriptor.limits().max_transaction_bytes)?;
     let candidate = cec_nam::operation::Candidate::decode(&payment).map_err(|_| Code::Malformed)?;
-    if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer)
-        || candidate.body.nullifiers.is_empty()
-    {
-        return Err(Code::Malformed);
-    }
+    let claim_only = reserve_claim_only(&candidate, node.descriptor.dpos_s06_local())?;
     let tx = node.validate(payment.clone()).await?;
     let cert = collector::phase(
         node.clone(),
@@ -225,16 +230,32 @@ pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Valu
     )
     .await?;
     let rc = cert.encode().map_err(error::core)?;
-    let group = FeeGroup {
-        target: payment,
-        reserve: rc.clone(),
-        publish: None,
-        additions: vec![],
-    };
-    let raw = group.encode().map_err(error::core)?;
-    let local = node.clone();
-    node.collector_blocking(move || local.writer.learn_fee_group(&raw).map_err(error::store))
+    if claim_only {
+        let local = node.clone();
+        let retained_payment = payment.clone();
+        let retained_rc = rc.clone();
+        node.collector_blocking(move || {
+            local
+                .writer
+                .learn_reservation(&retained_payment, &retained_rc)
+                .map_err(error::store)
+        })
         .await?;
+    } else {
+        // Conditional fee groups retain their original Transfer-only target
+        // contract. A claim Reserve leaves the collector's durable votes and
+        // candidate intact, without publishing or synthesizing a fee group.
+        let group = FeeGroup {
+            target: payment,
+            reserve: rc.clone(),
+            publish: None,
+            additions: vec![],
+        };
+        let raw = group.encode().map_err(error::core)?;
+        let local = node.clone();
+        node.collector_blocking(move || local.writer.learn_fee_group(&raw).map_err(error::store))
+            .await?;
+    }
     Ok(
         json!({"tx_id_hex":hex::encode(tx),"status":"RESERVED_NOT_PUBLISHED","reserve_b64":cec_api::encode(&rc)}),
     )
@@ -363,4 +384,109 @@ pub(crate) fn query(node: &Node, kind: &str, id: Id) -> Result<Value> {
     Ok(
         json!({"tx_id_hex":hex::encode(id),"target_id_hex":hex::encode(target),"group_b64":cec_api::encode(&raw)}),
     )
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+    use cec_nam::{
+        dpos::{Class, Metadata, Units, Witness},
+        genesis_partition::Role,
+        note::FieldBytes,
+        operation::{Body, Candidate, Context, Kind},
+    };
+
+    #[test]
+    fn s06_claim_reserve_route_preserves_transfer_fee_group_and_refusals() {
+        let field = |n| {
+            let mut bytes = [0; 32];
+            bytes[0] = n;
+            FieldBytes::new(bytes).unwrap()
+        };
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let witness = Witness::adoption(
+            [5; 32],
+            [6; 32],
+            [7; 32],
+            field(8).field(),
+            Metadata {
+                pool: [9; 32],
+                role: Role::Delegation,
+                class: Class::Active,
+                units: Units::new(4096).unwrap(),
+                effective_height: 1,
+                maturity_seconds: 0,
+                reservation: [0; 32],
+                target_lineage: [0; 32],
+                move_lineage: [0; 32],
+                exposures: vec![],
+            },
+            context.identity(),
+            field(10),
+        )
+        .unwrap();
+        // COMPONENT DATA: maintained claim/wire construction and routing,
+        // not a monetary proof or collector/native acceptance assertion.
+        let claim = Candidate {
+            body: Body {
+                context,
+                root: field(10),
+                nullifiers: vec![],
+                outputs: vec![],
+                fee: 0,
+                kind: Kind::DposClaim {
+                    statement: witness.statement.encode().unwrap(),
+                },
+            },
+            proof: vec![1],
+            signature: None,
+        };
+        let raw = claim.encode().unwrap();
+        let decoded = Candidate::decode(&raw).unwrap();
+        assert_eq!(reserve_claim_only(&decoded, true), Ok(true));
+        assert_eq!(reserve_claim_only(&decoded, false), Err(Code::Malformed));
+        assert!(Candidate::decode(&raw[..raw.len() - 1]).is_err());
+        let mut transfer = decoded.clone();
+        transfer.body.kind = Kind::Transfer;
+        transfer.body.nullifiers = vec![field(11)];
+        transfer.body.outputs = vec![field(12)];
+        let raw_transfer = transfer.encode().unwrap();
+        let transfer = Candidate::decode(&raw_transfer).unwrap();
+        for s06 in [false, true] {
+            assert_eq!(reserve_claim_only(&transfer, s06), Ok(false));
+        }
+        let group = FeeGroup {
+            target: raw_transfer.clone(),
+            reserve: vec![1],
+            publish: None,
+            additions: vec![],
+        };
+        let retained = FeeGroup::decode(&group.encode().unwrap()).unwrap();
+        assert_eq!(retained.target, raw_transfer);
+        assert!(retained.publish.is_none());
+        assert!(retained.additions.is_empty());
+        let mut invalid = transfer.clone();
+        invalid.body.nullifiers.clear();
+        assert_eq!(reserve_claim_only(&invalid, true), Err(Code::Malformed));
+        for kind in [
+            Kind::FeeContribution {
+                target: [13; 32],
+                exclusion: [14; 32],
+            },
+            Kind::NativeReward {
+                eligible_index: 1,
+                amount: 1,
+            },
+        ] {
+            invalid.body.kind = kind;
+            for s06 in [false, true] {
+                assert_eq!(reserve_claim_only(&invalid, s06), Err(Code::Malformed));
+            }
+        }
+    }
 }

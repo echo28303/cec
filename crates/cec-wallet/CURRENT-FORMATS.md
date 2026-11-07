@@ -20,6 +20,15 @@ operations. The prospectively selected local capacity identity and all signed
 grants must match the current compiled worker/provider set. See the
 [DPoS initialization contract](../../docs/dpos-initialization.md).
 
+The current funded staking path uses matched DPCM v5, DPCS v7 and CECSTK v10
+encodings. Its retained owner plan binds exact native principal, offered fee,
+funding inputs/change and private successors; unsupported earlier bytes refuse.
+The distinct S06 actor command and original-kit history wrapper require the
+exact selected S06 roots, role pins, authenticated public history and current
+provider writer. Neither the build feature nor kit decoding grants financial
+release. See the [entry/exit contract](../../docs/dpos-delegation-exit.md).
+
+
 Current S28-capacity provider observations use a checked big-endian u16 suffix
 count and the enrolled capacity's existing 2 MiB transport bound, including
 nested coordinator replies. The maximum is three signed records per admitted

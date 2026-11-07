@@ -201,22 +201,31 @@ fn certificate(l: &Ledger, r: &Roster, phase: Phase, votes: &[Vote]) -> Certific
 
 impl Core {
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
-        Self::new_mode(root, own, foreign, false, false, false, false, false)
+        Self::new_mode(root, own, foreign, false, false, false, false, false, false)
     }
     pub fn new_delegation(root: &Path, own: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, own, operator, true, false, false, false, false)
+        Self::new_mode(root, own, operator, true, false, false, false, false, false)
     }
     pub fn new_reserve(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true, false, false, false)
+        Self::new_mode(
+            root, delegator, operator, true, true, false, false, false, false,
+        )
     }
     pub fn new_inactive(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true, true, false, false)
+        Self::new_mode(
+            root, delegator, operator, true, true, true, false, false, false,
+        )
     }
     pub fn new_move(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true, false, true, false)
+        Self::new_mode(
+            root, delegator, operator, true, true, false, true, false, false,
+        )
     }
     pub fn new_funded(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
-        Self::new_mode(root, own, foreign, false, false, false, false, true)
+        Self::new_mode(root, own, foreign, false, false, false, false, true, false)
+    }
+    pub fn new_entry(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
+        Self::new_mode(root, own, foreign, false, false, false, false, true, true)
     }
     fn new_mode(
         root: &Path,
@@ -227,6 +236,7 @@ impl Core {
         inactive: bool,
         move_mode: bool,
         fee_funding: bool,
+        entry: bool,
     ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
@@ -271,7 +281,9 @@ impl Core {
         let registry = supply::encode_registry(&native, &[]).unwrap();
         // Ordinary fixtures fully self-bond these allocations. The funded-fee
         // case leaves CEC30 liquid from the same conserved partition.
-        let own_amount = if fee_funding {
+        let own_amount = if entry {
+            1_200_030_000
+        } else if fee_funding {
             1_200_000_030
         } else if inactive {
             300
@@ -508,10 +520,10 @@ impl Core {
         let g = Genesis::authenticate(&bytes, &trust).unwrap();
         let roster = g.partition().pools().iter().filter(|p| p.selected).zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
         let descriptor = cj::encode(&serde_json::json!({
-            "schema_version":"cec-network-dpos-s05-p8-core-v1", "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
+            "schema_version":if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
             "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},
-            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(cec_ledger::staking::reserve_core_profile())}
+            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
         })).unwrap();
         let trust = InitializationTrust {
             genesis: trust,
@@ -1314,10 +1326,14 @@ impl Core {
             let actual = u128::from(d.backing.get())
                 + u128::from(d.held_reserve.get())
                 + u128::from(d.commission_reserve.get())
+                + u128::from(d.unbonded.get())
                 + d.paid_native;
             assert_eq!(
                 actual,
-                u128::from(self.initial_backing[&pool].get()) + d.funded_rewards + d.transfer_in
+                u128::from(self.initial_backing[&pool].get())
+                    + d.funded_rewards
+                    + d.funded_deposits
+                    + d.transfer_in
                     - d.transfer_out
             );
             assets += actual;
@@ -1329,6 +1345,10 @@ impl Core {
                 .map(|x| u128::from(x.get()))
                 .sum::<u128>()
                 + (s.funded_subsidy_atoms() + s.funded_fee_atoms()) * u128::from(dpos::Q)
+                + s.pool_ids()
+                    .iter()
+                    .map(|pool| s.diagnostics_for(*pool).unwrap().funded_deposits)
+                    .sum::<u128>()
         );
     }
 }

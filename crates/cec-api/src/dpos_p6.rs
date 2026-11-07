@@ -9,6 +9,11 @@ pub enum Action {
         tx_id_hex: String,
     },
     Seal {},
+    /// Available only for the authenticated S06 descriptor at dispatch.
+    Transition {},
+    SealTransition {
+        transition_b64: String,
+    },
     Upload {
         record: crate::dpos_p5::RecordKind,
         sha256_hex: String,
@@ -22,6 +27,10 @@ pub enum Action {
     Release {
         sha256_hex: String,
     },
+    LearnReservation {
+        payment_b64: String,
+        reservation_b64: String,
+    },
 }
 impl From<Action> for crate::dpos_p5::Action {
     fn from(value: Action) -> Self {
@@ -29,6 +38,8 @@ impl From<Action> for crate::dpos_p5::Action {
             Action::Status {} => Self::Status {},
             Action::CandidateStatus { tx_id_hex } => Self::CandidateStatus { tx_id_hex },
             Action::Seal {} => Self::Seal {},
+            Action::Transition {} => Self::Transition {},
+            Action::SealTransition { transition_b64 } => Self::SealTransition { transition_b64 },
             Action::Upload {
                 record,
                 sha256_hex,
@@ -44,6 +55,13 @@ impl From<Action> for crate::dpos_p5::Action {
             },
             Action::Install { sha256_hex } => Self::Install { sha256_hex },
             Action::Release { sha256_hex } => Self::Release { sha256_hex },
+            Action::LearnReservation {
+                payment_b64,
+                reservation_b64,
+            } => Self::LearnReservation {
+                payment_b64,
+                reservation_b64,
+            },
         }
     }
 }
@@ -73,5 +91,57 @@ mod tests {
             serde_json::from_str::<crate::Request>(&serde_json::to_string(&request).unwrap())
                 .is_ok()
         );
+    }
+    #[test]
+    fn s06_fixed_transition_control_is_closed_and_conversion_preserves_bytes() {
+        for raw in [
+            r#"{"operation":"nam_s10_control","action":{"kind":"transition"}}"#,
+            r#"{"operation":"nam_s10_control","action":{"kind":"seal_transition","transition_b64":"AA=="}}"#,
+        ] {
+            let request: crate::Request = serde_json::from_str(raw).unwrap();
+            assert_eq!(request.operation_name(), "nam_s10_control");
+            assert!(
+                serde_json::from_str::<crate::Request>(&serde_json::to_string(&request).unwrap())
+                    .is_ok()
+            );
+        }
+        for raw in [
+            r#"{"kind":"transition","target_height":5}"#,
+            r#"{"kind":"seal_transition"}"#,
+            r#"{"kind":"seal_transition","transition_b64":"AA==","reference":"caller-root"}"#,
+            r#"{"kind":"seal_transition","transition_b64":"AA==","transition_b64":"AQ=="}"#,
+        ] {
+            assert!(serde_json::from_str::<super::Action>(raw).is_err());
+        }
+        let action: crate::dpos_p5::Action = super::Action::SealTransition {
+            transition_b64: "AA==".into(),
+        }
+        .into();
+        assert!(
+            matches!(action, crate::dpos_p5::Action::SealTransition { transition_b64 } if transition_b64 == "AA==")
+        );
+        assert!(matches!(
+            crate::dpos_p5::Action::from(super::Action::Transition {}),
+            crate::dpos_p5::Action::Transition {}
+        ));
+    }
+
+    #[test]
+    fn learned_reservation_control_has_only_exact_public_evidence_fields() {
+        let valid = r#"{"operation":"nam_s10_control","action":{"kind":"learn_reservation","payment_b64":"AA==","reservation_b64":"AA=="}}"#;
+        assert!(serde_json::from_str::<crate::Request>(valid).is_ok());
+        for invalid in [
+            valid.replace(
+                "\"reservation_b64\":\"AA==\"",
+                "\"reservation_b64\":\"AA==\",\"ready\":true",
+            ),
+            valid.replace(",\"reservation_b64\":\"AA==\"", ""),
+            valid.replace(
+                "\"payment_b64\":\"AA==\"",
+                "\"payment_b64\":\"AA==\",\"payment_b64\":\"AA==\"",
+            ),
+        ] {
+            assert!(serde_json::from_str::<crate::Request>(&invalid).is_err());
+        }
     }
 }

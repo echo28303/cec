@@ -7,6 +7,7 @@ mod proof;
 #[cfg(test)]
 mod tests;
 mod units;
+pub(crate) use claim::ENTRY_OWNER_TAG;
 pub use claim::{
     Action, Claim, Class, CommissionSelection, EXIT_SECONDS, Evidence, Exposure, MAX_CLAIM_BYTES,
     MAX_CLAIMS, MAX_HISTORIES, MAX_METADATA_BYTES, MAX_STATEMENT_BYTES, Metadata, ReserveSelection,

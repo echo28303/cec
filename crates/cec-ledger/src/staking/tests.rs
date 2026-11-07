@@ -1835,10 +1835,10 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
     {
         assert_eq!(s.diagnostics_for(id).unwrap().funded_rewards, 0);
     }
-    let lifetime_bound = codec::capacity_bytes(32, 32, 32).unwrap();
+    let lifetime_bound = codec::capacity_bytes(32, 32, 32, EPOCH).unwrap();
     assert_eq!(lifetime_bound, 16_615_704);
     assert!(lifetime_bound <= MAX_STATE_BYTES);
-    assert!(codec::capacity_bytes(0, 0, 0).is_err());
+    assert!(codec::capacity_bytes(0, 0, 0, EPOCH).is_err());
     let id = s.pool_ids()[1];
     for field in [0, 1] {
         let mut bad = s.clone();
@@ -2255,8 +2255,24 @@ fn s06_p1_genuine_partial_request_reserves_completion_and_refuses_overflow() {
 
 #[test]
 fn s06_p5_exact_selfbond_minimum_and_genuine_shortfall_reducer() {
+    genuine_shortfall_reducer(false);
+}
+
+#[test]
+fn s06_fast_epoch_genuine_shortfall_h5_h6_e7() {
+    genuine_shortfall_reducer(true);
+}
+
+fn genuine_shortfall_reducer(fast: bool) {
     let f = build_fixture_count(100_000, true, 4);
-    let mut s = f.state.clone();
+    let mut config = f.state.config;
+    if fast {
+        config.local_profile = cec_core::pndr_s28_capacity::DposS06Local::identity();
+    }
+    let mut s = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    let snapshot = config.epoch_blocks();
+    assert_eq!(snapshot, if fast { 5 } else { 240 });
+    let effective = snapshot + 2;
     // The original first pool has 3 operator atoms, one foreign delegation atom,
     // and zero commission. Select from authenticated rights, not sorted IDs.
     let right = s
@@ -2356,11 +2372,11 @@ fn s06_p5_exact_selfbond_minimum_and_genuine_shortfall_reducer() {
     let pending = s.diagnostics_for(pool).unwrap();
     assert_eq!(pending.operator_units, account.operator);
     assert_eq!(pending.delegator_units, account.delegation);
-    assert_eq!(pending.effective_operator_exited_units, Units::ZERO);
-    for h in 3..=240 {
+    assert_eq!(pending.effective_operator_exited_units, 0);
+    for h in 3..=snapshot {
         block(&mut s, h, 0);
     }
-    let emitted = s.authority_at(242).unwrap();
+    let emitted = s.authority_at(effective).unwrap();
     assert_eq!(s.current().len(), 4);
     assert_eq!(emitted.len(), 3);
     assert!(!emitted.iter().any(|p| p.pool == pool));
@@ -2369,13 +2385,30 @@ fn s06_p5_exact_selfbond_minimum_and_genuine_shortfall_reducer() {
     assert_eq!(s.pools[&pool].held, Units::ZERO);
     // H+1 still rewards the old book even when that makes a later ordinary
     // eligibility calculation different. The emitted removal is immutable.
-    block(&mut s, 241, 4_000_000);
+    block(&mut s, snapshot + 1, 4_000_000);
     assert!(s.pools[&pool].funded_rewards > 0);
-    assert_eq!(s.authority_at(242).unwrap(), emitted);
+    assert!(
+        s.funding_record(snapshot + 1)
+            .unwrap()
+            .allocations
+            .contains_key(&pool)
+    );
+    assert_eq!(s.authority_at(effective).unwrap(), emitted);
     let before_e = s.pools[&pool].clone();
     let (expected_pool, expected_held) = before_e.pool.exit(shortfall).unwrap();
-    block(&mut s, 242, 0);
+    block(&mut s, effective, 0);
     assert_eq!(s.current(), emitted);
+    assert!(
+        !s.funding_record(effective)
+            .unwrap()
+            .allocations
+            .contains_key(&pool)
+    );
+    assert_eq!(s.result(request_id).unwrap().effective_height, effective);
+    assert_eq!(
+        s.result(request_id).unwrap().metadata.maturity_seconds,
+        u128::from(effective + config.unbonding_seconds)
+    );
     assert_eq!(s.pools[&pool].pool, expected_pool);
     assert_eq!(s.pools[&pool].held, expected_held);
     assert_eq!(s.pools[&pool].delegation, account.delegation);
@@ -2387,7 +2420,7 @@ fn s06_p5_exact_selfbond_minimum_and_genuine_shortfall_reducer() {
         s.diagnostics_for(pool)
             .unwrap()
             .effective_operator_exited_units,
-        shortfall
+        u128::from(shortfall.get())
     );
     assert_eq!(
         s.result(request_id).unwrap().quote_backing,
@@ -2635,4 +2668,84 @@ mod p8_tests;
 
 pub(super) fn redelegation_fixture() -> State {
     reserve_tests::reserve_fixture().0
+}
+
+#[path = "entry_tests.rs"]
+mod entry_tests;
+
+#[test]
+fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
+    let f = build_fixture_count(100_000, true, 4);
+    let mut config = f.state.config;
+    assert_eq!(config.epoch_blocks(), 240);
+    for profile in [
+        cec_core::pndr_s28_capacity::DposI5Local::identity(),
+        cec_core::pndr_s28_capacity::DposP11Local::identity(),
+        cec_core::pndr_s28_capacity::NamS10Local::identity(),
+        cec_core::pndr_s28_capacity::NamS12Local::identity(),
+    ] {
+        config.local_profile = profile;
+        assert_eq!(config.epoch_blocks(), 240);
+    }
+    config.local_profile = cec_core::pndr_s28_capacity::DposS06Local::identity();
+    assert_eq!(config.epoch_blocks(), 5);
+    let mut state = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    assert_eq!(state.maximum_encoded_bytes().unwrap(), 6_295_008);
+    assert_eq!(codec::capacity_bytes(4, 5, 4, EPOCH).unwrap(), 6_054_408);
+    assert!(codec::capacity_bytes(4, 5, 4, 0).is_err());
+    assert!(state.is_snapshot(5));
+    assert!(!state.is_snapshot(6));
+    assert_eq!((1..=4096).filter(|h| state.is_snapshot(*h)).count(), 819);
+    let units = Units::new(1).unwrap();
+    // Full, retained and all-retained targets reserve the actual E5 cadence.
+    for (last, retained, withdrawn) in [
+        (4090, Units::ZERO, units),
+        (4085, units, units),
+        (4088, units, Units::ZERO),
+    ] {
+        assert!(
+            state
+                .check_target_horizon_at(last, retained, withdrawn)
+                .is_ok()
+        );
+        assert!(
+            state
+                .check_target_horizon_at(last + 1, retained, withdrawn)
+                .is_err()
+        );
+    }
+    // Each latent active exit needs one epoch and three remaining steps.
+    state.completion_active = 1;
+    let fast_reserve = state.completion_block_reserve().unwrap();
+    let mut default = state.clone();
+    default.config.local_profile = funded_entry_core_profile();
+    assert_eq!(default.config.epoch_blocks(), 240);
+    assert_eq!(
+        default.completion_block_reserve().unwrap() - fast_reserve,
+        235
+    );
+    state.completion_active = 0;
+    // Genuine finalized zero-reward records exercise all lifetime history slots.
+    for height in 1..=4096 {
+        block(&mut state, height, 0);
+    }
+    assert!(state.blocks.contains_key(&4095));
+    assert!(state.blocks.contains_key(&4096));
+    assert!(!state.blocks.contains_key(&4097));
+    assert_eq!(state.history.len(), 819);
+    assert_eq!(state.schedules.len(), 1);
+    assert!(state.schedules.contains_key(&4097));
+    assert!(state.authority_at(4097).is_ok());
+    assert!(state.historical(4097).is_err());
+    let bytes = state.encode().unwrap();
+    assert!(bytes.len() <= state.maximum_encoded_bytes().unwrap());
+    let mut reopened = State::decode(&state.genesis, &f.trust, config, &bytes).unwrap();
+    assert_eq!(reopened.encode().unwrap(), bytes);
+    assert!(
+        reopened
+            .begin_finalized(4097, 4097, 0, [1; 32], [99; 32], &[])
+            .is_err()
+    );
+    assert_eq!(reopened.encode().unwrap(), bytes);
+    assert!(State::decode(&state.genesis, &f.trust, f.state.config, &bytes).is_err());
 }

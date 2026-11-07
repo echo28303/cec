@@ -2,6 +2,7 @@
 //! The common ledger owns activation, issuance, fee debit and native note append.
 mod accountant;
 mod codec;
+mod entry;
 mod horizon;
 mod redelegation;
 mod registry;
@@ -21,6 +22,7 @@ use cec_nam::{
     note::FieldBytes,
 };
 pub use codec::MAX_STATE_BYTES;
+pub use entry::{EntryQuote, EntryRecord, EntryResult, funded_entry_core_profile};
 pub use redelegation::{MoveQuote, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
@@ -52,6 +54,19 @@ pub struct Config {
     pub local_profile: Id,
 }
 impl Config {
+    /// Epoch cadence is authenticated by the selected local profile identity.
+    /// Other profiles retain their established 240-block schedule.
+    pub fn epoch_blocks(self) -> u64 {
+        if self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity() {
+            cec_core::pndr_s28_capacity::DposS06Local::EPOCH_BLOCKS
+        } else {
+            EPOCH
+        }
+    }
+    pub fn funded_entry(self) -> bool {
+        self.local_profile == funded_entry_core_profile()
+            || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
+    }
     pub fn financial_handover(self) -> bool {
         self.local_profile == financial_handover_core_profile()
             || self.reserve_capture()
@@ -59,11 +74,13 @@ impl Config {
     }
     pub fn reserve_capture(self) -> bool {
         self.local_profile == reserve_core_profile()
+            || self.funded_entry()
             || self.native_reserve_capture()
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
     }
     pub fn native_financial(self) -> bool {
-        self.local_profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
+        self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
@@ -80,13 +97,14 @@ impl Config {
     }
     /// Source-bound component action set; native descriptors keep their old permissions.
     pub fn reserve_withdrawal(self) -> bool {
-        self.local_profile == reserve_core_profile()
+        self.local_profile == reserve_core_profile() || self.funded_entry()
     }
     pub fn target_withdrawal(self) -> bool {
-        self.operator_share_exits() && !self.native_financial()
+        self.operator_share_exits() && (!self.native_financial() || self.funded_entry())
     }
     pub fn operator_share_exits(self) -> bool {
-        self.local_profile == commission_core_profile()
+        self.funded_entry()
+            || self.local_profile == commission_core_profile()
             || self.local_profile == financial_handover_core_profile()
             || self.local_profile == reserve_core_profile()
     }
@@ -107,6 +125,13 @@ impl Config {
                 && self.local_profile != commission_core_profile()
                 && !self.financial_handover()
                 && self.local_profile != cec_core::pndr_s28_capacity::DposP3Local::identity())
+            || (self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
+                && cec_core::pndr_s28_capacity::S06TimingProfile::from_seconds(
+                    self.trust_seconds,
+                    self.evidence_seconds,
+                    self.unbonding_seconds,
+                )
+                .is_none())
             || self.trust_seconds == 0
             || u128::from(self.trust_seconds) * 6 != u128::from(self.evidence_seconds) * 5
             || u128::from(self.trust_seconds) * 7 != u128::from(self.unbonding_seconds) * 5
@@ -133,6 +158,7 @@ pub struct State {
     completion_active: u32,
     completion_unrequested: u32,
     requests: BTreeMap<Id, scheduler::Request>,
+    entries: BTreeMap<Id, entry::EntryRecord>,
     height: u64,
     seconds: u64,
     nanos: u32,
@@ -145,6 +171,7 @@ pub struct State {
     // Proposal-only source fold; never encoded or interpreted as finalized results.
     transient_reserve_captures: BTreeMap<Id, (Id, u64, Units)>,
     transient_move_flows: BTreeMap<Id, (Id, Id, Units)>,
+    transient_entry_units: BTreeMap<Id, (Id, Role, Units)>,
 }
 
 /// Pool-local assets and rights. Sources, claim conflicts and activation are global.
@@ -160,7 +187,10 @@ struct PoolAccount {
     commission: rewards::Commission,
     held: Units,
     paid_native: u128,
+    paid_by_height: BTreeMap<u64, u128>,
     funded_rewards: u128,
+    funded_deposits: u128,
+    unbonded: Units,
     completion_carries: [u32; 2],
 }
 impl PoolAccount {
@@ -186,9 +216,13 @@ pub struct Diagnostics {
     pub held_reserve: Units,
     pub paid_native: u128,
     pub funded_rewards: u128,
+    pub funded_deposits: u128,
+    pub unbonded: Units,
+    pub pending_principal: Units,
+    pub effective_deposits: u128,
     pub operator_units: Units,
     /// Historical share-unit flow, derived from immutable effective exit results.
-    pub effective_operator_exited_units: Units,
+    pub effective_operator_exited_units: u128,
     pub delegator_units: Units,
     pub transfer_in: u128,
     pub transfer_out: u128,
@@ -261,6 +295,7 @@ impl State {
             } else {
                 pools.len().min(32)
             },
+            config.epoch_blocks(),
         )?;
         let mut accounts = BTreeMap::new();
         for p in pools {
@@ -298,7 +333,10 @@ impl State {
                     commission: rewards::Commission::default(),
                     held: Units::ZERO,
                     paid_native: 0,
+                    paid_by_height: BTreeMap::new(),
                     funded_rewards: 0,
+                    funded_deposits: 0,
+                    unbonded: Units::ZERO,
                     completion_carries: [0; 2],
                 },
             );
@@ -335,6 +373,7 @@ impl State {
             completion_active: 0,
             completion_unrequested: 0,
             requests: BTreeMap::new(),
+            entries: BTreeMap::new(),
             height: config.initial_height - 1,
             seconds: 0,
             nanos: 0,
@@ -346,6 +385,7 @@ impl State {
             in_progress: None,
             transient_reserve_captures: BTreeMap::new(),
             transient_move_flows: BTreeMap::new(),
+            transient_entry_units: BTreeMap::new(),
         };
         state.validate()?;
         Ok(state)
@@ -375,6 +415,7 @@ impl State {
             .pools
             .len()
             .checked_add(self.requests.len())
+            .and_then(|n| n.checked_add(self.entries.len()))
             .and_then(|n| n.checked_add(self.commitments.len()))
             .and_then(|n| n.checked_add(self.spent.len()))
             .and_then(|n| n.checked_add(self.consumed.len()))
@@ -382,9 +423,18 @@ impl State {
             .and_then(|n| n.checked_add(self.schedules.len()))
             .and_then(|n| n.checked_add(self.history.len()))
             .and_then(|n| n.checked_add(self.evidence.len()))
+            .and_then(|n| {
+                n.checked_add(
+                    self.pools
+                        .values()
+                        .map(|p| p.paid_by_height.len())
+                        .sum::<usize>(),
+                )
+            })
             .ok_or(Reject::Bounds)?;
         let pools = u64::try_from(self.pools.len()).map_err(|_| Reject::Bounds)?;
-        let requests = u64::try_from(self.requests.len()).map_err(|_| Reject::Bounds)?;
+        let requests =
+            u64::try_from(self.requests.len() + self.entries.len()).map_err(|_| Reject::Bounds)?;
         let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
         Ok(cec_nam::fees::ResourceUsage {
             // Fixed checkpoint framing is added by the common caller. These
@@ -415,7 +465,7 @@ impl State {
             && !r.finished()
             && !(self.in_progress.is_some() && r.effective_height.is_some_and(|h| h <= self.height))
     }
-    fn effective_operator_exits(&self, id: Id) -> Result<Units> {
+    fn effective_operator_exits(&self, id: Id) -> Result<u128> {
         self.requests
             .values()
             .filter(|r| {
@@ -424,7 +474,10 @@ impl State {
                     && r.pending.role == Role::SelfBond
                     && !self.economically_pending(r)
             })
-            .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.pending.units))
+            .try_fold(0u128, |sum, r| {
+                sum.checked_add(u128::from(r.pending.units.get()))
+                    .ok_or(Reject::Bounds)
+            })
     }
     fn account(&self, id: Id) -> Result<&PoolAccount> {
         self.pools.get(&id).ok_or(Reject::Authorization)
@@ -498,6 +551,26 @@ impl State {
             held_reserve: p.held,
             paid_native: p.paid_native,
             funded_rewards: p.funded_rewards,
+            funded_deposits: p.funded_deposits,
+            unbonded: p.unbonded,
+            pending_principal: self
+                .entries
+                .values()
+                .filter(|r| r.pending.pool == id && r.result.is_none())
+                .try_fold(Units::ZERO, |s, r| s.checked_add(r.pending.units))?,
+            effective_deposits: self
+                .entries
+                .values()
+                .filter(|r| r.pending.pool == id)
+                .try_fold(0u128, |sum, r| {
+                    sum.checked_add(
+                        r.result
+                            .as_ref()
+                            .and_then(|r| r.quote.as_ref())
+                            .map_or(0, |q| u128::from(q.cost.get())),
+                    )
+                    .ok_or(Reject::Bounds)
+                })?,
             operator_units: p.operator,
             effective_operator_exited_units: self.effective_operator_exits(id)?,
             delegator_units: p.delegation,
@@ -529,6 +602,19 @@ impl State {
                 .expect("conserved assets");
             d.paid_native += p.paid_native;
             d.funded_rewards += p.funded_rewards;
+            d.funded_deposits += p.funded_deposits;
+            d.unbonded = d
+                .unbonded
+                .checked_add(p.unbonded)
+                .expect("conserved unbonded");
+            d.pending_principal = d
+                .pending_principal
+                .checked_add(p.pending_principal)
+                .expect("conserved pending");
+            d.effective_deposits = d
+                .effective_deposits
+                .checked_add(p.effective_deposits)
+                .expect("conserved entry");
             d.operator_units = d
                 .operator_units
                 .checked_add(p.operator_units)
@@ -571,8 +657,12 @@ impl State {
     fn validate_fixed_members(&self, powers: &[Power]) -> Result<()> {
         registry::validate(powers)?;
         let pools = self.genesis.partition().pools();
-        if powers.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
-            || (if self.config.reserve_withdrawal() {
+        if (!self.config.funded_entry()
+            && powers.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS)
+            || (self.config.funded_entry() && !(3..=4).contains(&powers.len()))
+            || (if self.config.funded_entry() {
+                pools.iter().filter(|p| p.selected).count() != 4
+            } else if self.config.reserve_withdrawal() {
                 pools.iter().filter(|p| p.selected).count() != powers.len()
             } else {
                 pools.len() != powers.len()
@@ -606,7 +696,7 @@ impl State {
         }
         if self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()
             > MAX_CLAIMS
-            || self.requests.len() > MAX_CLAIMS
+            || self.requests.len() + self.entries.len() > MAX_CLAIMS
             || self.blocks.len() > MAX_BLOCKS
             || self.evidence.len() > MAX_CLAIMS
         {
@@ -617,6 +707,7 @@ impl State {
                 || !self.spent.is_empty()
                 || !self.consumed.is_empty()
                 || !self.requests.is_empty()
+                || !self.entries.is_empty()
                 || !self.evidence.is_empty()
                 || self.blocks.values().any(|b| b.fee_atoms != 0)
                 || self
@@ -646,24 +737,48 @@ impl State {
                 self.validate_fixed_members(&scheduled.powers)?;
             }
         }
+        if self.config.funded_entry() {
+            let mut subset = None;
+            for powers in self
+                .history
+                .values()
+                .chain(self.schedules.values().map(|s| &s.powers))
+            {
+                let keys = powers
+                    .iter()
+                    .map(|p| (p.pool, p.consensus))
+                    .collect::<Vec<_>>();
+                if let Some(expected) = &subset {
+                    if &keys != expected {
+                        return Err(Reject::Authorization);
+                    }
+                } else if powers.len() == 3 {
+                    subset = Some(keys);
+                }
+            }
+        }
         let mut total = 0u128;
         for (id, p) in &self.pools {
             Pool::new(p.pool.backing, p.pool.supply)?;
             let assets = u128::from(p.pool.backing.get())
                 .checked_add(u128::from(p.commission.reserve.get()))
                 .and_then(|v| v.checked_add(u128::from(p.held.get())))
+                .and_then(|v| v.checked_add(u128::from(p.unbonded.get())))
                 .and_then(|v| v.checked_add(p.paid_native))
                 .ok_or(Reject::Bounds)?;
             let (transfer_in, transfer_out) = self.transfer_flows(*id)?;
             let funded = u128::from(p.initial_assets.get())
                 .checked_add(p.funded_rewards)
+                .and_then(|v| v.checked_add(p.funded_deposits))
                 .and_then(|v| v.checked_add(transfer_in))
                 .and_then(|v| v.checked_sub(transfer_out))
                 .ok_or(Reject::Bounds)?;
             if p.operator.checked_add(p.delegation)? != p.pool.supply || assets != funded {
                 return Err(Reject::State);
             }
-            total = total.checked_add(assets).ok_or(Reject::Bounds)?;
+            total = total
+                .checked_add(assets.checked_sub(p.paid_native).ok_or(Reject::Bounds)?)
+                .ok_or(Reject::Bounds)?;
             self.validate_commission(*id)?;
             self.validate_reserve(*id)?;
             for role in [Role::SelfBond, Role::Delegation] {
@@ -688,10 +803,14 @@ impl State {
                 .find(|g| g.registration.pool == *id)
                 .ok_or(Reject::State)?
                 .self_bond;
-            if Units::from_atoms(u64::try_from(initial_operator).map_err(|_| Reject::Bounds)?)?
-                .checked_add(p.commission.minted)?
-                .checked_sub(self.effective_operator_exits(*id)?)?
-                != p.operator
+            let entered = self.effective_entry_units(*id, Role::SelfBond)?;
+            let exited = self.effective_operator_exits(*id)?;
+            if initial_operator
+                .checked_mul(u128::from(cec_nam::dpos::Q))
+                .and_then(|n| n.checked_add(u128::from(p.commission.minted.get())))
+                .and_then(|n| n.checked_add(entered))
+                .and_then(|n| n.checked_sub(exited))
+                != Some(u128::from(p.operator.get()))
             {
                 return Err(Reject::State);
             }

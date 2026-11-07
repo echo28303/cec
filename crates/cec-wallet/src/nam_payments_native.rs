@@ -157,6 +157,8 @@ fn supply_root(root: &Path) -> bool {
         .into_iter()
         .any(|selected| root == Path::new(selected))
 }
+#[path = "dpos_s06_native.rs"]
+mod dpos_s06;
 #[path = "nam_fees_native.rs"]
 mod fees;
 #[path = "nam_recovery_native.rs"]
@@ -179,6 +181,8 @@ fn selected_root() -> Check<PathBuf> {
             FEE_PREFLIGHT_ROOT,
             cec_core::pndr_nam_s12_binding::RUN_ROOT,
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+            cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
         ]
         .into_iter()
         .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
@@ -477,6 +481,24 @@ pub(super) struct Run {
     engine: PathBuf,
 }
 impl Run {
+    pub(super) fn s06_journey(&self) -> bool {
+        cec_core::pndr_dpos_s06_binding::is_fixture_root(&self.root)
+    }
+    fn monetary_journey(&self) -> bool {
+        self.fee_journey() || self.s06_journey()
+    }
+    fn public_contacts_selected(&self) -> bool {
+        self.restored_bob_selected()
+            || self.s06_journey() && self.root.join("operator-offline.json").exists()
+    }
+    fn restored_bob_selected(&self) -> bool {
+        self.recovery_journey()
+            && if self.s06_journey() {
+                self.root.join("original-owner-offline.json").exists()
+            } else {
+                self.root.join("saved-recovery/bob-original-kit").exists()
+            }
+    }
     pub(super) fn s12_journey(&self) -> bool {
         cec_core::pndr_nam_s12_binding::is_fixture_root(&self.root)
     }
@@ -521,7 +543,9 @@ impl Run {
             "CURRENT_PROFILE",
         )?;
         let engine = native.join("engine-genesis.json");
-        let load = if cec_core::pndr_nam_s12_binding::is_fixture_root(&root) {
+        let load = if cec_core::pndr_dpos_s06_binding::is_fixture_root(&root) {
+            ApplicationGenesis::load_dpos_s06_local
+        } else if cec_core::pndr_nam_s12_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_nam_s12_local
         } else if cec_core::pndr_nam_s10_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_nam_s10_local
@@ -570,10 +594,7 @@ impl Run {
         )
     }
     fn owner(&self, n: usize) -> PathBuf {
-        if self.recovery_journey()
-            && n == 1
-            && self.root.join("saved-recovery/bob-original-kit").exists()
-        {
+        if self.restored_bob_selected() && n == 1 {
             self.root.join("restored/bob")
         } else {
             self.root.join("w").join(NAMES[n])
@@ -673,9 +694,7 @@ impl Run {
         )
     }
     fn card(&self, n: usize, change: bool) -> Check<(String, Vec<u8>)> {
-        let root = if self.recovery_journey()
-            && self.root.join("saved-recovery/bob-original-kit").exists()
-        {
+        let root = if self.public_contacts_selected() {
             self.root.join("public-contacts").join(NAMES[n])
         } else {
             self.owner(n)
@@ -699,9 +718,7 @@ impl Run {
             if recipient == n {
                 continue;
             }
-            let key_root = if self.recovery_journey()
-                && self.root.join("saved-recovery/bob-original-kit").exists()
-            {
+            let key_root = if self.public_contacts_selected() {
                 self.root.join("public-contacts").join(NAMES[recipient])
             } else {
                 self.owner(recipient)
@@ -715,7 +732,7 @@ impl Run {
         } else {
             "own-receive-original"
         });
-        let mut settings = json!({"archive_codec":if self.fee_journey(){"dpos_i5_local_v1"}else{"s28_local_v1"},"current_local_plan":pin(&self.root.join("provider-setup-plan"))?,
+        let mut settings = json!({"archive_codec":if self.monetary_journey(){"dpos_i5_local_v1"}else{"s28_local_v1"},"current_local_plan":pin(&self.root.join("provider-setup-plan"))?,
             "endpoint_root":endpoint,"enrollment":pin(&endpoint.join("enrollment"))?,"receive_enrollment":pin(&endpoint.join("own-receive-enrollment"))?,"writer_context":pin(&endpoint.join("writer-context"))?,
             "original":pin(&owner.join("original"))?,"recovery_backend":pin(&owner.join("recovery-backend"))?,"clock":self.root.join("clock"),
             "recipients":recipients,
@@ -740,7 +757,7 @@ impl Run {
     }
     fn protect(&self) -> Check {
         need(
-            self.recovery_journey() || self.fee_journey(),
+            self.recovery_journey() || self.monetary_journey(),
             "RETAINED_S07_S08_NEW_KIT_EXPORT_UNSUPPORTED",
         )?;
         let helper = self.input_helper();
@@ -770,12 +787,12 @@ impl Run {
                     "API_ADDRESS",
                 )?,
             };
-            let history_trust = if self.fee_journey() {
+            let history_trust = if self.monetary_journey() {
                 self.owner(n).join("history-trust")
             } else {
                 self.recovery_history_source_path(n)?
             };
-            if self.fee_journey() && !self.s12_journey() {
+            if self.monetary_journey() && !self.healthy_original_pair_journey() {
                 let trust = self.genesis.initialization_trust();
                 save(
                     &history_trust,
@@ -867,17 +884,14 @@ impl Run {
         }
     }
     pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
-        if self.recovery_journey()
-            && n == 1
-            && self.root.join("saved-recovery/bob-original-kit").exists()
-        {
+        if self.restored_bob_selected() && n == 1 {
             return self.recovery_config(target, change);
         }
         let owner = self.owner(n);
         let c = self.genesis.ledger().context();
         let proof_timeout_seconds = if self.root == Path::new(FRESH_SUPPLY_ROOT)
             || self.recovery_journey()
-            || self.fee_journey()
+            || self.monetary_journey()
         {
             need(
                 self.input["proof_timeout_seconds"].as_u64() == Some(1800)
@@ -893,8 +907,8 @@ impl Run {
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
-            "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][n]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"startup_timeout_seconds":if self.fee_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
+            "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][if self.s06_journey() {1} else {n}]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
+            "requests":null,"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
         )
     }
     pub(super) fn services(&self, config: &Value) -> Check<PndrOwnerServices> {
@@ -976,7 +990,7 @@ impl Run {
         self.published_until(
             n,
             config,
-            if self.fee_journey() {
+            if self.monetary_journey() {
                 Some(fees::phase_deadline()?)
             } else {
                 None
@@ -986,10 +1000,7 @@ impl Run {
     fn published_until(&self, n: usize, config: &Value, parent: Option<Instant>) -> Check<Owner> {
         let services = self.services(config)?;
         let root = self.owner(n);
-        let keyring = if self.recovery_journey()
-            && n == 1
-            && self.root.join("saved-recovery/bob-original-kit").exists()
-        {
+        let keyring = if self.restored_bob_selected() && n == 1 {
             root.join("restored/keyring")
         } else {
             root.join("keyring")
@@ -997,10 +1008,7 @@ impl Run {
         let identity: Id = read(&keyring.join("llwr-wallet-id"), 32)?
             .try_into()
             .map_err(|_| "WALLET_IDENTITY")?;
-        let indexed = if self.recovery_journey()
-            && n == 1
-            && self.root.join("saved-recovery/bob-original-kit").exists()
-        {
+        let indexed = if self.restored_bob_selected() && n == 1 {
             root.join("restored/data")
         } else {
             root.join("wallet/indexed-objects-v2")
@@ -1024,7 +1032,7 @@ impl Run {
             target,
             change,
             label,
-            if self.fee_journey() {
+            if self.monetary_journey() {
                 Some(fees::phase_deadline()?)
             } else {
                 None
@@ -1111,10 +1119,7 @@ impl Run {
             .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=START class={error}")),
             "ACTOR_START",
         )?;
-        let clients = if self.recovery_journey()
-            && n == 1
-            && self.root.join("saved-recovery/bob-original-kit").exists()
-        {
+        let clients = if self.restored_bob_selected() && n == 1 {
             self.owner(n).join("owner/client")
         } else {
             self.owner(n).join("client")
@@ -2009,6 +2014,10 @@ impl Run {
         actor_label: &str,
         snapshot_label: &str,
     ) -> Check {
+        self.observe_actor(n, target, actor_label)?;
+        self.snapshot(n, target, snapshot_label)
+    }
+    fn observe_actor(&self, n: usize, target: u64, actor_label: &str) -> Check {
         // Current S08/S09 history reconciliation can finish multiple durable
         // publications before import. Reuse the prospectively selected phase
         // allowance; the supervisor still enforces its earlier outer deadline.
@@ -2023,7 +2032,7 @@ impl Run {
             };
         // Startup, history reconciliation, import and duplicate discovery all
         // consume this one original observation window without renewing it.
-        let end = if self.fee_journey() {
+        let end = if self.monetary_journey() {
             fees::phase_deadline()?
         } else {
             Instant::now() + Duration::from_secs(observation_seconds)
@@ -2088,11 +2097,13 @@ impl Run {
                 }
                 Ok(())
             },
-        )?;
-        self.snapshot(n, target, snapshot_label)
+        )
     }
     fn snapshot(&self, n: usize, target: u64, label: &str) -> Check {
         let mut owner = self.published(n, &self.config(n, target, false)?)?;
+        self.snapshot_with_owner(n, target, label, &mut owner)
+    }
+    fn snapshot_with_owner(&self, n: usize, target: u64, label: &str, owner: &mut Owner) -> Check {
         need(
             owner.view.height() == target,
             "CURRENT_AUTHENTICATED_HEIGHT",
@@ -2117,7 +2128,7 @@ impl Run {
             None
         };
         let registry = ck(owner.view.nam_registry(), "AUTHENTICATED_CURRENT_REGISTRY")?;
-        if !self.supply_journey() && !self.fee_journey() {
+        if !self.supply_journey() && !self.monetary_journey() {
             need(
                 &registry == self.genesis.ledger().registry(),
                 "AUTHENTICATED_REGISTRY_UNCHANGED",
@@ -2759,7 +2770,7 @@ impl Run {
     }
     fn supply_accounting(&self, target: u64) -> Check {
         need(
-            self.supply_journey() || self.fee_journey(),
+            self.supply_journey() || self.monetary_journey(),
             "SUPPLY_FIXTURE_REQUIRED",
         )?;
         let mut snapshots = Vec::new();
@@ -3071,7 +3082,7 @@ impl Run {
             return self.s12_provision();
         }
         need(
-            self.supply_journey() || self.fee_journey(),
+            self.supply_journey() || self.monetary_journey(),
             "SUPPLY_FIXTURE_REQUIRED",
         )?;
         let keys = self.supply_keys()?;
@@ -4837,7 +4848,9 @@ fn native_ready_fd_cloexec(fd: i32) -> Check {
 }
 
 fn native_ready_bwrap_root(root: &Path) -> bool {
-    root == Path::new(RECOVERY_ROOT) || cec_core::pndr_nam_s12_binding::is_fixture_root(root)
+    root == Path::new(RECOVERY_ROOT)
+        || cec_core::pndr_nam_s12_binding::is_fixture_root(root)
+        || cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
 }
 
 fn native_ready_maximum_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
@@ -4991,14 +5004,33 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         native_ready_owned_supervisor(peer.pid, peer.uid, &mut stream, deadline)?,
         "NATIVE_READY_OWNED_SUPERVISOR",
     )?;
-    let channel = Arc::new(Mutex::new((stream, false)));
+    // S06 repeats only after an explicit native NOT_READY response. Bind every
+    // scheduling message to this inherited channel and original parent; no
+    // reply can authorize another invocation or extend the deadline.
+    let s06 = std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
+        .is_some_and(|root| cec_core::pndr_dpos_s06_binding::is_fixture_root(Path::new(&root)));
+    let nonce = if s06 {
+        let value =
+            std::env::var("CEC_NAM_NATIVE_READY_NONCE").map_err(|_| "NATIVE_READY_NONCE")?;
+        need(
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "NATIVE_READY_NONCE",
+        )?;
+        Some(hash(&value)?)
+    } else {
+        None
+    };
+    let channel = Arc::new(Mutex::new((stream, 0u8)));
     let ready: NativeReadyHook = Arc::new(move || {
         let mut state = channel.lock().map_err(|_| cec_api::Code::Unavailable)?;
-        let (stream, used) = &mut *state;
-        if *used {
+        let (stream, sequence) = &mut *state;
+        if *sequence >= if s06 { 3 } else { 1 } {
             return Err(cec_api::Code::Unavailable);
         }
-        *used = true;
+        *sequence += 1;
         let left = deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
@@ -5006,8 +5038,13 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         stream
             .set_write_timeout(Some(left))
             .map_err(|_| cec_api::Code::Unavailable)?;
+        let mut request = vec![b'R'];
+        if let Some(nonce) = nonce {
+            request.extend_from_slice(&nonce);
+            request.push(*sequence);
+        }
         stream
-            .write_all(b"R")
+            .write_all(&request)
             .map_err(|_| cec_api::Code::Unavailable)?;
         let left = deadline
             .checked_duration_since(Instant::now())
@@ -5016,11 +5053,12 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         stream
             .set_read_timeout(Some(left))
             .map_err(|_| cec_api::Code::Unavailable)?;
-        let mut go = [0; 1];
+        let mut go = vec![0; request.len()];
         stream
             .read_exact(&mut go)
             .map_err(|_| cec_api::Code::Unavailable)?;
-        if go != *b"G" || Instant::now() >= deadline {
+        request[0] = b'G';
+        if go != request || Instant::now() >= deadline {
             return Err(cec_api::Code::Unavailable);
         }
         Ok(())
@@ -5248,6 +5286,16 @@ fn inherited_native_ready_socket_component() {
     let (_, ready) = channel
         .expect("valid inherited scheduling channel")
         .expect("parent scheduling channel required");
+    if expected == "go-three" {
+        for _ in 0..3 {
+            assert!(
+                ready().is_ok(),
+                "same original parent, nonce and next sequence"
+            );
+        }
+        assert!(ready().is_err(), "fourth scheduling attempt forbidden");
+        return;
+    }
     let succeeds = match expected.as_str() {
         "go" => true,
         "error" => false,

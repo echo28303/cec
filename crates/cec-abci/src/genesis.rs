@@ -90,6 +90,12 @@ pub struct ApplicationGenesis {
     native_executable: Option<Arc<NativeExecutable>>,
 }
 
+#[derive(Clone, Copy)]
+enum ObserverProfile {
+    Original,
+    S06,
+}
+
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
     let mut validators = BTreeMap::new();
     let mut total = 0i64;
@@ -329,6 +335,55 @@ impl ApplicationGenesis {
             cancel,
             deadline,
             5,
+        )
+    }
+    /// A separate, descriptor-bound local permit selects S06 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_s06_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_s06_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_s06_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            14,
         )
     }
     /// A separate, descriptor-bound local permit selects NAM-S12 native financial admission. An
@@ -687,7 +742,7 @@ impl ApplicationGenesis {
         deadline: Instant,
         profile: u8,
     ) -> Result<Self, BootstrapError> {
-        let mut genesis = Self::load_nam_with_cancel(
+        let mut genesis = Self::load_nam_with_observer(
             helper,
             engine_genesis,
             expected_engine_sha256,
@@ -696,12 +751,20 @@ impl ApplicationGenesis {
             trusted,
             cancel.clone(),
             deadline,
+            if profile == 14 {
+                ObserverProfile::S06
+            } else {
+                ObserverProfile::Original
+            },
         )?;
         check_control(&cancel, deadline)?;
         if genesis.ledger.staking().is_none() {
             return Err(BootstrapError::Contract);
         }
         match profile {
+            14 => genesis
+                .ledger
+                .authorize_dpos_s06_local(authorization, expected_engine_sha256)?,
             13 => genesis
                 .ledger
                 .authorize_nam_s12_local(authorization, expected_engine_sha256)?,
@@ -730,9 +793,12 @@ impl ApplicationGenesis {
         }
         // NativeExecutable has already pinned the actual open observer against
         // this immutable build lock; bind that same identity to the selected exact permit.
-        let observer_lock: serde_json::Value =
-            serde_json::from_slice(include_bytes!("../../../artifacts/abci-observer-lock.json"))
-                .map_err(|_| BootstrapError::Contract)?;
+        let observer_lock: serde_json::Value = serde_json::from_slice(if profile == 14 {
+            include_bytes!("../../../artifacts/abci-observer-s06-subset-lock.json").as_slice()
+        } else {
+            include_bytes!("../../../artifacts/abci-observer-lock.json").as_slice()
+        })
+        .map_err(|_| BootstrapError::Contract)?;
         let permit = genesis
             .ledger
             .descriptor()
@@ -813,6 +879,30 @@ impl ApplicationGenesis {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, BootstrapError> {
+        Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel,
+            deadline,
+            ObserverProfile::Original,
+        )
+    }
+
+    fn load_nam_with_observer(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        observer: ObserverProfile,
+    ) -> Result<Self, BootstrapError> {
         check_control(&cancel, deadline)?;
         if artifacts.identity() != trusted.genesis.proof {
             return Err(BootstrapError::Contract);
@@ -821,11 +911,14 @@ impl ApplicationGenesis {
         let crypto = Arc::new(NativeCrypto::new());
         check_control(&cancel, deadline)?;
         let hash = hex::encode(expected_engine_sha256);
-        let native_executable = Arc::new(NativeExecutable::pin_controlled(
-            helper,
-            cancel.clone(),
-            deadline,
-        )?);
+        let native_executable = Arc::new(match observer {
+            ObserverProfile::Original => {
+                NativeExecutable::pin_controlled(helper, cancel.clone(), deadline)?
+            }
+            ObserverProfile::S06 => {
+                NativeExecutable::pin_s06_controlled(helper, cancel.clone(), deadline)?
+            }
+        });
         let mut process = NativeProcess::spawn_pinned(
             &native_executable,
             &[
@@ -885,7 +978,8 @@ impl ApplicationGenesis {
         }
         if let Some(staking) = ledger.staking() {
             let profile = staking.config().local_profile;
-            let fixed_four = profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
+            let fixed_four = profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
+                || profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
                 || profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
@@ -1009,6 +1103,11 @@ impl ApplicationGenesis {
     }
     pub(crate) fn native_executable(&self) -> Option<Arc<NativeExecutable>> {
         self.native_executable.clone()
+    }
+    pub(crate) fn s06_subset_native(&self) -> bool {
+        self.native_executable
+            .as_ref()
+            .is_some_and(|e| e.s06_subset())
     }
     pub fn engine_sha256(&self) -> Id {
         self.engine_sha256

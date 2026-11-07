@@ -222,7 +222,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         .filter(|run| l::is_current_same_pair_recovery_root(run));
     l::need(
         root == if let Some(recovery_root) = recovery_root {
-            recovery_root.join(if l::is_nam_s12_root(&recovery_root) {
+            recovery_root.join(if l::is_bob_same_pair_recovery_root(&recovery_root) {
                 "q"
             } else {
                 "p"

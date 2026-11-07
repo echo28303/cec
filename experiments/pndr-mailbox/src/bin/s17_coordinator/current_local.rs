@@ -38,7 +38,7 @@ impl ExactCompletionPlan {
         let not_after = u64::from_be_bytes(r.array()?);
         r.end()?;
         l::need(
-            l::is_current_nam_root(&root)
+            (l::is_current_nam_root(&root) || l::is_dpos_s06_root(&root))
                 && clock.as_os_str() == root.join("clock").as_os_str()
                 && ["p", "q", "r"].into_iter().any(|owner| {
                     ["sa", "sb", "ra", "rb"]
@@ -573,7 +573,7 @@ fn i5_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
 }
 
 fn same_pair_owner(root: &Path) -> Option<(usize, &'static str, &'static str, &'static str)> {
-    if l::is_nam_s12_root(root) {
+    if l::is_bob_same_pair_recovery_root(root) {
         Some((1, "q", "w/q", "restored/bob/original-inputs"))
     } else if l::is_dpos_same_pair_recovery_root(root) {
         Some((0, "p", "w/operator", "restored/operator/original-inputs"))
@@ -691,6 +691,17 @@ impl Plan {
             });
         }
         r.end()?;
+        if l::is_dpos_s06_root(&root) {
+            for (owner, name) in owners.iter().zip(["p", "q", "r"]) {
+                let base = root.join("w").join(name);
+                l::need(
+                    owner.original == base.join("original")
+                        && owner.backend == base.join("recovery-backend")
+                        && owner.receive == base.join("receive-key.cipher")
+                        && owner.change == base.join("change-key.cipher"),
+                )?;
+            }
+        }
         if l::is_dpos_p6_root(&root) {
             for (owner, name) in owners.iter().zip(["sender", "recipient", "onward"]) {
                 let base = root.join("w").join(name);
@@ -2812,6 +2823,91 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s06_setup_plan_refuses_retired_and_crossed_namespaces_before_private_reads() {
+        let encode = |root: &Path, changed: Option<(usize, &Path)>| {
+            let mut raw = TAG.to_vec();
+            raw.push(1);
+            for path in [
+                root.to_path_buf(),
+                root.join("clock"),
+                PathBuf::from("/synthetic/archive-worker"),
+            ] {
+                l::blob(&mut raw, path.as_os_str().as_encoded_bytes()).unwrap();
+            }
+            raw.extend([1; 32]);
+            for (index, name) in ["p", "q", "r"].into_iter().enumerate() {
+                for leaf in [
+                    "original",
+                    "recovery-backend",
+                    "receive-key.cipher",
+                    "change-key.cipher",
+                ] {
+                    let path =
+                        if leaf == "original" && changed.is_some_and(|(owner, _)| owner == index) {
+                            changed.unwrap().1.to_path_buf()
+                        } else {
+                            root.join("w").join(name).join(leaf)
+                        };
+                    l::blob(&mut raw, path.as_os_str().as_encoded_bytes()).unwrap();
+                }
+            }
+            raw
+        };
+        for selected in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
+            let root = Path::new(selected);
+            let foreign = Path::new(if selected == l::PRIVATE_DPOS_S06 {
+                l::PRIVATE_DPOS_S06_PREFLIGHT
+            } else {
+                l::PRIVATE_DPOS_S06
+            });
+            for index in 0..3 {
+                for wrong in [
+                    root.join("w").join(["q", "r", "p"][index]).join("original"),
+                    foreign.join("w/p/original"),
+                ] {
+                    assert!(matches!(
+                        Plan::parse(&encode(root, Some((index, &wrong)))),
+                        Err(Error::Invalid)
+                    ));
+                }
+            }
+            for retired in [
+                "preflight-01",
+                "run-01",
+                "preflight-04",
+                "preflight-05",
+                "run-03",
+            ] {
+                assert!(matches!(
+                    Plan::parse(&encode(&root.parent().unwrap().join(retired), None)),
+                    Err(Error::Invalid)
+                ));
+            }
+        }
+    }
+    #[test]
+    fn dpos_s06_bob_routes_exact_original_pair_without_replacement() {
+        for selected in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
+            let root = Path::new(selected);
+            assert_eq!(
+                same_pair_owner(root),
+                Some((1, "q", "w/q", "restored/bob/original-inputs"))
+            );
+            assert_eq!(capacity(root), w::Capacity::DposI5LocalV1);
+            for role in ["p", "q", "r"] {
+                let work = root.join(role).join("send");
+                assert!(j5(&work) && !j6(&work));
+                for operation in [33, 36] {
+                    assert!(original_operation_allowed(&work, operation));
+                }
+                for operation in [40, 41, 42, 43] {
+                    assert!(!original_operation_allowed(&work, operation));
+                }
+            }
+            assert!(!l::is_dpos_original_operator_root(root));
+        }
+    }
     #[test]
     fn nam_s12_bob_routes_same_pair_without_operator_or_replacement_authority() {
         for selected in [l::PRIVATE_NAM_S12_PREFLIGHT, l::PRIVATE_NAM_S12] {

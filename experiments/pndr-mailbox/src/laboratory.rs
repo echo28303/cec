@@ -22,6 +22,8 @@ pub const PRIVATE_NAM_S10: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CE
 pub const PRIVATE_NAM_S12_PREFLIGHT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 pub const PRIVATE_NAM_S12: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
+pub const PRIVATE_DPOS_S06_PREFLIGHT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
+pub const PRIVATE_DPOS_S06: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 pub const PRIVATE_DPOS_I5: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 pub const PRIVATE_DPOS_P6: &str =
@@ -70,8 +72,18 @@ pub fn is_nam_s12_root(path: &Path) -> bool {
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 
+/// Fresh S06 routing only; native permission and original grants authenticate
+/// independently. Retained DPoS/NAM roots never inherit this selection.
+pub fn is_dpos_s06_root(path: &Path) -> bool {
+    [PRIVATE_DPOS_S06_PREFLIGHT, PRIVATE_DPOS_S06]
+        .into_iter()
+        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+}
+pub fn is_bob_same_pair_recovery_root(path: &Path) -> bool {
+    is_nam_s12_root(path) || is_dpos_s06_root(path)
+}
 pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
-    is_nam_s12_root(path) || is_dpos_same_pair_recovery_root(path)
+    is_bob_same_pair_recovery_root(path) || is_dpos_same_pair_recovery_root(path)
 }
 
 pub fn is_dpos_p6_root(path: &Path) -> bool {
@@ -101,6 +113,7 @@ pub fn is_dpos_original_operator_root(path: &Path) -> bool {
 pub fn uses_dpos_local_capacity(path: &Path) -> bool {
     is_nam_s10_root(path)
         || is_nam_s12_root(path)
+        || is_dpos_s06_root(path)
         || is_dpos_i5_root(path)
         || is_dpos_p6_root(path)
         || is_dpos_original_operator_root(path)
@@ -219,6 +232,8 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(PRIVATE_NAM_S10),
         PathBuf::from(PRIVATE_NAM_S12_PREFLIGHT),
         PathBuf::from(PRIVATE_NAM_S12),
+        PathBuf::from(PRIVATE_DPOS_S06_PREFLIGHT),
+        PathBuf::from(PRIVATE_DPOS_S06),
         PathBuf::from(PRIVATE_DPOS_I5),
         PathBuf::from(PRIVATE_DPOS_P6),
         PathBuf::from(PRIVATE_DPOS_P7),
@@ -234,7 +249,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .find(|root| {
         path.starts_with(root)
             && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
-            && (!is_nam_s12_root(root) || is_dpos_recovery_path(path, root))
+            && (!is_bob_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
             && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
             && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
             && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
@@ -254,6 +269,8 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(PRIVATE_NAM_S10),
             PathBuf::from(PRIVATE_NAM_S12_PREFLIGHT),
             PathBuf::from(PRIVATE_NAM_S12),
+            PathBuf::from(PRIVATE_DPOS_S06_PREFLIGHT),
+            PathBuf::from(PRIVATE_DPOS_S06),
             PathBuf::from(PRIVATE_DPOS_I5),
             PathBuf::from(PRIVATE_DPOS_P6),
             PathBuf::from(PRIVATE_DPOS_P7),
@@ -275,7 +292,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
         .any(|root| {
             path.starts_with(root)
                 && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
-                && (!is_nam_s12_root(root) || is_dpos_recovery_path(path, root))
+                && (!is_bob_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
                 && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
                 && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
                 && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
@@ -1414,6 +1431,63 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn dpos_s06_routes_only_exact_fresh_roots_with_original_pair_capacity() {
+        for selected in [PRIVATE_DPOS_S06_PREFLIGHT, PRIVATE_DPOS_S06] {
+            let root = Path::new(selected);
+            assert!(is_dpos_s06_root(root));
+            assert!(is_current_local_owner_root(root) && uses_dpos_local_capacity(root));
+            assert!(is_bob_same_pair_recovery_root(root));
+            assert!(is_current_same_pair_recovery_root(root));
+            assert!(!is_current_nam_root(root) && !is_dpos_original_operator_root(root));
+            for suffix in [
+                "w/q/original",
+                "q/send",
+                "p/sa",
+                "restored/bob/original-inputs",
+            ] {
+                let path = root.join(suffix);
+                assert_eq!(current_local_root(&path).as_deref(), Some(root));
+                assert!(is_s28_capacity_path(&path));
+            }
+            for text in [
+                format!("{selected}-other/q/send"),
+                format!("{selected}/q/../p/send"),
+                format!("{selected}/q/./send"),
+                format!("{selected}//q/send"),
+            ] {
+                assert!(current_local_root(Path::new(&text)).is_none());
+                assert!(!is_s28_capacity_path(Path::new(&text)));
+            }
+        }
+        for selected in [PRIVATE_NAM_S12, PRIVATE_DPOS_P11] {
+            assert!(!is_dpos_s06_root(Path::new(selected)));
+        }
+        let parent = Path::new(PRIVATE_DPOS_S06).parent().unwrap();
+        for name in [
+            "run-00",
+            "run-01",
+            "run-03",
+            "run-04",
+            "preflight-01",
+            "preflight-03",
+            "preflight-04",
+            "preflight-05",
+            "preflight-06",
+        ] {
+            let other = parent.join(name);
+            assert!(!is_dpos_s06_root(&other));
+            assert!(current_local_root(&other.join("q/send")).is_none());
+        }
+        let retained = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1",
+        );
+        for name in ["preflight-06", "run-04"] {
+            let other = retained.join(name);
+            assert!(!is_dpos_s06_root(&other));
+            assert!(current_local_root(&other.join("q/send")).is_none());
+        }
+    }
     #[test]
     fn nam_s12_selects_closed_i5_scope_without_dpos_authority() {
         for selected in [PRIVATE_NAM_S12_PREFLIGHT, PRIVATE_NAM_S12] {

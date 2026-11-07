@@ -1649,6 +1649,32 @@ pub(crate) fn audit_p10_reserve_recovery(
     store.audit_p10_zero_ordinary_state(genesis, view.root(), view.tree_size())?;
     store.check_joint_selection(view.selection_hash())
 }
+/// S06 keeps the complete mixed monetary and staking inventory. Full native
+/// replay and ordinary private-note reconciliation precede this audit; neither
+/// the transfer-free nor zero-ordinary P10/P11 shortcut applies.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn audit_s06_mixed_recovery(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<dpos_inventory::InventorySummary> {
+    if !genesis.ledger().descriptor().dpos_s06_local()
+        || view.network_descriptor().bytes() != genesis.ledger().descriptor().bytes()
+        || view.context() != genesis.ledger().context()
+        || view.genesis_hash() != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    store.check_joint_selection(view.selection_hash())?;
+    // This is the same full authenticated inventory used by the current
+    // audit_joint_dpos_history dispatch. Its S06 ordinary join also owns the
+    // conditional, delivery and uncertain-lock audits for this selected view.
+    let summary =
+        audit_commission_inventory(store, view, genesis.ledger(), InventoryCompletion::Retain)?;
+    store.check_joint_selection(view.selection_hash())?;
+    Ok(summary)
+}
+
 /// The P11 audit is selected by original admitted trust, never by recovered
 /// rows. This summary exposes public claim facts and one-way private digests;
 /// it cannot supply an opening or a claim selector to restoration.
@@ -4580,6 +4606,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT,
         cec_core::pndr_nam_s12_binding::RUN_ROOT,
         cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
+        cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+        cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4609,6 +4637,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
             || cec_core::pndr_nam_s10_binding::is_fixture_root(&run)
             || cec_core::pndr_nam_s12_binding::is_fixture_root(&run)
+            || cec_core::pndr_dpos_s06_binding::is_fixture_root(&run)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -4807,6 +4836,8 @@ mod archive_reader_codec_tests {
             cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT,
             cec_core::pndr_nam_s12_binding::RUN_ROOT,
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+            cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
         ] {
             let root = Path::new(selected);
             for child in ["p/c.sock", "q/c.sock", "r/c.sock", "w/p/original"] {

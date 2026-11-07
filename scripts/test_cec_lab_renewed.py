@@ -81,7 +81,7 @@ def node_selection_subject_code(*, controller_fixture=False):
     tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
     names = {"LabError", "require", "digest", "pairs", "private", "s28_node_selection_json",
              "validate_profile_identity", "reference_profile_identity", "profile_artifact_hashes",
-             "profile_file", "require_generated_profile", "read_json", "immutable_file"}
+             "profile_file", "require_generated_profile", "read_json", "immutable_file", "encoded"}
     constants = {"MAX_LOCAL_PLAN", "MAX_PROFILE_FILE", "ACTIVE_PROFILE_NAME", "PROFILE_FILES"}
     body = [node for node in tree.body
             if ((isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
@@ -552,6 +552,7 @@ class ReviewedControllerBindingTests(unittest.TestCase):
 
 @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                      "Linux pidfd support required")
+
 class LifecycleTerminationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="cec-lab-terminate-")
@@ -776,6 +777,7 @@ class LifecycleSpawnTests(unittest.TestCase):
 
     def spawn(self, kind="node"):
         return self.run.spawn({"operator_id": "disposable"}, kind, self.rows)
+
 
     def test_raised_alarm_immediately_after_popen_captures_and_reaps_handle(self):
         _, handlers = self.raising_handlers()
@@ -1291,6 +1293,1270 @@ class RenewedAdmissionTests(unittest.TestCase):
                         check(running,path,prompt)
             value = authority.finish_recovery(authority.encoded(running),
                 authority.encoded(fixtures.storage_result(running)))
+
+
+class S06PreparationReconciliationTests(unittest.TestCase):
+    def test_status_is_not_a_plan_and_original_result_is_never_replaced(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
+        method = next(n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name == 'command')
+        with tempfile.TemporaryDirectory(prefix='cec-s06-prepare-reconcile-') as temporary:
+            root = Path(temporary)/'run-03'
+            (root/'requests').mkdir(parents=True)
+            (root/'results').mkdir()
+            def need(value,code):
+                if not value:raise RuntimeError(code)
+            def exact(path,value):
+                if path.exists():self.assertEqual(path.read_bytes(),value)
+                else:path.write_bytes(value)
+            namespace = dict(base=types.SimpleNamespace(ROOT=root,encoded=lambda v:json.dumps(v).encode()),
+                             need=need,exact=exact,read=lambda p:json.loads(p.read_text()))
+            exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
+            command = namespace['command']
+            label = 'alice-realize-entry-prepare'
+            bad = dict(response=dict(status='observed',staking=dict(plans=[dict(plan='11'*32)])))
+            original = root/'results'/f'{label}.json'
+            original.write_text(json.dumps(bad))
+            original_bytes = original.read_bytes()
+            (root/'requests'/f'{label}.retained').write_text('original-retained-id')
+            runner = types.SimpleNamespace(step=lambda *a,**kw:self.fail('existing result cannot dispatch'))
+            operation = dict(op='realize_entry',fee=1,claim='22'*32)
+            with self.assertRaisesRegex(RuntimeError,'^S06_PREPARE_UNKNOWN_RECONCILE_ORIGINAL$'):
+                command(runner,label,0,operation)
+            self.assertEqual(original.read_bytes(),original_bytes)
+            self.assertFalse((root/'results'/f'{label}-reconciled.json').exists())
+            good = dict(response=dict(status='observed',staking=dict(plan='33'*32)))
+            (root/'results/bob-realize-entry-prepare.json').write_text(json.dumps(good))
+            self.assertEqual(command(runner,'bob-realize-entry-prepare',1,operation),good)
+
+
+class S06StableHistoryTests(unittest.TestCase):
+    def test_new_capture_waits_for_successor_and_old_or_partial_bytes_are_preserved(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Journey')
+        method = next(n for n in journey.body if isinstance(n, ast.FunctionDef) and n.name == 'history')
+        with tempfile.TemporaryDirectory(prefix='cec-s06-stable-history-') as temporary:
+            root = Path(temporary)
+            (root/'history').mkdir()
+            def need(value, code):
+                if not value:raise RuntimeError(code)
+            def exact(path, value):
+                self.assertFalse(path.exists())
+                path.write_bytes(value)
+            namespace = dict(base=types.SimpleNamespace(ROOT=root,encoded=lambda v:json.dumps(v).encode()),
+                             need=need,exact=exact,json=json,read=lambda p:json.loads(p.read_text()))
+            exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
+            class Checkpoint:
+                height = 1
+                block = b'{"block":{"header":{"validators_hash":"same","next_validators_hash":"same"}}}'
+                commit = b'canonical-commit-data'
+                replay = types.SimpleNamespace(state_hash=bytes(32),root=bytes(32),tree_size=1,engine_block_hash=bytes(32))
+            # Selection-order DATA only; this does not fake native finality.
+            events = []
+            observed = iter([1,2])
+            def api(index, operation, **fields):
+                self.assertEqual(index,1)
+                events.append(operation)
+                if operation == 'get_health':return dict(height=next(observed))
+                self.assertEqual(events[:2],['get_health','get_health'])
+                self.assertEqual(fields,dict(height=1))
+                return Checkpoint()
+            def until(observe, predicate, code, seconds):
+                self.assertEqual((code,seconds),('S06_STABLE_HISTORY_FOLLOW_ON',120))
+                self.assertFalse(predicate(observe()))
+                self.assertTrue(predicate(observe()))
+            runner = types.SimpleNamespace(api=api,until=until,
+                lab=types.SimpleNamespace(checkpoints=types.SimpleNamespace(Checkpoint=Checkpoint)))
+            namespace['history'](runner,1)
+            self.assertEqual(events,['get_health','get_health','get_checkpoint'])
+            commit = root/'history/commit-1.json'
+            commit.write_bytes(b'original-retained-seen-commit')
+            namespace['history'](runner,1)
+            self.assertEqual(commit.read_bytes(),b'original-retained-seen-commit')
+            self.assertEqual(len(events),3)
+            (root/'history/block-2.json').write_bytes(b'original-partial')
+            with self.assertRaisesRegex(RuntimeError,'^S06_PARTIAL_CAPTURE_RECONCILE_REQUIRED$'):
+                namespace['history'](runner,2)
+            self.assertEqual((root/'history/block-2.json').read_bytes(),b'original-partial')
+            self.assertEqual(len(events),3)
+
+
+class S06RestoreContinuationTests(unittest.TestCase):
+    def test_completed_restore_finishes_only_missing_checks_and_refuses_bad_evidence(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Journey')
+        methods = [n for n in journey.body if isinstance(n, ast.FunctionDef)
+                   and n.name in ('finish_restore_checks', 'restore')]
+        with tempfile.TemporaryDirectory(prefix='cec-s06-restored-checks-') as temporary:
+            root = Path(temporary)
+            def write(name, value):
+                path = root/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+            def digest(path):
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+            def need(value, code):
+                if not value:raise RuntimeError(code)
+            namespace = dict(base=types.SimpleNamespace(ROOT=root), read=lambda p:json.loads(p.read_text()),
+                             need=need, sha=digest)
+            exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), namespace)
+            write('restored/bob/restore-complete', b'CEC-S26-RESTORED-REOPENED\n')
+            write('saved-recovery/bob-original-kit', b'kit')
+            write('saved-recovery/bob-original-card.json', b'card')
+            write('original-owner-offline.json', dict(kit_sha256=digest(root/'saved-recovery/bob-original-kit'),
+                                                     card_sha256=digest(root/'saved-recovery/bob-original-card.json')))
+            write('restored/bob/owner-paths.json', dict(status='ORIGINAL_KIT_RESTORED',disk_reopened=True,verified_height=5))
+            write('saved-recovery/bob-original-writer-header', b'retained-header')
+            header = digest(root/'saved-recovery/bob-original-writer-header')
+            write('saved-recovery/bob-original-writer-header.saved.json', dict(sha256=header))
+            refusal = dict(status='PASS',saved_original_header_sha256=header,
+                           selected_original_survivor_denied_stale_header=True,
+                           request_body_dispatched=False,new_signature_or_old_wallet_start=False)
+            imported = dict(height=6,status='PASS',original_kit_only=True,healthy_original_pair=True,
+                            disk_reopened=True,new_financial_approval_or_proof=False,inventory={},
+                            scope='authenticated-mixed-liquid-funded-entry-move-exit-history')
+            for kind in ('block','commit','replay'):write(f'history/{kind}-7.json', b'retained')
+            calls = []
+            def step(name):
+                calls.append(name)
+                if name == 'recovery-stale-writer-check':write('restored/recovery-stale-writer-refusal.json', refusal)
+                elif name == 'recovery-import-checks':write('recovery-import-checks-s06-at-6-0.json', imported)
+                else:raise AssertionError(name)
+            runner = types.SimpleNamespace(step=step)
+            runner.finish_restore_checks = lambda:namespace['finish_restore_checks'](runner)
+            namespace['restore'](runner)
+            self.assertEqual(calls, ['recovery-stale-writer-check','recovery-import-checks'])
+            namespace['restore'](runner)
+            self.assertEqual(len(calls), 2)
+            (root/'recovery-import-checks-s06-at-6-0.json').unlink()
+            namespace['restore'](runner)
+            self.assertEqual(calls[-1], 'recovery-import-checks')
+            write('restored/recovery-stale-writer-refusal.json', dict(refusal,request_body_dispatched=True))
+            with self.assertRaisesRegex(RuntimeError, '^S06_ORIGINAL_STALE_WRITER_REFUSAL$'):
+                namespace['restore'](runner)
+            self.assertEqual(len(calls), 3)
+
+
+class S06FreshObserverTests(unittest.TestCase):
+    """Normal fresh selection; no retained run or executable is opened."""
+    def test_only_fast_fresh_roots_are_admitted_and_all_finish_roots_refuse(self):
+        tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+        method = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == 'dpos_s06_run_path')
+        namespace = dict(Path=Path)
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(DRIVER), 'exec'), namespace)
+        prefix = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS')
+        base = prefix/'S06-FAST/v1'
+        for name, admitted in [('preflight-02',True),('run-02',True),('preflight-01',False),('run-01',False),
+                               ('preflight-06',False),('run-04',False),('run-02-copy',False)]:
+            with self.subTest(root=name):
+                self.assertEqual(namespace['dpos_s06_run_path'](base/name/'native'),admitted)
+        for version in ('v1','v2'):
+            for name in ('run-01','run-02','run-03','run-04','preflight-01','preflight-06'):
+                self.assertFalse(namespace['dpos_s06_run_path'](prefix/'S06-FINISH'/version/name/'native'))
+
+    def test_normal_initializer_selects_s06_lock_and_preserves_legacy_lock(self):
+        tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+        initializer = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                           and node.name == 'initialize')
+        selection = next(node for node in ast.walk(initializer) if isinstance(node, ast.Assign)
+                         and any(isinstance(target, ast.Name) and target.id == 'observer_lock'
+                                 for target in node.targets))
+        for s06, name in [(True, 'abci-observer-s06-subset-lock.json'),
+                          (False, 'abci-observer-lock.json')]:
+            with self.subTest(s06=s06):
+                reads = []
+                lock = dict(binary_sha256='ab'*32)
+                def read_json(path):
+                    reads.append(path)
+                    return lock
+                namespace = dict(ROOT=Path('/disposable-source'), dpos_s06=s06, read_json=read_json)
+                exec(compile(ast.Module(body=[selection], type_ignores=[]), str(DRIVER), 'exec'), namespace)
+                self.assertEqual(reads, [Path('/disposable-source/artifacts')/name])
+                self.assertIs(namespace['observer_lock'], lock)
+
+    def test_only_s06_genesis_inspection_passes_subset_flag(self):
+        tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+        initializer = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                           and node.name == '_complete_native_initialization')
+        inspection = next(node for node in ast.walk(initializer) if isinstance(node, ast.Expr)
+                          and isinstance(node.value, ast.Call)
+                          and any(isinstance(child, ast.Constant) and child.value == '--inspect-genesis'
+                                  for child in ast.walk(node)))
+        for s06 in (True, False):
+            with self.subTest(s06=s06):
+                calls = []
+                def run_command(argv, log, timeout, workers):
+                    calls.append((argv, log, timeout, workers))
+                    return 'inspection-result'
+                namespace = dict(run=Path('/disposable-run'), binaries=dict(helper=dict(file='bin/observer')),
+                                 dpos_s06=s06, genesis_hash='cd'*32, contract_log=Path('/disposable-log'),
+                                 commands=[], run_command=run_command)
+                exec(compile(ast.Module(body=[inspection], type_ignores=[]), str(DRIVER), 'exec'), namespace)
+                self.assertEqual(len(calls), 1)
+                argv, log, timeout, workers = calls[0]
+                self.assertEqual(argv, ['/disposable-run/bin/observer', '--inspect-genesis',
+                    '--genesis', '/disposable-run/engine-genesis.json', '--genesis-sha256', 'cd'*32]
+                    + (['--s06-known-subset'] if s06 else []))
+                self.assertEqual((log, timeout, workers), (Path('/disposable-log'), 120, 1))
+                self.assertEqual(namespace['commands'], ['inspection-result'])
+
+
+class S06NativeRecoveryContinuationTests(unittest.TestCase):
+    def test_lost_owner_reuses_confirmed_prefix_without_status_or_financial_dispatch(self):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Journey')
+        method = next(n for n in journey.body if isinstance(n, ast.FunctionDef) and n.name == 'native_prefix')
+        with tempfile.TemporaryDirectory(prefix='cec-s06-recovery-prefix-') as temporary:
+            root = Path(temporary)
+            def write(name, value):
+                path = root/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(value))
+            def need(ok, why):
+                if not ok:raise RuntimeError(why)
+            source_pool, target_pool = '30'*32, '31'*32
+            snapshots = {'initial':dict(entitlements=[dict(owner='alice',role=0,pool=source_pool)]),
+                         'removed-operator':dict(power=[1,2,3],moves=['original-move']),
+                         'protected-original-exit-unrealized':dict(exits=['original-exit'])}
+            for label, value in snapshots.items():
+                write(f'results/snapshot-{label}-1.json', value)
+                write(f's06-{label}-owner-1-snapshot.json', value)
+            completed = ('alice-topup','bob-deposit','bob-realize-entry','bob-move','alice-adopt',
+                         'alice-full-self-exit','alice-realize-entry','independent-inactive-exit','bob-pending-topup')
+            for i, label in enumerate(completed,1):
+                write(f'results/{label}-confirmed.json',dict(response=dict(status='observed',staking=dict(height=i,transaction=f'{i:064x}'))))
+                write(f'results/{label}-prove-candidate.json',dict(transaction=f'{i:064x}'))
+            write('original-owner-offline.json', {})
+            write('operator-offline.json',dict(never_restart=True))
+            write('results/alice-liquid-funding.json',{})
+            write('results/held-before-removal.json',{})
+            write('owners.json',dict(alice='alice'))
+            write('native/generated-public.json',dict(native_genesis_pools=[dict(commission=250000,pool_id_hex=target_pool)]))
+            namespace = dict(base=types.SimpleNamespace(ROOT=root),read=lambda p:json.loads(p.read_text()),need=need)
+            exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
+            calls = []
+            def forbidden(*args,**kwargs):raise AssertionError('completed native work redispatched')
+            runner = types.SimpleNamespace(plan=dict(offered_fee_atoms=1),native_directory=root/'native',
+                snapshot=lambda label:(calls.append(label),snapshots[label])[1],status=forbidden,
+                transfer=forbidden,settle=forbidden,handover=forbidden,stop_operator=forbidden,boundary=forbidden)
+            result = namespace['native_prefix'](runner)
+            self.assertEqual(result[:2],(source_pool,target_pool))
+            self.assertEqual(result[2:4],(snapshots['removed-operator'],snapshots['protected-original-exit-unrealized']))
+            self.assertEqual(calls,list(snapshots))
+            write('results/bob-move-prove-candidate.json',dict(transaction='ff'*32))
+            with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_EXACT_CONFIRMED_OPERATION$'):
+                namespace['native_prefix'](runner)
+            write('results/bob-move-prove-candidate.json',dict(transaction=f'{4:064x}'))
+            (root/'s06-removed-operator-owner-1-snapshot.json').unlink()
+            with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_PRELOSS_SNAPSHOTS_REQUIRED$'):
+                namespace['native_prefix'](runner)
+
+            # No late authorization means the already mixed inventory is sufficient.
+            write('s06-removed-operator-owner-1-snapshot.json',snapshots['removed-operator'])
+            (root/'results/bob-pending-topup-confirmed.json').unlink()
+            (root/'results/bob-pending-topup-prove-candidate.json').unlink()
+            self.assertIsNone(namespace['native_prefix'](runner)[4])
+            # Even a lost preparation reply retains the original obligation.
+            write('requests/bob-pending-topup-prepare.json',dict(operation=dict(op='deposit')))
+            with self.assertRaises(FileNotFoundError):
+                namespace['native_prefix'](runner)
+
+
+class S06FastControllerTests(unittest.TestCase):
+    """Controller ordering/data checks; these do not establish native finality."""
+    def load(self,root,*names):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
+        nodes = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        nodes += [n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        def need(ok,code):
+            if not ok:raise RuntimeError(code)
+        def save(path,value):
+            with path.open('xb') as stream:stream.write(json.dumps(value,sort_keys=True).encode())
+        def exact(path,raw):
+            if path.exists():need(path.read_bytes() == raw,'RETAINED_BYTES_CHANGED')
+            else:path.write_bytes(raw)
+        namespace = dict(base=types.SimpleNamespace(ROOT=root,hashlib=hashlib,
+            encoded=lambda value:json.dumps(value,sort_keys=True).encode()),need=need,read=lambda p:json.loads(p.read_text()),
+            save=save,exact=exact,sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest(),
+            base64=__import__('base64'),re=re,time=time,EPOCH_BLOCKS=5,Path=Path,json=json)
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),namespace)
+        return namespace
+
+    def pin(self,nodes,old_height=1,target_height=7,powers=(4,3,2,1),target_powers=None):
+        base64 = __import__('base64')
+        value = {}
+        raw = b'CEC-HANDOVER-TRANSITION-v2\0'+bytes([99])*96
+        for side,height,selected in [('old',old_height,powers),('target',target_height,target_powers or powers)]:
+            tag = height.to_bytes(8,'little')+bytes([height])*32
+            value[side+'_authority_hex'] = tag.hex(); raw += tag
+            members = []
+            for signer,(node,power) in enumerate(zip(nodes,selected)):
+                key = node['cec_public_key_hex']
+                members.append(dict(signer=signer,key_hex=key,power=power))
+                raw += bytes.fromhex(key)+power.to_bytes(8,'little')
+            value[side+'_members'] = members
+            value[side+'_signers'] = [i for i,power in enumerate(selected) if power]
+        raw += b'R'*32
+        value.update(transition_b64=base64.b64encode(raw).decode(),
+            transition_id_hex=hashlib.sha256(b'CEC-HANDOVER-ID-v2\0'+len(raw).to_bytes(8,'little')+raw).hexdigest(),pending=False)
+        return value
+
+    def test_existing_owner_ipc_refuses_before_expensive_resume(self):
+        import argparse
+        import socket
+        with tempfile.TemporaryDirectory(prefix='cec-s06-ipc-') as temporary:
+            root = Path(temporary)
+            ns = self.load(root,'require_unbound_owner_ipc','main')
+            constructor = mock.Mock(side_effect=RuntimeError('JOURNEY_REACHED'))
+            ns.update(os=os,argparse=argparse,ROOTS=(root/'cold',root),
+                      Journey=constructor,__doc__='disposable preflight')
+            def resume():
+                with mock.patch.object(sys,'argv',['dpos-s06.py','resume','--root',str(root)]):
+                    ns['main']()
+            with self.assertRaisesRegex(RuntimeError,'^JOURNEY_REACHED$'):
+                resume()
+            constructor.assert_called_once()
+            constructor.reset_mock()
+            endpoint = root/'owner-1.sock'
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
+                listener.bind(str(endpoint))
+                inode = endpoint.lstat().st_ino
+                with self.assertRaisesRegex(RuntimeError,'^S06_OWNER_IPC_RECONCILIATION_REQUIRED$'):
+                    resume()
+                constructor.assert_not_called()
+                self.assertEqual(endpoint.lstat().st_ino,inode)
+            # Closing the listener leaves the exact stale entry that previously
+            # cost a full native/provider startup before the actor refused.
+            with self.assertRaisesRegex(RuntimeError,'^S06_OWNER_IPC_RECONCILIATION_REQUIRED$'):
+                resume()
+            constructor.assert_not_called()
+            self.assertEqual(endpoint.lstat().st_ino,inode)
+
+    def test_fast_plan_cadence_and_prospective_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); ns = self.load(root,'policy'); path = root/'plan.json'
+            plan = dict(schema='cec-dpos-s06-reviewed-plan-v2',clock=dict(trust_seconds=300,evidence_seconds=360,unbonding_seconds=420),
+                checkpoint_interval_ms=12000,maximum_height=4096,controller_seconds=50400,work_budget_seconds=36000,
+                offered_fee_atoms=1,resource_policy={},optional_selection={},history_address='127.0.0.1:32001')
+            path.write_text(json.dumps(plan)); self.assertEqual(ns['policy'](path),plan)
+            for field,value,code in [('schema','cec-dpos-s06-reviewed-plan-v1','S06_REVIEWED_PLAN'),
+                    ('checkpoint_interval_ms',1200,'S06_FINITE_PLAN'),('work_budget_seconds',49000,'S06_PROSPECTIVE_NATIVE_HEIGHT_HEADROOM')]:
+                path.write_text(json.dumps({**plan,field:value}))
+                with self.subTest(field=field),self.assertRaisesRegex(RuntimeError,'^'+code+'$'):ns['policy'](path)
+
+    def test_pin_keeps_zero_power_slots_and_reference_binds_target(self):
+        nodes = [dict(cec_public_key_hex=f'{i+1:064x}') for i in range(4)]
+        ns = self.load(Path('/unused'),'pinned_transition'); runner = types.SimpleNamespace(nodes=nodes)
+        pin = self.pin(nodes,7,12,target_powers=(0,3,2,1))
+        selected = ns['pinned_transition'](runner,pin)
+        self.assertEqual((selected['target_epoch'],selected['reference_height']),(2,11))
+        self.assertEqual(selected['target_signers'],[1,2,3]); self.assertEqual(len(selected['target_members']),4)
+        wrong = copy.deepcopy(pin); wrong['target_members'][0]['key_hex'] = 'ff'*32
+        with self.assertRaisesRegex(RuntimeError,'^S06_PIN_ALL_MATCHING_MEMBERS$'):ns['pinned_transition'](runner,wrong)
+        wrong = {**pin,'transition_id_hex':'ff'*32}
+        with self.assertRaisesRegex(RuntimeError,'^S06_PIN_ID$'):ns['pinned_transition'](runner,wrong)
+
+    def test_pending_old_cut_finishes_then_catches_up_same_block_and_budget_persists(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'results').mkdir()
+            ns = self.load(root,'pinned_transition','readiness_gate','handover')
+            nodes = [dict(cec_public_key_hex=f'{i+1:064x}',operator_id=str(i)) for i in range(4)]
+            first,second,third = self.pin(nodes,1,7),self.pin(nodes,7,12),self.pin(nodes,12,17)
+            state = dict(financial=first['old_authority_hex'],effective=second['target_authority_hex'],pending=first,latest=second)
+            events = []
+            def control(node,kind):
+                events.append((node['operator_id'],kind))
+                if kind == 'transition':return state['pending'] or state['latest']
+                self.assertEqual(kind,'status')
+                # Only slot 0 has the old unfinished pin; querying slot 1 alone
+                # would incorrectly select the overtaking cut.
+                pending = state['pending'] if node == nodes[0] else None
+                return dict(financial_ready=state['financial'] == state['effective'],
+                    financial_authority_hex=state['financial'],effective_authority_hex=state['effective'],
+                    pending_transition_b64=pending['transition_b64'] if pending else None,
+                    pending_transition_id_hex=pending['transition_id_hex'] if pending else None)
+            completed = []
+            def complete(pin,old,target):
+                self.assertTrue((root/'results'/f"handover-pending-{pin['target_epoch']}.json").exists())
+                completed.append(pin['transition_id_hex']); state['financial'] = pin['target_authority_hex']; state['pending'] = None
+                return dict(pin=pin,manifest=dict(target_members=[dict(cec_key_hex=n['cec_public_key_hex'],power=1) for n in target]),
+                            after=50,pinned_release_success=True,current_ready=state['financial'] == state['effective'])
+            runner = types.SimpleNamespace(nodes=nodes,active_indices=[0,1,2,3],financial_members={n['cec_public_key_hex'] for n in nodes},
+                capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+100*10**9),fee_control=control,
+                complete_handover=complete,dispatch_window=lambda states:True)
+            for name in ('readiness_gate','pinned_transition'):setattr(runner,name,types.MethodType(ns[name],runner))
+            deadline = runner.readiness_gate('same-gate')['deadline_ns']/10**9
+            ns['handover'](runner,'same-gate',deadline)
+            self.assertEqual(completed,[first['transition_id_hex'],second['transition_id_hex']])
+            self.assertTrue((root/'results/handover-1.json').exists()); self.assertTrue((root/'results/handover-2.json').exists())
+            self.assertFalse(json.loads((root/'results/handover-1.json').read_text())['current_ready'])
+            self.assertEqual(len(runner.readiness_gate('same-gate')['completed']),2)
+            ns['handover'](runner,'same-gate',deadline)  # same authority is a no-op
+            state.update(effective=third['target_authority_hex'],latest=third)
+            with self.assertRaisesRegex(RuntimeError,'^S06_READINESS_TWO_CUTS_EXHAUSTED$'):
+                ns['handover'](runner,'same-gate',deadline)
+            self.assertEqual(len(completed),2)
+            with self.assertRaisesRegex(RuntimeError,'^S06_UNCHANGED_NATIVE_READY_DEADLINE$'):
+                runner.readiness_gate('same-gate',deadline+1)
+
+    def test_conflicting_pending_participants_fail_before_fresh_selection_or_seal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'results').mkdir(); ns = self.load(root,'readiness_gate','handover')
+            nodes = [dict(cec_public_key_hex=str(i)) for i in range(4)]
+            def control(node,kind):
+                self.assertEqual(kind,'status')
+                return dict(pending_transition_b64='pin-'+node['cec_public_key_hex'],pending_transition_id_hex='id')
+            runner = types.SimpleNamespace(nodes=nodes,financial_members={str(i) for i in range(4)},active_indices=[0,1,2,3],
+                capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+100*10**9),fee_control=control)
+            runner.readiness_gate = types.MethodType(ns['readiness_gate'],runner)
+            with self.assertRaisesRegex(RuntimeError,'^S06_CONFLICTING_PENDING_TRANSITIONS$'):ns['handover'](runner,'conflict')
+
+    def test_complete_cut_uses_pinned_reference_and_cached_exact_reports_after_overtaking(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'results').mkdir(); ns = self.load(root,'pinned_transition','complete_handover')
+            nodes = [dict(cec_public_key_hex=f'{i+1:064x}',operator_id=str(i)) for i in range(4)]
+            runner = types.SimpleNamespace(nodes=nodes,height=lambda:50)
+            pin = ns['pinned_transition'](runner,self.pin(nodes,1,7))
+            events = []
+            manifest = dict(manifest_hex='aa',old_members=[],target_members=[])
+            for side in ('old','target'):
+                manifest[side+'_members'] = [dict(cec_key_hex=r['key_hex'],power=r['power']) for r in pin[side+'_members']]
+                raw = bytes.fromhex(pin[side+'_authority_hex'])
+                manifest[side+'_authority'] = dict(effective_height=int.from_bytes(raw[:8],'little'),identity=list(raw[8:]))
+            def control(node,kind,**fields):
+                events.append((kind,node['operator_id']))
+                if kind == 'seal_transition':
+                    self.assertEqual(fields,dict(transition_b64=pin['transition_b64']))
+                    return dict(report_b64='YQ==')
+                if kind == 'install':return dict(ack_b64='Yg==')
+                if kind == 'release':return {}
+                self.assertEqual(kind,'status')
+                return dict(financial_authority_hex=pin['target_authority_hex'],effective_authority_hex='newer-target',financial_ready=False)
+            def assemble(request):
+                self.assertEqual(runner.fee_height,6)
+                events.append(('assemble',request['operation']))
+                return manifest if request['operation'] == 'manifest' else dict(completion_hex='bb')
+            runner.fee_control = control; runner.fee_assemble = assemble
+            runner.history = lambda height:events.append(('history',height))
+            runner.fee_upload = lambda *args:'digest'
+            record = ns['complete_handover'](runner,pin,nodes,nodes)
+            self.assertTrue(record['pinned_release_success']); self.assertFalse(record['current_ready'])
+            self.assertEqual([v for k,v in events if k == 'seal_transition'],['0','1','2','3'])
+            self.assertNotIn(('history',7),events)
+            self.assertEqual(runner.fee_height,6)
+            self.assertEqual([v for k,v in events if k == 'assemble'],['manifest','completion'])
+            events.clear()
+            repeated = ns['complete_handover'](runner,pin,nodes,nodes)
+            self.assertEqual(repeated,record)
+            self.assertFalse(any(k in ('seal_transition','assemble','install') for k,_ in events))
+
+    def test_phase_passes_fresh_nonce_callback_and_original_absolute_parent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); ns = self.load(root,'phase')
+            ns.update(os=os,secrets=types.SimpleNamespace(token_hex=lambda n:'ab'*n),SELECTOR='phase-selector',Path=Path,
+                owner_sandbox=lambda args:['/usr/bin/bwrap',*args])
+            folder = root/'capture'; folder.mkdir(); (folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored DPOS_S06_PHASE_PASS')
+            deadline = time.monotonic_ns()+30*10**9; captured = []
+            def call(label,argv,env,**options):
+                captured.append((argv,env,options)); return folder
+            capture = types.SimpleNamespace(deadline_ns=deadline,call=call)
+            callback = lambda deadline:None
+            ns['phase'](capture,dict(wallet_test=dict(path='/unused-wallet')),'command',5,native_ready=callback,
+                        CEC_NAM_PHASE_DEADLINE_NS=str(deadline))
+            argv,env,options = captured[-1]
+            self.assertEqual(env['CEC_NAM_NATIVE_READY_NONCE'],'ab'*32)
+            self.assertEqual(options['native_ready_deadline_ns'],deadline)
+            self.assertIs(options['native_ready'],callback)
+            self.assertEqual(env['CEC_NAM_PHASE_DEADLINE_NS'],str(deadline))
+            with self.assertRaisesRegex(RuntimeError,'^S06_UNCHANGED_ORIGINAL_PHASE_DEADLINE$'):
+                ns['phase'](capture,dict(wallet_test=dict(path='/unused-wallet')),'command',5,native_ready=callback,
+                            CEC_NAM_PHASE_DEADLINE_NS=str(deadline+1))
+
+    def test_epoch_boundary_includes_accepted_h_and_keeps_signed_successor(self):
+        ns = self.load(Path('/unused'),'boundary'); observed = []
+        runner = types.SimpleNamespace(plan=dict(controller_seconds=500),height=lambda:100,
+            until=lambda *a,**k:None,history=observed.append)
+        for accepted,effective in [(5,7),(6,12),(10,12),(11,17)]:
+            self.assertEqual(ns['boundary'](runner,accepted),effective)
+            self.assertEqual(observed[-1],effective+1)
+        with self.assertRaisesRegex(RuntimeError,'^S06_EPOCH_HEADROOM$'):ns['boundary'](runner,4095)
+
+    def test_step_reserves_stable_history_successor_before_phase_work(self):
+        ns = self.load(Path('/unused'),'step'); events = []
+        ns['phase'] = lambda *a,**kw:events.append('phase')
+        runner = types.SimpleNamespace(height=lambda:4096,capture=None,roles=None,
+            until=lambda *a,**kw:events.append('wait'),history=lambda h:events.append(h),
+            start_recovery_history=lambda h:events.append(('history',h)))
+        ns['step'](runner,'snapshot',4094)
+        self.assertEqual(events,['wait',4095,('history',4095),'phase'])
+        for height in (4095,4096,None):
+            events.clear()
+            with self.assertRaisesRegex(RuntimeError,'^S06_STABLE_HISTORY_HEADROOM$'):
+                ns['step'](runner,'snapshot',height)
+            self.assertEqual(events,[])
+
+    def test_history_server_uses_supported_lifetime_and_original_parent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'history').mkdir()
+            for kind,value in [('block',dict(block=dict(header=dict(validators_hash='00',next_validators_hash='00')))),
+                               ('commit',{}),('replay',{})]:
+                (root/'history'/f'{kind}-1.json').write_text(json.dumps(value))
+            worker = root/'history-worker'; worker.write_text('synthetic immutable worker identity')
+            ns = self.load(root,'start_recovery_history')
+            ns['private_dir'] = lambda p:p.mkdir(exist_ok=True)
+            calls = []
+            capture = types.SimpleNamespace(deadline_ns=time.monotonic_ns()+50400*10**9,
+                spawn=lambda label,argv:(calls.append(argv) or types.SimpleNamespace(poll=lambda:None),None))
+            runner = types.SimpleNamespace(history_server=None,capture=capture,
+                roles=dict(history=dict(path=str(worker),sha256_hex=hashlib.sha256(worker.read_bytes()).hexdigest())),
+                runtime=dict(history_address='127.0.0.1:1234'),until=lambda *a,**kw:None)
+            ns['start_recovery_history'](runner,1)
+            self.assertEqual(calls[-1][-2:],['--lifetime-seconds','21600'])
+            runner.history_server = None
+            capture.deadline_ns = time.monotonic_ns()+30*10**9
+            ns['start_recovery_history'](runner,1)
+            self.assertTrue(0 < int(calls[-1][-1]) <= 30)
+            runner.history_server = None; capture.deadline_ns = time.monotonic_ns()-1
+            with self.assertRaisesRegex(RuntimeError,'^S06_HISTORY_PARENT_EXPIRED$'):
+                ns['start_recovery_history'](runner,1)
+            self.assertEqual(len(calls),2)
+
+    def test_controller_correction_admission_is_same_fixture_and_action_bounded(self):
+        roots = (Path('/isolated/preflight-01'),Path('/isolated/run-01'))
+        ns = self.load(roots[0],'main'); events = []; constructed = []
+        ns['ROOTS'] = roots
+        ns['Journey'] = lambda **kw:(constructed.append(kw) or types.SimpleNamespace(execute_s06=lambda **flags:events.append(flags),
+            original_controller_sha256='original',plan=dict(clock={}),runtime=dict(roles={})))
+        class Parser:
+            def add_argument(self,*a,**kw):pass
+            def parse_args(self):return selected
+        ns['argparse'] = types.SimpleNamespace(ArgumentParser=lambda **kw:Parser())
+        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None,provider_daemon_build=None)
+        ns['main'](); self.assertEqual(events,[dict(cold=True)])
+        for root,action,error in [(roots[0],'run','S06_CONTROLLER_ACTION'),
+                                  (Path('/retired/run-04'),'cold-preflight','S06_EXACT_ROOT')]:
+            selected.root=root; selected.action=action
+            with self.assertRaisesRegex(RuntimeError,'^'+error+'$'):ns['main']()
+        self.assertEqual(events,[dict(cold=True)])
+        selected.root=roots[1]; selected.action='resume'
+        frozen=dict(status='PASS',controller_sha256='original',clock={},roles={})
+        ns['read'] = lambda p:frozen
+        ns['main'](); self.assertEqual(events,[dict(cold=True),dict(cold=False)])
+        frozen['controller_sha256']='unbound-replacement'
+        with self.assertRaisesRegex(RuntimeError,'^S06_COLD_PREFLIGHT_FIRST$'):ns['main']()
+        frozen['controller_sha256']='original'
+        selected.provider_daemon_build='daemon'
+        for root,action in [(roots[0],'cold-preflight'),(roots[1],'run'),(roots[1],'phase')]:
+            selected.root=root; selected.action=action
+            with self.assertRaisesRegex(RuntimeError,'^S06_PROVIDER_DAEMON_REQUIRES_EXPLICIT_RESUME$'):ns['main']()
+        selected.root=roots[1]; selected.action='resume'
+        ns['main']()
+        self.assertEqual(constructed[-1]['provider_daemon_build'],'daemon')
+
+    def test_submit_and_transfer_hooks_follow_proof_and_share_logical_gate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns = self.load(root,'command'); events = []
+            def step(name,**extra):
+                events.append(extra.get('native_ready_gate'))
+                label = Path(extra['CEC_DPOS_S06_REQUEST']).stem
+                (root/'results'/f'{label}.json').write_text(json.dumps(dict(response=dict(status='observed'))))
+            runner = types.SimpleNamespace(step=step)
+            for op in ('status','prove','check','submit','confirm'):
+                ns['command'](runner,'example-'+op,1,dict(op=op,plan='11'*32))
+            self.assertEqual(events,[None,None,None,'example-submit',None])
+            tree = ast.parse(DRIVER.with_name('dpos-s06.py').read_text())
+            journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
+            settle = next(n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name == 'settle')
+            calls = [n.func.attr for n in ast.walk(settle) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)]
+            self.assertNotIn('handover',calls); self.assertNotIn('reserve_before_removal',calls)
+            transfer = next(n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name == 'transfer')
+            self.assertTrue(any(isinstance(n,ast.keyword) and n.arg == 'native_ready_gate' for n in ast.walk(transfer)))
+
+    def test_held_transfer_reserves_exact_prepared_bytes_and_refuses_late_creation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns = self.load(root,'prepare_held_transfer'); events = []; raw = b'ordinary-candidate'
+            candidate = dict(schema='cec-dpos-s06-prepared-ordinary-v1',dispatch='WITHHELD_BEFORE_TCP',amount=1,fee=1,
+                candidate_b64=__import__('base64').b64encode(raw).decode(),candidate_sha256=hashlib.sha256(raw).hexdigest(),transaction='11'*32)
+            def step(name,**extra):
+                self.assertEqual(name,'transfer-prepare'); self.assertNotIn('native_ready_gate',extra)
+                events.append('prepare'); (root/'results/held-before-removal-prepared.json').write_text(json.dumps(candidate))
+            def api(index,operation,**fields):
+                self.assertEqual((index,operation,fields),(1,'reserve_payment',dict(payment_b64=candidate['candidate_b64'])))
+                events.append('reserve'); return dict(status='RESERVED_NOT_PUBLISHED',reserve_b64='certificate')
+            runner = types.SimpleNamespace(plan=dict(offered_fee_atoms=1),step=step,api=api,height=lambda:20,
+                handover=lambda label:events.append(label),snapshot=lambda label:events.append('snapshot') or dict(power=[1,2,3,4]))
+            held = ns['prepare_held_transfer'](runner)
+            self.assertEqual(events,['prepare','snapshot','reserve-held-before-removal','reserve']); self.assertEqual(held['candidate'],candidate)
+            self.assertEqual(ns['prepare_held_transfer'](runner),held); self.assertEqual(len(events),4)
+            (root/'results/outstanding-financial-before-subset.json').unlink()
+            (root/'requests/alice-full-self-exit-submit.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_RESERVE_BEFORE_FIRST_EXIT_SUBMIT$'):ns['prepare_held_transfer'](runner)
+            source = DRIVER.with_name('dpos-s06.py').read_text()
+            self.assertLess(source.index("self.settle('alice-realize-entry'"),source.index("self.settle('alice-adopt'"))
+            self.assertLess(source.index('held = self.prepare_held_transfer()'),source.index("operator_exit = self.settle('alice-full-self-exit'"))
+            self.assertIn("('alice-liquid-funding','held-before-removal','retain-exact-redemption-fee','exact-redeemed-note-onward')",source)
+
+    def test_dispatch_window_uses_actual_signers_next_height_without_a_readiness_lease(self):
+        ns = self.load(Path('/unused'),'dispatch_window')
+        nodes = [dict(operator_id=str(i)) for i in range(4)]
+        tag = (12).to_bytes(8,'little').hex()+'11'*32
+        states = [(node,dict(effective_authority_hex=tag)) for node in nodes[1:]]
+        heights = [999,11,12,11]
+        def api(index,operation):
+            self.assertNotEqual(index,0); self.assertEqual(operation,'get_health')
+            return dict(height=heights[index])
+        runner = types.SimpleNamespace(nodes=nodes,api=api)
+        self.assertTrue(ns['dispatch_window'](runner,states))
+        heights[2] = 13
+        self.assertFalse(ns['dispatch_window'](runner,states))
+        heights[2] = 12
+        states[0][1]['effective_authority_hex'] = (17).to_bytes(8,'little').hex()+'22'*32
+        self.assertFalse(ns['dispatch_window'](runner,states))
+
+    def test_late_dispatch_window_waits_without_spending_or_replacing_a_cut(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'results').mkdir()
+            ns = self.load(root,'readiness_gate','pinned_transition','handover')
+            nodes = [dict(cec_public_key_hex=f'{i+1:064x}',operator_id=str(i)) for i in range(4)]
+            pin = self.pin(nodes,1,7); state = dict(early=False,ready=False); events = []
+            def sleep(unused):events.append('wait'); state['early']=True
+            ns['time'] = types.SimpleNamespace(monotonic_ns=time.monotonic_ns,sleep=sleep)
+            def control(node,kind):
+                if kind == 'transition':return pin
+                return dict(financial_ready=state['ready'],effective_authority_hex=pin['target_authority_hex'],
+                    financial_authority_hex=pin['target_authority_hex'] if state['ready'] else pin['old_authority_hex'])
+            def complete(selected,old,target):
+                self.assertTrue(state['early']); events.append('cut'); state['ready']=True
+                return dict(pin=selected,manifest=dict(target_members=[dict(cec_key_hex=n['cec_public_key_hex'],power=1) for n in target]))
+            runner = types.SimpleNamespace(nodes=nodes,active_indices=[0,1,2,3],
+                financial_members={n['cec_public_key_hex'] for n in nodes},fee_control=control,
+                dispatch_window=lambda rows:state['early'],complete_handover=complete,
+                capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+100*10**9))
+            for name in ['readiness_gate','pinned_transition']:setattr(runner,name,types.MethodType(ns[name],runner))
+            deadline=runner.readiness_gate('dispatch')['deadline_ns']/1e9
+            ns['handover'](runner,'dispatch',deadline)
+            self.assertEqual(events,['wait','cut']); self.assertEqual(len(runner.readiness_gate('dispatch')['completed']),1)
+
+    def test_completed_subset_witness_is_historical_and_refuses_changed_original(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'results').mkdir()
+            ns = self.load(root,'pinned_transition','subset_witness')
+            nodes = [dict(cec_public_key_hex=f'{i+1:064x}',operator_id=str(i)) for i in range(4)]
+            runner = types.SimpleNamespace(nodes=nodes,handover=lambda label:self.fail('completed scenario must not renew readiness'))
+            runner.pinned_transition = types.MethodType(ns['pinned_transition'],runner)
+            first = runner.pinned_transition(self.pin(nodes,1,7,target_powers=(0,3,2,1)))
+            second = runner.pinned_transition(self.pin(nodes,7,12,powers=(0,3,2,1)))
+            for epoch,pin,ready,after in [(1,first,False,12),(2,second,True,14)]:
+                (root/'results'/f'handover-{epoch}.json').write_text(json.dumps(dict(pin=pin,
+                    gate_label='post-removal',pinned_release_success=True,current_ready=ready,after=after,
+                    withheld_old_report_native_before=8 if epoch==1 else None,
+                    withheld_target_ack_native_before=9 if epoch==1 else None,exact_reopened_ack=epoch==1)))
+            for name in ['outstanding-financial-before-subset','alice-full-self-exit-confirmed',
+                         'readiness-gate-transfer-held-before-removal']:
+                (root/'results'/f'{name}.json').write_text('{}')
+            held = dict(candidate=dict(candidate_sha256='ab'*32))
+            ns['subset_witness'](runner,7,held)
+            witness = (root/'results/subset-handover-witness.json').read_bytes()
+            ns['subset_witness'](runner,7,held)
+            self.assertEqual((root/'results/subset-handover-witness.json').read_bytes(),witness)
+            with self.assertRaisesRegex(RuntimeError,'^RETAINED_BYTES_CHANGED$'):
+                ns['subset_witness'](runner,7,dict(candidate=dict(candidate_sha256='cd'*32)))
+            (root/'results/outstanding-financial-before-subset.json').write_text('{"changed":true}')
+            with self.assertRaisesRegex(RuntimeError,'^RETAINED_BYTES_CHANGED$'):
+                ns['subset_witness'](runner,7,held)
+
+    def fee_continuation_fixture(self,root):
+        for name in ['requests','results','native']:(root/name).mkdir()
+        ns = self.load(root,'readiness_gate','transfer_gate')
+        now = time.monotonic_ns()
+        runner = types.SimpleNamespace(fee_continuation=True,owner_build='ab'*32,
+            original_global_deadline_ns=now+8000*10**9,
+            capture=types.SimpleNamespace(deadline_ns=now+8000*10**9),
+            controller_correction=dict(provider_daemon_build_id='cd'*32,
+                provider_daemon_selection_sha256='ef'*32))
+        runner.readiness_gate = types.MethodType(ns['readiness_gate'],runner)
+        bindings = ['runtime.json','native/manifest.json','provider-plan',
+            'requests/retain-exact-redemption-fee.json',
+            'requests/retain-exact-redemption-fee-approval.json',
+            'results/readiness-gate-transfer-retain-exact-redemption-fee.json']
+        for name in bindings:(root/name).write_text('{}')
+        (root/bindings[-1]).write_text(json.dumps(dict(schema='cec-dpos-s06-readiness-gate-v1',
+            label='transfer-retain-exact-redemption-fee',deadline_ns=now-10**9)))
+        value = dict(schema='cec-dpos-s06-fee-continuation-v1',root=str(root),
+            label='retain-exact-redemption-fee',bindings={name:ns['sha'](root/name) for name in bindings},
+            owner_build_id=runner.owner_build,**runner.controller_correction,
+            issued_ns=now,deadline_ns=now+120*10**9,
+            original_global_deadline_ns=runner.original_global_deadline_ns)
+        selection = root/'results/fee-transfer-continuation.json'
+        selection.write_text(json.dumps(value))
+        return ns,runner,value,selection
+
+    def test_prospective_fee_window_keeps_original_approval_and_expiry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ns,runner,value,selection = self.fee_continuation_fixture(root)
+            old = {name:(root/name).read_bytes() for name in value['bindings']}
+            continued = ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+            self.assertEqual(runner.readiness_gate(continued)['deadline_ns'],value['deadline_ns'])
+            self.assertEqual({name:(root/name).read_bytes() for name in old},old)
+            started = (root/'results/fee-transfer-continuation-started.json').read_bytes()
+            # Reobserving the exact selection retains its window; no refill.
+            self.assertEqual(ns['transfer_gate'](runner,'retain-exact-redemption-fee'),continued)
+            self.assertEqual((root/'results/fee-transfer-continuation-started.json').read_bytes(),started)
+            value['deadline_ns'] += 10**9
+            selection.write_text(json.dumps(value))
+            with self.assertRaisesRegex(RuntimeError,'^RETAINED_BYTES_CHANGED$'):
+                ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+            self.assertEqual(runner.readiness_gate(continued)['deadline_ns'],value['deadline_ns']-10**9)
+            runner.fee_continuation = False
+            self.assertEqual(ns['transfer_gate'](runner,'retain-exact-redemption-fee'),
+                'transfer-retain-exact-redemption-fee')
+
+    def test_prospective_fee_window_refuses_context_and_budget_changes(self):
+        cases = [('provider','S06_EXACT_FEE_CONTINUATION_ROLES'),
+                 ('owner','S06_EXACT_FEE_CONTINUATION_ROLES'),
+                 ('approval','S06_EXACT_FEE_CONTINUATION_BINDINGS'),
+                 ('expired','S06_FEE_CONTINUATION_BOUNDED_WINDOW'),
+                 ('hour','S06_FEE_CONTINUATION_BOUNDED_WINDOW'),
+                 ('global','S06_FEE_CONTINUATION_BOUNDED_WINDOW'),
+                 ('global-overrun','S06_FEE_CONTINUATION_BOUNDED_WINDOW')]
+        for kind,error in cases:
+            with self.subTest(kind=kind),tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                ns,runner,value,selection = self.fee_continuation_fixture(root)
+                if kind=='provider':value['provider_daemon_build_id']='11'*32
+                if kind=='owner':value['owner_build_id']='11'*32
+                if kind=='approval':(root/'requests/retain-exact-redemption-fee-approval.json').write_text('{"changed":true}')
+                if kind=='expired':value['deadline_ns']=time.monotonic_ns()-1
+                if kind=='hour':value['deadline_ns']=value['issued_ns']+3601*10**9
+                if kind=='global':value['original_global_deadline_ns']+=1
+                if kind=='global-overrun':
+                    runner.original_global_deadline_ns=value['issued_ns']+60*10**9
+                    value['original_global_deadline_ns']=runner.original_global_deadline_ns
+                selection.write_text(json.dumps(value))
+                with self.assertRaisesRegex(RuntimeError,'^'+error+'$'):
+                    ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+                self.assertFalse((root/'results/fee-transfer-continuation-started.json').exists())
+
+    def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ['requests','results','native']:(root/name).mkdir()
+            ns = self.load(root,'readiness_gate','transfer_gate')
+            runner = types.SimpleNamespace(capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+200*10**9))
+            runner.readiness_gate = types.MethodType(ns['readiness_gate'],runner)
+            original = 'transfer-held-before-removal'
+            old = runner.readiness_gate(original)
+            for epoch in [1,2]:
+                (root/'results'/f'handover-{epoch}.json').write_text(json.dumps(dict(
+                    gate_label=original,pin=dict(transition_id_hex=f'{epoch:064x}'))))
+            bindings = ['requests/held-before-removal.json','requests/held-before-removal-approval.json',
+                'results/held-before-removal-prepared.json','results/outstanding-financial-before-subset.json',
+                'results/held-before-exit-submit.json','results/readiness-gate-transfer-held-before-removal.json']
+            for name in ['runtime.json','native/manifest.json',*bindings[:-1]]:(root/name).write_text('{}')
+            value = dict(schema='cec-dpos-s06-original-transfer-continuation-v1',label='held-before-removal',
+                root=str(root),runtime_sha256=ns['sha'](root/'runtime.json'),
+                native_manifest_sha256=ns['sha'](root/'native/manifest.json'),deadline_ns=old['deadline_ns'],
+                bindings={name:ns['sha'](root/name) for name in bindings})
+            selection = root/'results/original-transfer-continuation.json'
+            selection.write_text(json.dumps({**value,'deadline_ns':old['deadline_ns']+1}))
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_DEADLINE$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            selection.write_text(json.dumps(value))
+            original_bytes = (root/'results/outstanding-financial-before-subset.json').read_bytes()
+            (root/'results/outstanding-financial-before-subset.json').write_text('{"changed":true}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_UNCHANGED_ORIGINAL_CONTINUATION_BYTES$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            (root/'results/outstanding-financial-before-subset.json').write_bytes(original_bytes)
+            continued = ns['transfer_gate'](runner,'held-before-removal')
+            self.assertEqual(continued,original+'-continuation')
+            self.assertEqual(runner.readiness_gate(continued)['deadline_ns'],old['deadline_ns'])
+            self.assertEqual(len(runner.readiness_gate(original)['completed']),2)
+            self.assertEqual(runner.readiness_gate(continued)['completed'],[])
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_ALREADY_STARTED_QUERY_ORIGINAL$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            first_started = root/'results/original-transfer-continuation-started.json'
+            preserved = {path:path.read_bytes() for path in [selection,first_started]}
+            final_selection = root/'results/original-transfer-final-continuation.json'
+            final_value = {**value,'schema':'cec-dpos-s06-original-transfer-final-continuation-v1',
+                'first_selection_sha256':ns['sha'](selection),'first_started_sha256':ns['sha'](first_started)}
+            final_selection.write_text(json.dumps({**final_value,'first_started_sha256':'00'*32}))
+            with self.assertRaisesRegex(RuntimeError,'^S06_FINAL_CONTINUATION_PRIOR_ATTEMPT$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            self.assertFalse((root/'results/original-transfer-final-continuation-started.json').exists())
+            final_selection.write_text(json.dumps({**final_value,'deadline_ns':old['deadline_ns']+1}))
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_DEADLINE$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            final_selection.write_text(json.dumps(final_value))
+            final_gate = ns['transfer_gate'](runner,'held-before-removal')
+            self.assertEqual(final_gate,original+'-final-continuation')
+            self.assertEqual(runner.readiness_gate(final_gate)['deadline_ns'],old['deadline_ns'])
+            self.assertEqual(runner.readiness_gate(final_gate)['completed'],[])
+            self.assertEqual(len(runner.readiness_gate(original)['completed']),2)
+            self.assertEqual({path:path.read_bytes() for path in preserved},preserved)
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTINUATION_ALREADY_STARTED_QUERY_ORIGINAL$'):
+                ns['transfer_gate'](runner,'held-before-removal')
+            source = DRIVER.with_name('dpos-s06.py').read_text()
+            self.assertNotIn("self.handover('final-current-ready')",source)
+
+
+class S06ControllerReuseTests(unittest.TestCase):
+    load = S06FastControllerTests.load
+
+    def test_prepare_prove_retain_original_terms_without_duplicate_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'requests').mkdir()
+            ns = self.load(root,'prepare_staking'); calls = []
+            plan,tx = '11'*32,'22'*32
+            operation = dict(op='close',fee=1,claim='33'*32)
+            path = root/'requests/original-prepare.json'
+            path.write_text(json.dumps(dict(operation=operation)))
+            def command(label,owner,op):
+                calls.append((label,owner,op))
+                if label.endswith('-prepare'):return dict(response=dict(staking=dict(plan=plan)))
+                if label.endswith('-prove'):return dict(status=dict(plans=[dict(plan='ff'*32,tx='ee'*32),dict(plan=plan,tx=tx)]))
+                self.fail('duplicate Check or financial dispatch')
+            runner = types.SimpleNamespace(command=command)
+            actual = ns['prepare_staking'](runner,'original',1,lambda:self.fail('original terms replaced'))
+            self.assertEqual(actual,(plan,tx))
+            self.assertEqual(calls,[('original-prepare',1,operation),('original-prove',1,dict(op='prove',plan=plan))])
+            self.assertEqual(json.loads(path.read_text()),dict(operation=operation))
+
+    def fixture(self,root):
+        (root/'results').mkdir(); (root/'requests').mkdir()
+        output,pool = '11'*32,'22'*32
+        (root/'results/producer-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(outputs=[output])))))
+        return output,pool
+
+    def test_snapshot_lineage_refuses_wrong_output_class_pool_and_original_request(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); output,pool = self.fixture(root)
+            ns = self.load(root,'lineage_claim'); call = ns['lineage_claim']
+            claim = dict(claim=output,pool=pool,**{'class':4})
+            runner = types.SimpleNamespace(plan=dict(offered_fee_atoms=1))
+            def lineage(rows):return call(runner,'producer','consumer',4,pool,'close',rows)
+            self.assertEqual(lineage([claim]),claim)
+            for rows in [[],[dict(claim,claim='33'*32)],[dict(claim,**{'class':6})],[dict(claim,pool='33'*32)],[claim,claim]]:
+                with self.subTest(rows=rows),self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ORIGINAL_EXIT_LINEAGE_METADATA$'):
+                    lineage(rows)
+            path = root/'requests/consumer-prepare.json'
+            path.write_text(json.dumps(dict(operation=dict(op='close',fee=1,claim=output))))
+            self.assertEqual(lineage([claim]),claim)
+            original = path.read_bytes()
+            path.write_text(json.dumps(dict(operation=dict(op='close',fee=2,claim=output))))
+            wrong = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_ORIGINAL_EXIT_LINEAGE$'):lineage([claim])
+            self.assertEqual(path.read_bytes(),wrong)
+            path.write_bytes(original)
+
+    def tail_block(self,start,end):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        method = next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name == 'execute_s06')
+        matches = []
+        for node in ast.walk(method):
+            for _,value in ast.iter_fields(node):
+                if isinstance(value,list) and any(isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == start for t in n.targets) for n in value):
+                    matches.append(value)
+        self.assertEqual(len(matches),1)
+        body = matches[0]
+        first = next(i for i,n in enumerate(body) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == start for t in n.targets))
+        last = next(i for i,n in enumerate(body[first:],first) if (isinstance(n,ast.FunctionDef) and n.name == end) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == end for t in n.targets)))
+        return compile(ast.Module(body=body[first:last],type_ignores=[]),str(source),'exec')
+
+    def test_reused_cuts_follow_producers_and_keep_original_maturity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); output,pool = self.fixture(root)
+            ns = self.load(root,'lineage_claim'); runner = types.SimpleNamespace(plan=dict(offered_fee_atoms=1))
+            runner.lineage_claim = types.MethodType(ns['lineage_claim'],runner)
+            for label in ('restored-realize-exit','restored-close-exit'):
+                (root/'results'/f'{label}-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(outputs=[output])))))
+            cut = dict(height=20,claims=[dict(claim=output,pool=pool,maturity_seconds='700',**{'class':4})])
+            runner.settle = lambda *args:dict(height=20)
+            runner.snapshot = lambda *args,**kwargs:cut
+            ns.update(self=runner,root=root,source_pool=pool,recovered_move=dict(exits=[dict(maturity_seconds='700')]),fee=1)
+            code = self.tail_block('realized_exit','mature')
+            exec(code,ns)
+            cut['height'] = 19
+            with self.assertRaisesRegex(RuntimeError,'^S06_MATURING_SNAPSHOT_AFTER_REALIZATION$'):exec(code,ns)
+            cut['height'] = 20; cut['claims'][0]['maturity_seconds'] = '701'
+            with self.assertRaisesRegex(RuntimeError,'^S06_REALIZATION_RETAINS_ORIGINAL_MATURITY$'):exec(code,ns)
+            cut['claims'][0]['class'] = 6
+            (root/'s06-retain-exact-redemption-fee-received-owner-1-snapshot.json').write_text(json.dumps(dict(balances={'00'*32:3})))
+            ns.update(closed_exit=dict(height=20),retained_fees=3)
+            code = self.tail_block('selected','redemption')
+            exec(code,ns)
+            cut['height'] = 19
+            with self.assertRaisesRegex(RuntimeError,'^S06_FEE_SELECTION_AFTER_CLOSE$'):exec(code,ns)
+
+
+
+    def test_close_fee_delta_reuses_authenticated_maturing_cash(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns=self.load(root,'lineage_claim')
+            claim,plan,tx='33'*32,'44'*32,'55'*32
+            request=dict(schema='cec-dpos-s06-command-v1',label='restored-close-exit-prepare',owner=1,
+                         operation=dict(op='close',fee=1,claim=claim))
+            (root/'results/restored-close-exit-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(plan=plan)))))
+            (root/'results/restored-close-exit-prove-candidate.json').write_text(json.dumps(dict(transaction=tx)))
+            req_path=root/'requests/restored-close-exit-prepare.json'
+            money_path=root/'s06-maturing-owner-1-snapshot.json'
+            closed=dict(plan=plan,transaction=tx,height=21,action=7,payout_atoms=0)
+            def forbidden(*args,**kwargs):self.fail('fee calculation reopened a wallet or sent a payment')
+            runner=types.SimpleNamespace(settle=lambda *a:dict(closed),snapshot=forbidden,transfer=forbidden)
+            ns.update(self=runner,root=root,fee=1,exit_claim=dict(claim=claim),cut=dict(height=20))
+            code=self.tail_block('closed_exit','retained_fees')
+            def reset():
+                req_path.write_text(json.dumps(request))
+                money_path.write_text(json.dumps(dict(height=20,balances={'00'*32:'10'})))
+            reset();exec(code,ns);self.assertEqual(ns['available'],9)
+            for field,value in [('plan','66'*32),('transaction','66'*32),('height',19),('action',9),('payout_atoms',1)]:
+                with self.subTest(field=field):
+                    before=closed[field];closed[field]=value
+                    with self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ZERO_PAYOUT_CLOSE_FOR_FEE_REUSE$'):exec(code,ns)
+                    closed[field]=before
+            for change in ('fee','owner','claim','height'):
+                with self.subTest(change=change):
+                    reset()
+                    if change=='height':money_path.write_text(json.dumps(dict(height=19,balances={'00'*32:'10'})))
+                    else:
+                        bad=json.loads(req_path.read_text())
+                        if change=='fee':bad['operation']['fee']=2
+                        elif change=='claim':bad['operation']['claim']='77'*32
+                        else:bad['owner']=2
+                        req_path.write_text(json.dumps(bad))
+                    with self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ZERO_PAYOUT_CLOSE_FOR_FEE_REUSE$'):exec(code,ns)
+            self.assertFalse((root/'s06-redemption-fee-before-owner-1-snapshot.json').exists())
+
+    def test_exact_payout_spend_uses_existing_intakes_and_preserves_fee_inventory(self):
+        for case in ('valid','recipient','change','payout-origin','payout-amount','payout-spent','payout-nullifier','fees'):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);(root/'results').mkdir();(root/'requests').mkdir()
+                ns=self.load(root,'lineage_claim');tx,payout_tx,nf='11'*32,'22'*32,'33'*32
+                recipient=dict(notes=[dict(origin=tx,eligible=True,asset='00'*32,amount='3')])
+                owner=dict(balances={'00'*32:'3'},notes=[
+                    dict(origin=tx,nullifier='44'*32,eligible=True,spent=False,asset='00'*32,amount='1'),
+                    dict(origin=payout_tx,nullifier=nf,eligible=False,spent=True,asset='00'*32,amount='5')])
+                if case=='recipient':recipient['notes'][0]['amount']='2'
+                if case=='change':owner['notes'][0]['amount']='2'
+                if case=='payout-origin':owner['notes'][1]['origin']='55'*32
+                if case=='payout-amount':owner['notes'][1]['amount']='4'
+                if case=='payout-spent':owner['notes'][1]['spent']=False
+                if case=='payout-nullifier':owner['notes'][1]['nullifier']='66'*32
+                if case=='fees':owner['balances']['00'*32]='4'
+                (root/'s06-exact-redeemed-note-onward-received-owner-2-snapshot.json').write_text(json.dumps(recipient))
+                (root/'s06-exact-redeemed-note-onward-received-owner-1-snapshot.json').write_text(json.dumps(owner))
+                events=[]
+                def transfer(*args):events.append(('transfer',args));return tx
+                def settle(*args):events.append(('settle',args[0]))
+                runner=types.SimpleNamespace(transfer=transfer,settle=settle)
+                ns.update(self=runner,root=root,fee=1,after_redeem_fees=2,source_pool='77'*32,
+                          redemption=dict(transaction=payout_tx,payout_nullifier=nf,payout_atoms=5))
+                code=self.tail_block('onward','moved_ids')
+                if case=='valid':
+                    exec(code,ns);self.assertEqual(events[-1],('settle','restored-realize-move'))
+                else:
+                    with self.assertRaises(RuntimeError):exec(code,ns)
+                    self.assertFalse(any(event[0]=='settle' for event in events))
+                self.assertEqual(events[0],('transfer',('exact-redeemed-note-onward',1,2,3,nf)))
+                self.assertFalse((root/'s06-redemption-owner-1-snapshot.json').exists())
+
+
+class S06ResidentControllerTests(unittest.TestCase):
+    """Pure protocol/ownership checks; no wallet, service or native qualification."""
+    def restored_fixture(self,root):
+        (root/'restored/bob').mkdir(parents=True)
+        (root/'restored/bob/restore-complete').write_bytes(b'CEC-S26-RESTORED-REOPENED\n')
+        (root/'original-owner-offline.json').write_text('{}')
+
+    def load(self,root,*names):
+        source = DRIVER.with_name('dpos-s06.py')
+        tree = ast.parse(source.read_text())
+        journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
+        methods = [n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        def need(ok,code):
+            if not ok:raise RuntimeError(code)
+        def save(path,value):
+            with path.open('xb') as stream:stream.write(json.dumps(value,sort_keys=True).encode())
+        def exact(path,raw):
+            if path.exists():need(path.read_bytes() == raw,'RETAINED_BYTES_CHANGED')
+            else:path.write_bytes(raw)
+        ns = dict(base=types.SimpleNamespace(ROOT=root,hashlib=hashlib,encoded=lambda v:json.dumps(v,sort_keys=True).encode()),
+            need=need,save=save,exact=exact,read=lambda p:json.loads(p.read_text()),
+            sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest(),time=time,re=re,
+            threading=__import__('threading'),base64=__import__('base64'))
+        exec(compile(ast.Module(body=methods,type_ignores=[]),str(source),'exec'),ns)
+        return ns
+
+    def test_fresh_owner_only_and_any_original_namespace_refuses_residency(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns=self.load(root,'resident_fresh','settle_resident'); runner=types.SimpleNamespace()
+            runner.resident_fresh=types.MethodType(ns['resident_fresh'],runner)
+            self.assertFalse(runner.resident_fresh('new-close',1))
+            self.restored_fixture(root)
+            self.assertTrue(runner.resident_fresh('new-close',1))
+            self.assertFalse(runner.resident_fresh('new-close',0))
+            for folder,name in [('requests','new-close-prepare.json'),('requests','new-close-prove.retained'),
+                                ('results','new-close-prove.json'),('results','new-close.json')]:
+                path=root/folder/name; path.write_text('{}')
+                self.assertFalse(runner.resident_fresh('new-close',1))
+                with self.assertRaisesRegex(RuntimeError,'^S06_RESIDENT_REQUIRES_FRESH_PLAN$'):
+                    ns['settle_resident'](runner,'new-close',1,{})
+                path.unlink()
+            marker=root/'restored/bob/restore-complete'; marker.write_bytes(b'incomplete\n')
+            with self.assertRaisesRegex(RuntimeError,'^S06_EXACT_RESTORED_OWNER_MARKER$'):
+                runner.resident_fresh('new-close',1)
+
+    def test_serial_clients_original_parent_ready_inclusion_stop_join_export(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            self.restored_fixture(root)
+            ns=self.load(root,'resident_fresh','settle_resident'); threading=ns['threading']
+            stopped,submit,handed=threading.Event(),threading.Event(),threading.Event()
+            events=[]; parent=time.monotonic_ns()+30*10**9
+            plan,tx='11'*32,'22'*32; raw=b'one-exact-candidate'
+            process=types.SimpleNamespace(poll=lambda:0)
+            def spawn(label,argv,env=None,*args,**kwargs):
+                events.append(('spawn',label)); return process,root
+            def forbidden_stop(process):self.fail('healthy SDK Stop/join must not signal process')
+            capture=types.SimpleNamespace(deadline_ns=parent,spawn=spawn,stop_one=forbidden_stop)
+            original_spawn=capture.spawn
+            def phase(cap,roles,name,height,native_ready=None,**extra):
+                self.assertEqual(extra['CEC_NAM_PHASE_DEADLINE_NS'],str(parent))
+                session=Path(extra['CEC_DPOS_S06_SESSION']); label=json.loads(session.read_text())['label']
+                cap.spawn(name,[],dict(CEC_DPOS_S06_PHASE=name))
+                if name=='owner-session':
+                    self.assertIsNotNone(native_ready)
+                    ns['save'](root/'results'/f'{label}-session.json',dict(identity=dict(
+                        schema='cec-dpos-s06-owner-session-admission-v1',label=label,owner=1,root=str(root),
+                        session_input_sha256=ns['sha'](session),original_deadline_monotonic_ns=str(parent))))
+                    self.assertTrue(submit.wait(5)); native_ready(parent/1e9); handed.set()
+                    self.assertTrue(stopped.wait(5)); events.append(('owner','joined'))
+                    ns['save'](root/'results'/f'{label}-prove-candidate.json',dict(transaction=tx,
+                        candidate_b64=ns['base64'].b64encode(raw).decode(),candidate_sha256=hashlib.sha256(raw).hexdigest()))
+                    ns['save'](root/'results'/f'{label}-session-finished.json',dict(
+                        schema='cec-dpos-s06-owner-session-finished-v1',label=label,owner=1,
+                        healthy=True,candidate_exported=True,operation_complete=True))
+                    events.append(('owner','exported')); return
+                self.assertIsNone(native_ready)
+                if name=='owner-session-stop':events.append(('client','stop')); stopped.set(); return
+                request=ns['read'](Path(extra['CEC_DPOS_S06_REQUEST'])); op=request['operation']['op']
+                events.append(('client',op))
+                if op=='close':value=dict(response=dict(status='observed',staking=dict(plan=plan)))
+                elif op=='prove':value=dict(status=dict(plans=[dict(plan=plan,tx=tx)]))
+                elif op=='submit':
+                    submit.set(); self.assertTrue(handed.wait(5)); value={}
+                elif op=='confirm':
+                    self.assertEqual(height,10); value=dict(response=dict(staking=dict(transaction=tx,height=9)))
+                else:self.fail(op)
+                ns['save'](root/'results'/f"{request['label']}.json",value)
+            ns['phase']=phase
+            runner=types.SimpleNamespace(capture=capture,roles={},height=lambda:10,
+                history=lambda h:events.append(('history',h)),start_recovery_history=lambda h:events.append(('history-server',h)),
+                readiness_gate=lambda label:dict(deadline_ns=parent),
+                handover=lambda label,end:events.append(('ready',(label,end))),
+                api=lambda *a,**k:dict(status='CHECKPOINTED',checkpoint_height=9))
+            def until(observe,predicate,*args,**kwargs):
+                result=observe(); self.assertTrue(predicate(result)); return result
+            runner.until=until; runner.resident_fresh=types.MethodType(ns['resident_fresh'],runner)
+            result=ns['settle_resident'](runner,'new-close',1,dict(op='close',fee=1,claim='33'*32))
+            self.assertEqual(result,dict(transaction=tx,height=9))
+            self.assertEqual([v for k,v in events if k=='client'],['close','prove','submit','confirm','stop'])
+            self.assertEqual([v for k,v in events if k=='ready'],[('new-close-submit',parent/1e9)])
+            self.assertLess(events.index(('client','stop')),events.index(('owner','joined')))
+            self.assertLess(events.index(('owner','joined')),events.index(('owner','exported')))
+            self.assertIs(capture.spawn,original_spawn); self.assertEqual(capture.deadline_ns,parent)
+
+    def test_expired_parent_refuses_actor_before_spawn_and_restores_capture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            self.restored_fixture(root)
+            ns=self.load(root,'resident_fresh','settle_resident')
+            def spawn(*args,**kwargs):self.fail('expired parent spawned actor')
+            original=time.monotonic_ns()+30*10**9
+            capture=types.SimpleNamespace(deadline_ns=original,spawn=spawn)
+            runner=types.SimpleNamespace(capture=capture,roles={},height=lambda:10,history=lambda h:None,
+                start_recovery_history=lambda h:None,readiness_gate=lambda label:dict(deadline_ns=time.monotonic_ns()-1))
+            runner.resident_fresh=types.MethodType(ns['resident_fresh'],runner)
+            with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_RESIDENT_PARENT_EXPIRED$'):
+                ns['settle_resident'](runner,'new-close',1,dict(op='close'))
+            self.assertIs(capture.spawn,spawn); self.assertEqual(capture.deadline_ns,original)
+
+    def test_partial_resident_stages_never_enter_ordinary_or_new_resident_path(self):
+        for stage in ('before-prepare','prepared','proved','unknown-submit'):
+            with self.subTest(stage=stage),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+                ns=self.load(root,'settle')
+                (root/'requests/new-close-session.json').write_text('{}')
+                if stage!='before-prepare':(root/'results/new-close-prepare.json').write_text('{}')
+                if stage in ('proved','unknown-submit'):(root/'results/new-close-prove.json').write_text('{}')
+                if stage=='unknown-submit':(root/'requests/new-close-submit.retained').write_text('original-unknown')
+                preserved={p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()}
+                def forbidden(*args,**kwargs):self.fail('partial session created or dispatched another operation')
+                runner=types.SimpleNamespace(resident_fresh=forbidden,settle_resident=forbidden,
+                    prepare_staking=forbidden,command=forbidden)
+                with self.assertRaisesRegex(RuntimeError,'^S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL$'):
+                    ns['settle'](runner,'new-close',1,{})
+                self.assertEqual({p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()},preserved)
+
+    def test_lost_confirmation_observes_exact_plan_without_replaying_financial_work(self):
+        for case in ('current','cached','incomplete','unknown','wrong-transaction'):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+                ns=self.load(root,'settle')
+                plan,tx='11'*32,'22'*32
+                original=root/'requests/old-exit-confirmed.json'
+                original.write_text(json.dumps(dict(schema='cec-dpos-s06-command-v1',label='old-exit-confirmed',
+                    owner=1,operation=dict(op='confirm',plan=plan))))
+                retained=root/'requests/old-exit-confirmed.retained'; retained.write_text('original-request-id')
+                (root/'results/old-exit-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(plan=plan)))))
+                (root/'results/old-exit-prove-candidate.json').write_text(json.dumps(dict(transaction=tx)))
+                pins={p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()}
+                confirmation=dict(schema='cec-dpos-confirmation-observation-v1',freshness=case if case=='cached' else 'current',
+                    completed=case!='incomplete',plan=plan,transaction='33'*32 if case=='wrong-transaction' else tx,height=9)
+                calls=[]
+                def command(label,owner,operation):
+                    calls.append((label,owner,operation))
+                    return dict(response=dict(status='unknown' if case=='unknown' else 'observed',
+                                              error_code=None,staking=confirmation))
+                def forbidden(*args,**kwargs):self.fail('lost confirmation replayed financial work')
+                runner=types.SimpleNamespace(command=command,resident_fresh=forbidden,settle_resident=forbidden,
+                    prepare_staking=forbidden,until=forbidden,api=forbidden)
+                if case in ('current','cached'):
+                    self.assertEqual(ns['settle'](runner,'old-exit',1,forbidden),confirmation)
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONFIRMATION_UNRESOLVED_QUERY_ONLY$'):
+                        ns['settle'](runner,'old-exit',1,forbidden)
+                self.assertEqual(calls,[('old-exit-confirmation-observation',1,dict(op='lookup_confirmation',plan=plan))])
+                self.assertEqual({p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()},pins)
+                self.assertFalse((root/'results/old-exit-confirmed.json').exists())
+
+    def test_confirmed_resident_without_join_export_witness_is_query_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns=self.load(root,'settle')
+            (root/'requests/new-close-session.json').write_text('{}')
+            confirmed=dict(response=dict(staking=dict(transaction='11'*32,height=9)))
+            (root/'results/new-close-confirmed.json').write_text(json.dumps(confirmed))
+            runner=types.SimpleNamespace(resident_fresh=lambda *a:self.fail('completed namespace redispatched'))
+            with self.assertRaisesRegex(RuntimeError,'^S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL$'):
+                ns['settle'](runner,'new-close',1,{})
+            (root/'results/new-close-session-finished.json').write_text(json.dumps(dict(operation_complete=True)))
+            with self.assertRaisesRegex(RuntimeError,'^S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL$'):
+                ns['settle'](runner,'new-close',1,{})
+            (root/'results/new-close-prove-candidate.json').write_text('{}')
+            self.assertEqual(ns['settle'](runner,'new-close',1,{}),confirmed['response']['staking'])
+
+    def test_confirmed_resident_export_continuation_keeps_original_parent_and_never_dispatches(self):
+        for expired in (False,True):
+            with self.subTest(expired=expired), tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+                ns=self.load(root,'settle'); parent=time.monotonic_ns()+30*10**9
+                original=time.monotonic_ns()-1 if expired else parent-10**9
+                (root/'requests/new-close-session.json').write_text('{}')
+                (root/'results/new-close-session.json').write_text(json.dumps(dict(identity=dict(original_deadline_monotonic_ns=str(original)))))
+                confirmed=dict(response=dict(staking=dict(transaction='11'*32,height=9)))
+                (root/'results/new-close-confirmed.json').write_text(json.dumps(confirmed))
+                retained={p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()}
+                calls=[]
+                def forbidden(*args,**kwargs):self.fail('confirmed operation redispatched')
+                runner=types.SimpleNamespace(capture=types.SimpleNamespace(deadline_ns=parent),roles={},
+                    resident_fresh=forbidden,settle_resident=forbidden,prepare_staking=forbidden,command=forbidden)
+                def phase(capture,roles,name,height,**env):
+                    calls.append(name); self.assertEqual(name,'owner-session-export'); self.assertEqual(height,10)
+                    self.assertEqual(env['CEC_NAM_PHASE_DEADLINE_NS'],str(original))
+                    self.assertEqual(env['CEC_DPOS_S06_SESSION'],str(root/'requests/new-close-session.json'))
+                    (root/'results/new-close-session-finished.json').write_text(json.dumps(dict(operation_complete=True)))
+                    (root/'results/new-close-prove-candidate.json').write_text('{}')
+                ns['phase']=phase
+                if expired:
+                    with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_EXPORT_PARENT_EXPIRED$'):
+                        ns['settle'](runner,'new-close',1,forbidden)
+                    self.assertEqual(calls,[])
+                else:
+                    self.assertEqual(ns['settle'](runner,'new-close',1,forbidden),confirmed['response']['staking'])
+                    self.assertEqual(calls,['owner-session-export'])
+                self.assertTrue(all(p.read_bytes()==raw for p,raw in retained.items()))
+
+
+
+
+class S06SnapshotProducerLineageTests(unittest.TestCase):
+    load = S06FastControllerTests.load
+
+    def test_multi_output_selection_keeps_exact_producer_and_current_sdk_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'results').mkdir();(root/'requests').mkdir()
+            a,b,pool='11'*32,'22'*32,'33'*32
+            path=root/'results/producer-prepare.json'
+            path.write_text(json.dumps(dict(response=dict(staking=dict(outputs=[a,b])))))
+            ns=self.load(root,'lineage_claim')
+            runner=types.SimpleNamespace(plan=dict(offered_fee_atoms=1))
+            rows=[dict(claim=a,pool=pool,**{'class':3}),dict(claim=b,pool=pool,**{'class':7})]
+            call=lambda claims:ns['lineage_claim'](runner,'producer','consumer',7,pool,'realize',claims,allow_multiple=True)
+            self.assertEqual(call(rows),rows[1])
+            for claims in [rows[:1],[dict(rows[1],claim='44'*32)],
+                           [dict(rows[1],pool='44'*32)],[rows[1],rows[1]]]:
+                with self.subTest(claims=claims),self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ORIGINAL_EXIT_LINEAGE_METADATA$'):
+                    call(claims)
+            retained=root/'requests/consumer-prepare.json'
+            retained.write_text(json.dumps(dict(operation=dict(op='realize',fee=1,claim=a))))
+            original=retained.read_bytes()
+            with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_ORIGINAL_EXIT_LINEAGE$'):
+                call(rows)
+            self.assertEqual(retained.read_bytes(),original)
+            retained.unlink()
+            for outputs in [[a,a],[],[a,'foreign']]:
+                path.write_text(json.dumps(dict(response=dict(staking=dict(outputs=outputs)))))
+                with self.subTest(outputs=outputs),self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ORIGINAL_EXIT_LINEAGE_OUTPUT$'):
+                    call(rows)
+
+
+
+
+class S06RetainedControllerDeadlineTests(unittest.TestCase):
+    def test_supplement_preserves_birth_bound_and_refuses_duplicate_or_renewed_controller(self):
+        source=DRIVER.with_name('dpos-s06.py');tree=ast.parse(source.read_text())
+        ctor=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='__init__')
+        block=None
+        for node in ast.walk(ctor):
+            for _,items in ast.iter_fields(node):
+                if isinstance(items,list):
+                    for i,item in enumerate(items):
+                        if isinstance(item,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='prior' for t in item.targets):
+                            block=items[i:i+3]
+        self.assertIsNotNone(block)
+        code=compile(ast.Module(body=block,type_ignores=[]),str(source),'exec')
+        boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        ticks=int(Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')',1)[1].split()[19])
+        bound=ticks*10**9//os.sysconf('SC_CLK_TCK')+50400*10**9
+        record=dict(boot_id=boot,pid=2147483647,start_ticks=ticks,deadline_ns=bound)
+        def need(ok,why):
+            if not ok:raise RuntimeError(why)
+        def check(prior):
+            ns=dict(supplement=dict(provenance=dict(retained_controller=prior)),root=Path('/disposable/primary'),
+                    ROOTS=(Path('/disposable/preflight'),Path('/disposable/primary')),need=need,Path=Path,
+                    os=os,time=time,policy=lambda p:dict(controller_seconds=50400),retained_deadline=None)
+            exec(code,ns);return ns['retained_deadline']
+        self.assertEqual(check(record),bound)
+        for prior,why in [(None,'S06_PRIMARY_REQUIRES_ORIGINAL_CONTROLLER_DEADLINE'),
+                          (dict(record,boot_id='foreign'),'S06_RETAINED_CONTROLLER_IDENTITY'),
+                          (dict(record,pid=os.getpid()),'S06_PREVIOUS_CONTROLLER_STILL_LIVE'),
+                          (dict(record,deadline_ns=bound+1),'S06_ORIGINAL_CONTROLLER_DEADLINE_BOUND'),
+                          (dict(record,deadline_ns=time.monotonic_ns()-1),'S06_ORIGINAL_CONTROLLER_DEADLINE_BOUND')]:
+            with self.subTest(why=why),self.assertRaisesRegex(RuntimeError,'^'+why+'$'):
+                check(prior)
 
 
 if __name__ == "__main__":

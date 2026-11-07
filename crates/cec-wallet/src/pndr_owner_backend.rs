@@ -142,6 +142,8 @@ pub(crate) enum ReleaseTarget {
 }
 pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) crypto: Arc<NativeCrypto>,
+    pub(crate) staking_config: Option<crate::cli::Config>,
+    pub(crate) staking_genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
     pub(crate) seal_worker: Arc<PinnedSealWorker>,
     pub(crate) seal_timeout: Duration,
     pub(crate) proof_timeout: Duration,
@@ -176,6 +178,53 @@ enum Phase {
 fn protection_inflight(phase: Phase, command: Id, inflight: Option<(JobTicket, Pool)>) -> bool {
     matches!(phase, Phase::ProtectionFlight | Phase::ReleaseFlight)
         && inflight.is_some_and(|(ticket, pool)| pool == Pool::Network && ticket.id == command)
+}
+fn protection_query_deferral(
+    request: &TypedRuntimeCommand,
+    command: [u8; 16],
+    native_command: Id,
+    phase: Phase,
+    inflight: Option<(JobTicket, Pool)>,
+) -> Option<RuntimeResponse> {
+    let TypedRuntimeCommand::ContactPayment {
+        operation: Command::Query { command_id },
+    } = request
+    else {
+        return None;
+    };
+    if local(command_id).ok() != Some(command)
+        || !protection_inflight(phase, native_command, inflight)
+    {
+        return None;
+    }
+    // This is only a busy observation of the exact owned job. No cached
+    // wallet state, financial result, or current authority is asserted.
+    let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
+    response.error_code = Some(ResponseCode::TransportBusy);
+    response.command_id = Some(command_id.clone());
+    Some(response)
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+fn staking_status_deferral(
+    request: &TypedRuntimeCommand,
+    staking: Option<Id>,
+    inflight: Option<(JobTicket, Pool)>,
+) -> Option<RuntimeResponse> {
+    if !matches!(
+        request,
+        TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Status
+        }
+    ) || !staking.is_some_and(|plan| inflight.is_some_and(|(ticket, _)| ticket.id == plan))
+    {
+        return None;
+    }
+    // This says only that the owner's exact detached job is still in flight.
+    // Do not queue provider reads behind its submission or delay applying a
+    // proof result just to poll it. No state, proof or authority is asserted.
+    let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
+    response.error_code = Some(ResponseCode::TransportBusy);
+    Some(response)
 }
 fn unavailable_current_refresh(
     authority: &Authority,
@@ -215,9 +264,18 @@ struct Pending {
     protection: Option<ProtectionJob>,
     initial_observed: bool,
 }
-pub(crate) struct OwnerProofJob {
-    intent: PndrProofIntent,
-    crypto: Arc<NativeCrypto>,
+pub(crate) enum OwnerProofJob {
+    Payment {
+        intent: PndrProofIntent,
+        crypto: Arc<NativeCrypto>,
+    },
+    #[cfg(feature = "pndr-local-network-candidate")]
+    Staking(crate::dpos_owner::DposProofJob),
+}
+pub(crate) enum OwnerProofResult {
+    Payment(PndrProofResult),
+    #[cfg(feature = "pndr-local-network-candidate")]
+    Staking(crate::dpos_owner::DposProofResult),
 }
 pub(crate) struct SealPart {
     output: usize,
@@ -233,6 +291,8 @@ impl Drop for SealPart {
     }
 }
 pub(crate) enum OwnerNetworkJob {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    StakingSubmit(crate::dpos_owner::DposSubmitJob),
     Protection(ProtectionJob),
     Request {
         command: Option<[u8; 16]>,
@@ -249,6 +309,8 @@ pub(crate) enum OwnerNetworkJob {
     },
 }
 pub(crate) enum OwnerNetworkResult {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    StakingSubmitted(crate::dpos_owner::DposSubmitResult),
     Protection(ProtectionResult),
     Request {
         command: Option<[u8; 16]>,
@@ -271,6 +333,11 @@ pub(crate) struct PndrOwnerBackend {
     policy: Policy,
     policy_id: Id,
     pending: Option<Pending>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    staking_proof: Option<(Id, crate::dpos_owner::DposProofJob)>,
+    staking_inflight: Option<Id>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    staking_submit: Option<(Id, crate::dpos_owner::DposSubmitJob)>,
     inflight: Option<(JobTicket, Pool)>,
     owner_recovery: Option<OwnerRecoveryPermit>,
     pending_request: Option<[u8; 16]>,
@@ -438,7 +505,7 @@ mod protection_responsiveness_tests {
     impl Backend for Model {
         type ProofJob = OwnerProofJob;
         type NetworkJob = OwnerNetworkJob;
-        type ProofResult = PndrProofResult;
+        type ProofResult = OwnerProofResult;
         type NetworkResult = OwnerNetworkResult;
         fn execute(
             &mut self,
@@ -659,6 +726,179 @@ mod protection_responsiveness_tests {
     }
 
     #[test]
+    fn protection_query_defers_only_the_matching_inflight_operation() {
+        let command = [17; 16];
+        let native_command = [18; 32];
+        let query = TypedRuntimeCommand::ContactPayment {
+            operation: Command::Query {
+                command_id: hex::encode(command),
+            },
+        };
+        let ticket = JobTicket {
+            id: native_command,
+            generation: 9,
+        };
+        for phase in [Phase::ProtectionFlight, Phase::ReleaseFlight] {
+            let response = protection_query_deferral(
+                &query,
+                command,
+                native_command,
+                phase,
+                Some((ticket, Pool::Network)),
+            )
+            .unwrap();
+            assert!(response.status == ResponseStatus::Deferred);
+            assert!(response.error_code == Some(ResponseCode::TransportBusy));
+            assert_eq!(response.command_id, Some(hex::encode(command)));
+            assert!(response.contact_payment.is_none());
+            assert!(response.payload.is_none());
+            assert!(response.received_spendability.is_none());
+        }
+        for (phase, inflight) in [
+            (Phase::ProtectionReady, Some((ticket, Pool::Network))),
+            (Phase::ReleaseReady, Some((ticket, Pool::Network))),
+            (Phase::Deferred, Some((ticket, Pool::Network))),
+            (Phase::ProtectionFlight, None),
+            (Phase::ReleaseFlight, None),
+            (Phase::ProtectionFlight, Some((ticket, Pool::Proof))),
+            (
+                Phase::ProtectionFlight,
+                Some((
+                    JobTicket {
+                        id: [19; 32],
+                        ..ticket
+                    },
+                    Pool::Network,
+                )),
+            ),
+        ] {
+            assert!(
+                protection_query_deferral(&query, command, native_command, phase, inflight)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn protection_query_keeps_other_commands_on_the_refresh_path() {
+        let command = [17; 16];
+        let native_command = [18; 32];
+        let inflight = Some((
+            JobTicket {
+                id: native_command,
+                generation: 9,
+            },
+            Pool::Network,
+        ));
+        for request in [
+            TypedRuntimeCommand::Status,
+            TypedRuntimeCommand::Sync,
+            TypedRuntimeCommand::CommandStatus {
+                command_id: hex::encode(command),
+            },
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Continue {
+                    command_id: hex::encode(command),
+                },
+            },
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::FeeEvidence {
+                    command_id: hex::encode(command),
+                },
+            },
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Query {
+                    command_id: hex::encode([19; 16]),
+                },
+            },
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Query {
+                    command_id: "invalid".into(),
+                },
+            },
+        ] {
+            assert!(
+                protection_query_deferral(
+                    &request,
+                    command,
+                    native_command,
+                    Phase::ProtectionFlight,
+                    inflight,
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_status_defers_only_an_actual_owned_flight_without_state() {
+        use crate::dpos_owner::Command as Staking;
+        let plan = [41; 32];
+        let status = TypedRuntimeCommand::Staking {
+            operation: Staking::Status,
+        };
+        let ticket = JobTicket {
+            id: plan,
+            generation: 9,
+        };
+        for pool in [Pool::Proof, Pool::Network] {
+            let response = staking_status_deferral(&status, Some(plan), Some((ticket, pool)))
+                .expect("exact owned worker can report only busy");
+            assert!(response.status == ResponseStatus::Deferred);
+            assert!(response.error_code == Some(ResponseCode::TransportBusy));
+            assert!(response.command_id.is_none());
+            assert!(response.staking.is_none());
+            assert!(response.payload.is_none());
+            assert!(response.contact_payment.is_none());
+            assert!(response.received_spendability.is_none());
+        }
+        // A queued, completed, missing or differently bound job must use the
+        // full current-state path. A ticket alone is never staking authority.
+        for (staking, inflight) in [
+            (None, None),
+            (Some(plan), None),
+            (None, Some((ticket, Pool::Proof))),
+            (Some([42; 32]), Some((ticket, Pool::Network))),
+        ] {
+            assert!(staking_status_deferral(&status, staking, inflight).is_none());
+        }
+        for operation in [
+            Staking::Prove {
+                plan: hex::encode(plan),
+            },
+            Staking::Submit {
+                plan: hex::encode(plan),
+            },
+            Staking::Confirm {
+                plan: hex::encode(plan),
+            },
+            Staking::Check {
+                plan: hex::encode(plan),
+            },
+            Staking::LookupConfirmation {
+                plan: hex::encode(plan),
+            },
+            Staking::Sync { height: 12 },
+        ] {
+            assert!(
+                staking_status_deferral(
+                    &TypedRuntimeCommand::Staking { operation },
+                    Some(plan),
+                    Some((ticket, Pool::Network)),
+                )
+                .is_none()
+            );
+        }
+        for request in [TypedRuntimeCommand::Status, TypedRuntimeCommand::Sync] {
+            assert!(
+                staking_status_deferral(&request, Some(plan), Some((ticket, Pool::Proof)))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn protection_refresh_requires_one_same_authority_current_failure() {
         let (_directory, authority) = refusing_authority(PublicationError::Unavailable);
         let selection = [17; 32];
@@ -864,6 +1104,12 @@ impl PndrOwnerBackend {
             || view.context().profile != contact.context.profile
             || view.genesis_hash() != contact.context.genesis
             || services.genesis().ledger().context() != view.context()
+            || config.staking_genesis.ledger().context() != view.context()
+            || config.staking_genesis.ledger().genesis_hash() != view.genesis_hash()
+            || config.staking_genesis.ledger().descriptor().bytes()
+                != services.genesis().ledger().descriptor().bytes()
+            || config.staking_config.is_some()
+                != services.genesis().ledger().descriptor().dpos_s06_local()
             || config.requests.as_ref().is_some_and(|requests| {
                 requests.config.incoming_floor.network != contact.context.network
             })
@@ -963,6 +1209,11 @@ impl PndrOwnerBackend {
             policy,
             policy_id,
             pending: None,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            staking_proof: None,
+            staking_inflight: None,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            staking_submit: None,
             inflight: None,
             owner_recovery: None,
             pending_request: None,
@@ -1246,8 +1497,21 @@ impl PndrOwnerBackend {
         }
         Ok(Response::Activity { items, next_after })
     }
+    fn staking_busy(&self) -> bool {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            self.staking_proof.is_some()
+                || self.staking_inflight.is_some()
+                || self.staking_submit.is_some()
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            false
+        }
+    }
     fn frozen(&self) -> bool {
         self.pending.is_some()
+            || self.staking_busy()
             || self.pending_request.is_some() && !self.request_deferred
             || self.inflight.is_some()
     }
@@ -1470,6 +1734,76 @@ impl PndrOwnerBackend {
             TypedRuntimeCommand::Sync => {
                 self.queue_discovery();
                 Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            TypedRuntimeCommand::Staking { operation } => {
+                if !operation.valid()
+                    || !self
+                        .services
+                        .genesis()
+                        .ledger()
+                        .descriptor()
+                        .dpos_s06_local()
+                {
+                    return Err(WalletError::Network);
+                }
+                if !matches!(&operation, crate::dpos_owner::Command::Status)
+                    && (self.frozen() || self.policy.paused)
+                {
+                    return Err(WalletError::Busy);
+                }
+                let config = self
+                    .config
+                    .staking_config
+                    .as_ref()
+                    .ok_or(WalletError::Network)?;
+                let mut owner = crate::dpos_owner::DposOwnerContext {
+                    wallet: &mut self.wallet,
+                    view: &mut self.view,
+                    config,
+                    genesis: &self.config.staking_genesis,
+                };
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.staking = Some(match operation {
+                    crate::dpos_owner::Command::Prove { plan } => {
+                        let identity = full_id(&plan)?;
+                        if let Some(job) = owner.prepare_proof(
+                            identity,
+                            checked_proof_deadline(
+                                Instant::now() + self.config.proof_timeout,
+                                self.config.observation_deadline,
+                                Instant::now(),
+                            )?,
+                            Some(&self.services),
+                        )? {
+                            self.staking_proof = Some((identity, job));
+                            response.status = ResponseStatus::Accepted;
+                            serde_json::json!({"plan":plan,"proof":"QUEUED"})
+                        } else {
+                            owner.command(
+                                crate::dpos_owner::Command::Check { plan },
+                                &self.services,
+                            )?
+                        }
+                    }
+                    crate::dpos_owner::Command::Submit { plan } => {
+                        let identity = full_id(&plan)?;
+                        let job = owner.prepare_submit(
+                            identity,
+                            &self.services,
+                            self.config.observation_deadline,
+                            match &self.config.release {
+                                ReleaseTarget::Local { selection, .. } => selection.native_ready(),
+                                _ => None,
+                            },
+                        )?;
+                        self.staking_submit = Some((identity, job));
+                        response.status = ResponseStatus::Accepted;
+                        serde_json::json!({"plan":plan,"submission":"QUEUED"})
+                    }
+                    operation => owner.command(operation, &self.services)?,
+                });
+                Ok(response)
             }
             TypedRuntimeCommand::ContactPayment { operation } => {
                 if !operation.valid() {
@@ -2098,13 +2432,14 @@ impl PndrOwnerBackend {
 impl Backend for PndrOwnerBackend {
     type ProofJob = OwnerProofJob;
     type NetworkJob = OwnerNetworkJob;
-    type ProofResult = PndrProofResult;
+    type ProofResult = OwnerProofResult;
     type NetworkResult = OwnerNetworkResult;
     fn retain_late_observations(&self) -> bool {
         // A completed late read is reusable only while neither selection lane
         // can advance or defer work, including select_work(None) mutations.
         // Completed last_discovery DATA alone schedules no background work.
         self.pending.is_none()
+            && !self.staking_busy()
             && self.inflight.is_none()
             && self.pending_request.is_none()
             && self.request_work.is_none()
@@ -2116,6 +2451,32 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(response) =
+            staking_status_deferral(&request.command, self.staking_inflight, self.inflight)
+        {
+            return Ok(response);
+        }
+        // A query of the detached protection job must not queue Current behind
+        // that job on the same serial coordinator just to report it is busy.
+        // Every other request, and this query after the flight ends, retains
+        // the ordinary fresh view checks below.
+        if let Some(response) = self
+            .pending
+            .as_ref()
+            .filter(|p| p.native.is_some())
+            .and_then(|pending| {
+                protection_query_deferral(
+                    &request.command,
+                    pending.operation.command,
+                    pending.operation.native_command,
+                    pending.phase,
+                    self.inflight,
+                )
+            })
+        {
+            return Ok(response);
+        }
         let recovery_targeted = match &request.command {
             TypedRuntimeCommand::ContactPayment {
                 operation:
@@ -2161,7 +2522,16 @@ impl Backend for PndrOwnerBackend {
             .as_ref()
             .and_then(|authority| authority.diagnostic_position().ok());
         let selection = self.view.selection_hash();
-        if let Err(error) = self.wallet.refresh_view(&mut self.view) {
+        #[cfg(test)]
+        let refresh_started = Instant::now();
+        let refreshed = self.wallet.refresh_view(&mut self.view);
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_OWNER_REFRESH stage=EXECUTE_BEFORE elapsed_ms={} ok={}",
+            refresh_started.elapsed().as_millis(),
+            refreshed.is_ok()
+        );
+        if let Err(error) = refreshed {
             if let (Some(authority), Some(before)) = (protection_authority.as_ref(), before) {
                 if unavailable_current_refresh(authority, before, selection, &error) {
                     let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
@@ -2181,9 +2551,16 @@ impl Backend for PndrOwnerBackend {
         // Workflow/contact commits advance the same encrypted joint selection.
         // Keep the genuine native view bound to that selected head before a
         // later signing/import job; this creates no new financial observation.
-        self.wallet
-            .refresh_view(&mut self.view)
-            .map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
+        #[cfg(test)]
+        let refresh_started = Instant::now();
+        let refreshed = self.wallet.refresh_view(&mut self.view);
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_OWNER_REFRESH stage=EXECUTE_AFTER elapsed_ms={} ok={}",
+            refresh_started.elapsed().as_millis(),
+            refreshed.is_ok()
+        );
+        refreshed.map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
@@ -2206,7 +2583,27 @@ impl Backend for PndrOwnerBackend {
         if self.policy.paused || self.inflight.is_some() {
             return Ok(None);
         }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if pool == Pool::Network {
+            if let Some((plan, job)) = self.staking_submit.take() {
+                let ticket = self.ticket(plan, pool).map_err(|_| ActorError::Backend)?;
+                self.staking_inflight = Some(plan);
+                return Ok(Some(WorkJob::Network {
+                    ticket,
+                    job: OwnerNetworkJob::StakingSubmit(job),
+                }));
+            }
+        }
         if pool == Pool::Proof {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if let Some((plan, job)) = self.staking_proof.take() {
+                let ticket = self.ticket(plan, pool).map_err(|_| ActorError::Backend)?;
+                self.staking_inflight = Some(plan);
+                return Ok(Some(WorkJob::Proof {
+                    ticket,
+                    job: OwnerProofJob::Staking(job),
+                }));
+            }
             let Some(mut pending) = self.pending.take() else {
                 return Ok(None);
             };
@@ -2423,7 +2820,7 @@ impl Backend for PndrOwnerBackend {
                     .map_err(|error| terminal_backend_error("proof_handoff_deadline", &error))?;
                     Ok(Some(WorkJob::Proof {
                         ticket,
-                        job: OwnerProofJob {
+                        job: OwnerProofJob::Payment {
                             intent,
                             crypto: self.config.crypto.clone(),
                         },
@@ -2640,11 +3037,26 @@ impl Backend for PndrOwnerBackend {
         }
     }
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
-        proof_stage("WORKER", || job.intent.prove_current(&job.crypto))
-            .map_err(|_| WorkerError::Failed)
+        match job {
+            OwnerProofJob::Payment { intent, crypto } => {
+                proof_stage("WORKER", || intent.prove_current(&crypto))
+                    .map(OwnerProofResult::Payment)
+                    .map_err(|_| WorkerError::Failed)
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            OwnerProofJob::Staking(job) => job
+                .run()
+                .map(OwnerProofResult::Staking)
+                .map_err(|_| WorkerError::Failed),
+        }
     }
     fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError> {
         match job {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            OwnerNetworkJob::StakingSubmit(job) => job
+                .run()
+                .map(OwnerNetworkResult::StakingSubmitted)
+                .map_err(|_| WorkerError::Failed),
             OwnerNetworkJob::Protection(job) => job
                 .run()
                 .map(OwnerNetworkResult::Protection)
@@ -2705,8 +3117,37 @@ impl Backend for PndrOwnerBackend {
             return Ok(Apply::StaleRetained);
         }
         self.inflight = None;
+        if matches!(
+            &result,
+            WorkerResult::Proof(Err(_)) | WorkerResult::Network(Err(_))
+        ) && self.staking_inflight == Some(ticket.id)
+        {
+            self.staking_inflight = None;
+            return Ok(Apply::DeferredRetained);
+        }
         let request_work = self.request_work.take();
         let applied = match result {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            WorkerResult::Network(Ok(OwnerNetworkResult::StakingSubmitted(result))) => {
+                if self.staking_inflight != Some(ticket.id) || result.plan != ticket.id {
+                    return Ok(Apply::StaleRetained);
+                }
+                self.staking_inflight = None;
+                (|| -> Result<()> {
+                    let config = self
+                        .config
+                        .staking_config
+                        .as_ref()
+                        .ok_or(WalletError::Network)?;
+                    crate::dpos_owner::DposOwnerContext {
+                        wallet: &mut self.wallet,
+                        view: &mut self.view,
+                        config,
+                        genesis: &self.config.staking_genesis,
+                    }
+                    .record_submission(result)
+                })()
+            }
             WorkerResult::Network(Ok(OwnerNetworkResult::Request { command, result })) => {
                 let matches = match (request_work, command) {
                     (Some(RequestWork::Outgoing(expected)), Some(command)) => {
@@ -2758,7 +3199,28 @@ impl Backend for PndrOwnerBackend {
                     Ok(())
                 })()
             }
-            WorkerResult::Proof(Ok(result)) => {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            WorkerResult::Proof(Ok(OwnerProofResult::Staking(result))) => {
+                if self.staking_inflight != Some(ticket.id) || result.plan != ticket.id {
+                    return Ok(Apply::StaleRetained);
+                }
+                self.staking_inflight = None;
+                (|| -> Result<()> {
+                    let config = self
+                        .config
+                        .staking_config
+                        .as_ref()
+                        .ok_or(WalletError::Network)?;
+                    crate::dpos_owner::DposOwnerContext {
+                        wallet: &mut self.wallet,
+                        view: &mut self.view,
+                        config,
+                        genesis: &self.config.staking_genesis,
+                    }
+                    .commit_proof(result)
+                })()
+            }
+            WorkerResult::Proof(Ok(OwnerProofResult::Payment(result))) => {
                 let matches = self.pending.as_ref().is_some_and(|p| {
                     p.operation.native_command == ticket.id && p.phase == Phase::ProofFlight
                 });
@@ -2905,9 +3367,16 @@ impl Backend for PndrOwnerBackend {
             }
             _ => Err(WalletError::RecoveryGuarded),
         };
-        self.wallet
-            .refresh_view(&mut self.view)
-            .map_err(|_| ActorError::Backend)?;
+        #[cfg(test)]
+        let refresh_started = Instant::now();
+        let refreshed = self.wallet.refresh_view(&mut self.view);
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_OWNER_REFRESH stage=APPLY_RESULT elapsed_ms={} ok={}",
+            refresh_started.elapsed().as_millis(),
+            refreshed.is_ok()
+        );
+        refreshed.map_err(|_| ActorError::Backend)?;
         match applied {
             Ok(()) => Ok(Apply::Applied),
             Err(error) => {
@@ -2948,6 +3417,9 @@ impl Backend for PndrOwnerBackend {
             .is_some_and(|(expected, _)| expected == ticket)
         {
             self.inflight = None;
+            if self.staking_inflight == Some(ticket.id) {
+                self.staking_inflight = None;
+            }
             let work = self.request_work.take();
             self.defer_request_work(work);
             if work.is_none() && ticket.id == self.policy_id && self.discovery_allowed() {
@@ -2973,6 +3445,12 @@ impl Backend for PndrOwnerBackend {
         if reason == DeferReason::Stopping {
             self.owner_recovery = None;
             self.inflight = None;
+            #[cfg(feature = "pndr-local-network-candidate")]
+            {
+                self.staking_proof = None;
+                self.staking_submit = None;
+            }
+            self.staking_inflight = None;
             let work = self.request_work.take();
             self.defer_request_work(work);
             self.defer_pending(&WalletError::RecoveryGuarded);

@@ -391,11 +391,15 @@ pub(super) fn projection(
     };
     let mut sources = BTreeSet::new();
     let mut destinations = BTreeSet::new();
-    let total = accounts.values().try_fold(0u128, |s, p| {
-        s.checked_add(u128::from(p.initial_assets.get()))
-            .and_then(|v| v.checked_add(p.funded_rewards))
-            .ok_or(Reject::Bounds)
-    })?;
+    let total = accounts
+        .values()
+        .try_fold(0u128, |s, p| {
+            s.checked_add(u128::from(p.pool.backing.get()))
+                .and_then(|v| v.checked_add(u128::from(p.commission.reserve.get())))
+                .and_then(|v| v.checked_add(u128::from(p.held.get())))
+                .and_then(|v| v.checked_add(u128::from(p.unbonded.get())))
+        })
+        .ok_or(Reject::Bounds)?;
     let gross = (u128::from(cec_nam::dpos::MAX)
         .checked_sub(total)
         .ok_or(Reject::Bounds)?)

@@ -20,6 +20,8 @@ const NAM_S10_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S
 const NAM_S12_PREFLIGHT_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 const NAM_S12_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
+const DPOS_S06_PREFLIGHT_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[1];
+const DPOS_S06_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[0];
 const DPOS_I5_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 const DPOS_P6_ROOT: &str =
@@ -32,7 +34,7 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 14] = [
+const ROOTS: [&str; 16] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -41,6 +43,8 @@ const ROOTS: [&str; 14] = [
     NAM_S10_ROOT,
     NAM_S12_PREFLIGHT_ROOT,
     NAM_S12_ROOT,
+    DPOS_S06_PREFLIGHT_ROOT,
+    DPOS_S06_ROOT,
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
@@ -53,23 +57,7 @@ const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
 // Current enrollment and delivery-key services share no archive/control parser.
 const TAG: &[u8] = b"PNDRS17A\x01";
 fn s28_scope(paths: &[&Path]) -> Result<()> {
-    let roots = [
-        NAM_S07_ROOT,
-        NAM_S08_ROOT,
-        NAM_S08_SECOND_ROOT,
-        NAM_S09_ROOT,
-        NAM_S10_PREFLIGHT_ROOT,
-        NAM_S10_ROOT,
-        NAM_S12_PREFLIGHT_ROOT,
-        NAM_S12_ROOT,
-        DPOS_I5_ROOT,
-        DPOS_P6_ROOT,
-        DPOS_P7_ROOT,
-        DPOS_P9_ROOT,
-        DPOS_P10_ROOT,
-        DPOS_P11_ROOT,
-    ];
-    let selected = roots
+    let selected = ROOTS
         .iter()
         .find(|root| paths.first().is_some_and(|path| path.starts_with(root)))
         .ok_or(Error::Permission)?;
@@ -288,6 +276,8 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(NAM_S10_ROOT)
                 || original_path.starts_with(NAM_S12_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S12_ROOT)
+                || original_path.starts_with(DPOS_S06_PREFLIGHT_ROOT)
+                || original_path.starts_with(DPOS_S06_ROOT)
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
@@ -541,6 +531,62 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn dpos_s06_archive_requires_exact_fresh_fixture_and_original_pair_framing() {
+        for selected in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT] {
+            let root = Path::new(selected);
+            let original = root.join("restored/bob/original-inputs/original");
+            let backend = root.join("restored/bob/original-inputs/software-backend");
+            assert!(s28_scope(&[&original, &backend, &root.join("q/enrollment")]).is_ok());
+            assert!(
+                s28_scope(&[&original, &Path::new(NAM_S12_ROOT).join("q/enrollment")]).is_err()
+            );
+            let other = Path::new(if selected == DPOS_S06_ROOT {
+                DPOS_S06_PREFLIGHT_ROOT
+            } else {
+                DPOS_S06_ROOT
+            });
+            assert!(s28_scope(&[&original, &other.join("q/enrollment")]).is_err());
+            let mut request = S28_LOCAL_TAG.to_vec();
+            request.push(2);
+            for path in [&original, &backend] {
+                let raw = path.as_os_str().as_encoded_bytes();
+                request.extend((raw.len() as u32).to_be_bytes());
+                request.extend(raw);
+            }
+            assert!(matches!(run(&request), Err(Error::Context)));
+            for text in [
+                format!("{selected}-other/q/enrollment"),
+                format!("{selected}/q/../p/enrollment"),
+                format!("{selected}//q/enrollment"),
+            ] {
+                assert!(inside(Path::new(&text)).is_err());
+            }
+        }
+        for refused in [
+            "preflight-01",
+            "preflight-03",
+            "preflight-04",
+            "preflight-05",
+            "preflight-06",
+            "run-01",
+            "run-03",
+            "run-04",
+        ] {
+            let other = Path::new(DPOS_S06_ROOT)
+                .parent()
+                .unwrap()
+                .join(refused)
+                .join("q/enrollment");
+            assert!(inside(&other).is_err());
+        }
+        let retained = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1",
+        );
+        for name in ["preflight-06", "run-04"] {
+            assert!(inside(&retained.join(name).join("q/enrollment")).is_err());
+        }
+    }
+    #[test]
     fn nam_s12_archive_requires_exact_fixture_and_i5_framing() {
         for retained in ["preflight-01", "preflight-02", "preflight-03"] {
             let retained = Path::new(NAM_S12_ROOT)
@@ -697,13 +743,30 @@ mod tests {
     #[test]
     #[ignore = "requires CEC_P11_ARCHIVE_WORKER, CEC_P11_ARCHIVE_WORKER_SHA256 and bubblewrap"]
     fn p11_frozen_binary_accepts_original_and_imported_namespaces_and_refuses_substitution() {
-        use sha2::{Digest, Sha256};
-        use std::{os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
         let worker =
             PathBuf::from(std::env::var_os("CEC_P11_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
         let expected = std::env::var("CEC_P11_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        frozen_archive_namespaces(Path::new(DPOS_P11_ROOT), &worker, &expected);
+    }
+
+    /// Real enrollment/key opening in a mount overlay; no prospective or retained
+    /// fixture, original wallet, provider or financial operation is accessed.
+    #[test]
+    #[ignore = "requires CEC_S06_ARCHIVE_WORKER, CEC_S06_ARCHIVE_WORKER_SHA256 and bubblewrap"]
+    fn s06_frozen_binary_accepts_current_namespaces_and_refuses_retired_roots() {
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_S06_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected = std::env::var("CEC_S06_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        for root in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT] {
+            frozen_archive_namespaces(Path::new(root), &worker, &expected);
+        }
+    }
+
+    fn frozen_archive_namespaces(root: &Path, worker: &Path, expected: &str) {
+        use sha2::{Digest, Sha256};
+        use std::{os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
         assert!(worker.is_absolute() && worker.canonicalize().unwrap() == worker);
-        assert!(!worker.starts_with(Path::new(DPOS_P11_ROOT).parent().unwrap().parent().unwrap()));
+        assert!(!worker.starts_with(root.parent().unwrap().parent().unwrap()));
         let metadata = fs::symlink_metadata(&worker).unwrap();
         assert!(metadata.is_file() && !metadata.file_type().is_symlink());
         assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
@@ -725,7 +788,7 @@ mod tests {
         };
         check_worker();
         let owned = std::env::temp_dir().join(format!(
-            "cec-p11-frozen-archive-{}-{}",
+            "cec-frozen-archive-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -747,22 +810,27 @@ mod tests {
             file.sync_all().unwrap();
         };
         write_private(
-            &owned.join("P11-ARCHIVE-PREFLIGHT"),
+            &owned.join("ARCHIVE-NAMESPACE-PREFLIGHT"),
             b"disposable synthetic backend only\n",
         );
-        for path in [
-            "w",
-            "w/operator",
-            "restored",
-            "restored/operator",
-            "restored/operator/original-inputs",
-        ] {
+        let namespaces = if root == Path::new(DPOS_P11_ROOT) {
+            [
+                ("original", "w/operator"),
+                ("imported", "restored/operator/original-inputs"),
+            ]
+        } else {
+            [
+                ("original", "w/p"),
+                ("imported", "restored/bob/original-inputs"),
+            ]
+        };
+        for (_, path) in namespaces {
             fs::DirBuilder::new()
                 .mode(0o700)
+                .recursive(true)
                 .create(shadow.join(path))
                 .unwrap();
         }
-        let root = Path::new(DPOS_P11_ROOT);
         let encode = |tag: &[u8], role: u8, paths: &[&Path]| {
             let mut raw = tag.to_vec();
             raw.push(role);
@@ -805,10 +873,7 @@ mod tests {
             output
         };
         let context = [1u8; 160];
-        for (name, relative) in [
-            ("original", "w/operator"),
-            ("imported", "restored/operator/original-inputs"),
-        ] {
+        for (name, relative) in namespaces {
             let source = root.join(relative).join("original");
             let backend = root.join(relative).join("software-backend");
             let host_source = shadow.join(relative).join("original");
@@ -866,7 +931,18 @@ mod tests {
             );
             assert_eq!(codec.status.code(), Some(10));
             assert_eq!(codec.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
-            for (other, suffix) in [("run-02", ""), ("run-03", ""), ("run-01", "-other")] {
+            let foreign_runs = if root == Path::new(DPOS_P11_ROOT) {
+                vec![("run-02", ""), ("run-03", ""), ("run-01", "-other")]
+            } else {
+                vec![
+                    ("run-03", ""),
+                    ("preflight-04", ""),
+                    ("preflight-05", ""),
+                    ("run-04", "-other"),
+                    ("preflight-06", "-other"),
+                ]
+            };
+            for (other, suffix) in foreign_runs {
                 let foreign = root
                     .parent()
                     .unwrap()
@@ -877,6 +953,21 @@ mod tests {
                 );
                 assert_eq!(refused.status.code(), Some(10));
                 assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+            }
+            if [DPOS_S06_ROOT, DPOS_S06_PREFLIGHT_ROOT].contains(&root.to_str().unwrap()) {
+                for retired_name in ["run-01", "preflight-01"] {
+                    let retired = root.parent().unwrap().join(retired_name).join(relative);
+                    let refused = invoke(
+                        &format!("{name}-retired-{retired_name}.request"),
+                        &encode(
+                            TAG,
+                            1,
+                            &[&retired.join("original"), &retired.join("software-backend")],
+                        ),
+                    );
+                    assert_eq!(refused.status.code(), Some(10));
+                    assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+                }
             }
             assert_eq!(
                 fs::read(&host_backend).unwrap(),

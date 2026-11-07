@@ -5,6 +5,11 @@
 //! `cometbft_result_v1`), and dense `checkpoints`. Each row binds height, exact
 //! block/commit byte counts and SHA-256 hashes, plus mandatory replay metadata:
 //! state_hash_hex, root_hex, tree_size and engine_block_hash_hex under `replay`.
+//! A history with validator-set transitions also supplies `native_validators`: an
+//! ascending list of `{height, sha256, bytes}` pins for exact `validators-H.json`
+//! files at every changed header's next height. No-transition histories may omit
+//! the list. `get_native_validators` returns only this pinned, complete DATA; it
+//! grants no membership, power, signing or replay authority.
 //! Capture these fields from committed checkpoint records, never infer them from
 //! a native header. Both native file shapes remain current upstream contracts;
 //! neither is a CEC response representation. Old manifests refuse explicitly.
@@ -32,6 +37,7 @@ use serde_json::json;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, Metadata, OpenOptions},
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -52,6 +58,8 @@ enum Manifest {
         checkpoint_format: CheckpointFormat,
         archived_height: u64,
         checkpoints: Vec<Entry>,
+        #[serde(default)]
+        native_validators: Vec<NativeValidatorsEntry>,
     },
 }
 #[derive(Clone, Copy, Deserialize)]
@@ -91,6 +99,13 @@ struct Entry {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NativeValidatorsEntry {
+    height: u64,
+    sha256: String,
+    bytes: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PublicRpc {
     jsonrpc: String,
     id: Value,
@@ -114,6 +129,7 @@ struct DirectCommit {
 #[derive(Clone)]
 pub struct Corpus {
     checkpoints: Arc<[Checkpoint]>,
+    native_validators: Arc<BTreeMap<u64, Value>>,
 }
 
 fn uid() -> Result<u32> {
@@ -271,6 +287,61 @@ fn checkpoint_shape(raw: &[u8], height: u64, block: bool, format: CheckpointForm
         }
     }
 }
+fn required_validator_height(block: &[u8], height: u64) -> Result<Option<u64>> {
+    let value: Value = serde_json::from_slice(block).map_err(|_| Code::Malformed)?;
+    let result = value.get("result").unwrap_or(&value);
+    let header = &result["block"]["header"];
+    // Legacy envelope-only component fixtures have no native hashes. Such
+    // fixtures remain DATA; the native verifier refuses malformed real headers.
+    if header["validators_hash"].is_null() && header["next_validators_hash"].is_null() {
+        return Ok(None);
+    }
+    let hash = |name: &str| -> Result<[u8; 32]> {
+        let encoded = header[name].as_str().ok_or(Code::Malformed)?;
+        let mut decoded = [0u8; 32];
+        hex::decode_to_slice(encoded, &mut decoded).map_err(|_| Code::Malformed)?;
+        Ok(decoded)
+    };
+    Ok((hash("validators_hash")? != hash("next_validators_hash")?).then_some(height + 1))
+}
+fn validator_data(raw: &[u8], height: u64) -> Result<Value> {
+    let value: Value = serde_json::from_slice(raw).map_err(|_| Code::Malformed)?;
+    let result = value.get("result").unwrap_or(&value);
+    let validators = result["validators"].as_array().ok_or(Code::Malformed)?;
+    let count = validators.len();
+    if !value["error"].is_null()
+        || !matches!(count, 1 | 3 | 4)
+        || result["block_height"].as_str() != Some(height.to_string().as_str())
+        || result["count"].as_str() != Some(count.to_string().as_str())
+        || result["total"].as_str() != Some(count.to_string().as_str())
+    {
+        return Err(Code::Malformed);
+    }
+    let mut seen = BTreeSet::new();
+    let mut total = 0i64;
+    for row in validators {
+        let key = &row["pub_key"];
+        let public: [u8; 32] = cec_api::decode(key["value"].as_str().ok_or(Code::Malformed)?, 32)?
+            .try_into()
+            .map_err(|_| Code::Malformed)?;
+        let power = row["voting_power"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(Code::Malformed)?;
+        total = total.checked_add(power).ok_or(Code::Malformed)?;
+        if key["type"] != "tendermint/PubKeyEd25519"
+            || !seen.insert(public)
+            || power <= 0
+            || total > i64::MAX / 8
+            || (count > 1
+                && row["address"].as_str()
+                    != Some(hex::encode_upper(&Sha256::digest(public)[..20]).as_str()))
+        {
+            return Err(Code::Malformed);
+        }
+    }
+    Ok(value)
+}
 fn digest(raw: &[u8]) -> [u8; 32] {
     Sha256::digest(raw).into()
 }
@@ -286,6 +357,7 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         checkpoint_format: format,
         archived_height,
         checkpoints: entries,
+        native_validators: validator_entries,
     } = manifest;
     if !(1..=MAX_HEIGHT).contains(&archived_height) || entries.len() != archived_height as usize {
         return Err(Code::Malformed);
@@ -293,6 +365,7 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
     let root = manifest_path.parent().ok_or(Code::Malformed)?;
     let mut total = 0usize;
     let mut checkpoints = Vec::with_capacity(entries.len());
+    let mut required_validators = BTreeSet::new();
     for (i, row) in entries.into_iter().enumerate() {
         let pair = row
             .block_bytes
@@ -328,6 +401,9 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         checkpoint_shape(&block, row.height, true, format)?;
         checkpoint_shape(&commit, row.height, false, format)?;
         checked_page_len(HEADER_BYTES, block.len(), commit.len())?;
+        if let Some(height) = required_validator_height(&block, row.height)? {
+            required_validators.insert(height);
+        }
         checkpoints.push(Checkpoint {
             height: row.height,
             block: block.into(),
@@ -335,8 +411,37 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
             replay: row.replay.checked()?,
         });
     }
+    let mut native_validators = BTreeMap::new();
+    let mut previous = 0;
+    for row in validator_entries {
+        total = total.checked_add(row.bytes).ok_or(Code::Malformed)?;
+        if row.height <= previous
+            || row.height > archived_height + 1
+            || !required_validators.contains(&row.height)
+            || row.bytes == 0
+            || row.bytes > cec_api::MAX_NATIVE_VALIDATORS
+            || total > MAX_CORPUS_BYTES
+        {
+            return Err(Code::Malformed);
+        }
+        let raw = read_file(
+            &root.join(format!("validators-{}.json", row.height)),
+            cec_api::MAX_NATIVE_VALIDATORS,
+            Some(row.bytes),
+            owner,
+        )?;
+        if digest(&raw) != cec_api::id(&row.sha256)? {
+            return Err(Code::InvalidProof);
+        }
+        native_validators.insert(row.height, validator_data(&raw, row.height)?);
+        previous = row.height;
+    }
+    if native_validators.keys().copied().collect::<BTreeSet<_>>() != required_validators {
+        return Err(Code::Malformed);
+    }
     Ok(Corpus {
         checkpoints: checkpoints.into(),
+        native_validators: Arc::new(native_validators),
     })
 }
 impl Corpus {
@@ -345,6 +450,16 @@ impl Corpus {
     }
     /// Hash-bound public DATA; downstream verification establishes authentication.
     pub fn handle(&self, request: Request) -> ServerResponse {
+        if let Request::GetNativeValidators { height } = &request {
+            return ServerResponse::Json(match self.native_validators.get(height) {
+                Some(value) => Response::success(value.clone()),
+                None => Response::error(if *height == 0 {
+                    Code::Malformed
+                } else {
+                    Code::NotFound
+                }),
+            });
+        }
         let Some(operation) = Operation::from_request(&request) else {
             return ServerResponse::Json(Response::error(Code::InvalidAuthorization));
         };
@@ -464,6 +579,86 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    fn transition_fixture(count: usize) -> (Fixture, Value) {
+        let mut f = Fixture::new();
+        let mut block: Value = serde_json::from_slice(&f.block).unwrap();
+        block["result"]["block"]["header"]["validators_hash"] = "11".repeat(32).into();
+        block["result"]["block"]["header"]["next_validators_hash"] = "22".repeat(32).into();
+        let block = serde_json::to_vec(&block).unwrap();
+        fs::remove_file(f.root.join("block-1.json")).unwrap();
+        Fixture::put(&f.root.join("block-1.json"), &block);
+        f.manifest["checkpoints"][0]["block_sha256"] = hex::encode(digest(&block)).into();
+        f.manifest["checkpoints"][0]["block_bytes"] = block.len().into();
+        f.block = block;
+        let rows: Vec<_> = (1..=count)
+            .map(|i| {
+                let key = [i as u8; 32];
+                json!({"address":hex::encode_upper(&Sha256::digest(key)[..20]),
+                "pub_key":{"type":"tendermint/PubKeyEd25519","value":cec_api::encode(&key)},
+                "voting_power":"10","proposer_priority":"0"})
+            })
+            .collect();
+        let vector = json!({"result":{"block_height":"2", "count":count.to_string(),
+            "total":count.to_string(),"validators":rows}});
+        let raw = serde_json::to_vec(&vector).unwrap();
+        Fixture::put(&f.root.join("validators-2.json"), &raw);
+        f.manifest["native_validators"] =
+            json!([{"height":2,"sha256":hex::encode(digest(&raw)),"bytes":raw.len()}]);
+        (f, vector)
+    }
+
+    #[test]
+    fn pinned_transition_vectors_require_complete_exact_hash_bound_data() {
+        for count in [3usize, 4] {
+            let (mut f, vector) = transition_fixture(count);
+            let loaded = f.load().unwrap();
+            let ServerResponse::Json(response) =
+                loaded.handle(Request::GetNativeValidators { height: 2 })
+            else {
+                panic!("vector response");
+            };
+            assert_eq!(response.into_result().unwrap(), vector);
+            for (height, code) in [
+                (0, Code::Malformed),
+                (1, Code::NotFound),
+                (3, Code::NotFound),
+            ] {
+                let ServerResponse::Json(response) =
+                    loaded.handle(Request::GetNativeValidators { height })
+                else {
+                    panic!("vector refusal");
+                };
+                assert_eq!(response.into_result(), Err(code));
+            }
+            let pins = f.manifest["native_validators"].clone();
+            f.manifest
+                .as_object_mut()
+                .unwrap()
+                .remove("native_validators");
+            assert!(matches!(f.load(), Err(Code::Malformed)));
+            f.manifest["native_validators"] = pins.clone();
+            f.manifest["native_validators"][0]["sha256"] = "00".repeat(32).into();
+            assert!(matches!(f.load(), Err(Code::InvalidProof)));
+            f.manifest["native_validators"] = pins.clone();
+            f.manifest["native_validators"][0]["height"] = 3.into();
+            assert!(matches!(f.load(), Err(Code::Malformed)));
+            f.manifest["native_validators"] = json!([pins[0], pins[0]]);
+            assert!(matches!(f.load(), Err(Code::Malformed)));
+            f.manifest["native_validators"] = pins;
+            fs::remove_file(f.root.join("validators-2.json")).unwrap();
+            assert!(matches!(f.load(), Err(Code::Unavailable)));
+            let mut bad = vector.clone();
+            bad["result"]["total"] = (count + 1).to_string().into();
+            let raw = serde_json::to_vec(&bad).unwrap();
+            Fixture::put(&f.root.join("validators-2.json"), &raw);
+            f.manifest["native_validators"][0]["sha256"] = hex::encode(digest(&raw)).into();
+            f.manifest["native_validators"][0]["bytes"] = raw.len().into();
+            assert!(matches!(f.load(), Err(Code::Malformed)));
+        }
+        let (mut expanded, _) = transition_fixture(5);
+        assert!(matches!(expanded.load(), Err(Code::Malformed)));
     }
 
     fn page(response: ServerResponse) -> Result<Page> {

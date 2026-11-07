@@ -57,6 +57,7 @@ pub fn profile_identity() -> Result<Value> {
         "dpos_p9_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP9Local::identity()),
         "dpos_p10_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP10Local::identity()),
         "dpos_p11_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP11Local::identity()),
+        "dpos_s06_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposS06Local::identity()),
         "nam_s12_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::NamS12Local::identity()),
         "nam_s12_service_capacity_hex": hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
         "nam_s10_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::NamS10Local::identity()),
@@ -165,6 +166,11 @@ pub struct Plan {
     pub nam_s12: Option<DposI5Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nam_s12_binding: Option<Value>,
+    /// Fresh S06 funded entry, direct moves, exit and original-pair recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpos_s06: Option<DposI5Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpos_s06_binding: Option<Value>,
     /// Measured immutable consensus work policy, required before S10 identities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_policy: Option<MeasuredPolicy>,
@@ -292,6 +298,7 @@ impl Plan {
             self.dpos_p11.is_some(),
             self.nam_s10.is_some(),
             self.nam_s12.is_some(),
+            self.dpos_s06.is_some(),
         ]
         .into_iter()
         .filter(|selected| *selected)
@@ -300,16 +307,38 @@ impl Plan {
         {
             return Err("LAB_DPOS_PROFILE_SELECTION".into());
         }
-        let nam_fee = self.nam_s10.is_some() || self.nam_s12.is_some();
+        let nam_fee = self.nam_s10.is_some() || self.nam_s12.is_some() || self.dpos_s06.is_some();
         if self.nam_s10.is_some() != self.nam_s10_binding.is_some()
             || self.nam_s12.is_some() != self.nam_s12_binding.is_some()
+            || self.dpos_s06.is_some() != self.dpos_s06_binding.is_some()
             || nam_fee != self.resource_policy.is_some()
             || nam_fee != self.local.optional_selection.is_some()
         {
             return Err("LAB_NAM_S10_BINDING_POLICY_SELECTION".into());
         }
-        if let Some(config) = self.nam_s12.as_ref().or(self.nam_s10.as_ref()) {
-            let binding = if self.nam_s12.is_some() {
+        if let Some(config) = self
+            .dpos_s06
+            .as_ref()
+            .or(self.nam_s12.as_ref())
+            .or(self.nam_s10.as_ref())
+        {
+            let binding = if self.dpos_s06.is_some() {
+                if self.local.checkpoint_interval_ms
+                    != cec_core::pndr_s28_capacity::DposS06Local::BLOCK_INTERVAL_MS
+                {
+                    return Err("LAB_S06_BLOCK_INTERVAL".into());
+                }
+                config.validate_profile(cec_core::pndr_s28_capacity::DposS06Local::identity())?;
+                cec_core::pndr_s28_capacity::S06TimingProfile::from_seconds(
+                    config.trust_seconds,
+                    config.evidence_seconds,
+                    config.unbonding_seconds,
+                )
+                .ok_or("LAB_S06_CLOCK")?;
+                cec_core::pndr_dpos_s06_binding::verify(
+                    self.dpos_s06_binding.as_ref().ok_or("LAB_S06_BINDING")?,
+                )?
+            } else if self.nam_s12.is_some() {
                 config.validate_profile(cec_core::pndr_s28_capacity::NamS12Local::identity())?;
                 cec_core::pndr_nam_s12_binding::verify(
                     self.nam_s12_binding.as_ref().ok_or("LAB_NAM_S12_BINDING")?,
@@ -562,7 +591,8 @@ impl Plan {
                             || self.dpos_p10.is_some()
                             || self.dpos_p11.is_some()
                             || self.nam_s10.is_some()
-                            || self.nam_s12.is_some())
+                            || self.nam_s12.is_some()
+                            || self.dpos_s06.is_some())
                             && name == "dave")
                         && !(self.dpos_p6.is_some()
                             && ["sender", "recipient", "onward"].contains(&name.as_str()))
@@ -732,6 +762,20 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     check_run(run)?;
     request.plan.validate()?;
     let plan = &request.plan;
+    if plan.dpos_s06.is_some() {
+        let binding = cec_core::pndr_dpos_s06_binding::verify(
+            plan.dpos_s06_binding.as_ref().ok_or("LAB_S06_BINDING")?,
+        )?;
+        let root = run.parent().ok_or("LAB_S06_ROOT")?;
+        if !cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
+            || binding
+                .owners
+                .iter()
+                .any(|owner| !owner.owner_root.starts_with(root))
+        {
+            return Err("LAB_S06_ROOT".into());
+        }
+    }
     if request.schema != "cec-lab-generation-request-v0"
         || request.validators.len() != plan.validator_count
         || plan.pndr_local_authorization != Some(true)
@@ -751,10 +795,13 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         || plan.dpos_p11.is_some()
         || plan.nam_s10.is_some()
         || plan.nam_s12.is_some()
+        || plan.dpos_s06.is_some()
     {
         let bundle: DposGenesisBundle = read_json(&run.join("dpos-genesis-output.json"))?;
         if bundle.schema
-            != if plan.nam_s12.is_some() {
+            != if plan.dpos_s06.is_some() {
+                "cec-dpos-s06-genesis-bundle-v1"
+            } else if plan.nam_s12.is_some() {
                 "cec-nam-s12-genesis-bundle-v1"
             } else if plan.nam_s10.is_some() {
                 "cec-nam-s10-genesis-bundle-v1"
@@ -1012,6 +1059,10 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         descriptor_value["schema_version"] = json!("cec-network-dpos-s05-p10-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
+    if let Some(config) = &plan.dpos_s06 {
+        descriptor_value["schema_version"] = json!("cec-network-dpos-s06-local-v3");
+        descriptor_value["staking"] = serde_json::to_value(config)?;
+    }
     if let Some(config) = &plan.nam_s12 {
         descriptor_value["schema_version"] = json!("cec-network-nam-s12-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
@@ -1070,6 +1121,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         .or(plan.dpos_p11.as_ref())
         .or(plan.nam_s10.as_ref())
         .or(plan.nam_s12.as_ref())
+        .or(plan.dpos_s06.as_ref())
     {
         let partition = ledger.descriptor().nam_genesis().partition();
         let pools = partition.pools();
@@ -1089,7 +1141,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             .map(|v| id(&v.comet_public_key_hex))
             .collect::<Result<BTreeSet<_>>>()?;
         if !(ledger.descriptor().dpos_reward_only() || ledger.descriptor().dpos_native_financial())
-            || if plan.dpos_p9.is_some() || plan.dpos_p10.is_some() {
+            || if plan.dpos_p9.is_some() || plan.dpos_p10.is_some() || plan.dpos_s06.is_some() {
                 partition.totals().liquid + partition.totals().bonded != 155_000_000_000_000
                     || partition.totals().bonded == 0
                     || pools
@@ -1115,7 +1167,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                 .collect::<BTreeSet<_>>()
                 .len()
                 != 4
-            || (!(plan.dpos_p9.is_some() || plan.dpos_p10.is_some())
+            || (!(plan.dpos_p9.is_some() || plan.dpos_p10.is_some() || plan.dpos_s06.is_some())
                 && amounts
                     != if plan.dpos_p5.is_some() {
                         [
@@ -1132,7 +1184,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                             1_600_000_000_000,
                         ]
                     })
-            || (!(plan.dpos_p9.is_some() || plan.dpos_p10.is_some())
+            || (!(plan.dpos_p9.is_some() || plan.dpos_p10.is_some() || plan.dpos_s06.is_some())
                 && rates != [0, 250_000, 500_000, 1_000_000])
         {
             return Err("LAB_DPOS_P3_GENESIS_PARTITION".into());
@@ -1194,6 +1246,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                     || plan.dpos_p11.is_some()
                     || plan.nam_s10.is_some()
                     || plan.nam_s12.is_some()
+                    || plan.dpos_s06.is_some()
                 {
                     64 * 1024 * 1024 * 1024
                 } else {
@@ -1224,7 +1277,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         .allocations()
         .allocations()
         .len();
-    let public = json!({"schema":"cec-lab-generated-v0","mode":plan.mode,"network_id_hex":hex::encode(ledger.context().network),
+    let mut public = json!({"schema":"cec-lab-generated-v0","mode":plan.mode,"network_id_hex":hex::encode(ledger.context().network),
         "config_hash_hex":hex::encode(ledger.context().config),"profile_id_hex":hex::encode(ledger.context().profile),
         "genesis_hash_hex":hex::encode(ledger.genesis_hash()),"genesis_state_hash_hex":hex::encode(ledger.state_hash()),
         "genesis_root_hex":hex::encode(ledger.root()),"issued_atomic":ledger.issued().to_string(),
@@ -1238,6 +1291,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         "capacity":{"initializer_proof_threads_requested":plan.local.initializer_proof_threads, "initializer_proof_threads_actual":initializer_threads, "certificate_max_bytes":cec_core::certificate::Certificate::max_size(ledger.descriptor().roster())?,
             "payment_bytes":cec_nam::operation::MAX_CANDIDATE,"quorum":ledger.descriptor().roster().quorum(),
             "app_state_bytes":app_state.len(),"genesis_allocation_count":allocation_count,"wallet_count":plan.wallets.len(),"max_wallets":MAX_WALLETS,"max_allocations":MAX_ALLOCATIONS}});
+    public["dpos_s06"] = json!(plan.dpos_s06.is_some());
     write_new(
         &run.join("generated-public.json"),
         &serde_json::to_vec_pretty(&public)?,
@@ -1267,6 +1321,22 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
                 != Some(sha256(&authorization_path)?.as_str())
         {
             return Err("LAB_PNDR_LOCAL_AUTHORIZATION_PIN".into());
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if generated.get("dpos_s06") == Some(&json!(true)) {
+            return Ok(ApplicationGenesis::load_dpos_s06_local(
+                &run.join("bin/cec-engine-observer"),
+                &run.join("engine-genesis.json"),
+                id(manifest["engine_genesis_sha256"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                id(generated["config_hash_hex"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                profile.artifacts(),
+                profile.trust(),
+                &fs::read(&authorization_path)?,
+            )?);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
         if generated.get("nam_s12") == Some(&json!(true)) {
@@ -2018,6 +2088,50 @@ mod tests {
             value["nam_s12_binding"]["restored_owner_root"] = json!(root.join("restored/bob"));
         }
         serde_json::from_value(value).unwrap()
+    }
+    #[test]
+    fn s06_plan_requires_distinct_profile_root_and_prospective_clock() {
+        let mut value = serde_json::to_value(nam_fee_plan(true)).unwrap();
+        value["dpos_s06"] = value.as_object_mut().unwrap().remove("nam_s12").unwrap();
+        value["dpos_s06"]["local_profile_hex"] = json!(hex::encode(
+            cec_core::pndr_s28_capacity::DposS06Local::identity()
+        ));
+        let mut binding = value
+            .as_object_mut()
+            .unwrap()
+            .remove("nam_s12_binding")
+            .unwrap();
+        let root = Path::new(cec_core::pndr_dpos_s06_binding::RUN_ROOT);
+        for (i, role) in ["p", "q", "r"].into_iter().enumerate() {
+            binding["owners"][i]["owner_root"] = json!(root.join("w").join(role));
+            binding["owners"][i]["endpoint_root"] = json!(root.join(role));
+        }
+        binding["restored_owner_root"] = json!(root.join("restored/bob"));
+        value["dpos_s06_binding"] = binding;
+        value["local"]["checkpoint_interval_ms"] =
+            json!(cec_core::pndr_s28_capacity::DposS06Local::BLOCK_INTERVAL_MS);
+        let plan: Plan = serde_json::from_value(value).unwrap();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        assert!(plan.validate().is_ok());
+        for interval in [100, 1_000, 11_999, 12_001, 15_000] {
+            let mut bad = plan.clone();
+            bad.local.checkpoint_interval_ms = interval;
+            assert!(bad.validate().is_err());
+        }
+        let mut bad = plan.clone();
+        bad.dpos_s06.as_mut().unwrap().evidence_seconds += 1;
+        assert!(bad.validate().is_err());
+        let mut bad = plan.clone();
+        bad.dpos_s06.as_mut().unwrap().local_profile_hex =
+            hex::encode(cec_core::pndr_s28_capacity::NamS12Local::identity());
+        assert!(bad.validate().is_err());
+        let mut bad = plan.clone();
+        bad.dpos_s06_binding.as_mut().unwrap()["restored_owner_root"] =
+            json!(cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT);
+        assert!(bad.validate().is_err());
+        let mut bad = plan;
+        bad.local.optional_selection = None;
+        assert!(bad.validate().is_err());
     }
     #[test]
     fn nam_fee_profiles_require_exact_fresh_binding_and_explicit_policy() {

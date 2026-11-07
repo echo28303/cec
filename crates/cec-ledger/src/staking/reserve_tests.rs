@@ -209,7 +209,7 @@ fn s05_p8_optional_capture_keeps_terminal_history_capacity_and_final_boundary() 
         )
         .is_err()
     );
-    assert!(codec::capacity_bytes(32, 32, 32).unwrap() <= MAX_STATE_BYTES);
+    assert!(codec::capacity_bytes(32, 32, 32, EPOCH).unwrap() <= MAX_STATE_BYTES);
     println!(
         "S05-P8 capacity component PASS: positive result prepays entire Reserve completion chain and separate bounded history, optional overflow refused, final-block positive refused, generation overflow refused; constructed counters explicitly synthetic"
     );
@@ -415,5 +415,5 @@ fn s06_p7_captured_asset_request_time_clearance_and_last_share_isolation() {
     assert!(s.redeemed_metadata(&resolved).is_err());
     assert!(s.historical_closure_metadata(&result.metadata, 7).unwrap() == resolved);
     assert!(s.historical_redeemed_metadata(&resolved, 7).unwrap() == (carry, atoms));
-    assert!(codec::capacity_bytes(32, 32, 32).unwrap() <= MAX_STATE_BYTES);
+    assert!(codec::capacity_bytes(32, 32, 32, EPOCH).unwrap() <= MAX_STATE_BYTES);
 }

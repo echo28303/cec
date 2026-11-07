@@ -11,7 +11,7 @@ use cec_core::{
 use cec_ledger::{Ledger, NativeBlockInput, NativePower, staking::ObservedEvidence};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
@@ -254,20 +254,15 @@ impl NativePrefix {
         {
             return Err(ReplayError::Evidence);
         }
-        if self.current_powers.len() != genesis.ledger().descriptor().members().len()
-            || self.next_powers.len() != self.current_powers.len()
-            || [&self.current_powers, &self.next_powers]
-                .iter()
-                .any(|powers| {
-                    powers.iter().any(|power| *power == 0)
-                        || powers
-                            .iter()
-                            .try_fold(0u64, |total, power| total.checked_add(*power))
-                            .is_none_or(|total| total > i64::MAX as u64 / 8)
-                })
-        {
-            return Err(ReplayError::Evidence);
-        }
+        let subset = genesis.s06_subset_native();
+        let width = genesis.ledger().descriptor().members().len();
+        check_power_transition(
+            &self.current_powers,
+            &self.next_powers,
+            width,
+            subset,
+            self.height == 0,
+        )?;
         id(&self.next_validators_hash_hex)?;
         id(&self.validators_hash_hex)?;
         id(&self.consensus_hash_hex)?;
@@ -320,20 +315,31 @@ impl NativePrefix {
         let result = (|| {
             let sha = hex::encode(genesis.engine_sha256());
             let mut pin = VerifierPinWork::default();
-            let spawned = NativeProcess::spawn_controlled(
-                helper,
-                &[
-                    OsStr::new("--genesis"),
-                    engine_genesis_file.as_os_str(),
-                    OsStr::new("--genesis-sha256"),
-                    OsStr::new(&sha),
-                    OsStr::new("--inspect-prefix"),
-                ],
-                None,
-                &mut pin,
-                cancel.clone(),
-                deadline,
-            );
+            let arguments = [
+                OsStr::new("--genesis"),
+                engine_genesis_file.as_os_str(),
+                OsStr::new("--genesis-sha256"),
+                OsStr::new(&sha),
+                OsStr::new("--inspect-prefix"),
+            ];
+            let spawned = if let Some(executable) = genesis.native_executable() {
+                NativeProcess::spawn_pinned(&executable, &arguments, None, cancel.clone(), deadline)
+            } else {
+                NativeProcess::spawn_controlled(
+                    helper,
+                    &[
+                        OsStr::new("--genesis"),
+                        engine_genesis_file.as_os_str(),
+                        OsStr::new("--genesis-sha256"),
+                        OsStr::new(&sha),
+                        OsStr::new("--inspect-prefix"),
+                    ],
+                    None,
+                    &mut pin,
+                    cancel.clone(),
+                    deadline,
+                )
+            };
             work = ReplayWork::from_pin(pin);
             let mut child = spawned?;
             #[derive(Deserialize)]
@@ -544,24 +550,88 @@ impl NativeEvidence {
         })
     }
 }
-fn native_powers(keys: &BTreeSet<Id>, powers: &[u64]) -> Result<Vec<NativePower>, ReplayError> {
-    if keys.len() != powers.len() {
+fn check_power_vector(powers: &[u64], width: usize, subset: bool) -> Result<(), ReplayError> {
+    let active = powers.iter().filter(|power| **power != 0).count();
+    if powers.len() != width
+        || width == 0
+        || if subset {
+            width != 4 || !(3..=4).contains(&active)
+        } else {
+            active != width
+        }
+        || powers
+            .iter()
+            .try_fold(0u64, |sum, power| sum.checked_add(*power))
+            .is_none_or(|sum| sum > i64::MAX as u64 / 8)
+    {
         return Err(ReplayError::Evidence);
     }
+    Ok(())
+}
+fn check_power_transition(
+    current: &[u64],
+    next: &[u64],
+    width: usize,
+    subset: bool,
+    initial: bool,
+) -> Result<(), ReplayError> {
+    check_power_vector(current, width, subset)?;
+    check_power_vector(next, width, subset)?;
+    if subset
+        && (current
+            .iter()
+            .zip(next)
+            .any(|(old, next)| *old == 0 && *next != 0)
+            || (initial && current.iter().chain(next).any(|p| *p == 0)))
+    {
+        return Err(ReplayError::Evidence);
+    }
+    Ok(())
+}
+fn native_powers(
+    keys: &BTreeSet<Id>,
+    powers: &[u64],
+    subset: bool,
+) -> Result<Vec<NativePower>, ReplayError> {
+    check_power_vector(powers, keys.len(), subset)?;
     Ok(keys
         .iter()
         .zip(powers)
+        .filter(|(_, power)| **power != 0)
         .map(|(consensus, power)| NativePower {
             consensus: *consensus,
             power: *power,
         })
         .collect())
 }
+/// Project by authenticated consensus key, never by compacted vector position.
+fn full_width_powers(
+    keys: &BTreeSet<Id>,
+    active: &[NativePower],
+    subset: bool,
+) -> Result<Vec<u64>, ReplayError> {
+    let mut indexed = BTreeMap::new();
+    for power in active {
+        if power.power == 0
+            || !keys.contains(&power.consensus)
+            || indexed.insert(power.consensus, power.power).is_some()
+        {
+            return Err(ReplayError::Evidence);
+        }
+    }
+    let powers = keys
+        .iter()
+        .map(|key| indexed.get(key).copied().unwrap_or(0))
+        .collect::<Vec<_>>();
+    check_power_vector(&powers, keys.len(), subset)?;
+    Ok(powers)
+}
 // Economic authority comes from the authenticated staking scheduler, never an
 // otherwise correctly signed RPC-supplied voting-power vector.
 fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
     let profile = staking.config().local_profile;
-    profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
+    profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
+        || profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
         || profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposI5Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
@@ -671,10 +741,32 @@ pub(crate) fn inspect_finalized_native(
             context.height.checked_sub(1).ok_or(ReplayError::Evidence)?,
         )?
     };
+    let keys = genesis
+        .ledger()
+        .descriptor()
+        .members()
+        .iter()
+        .map(|member| member.comet_public_key)
+        .collect::<BTreeSet<_>>();
+    let subset = genesis.s06_subset_native();
+    let current_full = full_width_powers(&keys, &current, subset)?;
+    let next_full = full_width_powers(&keys, &next, subset)?;
+    check_power_transition(
+        &current_full,
+        &next_full,
+        keys.len(),
+        subset,
+        context.height == 1,
+    )?;
+    let last_full = if last.is_empty() {
+        Vec::new()
+    } else {
+        full_width_powers(&keys, &last, subset)?
+    };
     let input = serde_json::to_vec(&serde_json::json!({
-        "current_powers": current.iter().map(|power| power.power).collect::<Vec<_>>(),
-        "next_powers": next.iter().map(|power| power.power).collect::<Vec<_>>(),
-        "last_commit_powers": last.iter().map(|power| power.power).collect::<Vec<_>>(),
+        "current_powers": current_full,
+        "next_powers": next_full,
+        "last_commit_powers": last_full,
         "app_hash_hex": hex::encode(previous_app_hash)
     }))
     .map_err(|_| ReplayError::Evidence)?;
@@ -818,14 +910,24 @@ pub(crate) fn replay_batch_controlled(
             None
         };
         let mut pin = VerifierPinWork::default();
-        let spawned = NativeProcess::spawn_controlled(
-            helper,
-            &arguments,
-            input.as_deref(),
-            &mut pin,
-            cancel.clone(),
-            deadline,
-        );
+        let spawned = if let Some(executable) = genesis.native_executable() {
+            NativeProcess::spawn_pinned(
+                &executable,
+                &arguments,
+                input.as_deref(),
+                cancel.clone(),
+                deadline,
+            )
+        } else {
+            NativeProcess::spawn_controlled(
+                helper,
+                &arguments,
+                input.as_deref(),
+                &mut pin,
+                cancel.clone(),
+                deadline,
+            )
+        };
         work = ReplayWork::from_pin(pin);
         let mut child = spawned?;
         let start: Start = child.frame_json(1)?;
@@ -923,8 +1025,16 @@ pub(crate) fn replay_batch_controlled(
             // Evidence is explicit at every height. The helper recomputes the
             // block's EvidenceHash before emitting this authenticated summary.
             let native = NativeBlockInput {
-                current: native_powers(&wanted, &block.prefix.current_powers)?,
-                next: native_powers(&wanted, &block.prefix.next_powers)?,
+                current: native_powers(
+                    &wanted,
+                    &block.prefix.current_powers,
+                    genesis.s06_subset_native(),
+                )?,
+                next: native_powers(
+                    &wanted,
+                    &block.prefix.next_powers,
+                    genesis.s06_subset_native(),
+                )?,
                 evidence_hash: id(&block.native_evidence_hash_hex)?,
                 evidence: if genesis.ledger().staking().is_some() {
                     block
@@ -1351,6 +1461,57 @@ mod accounting_tests {
 #[cfg(test)]
 mod dpos_native_input_tests {
     use super::*;
+    #[test]
+    fn s06_keyed_full_width_vectors_preserve_inactive_slot_and_refuse_reentry() {
+        let keys = (1..=4).map(|n| [n; 32]).collect::<BTreeSet<_>>();
+        // Deliberately unsorted economic input. Position is always assigned by
+        // the authenticated original consensus key, including a middle removal.
+        let active = vec![
+            NativePower {
+                consensus: [4; 32],
+                power: 40,
+            },
+            NativePower {
+                consensus: [1; 32],
+                power: 10,
+            },
+            NativePower {
+                consensus: [3; 32],
+                power: 30,
+            },
+        ];
+        let full = full_width_powers(&keys, &active, true).unwrap();
+        assert_eq!(full, vec![10, 0, 30, 40]);
+        let mapped = native_powers(&keys, &full, true).unwrap();
+        assert_eq!(
+            mapped
+                .iter()
+                .map(|p| (p.consensus, p.power))
+                .collect::<Vec<_>>(),
+            vec![([1; 32], 10), ([3; 32], 30), ([4; 32], 40)]
+        );
+        assert!(full_width_powers(&keys, &active, false).is_err());
+        assert!(native_powers(&keys, &full, false).is_err());
+        assert!(check_power_transition(&[10, 20, 30, 40], &full, 4, true, false).is_ok());
+        assert!(check_power_transition(&full, &full, 4, true, false).is_ok());
+        for next in [
+            vec![10, 20, 30, 40],
+            vec![10, 20, 0, 40],
+            vec![0, 0, 30, 40],
+            vec![0; 4],
+            vec![10, 30, 40],
+        ] {
+            assert!(check_power_transition(&full, &next, 4, true, false).is_err());
+        }
+        assert!(check_power_transition(&full, &full, 4, true, true).is_err());
+        let mut wrong = active.clone();
+        wrong[0].consensus = [8; 32];
+        assert!(full_width_powers(&keys, &wrong, true).is_err());
+        let mut duplicate = active.clone();
+        duplicate.push(active[0].clone());
+        assert!(full_width_powers(&keys, &duplicate, true).is_err());
+        assert!(native_powers(&keys, &[10, 30, 40], true).is_err());
+    }
 
     fn opaque() -> NativeEvidence {
         NativeEvidence {
