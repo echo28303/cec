@@ -1457,6 +1457,12 @@ class S06FreshObserverTests(unittest.TestCase):
         for version in ('v1','v2'):
             for name in ('run-01','run-02','run-03','run-04','preflight-01','preflight-06'):
                 self.assertFalse(namespace['dpos_s06_run_path'](prefix/'S06-FINISH'/version/name/'native'))
+        for slice_name in ('view-s03','view-s07'):
+            view = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local')/slice_name
+            for name in ('r1','r2'):
+                self.assertTrue(namespace['dpos_s06_run_path'](view/name/'native'))
+            for name in ('r3','r1-copy','r2-extra','r1/../r2'):
+                self.assertFalse(namespace['dpos_s06_run_path'](view/name/'native'))
 
     def test_normal_initializer_selects_s06_lock_and_preserves_legacy_lock(self):
         tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
@@ -1830,15 +1836,16 @@ class S06FastControllerTests(unittest.TestCase):
 
     def test_controller_correction_admission_is_same_fixture_and_action_bounded(self):
         roots = (Path('/isolated/preflight-01'),Path('/isolated/run-01'))
-        ns = self.load(roots[0],'main'); events = []; constructed = []
+        ns = self.load(roots[0],'main','require_unbound_owner_ipc'); events = []; constructed = []
         ns['ROOTS'] = roots
+        ns['os'] = os
         ns['Journey'] = lambda **kw:(constructed.append(kw) or types.SimpleNamespace(execute_s06=lambda **flags:events.append(flags),
             original_controller_sha256='original',plan=dict(clock={}),runtime=dict(roles={})))
         class Parser:
             def add_argument(self,*a,**kw):pass
             def parse_args(self):return selected
         ns['argparse'] = types.SimpleNamespace(ArgumentParser=lambda **kw:Parser())
-        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None,provider_daemon_build=None)
+        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None,provider_daemon_build=None,fee_continuation=False)
         ns['main'](); self.assertEqual(events,[dict(cold=True)])
         for root,action,error in [(roots[0],'run','S06_CONTROLLER_ACTION'),
                                   (Path('/retired/run-04'),'cold-preflight','S06_EXACT_ROOT')]:
@@ -2171,7 +2178,10 @@ class S06ControllerReuseTests(unittest.TestCase):
         body = matches[0]
         first = next(i for i,n in enumerate(body) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == start for t in n.targets))
         last = next(i for i,n in enumerate(body[first:],first) if (isinstance(n,ast.FunctionDef) and n.name == end) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == end for t in n.targets)))
-        return compile(ast.Module(body=body[first:last],type_ignores=[]),str(source),'exec')
+        # Keep the controller's real function scope, including early returns.
+        wrapper = ast.parse('def test_tail():\n    pass\nglobals().update(test_tail() or {})\n')
+        wrapper.body[0].body = body[first:last] + ast.parse('return locals()').body
+        return compile(ast.fix_missing_locations(wrapper),str(source),'exec')
 
     def test_reused_cuts_follow_producers_and_keep_original_maturity(self):
         with tempfile.TemporaryDirectory() as temporary:

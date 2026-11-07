@@ -9,10 +9,28 @@ pub const RUN_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02/restored/bob";
-pub fn is_fixture_root(root: &std::path::Path) -> bool {
+pub const VIEW_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S03_ROOTS;
+pub const VIEW_CONTROL_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S04_ROOTS;
+pub const VIEW_SNAPSHOT_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s05/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s05/r2",
+];
+pub const VIEW_GRANT_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s06/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s06/r2",
+];
+pub const VIEW_INTEGRATED_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S07_ROOTS;
+pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
     [RUN_ROOT, PREFLIGHT_ROOT]
         .into_iter()
-        .any(|allowed| root == std::path::Path::new(allowed))
+        .chain(VIEW_ROOTS)
+        .chain(VIEW_CONTROL_ROOTS)
+        .chain(VIEW_SNAPSHOT_ROOTS)
+        .chain(VIEW_GRANT_ROOTS)
+        .chain(VIEW_INTEGRATED_ROOTS)
+}
+pub fn is_fixture_root(root: &std::path::Path) -> bool {
+    fixture_roots().any(|allowed| root == std::path::Path::new(allowed))
 }
 /// The selected destination is data authenticated by the original binding;
 /// a path match never supplies FENCE or writable-owner authority.
@@ -27,8 +45,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
         .remove("restored_owner_root")
         .ok_or(Error::InvalidAuthorization)?;
 
-    [RUN_ROOT, PREFLIGHT_ROOT]
-        .into_iter()
+    fixture_roots()
         .find_map(|root| {
             if selected.as_str() != restored_owner_root(std::path::Path::new(root))?.to_str() {
                 return None;
@@ -54,6 +71,144 @@ mod tests {
             "owners":([("alice","p"),("bob","q"),("carol","r")]).into_iter().enumerate().map(|(i,(owner,role))|
                 json!({"owner":owner,"owner_key_hex":hex::encode([i as u8+1;32]),"owner_root":format!("{root}/w/{role}"),"endpoint_root":format!("{root}/{role}")})).collect::<Vec<_>>(),
             "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()})
+    }
+    #[test]
+    fn view_s03_scope_is_exact_and_cannot_cross_attempts() {
+        for root in VIEW_ROOTS {
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(verify(&binding(root)).is_ok());
+            let mut changed = binding(root);
+            changed["restored_owner_root"] = json!(format!("{RUN_ROOT}/restored/bob"));
+            assert!(verify(&changed).is_err());
+            changed = binding(root);
+            changed["owners"][1]["owner_root"] = json!(format!("{RUN_ROOT}/w/q"));
+            assert!(verify(&changed).is_err());
+            assert!(verify(&binding(&format!("{root}-other"))).is_err());
+        }
+        assert!(!is_fixture_root(
+            std::path::Path::new(VIEW_ROOTS[0])
+                .parent()
+                .unwrap()
+                .join("r3")
+                .as_path()
+        ));
+    }
+    #[test]
+    fn view_s04_scope_is_exact_and_keeps_prior_roots_distinct() {
+        for root in VIEW_CONTROL_ROOTS {
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(verify(&binding(root)).is_ok());
+            let mut crossed = binding(root);
+            crossed["restored_owner_root"] = json!(format!("{}/restored/bob", VIEW_ROOTS[1]));
+            assert!(verify(&crossed).is_err());
+            crossed = binding(root);
+            crossed["owners"][0]["owner_root"] = json!(format!("{RUN_ROOT}/w/p"));
+            assert!(verify(&crossed).is_err());
+            assert!(verify(&binding(&format!("{root}-other"))).is_err());
+        }
+        assert!(!is_fixture_root(
+            std::path::Path::new(VIEW_CONTROL_ROOTS[0])
+                .parent()
+                .unwrap()
+                .join("r3")
+                .as_path()
+        ));
+        for root in [RUN_ROOT, PREFLIGHT_ROOT].into_iter().chain(VIEW_ROOTS) {
+            assert!(verify(&binding(root)).is_ok());
+        }
+    }
+    #[test]
+    fn view_s05_scope_is_exact_and_keeps_prior_roots_distinct() {
+        for root in VIEW_SNAPSHOT_ROOTS {
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(verify(&binding(root)).is_ok());
+            let mut crossed = binding(root);
+            crossed["restored_owner_root"] =
+                json!(format!("{}/restored/bob", VIEW_CONTROL_ROOTS[0]));
+            assert!(verify(&crossed).is_err());
+            crossed = binding(root);
+            crossed["owners"][0]["owner_root"] = json!(format!("{RUN_ROOT}/w/p"));
+            assert!(verify(&crossed).is_err());
+            assert!(verify(&binding(&format!("{root}-other"))).is_err());
+        }
+        let third = std::path::Path::new(VIEW_SNAPSHOT_ROOTS[0])
+            .parent()
+            .unwrap()
+            .join("r3");
+        assert!(!is_fixture_root(&third));
+        for root in [RUN_ROOT, PREFLIGHT_ROOT]
+            .into_iter()
+            .chain(VIEW_ROOTS)
+            .chain(VIEW_CONTROL_ROOTS)
+        {
+            assert!(verify(&binding(root)).is_ok());
+        }
+    }
+    #[test]
+    fn view_s06_scope_is_exact_and_keeps_prior_roots_distinct() {
+        for root in VIEW_GRANT_ROOTS {
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(verify(&binding(root)).is_ok());
+            for old in VIEW_ROOTS
+                .into_iter()
+                .chain(VIEW_CONTROL_ROOTS)
+                .chain(VIEW_SNAPSHOT_ROOTS)
+            {
+                let mut crossed = binding(root);
+                crossed["restored_owner_root"] = json!(format!("{old}/restored/bob"));
+                assert!(verify(&crossed).is_err());
+                crossed = binding(root);
+                crossed["owners"][0]["owner_root"] = json!(format!("{old}/w/p"));
+                assert!(verify(&crossed).is_err());
+            }
+            assert!(verify(&binding(&format!("{root}-other"))).is_err());
+        }
+        let third = std::path::Path::new(VIEW_GRANT_ROOTS[0])
+            .parent()
+            .unwrap()
+            .join("r3");
+        assert!(!is_fixture_root(&third));
+        for root in [RUN_ROOT, PREFLIGHT_ROOT]
+            .into_iter()
+            .chain(VIEW_ROOTS)
+            .chain(VIEW_CONTROL_ROOTS)
+            .chain(VIEW_SNAPSHOT_ROOTS)
+        {
+            assert!(verify(&binding(root)).is_ok());
+        }
+    }
+    #[test]
+    fn view_s07_live_scope_is_exact_and_cannot_cross_any_attempt() {
+        for root in VIEW_INTEGRATED_ROOTS {
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(verify(&binding(root)).is_ok());
+            for other in fixture_roots().filter(|other| *other != root) {
+                for (pointer, path) in [
+                    ("/restored_owner_root", format!("{other}/restored/bob")),
+                    ("/owners/0/owner_root", format!("{other}/w/p")),
+                    ("/owners/0/endpoint_root", format!("{other}/p")),
+                ] {
+                    let mut crossed = binding(root);
+                    *crossed.pointer_mut(pointer).unwrap() = json!(path);
+                    assert!(verify(&crossed).is_err(), "{root}: {pointer} from {other}");
+                }
+            }
+            let mut wrong_capacity = binding(root);
+            wrong_capacity["capacity_id_hex"] = json!(hex::encode(
+                crate::pndr_publication::Capacity::S28LocalV1.identity()
+            ));
+            assert!(verify(&wrong_capacity).is_err());
+            assert!(verify(&binding(&format!("{root}-other"))).is_err());
+        }
+        let third = std::path::Path::new(VIEW_INTEGRATED_ROOTS[0])
+            .parent()
+            .unwrap()
+            .join("r3");
+        assert!(!is_fixture_root(&third));
+        assert!(verify(&binding(third.to_str().unwrap())).is_err());
+        for root in fixture_roots() {
+            assert!(verify(&binding(root)).is_ok());
+        }
     }
     #[test]
     fn exact_fresh_original_pair_and_destination_refuse_crossed_authority() {

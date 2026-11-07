@@ -42,10 +42,18 @@ The following components are present in the development code. Local tests and ex
 | **Confidential payments** | Proof-checked payments, change, receipts, signed ledger replay, and spending after verified checkpoint inclusion. |
 | **Private delivery and recovery** | Opt-in PNDR components for encrypted notes, mailbox storage and retrieval, recovery protection, and recovery from retained history. |
 | **Persistent wallets** | A command-line wallet and encrypted runtime with indexed history, incremental synchronization, restart handling, exact payment retries, and backup/restore tools. |
+| **Viewing keys and selective disclosure** | Selected ordinary Transfer receipts, control proofs, and encrypted fixed snapshots with independent verification. See the [disclosure contract](docs/disclosure/CONTRACT.md). |
 | **Nodes and consensus** | Rust node software, validator networking, APIs, durable storage, and CometBFT integration. Current isolated profiles include authenticated DPoS power updates. |
 | **Private transport** | Opt-in Tor/SOCKS routing for supported PNDR services, plus optional note-envelope padding and less revealing external error responses. |
 
 Recent efficiency improvements are also merged. They reuse verified tree data, avoid redundant work when retrying an already saved publication, and reuse transaction checks within the same proposed block. These changes reduce repeated work while preserving verification and recovery rules; they are not a published network-throughput guarantee.
+
+The DPoS and viewing-key development branches are integrated into `main`.
+DPoS also reuses resident wallet work, paired snapshots and bounded provider reads
+under fresh authority checks. Its S06 qualification remains incomplete: the
+original uncertain fee, recovered payout spending, final reopen and signed-history
+accounting still require completion. The [current S06 continuation](https://github.com/echo28303/cec-support/blob/main/reports/CEC-DPoS/S06-P12/RESUME.md)
+records those limits. Integration does not enable public admission or activation.
 
 The selected NAM development plan is complete through its documentation handoff.
 Start with the [NAM contract and source map](docs/nam-contract.md),

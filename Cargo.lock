@@ -653,6 +653,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cec-disclosure"
+version = "0.1.0"
+dependencies = [
+ "age",
+ "cec-abci",
+ "cec-core",
+ "cec-crypto",
+ "cec-ledger",
+ "cec-nam",
+ "ed25519-dalek",
+ "ff 0.14.0",
+ "halo2_gadgets",
+ "halo2_proofs",
+ "hex",
+ "libc",
+ "libp2p-identity",
+ "pasta_curves",
+ "rand 0.10.2",
+ "serde_json",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "cec-lab"
 version = "0.1.0"
 dependencies = [
@@ -830,6 +854,7 @@ dependencies = [
  "cec-api",
  "cec-core",
  "cec-crypto",
+ "cec-disclosure",
  "cec-ledger",
  "cec-nam",
  "cec-store",

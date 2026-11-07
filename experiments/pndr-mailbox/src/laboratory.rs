@@ -77,6 +77,8 @@ pub fn is_nam_s12_root(path: &Path) -> bool {
 pub fn is_dpos_s06_root(path: &Path) -> bool {
     [PRIVATE_DPOS_S06_PREFLIGHT, PRIVATE_DPOS_S06]
         .into_iter()
+        .chain(crate::pndr_s28_grant::VIEW_S03_ROOTS)
+        .chain(crate::pndr_s28_grant::VIEW_S07_ROOTS)
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 pub fn is_bob_same_pair_recovery_root(path: &Path) -> bool {
@@ -234,6 +236,10 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(PRIVATE_NAM_S12),
         PathBuf::from(PRIVATE_DPOS_S06_PREFLIGHT),
         PathBuf::from(PRIVATE_DPOS_S06),
+        PathBuf::from(crate::pndr_s28_grant::VIEW_S03_ROOTS[0]),
+        PathBuf::from(crate::pndr_s28_grant::VIEW_S03_ROOTS[1]),
+        PathBuf::from(crate::pndr_s28_grant::VIEW_S07_ROOTS[0]),
+        PathBuf::from(crate::pndr_s28_grant::VIEW_S07_ROOTS[1]),
         PathBuf::from(PRIVATE_DPOS_I5),
         PathBuf::from(PRIVATE_DPOS_P6),
         PathBuf::from(PRIVATE_DPOS_P7),
@@ -271,6 +277,10 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(PRIVATE_NAM_S12),
             PathBuf::from(PRIVATE_DPOS_S06_PREFLIGHT),
             PathBuf::from(PRIVATE_DPOS_S06),
+            PathBuf::from(crate::pndr_s28_grant::VIEW_S03_ROOTS[0]),
+            PathBuf::from(crate::pndr_s28_grant::VIEW_S03_ROOTS[1]),
+            PathBuf::from(crate::pndr_s28_grant::VIEW_S07_ROOTS[0]),
+            PathBuf::from(crate::pndr_s28_grant::VIEW_S07_ROOTS[1]),
             PathBuf::from(PRIVATE_DPOS_I5),
             PathBuf::from(PRIVATE_DPOS_P6),
             PathBuf::from(PRIVATE_DPOS_P7),
@@ -1433,8 +1443,16 @@ mod current_local_policy_tests {
     use super::*;
     #[test]
     fn dpos_s06_routes_only_exact_fresh_roots_with_original_pair_capacity() {
-        for selected in [PRIVATE_DPOS_S06_PREFLIGHT, PRIVATE_DPOS_S06] {
+        for selected in [PRIVATE_DPOS_S06_PREFLIGHT, PRIVATE_DPOS_S06]
+            .into_iter()
+            .chain(crate::pndr_s28_grant::VIEW_S03_ROOTS)
+            .chain(crate::pndr_s28_grant::VIEW_S07_ROOTS)
+        {
             let root = Path::new(selected);
+            let third = root.parent().unwrap().join("r3");
+            assert!(!is_dpos_s06_root(&third));
+            assert!(current_local_root(&third.join("q/send")).is_none());
+            assert!(!is_s28_capacity_path(&third.join("q/send")));
             assert!(is_dpos_s06_root(root));
             assert!(is_current_local_owner_root(root) && uses_dpos_local_capacity(root));
             assert!(is_bob_same_pair_recovery_root(root));

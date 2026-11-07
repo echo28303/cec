@@ -44,6 +44,19 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     let extended = extended
         || matches!(
             command,
+            TypedRuntimeCommand::DisclosurePreview { .. }
+                | TypedRuntimeCommand::DisclosureExport { .. }
+                | TypedRuntimeCommand::ControlPreview { .. }
+                | TypedRuntimeCommand::ControlStart { .. }
+                | TypedRuntimeCommand::ControlCollect { .. }
+                | TypedRuntimeCommand::ControlCancel { .. }
+                | TypedRuntimeCommand::SnapshotPreview { .. }
+                | TypedRuntimeCommand::SnapshotStart { .. }
+                | TypedRuntimeCommand::SnapshotCollect { .. }
+                | TypedRuntimeCommand::SnapshotCancel { .. }
+        )
+        || matches!(
+            command,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Discover { .. }
                     | crate::pndr_api::Command::Quote { .. }
@@ -84,6 +97,51 @@ pub enum TypedRuntimeCommand {
     #[cfg(feature = "pndr-local-network-candidate")]
     Staking {
         operation: crate::dpos_owner::Command,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotPreview {
+        request: crate::pndr_snapshot::SnapshotRequest,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotStart {
+        request: crate::pndr_snapshot::SnapshotRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotCollect {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotCancel {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlPreview {
+        request: crate::pndr_control::ControlRequest,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlStart {
+        request: crate::pndr_control::ControlRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlCollect {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlCancel {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    DisclosurePreview {
+        selector: crate::pndr_disclosure::DisclosureSelector,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    DisclosureExport {
+        selector: crate::pndr_disclosure::DisclosureSelector,
+        preview_digest: [u8; 32],
     },
     CommandStatus {
         command_id: String,
@@ -227,6 +285,195 @@ fn response_valid_context(
                     && response.payload.is_none()
             })
 }
+
+/// A disclosure is a direct private read, never a generic command observation.
+/// Refusals contain no partial selection or opening; successes carry one exact
+/// payload associated with the request that crossed this authenticated socket.
+#[cfg(feature = "pndr-send-candidate")]
+fn disclosure_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    if !control_response_valid(response, command) || !snapshot_response_valid(response, command) {
+        return false;
+    }
+    let requested = matches!(
+        command,
+        TypedRuntimeCommand::DisclosurePreview { .. }
+            | TypedRuntimeCommand::DisclosureExport { .. }
+    );
+    if !requested {
+        return response.disclosure_preview.is_none() && response.disclosure_export.is_none();
+    }
+    if response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+        || response.staking.is_some()
+    {
+        return false;
+    }
+    if response.status != ResponseStatus::Observed {
+        return response.disclosure_preview.is_none() && response.disclosure_export.is_none();
+    }
+    if response.error_code.is_some() {
+        return false;
+    }
+    match command {
+        TypedRuntimeCommand::DisclosurePreview { selector } => {
+            response.disclosure_export.is_none()
+                && response
+                    .disclosure_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.valid() && preview.matches_selector(selector))
+        }
+        TypedRuntimeCommand::DisclosureExport {
+            selector,
+            preview_digest,
+        } => {
+            response.disclosure_preview.is_none()
+                && response
+                    .disclosure_export
+                    .as_ref()
+                    .is_some_and(|export| export.valid_for(selector, preview_digest))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn control_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    use crate::pndr_control::ControlJobState;
+    let requested = matches!(
+        command,
+        TypedRuntimeCommand::ControlPreview { .. }
+            | TypedRuntimeCommand::ControlStart { .. }
+            | TypedRuntimeCommand::ControlCollect { .. }
+            | TypedRuntimeCommand::ControlCancel { .. }
+    );
+    if !requested {
+        return response.control_preview.is_none() && response.control_job.is_none();
+    }
+    if response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+        || response.staking.is_some()
+        || response.disclosure_preview.is_some()
+        || response.disclosure_export.is_some()
+    {
+        return false;
+    }
+    if response.status != ResponseStatus::Observed {
+        return response.control_preview.is_none() && response.control_job.is_none();
+    }
+    if response.error_code.is_some() {
+        return false;
+    }
+    match command {
+        TypedRuntimeCommand::ControlPreview { request } => {
+            response.control_job.is_none()
+                && response
+                    .control_preview
+                    .as_ref()
+                    .is_some_and(|p| p.valid_for(request))
+        }
+        TypedRuntimeCommand::ControlStart {
+            token,
+            preview_digest,
+            ..
+        } => {
+            response.control_preview.is_none()
+                && response.control_job.as_ref().is_some_and(|j| {
+                    j.valid_for(token)
+                        && j.preview_digest == *preview_digest
+                        && j.state == ControlJobState::Pending
+                })
+        }
+        TypedRuntimeCommand::ControlCollect { token } => {
+            response.control_preview.is_none()
+                && response.control_job.as_ref().is_some_and(|j| {
+                    j.valid_for(token)
+                        && matches!(j.state, ControlJobState::Pending | ControlJobState::Ready)
+                })
+        }
+        TypedRuntimeCommand::ControlCancel { token } => {
+            response.control_preview.is_none()
+                && response
+                    .control_job
+                    .as_ref()
+                    .is_some_and(|j| j.valid_for(token) && j.state == ControlJobState::Cancelled)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn snapshot_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    use crate::pndr_snapshot::SnapshotJobState;
+    let requested = matches!(
+        command,
+        TypedRuntimeCommand::SnapshotPreview { .. }
+            | TypedRuntimeCommand::SnapshotStart { .. }
+            | TypedRuntimeCommand::SnapshotCollect { .. }
+            | TypedRuntimeCommand::SnapshotCancel { .. }
+    );
+    if !requested {
+        return response.snapshot_preview.is_none() && response.snapshot_job.is_none();
+    }
+    if response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+        || response.staking.is_some()
+        || response.control_preview.is_some()
+        || response.control_job.is_some()
+        || response.disclosure_preview.is_some()
+        || response.disclosure_export.is_some()
+    {
+        return false;
+    }
+    if response.status != ResponseStatus::Observed {
+        return response.snapshot_preview.is_none() && response.snapshot_job.is_none();
+    }
+    if response.error_code.is_some() {
+        return false;
+    }
+    match command {
+        TypedRuntimeCommand::SnapshotPreview { request } => {
+            response.snapshot_job.is_none()
+                && response
+                    .snapshot_preview
+                    .as_ref()
+                    .is_some_and(|p| p.valid_for(request))
+        }
+        TypedRuntimeCommand::SnapshotStart {
+            token,
+            preview_digest,
+            ..
+        } => {
+            response.snapshot_preview.is_none()
+                && response.snapshot_job.as_ref().is_some_and(|j| {
+                    j.valid_for(token)
+                        && j.preview_digest == *preview_digest
+                        && j.state == SnapshotJobState::Pending
+                })
+        }
+        TypedRuntimeCommand::SnapshotCollect { token } => {
+            response.snapshot_preview.is_none()
+                && response.snapshot_job.as_ref().is_some_and(|j| {
+                    j.valid_for(token)
+                        && matches!(j.state, SnapshotJobState::Pending | SnapshotJobState::Ready)
+                })
+        }
+        TypedRuntimeCommand::SnapshotCancel { token } => {
+            response.snapshot_preview.is_none()
+                && response
+                    .snapshot_job
+                    .as_ref()
+                    .is_some_and(|j| j.valid_for(token) && j.state == SnapshotJobState::Cancelled)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeResponse {
@@ -243,6 +490,28 @@ pub struct RuntimeResponse {
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub staking: Option<serde_json::Value>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub disclosure_preview: Option<crate::pndr_disclosure::DisclosurePreview>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub disclosure_export: Option<crate::pndr_disclosure::DisclosureExport>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub control_preview: Option<crate::pndr_control::ControlPreview>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub control_job: Option<crate::pndr_control::ControlJobResponse>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub snapshot_preview: Option<crate::pndr_snapshot::SnapshotPreview>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub snapshot_job: Option<crate::pndr_snapshot::SnapshotJobResponse>,
+    /// Process-local socket delivery liveness, never serialized or client data.
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(skip)]
+    pub(crate) private_control_delivery: Option<Arc<AtomicBool>>,
 }
 
 impl RuntimeResponse {
@@ -258,6 +527,20 @@ impl RuntimeResponse {
             contact_payment: None,
             #[cfg(feature = "pndr-send-candidate")]
             staking: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            disclosure_preview: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            disclosure_export: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            control_preview: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            control_job: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            snapshot_preview: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            snapshot_job: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            private_control_delivery: None,
         }
     }
     pub fn refused(code: ResponseCode) -> Self {
@@ -358,6 +641,18 @@ impl TypedRuntimeCommand {
             Self::Status | Self::Sync | Self::Stop | Self::Pause | Self::Resume
         )
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn private_control_cancellation(&self) -> Option<Self> {
+        match self {
+            Self::ControlStart { token, .. } | Self::ControlCollect { token } => {
+                Some(Self::ControlCancel { token: *token })
+            }
+            Self::SnapshotStart { token, .. } | Self::SnapshotCollect { token } => {
+                Some(Self::SnapshotCancel { token: *token })
+            }
+            _ => None,
+        }
+    }
     fn id(&self) -> Option<String> {
         self.command_id().map(str::to_owned)
     }
@@ -375,6 +670,22 @@ impl TypedRuntimeCommand {
             Self::ContactPayment { operation } => operation.valid(),
             #[cfg(feature = "pndr-local-network-candidate")]
             Self::Staking { operation } => operation.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::DisclosurePreview { selector } | Self::DisclosureExport { selector, .. } => {
+                selector.valid()
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::ControlPreview { request } => request.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::SnapshotPreview { request } => request.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::SnapshotStart { request, token, .. } => request.valid() && *token != [0; 32],
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::SnapshotCollect { token } | Self::SnapshotCancel { token } => *token != [0; 32],
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::ControlStart { request, token, .. } => request.valid() && *token != [0; 32],
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::ControlCollect { token } | Self::ControlCancel { token } => *token != [0; 32],
             Self::CommandStatus { command_id } => hex_id(command_id, 32),
             Self::ReceivedSpendability { tx_id_hex } => hex_id(tx_id_hex, 64),
             _ => true,
@@ -553,7 +864,7 @@ fn read_frame_with_wait(
     maximum: usize,
     require_eof: bool,
     wait: Duration,
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let deadline = Instant::now() + wait;
     let mut prefix = [0; 4];
     read_exact_before(stream, &mut prefix, deadline)?;
@@ -561,7 +872,7 @@ fn read_frame_with_wait(
     if size == 0 || size > maximum {
         return Err(IpcError::InvalidFrame);
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Zeroizing::new(vec![0; size]);
     read_exact_before(stream, &mut bytes, deadline)?;
     if require_eof {
         let remaining = deadline
@@ -582,7 +893,11 @@ fn read_frame_with_wait(
     Ok(bytes)
 }
 
-fn read_frame(stream: &mut UnixStream, maximum: usize, require_eof: bool) -> Result<Vec<u8>> {
+fn read_frame(
+    stream: &mut UnixStream,
+    maximum: usize,
+    require_eof: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
     read_frame_with_wait(stream, maximum, require_eof, FRAME_WAIT)
 }
 
@@ -730,16 +1045,24 @@ fn connect_before(path: &Path) -> Result<(UnixStream, cec_core::local_socket::Pi
     Ok((stream, selected))
 }
 
-fn write_response(stream: &mut UnixStream, response: RuntimeResponse) {
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn mark_private_control_undelivered(delivery: &Option<Arc<AtomicBool>>) {
+    if let Some(guard) = delivery {
+        guard.store(false, Ordering::Release);
+    }
+}
+
+fn write_response(stream: &mut UnixStream, response: RuntimeResponse) -> bool {
     let bytes = serde_json::to_vec(&response)
         .ok()
+        .map(Zeroizing::new)
         .filter(|bytes| bytes.len() <= MAX_RESPONSE)
         .or_else(|| {
-            serde_json::to_vec(&RuntimeResponse::refused(ResponseCode::ResponseBound)).ok()
+            serde_json::to_vec(&RuntimeResponse::refused(ResponseCode::ResponseBound))
+                .ok()
+                .map(Zeroizing::new)
         });
-    if let Some(bytes) = bytes {
-        let _ = write_frame(stream, &bytes);
-    }
+    bytes.is_some_and(|bytes| write_frame(stream, &bytes).is_ok())
 }
 
 // Closing a Unix socket with unread second-frame bytes may reset a refusal
@@ -787,6 +1110,8 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
         );
         return;
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    let disclosure_context = request.command.clone();
     let id = request.command.id();
     let spendability = matches!(
         &request.command,
@@ -820,16 +1145,38 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
         }
     };
     let mut result = result;
+    #[cfg(feature = "pndr-send-candidate")]
+    let private_delivery = result.private_control_delivery.clone();
+    #[cfg(feature = "pndr-send-candidate")]
+    let disclosure_valid = disclosure_response_valid(&result, &disclosure_context);
+    #[cfg(not(feature = "pndr-send-candidate"))]
+    let disclosure_valid = true;
     if !spendability {
         result.received_spendability = None;
     }
-    if !response_valid_context(&result, id.as_deref(), spendability) {
+    if !disclosure_valid || !response_valid_context(&result, id.as_deref(), spendability) {
         result = RuntimeResponse::unknown(id.clone());
     }
     if result.command_id.is_none() {
         result.command_id = id;
     }
-    write_response(&mut stream, result);
+    #[cfg(feature = "pndr-send-candidate")]
+    let invalid_private = !disclosure_valid
+        || result.status != ResponseStatus::Observed
+        || result.error_code.is_some();
+    let delivered = write_response(&mut stream, result);
+    #[cfg(feature = "pndr-send-candidate")]
+    if invalid_private || !delivered {
+        // This signal cannot be dropped by a full command queue. The actor's
+        // next expiry/completion/collection discards the unreachable result.
+        mark_private_control_undelivered(&private_delivery);
+        if let Some(command) = disclosure_context.private_control_cancellation() {
+            let (reply, _) = mpsc::sync_channel(1);
+            let _ = channels.normal.try_send(ActorMessage { command, reply });
+        }
+    }
+    #[cfg(not(feature = "pndr-send-candidate"))]
+    let _ = delivered;
 }
 
 pub struct UnixServer {
@@ -964,6 +1311,8 @@ pub fn call_guarded(
         }
         guard()
     };
+    #[cfg(feature = "pndr-send-candidate")]
+    let disclosure_context = command.clone();
     let id = command.id();
     let (_, response_wait) = command_reply_waits(&command);
     let spendability = matches!(&command, TypedRuntimeCommand::ReceivedSpendability { .. });
@@ -1002,9 +1351,10 @@ pub fn call_guarded(
         });
     #[cfg(feature = "pndr-send-candidate")]
     let contact_valid = response.as_ref().is_ok_and(|r| {
-        r.staking
-            .as_ref()
-            .is_none_or(|data| staking_query && data.is_object())
+        disclosure_response_valid(r, &disclosure_context)
+            && r.staking
+                .as_ref()
+                .is_none_or(|data| staking_query && data.is_object())
             && r.contact_payment.as_ref().is_none_or(|p| {
                 contact_operation
                     .as_ref()
@@ -1900,6 +2250,51 @@ enum TypedRuntimeCommandWire {
     Staking {
         operation: crate::dpos_owner::Command,
     },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotPreview {
+        request: crate::pndr_snapshot::SnapshotRequest,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotStart {
+        request: crate::pndr_snapshot::SnapshotRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotCollect {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    SnapshotCancel {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlPreview {
+        request: crate::pndr_control::ControlRequest,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlStart {
+        request: crate::pndr_control::ControlRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlCollect {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    ControlCancel {
+        token: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    DisclosurePreview {
+        selector: crate::pndr_disclosure::DisclosureSelector,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    DisclosureExport {
+        selector: crate::pndr_disclosure::DisclosureSelector,
+        preview_digest: [u8; 32],
+    },
     CommandStatus {
         command_id: String,
     },
@@ -1926,6 +2321,52 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             }
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommandWire::Staking { operation } => Self::Staking { operation },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ControlPreview { request } => Self::ControlPreview { request },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::SnapshotPreview { request } => {
+                Self::SnapshotPreview { request }
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::SnapshotStart {
+                request,
+                preview_digest,
+                token,
+            } => Self::SnapshotStart {
+                request,
+                preview_digest,
+                token,
+            },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::SnapshotCollect { token } => Self::SnapshotCollect { token },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::SnapshotCancel { token } => Self::SnapshotCancel { token },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ControlStart {
+                request,
+                preview_digest,
+                token,
+            } => Self::ControlStart {
+                request,
+                preview_digest,
+                token,
+            },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ControlCollect { token } => Self::ControlCollect { token },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ControlCancel { token } => Self::ControlCancel { token },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::DisclosurePreview { selector } => {
+                Self::DisclosurePreview { selector }
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::DisclosureExport {
+                selector,
+                preview_digest,
+            } => Self::DisclosureExport {
+                selector,
+                preview_digest,
+            },
             TypedRuntimeCommandWire::CommandStatus { command_id } => {
                 Self::CommandStatus { command_id }
             }
@@ -2024,5 +2465,84 @@ mod s06_staking_ipc_tests {
         value["command"]["operation"]["units"] = serde_json::json!(10);
         value["command"]["operation"]["native_authorized"] = serde_json::json!(true);
         assert!(decode_request(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod selected_disclosure_ipc_tests {
+    use super::*;
+    use crate::pndr_disclosure::{
+        DISCLOSED_FIELDS, DisclosurePreview, DisclosureRole, DisclosureSelector,
+    };
+    fn selector() -> DisclosureSelector {
+        DisclosureSelector::Incoming {
+            transaction_id: [5; 32],
+            output_index: 1,
+            include_change: false,
+        }
+    }
+    fn preview() -> DisclosurePreview {
+        DisclosurePreview {
+            selector: selector(),
+            transaction_id: [5; 32],
+            output_index: 1,
+            role: DisclosureRole::IncomingOutput,
+            asset_id: [0; 32],
+            atomic_amount: "7".into(),
+            commitment: [6; 32],
+            owner_field: [7; 32],
+            network: [8; 32],
+            config: [9; 32],
+            profile: [10; 32],
+            genesis: [11; 32],
+            disclosed_fields: DISCLOSED_FIELDS.iter().map(|s| (*s).into()).collect(),
+            complete_opening_disclosed: true,
+            preview_digest: [12; 32],
+        }
+    }
+    #[test]
+    fn selected_disclosure_commands_are_strict_and_response_context_is_exact() {
+        let command = TypedRuntimeCommand::DisclosurePreview {
+            selector: selector(),
+        };
+        let request = RuntimeRequest {
+            schema: SCHEMA.into(),
+            command: command.clone(),
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&decode_request(&bytes).unwrap()).unwrap(),
+            bytes
+        );
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["command"]["selector"]["output_index"] = serde_json::json!(cec_nam::note::OUTPUTS);
+        assert!(decode_request(&serde_json::to_vec(&value).unwrap()).is_err());
+        value["command"]["selector"]["output_index"] = serde_json::json!(1);
+        value["command"]["path"] = serde_json::json!("/tmp/forbidden");
+        assert!(decode_request(&serde_json::to_vec(&value).unwrap()).is_err());
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.disclosure_preview = Some(preview());
+        assert!(disclosure_response_valid(&response, &command));
+        assert!(!disclosure_response_valid(
+            &response,
+            &TypedRuntimeCommand::Status
+        ));
+        assert!(!disclosure_response_valid(
+            &response,
+            &TypedRuntimeCommand::DisclosureExport {
+                selector: selector(),
+                preview_digest: [12; 32]
+            }
+        ));
+        response.disclosure_preview.as_mut().unwrap().output_index = 2;
+        assert!(!disclosure_response_valid(&response, &command));
+        response.disclosure_preview = Some(preview());
+        response.command_id = Some("ab".repeat(16));
+        assert!(!disclosure_response_valid(&response, &command));
+        response.command_id = None;
+        response.status = ResponseStatus::Refused;
+        assert!(!disclosure_response_valid(&response, &command));
+        response.disclosure_preview = None;
+        assert!(disclosure_response_valid(&response, &command));
     }
 }
