@@ -1,0 +1,243 @@
+# Wallet keys: W03 authority and integration baseline
+
+S00 inspected source `154e4d76406c04e69995e724cb78662ec5eef7d1` on
+`codex/wallet-w03`, with support parent
+`95ae125c330e9fd69de3aaaf562e5e7f48bc5c2f`. This is a development baseline,
+not main adoption, runtime qualification or public enrollment. Links below name
+the actual source; symbols distinguish existing behavior from proposed work.
+No root/account hierarchy or portable account-view runtime exists at this parent.
+
+## Current authority inventory
+
+“Independent” means independent of the financial seed, not a second factor.
+Private filenames below describe source contracts; S00 did not read their contents.
+
+| Material | Origin and concrete holder/caller | Authority | Export/recovery dependency and replacement limit |
+| --- | --- | --- | --- |
+| Financial seed and NAM secret | [`prepare_identity_locked`](../../crates/cec-wallet/src/pndr_owner_setup.rs) draws 96 random bytes: financial seed at 0..32, receive at 32..64, change at 64..96. [`nam_spending_secret`](../../crates/cec-wallet/src/lib.rs) hashes the financial seed with its current domain and counter, rejecting noncanonical/zero Fp; `nam_owner_from_seed` computes the owner. [`WalletStore::seed_copy`](../../crates/cec-wallet/src/wallet_store.rs) exposes a private copy to [`WalletV2::nam_secret`](../../crates/cec-wallet/src/wallet_v2.rs). | Spending/proof authority. The terminal mapping takes no network/account arguments. [`note::owner`, `nullifier_hash`, `Opening::nullifier`](../../crates/cec-nam/src/note.rs) preserve the existing owner/secret/commitment relation. A delivery reader must never receive this secret to compute nullifiers. | Retained in the encrypted wallet metadata and the protected recovery archive, with the original setup identity retained separately. A future account leaf can feed this mapping; an existing seed must not be reinterpreted as a new master root. A new sibling account cannot repair exposure of a shared future root. |
+| Retained owner/runtime | [`OwnerRuntimeHandle::start` and its startup helpers](../../crates/cec-wallet/src/pndr_owner_runtime.rs) reopen the original wallet/keyring and pass `WalletV2` plus authenticated `VerifiedIncremental` to [`PndrOwnerBackend`](../../crates/cec-wallet/src/pndr_owner_backend.rs), owned by [`RuntimeActor`](../../crates/cec-wallet/src/runtime_actor.rs). | Sole ordinary monetary actor: approvals, reservations, exact outbox, import, proof work and recovery guards remain here. The actor has account spending authority today, not a wallet-wide W03 root. | Preserve the same durable locks, intents, generations, signing/operation history and authenticated head. Timeout or missing response does not release inputs or authorize a replacement payment. Future setup supplies leaf authority without introducing a second financial actor. |
+| Receive/change delivery seeds and `DeliveryGrant` | The two independent setup seeds become purpose/role/generation-bound keys through `create_wallet`, [`PinnedArchiveWorker::protect_delivery_key` / `recover_delivery_key`](../../crates/cec-wallet/src/pndr_recovery.rs) and [`DeliveryKey::from_seed`](../../experiments/pndr-private/src/nd1.rs). [`DeliveryGrant`](../../crates/cec-wallet/src/pndr_envelope.rs) holds a seed, `Context` and `Association`; [`pndr_enroll_delivery`](../../crates/cec-wallet/src/pndr_note_import.rs) retains generation records in the private wallet. | Open exact delivery ciphertext. [`pndr_nd1::Context`, `check_association`, `check_seal_key`](../../crates/cec-crypto/src/pndr_nd1.rs) bind network/config/profile/genesis, purpose, role, generation, owner and distinct delivery/recovery key IDs. `DeliveryGrant::new` alone is not authenticated receipt evidence. | Original receive/change key ciphertexts and the recovery backend recover these seeds. A selected future viewer may carry delivery-purpose grants only, with authenticated scopes. Changing generation does not erase copied keys or grant access to undisclosed generations. These existing independent seeds are not reconstructible from the financial seed. |
+| Receive/change contact issuers | Two independent [`ContactIssuer::generate`](../../crates/cec-crypto/src/pndr_contacts.rs) RedPallas scalars plus public keys append 128 bytes to make the 224-byte setup identity. `create_wallet` protects them in `owner-authorities`; `contact_issuers` restores exact scalar/public pairs. `receiving_bundle` signs with them; [`pndr_request_worker::sign_and_seal`](../../crates/cec-wallet/src/pndr_request_worker.rs) receives private issuer material through the pinned worker input. | Contact/bundle/payment-request authentication, not NAM spending. Contact signing material is excluded from a viewer. [`pndr_contact_store::ContactData`](../../crates/cec-wallet/src/pndr_contact_store.rs) instead retains observed history, high-water and conflict data; it is not the issuer secret. | Recovery requires the original protected authority record and backend/archive. Lost or conflicting material does not generate a substitute issuer. Preserve contact history/floors and authenticated updates; copying or relabeling an account cannot revoke issued contacts. |
+| Provider READ/DISCOVER | [`laboratory::provision_domain`](../../experiments/pndr-mailbox/src/laboratory.rs) provisions random scope/grant identities, signed through `Store::provision_journal_service`. [`Store::provision_inner_all`](../../experiments/pndr-mailbox/src/store.rs) generates or accepts a separately provisioned service signing seed. [`catalog::Enrollment::new`](../../experiments/pndr-mailbox/src/catalog.rs) verifies DISCOVER and object READ against the service pin, namespace, catalog and generation. Holders are original discovery/enrollment records; reader consumers verify catalogs and GET receipts. | Catalog enumeration and object retrieval within authenticated limits. Object READ is right **2**; `authorize_catalog_access` refuses authentic credentials of the wrong type. Decryption additionally needs the selected delivery seed. | Original kits retain receive/change discovery and service enrollment records. Provider pins, configuration, generation, capacity and retention remain necessary; a financial root neither issues provider capabilities nor guarantees service availability. Scoped updates are explicit; old copies cannot be remotely erased. |
+| Writer, recovery, ESCAPE and maintenance permissions | Separately provisioned signed journal credentials in [`journal::LaneFields`, `Capability12`, `request`](../../experiments/pndr-mailbox/src/journal.rs), retained by owner/service recovery bootstraps and used by publication/restore. Journal READ=1, WRITER=2, RECOVERY=3 belong to a different grammar from object READ=2. | Journal PREPARE/SELECT require WRITER; FENCE requires RECOVERY. [`publication_escape`](../../experiments/pndr-mailbox/src/publication.rs) requires WRITER; maintenance/migration has separate authenticated authority. These rights are not viewer credentials. | Keep original bootstrap, funded scopes and authenticated successor FENCE/history. [`publication_migration_binding`](../../experiments/pndr-mailbox/src/publication.rs) exposes historical DATA, not a current writer. A viewer, directory entry, kit checksum or copied `writer_context` cannot acquire writer authority or migrate another owner's scope. |
+| Fixed CEC-VIEW audit key | [`grant::encrypt_snapshot`](../../crates/cec-disclosure/src/grant.rs) generates a fresh independent age X25519 identity per export; [`runtime_client::snapshot_generate_encrypted`](../../crates/cec-wallet/src/runtime_client.rs) publishes separate private grant/key files. `decrypt_snapshot` and the standalone verifier consume them. | Decrypt one fixed selected snapshot. It is neither an account FVK nor delivery, spending, contact or recovery authority. Encryption itself does not authenticate the exporter or receipt. | Preserve the key and original ciphertext separately; wallet recovery cannot regenerate this independent key. Original manifest, mode, challenge and cut remain binding. Copying keys/plaintext defeats attempted remote revocation. Keep this format unchanged when adding account viewing. |
+| Local wrapping and wallet identity | [`secret_store::prepare_initial`](../../crates/cec-wallet/src/secret_store.rs) independently generates the age wrapping identity in `identity.txt` and random `llwr-wallet-id`; `initial_wallet_identity` feeds the joint head. `EncryptedStore` and indexed wallet opening consume local wrapping credentials. | Local data access and identity binding, not a password or hardware-factor policy. The wrapping identity is plaintext in an owner-private keyring; permissions are not encryption of that credential. | [`JointDescriptor::encode` / `decode`](../../crates/cec-wallet/src/pndr_recovery.rs) carry the retained local identity through the protected archive. Preserve anti-rewind/head checks; missing identity/history cannot be silently replaced. W04 protection/unlock policy remains open. |
+| Original recovery backend and kit | [`SoftwareBackend::enroll`](../../experiments/pndr-private/src/authority_vault.rs) independently generates an X-Wing seed and MAC. `write_owner_private_new` stores both in the software credential. [`SoftwareRecoveryKitV1`](../../crates/cec-wallet/src/pndr_recovery_kit.rs) packages that credential, original trust and role files; the API name is V1, current `CECS26KIT`/manifest format is v2. | Spending-equivalent original recovery when required services/history survive; the software credential is **unencrypted at rest**, even though the manifest is encrypted. This is not two-factor secrecy. | Preserve original credential, encrypted archive, key/authority records, authenticated role files and independent trust. Seed-only restoration cannot reconstruct these independent materials. A protected outer aggregate is future work; restoring a kit never authorizes validator signing. |
+| Optional NAM admission/issuer authority | [`NamAuthorityData`, `nam_provision_authority`, `nam_authority_seed`](../../crates/cec-wallet/src/pndr_send_store.rs) retain explicitly supplied Ed25519 seeds by exact purpose/public key, consumed by `pndr_send`/`PndrOwnerBackend`. Local [`supply_authority_seed`](../../crates/cec-wallet/src/nam_payments_native.rs) and [`authority_seed`](../../crates/cec-wallet/src/nam_fees_native.rs) derive fixture authority from retained setup material under fixture-specific domains; S12 explicitly aliases `issuer_k0` to `admission`, sharing that seed/key. | Only the explicitly enrolled admission/issuer operation. This local fixture derivation is not the future W03 hierarchy; absent authority remains unsupported. | Full retained state includes authority rows/sequences where provisioned. Purpose/public-key consistency and nonreplacement checks remain. S01 must not silently claim these operational roles are available from every account leaf. |
+| Validator identity and private signing history | [`ProvisionedIdentity::provision`](../../crates/cec-store/src/identity.rs) independently generates an Ed25519 signing seed and continuity nonce. [`DurableWriter`](../../crates/cec-store/src/writer.rs) retains the key, continuity guard and approved/signed history. [`cec-lab`](../../crates/cec-lab/src/lib.rs) separately generates transport keys/metrics credentials and accepts the distinct Comet public key. | CEC voting/registration, transport and engine signing have their own identities and contexts; none is granted by a wallet seed, viewing export or recovery kit. `DurableWriter::sign` reads durable approved intent and persists its signed vote before returning. | `open_nam_with_limits` binds the original key/initialization/guard and replays retained batches; missing used storage refuses. Preserve the original private history and engine signer protections. Public replay and wallet recovery cannot reconstruct private signing decisions or authorize voting with a recovered key. |
+
+No actual seed, key, credential, wallet state or retained fixture is part of this
+document.
+
+## Proposed hierarchy and S01 location
+
+Choose **`crates/cec-wallet-keys/src/lib.rs`**, a small independent derivation
+library, for S01. This path does not exist at S00. The workspace already includes
+`crates/*` ([root manifest](../../Cargo.toml)); [`cec-wallet`](../../crates/cec-wallet/Cargo.toml)
+depends on ledger, ABCI, API, disclosure and runtime code. Keeping pure derivation
+outside that dependency graph allows focused contract tests without opening a
+wallet or starting providers. No new dependency or cryptographic construction is
+selected here, and the library must not depend back on `cec-wallet`.
+
+The proposed contract represents a derivation version, separate hardened network
+and account branches, and explicit purpose leaves. A financial leaf supplies the
+existing 32-byte terminal seed to `nam_spending_secret`; NAM owner/nullifier
+relations remain unchanged. The protected master root stays in the later setup/
+recovery boundary, outside ordinary account actors. A later leaf-taking adapter
+in `pndr_owner_setup.rs` can reuse `pndr_import_history::create_or_resume_fresh_enrollment`
+and the current enrollment/protection sequence while retaining independent
+operational material. Do not overload the existing 224-byte identity or reinterpret
+existing stores. This is a proposed adapter, not an implemented API.
+
+S01 may select/review the development construction and implement that versioned
+contract with deterministic vectors, network/account/purpose separation and
+invalid/unsupported-version refusal checks. Its prerequisites are explicit input
+encoding/domains, hardened branch semantics, bounds and leaf representation,
+with no permanent mainnet namespace or seed-only account-discovery promise.
+Integration into setup, durable enrollment and export formats belongs to later
+slices; the present baseline supplies the terminal mapping and adapter consumers.
+
+## Viewer boundary: available primitives and the missing adapter
+
+The proposed account-view path is:
+
+1. Accept only explicitly exported delivery-purpose generations and independently
+   authenticated provider pins, scoped DISCOVER/object READ enrollments, expected
+   account/context and declared coverage. No recovery seed/MAC, financial seed,
+   local owner keyring, contact signer, WRITER, FENCE/ESCAPE or maintenance authority.
+2. Verify catalogs through [`catalog::Verifier`](../../experiments/pndr-mailbox/src/catalog.rs)
+   and object bytes/receipts through [`protocol::verify_get`](../../experiments/pndr-mailbox/src/protocol.rs).
+   Keep limits, exact receipt equality and scope/context checks. Then use
+   [`pndr_envelope::open`](../../crates/cec-wallet/src/pndr_envelope.rs) with the
+   selected `DeliveryGrant` and pinned ND1 worker. Request binding, full EOF,
+   successful worker exit and exact payload association are still required.
+3. For supported ordinary Transfer outputs, map the authenticated payload's NAM
+   context, transaction, output index and opening to `SelectedOutputDisclosureV1`.
+   [`check_candidate`](../../crates/cec-disclosure/src/lib.rs) proves association
+   only; `verify_receipt` needs independently selected `ApplicationGenesis` and
+   genuine `VerifiedReplay`, including signed successor R=F+1. Decryption or a
+   provider receipt alone is not monetary inclusion or finality.
+4. Use an observer-owned cache/cursor, never `WalletStore`, financial intake or
+   writer acquisition. Missing verified nullifier evidence yields **UNKNOWN**
+   spent status; no balance/spendability inference follows. Existing
+   [`control::verify`](../../crates/cec-disclosure/src/control.rs) alone creates
+   `VerifiedNullifier` from a verified proof, and
+   [`verify_control`](../../crates/cec-disclosure/src/composed.rs) joins it to the
+   authenticated selected receipt/spend cut. Control-only remains `NotChecked`.
+   Any future later-cut observation needs its own contract; do not retarget fixed
+   grants or trust bare owner-supplied nullifiers.
+
+The missing portable reader is small but real. In
+[`s17_coordinator/delivery.rs`](../../experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs),
+`current_original_request` accepts `PNDRS17D` v1 role 3, derives the fixture root
+from the kit path and requires the output in that same recognized root.
+`authenticate_current_delivery_original` additionally requires exact p/q/r owner
+paths and `own-receive-original`/`sender-original` filenames (or narrowly checked
+imported restore paths); it authenticates endpoint/config/enrollment files there.
+`retrieve_current_original_domain` already verifies catalog limits, GET signatures
+and exact receipt equality. A portable export cannot satisfy these checks merely
+by moving its files.
+
+Propose `experiments/pndr-mailbox/src/account_reader.rs` for a read-only adapter
+accepting explicit exported scopes plus independent trust and a bounded transport.
+Reuse the catalog/GET checks above; replace fixture-path provenance with a reviewed
+portable trust contract, not removal of existing guards. A later
+`crates/cec-wallet/src/account_view.rs` can join those bytes to delivery decryption
+and receipt verification with its own cache. These are proposed locations only;
+no portable reader or account-view runtime has been implemented or validated.
+
+The ordinary owner route is unsuitable: [`PndrOwnerServices::discover`](../../crates/cec-wallet/src/pndr_owner_services.rs)
+uses the original recovery backend to recover the delivery key. Its
+`import_discovered` enrolls it, performs intake/prepare/commit and checks eligibility
+in `WalletV2`; [`pndr_open` / `pndr_prepare_delivery`](../../crates/cec-wallet/src/pndr_note_import.rs)
+call `nam_secret` for ownership/nullifiers. Disabling send commands on that actor
+would not remove its recovery or spending authority.
+
+Keep [fixed CEC-VIEW grants](../disclosure/CONTRACT.md) as their own format. Current
+receipt verification supports original ordinary Transfer outputs only, with
+SelectedRecords coverage. Genesis, issuance, staking and swap-origin viewing,
+complete account history and automatic discovery of undisclosed activity are not
+provided by these primitives. An offline owner cannot prove control/nullifiers
+for notes it has never observed. Unsupported/unknown is never zero, unspent,
+spendable or complete.
+
+## Recovery boundary and actual surviving dependencies
+
+Current recovery needs more than the financial seed: independent delivery seeds,
+contact issuers, software backend seed/MAC, local wrapping identity/wallet ID,
+original enrollments/capabilities and retained authenticated private/public history.
+Fixed audit keys remain independent exports with separate custody. The kit's
+`KitFileRole` fixes enrollment, receive/change discovery, receive/change key
+ciphertexts, owner bootstrap, history trust and service recovery; optional request
+and replacement bootstraps obey the chosen profile's requirements. An old export
+cannot gain replacement authority by later re-export or an untrusted directory.
+
+[`KitTrust`](../../crates/cec-wallet/src/pndr_recovery_kit.rs) must come from an
+independently trusted original expectation or trusted custody of the original kit.
+`SoftwareRecoveryKitV1::read_identity` reads identity DATA, not self-authenticating
+trust. `self_check` validates the original package, not current availability or
+latest writer state. Original history/engine genesis, helper/worker pins, service
+enrollment and required horizon remain distinct authenticated inputs.
+
+[`pndr_owner_restore::restore`](../../crates/cec-wallet/src/pndr_owner_restore.rs)
+and [`pndr_sender_restore`](../../crates/cec-wallet/src/pndr_sender_restore.rs) own
+the current restore engine. Preserve absent private destinations or explicitly
+supported same-destination guarded continuation, authenticated archive/public
+replay, native/private joins, original obligations, successor FENCE, writer
+attachment, delivery import, eligibility checks and disk reopen. A partial restore
+remains guarded; an unavailable/expired service or missing history cannot be
+converted into a new identity, zero balance or released locks. Runtime
+`check_restore_guard` rechecks while holding the actual wallet writer. The
+[setup guide](../../crates/cec-wallet/PNDR-OWNER-SETUP.md) records the original-only
+replacement directory-freshness limitation; ordinary renewal does not establish
+original-only recovery across an expired roster.
+
+The existing restore runtime is also development/path-bound: `restore_mode`
+requires supported destination/coordinator roots and exact archive codec/profile,
+and refuses a Tor selection. The outer package does not make those adapters
+portable. Later portability needs an explicit trust/transport integration while
+preserving these guards and the same restore engine.
+
+**Correction to the starter map and existing format prose:** the assertion in
+[`CURRENT-FORMATS.md`](../../crates/cec-wallet/CURRENT-FORMATS.md) that the current
+original-kit vault retains Orchard key derivation does not match this source.
+`SoftwareBackend::enroll` generates independent X-Wing/MAC secrets;
+`joint_enrollment` serializes network/config/profile/genesis plus the random
+`Selection.wallet` (`llwr-wallet-id`) as the 160-byte original identity. Tracked
+Rust source has no `SpendingKey`/`FullViewingKey` consumer beyond the reexports in
+[`cec-crypto::lib`](../../crates/cec-crypto/src/lib.rs). Orchard still supplies
+RedPallas contact signing and canonical tree carriers through
+[`pndr_contacts`](../../crates/cec-crypto/src/pndr_contacts.rs) and
+[`nam_tree`](../../crates/cec-crypto/src/nam_tree.rs), and remains in the private
+worker's transitive dependency graph. Preserve these actual dependencies and all
+historical software/evidence. Do not revive removed `wallet_setup`, Orchard
+monetary addresses or old monetary readers. S00 corrects the W03 inventory only;
+it deletes no runtime dependency or retained format.
+
+Propose a later `crates/cec-wallet/src/wallet_recovery_package.rs` outer protected
+aggregate for root/version/account coverage and the existing per-account recovery
+materials. It should call `SoftwareRecoveryKitV1` and the existing restore APIs,
+not duplicate their engine or permission system. Encryption/unlocking policy is
+still open. Adding an account after export changes that export's coverage; an
+old-only restore cannot discover or prove absence of later accounts. Preserve
+coverage metadata and uncertainty without promising seed-only discovery.
+
+## Integration ownership and coordination triggers
+
+All new paths and adapters in this table are **proposed**, not S00 scaffolding.
+Current paths are inspection references, not blanket edit permission.
+
+| Boundary | New location / merge-sensitive adapters | Actual consumers and invariant | Coordinate when |
+| --- | --- | --- | --- |
+| Setup/financial | New `crates/cec-wallet-keys/{Cargo.toml,src/lib.rs}`; later `cec-wallet/Cargo.toml`, `src/lib.rs`, `pndr_owner_setup.rs`, `pndr_import_history.rs`, `wallet_v2.rs` | Setup passes a financial leaf to the unchanged NAM terminal relation; ordinary backend/actor keeps account authority, reservations and outbox. Independent operational credentials survive. | S01 adds its isolated crate; coordinate exact files before later setup/dependency/runtime integration. No master root in IPC/status/actor configuration. |
+| Reader/disclosure | New `experiments/pndr-mailbox/src/account_reader.rs`, later `crates/cec-wallet/src/account_view.rs`; existing `catalog.rs`, `protocol.rs`, `s17_coordinator/delivery.rs`, `pndr_envelope.rs`, `pndr_nd1.rs`, `cec-disclosure/src/{lib,control,composed,grant}.rs` | Exported read scopes and selected delivery generations feed a separate observer cache and genuine receipt verification. Fixed grants keep cut/mode/challenge; no financial import, writer or root. | Review portable trust/transport/export schema and capability refusals before implementing the reader; coordinate any extraction from shared provider/worker APIs. |
+| Recovery | New outer `wallet_recovery_package.rs`; `pndr_recovery_kit.rs`, `pndr_recovery.rs`, `pndr_owner_restore.rs`, `pndr_sender_restore.rs`, `secret_store.rs`, `pndr_owner_runtime.rs` | Protected aggregate preserves original material and delegates guarded restore/FENCE/reopen; later accounts change coverage. | Select protection/coverage semantics and exact current-format cutover before changing kit/setup APIs; never convert retained kits silently. |
+| Contact/escrow | `pndr_owner_setup.rs`, `pndr_contact_store.rs`, `pndr_request_worker.rs`; concurrent swaps `pndr_escrow.rs` | Contact issuer and delivery seeds have different authority. At swaps `c6c639ea4b3196adb6c7029ba6109bb3bdaa3558`, `seal` passes issuer recovery bytes to pinned `PNDRS25W` role 4; `open_authenticated_for_approved_participant` uses delivery seed/role 5 and independent approval. Contact authentication is not funding/claim eligibility. | Before changing contact material, envelope ABI, owner configuration or archive role records, recheck and coordinate with swaps. Its escrow module is context from that commit, absent at the W03 parent. |
+| Validator operations | Existing `crates/cec-store/src/{identity,writer}.rs`, `tools/engine-guard`, node signer/startup and private signing history; no W03 validator module | Validator signing authority and prior sign decisions remain separate from wallet recovery and account viewing. Public replay cannot reconstruct missing private signing history. | Any key replacement/recovery or signer API change needs the specific validator owner and supported recovery procedure; account restore alone never restarts voting. |
+
+Preflight observed source DPoS `196b23454612926dcd64f6a197a533faf12dddb3`,
+swaps `c6c639ea4b3196adb6c7029ba6109bb3bdaa3558`, and VIEW at the selected
+parent. The DPoS delta since its integrated `2a4ec879...` includes owner, runtime
+and publication consumers; its newest export-reconciliation commit does not alter
+the key mapping. Swaps adds contact/escrow and owner/recovery interfaces. These are
+concrete later integration surfaces, not S00 blockers. Neither lane is merged or
+cherry-picked here. Shared filenames across worktrees are not global locks;
+coordinate exact overlapping edits with actual writers when integration begins.
+
+## Approved requirements, open choices and handoff
+
+The approved W03 requirements are: one protected root with hardened network and
+account separation (independent roots for experimental wallets); a reviewed hybrid
+architecture retaining independent operational credentials; a versioned derivation
+and discovery contract before durable genesis enrollment; fixed grants plus a
+distinct reusable portable account-view export; guided replacement through
+explicitly authorized ordinary operations; and protected portable complete
+recovery materials without a separate raw-root/spending-key export UI.
+
+Each wallet is an independent recovery unit; account authority is separate and
+funds/change remain with the funding account. Shortfall does not authorize another
+account's spending. Individual approval remains the default; advanced UI controls
+grant no authority. Labels do not change key identity; archiving is reversible,
+and removal has separate recovery/obligation checks. Root exposure requires a new
+independent root, not a sibling account; replacement provides no ownership override,
+universal remote revocation, automatic fund movement or guaranteed rescue.
+
+W04.01 remains unanswered. W04/W05/later work must resolve local storage/unlock
+protection, password/passkey/OS-keychain policy, mnemonic/hardware/authenticator
+roles, recovery/discovery UX, multiple-device spending, full viewing fields and
+all-origin completeness, privacy-service defaults, genesis distribution/enrollment
+and GUI design. S00 chooses none of these through hidden defaults.
+
+**Next slice only: S01 — Versioned root/network/account/purpose derivation** in
+`crates/cec-wallet-keys`. Review the development derivation contract and implement
+its small library and focused tests, with existing account actors unchanged until
+their later bridge is authorized. Later slices must demonstrate setup identity
+retention, account isolation, reader capability refusal and honest coverage,
+protected package custody and genuine guarded restore before claiming those
+behaviors. No S01 code, runtime test, native campaign or activation occurred in S00.
+
+Simplification: reuse the existing terminal NAM relation, actor, catalog/receipt
+verifiers and restore engine. Add only missing derivation, reader and package
+boundaries when authorized; no duplicate ledger, actor, permission system or
+coordination service. There is no useful runtime deletion in this documentation
+slice. The inventory removes the stale root/FVK/Orchard-vault assumptions instead.
