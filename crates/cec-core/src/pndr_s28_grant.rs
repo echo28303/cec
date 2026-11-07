@@ -31,6 +31,10 @@ pub const S06_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-01",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-01",
 ];
+pub const SWAPS_S04_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1",
+];
 const NAM_S12_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04",
@@ -778,13 +782,18 @@ pub fn verify_local_endpoint_files(
             .iter()
             .any(|run| parent.as_os_str() == std::path::Path::new(run).as_os_str())
     });
+    let swaps_s04 = root.parent().is_some_and(|parent| {
+        SWAPS_S04_ROOTS
+            .iter()
+            .any(|run| parent == std::path::Path::new(run))
+    });
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
             .iter()
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
-        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06)
+        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06 || swaps_s04)
             == (expected_capacity == DposI5Local::identity()),
     )?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
@@ -803,6 +812,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .into_iter()
         .chain(NAM_S12_ROOTS)
         .chain(S06_ROOTS)
+        .chain(SWAPS_S04_ROOTS)
     {
         for role in ["p", "q", "r"] {
             let root = std::path::Path::new(run).join(role);
@@ -981,7 +991,7 @@ mod tests {
     }
     #[test]
     fn s06_transport_routes_only_exact_fresh_original_endpoints() {
-        for selected in S06_ROOTS {
+        for selected in S06_ROOTS.into_iter().chain(SWAPS_S04_ROOTS) {
             let run = std::path::Path::new(selected);
             for role in ["p", "q", "r"] {
                 assert_eq!(

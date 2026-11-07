@@ -212,11 +212,129 @@ pub fn open(
     Ok(request)
 }
 
+/// Distinct S04 participant transport, signed by the independently selected
+/// funder contact. Approval and authenticated native receipt joins remain owner duties.
+fn escrow_info(context: &EnvelopeContext) -> Result<Zeroizing<Vec<u8>>> {
+    let mut b = Zeroizing::new(b"CEC-PNDR-S04-ESCROW-HPKE\x01".to_vec());
+    b.extend_from_slice(&context.info()?);
+    Ok(b)
+}
+pub fn seal_escrow(
+    public_key: &[u8],
+    package: &cec_crypto::pndr_escrow::ParticipantPackage,
+    signature: &[u8; 64],
+    context: &EnvelopeContext,
+) -> Result<Vec<u8>> {
+    use cec_crypto::pndr_escrow as escrow;
+    if context.delivery_generation != package.association().generation
+        || cec_crypto::pndr_nd1::key_id(public_key).map_err(|_| Error::Key)?
+            != package.association().delivery_key
+        || context.context.genesis != package.opening().intent().context.genesis
+    {
+        return Err(Error::Context);
+    }
+    context
+        .requester
+        .verify_escrow_package(package, signature)
+        .map_err(|_| Error::Signature)?;
+    let raw = package.encode().map_err(|_| Error::Input)?;
+    let mut inner = Zeroizing::new(b"PNDRS04P\x01".to_vec());
+    inner.extend_from_slice(&(escrow::PACKAGE_LEN as u16).to_be_bytes());
+    inner.extend_from_slice(&raw);
+    inner.extend_from_slice(signature);
+    if inner.len() > INNER_LEN {
+        return Err(Error::Input);
+    }
+    inner.resize(INNER_LEN, 0);
+    let pk = <XWing as Kem>::PublicKey::from_bytes(public_key).map_err(|_| Error::Key)?;
+    if pk.to_bytes().as_slice() != public_key {
+        return Err(Error::Key);
+    }
+    let (enc, mut sender) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, XWing>(
+        &OpModeS::Base,
+        &pk,
+        &escrow_info(context)?,
+    )
+    .map_err(|_| Error::Crypto)?;
+    let mut frame = escrow::ENVELOPE_PREFIX.to_vec();
+    frame.extend_from_slice(&1120u16.to_be_bytes());
+    frame.extend_from_slice(&906u32.to_be_bytes());
+    frame.extend_from_slice(&enc.to_bytes());
+    frame.extend_from_slice(&sender.seal(&inner, &frame).map_err(|_| Error::Crypto)?);
+    if !escrow::valid_envelope(&frame) {
+        return Err(Error::Input);
+    }
+    Ok(frame)
+}
+fn open_escrow_signed(
+    key: &DeliveryKey,
+    frame: &[u8],
+    context: &EnvelopeContext,
+) -> Result<(cec_crypto::pndr_escrow::ParticipantPackage, [u8; 64])> {
+    use cec_crypto::pndr_escrow as escrow;
+    if !escrow::valid_envelope(frame) {
+        return Err(Error::Input);
+    }
+    let sk = <XWing as Kem>::PrivateKey::from_bytes(key.seed()).map_err(|_| Error::Key)?;
+    let enc =
+        <XWing as Kem>::EncappedKey::from_bytes(&frame[22..HEADER_LEN]).map_err(|_| Error::Key)?;
+    let mut receiver = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, XWing>(
+        &OpModeR::Base,
+        &sk,
+        &enc,
+        &escrow_info(context)?,
+    )
+    .map_err(|_| Error::Crypto)?;
+    let inner = Zeroizing::new(
+        receiver
+            .open(&frame[HEADER_LEN..], &frame[..HEADER_LEN])
+            .map_err(|_| Error::Authentication)?,
+    );
+    let end = 11 + escrow::PACKAGE_LEN;
+    if inner.len() != INNER_LEN
+        || &inner[..9] != b"PNDRS04P\x01"
+        || inner[9..11] != (escrow::PACKAGE_LEN as u16).to_be_bytes()
+        || inner[end + 64..].iter().any(|b| *b != 0)
+    {
+        return Err(Error::Padding);
+    }
+    let package = escrow::ParticipantPackage::decode(&inner[11..end]).map_err(|_| Error::Input)?;
+    context
+        .requester
+        .verify_escrow_package(
+            &package,
+            inner[end..end + 64].try_into().map_err(|_| Error::Input)?,
+        )
+        .map_err(|_| Error::Signature)?;
+    if context.delivery_generation != package.association().generation
+        || cec_crypto::pndr_nd1::key_id(&key.public_key()).map_err(|_| Error::Key)?
+            != package.association().delivery_key
+        || context.context.genesis != package.opening().intent().context.genesis
+    {
+        return Err(Error::Context);
+    }
+    Ok((
+        package,
+        inner[end..end + 64].try_into().map_err(|_| Error::Input)?,
+    ))
+}
+pub fn open_escrow(
+    key: &DeliveryKey,
+    frame: &[u8],
+    context: &EnvelopeContext,
+) -> Result<cec_crypto::pndr_escrow::ParticipantPackage> {
+    open_escrow_signed(key, frame, context).map(|(package, _)| package)
+}
+
 /// Owner-private bounded stdin only. No keys or request data in command arguments.
-/// op1 = issuer recovery32 + unsigned631 + payer public1216 + generation8;
-/// output = signed695 + envelope2048.
+/// op1 = issuer recovery32 + unsigned652 + payer public1216 + generation8;
+/// output = signed716 + envelope2048.
 /// op2 = delivery seed32 + envelope2048 + context128 + issuer32 + payer32 + generation8 + now8;
-/// output = signed695. op3 = signed695 + public1216 + generation8; output = envelope2048.
+/// output = signed716. op3 = signed716 + public1216 + generation8; output = envelope2048.
+/// S04 op4 = issuer recovery32 + package713 + public1216 + context200;
+/// output = escrow envelope2048. op5 = delivery seed32 + escrow envelope2048 +
+/// context200; output = authenticated package713 + signature64. Both S04 responses prepend the
+/// exact 32-byte request binding. Context includes pinned contacts.
 /// All inputs start PNDRS25W/version1 + operation. No generic signer exists.
 pub fn run_worker() -> Result<()> {
     let mut input = Zeroizing::new(Vec::new());
@@ -241,7 +359,8 @@ pub fn worker_output(input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     if &r.array::<9>()? != WORKER_TAG {
         return Err(Error::Input);
     }
-    let output = match r.array::<1>()?[0] {
+    let operation = r.array::<1>()?[0];
+    let output = match operation {
         1 => {
             let recovery = OwnerRecoveryMaterial::from_owner_recovery_bytes(r.array()?);
             let body = PaymentRequestBody::parse(r.take(PAYMENT_REQUEST_BODY_LEN)?)
@@ -293,9 +412,54 @@ pub fn worker_output(input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
                 &EnvelopeContext::for_request(signed.body(), generation),
             )?)
         }
+        4 => {
+            let recovery = OwnerRecoveryMaterial::from_owner_recovery_bytes(r.array()?);
+            let package = cec_crypto::pndr_escrow::ParticipantPackage::decode(
+                r.take(cec_crypto::pndr_escrow::PACKAGE_LEN)?,
+            )
+            .map_err(|_| Error::Input)?;
+            let public_key = r.take(1216)?;
+            let context = read_escrow_context(&mut r)?;
+            r.end()?;
+            let issuer = ContactIssuer::import_owner_recovery(recovery, context.requester)
+                .map_err(|_| Error::Key)?;
+            let signature = issuer
+                .sign_escrow_package(&package)
+                .map_err(|_| Error::Signature)?;
+            Zeroizing::new(seal_escrow(public_key, &package, &signature, &context)?)
+        }
+        5 => {
+            let key = DeliveryKey::from_seed(r.array()?).map_err(|_| Error::Key)?;
+            let frame = r.take(cec_crypto::pndr_escrow::ENVELOPE_LEN)?;
+            let context = read_escrow_context(&mut r)?;
+            r.end()?;
+            let (package, signature) = open_escrow_signed(&key, frame, &context)?;
+            let mut signed = package.encode().map_err(|_| Error::Input)?;
+            signed.extend_from_slice(&signature);
+            signed
+        }
         _ => return Err(Error::Input),
     };
-    Ok(output)
+    if matches!(operation, 4 | 5) {
+        let mut bound = Zeroizing::new(cec_crypto::pndr_nd1::request_binding(input).to_vec());
+        bound.extend_from_slice(&output);
+        Ok(bound)
+    } else {
+        Ok(output)
+    }
+}
+fn read_escrow_context(r: &mut Reader<'_>) -> Result<EnvelopeContext> {
+    Ok(EnvelopeContext {
+        context: RequestContext {
+            network: r.array()?,
+            config: r.array()?,
+            profile: r.array()?,
+            genesis: r.array()?,
+        },
+        requester: ContactPublicKey::parse(r.array()?).map_err(|_| Error::Key)?,
+        payer: ContactPublicKey::parse(r.array()?).map_err(|_| Error::Key)?,
+        delivery_generation: u64::from_be_bytes(r.array()?),
+    })
 }
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -326,6 +490,138 @@ mod tests {
     use crate::contacts::{
         BundleBody, OwnerTrustEvent, PlannedUpdate, SignedBundle, TrustedContext,
     };
+
+    #[test]
+    fn s04_participant_transport_distinct_context_key_and_exact_opening() {
+        use cec_crypto::pndr_escrow::{PACKAGE_LEN, ParticipantPackage};
+        use cec_nam::{
+            note::FieldBytes,
+            operation::Context,
+            private::{Association, KeyPurpose},
+            swap::{EscrowOpening, NativeIntent},
+        };
+        let funder = ContactIssuer::generate().unwrap();
+        let claimant = ContactIssuer::generate().unwrap();
+        let key = DeliveryKey::from_seed([21; 32]).unwrap();
+        let recovery = DeliveryKey::from_seed([22; 32]).unwrap();
+        let mut claim = [0; 32];
+        claim[0] = 7;
+        let mut refund = [0; 32];
+        refund[0] = 8;
+        let package = ParticipantPackage::new(
+            [12; 32],
+            0,
+            Association {
+                recipient: claim,
+                delivery_key: cec_crypto::pndr_nd1::key_id(key.public_key()).unwrap(),
+                recovery_key: cec_crypto::pndr_nd1::key_id(recovery.public_key()).unwrap(),
+                generation: 1,
+                purpose: KeyPurpose::Delivery,
+            },
+            EscrowOpening::new(NativeIntent {
+                context: Context {
+                    bootstrap: [1; 32],
+                    genesis: [2; 32],
+                    proof: [3; 32],
+                    policy: [4; 32],
+                },
+                terms: [5; 32],
+                nonce: [6; 32],
+                asset: [0; 32],
+                principal: 101,
+                claim_owner: FieldBytes::new(claim).unwrap(),
+                refund_owner: FieldBytes::new(refund).unwrap(),
+                condition: [9; 32],
+                refund_after: 1000,
+                funding_fee_cap: 7,
+                claim_fee_cap: 8,
+                refund_fee_cap: 9,
+                native_bindings: [10; 32],
+                external_bindings: [11; 32],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let context = EnvelopeContext {
+            context: RequestContext {
+                network: [1; 32],
+                config: [3; 32],
+                profile: [4; 32],
+                genesis: [2; 32],
+            },
+            requester: funder.public_key(),
+            payer: claimant.public_key(),
+            delivery_generation: 1,
+        };
+        let raw = package.encode().unwrap();
+        let signature = funder.sign_escrow_package(&package).unwrap();
+        let forged = claimant.sign_escrow_package(&package).unwrap();
+        assert!(seal_escrow(key.public_key(), &package, &forged, &context).is_err());
+        let mut corrupt_signature = signature;
+        corrupt_signature[0] ^= 1;
+        assert!(seal_escrow(key.public_key(), &package, &corrupt_signature, &context).is_err());
+        let frame = seal_escrow(key.public_key(), &package, &signature, &context).unwrap();
+        assert_eq!(frame.len(), ENVELOPE_LEN);
+        let opened = open_escrow(&key, &frame, &context).unwrap();
+        assert_eq!(opened.encode().unwrap().as_slice(), raw.as_slice());
+        assert!(open(&key, &frame, &context, 10).is_err());
+        let mut other = context.clone();
+        other.payer = funder.public_key();
+        assert!(open_escrow(&key, &frame, &other).is_err());
+        other = context.clone();
+        other.context.config = [99; 32];
+        assert!(open_escrow(&key, &frame, &other).is_err());
+        other = context.clone();
+        other.delivery_generation += 1;
+        assert!(open_escrow(&key, &frame, &other).is_err());
+        assert!(open_escrow(&recovery, &frame, &context).is_err());
+        assert!(seal_escrow(recovery.public_key(), &package, &signature, &context).is_err());
+        let mut changed = frame.clone();
+        changed[HEADER_LEN + 8] ^= 1;
+        assert!(open_escrow(&key, &changed, &context).is_err());
+        // Exercise the real worker grammar, not an ordinary request fallback.
+        let append = |request: &mut Vec<u8>| {
+            for id in [
+                context.context.network,
+                context.context.config,
+                context.context.profile,
+                context.context.genesis,
+                context.requester.contact_exchange_bytes(),
+                context.payer.contact_exchange_bytes(),
+            ] {
+                request.extend(id);
+            }
+            request.extend(context.delivery_generation.to_be_bytes());
+        };
+        let mut request = Zeroizing::new(b"PNDRS25W\x01\x04".to_vec());
+        request.extend_from_slice(funder.export_owner_recovery().owner_recovery_bytes());
+        request.extend_from_slice(&raw);
+        request.extend_from_slice(key.public_key());
+        append(&mut request);
+        let sealed = worker_output(&request).unwrap();
+        assert_eq!(
+            &sealed[..32],
+            &cec_crypto::pndr_nd1::request_binding(&request)
+        );
+        let frame = &sealed[32..];
+        let mut request = Zeroizing::new(b"PNDRS25W\x01\x05".to_vec());
+        request.extend_from_slice(key.seed());
+        request.extend_from_slice(&frame);
+        append(&mut request);
+        let opened = worker_output(&request).unwrap();
+        assert_eq!(
+            &opened[..32],
+            &cec_crypto::pndr_nd1::request_binding(&request)
+        );
+        assert_eq!(opened.len(), 32 + PACKAGE_LEN + 64);
+        assert_eq!(&opened[32..32 + PACKAGE_LEN], raw.as_slice());
+        context
+            .requester
+            .verify_escrow_package(&package, opened[32 + PACKAGE_LEN..].try_into().unwrap())
+            .unwrap();
+        request.push(0);
+        assert!(worker_output(&request).is_err());
+    }
 
     #[test]
     fn request_worker_hpke_and_authenticated_selection() {

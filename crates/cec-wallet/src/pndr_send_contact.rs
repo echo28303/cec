@@ -55,7 +55,7 @@ impl CheckedReceivingPolicy {
             true,
         )
     }
-    fn verify_inner(
+    pub(crate) fn verify_inner(
         signed_s08_bundle: &[u8],
         independent_contact_root: Id,
         expected_context: &Context,

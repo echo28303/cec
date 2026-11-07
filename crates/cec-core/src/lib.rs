@@ -12,6 +12,7 @@ pub mod pndr_arrangement;
 pub mod pndr_authority_renewal;
 pub mod pndr_directory;
 pub mod pndr_dpos_s06_binding;
+pub mod pndr_swaps_s04_binding;
 pub mod pndr_nam_binding;
 pub mod pndr_nam_s10_binding;
 pub mod pndr_nam_s12_binding;

@@ -355,6 +355,8 @@ impl PinnedArchiveWorker {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
             cec_core::pndr_dpos_s06_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
+            cec_core::pndr_swaps_s04_binding::RESTORED_OWNER_ROOT,
+            cec_core::pndr_swaps_s04_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
         ]
         .into_iter()
         .map(Path::new)
@@ -373,7 +375,9 @@ impl PinnedArchiveWorker {
                     crate::pndr_owner_restore::RecoveryProfile::NamS12
                     | crate::pndr_owner_restore::RecoveryProfile::NamS12Preflight
                     | crate::pndr_owner_restore::RecoveryProfile::DposS06
-                    | crate::pndr_owner_restore::RecoveryProfile::DposS06Preflight => {
+                    | crate::pndr_owner_restore::RecoveryProfile::DposS06Preflight
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04Preflight => {
                         crate::pndr_owner_restore::recovery_imported_guarded_resume(recovery)?
                     }
                 }

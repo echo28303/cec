@@ -130,7 +130,9 @@ pub(crate) async fn control_nam_s10(
     action: cec_api::dpos_p6::Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
-    let profile = if node.descriptor.dpos_s06_local() {
+    let profile = if node.descriptor.swaps_s04_local() {
+        cec_core::pndr_s28_capacity::SwapsS04Local::identity()
+    } else if node.descriptor.dpos_s06_local() {
         cec_core::pndr_s28_capacity::DposS06Local::identity()
     } else if node.descriptor.nam_s12_local() {
         cec_core::pndr_s28_capacity::NamS12Local::identity()
@@ -228,6 +230,16 @@ async fn control_for_profile(
     }
     if authorization != Some(node.metrics_authorization.as_str()) {
         return Err(Code::LocalAuthRequired);
+    }
+    // S04 keeps the original fixed committee. Only status/reconciliation and
+    // exact ordinary native voting use this authenticated owner endpoint.
+    if node.descriptor.swaps_s04_local()
+        && !matches!(
+            &action,
+            Action::Status {} | Action::CandidateStatus { .. } | Action::Vote { .. }
+        )
+    {
+        return Err(Code::WrongProfile);
     }
     // The loaded descriptor has passed admission and the exact profile check.
     // Neither uploaded bytes nor the requested action can choose this bound.

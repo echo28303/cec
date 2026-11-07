@@ -215,6 +215,16 @@ fn apply_signed(
 #[test]
 #[ignore = "S03 fresh native signatures, production observer/common replay, real refund clock and guarded settlement"]
 fn signed_native_refund_clock_and_successor() {
+    signed_native_case(false)
+}
+#[path = "swaps_native_retained_claim.rs"]
+mod retained_claim;
+#[test]
+#[ignore = "S04 focused core signing history: genuine claim promise blocks mature refund before/after original writer reopen"]
+fn retained_claim_blocks_mature_refund_after_reopen() {
+    signed_native_case(true)
+}
+fn signed_native_case(retained_claim_case: bool) {
     let fixture_binary = PathBuf::from(
         std::env::var("CEC_SWAPS_S03_FIXTURE_BIN")
             .expect("explicit compiled test-only fixture binary"),
@@ -343,13 +353,29 @@ fn signed_native_refund_clock_and_successor() {
     assert_eq!(early.tree_size(), cpos + 2);
     assert_eq!(early.block_context().time.unwrap().seconds, 101);
     let proof_start = Instant::now();
-    let (_, refund) = swaps::resolutions(&early, &prover, &e, &outs, start, cpos);
+    let (claim, refund) = swaps::resolutions(&early, &prover, &e, &outs, start, cpos);
     println!(
         "S03 signed resolution_proof={} claim_refund_prove_ms={}",
         refund.proof.len(),
         proof_start.elapsed().as_millis()
     );
     let refund_bytes = refund.encode().unwrap();
+    if retained_claim_case {
+        retained_claim::run(
+            &mut driver,
+            &genesis,
+            &helper,
+            &native_root,
+            &directory.0,
+            writers,
+            pages,
+            replay,
+            initial,
+            claim,
+            refund,
+        );
+        return;
+    }
     assert!(writers[0].reserve(&refund_bytes).is_err());
     assert!(
         early

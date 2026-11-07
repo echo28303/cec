@@ -5,6 +5,7 @@ mod nam_tree;
 pub mod pndr_contacts;
 #[cfg(feature = "pndr-private-candidate")]
 pub mod pndr_nd1;
+pub mod pndr_escrow;
 pub mod tree_pages;
 mod verification;
 use orchard::tree::MerkleHashOrchard;

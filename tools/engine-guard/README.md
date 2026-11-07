@@ -1,5 +1,12 @@
 # Guarded native launcher — source candidate
 
+S04 selects the distinct `cec-network-swaps-s04-local-v1` descriptor and
+`cec-swaps-s04-genesis-pop-v1` possession statement. It requires the complete
+original four-key roster and retained original possession records. It keeps the
+fixed committee verifier; S06's original-key subset capability does not apply.
+Unsupported S04 descriptor versions fail before the ordinary static fallback.
+The S04 candidate's build/component results do not establish the wallet journey.
+
 Current source also admits the separately bound fresh `NamS10Local` fixed-four
 descriptor and genesis-possession statement. It preserves complete original-key
 roster checks, retained signing history and the existing guarded lifecycle. It

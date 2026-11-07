@@ -252,7 +252,7 @@ fn dispatch(
                 generation: 1,
                 purpose: cec_nam::private::KeyPurpose::Delivery,
             },
-            opening: o,
+            opening: PlannedOpening::Ordinary(o),
             role: if index < recipient_outputs { 1 } else { 2 },
             leg: (index < recipient_outputs).then_some(index),
         })
@@ -281,6 +281,7 @@ fn dispatch(
         supply: Some(approval),
         contribution: None,
         authority_seed: Some(Zeroizing::new([21; 32])),
+        swap: None,
     }
     .prove_current(&NativeCrypto::new())
     .unwrap();

@@ -196,9 +196,13 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .ok_or(Code::FastPathDisabled)?
         .manifest();
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
-    if descriptor.dpos_s06_local() {
-        let binding = cec_core::pndr_dpos_s06_binding::verify(&manifest["pndr_binding"])
-            .map_err(|_| Code::WrongProfile)?;
+    if descriptor.dpos_s06_local() || descriptor.swaps_s04_local() {
+        let binding = if descriptor.swaps_s04_local() {
+            cec_core::pndr_swaps_s04_binding::verify(&manifest["pndr_binding"])
+        } else {
+            cec_core::pndr_dpos_s06_binding::verify(&manifest["pndr_binding"])
+        }
+        .map_err(|_| Code::WrongProfile)?;
         let root = binding.owners[0]
             .endpoint_root
             .parent()

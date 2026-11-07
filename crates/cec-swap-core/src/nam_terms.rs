@@ -16,6 +16,8 @@ pub const MAX_DESTINATION: usize = 512;
 pub const TERMS_DOMAIN: &[u8] = b"CEC-NAM-SWAP-TERMS-v1\0";
 const OFFER_DOMAIN: &[u8] = b"CEC-NAM-SWAP-OFFER-v1\0";
 const ACCEPT_DOMAIN: &[u8] = b"CEC-NAM-SWAP-ACCEPT-v1\0";
+const AGREEMENT_DOMAIN: &[u8] = b"CEC-NAM-SWAP-AGREEMENT-v1\0";
+const APPROVAL_DOMAIN: &[u8] = b"CEC-NAM-SWAP-APPROVAL-v1\0";
 const BTC_MAX_MONEY: u128 = 21_000_000 * 100_000_000;
 
 macro_rules! wire_enum {
@@ -594,6 +596,45 @@ impl ExpectedTerms {
             digest,
         })
     }
+    /// Only export to authenticated local approval storage and its audited
+    /// recovery archive. This record is independent of the agreement/handoff.
+    pub fn encode_private(&self) -> Vec<u8> {
+        let mut bytes = APPROVAL_DOMAIN.to_vec();
+        bytes.push(self.role.tag());
+        bytes.extend(self.identity);
+        bytes.extend(self.digest);
+        bytes
+    }
+    /// `bytes` must be authenticated owner approval state, never supplied by
+    /// an incoming agreement or participant packet. Independently selected role
+    /// and own identity prevent the stored record appointing a different actor.
+    /// Restoration still rechecks bilateral signatures and exact native mapping.
+    pub fn decode_private(bytes: &[u8], role: Role, own_identity: Hash) -> Result<Self> {
+        let payload = bytes.strip_prefix(APPROVAL_DOMAIN).ok_or(Error::Terms)?;
+        if payload.len() != 65 || payload[0] != role.tag() {
+            return Err(Error::Terms);
+        }
+        let identity: Hash = payload[1..33].try_into().map_err(|_| Error::Terms)?;
+        let digest: Hash = payload[33..65].try_into().map_err(|_| Error::Terms)?;
+        let key = VerifyingKey::from_bytes(&identity).map_err(|_| Error::Signature)?;
+        if identity != own_identity || key.is_weak() || !nonzero(&digest) {
+            return Err(Error::Signature);
+        }
+        Ok(Self {
+            role,
+            identity,
+            digest,
+        })
+    }
+    pub fn role(&self) -> Role {
+        self.role
+    }
+    pub fn identity(&self) -> Hash {
+        self.identity
+    }
+    pub fn digest(&self) -> Hash {
+        self.digest
+    }
     fn check(&self, terms: &Terms) -> Result<()> {
         if terms.identity(self.role) != self.identity {
             return Err(Error::Signature);
@@ -715,6 +756,34 @@ pub struct SignedTerms {
     pub acceptance: Vec<u8>,
 }
 impl SignedTerms {
+    /// Canonical bounded retained agreement; no signature or public proof
+    /// grammar changes. JSON import remains available for negotiation transport.
+    pub fn canonical(&self) -> Result<Vec<u8>> {
+        let payload = self.to_json()?;
+        let mut bytes = AGREEMENT_DOMAIN.to_vec();
+        bytes.extend((payload.len() as u32).to_be_bytes());
+        bytes.extend(payload);
+        if bytes.len() > MAX_ENVELOPE {
+            return Err(Error::Limit);
+        }
+        Ok(bytes)
+    }
+    pub fn from_canonical(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_ENVELOPE {
+            return Err(Error::Limit);
+        }
+        let payload = bytes.strip_prefix(AGREEMENT_DOMAIN).ok_or(Error::Terms)?;
+        let (size, payload) = payload.split_at_checked(4).ok_or(Error::Terms)?;
+        let size = u32::from_be_bytes(size.try_into().map_err(|_| Error::Terms)?) as usize;
+        if size != payload.len() {
+            return Err(Error::Terms);
+        }
+        let signed = Self::from_json(payload)?;
+        if signed.canonical()? != bytes {
+            return Err(Error::Terms);
+        }
+        Ok(signed)
+    }
     pub fn verify(&self) -> Result<Hash> {
         let digest = self.offer.verify()?;
         strict(
@@ -724,9 +793,15 @@ impl SignedTerms {
         )?;
         Ok(digest)
     }
-    pub fn verify_expected(&self, expected: &ExpectedTerms, now: u64) -> Result<Hash> {
+    /// Reauthenticate independently retained approval for protective resolution.
+    /// This establishes no funding, native maturity or new-exposure authority.
+    pub fn verify_retained(&self, expected: &ExpectedTerms) -> Result<Hash> {
         let digest = self.verify()?;
         expected.check(&self.offer.terms)?;
+        Ok(digest)
+    }
+    pub fn verify_expected(&self, expected: &ExpectedTerms, now: u64) -> Result<Hash> {
+        let digest = self.verify_retained(expected)?;
         self.offer.terms.check_negotiation_time(now)?;
         Ok(digest)
     }

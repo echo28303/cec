@@ -20,6 +20,8 @@ const NAM_S10_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S
 const NAM_S12_PREFLIGHT_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 const NAM_S12_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
+const SWAPS_S04_ROOT: &str = pndr_private::s28_grant::SWAPS_S04_ROOTS[0];
+const SWAPS_S04_PREFLIGHT_ROOT: &str = pndr_private::s28_grant::SWAPS_S04_ROOTS[1];
 const DPOS_S06_PREFLIGHT_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[1];
 const DPOS_S06_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[0];
 const DPOS_I5_ROOT: &str =
@@ -34,7 +36,7 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 16] = [
+const ROOTS: [&str; 18] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -43,6 +45,8 @@ const ROOTS: [&str; 16] = [
     NAM_S10_ROOT,
     NAM_S12_PREFLIGHT_ROOT,
     NAM_S12_ROOT,
+    SWAPS_S04_ROOT,
+    SWAPS_S04_PREFLIGHT_ROOT,
     DPOS_S06_PREFLIGHT_ROOT,
     DPOS_S06_ROOT,
     DPOS_I5_ROOT,
@@ -111,6 +115,12 @@ impl<'a> Request<'a> {
 }
 fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Error::Storage)?;
+    for root in [SWAPS_S04_ROOT, SWAPS_S04_PREFLIGHT_ROOT] {
+        let root = Path::new(root);
+        if path.starts_with(root.join("restored")) && !path.starts_with(root.join("restored/bob")) {
+            return Err(Error::Storage);
+        }
+    }
     need(
         path.is_absolute()
             && ROOTS.iter().any(|root| path.starts_with(root))
@@ -278,6 +288,8 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(NAM_S12_ROOT)
                 || original_path.starts_with(DPOS_S06_PREFLIGHT_ROOT)
                 || original_path.starts_with(DPOS_S06_ROOT)
+                || original_path.starts_with(SWAPS_S04_ROOT)
+                || original_path.starts_with(SWAPS_S04_PREFLIGHT_ROOT)
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
@@ -530,6 +542,63 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swaps_s04_archive_requires_exact_fresh_fixture_and_original_pair_framing() {
+        for selected in [SWAPS_S04_PREFLIGHT_ROOT, SWAPS_S04_ROOT] {
+            let root = Path::new(selected);
+            let original = root.join("restored/bob/original-inputs/original");
+            let backend = root.join("restored/bob/original-inputs/software-backend");
+            assert!(s28_scope(&[&original, &backend, &root.join("q/enrollment")]).is_ok());
+            assert!(
+                s28_scope(&[&original, &Path::new(NAM_S12_ROOT).join("q/enrollment")]).is_err()
+            );
+            let other = Path::new(if selected == SWAPS_S04_ROOT {
+                SWAPS_S04_PREFLIGHT_ROOT
+            } else {
+                SWAPS_S04_ROOT
+            });
+            assert!(s28_scope(&[&original, &other.join("q/enrollment")]).is_err());
+            assert!(inside(&root.join("restored/alice/original-inputs/original")).is_err());
+            let mut request = S28_LOCAL_TAG.to_vec();
+            request.push(2);
+            for path in [&original, &backend] {
+                let raw = path.as_os_str().as_encoded_bytes();
+                request.extend((raw.len() as u32).to_be_bytes());
+                request.extend(raw);
+            }
+            assert!(matches!(run(&request), Err(Error::Context)));
+            for text in [
+                format!("{selected}-other/q/enrollment"),
+                format!("{selected}/q/../p/enrollment"),
+                format!("{selected}//q/enrollment"),
+            ] {
+                assert!(inside(Path::new(&text)).is_err());
+            }
+        }
+        for refused in [
+            "preflight-02",
+            "preflight-03",
+            "preflight-04",
+            "preflight-05",
+            "preflight-06",
+            "run-02",
+            "run-03",
+            "run-04",
+        ] {
+            let other = Path::new(SWAPS_S04_ROOT)
+                .parent()
+                .unwrap()
+                .join(refused)
+                .join("q/enrollment");
+            assert!(inside(&other).is_err());
+        }
+        let retained = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1",
+        );
+        for name in ["preflight-06", "run-04"] {
+            assert!(inside(&retained.join(name).join("q/enrollment")).is_err());
+        }
+    }
     #[test]
     fn dpos_s06_archive_requires_exact_fresh_fixture_and_original_pair_framing() {
         for selected in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT] {

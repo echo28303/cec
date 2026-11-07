@@ -422,6 +422,8 @@ fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
     store.audit_pndr_workflow()?;
     #[cfg(feature = "pndr-send-candidate")]
     store.audit_dpos_owner()?;
+    #[cfg(feature = "pndr-send-candidate")]
+    store.audit_swap_owner()?;
     Ok(())
 }
 /// Validate the retained S16 domains with the normal archive import. This is a
@@ -686,19 +688,87 @@ pub(crate) fn audit_joint_keys(store: &mut WalletStore) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn audit_swap_native_history(
+    store: &mut WalletStore,
+    replay: &mut impl DposRecoveryView,
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+) -> Result<()> {
+    let handoffs = store.swap_handoffs()?;
+    if handoffs.is_empty() {
+        return Ok(());
+    }
+    store.audit_swap_native_context(&crate::swap_owner::native_context_for_descriptor(
+        descriptor,
+    )?)?;
+    let verifier = crate::wallet_v2::native_verifier(descriptor)?;
+    for retained in handoffs {
+        let trade = store.swap_trade(&retained.trade)?;
+        let position = store
+            .payment_position(&retained.tx)?
+            .ok_or(WalletError::History)?;
+        if position.global_index >= replay.payment_count()? {
+            return Err(WalletError::History);
+        }
+        let actual = replay.payment(position.global_index)?;
+        let stored = retained.funding()?;
+        if actual.tx != stored.tx
+            || actual.height != stored.height
+            || actual.index != stored.index
+            || actual.first_position != stored.first_position
+            || actual.nullifiers != stored.nullifiers
+            || actual.output_positions != stored.output_positions
+            || actual.payment != stored.payment
+            || replay.applied(&actual.tx)? != Some((actual.height, actual.index))
+        {
+            return Err(WalletError::History);
+        }
+        verifier
+            .verify(&actual.payment)
+            .map_err(|_| WalletError::History)?;
+        let candidate = cec_nam::operation::Candidate::decode(&actual.payment)
+            .map_err(|_| WalletError::History)?;
+        if candidate.body.context != *descriptor.nam_context()
+            || candidate.identity().map_err(|_| WalletError::History)? != actual.tx
+            || candidate.body.outputs.first().map(|o| o.bytes()) != Some(trade.escrow)
+            || candidate.body.outputs.len() != actual.output_positions.len()
+        {
+            return Err(WalletError::History);
+        }
+        for (index, commitment) in candidate.body.outputs.iter().enumerate() {
+            let expected = actual
+                .first_position
+                .checked_add(index as u64)
+                .ok_or(WalletError::Arithmetic)?;
+            if actual.output_positions[index] != expected
+                || replay.commitment(expected)? != commitment.bytes()
+            {
+                return Err(WalletError::History);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn audit_joint_financial_history(
     store: &mut WalletStore,
     replay: &mut cec_abci::incremental::GuardedRecoveryReplay,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
+    #[cfg(feature = "pndr-send-candidate")]
+    if descriptor.swaps_enabled() {
+        store.audit_swap_native_context(&crate::swap_owner::native_context_for_descriptor(
+            descriptor,
+        )?)?;
+        audit_swap_native_history(store, replay, descriptor)?;
+    }
     let registry = replay.nam_registry().map_err(|_| WalletError::History)?;
     if registry.context() != descriptor.nam_context() {
         return Err(WalletError::Network);
     }
-    let verifier =
-        cec_nam::proof::Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
-            .map_err(|_| WalletError::Artifact)?;
+    let verifier = crate::wallet_v2::native_verifier(descriptor)?;
     for kind in [HistoryKind::Operations, HistoryKind::Receipts] {
         let mut cursor = None;
         loop {
@@ -938,10 +1008,12 @@ fn validate_nam_note_inclusion(
     let candidate =
         cec_nam::operation::Candidate::decode(&row.payment).map_err(|_| WalletError::Artifact)?;
     let index = usize::from(note.output_index);
+    crate::wallet_v2::require_ordinary_native_output(&candidate.body, index)?;
     if candidate.body.context != *context
         || row.tx != note.origin
         || candidate.identity().map_err(|_| WalletError::Artifact)? != row.tx
         || candidate.body.outputs.get(index).map(|cm| cm.bytes()) != Some(note.commitment)
+        || row.first_position.checked_add(index as u64) != Some(note.position)
         || row.output_positions.get(index) != Some(&note.position)
         || association.accepted_height != row.height
     {
@@ -1023,6 +1095,9 @@ mod nam_inclusion_tests {
         row.output_positions[0] = 43;
         assert!(validate_nam_note_inclusion(&note, &association, &row, &context).is_err());
         row.output_positions[0] = 42;
+        row.first_position = 41;
+        assert!(validate_nam_note_inclusion(&note, &association, &row, &context).is_err());
+        row.first_position = 42;
         row.tx[0] ^= 1;
         assert!(validate_nam_note_inclusion(&note, &association, &row, &context).is_err());
         row.tx = tx;
@@ -1363,9 +1438,7 @@ fn audit_joint_dpos_history(
         .map_err(|_| WalletError::History)?
         .ok_or(WalletError::Network)?;
     let descriptor = genesis.ledger().descriptor();
-    let verifier =
-        cec_nam::proof::Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
-            .map_err(|_| WalletError::Artifact)?;
+    let verifier = crate::wallet_v2::native_verifier(descriptor)?;
     for plan in plans {
         let statement = plan.public()?;
         if statement.binding != state.binding()

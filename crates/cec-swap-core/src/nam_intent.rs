@@ -50,8 +50,8 @@ pub fn native_intent(terms: &Terms) -> Result<NativeIntent> {
 }
 
 /// Immutable, retained approval. There is no unchecked or deserializing
-/// constructor. Restoration must reauthenticate the original agreement and
-/// independently retained approval; S02 implements no wallet persistence path.
+/// constructor. Restoration reauthenticates the original agreement and
+/// independently retained approval through the checked `restore` boundary.
 #[derive(Clone)]
 pub struct ApprovedNativeIntent {
     intent: NativeIntent,
@@ -70,12 +70,29 @@ impl ApprovedNativeIntent {
         supplied: &NativeIntent,
         now: u64,
     ) -> Result<Self> {
-        signed.verify_expected(expected, now)?;
+        let approved = Self::restore(signed, expected, actual_native, supplied)?;
+        approved.check_new_funding(supplied, now)?;
+        Ok(approved)
+    }
+
+    /// Reauthenticate owner-store/archive approval for an existing protected
+    /// trade without inventing an earlier negotiation clock. The independent
+    /// expected approval and native environment must not originate in the
+    /// incoming agreement/opening. This confers no evidence of funding or
+    /// refund maturity; native admission owns those separate checks.
+    pub fn restore(
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        supplied: &NativeIntent,
+    ) -> Result<Self> {
+        signed.verify_retained(expected)?;
         let terms = &signed.offer.terms;
         if actual_native != &terms.context {
             return Err(Error::Terms);
         }
         let intent = native_intent(terms)?;
+        intent.validate().map_err(|_| Error::Terms)?;
         if supplied != &intent {
             return Err(Error::Terms);
         }
@@ -92,6 +109,21 @@ impl ApprovedNativeIntent {
             return Err(Error::Terms);
         }
         self.terms.check_negotiation_time(now)
+    }
+    pub fn check_new_reveal(&self, supplied: &NativeIntent, now: u64) -> Result<()> {
+        if supplied != &self.intent {
+            return Err(Error::Terms);
+        }
+        self.terms.check_reveal_time(now)
+    }
+    pub fn reveal_before(&self) -> Result<u64> {
+        self.terms.timing.reveal_before(&self.terms.external)
+    }
+    pub fn funding_before(&self) -> u64 {
+        self.terms
+            .timing
+            .quote_expiry
+            .min(self.terms.timing.last_new_exposure)
     }
 
     /// Protective resolution uses this previously validated immutable intent.

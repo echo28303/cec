@@ -540,21 +540,32 @@ fn partial_seal_exposure_allowed(initial_observed: bool, exposure: &ExposureObse
     !initial_observed && matches!(exposure, ExposureObservation::Unknown)
 }
 
-fn check_partial_seal_frames(frames: &[(Purpose, Option<Vec<u8>>)]) -> Result<usize> {
-    if frames.is_empty() || frames.len() > cec_nam::note::OUTPUTS {
+fn current_output_frame(frame: &[u8], role: u8) -> Result<()> {
+    match role {
+        1 | 2
+            if nd1::parse_frame(frame, Purpose::Delivery)
+                .map_err(|_| WalletError::Artifact)?
+                .policy
+                == nd1::EnvelopePolicy::Current =>
+        {
+            Ok(())
+        }
+        3 if cec_crypto::pndr_escrow::valid_envelope(frame) => Ok(()),
+        _ => Err(WalletError::RecoveryGuarded),
+    }
+}
+fn check_partial_seal_frames(frames: &[(Purpose, Option<Vec<u8>>)], roles: &[u8]) -> Result<usize> {
+    if frames.is_empty() || frames.len() > cec_nam::note::OUTPUTS || frames.len() != roles.len() {
         return Err(WalletError::RecoveryGuarded);
     }
     let mut missing = 0;
-    for (purpose, frame) in frames {
+    for ((purpose, frame), role) in frames.iter().zip(roles) {
+        if *purpose != Purpose::Delivery || !matches!(role, 1 | 2 | 3) {
+            return Err(WalletError::Artifact);
+        }
         match frame {
             Some(frame) => {
-                if nd1::parse_frame(frame, *purpose)
-                    .map_err(|_| WalletError::Artifact)?
-                    .policy
-                    != nd1::EnvelopePolicy::Current
-                {
-                    return Err(WalletError::RecoveryGuarded);
-                }
+                current_output_frame(frame, *role)?;
             }
             None => missing += 1,
         }
@@ -1025,11 +1036,11 @@ mod protection_snapshot_tests {
             (Purpose::Delivery, None),
         ];
         let before = frames.clone();
-        assert_eq!(check_partial_seal_frames(&frames).unwrap(), 2);
+        assert_eq!(check_partial_seal_frames(&frames, &[1, 1, 1]).unwrap(), 2);
         assert!(frames == before);
         frames[1].1.as_mut().unwrap()[0] ^= 1;
-        assert!(check_partial_seal_frames(&frames).is_err());
-        assert!(check_partial_seal_frames(&[]).is_err());
+        assert!(check_partial_seal_frames(&frames, &[1, 1, 1]).is_err());
+        assert!(check_partial_seal_frames(&[], &[]).is_err());
     }
 }
 
@@ -1157,19 +1168,12 @@ fn retained_completion_digests(
     }
     let mut digests = [vec![recipient_key], vec![sender_key]];
     for (frame, output) in frames.iter().zip(outputs) {
-        if !matches!(output.role, 1 | 2)
-            || nd1::parse_frame(&frame.note, Purpose::Delivery)
-                .map_err(|_| WalletError::Artifact)?
-                .policy
-                != nd1::EnvelopePolicy::Current
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        current_output_frame(&frame.note, output.role)?;
         match (output.role, output.leg) {
-            (1, Some(leg)) if leg_indices.contains(&leg) => {
+            (1 | 3, Some(leg)) if leg_indices.contains(&leg) => {
                 digests[0].push(Sha256::digest(&frame.note).into())
             }
-            (1, Some(_)) => (),
+            (1 | 3, Some(_)) => (),
             (2, None) => digests[1].push(Sha256::digest(&frame.note).into()),
             _ => return Err(WalletError::Artifact),
         }
@@ -1865,11 +1869,12 @@ impl PndrOwnerServices {
         let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
         let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
         let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
+        let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
         let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-        let recovery = p10 || p11 || s12 || s06;
+        let recovery = p10 || p11 || s12 || s06 || swaps_s04;
         if !s10
             && !p7
             && !p9
@@ -1889,7 +1894,9 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if s06 {
+        let binding = if swaps_s04 {
+            cec_core::pndr_swaps_s04_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if s06 {
             cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
         } else if s12 {
             cec_core::pndr_nam_s12_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1913,7 +1920,12 @@ impl PndrOwnerServices {
             .and_then(|o| o.endpoint_root.parent())
             .and_then(Path::to_str)
             .ok_or(WalletError::Network)?;
-        let run_root = if s06 {
+        let run_root = if swaps_s04 {
+            if !cec_core::pndr_swaps_s04_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if s06 {
             if !cec_core::pndr_dpos_s06_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
@@ -2550,7 +2562,8 @@ impl PndrOwnerServices {
             let recovery = descriptor.dpos_reserve_recovery()
                 || descriptor.dpos_share_recovery()
                 || descriptor.nam_s12_local()
-                || descriptor.dpos_s06_local();
+                || descriptor.dpos_s06_local()
+                || descriptor.swaps_s04_local();
             if !recovery {
                 self.check_dpos_i5_profile()?;
             }
@@ -4032,7 +4045,14 @@ impl PndrOwnerServices {
                         .pndr_frame(&command, output, Purpose::Delivery)?,
                 ));
             }
-            check_partial_seal_frames(&frames)?;
+            check_partial_seal_frames(
+                &frames,
+                &outbox
+                    .outputs
+                    .iter()
+                    .map(|output| output.role)
+                    .collect::<Vec<_>>(),
+            )?;
         } else {
             let frames = wallet
                 .store
@@ -4041,14 +4061,8 @@ impl PndrOwnerServices {
             if frames.len() != outbox.outputs.len() {
                 return Err(WalletError::RecoveryGuarded);
             }
-            for frame in &frames {
-                if nd1::parse_frame(&frame.note, Purpose::Delivery)
-                    .map_err(|_| WalletError::Artifact)?
-                    .policy
-                    != nd1::EnvelopePolicy::Current
-                {
-                    return Err(WalletError::RecoveryGuarded);
-                }
+            for (frame, output) in frames.iter().zip(&outbox.outputs) {
+                current_output_frame(&frame.note, output.role)?;
             }
         }
 
@@ -4396,9 +4410,10 @@ impl PndrOwnerServices {
                 vec![],
             )?,
         );
-        for (frame, output) in frames.iter().zip(&outbox.outputs) {
+        for (index, (frame, output)) in frames.iter().zip(&outbox.outputs).enumerate() {
+            current_output_frame(&frame.note, output.role)?;
             let (scope, generation) = match (output.role, output.leg) {
-                (1, Some(index)) => {
+                (1 | 3, Some(index)) => {
                     let leg = request.legs.get(index).ok_or(WalletError::Artifact)?;
                     (
                         Scope::Recipient(leg.recipient.recovery_locator),
@@ -4410,9 +4425,57 @@ impl PndrOwnerServices {
                 (2, None) => (Scope::Sender, sender_generation),
                 _ => return Err(WalletError::Artifact),
             };
+            let role = if output.role == 3 {
+                let package = cec_crypto::pndr_escrow::ParticipantPackage::decode(&output.payload)
+                    .map_err(|_| WalletError::Artifact)?;
+                let plan = request.swap.as_ref().ok_or(WalletError::Artifact)?;
+                let intent = wallet.store.intent_data(&command)?;
+                let trade = wallet.store.check_swap_plan(&intent, plan)?;
+                let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
+                    .map_err(|_| WalletError::Artifact)?;
+                let leg = request
+                    .legs
+                    .get(output.leg.ok_or(WalletError::Artifact)?)
+                    .ok_or(WalletError::Artifact)?;
+                if plan.branch()? != cec_nam::swap::Branch::Funding
+                    || &package.opening().intent().context
+                        != self.genesis.ledger().descriptor().nam_context()
+                    || package.opening().intent().native_bindings
+                        != self
+                            .genesis
+                            .ledger()
+                            .descriptor()
+                            .swap_native_bindings()
+                            .map_err(|_| WalletError::Network)?
+                    || package.candidate() != outbox.tx
+                    || usize::from(package.output_index()) != index
+                    || candidate.body.outputs.get(index) != Some(&package.commitment())
+                    || package.commitment().bytes() != trade.escrow
+                    || package.consumption().bytes() != trade.consumption
+                    || cec_api::encode(
+                        &package
+                            .opening()
+                            .intent()
+                            .encode()
+                            .map_err(|_| WalletError::Artifact)?,
+                    ) != trade.intent
+                    || package.association().recipient != leg.recipient.owner()?
+                    || package.association().generation != generation
+                    || package.association().delivery_key
+                        != nd1::key_id(&leg.recipient.key).map_err(|_| WalletError::Artifact)?
+                    || package.association().recovery_key
+                        != nd1::key_id(&leg.recipient.recovery_key)
+                            .map_err(|_| WalletError::Artifact)?
+                {
+                    return Err(WalletError::Artifact);
+                }
+                Role::Escrow
+            } else {
+                Role::Note
+            };
             add(
                 scope,
-                Role::Note,
+                role,
                 &frame.note,
                 generation,
                 vec![*ancestors.get(&scope).ok_or(WalletError::Artifact)?],
@@ -4442,7 +4505,7 @@ impl PndrOwnerServices {
                 .enumerate()
                 .map(|(index, (frame, output))| {
                     let scope = match (output.role, output.leg) {
-                        (1, Some(leg)) => Scope::Recipient(
+                        (1 | 3, Some(leg)) => Scope::Recipient(
                             request
                                 .legs
                                 .get(leg)
@@ -4572,6 +4635,7 @@ impl PndrOwnerServices {
             native,
             &mut escape,
             sink,
+            &|| self.trusted_now(),
         )
     }
 
@@ -4597,6 +4661,7 @@ impl PndrOwnerServices {
             selection,
             maximum,
             timeout,
+            &|| self.trusted_now(),
         )
     }
 
@@ -4623,6 +4688,7 @@ impl PndrOwnerServices {
             crate::wallet_v2::pndr_send::SubmissionTransport::Local(selection),
             maximum,
             timeout,
+            &|| self.trusted_now(),
         )
     }
 
@@ -4690,6 +4756,67 @@ impl PndrOwnerServices {
         self.advance_history_input(wallet, view, height, deadline, true)
     }
 
+    /// Resolve an uncertain S04 candidate from independently authenticated
+    /// original history before considering another outward release. The source
+    /// tip selects bounded DATA; exact native replay and normal outbox joins
+    /// establish inclusion and retire only its original owned inputs.
+    pub(crate) fn refresh_swaps_s04_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        deadline: Instant,
+    ) -> Result<u64> {
+        let descriptor = self.genesis.ledger().descriptor();
+        if !descriptor.swaps_s04_local() || !self.check_selected_original_services()? {
+            return Err(WalletError::Network);
+        }
+        let original = self.original()?;
+        let source = crate::pndr_owner_restore::SwapsS04HistorySourceV1::decode(
+            &read(
+                &self
+                    .config
+                    .original
+                    .parent()
+                    .ok_or(WalletError::Network)?
+                    .join("history-trust"),
+                crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+            )?,
+            &original.0,
+        )?;
+        let trust = source.history.initialization_trust()?;
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        if source.history_helper_path != self.config.history_helper.path
+            || source.history_helper_sha256_hex != hex::encode(self.config.history_helper.sha256)
+            || source.history.source.engine_genesis_sha256_hex
+                != hex::encode(self.genesis.engine_sha256())
+            || trust.genesis.artifact != descriptor.nam_genesis().artifact_identity()
+            || trust.genesis.proof != descriptor.profile_id()
+            || trust.genesis.policy != descriptor.nam_context().policy
+            || trust.descriptor != cec_ledger::descriptor_digest(descriptor.bytes())
+            || source.history.authorization()?
+                != cec_core::cj::encode(permit.manifest()).map_err(|_| WalletError::Artifact)?
+        {
+            return Err(WalletError::Network);
+        }
+        let history = crate::runtime_history::HistoryConfig {
+            address: source.history.source.address,
+            private_network: None,
+            cache: self.config.history_blocks.clone(),
+            request_timeout: Duration::from_secs(30),
+        };
+        let tip = crate::runtime_history::download_p10_snapshot(
+            &history,
+            view.height(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(|_| WalletError::History)?;
+        self.advance_downloaded_history(wallet, view, tip, deadline)?;
+        Ok(view.height())
+    }
+
     /// Restore has already fetched its original-source snapshot into the bound
     /// cache while the incomplete guard remains required. Skip that duplicate
     /// fetch only; the same native replay, publication and reconciliation below
@@ -4745,6 +4872,7 @@ impl PndrOwnerServices {
                 }
                 if self.genesis.ledger().descriptor().nam_s12_local()
                     || self.genesis.ledger().descriptor().dpos_s06_local()
+                    || self.genesis.ledger().descriptor().swaps_s04_local()
                 {
                     let restored = recovery_same_pair_restore_layout(
                         &self.config.original,
@@ -4855,7 +4983,10 @@ impl PndrOwnerServices {
 
     /// Notification-independent original-kit catalog/read flow. The pinned
     /// worker verifies catalog signatures, read responses and receipt equality.
-    pub(crate) fn discover(&self, deadline: Option<Instant>) -> Result<DiscoveredDeliveries> {
+    fn discover_catalog(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Option<(pndr_recovery::RecoveredDeliveryKey, Vec<Vec<u8>>)>> {
         check_discovery_deadline(deadline)?;
         let root = workspace(&self.config.owner_root, "catalog-discovery")?;
         let output = root.join("objects");
@@ -4929,10 +5060,7 @@ impl PndrOwnerServices {
         }
         if copies[0].is_empty() {
             check_discovery_deadline(deadline)?;
-            return Ok(DiscoveredDeliveries {
-                frames: Vec::new(),
-                recovered_key: None,
-            });
+            return Ok(None);
         }
         let key = read(&self.config.discovery_key_cipher, 65536)?;
         if copies[0]
@@ -4950,16 +5078,107 @@ impl PndrOwnerServices {
             &root,
         )?;
         check_discovery_deadline(deadline)?;
+        Ok(Some((recovered, copies[0].clone())))
+    }
+
+    /// Recover the original contact signer through its protected software kit.
+    /// The current wallet publication and expected contact identity are checked
+    /// before any signature can leave the sole owner actor.
+    pub(crate) fn escrow_contact_authority(
+        &self,
+        wallet: &mut WalletV2,
+        own_contact_root: Id,
+    ) -> Result<cec_crypto::pndr_contacts::OwnerRecoveryMaterial> {
+        if !self.genesis.ledger().descriptor().swaps_s04_local()
+            || !self.check_selected_original_services()?
+        {
+            return Err(WalletError::Network);
+        }
+        wallet.store.check_native_writable()?;
+        let selected = wallet
+            .store
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?;
+        self.checked_retained_publication(selected)?;
+        wallet.store.check_joint_selection(selected)?;
+        let original = self.original()?;
+        if pndr_recovery::joint_enrollment(&mut wallet.store)?.0 != original.0 {
+            return Err(WalletError::Network);
+        }
+        let parent = self.config.original.parent().ok_or(WalletError::Network)?;
+        let bootstrap = if self.config.current_local_plan.is_none() {
+            let restored = recovery_same_pair_restore_layout(
+                &self.config.original,
+                &self.config.endpoint_root,
+                &self.config.writer_context,
+                &self.config.owner_root,
+            )
+            .ok_or(WalletError::Network)?;
+            restored.join("original-inputs/owner-bootstrap")
+        } else {
+            parent.join("owner-authorities")
+        };
+        let root = workspace(&self.config.owner_root, "escrow-contact-authority")?;
+        let plaintext = self.archive.open_owner_record(
+            &original,
+            &self.config.recovery_backend,
+            &read(&bootstrap, 65536)?,
+            &root,
+        )?;
+        let issuers = crate::pndr_owner_setup::contact_issuers(&original, &plaintext)?;
+        if issuers[0].public_key().contact_exchange_bytes() != own_contact_root {
+            return Err(WalletError::Network);
+        }
+        wallet.store.check_joint_selection(selected)?;
+        Ok(issuers[0].export_owner_recovery())
+    }
+
+    /// Escrow DATA is independently delivered; ordinary note discovery never
+    /// imports it or projects its value into the spendable note inventory.
+    pub(crate) fn discover_escrows(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<(pndr_envelope::DeliveryGrant, Vec<Vec<u8>>)> {
+        if !self.genesis.ledger().descriptor().swaps_s04_local()
+            || !self.check_selected_original_services()?
+        {
+            return Err(WalletError::Network);
+        }
+        let (recovered, objects) = self
+            .discover_catalog(deadline)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let grant = recovered.grant();
+        if grant.context().role() != 1 {
+            return Err(WalletError::Artifact);
+        }
+        let mut frames = Vec::new();
+        for bytes in objects {
+            if bytes.starts_with(b"PNDRS04E") {
+                if !cec_crypto::pndr_escrow::valid_envelope(&bytes) {
+                    return Err(WalletError::Artifact);
+                }
+                frames.push(bytes);
+            }
+        }
+        check_discovery_deadline(deadline)?;
+        Ok((grant, frames))
+    }
+
+    pub(crate) fn discover(&self, deadline: Option<Instant>) -> Result<DiscoveredDeliveries> {
+        let Some((recovered, objects)) = self.discover_catalog(deadline)? else {
+            return Ok(DiscoveredDeliveries {
+                frames: Vec::new(),
+                recovered_key: None,
+            });
+        };
         let grant = recovered.grant();
         let context = grant.context();
         if !matches!(context.role(), 1 | 2) {
             return Err(WalletError::Artifact);
         }
         let mut notes = BTreeMap::new();
-        for frame in copies[0]
-            .iter()
-            .filter(|value| value.as_slice() != key.as_slice())
-        {
+        for frame in &objects {
             check_discovery_deadline(deadline)?;
             if !payment_frame_candidate(frame).inspect_err(|error| {
                 eprintln!("PNDR_OWNER_DISCOVERY stage=FRAME_CLASS class={error}");
@@ -5080,6 +5299,13 @@ impl PndrOwnerServices {
 /// selects only its explicit outer family AFTER full catalog authentication and
 /// two-copy equality. No nonpayment object is deleted or marked consumed.
 fn payment_frame_candidate(bytes: &[u8]) -> Result<bool> {
+    if bytes.starts_with(b"PNDRS04E") {
+        return if cec_crypto::pndr_escrow::valid_envelope(bytes) {
+            Ok(false)
+        } else {
+            Err(WalletError::Artifact)
+        };
+    }
     if bytes.starts_with(b"PNDRND1E") {
         return Err(WalletError::Artifact);
     }
@@ -5119,6 +5345,17 @@ mod mixed_catalog_tests {
             .collect::<Vec<_>>();
         assert_eq!(selected, [false, false, false, true]);
         assert_eq!(objects, original);
+    }
+    #[test]
+    fn s04_escrow_catalog_data_stays_outside_ordinary_payment_intake() {
+        let mut frame = cec_crypto::pndr_escrow::ENVELOPE_PREFIX.to_vec();
+        frame.resize(cec_crypto::pndr_escrow::ENVELOPE_LEN, 1);
+        frame[16..18].copy_from_slice(&1120u16.to_be_bytes());
+        frame[18..22].copy_from_slice(&906u32.to_be_bytes());
+        assert!(!payment_frame_candidate(&frame).unwrap());
+        frame[10] ^= 1;
+        assert!(payment_frame_candidate(&frame).is_err());
+        assert!(payment_frame_candidate(b"PNDRS04E").is_err());
     }
     #[test]
     fn malformed_nd1_family_never_falls_back_to_opaque_data() {
@@ -5935,6 +6172,24 @@ pub(crate) fn recovery_same_pair_restore_layout(
                 owner_root,
             )
         })
+        .or_else(|| {
+            selected_recovery_layout(
+                crate::pndr_owner_restore::RecoveryProfile::SwapsS04,
+                original,
+                endpoint,
+                writer,
+                owner_root,
+            )
+        })
+        .or_else(|| {
+            selected_recovery_layout(
+                crate::pndr_owner_restore::RecoveryProfile::SwapsS04Preflight,
+                original,
+                endpoint,
+                writer,
+                owner_root,
+            )
+        })
 }
 fn selected_recovery_layout(
     profile: crate::pndr_owner_restore::RecoveryProfile,
@@ -6274,6 +6529,7 @@ mod nam_original_sender_binding_tests {
         let (pair, _, raw_selected) = protection::enrollment_context(&selected.enrollment).unwrap();
         assert!(original_refs != raw_selected);
         let mut request = SendRequestData {
+            swap: None,
             command: [1; 32],
             local_command: [2; 16],
             legs: vec![],
@@ -6630,6 +6886,82 @@ mod i5_same_pair_restore_tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn swaps_s04_delivery_envelope_cannot_cross_ordinary_note_role() {
+        let mut escrow = cec_crypto::pndr_escrow::ENVELOPE_PREFIX.to_vec();
+        escrow.resize(cec_crypto::pndr_escrow::ENVELOPE_LEN, 1);
+        escrow[16..18].copy_from_slice(&1120u16.to_be_bytes());
+        escrow[18..22].copy_from_slice(&906u32.to_be_bytes());
+        let mut ordinary = nd1::frame_header(&[7; 1120], Purpose::Delivery).unwrap();
+        ordinary.resize(nd1::NOTE_FRAME_LEN, 7);
+        assert!(current_output_frame(&escrow, 3).is_ok());
+        assert!(current_output_frame(&escrow, 1).is_err());
+        assert!(current_output_frame(&escrow, 2).is_err());
+        assert!(current_output_frame(&ordinary, 3).is_err());
+        assert!(current_output_frame(&ordinary, 1).is_ok());
+        assert!(current_output_frame(&ordinary, 2).is_ok());
+        let partial = vec![(Purpose::Delivery, Some(escrow)), (Purpose::Delivery, None)];
+        assert_eq!(check_partial_seal_frames(&partial, &[3, 2]).unwrap(), 1);
+        assert!(check_partial_seal_frames(&partial, &[1, 2]).is_err());
+        assert!(check_partial_seal_frames(&partial, &[3]).is_err());
+    }
+    #[test]
+    fn swaps_s04_restored_layout_keeps_original_pair_and_refuses_crossed_roots() {
+        use cec_core::pndr_swaps_s04_binding::{PREFLIGHT_ROOT, RUN_ROOT};
+        for root in [RUN_ROOT, PREFLIGHT_ROOT] {
+            let run = Path::new(root);
+            let restored = run.join("restored/bob");
+            let original = restored.join("original-inputs/original");
+            let endpoint = run.join("q");
+            let writer = restored.join("writer-context");
+            assert_eq!(
+                recovery_same_pair_restore_layout(&original, &endpoint, &writer, &restored),
+                Some(restored.clone())
+            );
+            for (original, endpoint, writer, owner) in [
+                (
+                    run.join("w/q/original"),
+                    endpoint.clone(),
+                    writer.clone(),
+                    restored.clone(),
+                ),
+                (
+                    original.clone(),
+                    run.join("p"),
+                    writer.clone(),
+                    restored.clone(),
+                ),
+                (
+                    original.clone(),
+                    endpoint.clone(),
+                    run.join("q/writer-context"),
+                    restored.clone(),
+                ),
+                (
+                    original.clone(),
+                    endpoint.clone(),
+                    writer.clone(),
+                    run.join("restored/alice"),
+                ),
+                (
+                    original.clone(),
+                    Path::new(if root == RUN_ROOT {
+                        PREFLIGHT_ROOT
+                    } else {
+                        RUN_ROOT
+                    })
+                    .join("q"),
+                    writer.clone(),
+                    restored.clone(),
+                ),
+            ] {
+                assert!(
+                    recovery_same_pair_restore_layout(&original, &endpoint, &writer, &owner)
+                        .is_none()
+                );
+            }
+        }
     }
     #[test]
     fn restored_paths_require_original_endpoint_same_role_and_retained_writer() {

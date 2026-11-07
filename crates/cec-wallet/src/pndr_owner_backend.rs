@@ -145,6 +145,7 @@ pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) staking_config: Option<crate::cli::Config>,
     pub(crate) staking_genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
     pub(crate) seal_worker: Arc<PinnedSealWorker>,
+    pub(crate) escrow_worker: Option<Arc<crate::pndr_request_worker::PinnedRequestWorker>>,
     pub(crate) seal_timeout: Duration,
     pub(crate) proof_timeout: Duration,
     pub(crate) release: ReleaseTarget,
@@ -236,6 +237,17 @@ pub(crate) struct SealPart {
     context: Context,
     public_key: Vec<u8>,
     payload: Vec<u8>,
+    escrow: Option<EscrowSeal>,
+}
+struct EscrowSeal {
+    worker: Arc<crate::pndr_request_worker::PinnedRequestWorker>,
+    authority: cec_crypto::pndr_contacts::OwnerRecoveryMaterial,
+    context: crate::pndr_request_worker::RequestEnvelopeContext,
+    intent: cec_nam::swap::NativeIntent,
+    commitment: cec_nam::note::FieldBytes,
+    consumption: cec_nam::note::FieldBytes,
+    candidate: Id,
+    association: cec_nam::private::Association,
 }
 impl Drop for SealPart {
     fn drop(&mut self) {
@@ -875,8 +887,19 @@ impl PndrOwnerBackend {
         services: Arc<PndrOwnerServices>,
         config: PndrOwnerBackendConfig,
     ) -> Result<Self> {
+        if view.network_descriptor().swaps_enabled() {
+            wallet
+                .store
+                .audit_swap_native_context(&crate::swap_owner::native_context(&view)?)?;
+            crate::wallet_store::pndr_recovery::audit_swap_native_history(
+                &mut wallet.store,
+                &mut view,
+                services.genesis().ledger().descriptor(),
+            )?;
+        }
         if config.seal_timeout.is_zero()
             || config.seal_timeout > Duration::from_secs(120)
+            || config.escrow_worker.is_some() != view.network_descriptor().swaps_s04_local()
             || config.proof_timeout.is_zero()
             || config.proof_timeout > Duration::from_secs(1800)
             || view.context().network != contact.context.network
@@ -1585,6 +1608,12 @@ impl PndrOwnerBackend {
                 });
                 Ok(response)
             }
+            TypedRuntimeCommand::CommandStatus { command_id } => {
+                self.commands(TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Query { command_id },
+                })
+            }
+            TypedRuntimeCommand::Swap { operation } => self.swap_command(operation),
             TypedRuntimeCommand::ContactPayment { operation } => {
                 if !operation.valid() {
                     return Err(WalletError::Request);
@@ -2020,6 +2049,463 @@ impl PndrOwnerBackend {
             _ => Err(WalletError::Request),
         }
     }
+
+    fn import_swap_escrow(
+        &mut self,
+        approval_id: &str,
+        funder_root: &str,
+        funding_tx: &str,
+        frame_b64: &str,
+    ) -> Result<RuntimeResponse> {
+        if self.frozen() || self.policy.paused {
+            return Err(WalletError::Busy);
+        }
+        let approval = self.wallet.store.swap_approval(&full_id(approval_id)?)?;
+        let actual = crate::swap_owner::native_context(&self.view)?;
+        let checked = approval.restore(&actual, self.wallet.nam_owner()?.bytes())?;
+        if approval.role != cec_swap_core::nam_terms::Role::ExternalContributor {
+            return Err(WalletError::Request);
+        }
+        let sender = full_id(funder_root)?;
+        // Require the independently verified original contact, beyond an HPKE
+        // recipient match or a sender key claimed by the private frame.
+        self.contact
+            .selected(&mut self.wallet, sender, 1, self.services.trusted_now()?)?;
+        let (grant, frames) = self
+            .services
+            .discover_escrows(self.config.observation_deadline)?;
+        let explicit = cec_api::decode(frame_b64, cec_crypto::pndr_escrow::ENVELOPE_LEN)
+            .map_err(|_| WalletError::Request)?;
+        if !explicit.is_empty() && !frames.iter().any(|f| f == &explicit) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let worker = self
+            .config
+            .escrow_worker
+            .as_ref()
+            .ok_or(WalletError::Network)?;
+        let context = crate::pndr_request_worker::RequestEnvelopeContext {
+            context: self.contact.context.clone(),
+            requester: cec_crypto::pndr_contacts::ContactPublicKey::parse(sender)
+                .map_err(|_| WalletError::Artifact)?,
+            payer: cec_crypto::pndr_contacts::ContactPublicKey::parse(self.contact.own_root)
+                .map_err(|_| WalletError::Artifact)?,
+            delivery_generation: grant.context().generation(),
+        };
+        let seed = grant.seed_copy();
+        let tx = full_id(funding_tx)?;
+        let mut original = None;
+        for frame in frames
+            .iter()
+            .filter(|f| explicit.is_empty() || **f == explicit)
+        {
+            let Ok(authenticated) = crate::pndr_escrow::open_authenticated_for_approved_participant(
+                worker,
+                &seed,
+                frame,
+                checked.intent(),
+                grant.association(),
+                &context,
+                self.config.seal_timeout,
+            ) else {
+                continue;
+            };
+            if authenticated.package().candidate() != tx {
+                continue;
+            }
+            if original.is_some() {
+                return Err(WalletError::Artifact);
+            }
+            original = Some((authenticated, frame.clone()));
+        }
+        let (authenticated, frame) = original.ok_or(WalletError::RecoveryGuarded)?;
+        let package = authenticated.package();
+        let mut funding = None;
+        for index in 0..self.view.payment_count() {
+            let row = self.view.payment(index).map_err(|_| WalletError::History)?;
+            if row.tx != tx {
+                continue;
+            }
+            let candidate = crate::wallet_v2::native_verifier(self.view.network_descriptor())?
+                .verify(&row.payment)
+                .map_err(|_| WalletError::History)?;
+            let parsed = cec_nam::operation::Candidate::decode(&row.payment)
+                .map_err(|_| WalletError::History)?;
+            let cec_nam::operation::Kind::Swap { statement } = &parsed.body.kind else {
+                return Err(WalletError::History);
+            };
+            let s =
+                cec_nam::swap::Statement::decode(statement).map_err(|_| WalletError::History)?;
+            if s.branch != cec_nam::swap::Branch::Funding
+                || package.output_index() != 0
+                || s.escrow != package.commitment()
+                || s.consumption != package.consumption()
+                || s.intent
+                    != checked
+                        .intent()
+                        .commitment()
+                        .map_err(|_| WalletError::Artifact)?
+                || parsed.identity().map_err(|_| WalletError::History)? != row.tx
+                || parsed.body.outputs.first() != Some(&package.commitment())
+                || row.output_positions.first() != Some(&row.first_position)
+                || self
+                    .view
+                    .commitment(row.first_position)
+                    .map_err(|_| WalletError::History)?
+                    != package.commitment().bytes()
+                || self
+                    .view
+                    .applied(&row.tx)
+                    .map_err(|_| WalletError::History)?
+                    != Some((row.height, row.index))
+                || funding.is_some()
+            {
+                return Err(WalletError::History);
+            }
+            drop(candidate);
+            funding = Some(row);
+        }
+        let funding = funding.ok_or(WalletError::NotSynchronized)?;
+        let trade = crate::wallet_store::swap_owner_store::TradeData::from_approval(
+            &approval,
+            package.opening(),
+            &actual,
+            self.wallet.nam_owner()?.bytes(),
+        )?;
+        self.wallet.pndr_enroll_delivery(&mut self.view, &grant)?;
+        self.wallet.store.retain_swap_handoff(
+            &trade,
+            &frame,
+            &funding,
+            package,
+            authenticated.signature(),
+            sender,
+        )?;
+        self.wallet.refresh_view(&mut self.view)?;
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.swap = Some(
+            serde_json::json!({"trade_id_hex":hex::encode(trade.id),"transaction_id_hex":hex::encode(tx),"imported":true}),
+        );
+        Ok(response)
+    }
+
+    fn swap_response(
+        &mut self,
+        status: ResponseStatus,
+        operation: &WorkflowOperation,
+    ) -> Result<RuntimeResponse> {
+        let approval = operation.swap().ok_or(WalletError::Request)?;
+        let outbox = self.wallet.store.pndr_outbox(&operation.native_command)?;
+        let mut response = RuntimeResponse::new(status);
+        response.command_id = Some(hex::encode(operation.command));
+        response.swap = Some(serde_json::json!({
+            "trade_id_hex":hex::encode(approval.trade),
+            "native_command_hex":hex::encode(operation.native_command),
+            "transaction_id_hex":outbox.as_ref().map(|o|hex::encode(o.tx)),
+            "proof_dispatched":self.wallet.pndr_owner_proof_dispatched(operation.native_command)?,
+            "possibly_exposed":if approval.branch==2 {self.wallet.store.swap_exposed(&operation.native_command)?}else{false},
+            "branch":approval.branch,
+            "included":match outbox.as_ref(){Some(o)=>self.view.applied(&o.tx).map_err(|_|WalletError::History)?.is_some(),None=>false},
+        }));
+        Ok(response)
+    }
+    fn accept_swap(
+        &mut self,
+        command_id: String,
+        trade: Id,
+        branch: u8,
+        fee: u64,
+        preimage: Option<Id>,
+        recipient_root: Id,
+    ) -> Result<RuntimeResponse> {
+        let command = local(&command_id)?;
+        self.check_payment_lane(command)?;
+        if self.policy.paused {
+            return Err(WalletError::Busy);
+        }
+        let previously_accepted = self
+            .wallet
+            .store
+            .pndr_workflow_operation(&command)?
+            .is_some();
+        let operation = if let Some(old) = self.wallet.store.pndr_workflow_operation(&command)? {
+            let s = old.swap().ok_or(WalletError::Request)?;
+            if s.trade != trade
+                || s.branch != branch
+                || s.fee != fee
+                || s.preimage != preimage
+                || s.delivery.legs.first().map(|l| l.payment.root_hex.as_str())
+                    != Some(hex::encode(recipient_root).as_str())
+            {
+                return Err(WalletError::Request);
+            }
+            old
+        } else {
+            let retained = self.wallet.store.swap_trade(&trade)?;
+            let actual = crate::swap_owner::native_context(&self.view)?;
+            let (approval, _) = retained.restore(&actual, self.wallet.nam_owner()?.bytes())?;
+            let native = approval.intent();
+            let (delivery, recipients, _) = self.contact.delivery_with_policies(
+                &mut self.wallet,
+                &self.view,
+                &[api::PaymentLeg {
+                    root_hex: hex::encode(recipient_root),
+                    asset_hex: hex::encode(native.asset),
+                    amount: native.principal,
+                }],
+                fee,
+                "",
+                None,
+                self.services.trusted_now()?,
+                false,
+            )?;
+            if recipients[0].destination()
+                != if branch == 3 {
+                    native.refund_owner.bytes()
+                } else {
+                    native.claim_owner.bytes()
+                }
+            {
+                return Err(WalletError::Request);
+            }
+            let swap = crate::swap_owner::SwapApproval {
+                trade,
+                branch,
+                fee,
+                preimage,
+                delivery,
+            };
+            let native_command = cec_nam::digest(
+                b"CEC/SWAP/owner-command/v1",
+                &[
+                    &self.contact.context.network,
+                    &self.contact.context.genesis,
+                    &self.contact.own_root,
+                    &command,
+                ],
+            );
+            self.wallet
+                .store
+                .pndr_workflow_confirm_swap(command, &swap, native_command)?
+                .0
+        };
+        if previously_accepted
+            && self
+                .wallet
+                .store
+                .pndr_outbox(&operation.native_command)?
+                .is_some()
+        {
+            return self.swap_response(ResponseStatus::Observed, &operation);
+        }
+        let status = self.queue_accepted_operation(&operation)?;
+        self.swap_response(status, &operation)
+    }
+    fn swap_command(&mut self, operation: crate::swap_owner::Command) -> Result<RuntimeResponse> {
+        use crate::swap_owner::Command as Swap;
+        if !operation.valid() || !self.view.network_descriptor().swaps_s04_local() {
+            return Err(WalletError::Network);
+        }
+        match operation {
+            Swap::Status { trade_id_hex } => {
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                if let Some(id) = trade_id_hex {
+                    let trade = self.wallet.store.swap_trade(&full_id(&id)?)?;
+                    let (approved, _) = trade.restore(
+                        &crate::swap_owner::native_context(&self.view)?,
+                        self.wallet.nam_owner()?.bytes(),
+                    )?;
+                    let consumed = self
+                        .view
+                        .spend(&trade.consumption)
+                        .map_err(|_| WalletError::History)?;
+                    response.swap = Some(
+                        serde_json::json!({"trade_id_hex":hex::encode(trade.id),"approval_id_hex":hex::encode(trade.approval),"retained":true,
+                            "verified_height":self.view.height(),"consumed_by_transaction_id_hex":consumed.map(hex::encode),
+                            "refund_time_reached":self.view.consensus_time().map(|t|!t.before_second(approved.intent().refund_after))}),
+                    );
+                } else {
+                    response.swap = Some(
+                        serde_json::json!({"verified_height":self.view.height(),"paused":self.policy.paused}),
+                    );
+                }
+                Ok(response)
+            }
+            Swap::Approve {
+                agreement_b64,
+                expected_b64,
+                role,
+                identity_hex,
+            } => {
+                if self.frozen() || self.policy.paused {
+                    return Err(WalletError::Busy);
+                }
+                let signed = cec_swap_core::nam_terms::SignedTerms::from_canonical(
+                    &cec_api::decode(&agreement_b64, 32768).map_err(|_| WalletError::Request)?,
+                )
+                .map_err(|_| WalletError::Request)?;
+                let expected = cec_swap_core::nam_terms::ExpectedTerms::decode_private(
+                    &cec_api::decode(&expected_b64, 256).map_err(|_| WalletError::Request)?,
+                    role,
+                    full_id(&identity_hex)?,
+                )
+                .map_err(|_| WalletError::Request)?;
+                let actual = crate::swap_owner::native_context(&self.view)?;
+                let approval = crate::wallet_store::swap_owner_store::ApprovalData::approved(
+                    &signed,
+                    &expected,
+                    &actual,
+                    self.wallet.nam_owner()?.bytes(),
+                    self.services.trusted_now()?,
+                )?;
+                self.wallet.store.retain_swap_approval(&approval)?;
+                self.wallet.refresh_view(&mut self.view)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.swap = Some(
+                    serde_json::json!({"approval_id_hex":hex::encode(approval.id),"approved":true}),
+                );
+                Ok(response)
+            }
+            Swap::Fund {
+                command_id,
+                approval_id_hex,
+                claimant_root_hex,
+                fee,
+            } => {
+                let command = local(&command_id)?;
+                self.check_payment_lane(command)?;
+                let native_command = cec_nam::digest(
+                    b"CEC/SWAP/owner-command/v1",
+                    &[
+                        &self.contact.context.network,
+                        &self.contact.context.genesis,
+                        &self.contact.own_root,
+                        &command,
+                    ],
+                );
+                let approval = self
+                    .wallet
+                    .store
+                    .swap_approval(&full_id(&approval_id_hex)?)?;
+                if self
+                    .wallet
+                    .store
+                    .pndr_workflow_operation(&command)?
+                    .is_none()
+                {
+                    let actual = crate::swap_owner::native_context(&self.view)?;
+                    let checked = approval.restore(&actual, self.wallet.nam_owner()?.bytes())?;
+                    checked
+                        .check_new_funding(checked.intent(), self.services.trusted_now()?)
+                        .map_err(|_| WalletError::RecoveryGuarded)?;
+                }
+                let trade = self
+                    .wallet
+                    .store
+                    .funding_swap_trade(native_command, &approval)?;
+                self.wallet.refresh_view(&mut self.view)?;
+                self.accept_swap(
+                    command_id,
+                    trade.id,
+                    1,
+                    fee,
+                    None,
+                    full_id(&claimant_root_hex)?,
+                )
+            }
+            Swap::Claim {
+                command_id,
+                trade_id_hex,
+                fee,
+                preimage_hex,
+                native_only_test: _,
+            } => self.accept_swap(
+                command_id,
+                full_id(&trade_id_hex)?,
+                2,
+                fee,
+                Some(full_id(&preimage_hex)?),
+                self.contact.own_root,
+            ),
+            Swap::Refund {
+                command_id,
+                trade_id_hex,
+                fee,
+            } => self.accept_swap(
+                command_id,
+                full_id(&trade_id_hex)?,
+                3,
+                fee,
+                None,
+                self.contact.own_root,
+            ),
+            Swap::Continue { command_id } => {
+                if self.policy.paused {
+                    return Err(WalletError::Busy);
+                }
+                self.check_payment_lane(local(&command_id)?)?;
+                let operation =
+                    self.contact
+                        .continue_operation(&mut self.wallet, &self.view, &command_id)?;
+                if operation.swap().is_none() {
+                    return Err(WalletError::Request);
+                }
+                if self
+                    .wallet
+                    .store
+                    .pndr_outbox(&operation.native_command)?
+                    .is_some()
+                {
+                    let deadline = history_observation_deadline(
+                        self.config.observation_deadline,
+                        Instant::now(),
+                    )?;
+                    self.services.refresh_swaps_s04_history(
+                        &mut self.wallet,
+                        &mut self.view,
+                        deadline,
+                    )?;
+                    let outbox = self
+                        .wallet
+                        .store
+                        .pndr_outbox(&operation.native_command)?
+                        .ok_or(WalletError::Artifact)?;
+                    if self
+                        .view
+                        .applied(&outbox.tx)
+                        .map_err(|_| WalletError::History)?
+                        .is_some()
+                    {
+                        if self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.operation.command == operation.command)
+                        {
+                            self.pending = None;
+                        }
+                        return self.swap_response(ResponseStatus::Observed, &operation);
+                    }
+                    let mut response = self.swap_response(ResponseStatus::Deferred, &operation)?;
+                    response.error_code = Some(ResponseCode::AuthorityGuarded);
+                    return Ok(response);
+                }
+                let status = self.queue_accepted_operation(&operation)?;
+                self.swap_response(status, &operation)
+            }
+            Swap::ImportEscrow {
+                approval_id_hex,
+                funder_root_hex,
+                funding_tx_hex,
+                frame_b64,
+            } => self.import_swap_escrow(
+                &approval_id_hex,
+                &funder_root_hex,
+                &funding_tx_hex,
+                &frame_b64,
+            ),
+        }
+    }
+
     fn seal_parts(&mut self, command: &Id) -> Result<Vec<SealPart>> {
         let outbox = self
             .wallet
@@ -2037,7 +2523,7 @@ impl PndrOwnerBackend {
         let mut parts = Vec::new();
         for (output, retained) in outbox.outputs.iter().enumerate() {
             let (selected, key) = match retained.role {
-                1 => {
+                1 | 3 => {
                     let leg = retained
                         .leg
                         .and_then(|index| request.legs.get(index))
@@ -2048,6 +2534,72 @@ impl PndrOwnerBackend {
                 _ => return Err(WalletError::Artifact),
             };
             let context = Context::decode(selected).map_err(|_| WalletError::Artifact)?;
+            if retained.role == 3 {
+                let plan = request.swap.as_ref().ok_or(WalletError::Artifact)?;
+                let intent = self.wallet.store.intent_data(command)?;
+                let trade = self.wallet.store.check_swap_reservation(&intent, plan)?;
+                let actual = crate::swap_owner::native_context(&self.view)?;
+                let (_, opening) = trade.restore(&actual, self.wallet.nam_owner()?.bytes())?;
+                let package =
+                    cec_crypto::pndr_escrow::ParticipantPackage::decode(&retained.payload)
+                        .map_err(|_| WalletError::Artifact)?;
+                if let Some(frame) =
+                    self.wallet
+                        .store
+                        .pndr_frame(command, output, Purpose::Delivery)?
+                {
+                    if !cec_crypto::pndr_escrow::valid_envelope(&frame) {
+                        return Err(WalletError::Artifact);
+                    }
+                    continue;
+                }
+                let leg = retained
+                    .leg
+                    .and_then(|i| request.legs.get(i))
+                    .ok_or(WalletError::Artifact)?;
+                let worker = self
+                    .config
+                    .escrow_worker
+                    .as_ref()
+                    .ok_or(WalletError::Network)?;
+                let authority = self
+                    .services
+                    .escrow_contact_authority(&mut self.wallet, self.contact.own_root)?;
+                let recipient: Id = leg
+                    .recipient
+                    .policy
+                    .get(11..43)
+                    .ok_or(WalletError::Artifact)?
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?;
+                parts.push(SealPart {
+                    output,
+                    purpose: Purpose::Delivery,
+                    context,
+                    public_key: key.clone(),
+                    payload: retained.payload.clone(),
+                    escrow: Some(EscrowSeal {
+                        worker: worker.clone(),
+                        authority,
+                        context: crate::pndr_request_worker::RequestEnvelopeContext {
+                            context: self.contact.context.clone(),
+                            requester: cec_crypto::pndr_contacts::ContactPublicKey::parse(
+                                self.contact.own_root,
+                            )
+                            .map_err(|_| WalletError::Artifact)?,
+                            payer: cec_crypto::pndr_contacts::ContactPublicKey::parse(recipient)
+                                .map_err(|_| WalletError::Artifact)?,
+                            delivery_generation: package.association().generation,
+                        },
+                        intent: opening.intent().clone(),
+                        commitment: opening.commitment().map_err(|_| WalletError::Artifact)?,
+                        consumption: opening.consumption().map_err(|_| WalletError::Artifact)?,
+                        candidate: outbox.tx,
+                        association: package.association().clone(),
+                    }),
+                });
+                continue;
+            }
             let payload = cec_nam::private::Payload::decode(&retained.payload)
                 .map_err(|_| WalletError::Artifact)?;
             if payload.transaction != outbox.tx
@@ -2073,6 +2625,7 @@ impl PndrOwnerBackend {
                 context,
                 public_key: key.clone(),
                 payload: retained.payload.clone(),
+                escrow: None,
             });
         }
         Ok(parts)
@@ -2098,10 +2651,14 @@ impl PndrOwnerBackend {
             .pndr_validate_saved_creation(&request, self.services.trusted_now()?)?;
         self.wallet.refresh_view(&mut self.view)?;
         for (output, purpose, frame) in frames {
-            if nd1::parse_frame(&frame, purpose)
-                .map_err(|_| WalletError::Artifact)?
-                .policy
-                != EnvelopePolicy::Current
+            self.wallet
+                .store
+                .pndr_check_frame_shape(&command, output, purpose, &frame)?;
+            if !cec_crypto::pndr_escrow::valid_envelope(&frame)
+                && nd1::parse_frame(&frame, purpose)
+                    .map_err(|_| WalletError::Artifact)?
+                    .policy
+                    != EnvelopePolicy::Current
             {
                 return Err(WalletError::Artifact);
             }
@@ -2366,7 +2923,21 @@ impl Backend for PndrOwnerBackend {
                 }
                 if pending.phase == Phase::Begin {
                     let now = self.services.trusted_now()?;
-                    let begun = if let Some(approval) = pending.operation.supply() {
+                    let begun = if let Some(approval) = pending.operation.swap() {
+                        let (recipients, sender) = self.contact.revalidate_current_policy(
+                            &mut self.wallet,
+                            &self.view,
+                            &approval.delivery,
+                            now,
+                        )?;
+                        self.wallet.pndr_begin_swap(
+                            &mut self.view,
+                            &pending.operation,
+                            &recipients,
+                            &sender,
+                            now,
+                        )?
+                    } else if let Some(approval) = pending.operation.supply() {
                         let (recipients, sender) = self.contact.supply_policies(
                             &mut self.wallet,
                             &self.view,
@@ -2809,6 +3380,36 @@ impl Backend for PndrOwnerBackend {
             } => {
                 let mut frames = Vec::with_capacity(parts.len());
                 for part in parts {
+                    if let Some(escrow) = &part.escrow {
+                        let package =
+                            cec_crypto::pndr_escrow::ParticipantPackage::decode(&part.payload)
+                                .map_err(|_| WorkerError::Failed)?;
+                        let expected = crate::pndr_escrow::ParticipantExpectation {
+                            intent: &escrow.intent,
+                            commitment: escrow.commitment,
+                            consumption: escrow.consumption,
+                            candidate: escrow.candidate,
+                            output_index: part.output as u16,
+                            association: &escrow.association,
+                        };
+                        let public: &[u8; 1216] = part
+                            .public_key
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| WorkerError::Failed)?;
+                        let frame = crate::pndr_escrow::seal(
+                            &escrow.worker,
+                            &escrow.authority,
+                            &package,
+                            &expected,
+                            public,
+                            &escrow.context,
+                            timeout,
+                        )
+                        .map_err(|_| WorkerError::Failed)?;
+                        frames.push((part.output, part.purpose, frame.to_vec()));
+                        continue;
+                    }
                     let envelope = pndr_seal::seal_with_policy(
                         &worker,
                         &part.public_key,

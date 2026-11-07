@@ -1,4 +1,25 @@
 use super::*;
+
+#[test]
+fn funding_cutoff_rechecks_fresh_clock_after_protection_and_before_writes() {
+    use std::cell::Cell;
+    let now = Cell::new(99u64);
+    let clock = || Ok(now.get());
+    // The proof/protection can finish within the initial admission interval.
+    check_funding_release_time(Some(100), &clock).unwrap();
+    // A blocking provider/readiness step can cross the exclusive cutoff. Each
+    // later socket-write gate reads the same actual clock again and refuses.
+    now.set(100);
+    assert!(matches!(
+        check_funding_release_time(Some(100), &clock),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    now.set(101);
+    assert!(check_funding_release_time(Some(100), &clock).is_err());
+    // Existing protective claim/refund candidates have no new-funding cutoff.
+    check_funding_release_time(None, &clock).unwrap();
+    assert!(check_funding_release_time(Some(100), &|| Err(WalletError::History)).is_err());
+}
 use cec_api::{Code, Response};
 
 #[test]

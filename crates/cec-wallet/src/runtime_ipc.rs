@@ -31,6 +31,10 @@ const ACTOR_WAIT: Duration = Duration::from_millis(800);
 const RESPONSE_WAIT: Duration = Duration::from_millis(200);
 
 fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
+    #[cfg(feature = "pndr-send-candidate")]
+    if matches!(command, TypedRuntimeCommand::Swap { .. }) {
+        return (Duration::from_secs(180), Duration::from_secs(362));
+    }
     #[cfg(feature = "pndr-local-network-candidate")]
     if matches!(command, TypedRuntimeCommand::Staking { .. }) {
         // Staking preparation and confirmation protect private state
@@ -84,6 +88,10 @@ pub enum TypedRuntimeCommand {
     #[cfg(feature = "pndr-local-network-candidate")]
     Staking {
         operation: crate::dpos_owner::Command,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    Swap {
+        operation: crate::swap_owner::Command,
     },
     CommandStatus {
         command_id: String,
@@ -243,6 +251,9 @@ pub struct RuntimeResponse {
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub staking: Option<serde_json::Value>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub swap: Option<serde_json::Value>,
 }
 
 impl RuntimeResponse {
@@ -258,6 +269,8 @@ impl RuntimeResponse {
             contact_payment: None,
             #[cfg(feature = "pndr-send-candidate")]
             staking: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            swap: None,
         }
     }
     pub fn refused(code: ResponseCode) -> Self {
@@ -365,6 +378,14 @@ impl TypedRuntimeCommand {
         match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.command_id(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::Swap { operation } => match operation {
+                crate::swap_owner::Command::Fund { command_id, .. }
+                | crate::swap_owner::Command::Claim { command_id, .. }
+                | crate::swap_owner::Command::Refund { command_id, .. }
+                | crate::swap_owner::Command::Continue { command_id } => Some(command_id),
+                _ => None,
+            },
             Self::CommandStatus { command_id } => Some(command_id),
             _ => None,
         }
@@ -373,6 +394,8 @@ impl TypedRuntimeCommand {
         let valid = match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::Swap { operation } => operation.valid(),
             #[cfg(feature = "pndr-local-network-candidate")]
             Self::Staking { operation } => operation.valid(),
             Self::CommandStatus { command_id } => hex_id(command_id, 32),
@@ -974,6 +997,8 @@ pub fn call_guarded(
     };
     #[cfg(feature = "pndr-send-candidate")]
     let command_query = matches!(&command, TypedRuntimeCommand::CommandStatus { .. });
+    #[cfg(feature = "pndr-send-candidate")]
+    let swap_query = matches!(&command, TypedRuntimeCommand::Swap { .. });
     #[cfg(feature = "pndr-local-network-candidate")]
     let staking_query = matches!(&command, TypedRuntimeCommand::Staking { .. });
     #[cfg(not(feature = "pndr-local-network-candidate"))]
@@ -1002,9 +1027,12 @@ pub fn call_guarded(
         });
     #[cfg(feature = "pndr-send-candidate")]
     let contact_valid = response.as_ref().is_ok_and(|r| {
-        r.staking
+        r.swap
             .as_ref()
-            .is_none_or(|data| staking_query && data.is_object())
+            .is_none_or(|data| swap_query && data.is_object())
+            && r.staking
+                .as_ref()
+                .is_none_or(|data| staking_query && data.is_object())
             && r.contact_payment.as_ref().is_none_or(|p| {
                 contact_operation
                     .as_ref()
@@ -1900,6 +1928,10 @@ enum TypedRuntimeCommandWire {
     Staking {
         operation: crate::dpos_owner::Command,
     },
+    #[cfg(feature = "pndr-send-candidate")]
+    Swap {
+        operation: crate::swap_owner::Command,
+    },
     CommandStatus {
         command_id: String,
     },
@@ -1926,6 +1958,8 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             }
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommandWire::Staking { operation } => Self::Staking { operation },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::Swap { operation } => Self::Swap { operation },
             TypedRuntimeCommandWire::CommandStatus { command_id } => {
                 Self::CommandStatus { command_id }
             }

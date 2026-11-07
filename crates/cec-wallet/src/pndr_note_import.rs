@@ -10,7 +10,7 @@ use cec_crypto::pndr_nd1::{self as nd1, Context, Purpose};
 use cec_nam::{
     note::FieldBytes,
     private::{Association, KeyPurpose, Payload},
-    proof::{SpendWitness, Verifier},
+    proof::SpendWitness,
 };
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -274,12 +274,9 @@ impl WalletV2 {
                 state.next_payment = index + 1;
                 continue;
             }
-            let descriptor = view.network_descriptor();
-            let verified =
-                Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
-                    .map_err(|_| WalletError::Artifact)?
-                    .verify(&row.payment)
-                    .map_err(|_| WalletError::Crypto)?;
+            let verified = native_verifier(view.network_descriptor())?
+                .verify(&row.payment)
+                .map_err(|_| WalletError::Crypto)?;
             if verified.identity() != row.tx
                 || view.applied(&row.tx).map_err(history)? != Some((row.height, row.index))
                 || !view
@@ -294,15 +291,16 @@ impl WalletV2 {
                 .checked_add(slot as u64)
                 .ok_or(WalletError::Arithmetic)?;
             let owner = self.nam_owner()?;
-            if payload
-                .check_association(
-                    &verified.body().outputs,
-                    &verified.body().context.identity(),
-                    &row.tx,
-                    owner,
-                    &payload.association,
-                )
-                .is_err()
+            if require_ordinary_native_output(verified.body(), slot).is_err()
+                || payload
+                    .check_association(
+                        &verified.body().outputs,
+                        &verified.body().context.identity(),
+                        &row.tx,
+                        owner,
+                        &payload.association,
+                    )
+                    .is_err()
                 || view.commitment(position).map_err(history)?
                     != payload
                         .opening
@@ -470,8 +468,11 @@ impl WalletV2 {
                 .payment_position(&association.tid)?
                 .ok_or(WalletError::History)?;
             let row = view.payment(selected.global_index).map_err(history)?;
+            // Selected native history already authenticated these exact bytes.
+            // Rejoin the locator here without repeating its immutable proof.
             let candidate = cec_nam::operation::Candidate::decode(&row.payment)
                 .map_err(|_| WalletError::History)?;
+            require_ordinary_native_output(&candidate.body, usize::from(data.output_index))?;
             if row.tx != association.tid
                 || row.height != association.accepted_height
                 || selected.height != row.height
@@ -583,8 +584,52 @@ impl WalletV2 {
             .store
             .payment_position(&outbox.tx)?
             .ok_or(WalletError::History)?;
+        let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
+            .map_err(|_| WalletError::Artifact)?;
+        if candidate.identity().map_err(|_| WalletError::Artifact)? != outbox.tx
+            || candidate.body.context != *view.network_descriptor().nam_context()
+            || candidate.body.outputs.len() != outbox.outputs.len()
+        {
+            return Err(WalletError::Artifact);
+        }
         let mut changes = Vec::new();
         for (index, output) in outbox.outputs.iter().enumerate() {
+            if output.role == 3 {
+                // Protected C is retained participant DATA, never an ordinary
+                // note or sender change. Inclusion already authenticated the
+                // candidate; independently approved trade/contact closure is
+                // owned by the swap store audit, not by this packet.
+                let package = cec_crypto::pndr_escrow::ParticipantPackage::decode(&output.payload)
+                    .map_err(|_| WalletError::Artifact)?;
+                let cec_nam::operation::Kind::Swap { statement } = &candidate.body.kind else {
+                    return Err(WalletError::Artifact);
+                };
+                let statement = cec_nam::swap::Statement::decode(statement)
+                    .map_err(|_| WalletError::Artifact)?;
+                if statement.branch != cec_nam::swap::Branch::Funding
+                    || index != 0
+                    || usize::from(package.output_index()) != index
+                    || package.candidate() != outbox.tx
+                    || package.commitment() != candidate.body.outputs[index]
+                    || package.commitment() != statement.escrow
+                    || package.consumption() != statement.consumption
+                    || package
+                        .opening()
+                        .intent()
+                        .commitment()
+                        .map_err(|_| WalletError::Artifact)?
+                        != statement.intent
+                    || package.opening().intent().context != candidate.body.context
+                    || package.opening().intent().native_bindings
+                        != view
+                            .network_descriptor()
+                            .swap_native_bindings()
+                            .map_err(|_| WalletError::Network)?
+                {
+                    return Err(WalletError::Artifact);
+                }
+                continue;
+            }
             let expected = Payload::decode(&output.payload).map_err(|_| WalletError::Artifact)?;
             if output.role != 2 {
                 continue;

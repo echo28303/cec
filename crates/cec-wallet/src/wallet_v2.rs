@@ -15,6 +15,45 @@ pub(crate) mod pndr_import;
 #[cfg(feature = "pndr-send-candidate")]
 #[path = "pndr_send.rs"]
 pub(crate) mod pndr_send;
+/// Complete proof verification bound to the independently selected native
+/// descriptor. The native loader authenticates the engine genesis before
+/// binding it here; a candidate or delivery never supplies these expectations.
+pub(crate) fn native_verifier(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+) -> Result<cec_nam::proof::Verifier> {
+    let verifier =
+        cec_nam::proof::Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
+            .map_err(|_| WalletError::Artifact)?;
+    if descriptor.swaps_enabled() {
+        Ok(verifier.with_swap_bindings(
+            descriptor
+                .swap_native_bindings()
+                .map_err(|_| WalletError::Network)?,
+        ))
+    } else {
+        Ok(verifier)
+    }
+}
+
+/// Funding output zero is a protected escrow commitment, never an ordinary
+/// private note. Remaining indexes refer to the encoded nonzero native order.
+pub(crate) fn require_ordinary_native_output(
+    body: &cec_nam::operation::Body,
+    output_index: usize,
+) -> Result<()> {
+    if body.outputs.get(output_index).is_none() {
+        return Err(WalletError::Note);
+    }
+    if let cec_nam::operation::Kind::Swap { statement } = &body.kind {
+        let statement =
+            cec_nam::swap::Statement::decode(statement).map_err(|_| WalletError::Artifact)?;
+        if statement.branch == cec_nam::swap::Branch::Funding && output_index == 0 {
+            return Err(WalletError::Note);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct ReceivedSpendability {
     pub included: bool,
     pub owned_output_count: u16,
@@ -133,14 +172,9 @@ impl WalletV2 {
             {
                 return Err(WalletError::History);
             }
-            let descriptor = view.network_descriptor();
-            let payment = cec_nam::proof::Verifier::new(
-                descriptor.nam_context().clone(),
-                descriptor.nam_artifacts(),
-            )
-            .map_err(|_| WalletError::Artifact)?
-            .verify(&row.payment)
-            .map_err(|_| WalletError::Crypto)?;
+            let payment = native_verifier(view.network_descriptor())?
+                .verify(&row.payment)
+                .map_err(|_| WalletError::Crypto)?;
             if payment.identity() != tx
                 || !view
                     .accepted_root(&payment.body().root.bytes())
@@ -159,6 +193,7 @@ impl WalletV2 {
                 else {
                     continue;
                 };
+                require_ordinary_native_output(payment.body(), index)?;
                 let note = self.store.nam_note(&nf)?.ok_or(WalletError::Note)?;
                 let association = self.store.pndr_association(&nf)?.ok_or(WalletError::Note)?;
                 check_received_pndr_binding(
@@ -237,6 +272,67 @@ fn check_received_pndr_binding(
 mod received_pndr_binding_tests {
     use super::*;
     use crate::wallet_store::{NamNoteData, pndr_import::ImportAssociation};
+    #[test]
+    fn swap_ordinary_outputs_use_native_indexes_and_never_import_escrow() {
+        use cec_nam::{
+            note::FieldBytes,
+            operation::{Body, Context, Kind},
+            swap::{Branch, Statement},
+        };
+        let field = |n| FieldBytes::new([n; 32]).unwrap();
+        let escrow = field(1);
+        let fee_change = field(2);
+        let consumption = field(3);
+        let mut statement = Statement {
+            context: [4; 32],
+            profile: [5; 32],
+            native_bindings: [6; 32],
+            refund_after: 10,
+            intent: field(7),
+            branch: Branch::Funding,
+            root: field(8),
+            escrow,
+            consumption,
+            fee: 1,
+            nullifiers: vec![field(9)],
+            // Circuit slot one is absent: the fee change is native output one.
+            outputs: vec![escrow, FieldBytes::new([0; 32]).unwrap(), fee_change],
+            preimage: None,
+        };
+        let mut body = Body {
+            context: Context {
+                bootstrap: [10; 32],
+                genesis: [11; 32],
+                proof: [12; 32],
+                policy: [13; 32],
+            },
+            root: statement.root,
+            nullifiers: statement.nullifiers.clone(),
+            outputs: vec![escrow, fee_change],
+            fee: 1,
+            kind: Kind::Swap {
+                statement: statement.encode().unwrap(),
+            },
+        };
+        assert!(require_ordinary_native_output(&body, 0).is_err());
+        require_ordinary_native_output(&body, 1).unwrap();
+        assert!(require_ordinary_native_output(&body, 2).is_err());
+        for branch in [Branch::Claim, Branch::Refund] {
+            statement.branch = branch;
+            statement.nullifiers = vec![consumption];
+            statement.outputs = vec![field(14), fee_change];
+            statement.preimage = (branch == Branch::Claim).then_some([15; 32]);
+            body.outputs = statement.outputs.clone();
+            body.kind = Kind::Swap {
+                statement: statement.encode().unwrap(),
+            };
+            require_ordinary_native_output(&body, 0).unwrap();
+            require_ordinary_native_output(&body, 1).unwrap();
+            assert!(require_ordinary_native_output(&body, 2).is_err());
+        }
+        body.kind = Kind::Transfer;
+        require_ordinary_native_output(&body, 0).unwrap();
+    }
     #[test]
     fn imported_current_output_requires_exact_context_position_and_native_identity() {
         // Structural association checks only. The production caller additionally

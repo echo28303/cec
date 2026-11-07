@@ -163,6 +163,8 @@ mod dpos_s06;
 mod fees;
 #[path = "nam_recovery_native.rs"]
 mod recovery;
+#[path = "swaps_s04_native.rs"]
+mod swaps_s04;
 const FEE_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
 const FEE_PREFLIGHT_ROOT: &str = cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT;
 const RECOVERY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
@@ -183,6 +185,8 @@ fn selected_root() -> Check<PathBuf> {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_swaps_s04_binding::RUN_ROOT,
+            cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         ]
         .into_iter()
         .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
@@ -481,11 +485,14 @@ pub(super) struct Run {
     engine: PathBuf,
 }
 impl Run {
+    pub(super) fn s04_journey(&self) -> bool {
+        cec_core::pndr_swaps_s04_binding::is_fixture_root(&self.root)
+    }
     pub(super) fn s06_journey(&self) -> bool {
         cec_core::pndr_dpos_s06_binding::is_fixture_root(&self.root)
     }
     fn monetary_journey(&self) -> bool {
-        self.fee_journey() || self.s06_journey()
+        self.fee_journey() || self.s06_journey() || self.s04_journey()
     }
     fn public_contacts_selected(&self) -> bool {
         self.restored_bob_selected()
@@ -493,7 +500,7 @@ impl Run {
     }
     fn restored_bob_selected(&self) -> bool {
         self.recovery_journey()
-            && if self.s06_journey() {
+            && if self.s06_journey() || self.s04_journey() {
                 self.root.join("original-owner-offline.json").exists()
             } else {
                 self.root.join("saved-recovery/bob-original-kit").exists()
@@ -543,7 +550,9 @@ impl Run {
             "CURRENT_PROFILE",
         )?;
         let engine = native.join("engine-genesis.json");
-        let load = if cec_core::pndr_dpos_s06_binding::is_fixture_root(&root) {
+        let load = if cec_core::pndr_swaps_s04_binding::is_fixture_root(&root) {
+            ApplicationGenesis::load_swaps_s04_local
+        } else if cec_core::pndr_dpos_s06_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_dpos_s06_local
         } else if cec_core::pndr_nam_s12_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_nam_s12_local
@@ -908,7 +917,7 @@ impl Run {
             "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][if self.s06_journey() {1} else {n}]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
+            "requests":null,"escrow_worker":if self.s04_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
         )
     }
     pub(super) fn services(&self, config: &Value) -> Check<PndrOwnerServices> {
@@ -4845,6 +4854,7 @@ fn native_ready_bwrap_root(root: &Path) -> bool {
     root == Path::new(RECOVERY_ROOT)
         || cec_core::pndr_nam_s12_binding::is_fixture_root(root)
         || cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
+        || cec_core::pndr_swaps_s04_binding::is_fixture_root(root)
 }
 
 fn native_ready_maximum_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
@@ -5241,6 +5251,8 @@ fn native_ready_root_scope_and_prospective_parent() {
         RECOVERY_ROOT,
         cec_core::pndr_nam_s12_binding::RUN_ROOT,
         cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
+        cec_core::pndr_swaps_s04_binding::RUN_ROOT,
+        cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
     ] {
         assert!(native_ready_bwrap_root(Path::new(root)));
         assert_eq!(

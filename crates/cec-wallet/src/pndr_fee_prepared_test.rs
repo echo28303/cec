@@ -174,6 +174,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
         .pndr_workflow_confirm_contribution(local, &approval, command)
         .unwrap();
     let request = SendRequestData {
+        swap: None,
         command,
         local_command: local,
         legs: vec![],

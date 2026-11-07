@@ -537,7 +537,7 @@ impl RuntimeClient {
         };
         let request_raw = encode(&request)?;
         runtime_ipc::decode_request(&request_raw).map_err(|_| ClientError::Invalid)?;
-        // S25 confirmations/request creations use the stable actor ID as their
+        // Financial approvals/request creations use the stable actor ID as their
         // opaque retained-file ID. Repeated taps and reopening therefore find
         // exactly the same request before any delivery attempt. This file is
         // reconnect data; the actor's encrypted journal remains authoritative.
@@ -551,6 +551,12 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::Reserve { .. }
                     | crate::pndr_api::Command::CreateRequest { .. }),
             } => operation.command_id(),
+            TypedRuntimeCommand::Swap {
+                operation:
+                    crate::swap_owner::Command::Fund { command_id, .. }
+                    | crate::swap_owner::Command::Claim { command_id, .. }
+                    | crate::swap_owner::Command::Refund { command_id, .. },
+            } => Some(command_id.as_str()),
             _ => None,
         }
         .map(str::to_owned);
@@ -721,6 +727,13 @@ impl RuntimeClient {
             .map_err(|_| ClientError::UnknownQueryOriginal);
         }
         let id = retained.command_id().ok_or(ClientError::Invalid)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(
+            &current.record.request.command,
+            TypedRuntimeCommand::Swap { .. }
+        ) {
+            return self.command_status(id);
+        }
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(
             &current.record.request.command,
@@ -1257,6 +1270,86 @@ impl RuntimeClient {
         Ok(response)
     }
 
+    /// Retain the complete owner-private swap request before its first delivery.
+    /// Financial approvals use their stable command ID; an altered fee, trade,
+    /// branch or preimage cannot replace the original retained bytes on reopen.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn retain_swap(&self, operation: crate::swap_owner::Command) -> Result<RetainedCommand> {
+        self.retain(TypedRuntimeCommand::Swap { operation })
+    }
+
+    /// Repeated financial taps observe the original ID. They never dispatch a
+    /// replacement proof or automatically repeat an uncertain native release.
+    /// Nonfinancial swap requests use deliver_once and cannot be auto-reissued.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn deliver_or_query_swap(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
+        if !matches!(
+            &retained.record.request.command,
+            TypedRuntimeCommand::Swap {
+                operation: crate::swap_owner::Command::Fund { .. }
+                    | crate::swap_owner::Command::Claim { .. }
+                    | crate::swap_owner::Command::Refund { .. }
+            }
+        ) {
+            return Err(ClientError::Invalid);
+        }
+        match self.deliver_once(retained) {
+            Err(ClientError::AlreadyAttempted) => self.query_original(retained),
+            result => result,
+        }
+    }
+
+    /// Explicit continuation of an original attempted financial swap command.
+    /// The durable request/receipt authenticate local continuity as DATA; only
+    /// the owner actor can authenticate native outcome and authorize release.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn continue_original_swap(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let TypedRuntimeCommand::Swap {
+            operation:
+                crate::swap_owner::Command::Fund { command_id, .. }
+                | crate::swap_owner::Command::Claim { command_id, .. }
+                | crate::swap_owner::Command::Refund { command_id, .. },
+        } = &current.record.request.command
+        else {
+            return Err(ClientError::Invalid);
+        };
+        if command_id != current.local_request_id() {
+            return Err(ClientError::Context);
+        }
+        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+            &self.receipt_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?)
+        .map_err(|_| ClientError::Invalid)?;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != current.local_request_id()
+            || receipt.request_sha256_hex != current.request_sha256_hex()
+        {
+            return Err(ClientError::Context);
+        }
+        let response = runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::Swap {
+                operation: crate::swap_owner::Command::Continue {
+                    command_id: command_id.clone(),
+                },
+            },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        if matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed
+        ) && (response.swap.is_none() || response.command_id.as_deref() != Some(command_id))
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(response)
+    }
+
     #[cfg(feature = "pndr-send-candidate")]
     pub fn new_contact_command_id(&self) -> Result<String> {
         random_id()
@@ -1585,6 +1678,170 @@ mod tests {
         assert!(matches!(
             reopened.continue_original_contact_payment(&changed),
             Err(ClientError::Context)
+        ));
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn swap_exact_reopen_queries_and_continues_only_original_attempt() {
+        use crate::swap_owner::Command;
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let id = "ab".repeat(16);
+        let command = Command::Claim {
+            command_id: id.clone(),
+            trade_id_hex: "11".repeat(32),
+            fee: 7,
+            preimage_hex: "22".repeat(32),
+            native_only_test: true,
+        };
+        let retained = client.retain_swap(command.clone()).unwrap();
+        assert_eq!(retained.local_request_id(), id);
+        let mut changed = command.clone();
+        let Command::Claim { fee, .. } = &mut changed else {
+            unreachable!()
+        };
+        *fee += 1;
+        assert!(matches!(
+            client.retain_swap(changed),
+            Err(ClientError::Context)
+        ));
+        assert!(client.continue_original_swap(&retained).is_err());
+        assert!(client.deliver_or_query_swap(&retained).unwrap().status == ResponseStatus::Unknown);
+        let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt_before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        drop(client);
+        let reopened = fixture.client();
+        let same = reopened.retain_swap(command).unwrap();
+        assert_eq!(same.request_sha256_hex(), retained.request_sha256_hex());
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor_id = id.clone();
+        let actor = std::thread::spawn(move || {
+            let query = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(query.command, TypedRuntimeCommand::CommandStatus { command_id }
+                if command_id == actor_id)
+            );
+            let mut observed = RuntimeResponse::new(ResponseStatus::Observed);
+            observed.command_id = Some(actor_id.clone());
+            query.reply.send(observed).unwrap();
+            let continuation = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(continuation.command, TypedRuntimeCommand::Swap {
+                operation: Command::Continue { command_id }
+            } if command_id == actor_id));
+            let mut response = RuntimeResponse::new(ResponseStatus::Accepted);
+            response.command_id = Some(actor_id);
+            response.swap = Some(serde_json::json!({"state":"QUEUED"}));
+            continuation.reply.send(response).unwrap();
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        assert!(reopened.deliver_or_query_swap(&same).unwrap().status == ResponseStatus::Observed);
+        assert!(reopened.continue_original_swap(&same).unwrap().status == ResponseStatus::Accepted);
+        actor.join().unwrap();
+        assert!(matches!(
+            reopened.deliver_once(&same),
+            Err(ClientError::AlreadyAttempted)
+        ));
+        assert_eq!(
+            fs::read(reopened.request_file(&same).unwrap()).unwrap(),
+            request_before
+        );
+        assert_eq!(
+            fs::read(reopened.receipt_file(&same).unwrap()).unwrap(),
+            receipt_before
+        );
+        let mut changed_receipt: ReceiptRecord = serde_json::from_slice(&receipt_before).unwrap();
+        changed_receipt.request_sha256_hex = "ff".repeat(32);
+        fs::write(
+            reopened.receipt_file(&same).unwrap(),
+            encode(&changed_receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reopened.continue_original_swap(&same),
+            Err(ClientError::Context)
+        ));
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn swap_only_financial_requests_have_stable_ids_or_automatic_queries() {
+        use crate::swap_owner::Command;
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        for command in [
+            Command::Fund {
+                command_id: "01".repeat(16),
+                approval_id_hex: "11".repeat(32),
+                claimant_root_hex: "22".repeat(32),
+                fee: 1,
+            },
+            Command::Refund {
+                command_id: "02".repeat(16),
+                trade_id_hex: "33".repeat(32),
+                fee: 1,
+            },
+        ] {
+            let retained = client.retain_swap(command.clone()).unwrap();
+            assert_eq!(retained.local_request_id(), retained.command_id().unwrap());
+            assert_eq!(
+                client.retain_swap(command).unwrap().request_sha256_hex(),
+                retained.request_sha256_hex()
+            );
+        }
+        for command in [
+            Command::Approve {
+                agreement_b64: cec_api::encode(&[1]),
+                expected_b64: cec_api::encode(&[2]),
+                role: cec_swap_core::nam_terms::Role::NativeContributor,
+                identity_hex: "44".repeat(32),
+            },
+            Command::ImportEscrow {
+                approval_id_hex: "55".repeat(32),
+                funder_root_hex: "66".repeat(32),
+                funding_tx_hex: "77".repeat(32),
+                frame_b64: cec_api::encode(&[3]),
+            },
+            Command::Status { trade_id_hex: None },
+        ] {
+            let retained = client.retain_swap(command).unwrap();
+            assert!(retained.command_id().is_none());
+            assert!(matches!(
+                client.query_original(&retained),
+                Err(ClientError::Invalid)
+            ));
+            assert!(matches!(
+                client.deliver_or_query_swap(&retained),
+                Err(ClientError::Invalid)
+            ));
+            assert!(matches!(
+                client.continue_original_swap(&retained),
+                Err(ClientError::Invalid)
+            ));
+            assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+            assert!(matches!(
+                client.deliver_once(&retained),
+                Err(ClientError::AlreadyAttempted)
+            ));
+        }
+        let continuation = client
+            .retain_swap(Command::Continue {
+                command_id: "03".repeat(16),
+            })
+            .unwrap();
+        assert!(matches!(
+            client.continue_original_swap(&continuation),
+            Err(ClientError::Invalid)
+        ));
+        assert!(matches!(
+            client.deliver_or_query_swap(&continuation),
+            Err(ClientError::Invalid)
         ));
     }
 

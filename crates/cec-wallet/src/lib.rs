@@ -32,6 +32,8 @@ pub mod pndr_archive_verifier;
 mod pndr_contact_runtime;
 #[cfg(feature = "pndr-note-import-candidate")]
 mod pndr_envelope;
+#[cfg(feature = "pndr-send-candidate")]
+mod pndr_escrow;
 mod pndr_import_history;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_key_metrics;
@@ -65,6 +67,8 @@ pub(crate) mod pndr_seal;
 pub(crate) mod pndr_send_contact;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_send_protection;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod swap_owner;
 mod private_authority_store;
 mod private_network;
 mod runtime_actor;

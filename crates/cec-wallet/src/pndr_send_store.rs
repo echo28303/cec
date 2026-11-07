@@ -64,6 +64,7 @@ pub(crate) struct SendRequestData {
     pub legs: Vec<SendLegData>,
     pub supply: Option<crate::pndr_api::SupplyApproval>,
     pub contribution: Option<crate::pndr_api::ContributionApproval>,
+    pub swap: Option<super::swap_owner_store::SwapPlanData>,
     pub reserve_only: bool,
     #[serde(with = "native_bytes")]
     pub sender_policy: Vec<u8>,
@@ -105,7 +106,13 @@ impl SendRequestData {
             .map(|leg| Ok((leg.asset, leg.amount, leg.recipient.owner()?)))
             .collect::<Result<Vec<_>>>()?;
         let payment = crate::nam_payment_intent_commitment(legs, self.fee);
-        if let Some(supply) = &self.supply {
+        if let Some(swap) = &self.swap {
+            let mut h = Sha256::new();
+            h.update(b"CEC-NAM-SWAP-OWNER-INTENT-v1");
+            h.update(payment);
+            h.update(serde_json::to_vec(swap).map_err(|_| WalletError::Artifact)?);
+            Ok(h.finalize().into())
+        } else if let Some(supply) = &self.supply {
             let mut h = Sha256::new();
             h.update(b"CEC-NAM-SUPPLY-INTENT-v1");
             h.update(payment);
@@ -128,12 +135,13 @@ impl SendRequestData {
     }
     pub(crate) fn allows_no_inputs(&self) -> bool {
         self.fee == 0
-            && matches!(
-                self.kind(),
-                Ok(cec_nam::operation::Kind::Register { .. }
-                    | cec_nam::operation::Kind::Mint { .. }
-                    | cec_nam::operation::Kind::Rotate { .. })
-            )
+            && (self.swap.as_ref().is_some_and(|s| s.allows_no_inputs())
+                || matches!(
+                    self.kind(),
+                    Ok(cec_nam::operation::Kind::Register { .. }
+                        | cec_nam::operation::Kind::Mint { .. }
+                        | cec_nam::operation::Kind::Rotate { .. })
+                ))
     }
     pub(crate) fn needs_proof(&self) -> Result<bool> {
         Ok(self.fee > 0
@@ -143,6 +151,9 @@ impl SendRequestData {
             ))
     }
     pub(crate) fn kind(&self) -> Result<cec_nam::operation::Kind> {
+        if let Some(swap) = &self.swap {
+            return swap.kind();
+        }
         match &self.supply {
             Some(supply) => supply.request.kind(supply.nonce),
             None => match &self.contribution {
@@ -153,6 +164,19 @@ impl SendRequestData {
     }
     pub(crate) fn matches_intent(&self, intent: &IntentData) -> Result<bool> {
         Ok(intent.receiver.as_slice() == self.intent_commitment()?.as_slice())
+    }
+    pub(crate) fn candidate_scope(&self, intent: &IntentData) -> Result<Vec<Id>> {
+        let mut inputs = intent.inputs.clone();
+        if let Some(swap) = &self.swap {
+            if swap.branch()? != cec_nam::swap::Branch::Funding {
+                inputs.push(swap.public()?.consumption.bytes());
+            }
+        }
+        inputs.sort();
+        if inputs.windows(2).any(|w| w[0] == w[1]) {
+            return Err(WalletError::Artifact);
+        }
+        Ok(inputs)
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -203,6 +227,103 @@ const OUTBOX: &[u8] = b"p/nam-send-outbox/";
 const FRAMES: &[u8] = b"p/nam-send-frames/";
 
 impl WalletStore {
+    pub(crate) fn pndr_check_swap_workflow(&mut self, request: &SendRequestData) -> Result<()> {
+        use crate::pndr_send_contact::CheckedReceivingPolicy;
+        let Some(plan) = &request.swap else {
+            return Ok(());
+        };
+        let operation = self
+            .pndr_workflow_native_operation(request.command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let original = operation.swap().ok_or(WalletError::History)?;
+        let quote = &original.delivery;
+        if operation.command != request.local_command
+            || original.trade != plan.trade
+            || original.branch != plan.branch
+            || original.fee != request.fee
+            || plan.fee != request.fee
+            || original.preimage != plan.preimage
+            || request.legs.len() != 1
+            || quote.legs.len() != 1
+            || quote.request_id.is_some()
+            || !quote.memo.is_empty()
+            || crate::pndr_contact_runtime::digest_quote(quote)? != quote.quote_id
+        {
+            return Err(WalletError::History);
+        }
+        let leg = &request.legs[0];
+        let quoted = &quote.legs[0];
+        let recipient_context =
+            nd1::Context::decode(&leg.recipient.context).map_err(|_| WalletError::Artifact)?;
+        let sender_context =
+            nd1::Context::decode(&request.change_context).map_err(|_| WalletError::Artifact)?;
+        for (context, role) in [(&recipient_context, 1), (&sender_context, 2)] {
+            if context.role() != role
+                || context.purpose() != nd1::Purpose::Delivery
+                || quote.network_hex != hex::encode(context.network())
+                || quote.config_hex != hex::encode(context.config())
+                || quote.profile_hex != hex::encode(context.profile())
+                || quote.genesis_hex != hex::encode(context.genesis())
+            {
+                return Err(WalletError::Network);
+            }
+        }
+        let root: Id = hex::decode(&quoted.payment.root_hex)
+            .map_err(|_| WalletError::Artifact)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let sender_root: Id = request
+            .sender_policy
+            .get(11..43)
+            .ok_or(WalletError::Artifact)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        // The existing full signed-policy parser owns canonical fields and key
+        // generations. Archive checks retain original validity; current service
+        // time, directory floors and writer authority remain separate gates.
+        let recipient = CheckedReceivingPolicy::verify_inner(
+            &leg.recipient.policy,
+            root,
+            &recipient_context,
+            request.checked_at,
+            false,
+            false,
+        )?;
+        let sender = CheckedReceivingPolicy::verify_inner(
+            &request.sender_policy,
+            sender_root,
+            &sender_context,
+            request.checked_at,
+            false,
+            false,
+        )?;
+        if quoted.payment.asset_hex != hex::encode(leg.asset)
+            || quoted.payment.amount != leg.amount
+            || quoted.policy_commitment_hex != hex::encode(recipient.policy_commitment())
+            || quoted.bundle_generation != recipient.generation()
+            || quote.sender_bundle_generation != sender.generation()
+            || quoted.bundle_id_hex != hex::encode(recipient.bundle_id())
+            || quote.sender_bundle_id_hex != hex::encode(sender.bundle_id())
+            || quote.sender_policy_commitment_hex != hex::encode(sender.policy_commitment())
+            || leg.recipient.key.as_slice() != recipient.delivery_key().as_slice()
+            || leg.recipient.recovery_key.as_slice() != recipient.recovery_key().as_slice()
+            || leg.recipient.until != recipient.valid_until()
+            || leg.recipient.directory != recipient.directory_root()
+            || leg.recipient.arrangement != recipient.arrangement_root()
+            || leg.recipient.receiving_policy != recipient.policy_commitment()
+            || leg.recipient.recovery_locator != recipient.locator()
+            || request.sender_key.as_slice() != sender.delivery_key().as_slice()
+            || request.sender_recovery_key.as_slice() != sender.recovery_key().as_slice()
+            || request.sender_until != sender.valid_until()
+            || request.sender_directory != sender.directory_root()
+            || request.sender_arrangement != sender.arrangement_root()
+            || request.sender_receiving_policy != sender.policy_commitment()
+            || request.sender_recovery_locator != sender.locator()
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
     pub(crate) fn pndr_fee_release_evidence(
         &mut self,
         command: &Id,
@@ -329,9 +450,14 @@ impl WalletStore {
         request: &SendRequestData,
         receipt_limit: u64,
     ) -> Result<IntentData> {
+        self.pndr_check_swap_workflow(request)?;
         if request.supply.as_ref().is_some_and(|s| !s.valid())
             || request.contribution.as_ref().is_some_and(|s| !s.valid())
             || (request.supply.is_some() && request.contribution.is_some())
+            || (request.swap.is_some()
+                && (request.supply.is_some()
+                    || request.contribution.is_some()
+                    || request.reserve_only))
             || (request.reserve_only
                 && (request.supply.is_some() || request.contribution.is_some()))
             || request.command != intent.id
@@ -391,6 +517,7 @@ impl WalletStore {
             .pndr_send_request(command)?
             .ok_or(WalletError::Artifact)?;
         let intent = self.intent_data(command)?;
+        self.pndr_check_swap_workflow(&request)?;
         if !request.matches_intent(&intent)?
             || row.command != *command
             || parsed.identity().map_err(|_| WalletError::Artifact)? != row.tx
@@ -411,8 +538,7 @@ impl WalletStore {
                 .check_signature(&parsed.body.context, signer)
                 .map_err(|_| WalletError::Artifact)?;
         }
-        let mut selected = intent.inputs.clone();
-        selected.sort();
+        let selected = request.candidate_scope(&intent)?;
         if parsed
             .body
             .nullifiers
@@ -424,9 +550,61 @@ impl WalletStore {
             return Err(WalletError::Artifact);
         }
         let sender = crate::nam_owner_from_seed(&self.metadata.seed)?;
+        let swap_trade = request
+            .swap
+            .as_ref()
+            .map(|plan| self.check_swap_reservation(&intent, plan))
+            .transpose()?;
+        if let (Some(plan), Some(trade)) = (&request.swap, &swap_trade) {
+            plan.check_candidate(trade, &intent, &parsed)?;
+        }
         for (index, output) in row.outputs.iter().enumerate() {
+            if index == 0 && request.swap.as_ref().is_some_and(|s| s.branch == 1) {
+                let trade = swap_trade.as_ref().ok_or(WalletError::Artifact)?;
+                let (_, escrow) = trade.restore(&trade.native, sender)?;
+                let leg = request.legs.first().ok_or(WalletError::Artifact)?;
+                let c = nd1::Context::decode(&leg.recipient.context)
+                    .map_err(|_| WalletError::Artifact)?;
+                let association = cec_nam::private::Association {
+                    recipient: leg.recipient.owner()?,
+                    delivery_key: nd1::key_id(&leg.recipient.key)
+                        .map_err(|_| WalletError::Artifact)?,
+                    recovery_key: nd1::key_id(&leg.recipient.recovery_key)
+                        .map_err(|_| WalletError::Artifact)?,
+                    generation: c.generation(),
+                    purpose: cec_nam::private::KeyPurpose::Delivery,
+                };
+                cec_crypto::pndr_escrow::ParticipantPackage::decode_checked(
+                    &output.payload,
+                    escrow.intent(),
+                    escrow.commitment().map_err(|_| WalletError::Artifact)?,
+                    escrow.consumption().map_err(|_| WalletError::Artifact)?,
+                    row.tx,
+                    0,
+                    &association,
+                )
+                .map_err(|_| WalletError::Artifact)?;
+                if output.role != 3
+                    || output.leg != Some(0)
+                    || parsed.body.outputs[0].bytes() != trade.escrow
+                {
+                    return Err(WalletError::Artifact);
+                }
+                continue;
+            }
             let p = cec_nam::private::Payload::decode(&output.payload)
                 .map_err(|_| WalletError::Artifact)?;
+            if let Some(plan) = &request.swap {
+                let original = plan
+                    .ordinary_outputs()?
+                    .into_iter()
+                    .find(|(i, _)| usize::from(*i) == index)
+                    .ok_or(WalletError::Artifact)?
+                    .1;
+                if original != p.opening {
+                    return Err(WalletError::Artifact);
+                }
+            }
             let (asset, amount, owner, role, context_raw, delivery_key, recovery_key, expected_leg) =
                 if index < request.legs.len() {
                     let leg = &request.legs[index];
@@ -536,9 +714,28 @@ impl WalletStore {
         });
         let frame: Option<Vec<u8>> = self.optional(&k)?;
         if let Some(frame) = &frame {
-            nd1::parse_frame(frame, purpose).map_err(|_| WalletError::Artifact)?;
+            self.pndr_check_frame_shape(command, output, purpose, frame)?;
         }
         Ok(frame)
+    }
+    pub(crate) fn pndr_check_frame_shape(
+        &mut self,
+        command: &Id,
+        output: usize,
+        purpose: nd1::Purpose,
+        frame: &[u8],
+    ) -> Result<()> {
+        let outbox = self.pndr_outbox(command)?.ok_or(WalletError::Artifact)?;
+        let retained = outbox.outputs.get(output).ok_or(WalletError::Artifact)?;
+        if retained.role == 3 {
+            if purpose != nd1::Purpose::Delivery || !cec_crypto::pndr_escrow::valid_envelope(frame)
+            {
+                return Err(WalletError::Artifact);
+            }
+        } else {
+            nd1::parse_frame(frame, purpose).map_err(|_| WalletError::Artifact)?;
+        }
+        Ok(())
     }
     pub(crate) fn pndr_frames(&mut self, command: &Id) -> Result<Option<Vec<DeliveryFrames>>> {
         let Some(outbox) = self.pndr_outbox(command)? else {
@@ -564,7 +761,7 @@ impl WalletStore {
         if output >= outbox.outputs.len() {
             return Err(WalletError::Artifact);
         }
-        nd1::parse_frame(frame, purpose).map_err(|_| WalletError::Artifact)?;
+        self.pndr_check_frame_shape(&command, output, purpose, frame)?;
         if let Some(old) = self.pndr_frame(&command, output, purpose)? {
             return if old == frame {
                 Ok(())
@@ -666,6 +863,7 @@ impl WalletStore {
                     return Err(WalletError::Artifact);
                 }
                 let intent = self.intent_data(&request.command)?;
+                self.pndr_check_swap_workflow(&request)?;
                 if !request.matches_intent(&intent)? || request.memo.len() > 512 {
                     return Err(WalletError::Artifact);
                 }

@@ -867,3 +867,216 @@ fn genuine_approved_native_intent_funding() {
         hex::encode(artifacts.identity()),
     );
 }
+
+#[test]
+fn private_native_intent_and_exact_opening_roundtrip_refuse_foreign_associations() {
+    use cec_nam::{
+        note::FieldBytes,
+        swap::{ESCROW_OPENING_LEN, EscrowOpening, NATIVE_INTENT_LEN, NativeIntent},
+    };
+    use cec_swap_core::nam_intent::native_intent;
+    let n = key();
+    let e = key();
+    let t = terms(&n, &e);
+    let intent = native_intent(&t).unwrap();
+    let encoded = intent.encode().unwrap();
+    assert_eq!(encoded.len(), NATIVE_INTENT_LEN);
+    assert!(NativeIntent::decode(&encoded).unwrap() == intent);
+    assert!(
+        NativeIntent::decode_checked(&encoded, &intent.context, intent.native_bindings).is_ok()
+    );
+    let mut foreign = intent.context.clone();
+    foreign.genesis[0] ^= 1;
+    assert!(NativeIntent::decode_checked(&encoded, &foreign, intent.native_bindings).is_err());
+    assert!(NativeIntent::decode_checked(&encoded, &intent.context, [255; 32]).is_err());
+    for end in 0..encoded.len() {
+        assert!(
+            NativeIntent::decode(&encoded[..end]).is_err(),
+            "intent {end}"
+        );
+    }
+    let mut bad = encoded.clone();
+    bad.push(0);
+    assert!(NativeIntent::decode(&bad).is_err());
+    let mut bad = encoded.clone();
+    bad[15] = b'2';
+    assert!(NativeIntent::decode(&bad).is_err());
+    let mut bad = encoded.clone();
+    bad[240..248].fill(0); // zero principal
+    assert!(NativeIntent::decode(&bad).is_err());
+    let mut bad = encoded.clone();
+    bad[248..280].fill(255); // noncanonical claim owner
+    assert!(NativeIntent::decode(&bad).is_err());
+    let mut bad = encoded;
+    bad[248..280].fill(0);
+    assert!(NativeIntent::decode(&bad).is_err());
+
+    let opening = EscrowOpening::new(intent.clone()).unwrap();
+    let c = opening.commitment().unwrap();
+    let consumed = opening.consumption().unwrap();
+    let bytes = opening.encode_private().unwrap();
+    assert_eq!(bytes.len(), ESCROW_OPENING_LEN);
+    let restored = EscrowOpening::decode_private(&bytes, &intent, c, consumed).unwrap();
+    assert_eq!(
+        restored.encode_private().unwrap().as_slice(),
+        bytes.as_slice()
+    );
+    assert!(restored.commitment().unwrap() == c);
+    assert!(restored.consumption().unwrap() == consumed);
+    assert!(restored.intent() == &intent);
+    for end in 0..bytes.len() {
+        assert!(EscrowOpening::decode_private(&bytes[..end], &intent, c, consumed).is_err());
+    }
+    let mut bad = bytes.to_vec();
+    bad.push(0);
+    assert!(EscrowOpening::decode_private(&bad, &intent, c, consumed).is_err());
+    let mut bad = bytes.to_vec();
+    bad[16] = b'2';
+    assert!(EscrowOpening::decode_private(&bad, &intent, c, consumed).is_err());
+    let mut bad = bytes.to_vec();
+    bad[ESCROW_OPENING_LEN - 32..].fill(255);
+    assert!(EscrowOpening::decode_private(&bad, &intent, c, consumed).is_err());
+    let mut bad = bytes.to_vec();
+    bad[ESCROW_OPENING_LEN - 32..].fill(0); // canonical but different original rho
+    assert!(EscrowOpening::decode_private(&bad, &intent, c, consumed).is_err());
+    let wrong = FieldBytes::new(owner(99)).unwrap();
+    assert!(EscrowOpening::decode_private(&bytes, &intent, wrong, consumed).is_err());
+    assert!(EscrowOpening::decode_private(&bytes, &intent, c, wrong).is_err());
+    let mut other = intent.clone();
+    other.context = foreign;
+    assert!(EscrowOpening::decode_private(&bytes, &other, c, consumed).is_err());
+    let mut other = intent.clone();
+    other.refund_owner = wrong;
+    assert!(EscrowOpening::decode_private(&bytes, &other, c, consumed).is_err());
+    let mut other = intent;
+    other.claim_fee_cap += 1;
+    assert!(EscrowOpening::decode_private(&bytes, &other, c, consumed).is_err());
+}
+
+#[test]
+fn retained_approval_restores_bilateral_signatures_and_independent_policy_after_expiry() {
+    use cec_swap_core::nam_intent::{ApprovedNativeIntent, native_intent};
+    let n = key();
+    let e = key();
+    let t = terms(&n, &e);
+    let intent = native_intent(&t).unwrap();
+    let agreement = signed(t.clone(), &n, &e);
+    // Approval is created independently before receiving/restoring the agreement.
+    let approved_local = expected(&t, Role::NativeContributor, &n);
+    let local_bytes = approved_local.encode_private();
+    let restored_local = ExpectedTerms::decode_private(
+        &local_bytes,
+        Role::NativeContributor,
+        n.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(restored_local.role(), Role::NativeContributor);
+    assert_eq!(restored_local.identity(), n.verifying_key().to_bytes());
+    assert_eq!(restored_local.digest(), t.digest().unwrap());
+    assert_eq!(restored_local.encode_private(), local_bytes);
+    let bytes = agreement.canonical().unwrap();
+    let restored_agreement = SignedTerms::from_canonical(&bytes).unwrap();
+    assert_eq!(restored_agreement, agreement);
+    assert_eq!(restored_agreement.canonical().unwrap(), bytes);
+    let restored =
+        ApprovedNativeIntent::restore(&restored_agreement, &restored_local, &t.context, &intent)
+            .unwrap();
+    assert!(restored.intent() == &intent);
+    assert_eq!(
+        restored.check_new_funding(&intent, t.timing.native_refund),
+        Err(Error::Deadline)
+    );
+    assert!(
+        ApprovedNativeIntent::approve(
+            &restored_agreement,
+            &restored_local,
+            &t.context,
+            &intent,
+            t.timing.quote_expiry,
+        )
+        .is_err()
+    );
+    assert!(
+        ExpectedTerms::decode_private(
+            &local_bytes,
+            Role::ExternalContributor,
+            n.verifying_key().to_bytes(),
+        )
+        .is_err()
+    );
+    assert!(
+        ExpectedTerms::decode_private(
+            &local_bytes,
+            Role::NativeContributor,
+            e.verifying_key().to_bytes(),
+        )
+        .is_err()
+    );
+    for end in 0..local_bytes.len() {
+        assert!(
+            ExpectedTerms::decode_private(
+                &local_bytes[..end],
+                Role::NativeContributor,
+                n.verifying_key().to_bytes(),
+            )
+            .is_err()
+        );
+    }
+    let mut bad = local_bytes.clone();
+    bad.push(0);
+    assert!(
+        ExpectedTerms::decode_private(&bad, Role::NativeContributor, n.verifying_key().to_bytes())
+            .is_err()
+    );
+    let mut bad = local_bytes.clone();
+    bad[0] ^= 1;
+    assert!(
+        ExpectedTerms::decode_private(&bad, Role::NativeContributor, n.verifying_key().to_bytes())
+            .is_err()
+    );
+    let mut different = local_bytes;
+    *different.last_mut().unwrap() ^= 1;
+    let different = ExpectedTerms::decode_private(
+        &different,
+        Role::NativeContributor,
+        n.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    assert!(ApprovedNativeIntent::restore(&agreement, &different, &t.context, &intent).is_err());
+    let mut bad = agreement.clone();
+    bad.acceptance[0] ^= 1;
+    assert!(ApprovedNativeIntent::restore(&bad, &restored_local, &t.context, &intent).is_err());
+    let mut bad = agreement.clone();
+    bad.offer.signature[0] ^= 1;
+    assert!(ApprovedNativeIntent::restore(&bad, &restored_local, &t.context, &intent).is_err());
+    let mut foreign = t.context.clone();
+    foreign.configuration[0] ^= 1;
+    assert!(ApprovedNativeIntent::restore(&agreement, &restored_local, &foreign, &intent).is_err());
+    let mut bad = intent.clone();
+    bad.principal -= 1;
+    assert!(ApprovedNativeIntent::restore(&agreement, &restored_local, &t.context, &bad).is_err());
+    let mut other_terms = t.clone();
+    other_terms.beneficiaries.native_claim = owner(99);
+    let other = signed(other_terms, &n, &e);
+    assert!(ApprovedNativeIntent::restore(&other, &restored_local, &t.context, &intent).is_err());
+    for end in [0, 1, 24, bytes.len() - 1] {
+        assert!(SignedTerms::from_canonical(&bytes[..end]).is_err());
+    }
+    let mut bad = bytes.clone();
+    bad.push(0);
+    assert!(SignedTerms::from_canonical(&bad).is_err());
+    let mut bad = bytes;
+    bad[0] ^= 1;
+    assert!(SignedTerms::from_canonical(&bad).is_err());
+    // A valid JSON agreement with whitespace is not a canonical private frame.
+    let domain = b"CEC-NAM-SWAP-AGREEMENT-v1\0";
+    let mut noncanonical = domain.to_vec();
+    let payload = serde_json::to_vec_pretty(&agreement).unwrap();
+    noncanonical.extend((payload.len() as u32).to_be_bytes());
+    noncanonical.extend(payload);
+    assert!(SignedTerms::from_canonical(&noncanonical).is_err());
+    assert_eq!(
+        SignedTerms::from_canonical(&vec![0; MAX_ENVELOPE + 1]),
+        Err(Error::Limit)
+    );
+}

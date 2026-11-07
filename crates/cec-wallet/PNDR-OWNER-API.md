@@ -1,10 +1,10 @@
 # PNDR owner API
 
 The default-off `pndr-send-candidate` feature exposes a headless contact-payment
-API on the existing authenticated owner-local Unix IPC. The single durable
-wallet owner retains payment intent, locks, counters, requests and replay
-associations. This document describes implemented interfaces; it does not record
-qualification results or network activation.
+and native-swap API on the existing authenticated owner-local Unix IPC. The
+single durable wallet owner retains intent, ordinary and protected reservations,
+requests, exact outboxes and replay associations. This document describes
+implemented interfaces; it does not record qualification results or network activation.
 
 ## Open an enrolled owner
 
@@ -110,7 +110,8 @@ requires authenticated readback; an alias cannot replace a missing member.
 
 `services.archive_codec` is required and selects `s28_local_v1` for the NAM S28
 replacement profile, or `dpos_i5_local_v1` for separately authorized I5 profiles,
-including S12's healthy-pair NAM binding. The codec name alone grants no DPoS
+including S12's healthy-pair NAM binding and S04's separately authenticated
+healthy-original-pair swap binding. The codec name alone grants no DPoS
 command or replacement authority. The authenticated
 pair, capacity, profile and selected workers must agree. J3–J6 and the old
 Legacy/S18 monetary archive readers are unsupported.
@@ -355,6 +356,97 @@ preflight still runs before proof/release and can defer admission. A cached quot
 or request signature never replaces the native proof, durable signing intent,
 two-copy recovery protection or release gate.
 
+## Native swap owner operations
+
+S04 adds [`swap_owner::Command`](src/swap_owner.rs) through
+`TypedRuntimeCommand::Swap { operation }` to this same owner actor. The exact
+[`S04 local selection`](../../docs/swaps/nam-swap-contract.md#selected-s04-local-scope-and-evidence-boundary)
+requires four fixed validators at 12,000ms, loopback APIs, original pinned
+workers/services and only `CEC-SWAPS/S04/r1` or optional `p1` in the retained
+swaps worktree. This interface is implemented; its native/recovery acceptance
+journeys are pending execution. It grants no external-chain or public authority.
+
+The original S04 binding requires eight pinned worker roles: provider, archive,
+envelope, seal, contact, verifier, current_discovery and escrow. The dedicated
+escrow signer/opener ABI is `pndr-s04-escrow-stdio-v1`; runtime `escrow_worker`
+must match that original pin. It is separate from `RequestRuntime`/mailbox input;
+the S04 adapter sets `requests: null`. Signing uses the existing protected owner
+bootstrap/current writer rather than a newly supplied raw authority file. The
+[S04 observer lock](../../artifacts/abci-observer-swaps-s04-lock.json) independently
+pins the fixed-four helper; standard/S06 observer identities remain separate.
+
+| Operation | Required private inputs and result |
+| --- | --- |
+| `Approve` | Canonical bilateral `agreement_b64`, independently retained `expected_b64`, own `role` and `identity_hex`; current timing and selected native context are checked before retaining `approval_id_hex`. A packet cannot create its own independent approval. |
+| `Fund` | Stable 16-byte hex `command_id`, retained `approval_id_hex`, independently verified `claimant_root_hex` and exact CEC `fee`. New funding rechecks current negotiation/exposure policy. |
+| `ImportEscrow` | Retained claimant `approval_id_hex`, independently verified `funder_root_hex`, actual `funding_tx_hex` and `frame_b64`. An empty frame selector discovers the original protected frame; a supplied frame must occur in that authenticated catalog. The checked participant package is joined to actual native funding before retaining a trade. |
+| `Claim` | Stable `command_id`, retained `trade_id_hex`, exact `fee`, original `preimage_hex`, and explicit `native_only_test: true`. This selects only the knowingly authorized local native claim. |
+| `Refund` | Stable `command_id`, retained `trade_id_hex` and exact `fee`; authenticated prior committed native maturity and retained conflicts still govern eligibility. |
+| `Continue` | Only the original `command_id`; the owner authenticates original outcome and preserves exact proof, candidate, frames, fee, reservations and exposure history. It cannot regenerate a missing proof or blindly resubmit an uncertain outbox. |
+| `Status` | Optional `trade_id_hex`; read-only owner observation, with no release or new spending authority. |
+
+Use owner-private files/client state for agreement, expectations, handoff and
+preimage inputs. Do not put them in command-line arguments, environment dumps,
+logs or support artifacts. The following Rust fragments assume those values and
+one stable command ID have already been obtained and retained privately:
+
+```rust
+use cec_wallet::swap_owner::Command;
+
+let approval = client.retain_swap(Command::Approve {
+    agreement_b64, expected_b64, role, identity_hex,
+})?;
+let approval_reply = client.deliver_once(&approval)?;
+// Read approval_id_hex only from the actual checked reply.
+let funding = client.retain_swap(Command::Fund {
+    command_id, approval_id_hex, claimant_root_hex, fee,
+})?;
+let observed = client.deliver_or_query_swap(&funding)?;
+// On reopen, load the original retained request; ordinary repetition only queries.
+let same = client.load(funding.local_request_id())?;
+let current = client.query_original(&same)?;
+// Explicit operator continuation after an attempted original financial command:
+let continued = client.continue_original_swap(&same)?;
+```
+
+`retain_swap` accepts all typed operations. Fund/Claim/Refund retain immutable
+request bytes under their stable command ID; changed trade/fee/preimage/branch
+with that ID refuses. `deliver_or_query_swap` supports only those financial
+approvals and performs at most one local delivery attempt. Subsequent calls and
+`query_original` use read-only `CommandStatus` for the original financial ID,
+including a retained Continue. Approve/ImportEscrow/Status use `deliver_once`;
+a missing reply does not automatically repeat them. Keep their original private
+request/receipt for diagnosis. `continue_original_swap` requires the exact
+original attempted Fund/Claim/Refund and matching retained receipt, then sends
+only Continue for that ID. It does not replace the original request or receipt.
+
+Typed approval, trade/opening, N reservation, participant handoff and monotonic
+exposure records live in the existing encrypted wallet/archive. Cross-record
+audit requires the original Swap `WorkflowOperation` with its exact retained
+quote, selected policies and send request. Existing send requests retain exact
+plans; the ordinary workflow, proof worker, outbox and
+protection graph retain their original roles. Funding selects one sufficient
+principal note plus at most two separate CEC fee notes, even with CEC principal;
+unavailable shape refuses rather than silently consolidating. Resolution may
+reserve N with no ordinary inputs when its exact fee is zero. C never becomes
+an ordinary note or balance. Claim exposure commits before secret-bearing
+worker dispatch and remains set across failure or uncertainty. Fresh funding
+rechecks current timing at actual protected release and every HTTP write; proof
+completion alone supplies no later funding authority. Protective claim/refund
+do not inherit the new-funding expiry gate.
+
+Every output uses nonzero native order: funding C is index 0; with no principal
+change, fee change is index 1. Claim/refund payout is ordinary index 0. The typed
+participant frame is distinct from `Payload`; normal import handles only ordinary
+payout/change openings with complete independently bound native verification,
+exact output/position/tree/owner/nullifier joins and current selection. Complete
+two-copy protection still covers C, participant data, ordinary outputs and owner
+recovery dependencies before release. The original opening/rho is reused on
+reopen. See the [native swap contract](../../docs/swaps/nam-swap-contract.md)
+and [original-kit recovery](PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
+VIEW's ordinary-Transfer disclosure remains separate; swap disclosure is a
+future integration seam, not an authorization granted by this owner API.
+
 ## Shared fee offers and conditional additions
 
 `Estimate { legs, max_age_seconds }` provides ordinary Transfer advice: the current immutable policy ID,
@@ -487,20 +579,24 @@ Discovery works without notifications. An optional notifier can use
 `Wallet activity available`; keep amounts, contacts, memos, request/transaction
 IDs, handles and derived identifiers out of notification/default telemetry.
 
-Current creation and intake use one 2048-byte padded final envelope per real
-output. The final plaintext is `cec_nam::private::Payload`: exact completed
+Ordinary creation and intake use one 2048-byte padded final envelope per ordinary
+output. Its plaintext is `cec_nam::private::Payload`: exact completed
 transaction ID, ordered output index, owned opening and recipient/delivery-key/
 recovery-key/generation/purpose associations. No paired action/nullifier-derived
 rho, separate reference, predecessor frame or fallback reader remains. The
 purpose-separated X-Wing keys and signed receiving arrangement bind a canonical
 32-byte NAM owner. Padding does not hide provider access, equality or timing;
 the accepted [D09 observer model](https://github.com/echo28303/cec-support/blob/e2eb4240cfac9eab8f03cfcf505fc2a1fadca927/programs/CEC-PNDR/decisions/D09-S24-METADATA.md)
-uses no PIR.
+uses no PIR. S04's protected C instead uses the distinct typed `PNDRS04E`
+participant frame and `ParticipantPackage`; it is never decoded as a note memo.
 
 The current public NAM payment contains context/kind, offered CEC fee, root,
 ordered commitments/nullifiers and the joined proof. It contains no private
 asset/amount/owner/opening or recipient/change envelope. Certificates and native
 checkpoints establish their own public authentication/finality boundaries.
+A Swap statement additionally exposes its native predicate fields, C/N and branch;
+a claim intentionally makes the exact preimage public. Its asset, principal,
+beneficiaries and original opening remain private participant/owner data.
 Owner-local activity carries asset and exact amount; outgoing activity includes
 the known offered fee, while incoming activity leaves that sender fee unknown.
 Generic notifications stay constant.

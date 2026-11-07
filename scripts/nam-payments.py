@@ -36,6 +36,9 @@ FEE_PREFLIGHT_ROOT = MAIN / '.local/CEC-NAM/S10/preflight-03'
 S12_ROOT = MAIN / '.local/CEC-NAM/S12/run-01'
 S12_PREFLIGHT_ROOT = MAIN / '.local/CEC-NAM/S12/preflight-04'
 S12_ROOTS = (S12_ROOT, S12_PREFLIGHT_ROOT)
+SWAPS_S04_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1')
+SWAPS_S04_PREFLIGHT_ROOT = SWAPS_S04_ROOT.parent / 'p1'
+SWAPS_S04_ROOTS = (SWAPS_S04_ROOT, SWAPS_S04_PREFLIGHT_ROOT)
 FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT, *S12_ROOTS)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
@@ -349,10 +352,10 @@ class Capture:
         s06 = 'CEC_DPOS_S06_ROOT' in launch_env
         if s06:
             need(launch_env['CEC_DPOS_S06_ROOT'] == str(ROOT), 'NATIVE_READY_ROOT_MISMATCH')
-        parent_seconds = 7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS) else 1800
+        parent_seconds = 7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS) else 1800
         if native_ready and native_ready_deadline_ns is None and ROOT != RECOVERY_ROOT:
             native_ready_deadline_ns = self.retained_native_ready_parent(label)
-        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS) and hasattr(self, 'deadline_ns'):
+        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS) and hasattr(self, 'deadline_ns'):
             remaining = (self.deadline_ns-time.monotonic_ns())/1_000_000_000
             need(remaining > 0, 'ORIGINAL_RECOVERY_CONTROLLER_PARENT_EXPIRED')
             timeout = min(timeout, remaining)
@@ -380,7 +383,7 @@ class Capture:
             launch_env['CEC_NAM_NATIVE_READY_FD'] = str(child.fileno())
             launch_env['CEC_NAM_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
             launch_env['CEC_NAM_NATIVE_READY_CONTROLLER_PID'] = str(os.getpid())
-            s09_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in S12_ROOTS) and str(argv[0]) == '/usr/bin/bwrap'
+            s09_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in (*S12_ROOTS, *SWAPS_S04_ROOTS)) and str(argv[0]) == '/usr/bin/bwrap'
             if s09_bwrap:
                 launch_env['CEC_NAM_NATIVE_READY_LAUNCHER'] = 'bwrap'
         try:

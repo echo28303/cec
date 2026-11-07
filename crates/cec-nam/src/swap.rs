@@ -22,12 +22,17 @@ use halo2_proofs::{
 use pasta_curves::{Fp, vesta};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use std::{io::Cursor, sync::Arc};
+use zeroize::Zeroizing;
 
 pub(crate) const INTENT_TAG: u64 = 0x4e414d20;
 pub(crate) const ESCROW_TAG: u64 = 0x4e414d21;
 pub(crate) const CONSUME_TAG: u64 = 0x4e414d22;
 pub const K: u32 = 15;
 pub const MAX_STATEMENT: usize = 1024;
+/// Exact private intent1 encoding length; the existing digest grammar is unchanged.
+pub const NATIVE_INTENT_LEN: usize = 440;
+const OPENING_DOMAIN: &[u8] = b"NAM-swap-opening1";
+pub const ESCROW_OPENING_LEN: usize = 17 + NATIVE_INTENT_LEN + 32;
 /// Shared with the canonical native protobuf Timestamp domain.
 pub const MAX_REFUND_SECONDS: u64 = 253_402_300_799;
 pub const LAYOUT: &[u8] = b"NAM/native-swap-v2:depth32:in3:out7:u64:asset128x2;monetary23,I,C,N,fixed_branch,context128x2,native128x2,refund64,condition128x2;body-intent;slot-nf-sorted-union;nonzero-output-order;private-u64-cap-difference;late-claims;Poseidon22/3/2;SHA256-public-preimage32;Blake2b-Challenge255";
@@ -97,6 +102,51 @@ impl NativeIntent {
         b.extend(self.native_bindings);
         b.extend(self.external_bindings);
         Ok(b)
+    }
+    /// Structural private decoder only. Callers must independently bind the
+    /// result to authenticated approval and the selected native environment.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != NATIVE_INTENT_LEN {
+            return Err(Reject::Encoding);
+        }
+        let mut r = Reader::new(bytes);
+        if r.array::<16>()? != *b"NAM-swap-intent1" {
+            return Err(Reject::Encoding);
+        }
+        let intent = Self {
+            context: Context {
+                bootstrap: r.array()?,
+                genesis: r.array()?,
+                proof: r.array()?,
+                policy: r.array()?,
+            },
+            terms: r.array()?,
+            nonce: r.array()?,
+            asset: r.array()?,
+            principal: r.u64()?,
+            claim_owner: FieldBytes::new(r.array()?)?,
+            refund_owner: FieldBytes::new(r.array()?)?,
+            condition: r.array()?,
+            refund_after: r.u64()?,
+            funding_fee_cap: r.u64()?,
+            claim_fee_cap: r.u64()?,
+            refund_fee_cap: r.u64()?,
+            native_bindings: r.array()?,
+            external_bindings: r.array()?,
+        };
+        r.end()?;
+        if intent.encode()? != bytes {
+            return Err(Reject::Encoding);
+        }
+        Ok(intent)
+    }
+    /// Decode only within the independently selected current native context.
+    pub fn decode_checked(bytes: &[u8], context: &Context, native_bindings: Id) -> Result<Self> {
+        let intent = Self::decode(bytes)?;
+        if &intent.context != context || intent.native_bindings != native_bindings {
+            return Err(Reject::Context);
+        }
+        Ok(intent)
     }
     pub fn digest(&self) -> Result<Id> {
         Ok(digest(b"NAM/swap-intent", &[&self.encode()?]))
@@ -181,6 +231,47 @@ impl EscrowOpening {
             intent,
             rho: FieldBytes::from_field(Fp::random(&mut UnwrapErr(SysRng))),
         })
+    }
+    /// Private material for the encrypted owner/archive or checked participant
+    /// handoff only. The exact original rho is retained, never regenerated.
+    pub fn encode_private(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(ESCROW_OPENING_LEN));
+        bytes.extend(OPENING_DOMAIN);
+        bytes.extend(self.intent.encode()?);
+        bytes.extend(self.rho.bytes());
+        Ok(bytes)
+    }
+    /// The expected intent and C/N must come from the authenticated retained
+    /// trade/command association, not from this opening packet. Full intent
+    /// equality includes terms, beneficiaries, native context and all fee caps.
+    pub fn decode_private(
+        bytes: &[u8],
+        expected_intent: &NativeIntent,
+        expected_commitment: FieldBytes,
+        expected_consumption: FieldBytes,
+    ) -> Result<Self> {
+        if bytes.len() != ESCROW_OPENING_LEN || !bytes.starts_with(OPENING_DOMAIN) {
+            return Err(Reject::Encoding);
+        }
+        let split = OPENING_DOMAIN.len() + NATIVE_INTENT_LEN;
+        let intent = NativeIntent::decode_checked(
+            &bytes[OPENING_DOMAIN.len()..split],
+            &expected_intent.context,
+            expected_intent.native_bindings,
+        )?;
+        if &intent != expected_intent || intent.digest()? != expected_intent.digest()? {
+            return Err(Reject::Authorization);
+        }
+        let opening = Self {
+            intent,
+            rho: FieldBytes::new(bytes[split..].try_into().map_err(|_| Reject::Encoding)?)?,
+        };
+        if opening.commitment()? != expected_commitment
+            || opening.consumption()? != expected_consumption
+        {
+            return Err(Reject::Authorization);
+        }
+        Ok(opening)
     }
     pub fn intent(&self) -> &NativeIntent {
         &self.intent

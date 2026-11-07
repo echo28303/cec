@@ -1,6 +1,6 @@
 # PNDR owner setup and original-kit restore API
 
-This describes the current **Linux headless, owner-private software** API in [`pndr_owner_setup`](src/pndr_owner_setup.rs), [`pndr_recovery_kit`](src/pndr_recovery_kit.rs) and [`pndr_owner_restore`](src/pndr_owner_restore.rs). It is an implementation guide, not S26 gate evidence or public network admission. The existing [owner runtime](PNDR-OWNER-API.md) remains the sole ordinary wallet actor after setup or restore.
+This describes the current **Linux headless, owner-private software** API in [`pndr_owner_setup`](src/pndr_owner_setup.rs), [`pndr_recovery_kit`](src/pndr_recovery_kit.rs) and [`pndr_owner_restore`](src/pndr_owner_restore.rs). It is an implementation guide, not S26 gate evidence or public network admission. The existing [owner runtime](PNDR-OWNER-API.md) remains the sole wallet actor for ordinary payments and selected native swaps after setup or restore.
 
 The current ordinary payment setup uses direct authenticated NAM genesis and
 32-byte NAM owner commitments in signed receiving bundles. Bundle grammar 2
@@ -32,6 +32,76 @@ import and actual note eligibility checks.
 passed earlier-kit restore, guarded same-destination continuation, ordinary
 reopen and recovered-note spending with that healthy pair. S09's one-copy-loss
 result remains historical mechanism evidence at its original formats.
+
+## S04 original-kit swap recovery
+
+The implemented S04 route selects `SwapsS04HistorySourceV1`, schema
+`cec-pndr-original-swaps-s04-history-source-v1`, history profile
+`swaps-s04-local-v1`, descriptor `cec-network-swaps-s04-local-v1` and permit
+`cec-swaps-s04-local-network-authorization-v1`. It reuses the original healthy
+provider pair with `DposI5LocalV1` capacity and the maintained audited encrypted
+archive/FENCE/reopen path. This profile grants neither DPoS operations nor S28
+provider replacement. The [exact S04 binding](../cec-core/src/pndr_swaps_s04_binding.rs)
+pins the two roots `CEC-SWAPS/S04/r1` and optional `p1` under the retained swaps
+worktree, Alice `w/p`/endpoint `p`, Bob `w/q`/endpoint `q`, Carol `w/r`/endpoint
+`r`, native state `native` and only that root's `restored/bob` destination.
+Four fixed native validators run at 12,000ms over loopback. Full root strings,
+original worker/owner pins, signed service capacity and native context must
+agree; a path match, alternate profile or copied kit alone cannot select it.
+The original map requires all eight worker pins: provider, archive, envelope,
+seal, contact, verifier, current_discovery and escrow. The dedicated escrow
+signer/opener uses ABI `pndr-s04-escrow-stdio-v1`; runtime `escrow_worker` must
+match it independently of `RequestRuntime`/mailbox configuration (`requests:
+null` in the S04 adapter). Its signing authority is recovered through the
+existing protected owner bootstrap/current writer, without a new raw authority
+file. The [dedicated observer lock](../../artifacts/abci-observer-swaps-s04-lock.json)
+pins the S04 fixed-four helper; standard and S06 locks remain distinct.
+
+Save and independently check Bob's original kit/card **before any swap**.
+Later retained approvals, escrow openings and exact command history are protected
+in the same original encrypted wallet archive; they do not require another kit
+or a parallel swap wallet. The archive retains original canonical bilateral
+agreement and independent expectations/role/identity/native context, exact intent
+and rho, C/N, branch/output/fee plan, typed N reservation, private handoff,
+ordinary locks, proof dispatch, exact candidate/frames, preimage and monotonic
+exposure where held. Publication/export and restored-runtime closure audits join
+these dependencies, including the original Swap `WorkflowOperation` and exact
+retained quotes/selected policies, and refuse missing, foreign, orphan or
+contradictory records. Runtime context comes from authenticated native initialization/history, not an
+archive's own claimed context. Reopening never regenerates rho or reconstructs
+private signing history from public replay.
+
+The selected loss case makes Bob's original device inaccessible after protected
+funding. Restore accepts the pre-swap kit/card and generic originally pinned
+artifacts with the original funded services and authenticated history. It accepts
+no counterparty/matcher recovery answer, latest trade list, working lost wallet
+or expected private financial result. The same destination must finish genuine
+history reconciliation, successor-writer FENCE, required incoming delivery import,
+complete financial audit and disk reopen before ordinary runtime use. An incomplete
+restore remains guarded with retained uncertainty and any genuine takeover intact.
+The current software kit remains spending-equivalent under its declared service
+and history dependencies; keys without retained data cannot recreate a funded
+escrow opening or missing private signing history.
+
+Checked restoration verifies the original agreement/signatures and independent
+approval without inventing a past clock. New funding still obeys current timing;
+already funded protective resolution may use the original authenticated approval
+after quote expiry. Actual protected funding release and each HTTP write
+recheck current new-funding cutoffs; an earlier proof completion does not extend
+them. Protective claim/refund do not acquire a funding-expiry rule. A mature
+refund additionally requires the original C/N and
+authenticated **prior committed native time**. Maturity, FENCE, timeout or device
+loss cannot erase a prior claim/exposure obligation or release uncertain locks.
+Resolution N is a protected reservation in the same store, including a zero-fee
+resolution with no ordinary inputs; C is never an ordinary spendable note. A
+refund payout becomes ordinary only through actual native association/import,
+then the normal owner may spend that exact original payout.
+
+These are implemented recovery contracts. S04's original-kit mature-refund and
+onward-spend acceptance journey is pending execution. Claimant device-loss,
+provider replacement, external-chain execution and viewing-key swap disclosure
+remain outside the selected journey. See the [swap contract](../../docs/swaps/nam-swap-contract.md)
+and [owner commands](PNDR-OWNER-API.md#native-swap-owner-operations).
 
 ## Before the user flow
 

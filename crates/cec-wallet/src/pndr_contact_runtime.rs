@@ -31,7 +31,7 @@ fn id<const N: usize>(value: &str) -> Result<[u8; N]> {
         .try_into()
         .map_err(|_| WalletError::Request)
 }
-fn digest_quote(quote: &Quote) -> Result<String> {
+pub(crate) fn digest_quote(quote: &Quote) -> Result<String> {
     let mut canonical = quote.clone();
     canonical.quote_id.clear();
     let mut hash = Sha256::new();
@@ -276,7 +276,7 @@ impl ContactRuntime {
     ) -> Result<(Quote, Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
         self.delivery_with_policies(wallet, view, legs, fee, memo, request_id, now, false)
     }
-    fn delivery_with_policies(
+    pub(crate) fn delivery_with_policies(
         &self,
         wallet: &mut WalletV2,
         view: &VerifiedIncremental,
@@ -374,7 +374,7 @@ impl ContactRuntime {
         }
         self.revalidate_current_policy(wallet, view, quote, now)
     }
-    fn revalidate_current_policy(
+    pub(crate) fn revalidate_current_policy(
         &self,
         wallet: &mut WalletV2,
         view: &VerifiedIncremental,

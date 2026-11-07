@@ -81,6 +81,7 @@ pub struct ApplicationGenesis {
 enum ObserverProfile {
     Original,
     S06,
+    SwapsS04,
 }
 
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
@@ -322,6 +323,55 @@ impl ApplicationGenesis {
             cancel,
             deadline,
             5,
+        )
+    }
+    /// A separate, descriptor-bound local permit selects S04 swaps native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_swaps_s04_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_swaps_s04_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_swaps_s04_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            15,
         )
     }
     /// A separate, descriptor-bound local permit selects S06 native financial admission. An
@@ -738,7 +788,9 @@ impl ApplicationGenesis {
             trusted,
             cancel.clone(),
             deadline,
-            if profile == 14 {
+            if profile == 15 {
+                ObserverProfile::SwapsS04
+            } else if profile == 14 {
                 ObserverProfile::S06
             } else {
                 ObserverProfile::Original
@@ -749,6 +801,9 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         match profile {
+            15 => genesis
+                .ledger
+                .authorize_swaps_s04_local(authorization, expected_engine_sha256)?,
             14 => genesis
                 .ledger
                 .authorize_dpos_s06_local(authorization, expected_engine_sha256)?,
@@ -780,7 +835,9 @@ impl ApplicationGenesis {
         }
         // NativeExecutable has already pinned the actual open observer against
         // this immutable build lock; bind that same identity to the selected exact permit.
-        let observer_lock: serde_json::Value = serde_json::from_slice(if profile == 14 {
+        let observer_lock: serde_json::Value = serde_json::from_slice(if profile == 15 {
+            include_bytes!("../../../artifacts/abci-observer-swaps-s04-lock.json").as_slice()
+        } else if profile == 14 {
             include_bytes!("../../../artifacts/abci-observer-s06-subset-lock.json").as_slice()
         } else {
             include_bytes!("../../../artifacts/abci-observer-lock.json").as_slice()
@@ -905,6 +962,9 @@ impl ApplicationGenesis {
             ObserverProfile::S06 => {
                 NativeExecutable::pin_s06_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::SwapsS04 => {
+                NativeExecutable::pin_swaps_s04_controlled(helper, cancel.clone(), deadline)?
+            }
         });
         let mut process = NativeProcess::spawn_pinned(
             &native_executable,
@@ -942,6 +1002,9 @@ impl ApplicationGenesis {
             trusted,
         )?;
         check_control(&cancel, deadline)?;
+        if matches!(observer, ObserverProfile::SwapsS04) != ledger.descriptor().swaps_s04_local() {
+            return Err(BootstrapError::Contract);
+        }
         if ledger.context().config != expected_config_hash
             || app_state.config_hash != expected_config_hash
             || expected.chain_id != ledger.chain_id()

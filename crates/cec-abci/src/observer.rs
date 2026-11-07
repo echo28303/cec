@@ -631,6 +631,7 @@ fn full_width_powers(
 fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
     let profile = staking.config().local_profile;
     profile == cec_ledger::native_context::swap_core_profile()
+        || profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
         || profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
         || profile == cec_core::pndr_s28_capacity::NamS10Local::identity()

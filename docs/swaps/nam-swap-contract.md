@@ -1,17 +1,16 @@
 # Current-NAM swap contract and native enforcement handoff
 
-S01 implements off-chain signed terms and independent trade approval. S03
-connects the protected native escrow proof to common CEC monetary verification,
-financial certificates, fees and guarded application in one isolated local lane.
-User-facing crosschain execution, public admission, wallet delivery/recovery and
-new viewing origins remain unavailable.
+S01 supplies bilateral signed terms and independent trade approval. S03 connects
+protected native escrow proofs to common monetary verification, certificates,
+fees and guarded application. S04 extends the existing wallet owner, encrypted
+store, exact outbox, private delivery and original-kit recovery with typed swap
+state. These are implemented interfaces; S04's native claim, interruption and
+original-kit refund journeys are pending execution, not recorded PASS here.
 
-The cumulative `codex/swaps-s01` lane continues S02
-`08be7f3be6bc41b1cec69c71b98482ce1e260500` and integrates reviewed DPoS
-`2a4ec8794e0174b871fe9acb0cb09a684cf6ab15` with a normal history-preserving
-merge. The joined relation retains the 23-field ordinary/staking prefix. VIEW
-is not imported. Source-bound S03 admission does not promote main or authorize
-a network, external-chain action or real funds.
+The cumulative `codex/swaps-s01` lane retains the common ordinary/staking proof
+prefix and reviewed DPoS safeguards. VIEW remains separate; its ordinary-Transfer
+disclosure does not establish swap disclosure. External-chain execution, public
+admission, main promotion, release, deployment and real funds remain unselected.
 
 The [NAM contract](../nam-contract.md) identifies removed pre-NAM formats.
 Historical external component APIs retain their existing callers, but S01 terms
@@ -139,10 +138,13 @@ The approval wrapper has private immutable state. `check_new_funding` compares
 the actual selected intent and rechecks current negotiation time for new
 exposure. Protective resolution uses its retained `intent()` after quote expiry,
 without calling `verify_expected` with a fabricated earlier time. Native settlement separately requires admitted backing, unspentness,
-refund eligibility and retained signing authority. No unchecked restoration
-constructor, old Agreement converter or wallet persistence path is added.
-Restoration must retain and authenticate the original agreement and independent
-approval. Negotiation keys and viewing keys provide no NAM note authority.
+refund eligibility and retained signing authority. `ApprovedNativeIntent::restore`
+checks the original canonical agreement, both signatures, retained independent
+expectations/role/identity, exact native context and reconstructed intent. The
+existing encrypted owner archive authenticates that retained local approval;
+an incoming or restored agreement cannot appoint its own expectations. Restore
+uses no fabricated historical clock. There is no unchecked constructor or old
+Agreement conversion. Negotiation keys and viewing keys provide no NAM note authority.
 
 ## Current native proof and wire contract
 
@@ -157,8 +159,14 @@ Validators receive no private trade, approval, amount, asset, beneficiary,
 opening, spending secret or viewing key. Agreement authenticity and approved
 price remain off-chain requirements, distinct from native spending authority.
 
-Private `NativeIntent::encode` remains the fixed 440-byte `NAM-swap-intent1`
-grammar. Its circuit fields, in order, are:
+Private `NativeIntent::{encode,decode,decode_checked}` use the fixed 440-byte
+`NAM-swap-intent1` grammar. `EscrowOpening::{encode_private,decode_private}` use
+`NAM-swap-opening1`, the complete canonical intent and original canonical rho
+(489 bytes). Checked decoding requires independently retained expected intent,
+C and N and recomputes their equality; wrong versions/lengths, trailing bytes,
+noncanonical fields or foreign context refuse. Reopen retains rho rather than
+creating a different escrow. These private bytes belong only in encrypted owner
+state or the checked participant handoff. Its circuit fields, in order, are:
 
 ```text
 Context::identity lo128, hi128; terms lo128, hi128; nonce lo128, hi128;
@@ -207,8 +215,10 @@ reordered or cross-kind effects refuse.
 
 ## Backing, clock and retained authority
 
-Only the current descriptor `cec-network-swaps-s03-core-v1` selects local swap
-settlement. It reuses the common tree, root history, nullifier/spend set,
+The native-only S03 descriptor `cec-network-swaps-s03-core-v1` and the distinct
+S04 owner fixture descriptor `cec-network-swaps-s04-local-v1` select their bounded
+local swap paths. S04 additionally requires its exact signed local permit and
+original owner/worker binding. Both reuse the common tree, root history, nullifier/spend set,
 registry, evaluator, certificates and guarded Stage/Activate writer. Genesis,
 supply and ordinary proofs cannot appoint protected-domain backing. No escrow
 database or parallel exclusion namespace exists. Proof validity alone does not
@@ -249,7 +259,7 @@ history and runs the same evaluator. Only those boundaries justify authenticated
 native-clock claims; synthetic store inputs establish component behavior only.
 A signed successor is required to authenticate the final application cut.
 
-## Fees and S04 handoff
+## Fees and owner integration
 
 Principal remains whole for CEC and every native asset. Independent owned CEC
 inputs/change fund each branch, within its proved private fee cap. For an
@@ -267,25 +277,105 @@ no partial principal/fee effect, and retry/reopen cannot collect twice. Resource
 count actual canonical bytes, one raw proof, state accesses, real nullifiers and
 nonzero output appends; reserved completion capacity remains intact.
 
-S04 can submit approved funding/resolution through `Prover::{fund,resolve}`,
-retain exact `Candidate::encode()` bytes/identity, and query the existing
-`Ledger::{applied,committed_payments,spends}` / guarded outcome interfaces.
-`CommittedPayment::{height,index,first_position,payment}` locates each nonzero
-output in native order. These are local native receipts, not wallet credit.
-The protected opening is currently an opaque in-memory producer object; S04
-must add its checked private persistence through existing owner machinery.
-Existing owner/PNDR machinery must retain the original signed agreement and
-independent approval, private escrow intent/rho, preimage/exposure history,
-principal/fee witnesses and output openings/locators, plus signing promises and
-uncertain-command history. No parallel owner journal is selected.
+The existing owner actor exposes [`swap_owner::Command`](../../crates/cec-wallet/src/swap_owner.rs)
+through owner-local IPC: Approve, Fund, ImportEscrow, Claim, Refund, Continue and
+Status. [`swap_owner_store`](../../crates/cec-wallet/src/swap_owner_store.rs) retains
+bounded versioned approval/trade, funding association, participant handoff,
+protected-N reservation and monotonic exposure records in the same encrypted
+`WalletStore` and audited recovery archive. Cross-record audit requires the
+original Swap `WorkflowOperation`, its exact retained quote/selected policies and
+matching send request. Exact branch/fee/output plans live in existing send
+requests; workflow/proof-dispatch history, ordinary locks,
+proof/candidate bytes and private frames keep their existing authorities. There
+is no second wallet or financial journal.
 
-Wallet commands, private delivery/protection, new viewing origins, original-kit
-restoration, original-note onward spend, external adapters and bounded financial
-liveness remain later slices. The current financial handover can pause signing
+Funding reserves one sufficient principal note and at most two separate owned
+CEC fee inputs, even for CEC principal. An unavailable shape refuses with no
+hidden consolidation. Resolution reserves N separately from its ordinary fee
+notes; a zero-fee resolution may have N and zero ordinary inputs. Protected C
+is never a fabricated ordinary note, balance or fee input. Reservations precede
+proof dispatch. Claim possibly-exposed state commits before a worker receives
+the preimage and remains set after failure, timeout, reopen or missing reply.
+Fresh funding's current negotiation/exposure cutoffs are rechecked at actual
+protected release and before each HTTP write; a previously completed proof does
+not renew funding authority. Protective claim/refund remain separate and do not
+inherit a funding-expiry rule. The selected claim API requires `native_only_test: true`; it supplies no external
+funding evidence or authorization for production secret revelation.
+
+The claimant handoff is a typed, domain-separated `ParticipantPackage` encrypted
+and contact-authenticated through the separately pinned S04 escrow signer/opener
+worker (`pndr-s04-escrow-stdio-v1`). Runtime `escrow_worker` is independent of
+`RequestRuntime`/mailbox configuration; the S04 adapter uses `requests: null`.
+Signing authority comes from the existing protected owner bootstrap and current
+writer, without another raw authority file. It contains the
+original intent/rho, C/N, candidate identity, native output index and exact
+participant key association. It contains no sender spend seed, input witness,
+full archive, recovery credential or unrevealed preimage. Independent retained
+approval and the approved contact authenticate its meaning. Pre-release
+protection binds candidate/index/C; only authenticated committed history supplies
+the later height/position. Claim eligibility joins both, rather than accepting
+a locator claimed by the counterparty. Every real native output and required
+key-generation/recovery dependency retains the existing exact two-copy
+publication, membership/readback, finite horizon and current-writer/ESCAPE gates.
+
+Ordinary swap payout/change payloads use their actual nonzero native output
+indexes. With no principal change, funding C is index 0 and fee change is index
+1, even though fee change occupies circuit slot 2. Claim/refund payout is ordinary
+index 0. Import, received-spendability, sender verification and uncertain recovery
+construct complete native verification from the independently selected descriptor,
+including network/config/profile and exact engine genesis. A packet cannot supply
+its own Swap binding. Exact transaction/output, `first_position + index`, tree
+commitment/membership, owner/nullifier, consumption, private generation and current
+public selection remain checked. Ordinary sender changes reconcile through the
+normal retained outbox; typed C stays outside ordinary note import.
+
+[`RuntimeClient`](../../crates/cec-wallet/src/runtime_client.rs) retains financial
+requests under the original command ID before one delivery attempt. Reopen and
+repeated taps query that original operation; they never regenerate a proof,
+change fees/frames or release locks. Explicit `continue_original_swap` validates
+the retained original attempt, then asks the owner to authenticate the original
+outcome before any permitted continuation. Status/query is read-only. See the
+[owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#native-swap-owner-operations)
+and [original-kit contract](../../crates/cec-wallet/PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
+
+## Selected S04 local scope and evidence boundary
+
+S04 selects only these exact roots beneath the retained swaps worktree:
+
+```text
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1
+```
+
+`r1` owns the monetary/recovery journey; `p1` is optional focused preflight.
+Alice is `w/p` with endpoint `p`, Bob is `w/q` with endpoint `q`, Carol is `w/r`
+with endpoint `r`; native state is `native`, and only `restored/bob` is a restore
+destination. The maintained [controller](../../scripts/swaps-s04.py) uses four
+fixed validators, loopback APIs and the current 12,000ms cadence, not a staking
+or rotation campaign. Descriptor `cec-network-swaps-s04-local-v1`, history profile
+`swaps-s04-local-v1`, permit `cec-swaps-s04-local-network-authorization-v1` and the
+original signed owner/worker/capacity bindings must agree. The original binding
+requires all eight roles: provider, archive, envelope, seal, contact, verifier,
+current_discovery and the dedicated escrow worker, each with its exact ABI/hash.
+The [S04 fixed-four observer lock](../../artifacts/abci-observer-swaps-s04-lock.json)
+pins its dedicated helper and `cec-swaps-s04-fixed-four-v1` capability; standard
+and S06 observer selections retain their own locks. A path or build alone grants
+no authority. Fresh roots must be absent and nonsymlink; retained roots
+require authenticated same-fixture continuation without replacing identities,
+artifacts, histories or original service horizons.
+
+The selected loss case saves Bob's original kit and independently checked trust
+card before any swap, protects an original escrow, then makes his original device
+inaccessible. Restore uses that kit/card, generic pinned artifacts and the
+original funded services/history. Complete private/native closure audits, a
+proper successor writer/FENCE, required delivery import and disk reopen precede
+the original mature refund and exact payout's onward spend. Decryption, provider
+ACK, an available-note count or a returned restore object alone does not establish
+that journey. Maturity/FENCE cannot override retained claim/exposure conflicts.
+
+S04 acceptance remains pending execution. Full network qualification, claimant
+device-loss recovery, provider replacement, viewing-key swap disclosure,
+external-chain execution, bounded crosschain liveness and public qualification
+are separate NOT_RUN scopes. The current financial handover can pause signing
 indefinitely; partial retained reservations can prevent a competing refund.
-User-facing crosschain execution and public admission stay disabled. A full
-engine-network campaign, recipient wallet spendability, PNDR recovery,
-crosschain liveness and public qualification are separate NOT_RUN scopes.
-Stopped before S04. Ordinary completed-slice non-force feature-branch publication
-and full remote-SHA readback remain authorized; main promotion, release,
-deployment, public transactions and real funds remain outside this contract.
+Stop before S05; no external adapter or public activation is supplied here.

@@ -51,6 +51,12 @@ impl RequestWorkerError {
             output,
         }
     }
+    pub(crate) fn input() -> Self {
+        Self::new(ErrorKind::Input)
+    }
+    pub(crate) fn bad_output(output: Zeroizing<Vec<u8>>) -> Self {
+        Self::output(output)
+    }
     pub(crate) fn kind(&self) -> ErrorKind {
         self.kind
     }
@@ -128,7 +134,7 @@ fn valid_recipient(public_key: &[u8; 1216], generation: u64) -> Result<()> {
     }
     Ok(())
 }
-fn exchange(
+pub(crate) fn exchange(
     worker: &PinnedRequestWorker,
     raw: &[u8],
     timeout: Duration,
