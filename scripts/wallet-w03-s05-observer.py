@@ -198,6 +198,14 @@ def control_rows(root):
     return rows
 
 
+def enrolled_receive_inventory(report):
+    # Catalog event counts include enrollment; storage capacity counts objects.
+    receive = [row for row in report['poll_scopes'] if row['scope'] in (0,1)]
+    need(len(receive) == 2 and all(row['outcome'] == 'Complete' for row in receive)
+         and all(sum(obj['scope'] == scope for obj in report['objects']) == 1 for scope in (0,1))
+         and not report['notes'],'S05_INITIAL_ENROLLED_RECEIVE_INVENTORY')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__); parser.add_argument('--config',type=Path,required=True)
     args = parser.parse_args(); config = validate_config(args.config); root = Path(config['root'])
@@ -212,13 +220,15 @@ def main():
     if stage == 'package-ready' and not binding_path.exists(): save(binding_path,package_binding,exclusive=True)
     else: need(load(binding_path) == package_binding,'S05_ONE_UNCHANGED_APPROVED_PACKAGE')
     if stage == 'package-ready':
+        retained = (Path(config['viewer_directory'])/'cache').exists()
+        capture_stage = stage+'-retained' if retained else stage
         manifest,_ = build_manifest(config,anchor)
         proof = sandbox.preflight(manifest)
-        save(root/'results/observer-actual-isolation.json',{**proof,'manifest_sha256':hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()})
-        call(config,'create',anchor,stage); report = call(config,'poll',anchor,stage)
-        receive = [r for r in report['poll_scopes'] if r['scope'] in (0,1)]
-        need(len(receive) == 2 and all(r['outcome'] == 'Complete' and r['floor']['count'] == 1 for r in receive),
-             'S05_INITIAL_ENROLLED_RECEIVE_INVENTORY')
+        isolation_name = 'observer-actual-isolation-reopen.json' if retained else 'observer-actual-isolation.json'
+        save(root/'results'/isolation_name,{**proof,'manifest_sha256':hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()},exclusive=True)
+        call(config,'reopen' if retained else 'create',anchor,capture_stage)
+        report = call(config,'poll',anchor,capture_stage)
+        enrolled_receive_inventory(report)
     elif stage in ('incoming1','incoming2'):
         report = call(config,'poll',anchor,stage)
         notes = incoming(report,[5] if stage == 'incoming1' else [5,7])

@@ -160,9 +160,13 @@ def retained_package_resume(args):
     root = args.root
     need(root == ROOTS[1] and args.correction is not None,'S05_EXACT_PACKAGE_RESUME')
     correction = read(args.correction)
-    need(set(correction) == {'schema','root','diagnosis','original_deadline_monotonic_ns',
-         'bindings','source_changes','cleanup_path'}
-         and correction['schema'] == 'cec-wallet-w03-s05-package-resume-v1'
+    verified_package = args.action == 'resume-verified-package'
+    keys = {'schema','root','diagnosis','original_deadline_monotonic_ns',
+            'bindings','source_changes','cleanup_path'}
+    if verified_package: keys.add('cache_bindings')
+    need(set(correction) == keys
+         and correction['schema'] == ('cec-wallet-w03-s05-verified-package-resume-v1' if verified_package
+             else 'cec-wallet-w03-s05-package-resume-v1')
          and correction['root'] == str(root) and isinstance(correction['diagnosis'],str)
          and correction['diagnosis'],'S05_PACKAGE_RESUME_CORRECTION')
     need((root.parent/'live-deadline.json').is_file(),'S05_RETAINED_ORIGINAL_DEADLINE_REQUIRED')
@@ -193,9 +197,16 @@ def retained_package_resume(args):
         'results/snapshot-s05-initial-0.json','results/snapshot-s05-initial-1.json',
         'captures/observer-package-ready/process.json','captures/observer-package-ready/wait.json',
         'captures/observer-package-ready/stdout','captures/observer-package-ready/stderr',cleanup}
+    failed_capture = 'observer-package-ready-02' if verified_package else 'observer-package-ready'
+    if verified_package:
+        fixed -= {f'captures/observer-package-ready/{name}' for name in ('process.json','wait.json','stdout','stderr')}
+        fixed |= {f'captures/{failed_capture}/{name}' for name in ('process.json','wait.json','stdout','stderr')}
+        fixed |= {'results/package-resume-started.json'}
+        fixed |= {f'results/observer-package-ready-{command}{suffix}.json'
+                  for command in ('create','poll') for suffix in ('','-manifest','-process')}
     need(set(correction['bindings']) == fixed and all(sha(root/name) == digest
          for name,digest in correction['bindings'].items()),'S05_ORIGINAL_PACKAGE_BOUNDARY_BYTES')
-    failed = read(root/'captures/observer-package-ready/wait.json')
+    failed = read(root/'captures'/failed_capture/'wait.json')
     need(failed.get('actual_exit') == 1 and failed.get('timed_out') is False
          and not read(root/cleanup)['success'],'S05_RETAINED_PREFINANCIAL_PACKAGE_FAILURE')
     for n in range(3):
@@ -222,23 +233,46 @@ def retained_package_resume(args):
     expected = dict(recorded,adapter_sha256=changes['scripts/wallet-w03-s05-observer.py']['after_sha256'])
     need(current == expected,'S05_ONLY_REVIEWED_OBSERVER_BOUNDARY_CORRECTION')
     config = observer_adapter().validate_config(Path(recorded['config_path']))
-    need(not os.path.lexists(Path(config['viewer_directory'])/'cache'),'S05_NO_UNCERTAIN_OBSERVER_CACHE')
+    cache = Path(config['viewer_directory'])/'cache'
+    if verified_package:
+        prior_resume = read(root/'results/package-resume-started.json')
+        need(prior_resume['schema'] == 'cec-wallet-w03-s05-package-resume-started-v1'
+             and prior_resume['root'] == str(root)
+             and prior_resume['original_deadline_monotonic_ns'] == end,'S05_EXACT_PREVIOUS_PACKAGE_RESUME')
+        need(set(correction['cache_bindings']) == {'observation.enc','observer.lock'}
+             and cache.is_dir() and not cache.is_symlink()
+             and all(sha(cache/name) == digest for name,digest in correction['cache_bindings'].items()),
+             'S05_RETAINED_VERIFIED_CACHE_BYTES')
+        for command in ('create','poll'):
+            process = read(root/'results'/f'observer-package-ready-{command}-process.json')
+            report = read(root/'results'/f'observer-package-ready-{command}.json')
+            need(process['returncode'] == 0 and report['schema'] == 'cec-account-observer-report-v1'
+                 and report['status'] == 'VERIFIED' and report['command'] == command
+                 and report['notes'] == [],'S05_RETAINED_SUCCESSFUL_PACKAGE_READER_DATA')
+        poll = read(root/'results/observer-package-ready-poll.json')
+        need(len(poll['poll_scopes']) == 4 and all(scope['outcome'] == 'Complete'
+             for scope in poll['poll_scopes']),'S05_RETAINED_COMPLETE_PACKAGE_POLL_DATA')
+        # These files select retained evidence only. The corrected hook must
+        # authenticate/reconstruct this encrypted cache before any payment.
+    else:
+        need(not os.path.lexists(cache),'S05_NO_UNCERTAIN_OBSERVER_CACHE')
     package = read(root/'results/observer-package-binding.json')
     need(package == dict(package_sha256=sha(root/'observer-input/account.cecav'),
         approved_sha256=sha(root/'observer-input/approved.json'),hook_config_sha256=recorded['config_sha256']),
         'S05_SAME_EXPORTED_PACKAGE_AND_OBSERVER_CONFIG')
-    selected = root/'results/package-resume-started.json'
+    selected = root/'results'/('verified-package-resume-started.json' if verified_package else 'package-resume-started.json')
     need(not selected.exists(),'S05_PACKAGE_RESUME_ALREADY_ATTEMPTED_RECONCILE_ORIGINAL')
-    exact(selected,base.encoded(dict(schema='cec-wallet-w03-s05-package-resume-started-v1',
+    exact(selected,base.encoded(dict(schema=('cec-wallet-w03-s05-verified-package-resume-started-v1' if verified_package
+        else 'cec-wallet-w03-s05-package-resume-started-v1'),
         correction_path=str(args.correction),correction_sha256=sha(args.correction),root=str(root),
         original_deadline_monotonic_ns=end,started_monotonic_ns=time.monotonic_ns(),
-        prior_failed_capture='captures/observer-package-ready',source_changes=changes)))
+        prior_failed_capture='captures/'+failed_capture,source_changes=changes)))
     return selected_hooks
 
 
 def run(args):
     root = args.root
-    resume = args.action == 'resume-package'
+    resume = args.action in ('resume-package','resume-verified-package')
     if resume:
         selected_hooks = retained_package_resume(args)
     else:
@@ -349,7 +383,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('preflight','prepare','run','resume-package','phase'))
+    parser.add_argument('action',choices=('preflight','prepare','run','resume-package','resume-verified-package','phase'))
     parser.add_argument('--root',required=True,type=Path)
     for name in ('roles','plan','engine-guard-candidate','fixture-input','correction','hook-manifest','isolation-preflight','export-input','controls-input'):
         parser.add_argument('--'+name,type=Path)
