@@ -54,6 +54,24 @@ Actual Create/Protect/SaveKit/CheckKit stages below are unchanged. The saved sof
 kit is spending-equivalent and not encrypted as a whole by its internal manifest.
 This development integration selects no consumer unlock policy or aggregate recovery.
 
+## Original account-view export
+
+The default-off Linux [W03 S04 adapter](../../docs/wallet-keys/ACCOUNT-VIEW.md)
+provides `account_view::preview` and `account_view::export` for one authenticated
+S03 `AllocatedAccount`. It takes the existing catalog lease before an
+**existing-only** setup lease, rechecks the exact original request and selected
+leaf, and validates the retained original delivery/read arrangement. It never
+calls setup query/reconciliation, financial opening, recovery helpers or provider
+connections. Retained `ReadyToReceive` supplies local original readiness only.
+
+Approval binds complete canonical content and an independently supplied age
+recipient. The separate package-only importer needs independently approved public
+owner/native context/content digest and independently pinned native validators.
+Only receive/change delivery seeds and original signed object READ/catalog
+DISCOVER are released. No setup container, contact signer, root/financial leaf,
+recovery backend/kit, journal/writer or local identity metadata is exported.
+The format and key-wide authority limits are in the maintained account-view guide.
+
 ## Before the user flow
 
 An operator adapter configures the authenticated local coordinator, two protected provider roles, finite sponsored service allowance, original service enrollment/recovery bootstrap, pinned workers and original public-history source. `create_wallet` does **not** provision service funding or accept provider grants from the user. Native CEC balance is unrelated to the allowance; a zero-balance recipient can proceed when the service is funded and available. Capacity, horizon and funding failures are service availability problems. The current isolated adapter is [`current_local`](../../experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs). The S12 fixture uses three owners and the healthy original two-copy pair, with distinct sender and owned receiving namespaces. `ServiceSettings.receive_enrollment` pins the owner's `own-receive-enrollment`; outgoing recipient enrollment is a separate association. This is a local carrier without a claim of independent physical providers. Select the authenticated history route and immutable roles before protection and the first kit; use the [lab guide](../cec-lab/README.md#controller-procedures) for its fixed-root limitations.

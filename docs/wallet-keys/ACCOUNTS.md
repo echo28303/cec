@@ -139,7 +139,7 @@ The kit is not encrypted as a whole by its encrypted internal manifest. This
 development path chooses no W04 password/passkey/keychain/hardware policy and
 provides no protected common-root custody or S06 aggregate recovery.
 
-## Account-bound operations and S04 handoff
+## Account-bound operations and portable account viewing
 
 Each selected runtime holds one account/context for its lifetime. Startup checks
 the independently expected destination and original context, requires saved-kit
@@ -150,12 +150,13 @@ Selecting another account cannot retarget an existing handle or approval.
 Change and CEC fees remain with the funding account; shortfall grants no sibling
 inputs. Archive and rename are metadata, not authority revocation or input release.
 
-S04 receives these selection/binding APIs and the independently retained delivery,
-contact, recovery, provider and history boundaries. It must select authenticated
-view scopes without financial leaf/root/contact signing authority. Fixed VIEW
-grants remain unchanged. Portable reusable account-view export, continuous
-observation, original-kit restore into a new catalog, aggregate recovery,
-multi-device spending, GUI policy and public activation are not implemented here.
+The [S04 account-view adapter](ACCOUNT-VIEW.md) uses these selection/binding APIs
+and the existing setup lease to project authenticated original delivery and
+object READ/catalog DISCOVER authority. Preview/export never opens the financial
+store, recovery backend or provider and never reconciles catalog metadata. Fixed
+VIEW grants remain unchanged. Continuous observation, original-kit restore into
+a new catalog, aggregate recovery, multi-device spending, GUI policy and public
+activation remain outside this adapter.
 
 Simplification: reuse S01/S02 bytes, the setup lease/request/stages and existing
 publication-aware actor. Only one derived association record and deterministic

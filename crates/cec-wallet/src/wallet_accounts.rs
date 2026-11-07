@@ -80,7 +80,7 @@ impl AllocatedAccount {
         authenticate(catalog, self.scope, &self.allocation, self.allocation.path)
     }
 
-    fn check_binding(
+    pub(crate) fn check_binding(
         &self,
         catalog: &Catalog,
         binding: &AccountBinding,
@@ -136,7 +136,7 @@ impl AllocatedAccount {
         Ok(hash.finalize().into())
     }
 
-    fn identity<'a>(
+    pub(crate) fn identity<'a>(
         &'a self,
         binding: &AccountBinding,
         request: &'a setup::CreateWallet,
@@ -247,7 +247,11 @@ impl AllocatedAccount {
         self.declare_dependencies(catalog, identity.association, dependencies)
     }
 
-    fn require_backend(&self, catalog: &Catalog, binding: &AccountBinding) -> Result<()> {
+    pub(crate) fn require_backend(
+        &self,
+        catalog: &Catalog,
+        binding: &AccountBinding,
+    ) -> Result<()> {
         if self.account(catalog)?.backend.as_ref() != Some(&binding.backend) {
             return Err(WalletError::Request);
         }

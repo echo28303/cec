@@ -425,8 +425,10 @@ fn catalog_until(
         Ok((head, verifier))
     })?;
     let capacity = e.read().grant().capacity;
-    let current = matches!(capacity, w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1)
-        && l::is_s28_path(endpoint);
+    let current = matches!(
+        capacity,
+        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1
+    ) && l::is_s28_path(endpoint);
     let mut offset = 0;
     while offset < head.count() {
         l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
@@ -781,37 +783,20 @@ fn original_response_tag(_capacity: w::Capacity) -> &'static [u8] {
 }
 
 fn parse_original_scopes(raw: &[u8]) -> Result<(w::Capacity, Vec<OriginalReadScope>)> {
-    let mut r = l::Cursor::new(raw);
-    r.tag(b"PNDRS17RK\x01")?;
-    let m = Metrics::default();
-    let mut scopes = Vec::with_capacity(2);
-    let mut capacity = None;
-    for _ in 0..2 {
-        let endpoint = r.path()?;
-        let pin = p::Pin::new(r.array()?, r.array()?, &m)?;
-        let namespace = r.array()?;
-        let cat = r.array()?;
-        let config = r.array()?;
-        let account = r.array()?;
-        let policy = r.array()?;
-        let max = u64::from_be_bytes(r.array()?);
-        let generation = u64::from_be_bytes(r.array()?);
-        let discover = c::Discover::parse(r.take(c::CAP_LEN11)?, &pin, &m)?;
-        let read = p::Capability::parse(r.take(p::CAP_LEN)?, &pin, &m)?;
-        let enrollment = c::Enrollment::new(
-            pin, namespace, cat, config, max, account, policy, generation, discover, read, &m,
-        )?;
-        let selected = enrollment.read().grant().capacity;
-        l::need(capacity.is_none_or(|prior| prior == selected))?;
-        capacity = Some(selected);
-        scopes.push(OriginalReadScope {
-            endpoint,
-            enrollment,
-        });
-    }
-    // Validate the entire original kit before contacting either domain.
-    r.end()?;
-    Ok((capacity.ok_or(Error::Denied)?, scopes))
+    let (capacity, scopes) = pndr_mailbox::account_view::decode_original(raw)?;
+    let scopes = scopes
+        .into_iter()
+        .map(|scope| {
+            let endpoint = std::str::from_utf8(&scope.endpoint).map_err(|_| Error::Invalid)?;
+            // Keep the existing maintained-reader root guard after pure decode.
+            l::inside(Path::new(endpoint))?;
+            Ok(OriginalReadScope {
+                endpoint: PathBuf::from(endpoint),
+                enrollment: scope.enrollment,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((capacity, scopes))
 }
 
 fn s12_imported_discovery(kit: &Path) -> Option<(PathBuf, bool)> {

@@ -26,6 +26,12 @@ actor. Root custody stays with trusted coordination. The ordinary account receiv
 one leaf, while delivery/contact/recovery/provider material remains independent.
 Catalog metadata and actual setup readiness remain separate.
 
+S04 implements the [portable reusable account-view package](ACCOUNT-VIEW.md):
+authenticated original selection, explicit recipient/content preview, protected
+export and independent strict import. It adds no observer, financial opener or
+service access. Both original delivery generations and exact signed object
+READ/catalog DISCOVER scopes are the only exported credentials.
+
 ## Current authority inventory
 
 “Independent” means independent of the financial seed, not a second factor.
@@ -113,14 +119,18 @@ whole-directory rollback or independently writable clones cannot be detected
 from self-stored metadata. See the catalog contract for exact format, bounds,
 Linux/local-filesystem scope and protection/durability limitations.
 
-## Viewer boundary: available primitives and the missing adapter
+## Account-view package and the deferred observer
 
-The proposed account-view path is:
+S04 implements step 1 below; S05 owns transport and observation in steps 2–4.
 
-1. Accept only explicitly exported delivery-purpose generations and independently
-   authenticated provider pins, scoped DISCOVER/object READ enrollments, expected
-   account/context and declared coverage. No recovery seed/MAC, financial seed,
-   local owner keyring, contact signer, WRITER, FENCE/ESCAPE or maintenance authority.
+1. Use [`account_view::preview` / `export`](../../crates/cec-wallet/src/account_view.rs)
+   on the authenticated S03 selection, then the independent
+   [`cec-disclosure::account_view::import`](../../crates/cec-disclosure/src/account_view.rs)
+   with trusted owner/native context/content digest, recipient identity and pinned
+   native validators. The typed projection includes original receive/change
+   delivery seeds and four READ/DISCOVER scopes; no journal, recovery, signing
+   or financial authority. The [format contract](ACCOUNT-VIEW.md) defines the
+   exact original scope, key-wide limits and explicit replacement semantics.
 2. Verify catalogs through [`catalog::Verifier`](../../experiments/pndr-mailbox/src/catalog.rs)
    and object bytes/receipts through [`protocol::verify_get`](../../experiments/pndr-mailbox/src/protocol.rs).
    Keep limits, exact receipt equality and scope/context checks. Then use
@@ -157,10 +167,10 @@ by moving its files.
 Propose `experiments/pndr-mailbox/src/account_reader.rs` for a read-only adapter
 accepting explicit exported scopes plus independent trust and a bounded transport.
 Reuse the catalog/GET checks above; replace fixture-path provenance with a reviewed
-portable trust contract, not removal of existing guards. A later
-`crates/cec-wallet/src/account_view.rs` can join those bytes to delivery decryption
-and receipt verification with its own cache. These are proposed locations only;
-no portable reader or account-view runtime has been implemented or validated.
+portable trust contract, not removal of existing guards. S04 supplies a strict
+portable package and an immutable handle with signed scope access and native
+`open_delivery`; provider transport, receipt/history joins and an observer cache
+remain S05 work. The owner adapter never calls the path-bound original reader.
 
 The ordinary owner route is unsuitable: [`PndrOwnerServices::discover`](../../crates/cec-wallet/src/pndr_owner_services.rs)
 uses the original recovery backend to recover the delivery key. Its
@@ -241,14 +251,15 @@ coverage metadata and uncertainty without promising seed-only discovery.
 ## Integration ownership and coordination triggers
 
 `cec-wallet-keys` is implemented in S01 and `cec-wallet-catalog` in S02.
-The S03 setup/runtime adapter is implemented; reader and complete-recovery adapters below remain **proposed**.
+The S03 setup/runtime adapter and S04 portable package are implemented; the
+network observer and complete-recovery adapters below remain **proposed**.
 Current paths are inspection references, not blanket edit permission.
 
 | Boundary | New location / merge-sensitive adapters | Actual consumers and invariant | Coordinate when |
 | --- | --- | --- | --- |
 | Setup/financial | Implemented `crates/cec-wallet-keys` and S03 `wallet_accounts.rs`, with narrow `pndr_owner_setup.rs` / `pndr_owner_runtime.rs` seams | Setup supplies one financial leaf to the unchanged NAM terminal relation; the existing actor keeps account authority, reservations and outbox. Independent credentials survive exact retries. | Preserve the binding-before-identity order, byte-exact native leaf check and original request/context. No master root in IPC/status/actor configuration. |
 | Catalog/setup handoff | Implemented `crates/cec-wallet-catalog` and `cec-wallet/src/wallet_accounts.rs`, with narrow owner setup/runtime adapters | Live catalog lookup authenticates the original Allocate receipt. A strict versioned association precedes independent identity; real setup and selected runtime check exact leaf/context. Checked role references extend metadata coverage without claiming custody. | Preserve catalog → setup → financial acquisition order, original setup/catalog requests and independent factors. No root/sibling/config secret authority enters the ordinary actor. |
-| Reader/disclosure | New `experiments/pndr-mailbox/src/account_reader.rs`, later `crates/cec-wallet/src/account_view.rs`; existing `catalog.rs`, `protocol.rs`, `s17_coordinator/delivery.rs`, `pndr_envelope.rs`, `pndr_nd1.rs`, `cec-disclosure/src/{lib,control,composed,grant}.rs` | Exported read scopes and selected delivery generations feed a separate observer cache and genuine receipt verification. Fixed grants keep cut/mode/challenge; no financial import, writer or root. | Review portable trust/transport/export schema and capability refusals before implementing the reader; coordinate any extraction from shared provider/worker APIs. |
+| Reader/disclosure | Implemented owner `account_view.rs`, portable `cec-disclosure::account_view`, and native crypto/scope helpers; proposed `experiments/pndr-mailbox/src/account_reader.rs` | The original package has independently approved owner/context/content trust. S05 must add separately trusted transport and authenticated history. Fixed grants keep cut/mode/challenge; no financial import, writer or root. | Preserve strict package validation and original reader guards. Carry the provider optimization before actual provider access; coordinate shared parser changes. |
 | Recovery | New outer `wallet_recovery_package.rs`; `pndr_recovery_kit.rs`, `pndr_recovery.rs`, `pndr_owner_restore.rs`, `pndr_sender_restore.rs`, `secret_store.rs`, `pndr_owner_runtime.rs` | Protected aggregate preserves original material and delegates guarded restore/FENCE/reopen; later accounts change coverage. | Select protection/coverage semantics and exact current-format cutover before changing kit/setup APIs; never convert retained kits silently. |
 | Contact/escrow | `pndr_owner_setup.rs`, `pndr_contact_store.rs`, `pndr_request_worker.rs`; concurrent swaps `pndr_escrow.rs` | Contact issuer and delivery seeds have different authority. At swaps `c6c639ea4b3196adb6c7029ba6109bb3bdaa3558`, `seal` passes issuer recovery bytes to pinned `PNDRS25W` role 4; `open_authenticated_for_approved_participant` uses delivery seed/role 5 and independent approval. Contact authentication is not funding/claim eligibility. | Before changing contact material, envelope ABI, owner configuration or archive role records, recheck and coordinate with swaps. Its escrow module is context from that commit, absent at the W03 parent. |
 | Validator operations | Existing `crates/cec-store/src/{identity,writer}.rs`, `tools/engine-guard`, node signer/startup and private signing history; no W03 validator module | Validator signing authority and prior sign decisions remain separate from wallet recovery and account viewing. Public replay cannot reconstruct missing private signing history. | Any key replacement/recovery or signer API change needs the specific validator owner and supported recovery procedure; account restore alone never restarts voting. |
@@ -287,15 +298,17 @@ all-origin completeness, privacy-service defaults, genesis distribution/enrollme
 and GUI design. S00/S01/S02 choose none of these through hidden defaults;
 the S02 supplied-key adapter is a development boundary only.
 
-**Next slice only: S04 — Portable reusable account-view package.**
-Consume the implemented [S03 account selection/binding APIs](ACCOUNTS.md), exact
-independent delivery/contact/recovery/provider boundaries and actual owner runtime.
-Select authenticated viewing scopes without passing financial leaves, root or
-contact signing authority. Preserve existing fixed VIEW grants and honest metadata
-coverage; account readiness is not independent-material custody or full recovery.
-Root protection, consumer unlocking, permanent namespaces, complete recovery,
-multiple-device spending and latestness remain open. S03 does not implement reusable
-view exports or continuous observation; it stops before S04.
+**Next slice only: S05 — Genuine independent read-only observation.**
+Consume the implemented [S04 package/import contract](ACCOUNT-VIEW.md), original
+receive/change generation 1, four exact signed READ/DISCOVER scopes, independently
+approved account/native context/content digest and trusted helper pins. Add only
+separately authorized transport/observation work. Before provider access, carry
+`d711a1b9e1d1b8c731365e5902099ddc2745ecdd` plus
+`9c89aef34c1eeb4cd7424935f3481f694a6da9d6` or a verified equivalent and verify the
+actual executable. No S04 parser/crypto check executes that provider path.
+Current availability, later-payment observation, full history, spent state and
+available balance remain unproved. Consumer custody, complete recovery and
+latestness remain open. S04 stops before S05.
 
 Simplification: reuse the existing terminal NAM relation, actor, catalog/receipt
 verifiers and restore engine. Add only missing derivation, reader and package
@@ -307,4 +320,6 @@ S02 uses one selected ciphertext and the already-required request receipts rathe
 than a database, financial ledger, event service, general filesystem framework,
 key sidecar or invented successful backend. S03 adds one immutable derived association and staged exact follow-ups, reusing
 the current setup stages and sole actor. Superseded next-S03 guidance is replaced
-with the concrete S04 handoff above.
+with its concrete successor handoff. S04 reuses the native parsers and bounded
+helper transport, adding one canonical allowlist and no observer database,
+revision registry, financial opener or owner recovery-container export.

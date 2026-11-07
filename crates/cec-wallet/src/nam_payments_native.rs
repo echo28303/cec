@@ -170,6 +170,9 @@ mod view_s07;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 #[path = "wallet_w03_s03_native.rs"]
 mod wallet_w03_s03;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s04.rs"]
+mod wallet_w03_s04;
 const FEE_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
 const FEE_PREFLIGHT_ROOT: &str = cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT;
 const RECOVERY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";

@@ -1,5 +1,7 @@
 //! Local-only native CEC wallet. Finality and eligible witnesses originate in
 //! the independently verified full checkpoint history, never a server status.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod account_view;
 pub mod bench_events;
 pub mod cli;
 #[cfg(feature = "pndr-local-network-candidate")]

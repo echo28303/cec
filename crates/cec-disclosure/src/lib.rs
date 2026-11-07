@@ -7,6 +7,11 @@
 //! and explicitly optional nullifier-bound spent status at that same cut.
 //! See `docs/disclosure/CONTRACT.md` for the wire format and trust boundary.
 
+#[cfg(target_os = "linux")]
+pub mod account_view;
+pub mod account_view_wire;
+#[cfg(target_os = "linux")]
+pub mod bounded_worker;
 mod composed;
 pub mod control;
 pub mod grant;

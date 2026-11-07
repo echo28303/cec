@@ -249,6 +249,27 @@ pub(crate) fn validate_derived_destination(
 
 pub(crate) fn runtime_setup_lease(root: &Path, identity: SetupIdentity<'_>) -> Result<File> {
     let lease = lock(root)?;
+    check_runtime_setup_locked(root, identity)?;
+    Ok(lease)
+}
+
+/// Offline projection must never manufacture a missing setup lock or identity.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn account_view_setup_lease(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    identity: &DerivedSetupIdentity<'_>,
+) -> Result<File> {
+    let lease = lock_inner(&request.directory, false)?;
+    if request.transport != TransportMode::Off {
+        return Err(WalletError::Request);
+    }
+    check_setup_request(request, env, false)?;
+    check_runtime_setup_locked(&request.directory, SetupIdentity::Derived(identity))?;
+    Ok(lease)
+}
+
+fn check_runtime_setup_locked(root: &Path, identity: SetupIdentity<'_>) -> Result<()> {
     check_identity_locked(root, identity, false)?;
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
     if matches!(identity, SetupIdentity::Derived(_))
@@ -256,7 +277,7 @@ pub(crate) fn runtime_setup_lease(root: &Path, identity: SetupIdentity<'_>) -> R
     {
         return Err(WalletError::RecoveryGuarded);
     }
-    Ok(lease)
+    Ok(())
 }
 
 /// Operator-selected immutable public history and worker roles. These are not
@@ -386,11 +407,14 @@ fn absent(path: &Path) -> Result<bool> {
     }
 }
 fn lock(root: &Path) -> Result<File> {
+    lock_inner(root, true)
+}
+fn lock_inner(root: &Path, create: bool) -> Result<File> {
     private_directory(root)?;
     let f = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -833,7 +857,7 @@ fn put_pin(out: &mut Vec<u8>, pin: &crate::pndr_owner_runtime::PinnedFile) -> Re
 /// Exact replay identity is durable before bootstrap/provider operations. The
 /// value commits authenticated enrollment and the selected local deployment;
 /// it contains no secret bytes or mutable clock value.
-fn protection_context(
+pub(crate) fn protection_context(
     request: &CreateWallet,
     env: &SetupEnvironment<'_>,
     settings: &crate::pndr_owner_runtime::ServiceSettings,
@@ -2049,6 +2073,19 @@ mod tests {
         assert!(contact_issuers(&Original([4; 160]), &plain).is_err());
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn offline_projection_lock_never_creates_missing_retained_lock() {
+        let root = crate::tests::scratch();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = root.canonicalize().unwrap();
+        assert!(lock_inner(&root, false).is_err());
+        assert!(!root.join("setup.lock").exists());
+        let lease = lock(&root).unwrap();
+        assert!(lock_inner(&root, false).is_err());
+        drop(lease);
+        assert!(lock_inner(&root, false).is_ok());
     }
 
     #[test]
