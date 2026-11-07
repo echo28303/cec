@@ -248,6 +248,16 @@ payload hashes, quotas and current publication checks remain required before a
 response. Only requested bytes may be retained, under the existing response
 limit. Nothing caches successful authority or integrity across requests.
 
+Completed-history discovery groups at most eight publication certificate reads
+under one fresh locked audit at each provider. The existing response byte limit,
+capability checks, physical-store verification and exact signed certificate
+bindings remain. A group is reused only when both providers return identical,
+complete terminal certificates for every statement. Any absent or incomplete
+item discards the whole group before ordinary scalar reconciliation; pending and
+quarantined discovery retain their original path. Final fresh CURRENT checks
+still run. This removes repeated full-store audits within one read group, without
+caching freshness or changing mutation authority.
+
 After an authenticated zero-payout Close, the controller reuses the maturing
 snapshot's liquid balance minus that exact Close fee. The actual fee-transfer
 intake still checks the retained balance. The redeemed note is demonstrated by
