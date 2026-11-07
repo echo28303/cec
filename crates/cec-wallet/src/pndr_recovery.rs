@@ -4681,6 +4681,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
         cec_core::pndr_dpos_s06_binding::RUN_ROOT,
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+        cec_core::pndr_swaps_s04_binding::RUN_ROOT,
+        cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4711,6 +4713,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || cec_core::pndr_nam_s10_binding::is_fixture_root(&run)
             || cec_core::pndr_nam_s12_binding::is_fixture_root(&run)
             || cec_core::pndr_dpos_s06_binding::is_fixture_root(&run)
+            || cec_core::pndr_swaps_s04_binding::is_fixture_root(&run)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -4911,9 +4914,17 @@ mod archive_reader_codec_tests {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_swaps_s04_binding::RUN_ROOT,
+            cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         ] {
             let root = Path::new(selected);
-            for child in ["p/c.sock", "q/c.sock", "r/c.sock", "w/p/original"] {
+            for child in [
+                "p/c.sock",
+                "q/c.sock",
+                "r/c.sock",
+                "w/p/original",
+                "restored/bob/archive-work/input",
+            ] {
                 let path = root.join(child);
                 assert_eq!(s28_archive_run(&path).unwrap(), root);
                 assert_eq!(
@@ -4967,6 +4978,32 @@ mod archive_reader_codec_tests {
         assert!(cec_core::pndr_nam_s10_binding::is_fixture_root(&root));
         for role in ["p", "q", "r"] {
             let endpoint = root.join(role).join("c.sock");
+            cec_core::pndr_s28_grant::verify_local_endpoint_files(
+                &endpoint,
+                cec_core::pndr_publication::Capacity::DposI5LocalV1.identity(),
+            )
+            .unwrap();
+            assert!(
+                cec_core::pndr_s28_grant::verify_local_endpoint_files(
+                    &endpoint,
+                    cec_core::pndr_publication::Capacity::S28LocalV1.identity(),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    #[ignore = "read-only verification of explicitly selected retained S04 original signed grants"]
+    fn swaps_s04_retained_original_authority_files_verify() {
+        let root = std::path::PathBuf::from(
+            std::env::var("CEC_SWAPS_S04_AUTHORITY_READBACK_ROOT").expect("explicit retained root"),
+        );
+        assert!(cec_core::pndr_swaps_s04_binding::is_fixture_root(&root));
+        for role in ["p", "q", "r"] {
+            let endpoint = root.join(role).join("c.sock");
+            verify_s28_endpoint_authority(&endpoint).unwrap();
             cec_core::pndr_s28_grant::verify_local_endpoint_files(
                 &endpoint,
                 cec_core::pndr_publication::Capacity::DposI5LocalV1.identity(),

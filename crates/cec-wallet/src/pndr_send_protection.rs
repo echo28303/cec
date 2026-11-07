@@ -1305,6 +1305,8 @@ fn coordinator_s06_fence_deadline(
         || ![
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_swaps_s04_binding::RUN_ROOT,
+            cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         ]
         .iter()
         .any(|root| endpoint.as_os_str() == std::path::Path::new(root).join("q/c.sock").as_os_str())
@@ -2895,6 +2897,8 @@ mod evidence_wire_tests {
         let roots = [
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_swaps_s04_binding::RUN_ROOT,
+            cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         ];
         for root in roots {
             let endpoint = Path::new(root).join("q/c.sock");
