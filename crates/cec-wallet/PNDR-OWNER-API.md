@@ -420,6 +420,16 @@ request/receipt for diagnosis. `continue_original_swap` requires the exact
 original attempted Fund/Claim/Refund and matching retained receipt, then sends
 only Continue for that ID. It does not replace the original request or receipt.
 
+Continue first refreshes authenticated native history. An included original is
+observed without resubmission. An uncommitted outbox whose durable initial
+protection is already established stays guarded. Before initial protection,
+Continue may resume only the exact retained signed stage through the existing
+proof/frame/lock/publication checks and fresh protection. Expired new funding
+refuses before protection preparation; the release boundary rechecks its cutoff.
+A transient `Deferred/TRANSPORT_BUSY` query is still in progress. An original
+activity marked `guarded` and `needs_attention` stops automated waiting unless
+its financial state is already `verified_final`; it supplies no retry authority.
+
 Typed approval, trade/opening, N reservation, participant handoff and monotonic
 exposure records live in the existing encrypted wallet/archive. Cross-record
 audit requires the original Swap `WorkflowOperation` with its exact retained

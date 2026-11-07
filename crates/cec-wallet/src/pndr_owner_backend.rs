@@ -2485,9 +2485,33 @@ impl PndrOwnerBackend {
                         }
                         return self.swap_response(ResponseStatus::Observed, &operation);
                     }
-                    let mut response = self.swap_response(ResponseStatus::Deferred, &operation)?;
-                    response.error_code = Some(ResponseCode::AuthorityGuarded);
-                    return Ok(response);
+                    // Native release is reachable only after this monotonic,
+                    // durable observation. An interrupted pre-protection stage
+                    // may prepare the exact retained outbox; RetainedReady
+                    // checks its proof, frames, locks and current publication
+                    // before obtaining fresh protection and ordinary ESCAPE.
+                    // Absence from history alone never authorizes a resend.
+                    if self
+                        .wallet
+                        .store
+                        .pndr_workflow_initial_protection(&operation.native_command)?
+                    {
+                        let mut response =
+                            self.swap_response(ResponseStatus::Deferred, &operation)?;
+                        response.error_code = Some(ResponseCode::AuthorityGuarded);
+                        return Ok(response);
+                    }
+                    let plan = operation.swap().ok_or(WalletError::Artifact)?;
+                    if plan.branch == 1 {
+                        let trade = self.wallet.store.swap_trade(&plan.trade)?;
+                        let (approved, _) = trade.restore(
+                            &crate::swap_owner::native_context(&self.view)?,
+                            self.wallet.nam_owner()?.bytes(),
+                        )?;
+                        approved
+                            .check_new_funding(approved.intent(), self.services.trusted_now()?)
+                            .map_err(|_| WalletError::RecoveryGuarded)?;
+                    }
                 }
                 let status = self.queue_accepted_operation(&operation)?;
                 self.swap_response(status, &operation)

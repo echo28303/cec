@@ -64,9 +64,12 @@ def owner_sandbox(argv):
 def phase(capture, roles, name, height=1, native_ready=None, restore_wrapper=None, completed_without_ready=False, **extra):
     root = base.ROOT
     deadline = min(capture.deadline_ns, time.monotonic_ns()+7200*10**9)
+    if 'CEC_NAM_PHASE_DEADLINE_NS' in extra:
+        deadline = min(deadline,int(extra['CEC_NAM_PHASE_DEADLINE_NS']))
+    need(time.monotonic_ns() < deadline, 'S04_ORIGINAL_PHASE_PARENT_EXPIRED')
     env = {**os.environ,'RAYON_NUM_THREADS':'2','RUST_TEST_THREADS':'1',
            'CEC_SWAPS_S04_ROOT':str(root),'CEC_SWAPS_S04_PHASE':name,'CEC_SWAPS_S04_HEIGHT':str(height),
-           'CEC_NAM_PHASE_DEADLINE_NS':str(deadline),**extra}
+           **extra,'CEC_NAM_PHASE_DEADLINE_NS':str(deadline)}
     argv = [roles['wallet_test']['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1']
     argv = restore_wrapper(argv) if restore_wrapper else owner_sandbox(argv)
     folder = capture.call('s04-'+name,argv,env,timeout=max(.001,(deadline-time.monotonic_ns())/10**9),
@@ -324,8 +327,17 @@ class Journey(base.Journey):
         if original_label is not None:content['original_label'] = original_label
         exact(request,base.encoded(content))
         result = root/'results'/f'{label}.json'
-        if not result.exists():self.step('command',release=operation['op'] in ('fund','claim','refund','continue'),
-            completed_without_ready=(root/'requests'/f'{original_label or label}.retained').is_file(),CEC_SWAPS_S04_REQUEST=str(request))
+        if not result.exists():
+            retained_parent = {}
+            if original_label == 'claim-fund':
+                parent = read(root/'captures/s04-command-03/native-ready-parent.json')
+                need(parent['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                     and parent['label'] == 's04-command' and parent['capture'] == 's04-command-03'
+                     and parent['captures_directory'] == str(root/'captures'), 'S04_ORIGINAL_FUND_PARENT')
+                retained_parent['CEC_NAM_PHASE_DEADLINE_NS'] = str(parent['deadline_monotonic_ns'])
+            self.step('command',release=operation['op'] in ('fund','claim','refund','continue'),
+                completed_without_ready=(root/'requests'/f'{original_label or label}.retained').is_file(),
+                CEC_SWAPS_S04_REQUEST=str(request),**retained_parent)
         value = read(result)
         need(value['request_sha256'] == sha(request), 'S04_ORIGINAL_COMMAND_REQUEST')
         if not drop:need(value['response']['status'] not in ('refused','deferred','stopped','unknown'), 'S04_COMMAND_ACTUAL_SUCCESS')
@@ -382,7 +394,23 @@ class Journey(base.Journey):
     def fund(self,case,approvals):
         operation = dict(op='fund',command_id=self.command_id(case+'-fund'),approval_id_hex=approvals['bob'],
                          claimant_root_hex=self.root_id(0),fee=self.plan['offered_fee_atoms'])
-        value = self.command(case+'-fund',1,operation)['response']['swap']
+        name = case+'-fund'
+        previous = base.ROOT/'results'/f'{name}.json'
+        if previous.exists() and read(previous)['response'].get('error_code') == 'TRANSPORT_BUSY':
+            # Preserve the failed observation and original accepted request.
+            # Continue authenticates history and permits only an unprotected
+            # retained stage; it cannot replace a dispatched proof or outbox.
+            capture = base.ROOT/'results'/f'{name}-financial.json'
+            if not capture.exists():
+                self.step('command-capture',CEC_SWAPS_S04_REQUEST=str(base.ROOT/'requests'/f'{name}.json'))
+            before = read(capture)
+            value = self.command(name+'-continue',1,dict(op='continue',command_id=operation['command_id']),original_label=name)['response']['swap']
+            after = read(base.ROOT/'results'/f'{name}-continue-financial.json')
+            for field in ('command_id','native_command','trade_id','branch','fee','transaction','candidate_sha256','proof_sha256','frames','inputs'):
+                need(before[field] == after[field], 'S04_PRE_PROTECTION_EXACT_ORIGINAL_'+field.upper())
+            need(before['proof_dispatched'] and all(row['locked'] for row in before['locks']), 'S04_PRE_PROTECTION_RETAINED_PROOF_AND_LOCKS')
+        else:
+            value = self.command(name,1,operation)['response']['swap']
         tx, trade = value['transaction_id_hex'], value['trade_id_hex']
         self.included(tx)
         imported = self.command(case+'-import',0,dict(op='import_escrow',approval_id_hex=approvals['alice'],

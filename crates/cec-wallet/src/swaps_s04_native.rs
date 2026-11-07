@@ -18,6 +18,58 @@ struct Request {
 fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
+fn original_guarded(response: &crate::runtime_ipc::RuntimeResponse, command: &str) -> bool {
+    use crate::pndr_api::{FinancialState, Freshness, ProtectionState, Response};
+    matches!(&response.contact_payment, Some(Response::Operation { operation })
+        if operation.command_id.as_deref() == Some(command)
+            && operation.freshness == Freshness::Guarded
+            && operation.protection == ProtectionState::NeedsAttention
+            && operation.financial != FinancialState::VerifiedFinal)
+}
+#[test]
+fn original_guarded_wait_distinguishes_progress_finality_and_other_commands() {
+    use crate::pndr_api as api;
+    let id = "11".repeat(16);
+    let mut operation = api::ActivityItem {
+        activity_id: format!("outgoing:{id}"),
+        direction: api::ActivityDirection::Outgoing,
+        supply: None,
+        contribution: None,
+        reserve_only: false,
+        command_id: Some(id.clone()),
+        sender_identity: api::SenderIdentity::Unverified,
+        transaction_id_hex: Some("22".repeat(32)),
+        legs: vec![],
+        fee: Some(1),
+        request_id: None,
+        financial: api::FinancialState::OutcomeUncertain,
+        delivery: api::DeliveryState::Unknown,
+        protection: api::ProtectionState::Protected,
+        initial_protection: api::InitialProtection::Established,
+        display: api::DisplayState::CheckingPayment,
+        freshness: api::Freshness::Current,
+        verified_height: 1,
+    };
+    let response = |operation| {
+        let mut reply = crate::runtime_ipc::RuntimeResponse::new(ResponseStatus::Observed);
+        reply.contact_payment = Some(api::Response::Operation { operation });
+        reply
+    };
+    assert!(!original_guarded(&response(operation.clone()), &id));
+    operation.protection = api::ProtectionState::NeedsAttention;
+    assert!(!original_guarded(&response(operation.clone()), &id));
+    operation.freshness = api::Freshness::Guarded;
+    assert!(original_guarded(&response(operation.clone()), &id));
+    assert!(!original_guarded(
+        &response(operation.clone()),
+        &"33".repeat(16)
+    ));
+    operation.financial = api::FinancialState::VerifiedFinal;
+    assert!(!original_guarded(&response(operation), &id));
+    let mut busy = crate::runtime_ipc::RuntimeResponse::new(ResponseStatus::Deferred);
+    busy.error_code = Some(crate::runtime_ipc::ResponseCode::TransportBusy);
+    assert!(!original_guarded(&busy, &id));
+}
 fn identity(root: &Path) -> Check {
     let input = root.join("identity-input.json");
     save(
@@ -378,10 +430,16 @@ impl Run {
                     }
                     need(!actor.is_finished() && Instant::now() < deadline, "S04_ORIGINAL_COMMAND_PARENT")?;
                     let mut completed = !is_financial && !matches!(response.status, ResponseStatus::Unknown | ResponseStatus::Accepted);
-                    if is_financial && !request.drop_native_ack {
-                        if matches!(response.status, ResponseStatus::Refused | ResponseStatus::Deferred | ResponseStatus::Stopped) {
+                    if is_financial {
+                        if original_guarded(&response, retained.command_id().ok_or("S04_ORIGINAL_COMMAND_ID")?) {
+                            response.status = ResponseStatus::Deferred;
+                            response.error_code = Some(crate::runtime_ipc::ResponseCode::AuthorityGuarded);
                             completed = true;
-                        } else {
+                        } else if matches!(response.status, ResponseStatus::Refused | ResponseStatus::Stopped)
+                            || response.status == ResponseStatus::Deferred
+                                && response.error_code != Some(crate::runtime_ipc::ResponseCode::TransportBusy) {
+                            completed = true;
+                        } else if !request.drop_native_ack {
                             let tx = response.swap.as_ref().and_then(|s|s["transaction_id_hex"].as_str()).map(str::to_owned)
                                 .or_else(|| match &response.contact_payment {Some(Response::Operation{operation})=>operation.transaction_id_hex.clone(),_=>None});
                             if let Some(tx) = tx {
@@ -758,6 +816,32 @@ fn native_swaps_s04_phase() {
             "contacts" => run.contacts(),
             "trade-requests" => run.s04_trade_requests(target),
             "command" => run.s04_command(target),
+            "command-capture" => {
+                let path = PathBuf::from(
+                    std::env::var_os("CEC_SWAPS_S04_REQUEST").ok_or("S04_CAPTURE_REQUEST")?,
+                );
+                let request: Request = ck(
+                    serde_json::from_slice(&read(&path, 65536)?),
+                    "S04_CAPTURE_REQUEST_CODEC",
+                )?;
+                need(
+                    request.schema == "cec-swaps-s04-command-v1"
+                        && label(&request.label)
+                        && request.owner < 3
+                        && path
+                            == root
+                                .join("requests")
+                                .join(format!("{}.json", request.label)),
+                    "S04_CAPTURE_EXACT_REQUEST",
+                )?;
+                let id = match &request.operation {
+                    Swap::Fund { command_id, .. }
+                    | Swap::Claim { command_id, .. }
+                    | Swap::Refund { command_id, .. } => command_id,
+                    _ => return Err("S04_CAPTURE_FINANCIAL_REQUEST".into()),
+                };
+                run.s04_command_capture(request.owner, target, &request.label, id)
+            }
             "snapshot" => run.s04_snapshot(target),
             "transfer" => run.s04_transfer(target),
             _ => Err("S04_UNKNOWN_PHASE".into()),
