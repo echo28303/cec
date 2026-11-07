@@ -575,6 +575,8 @@ enum LateReadKey {
     Status,
     #[cfg(feature = "pndr-local-network-candidate")]
     StakingStatus,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    StakingConfirmation(String),
     #[cfg(feature = "pndr-send-candidate")]
     Contact(String),
     #[cfg(feature = "pndr-send-candidate")]
@@ -592,6 +594,10 @@ impl LateReadKey {
             TypedRuntimeCommand::Staking {
                 operation: crate::dpos_owner::Command::Status,
             } => Some(Self::StakingStatus),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            TypedRuntimeCommand::Staking {
+                operation: operation @ crate::dpos_owner::Command::LookupConfirmation { plan },
+            } if operation.valid() => Some(Self::StakingConfirmation(plan.clone())),
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Contact { root_hex },
@@ -643,6 +649,14 @@ impl LateObservation {
                     return None;
                 }
                 expected.staking = Some(status.clone());
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            LateReadKey::StakingConfirmation(plan) => {
+                let value = response.staking.as_ref()?;
+                if !crate::dpos_owner::confirmation_observation(value, plan, true) {
+                    return None;
+                }
+                expected.staking = Some(value.clone());
             }
             #[cfg(feature = "pndr-send-candidate")]
             LateReadKey::Contact(root) => {
@@ -727,7 +741,10 @@ impl LateObservation {
             }
         }
         #[cfg(feature = "pndr-local-network-candidate")]
-        if let LateReadKey::StakingStatus = &key {
+        if matches!(
+            &key,
+            LateReadKey::StakingStatus | LateReadKey::StakingConfirmation(_)
+        ) {
             // Only this informational DTO crosses the lost-read handoff.
             // Later commands still execute their own current authority checks.
             expected.staking.as_mut()?["freshness"] = serde_json::json!("cached");
@@ -1784,11 +1801,28 @@ mod late_read_tests {
         }));
         response
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn staking_confirmation(plan: &str, generation: u64) -> RuntimeResponse {
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.staking = Some(serde_json::json!({
+            "schema":"cec-dpos-confirmation-observation-v1", "freshness":"current",
+            "completed":true, "plan":plan, "transaction":"55".repeat(32),
+            "height":7 + generation, "action":9, "outputs":1, "payout_atoms":0,
+            "payout_nullifier":null, "reserve_result":null
+        }));
+        response
+    }
     fn assert_status_observation(response: RuntimeResponse, generation: u64, cached: bool) {
         assert!(response.status == ResponseStatus::Observed);
         #[cfg(feature = "pndr-local-network-candidate")]
         if let Some(staking) = response.staking {
-            let mut expected = staking_status(generation).staking.unwrap();
+            let mut expected = if staking["schema"] == "cec-dpos-confirmation-observation-v1" {
+                staking_confirmation(&"44".repeat(32), generation)
+                    .staking
+                    .unwrap()
+            } else {
+                staking_status(generation).staking.unwrap()
+            };
             expected["freshness"] = serde_json::json!(if cached { "cached" } else { "current" });
             assert_eq!(staking, expected);
             return;
@@ -1872,6 +1906,20 @@ mod late_read_tests {
                 }
                 self.discovery_passes.fetch_add(1, Ordering::SeqCst);
                 return Ok(RuntimeResponse::new(ResponseStatus::Accepted));
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if let TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan },
+            } = &request.command
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.slow.swap(false, Ordering::SeqCst) {
+                    self.entered.try_send(()).map_err(|_| ActorError::Backend)?;
+                    self.release
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| ActorError::Backend)?;
+                }
+                return Ok(staking_confirmation(plan, self.generation));
             }
             #[cfg(feature = "pndr-local-network-candidate")]
             if matches!(
@@ -2023,6 +2071,15 @@ mod late_read_tests {
             operation: crate::dpos_owner::Command::Status,
         });
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn actual_late_confirmation_lookup_is_once_and_invalidated_by_command_and_worker() {
+        late_status_actor(TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::LookupConfirmation {
+                plan: "44".repeat(32),
+            },
+        });
+    }
     fn late_status_actor(command: TypedRuntimeCommand) {
         let root = std::env::temp_dir().join(format!(
             "cec-late-read-{}-{}",
@@ -2117,6 +2174,69 @@ mod late_read_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert!(actor.shutdown().unwrap().result.is_ok());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn late_confirmation_lookup_requires_exact_plan_and_closed_informational_result() {
+        use crate::dpos_owner::Command;
+        let plan = "44".repeat(32);
+        let key = || LateReadKey::StakingConfirmation(plan.clone());
+        let original = staking_confirmation(&plan, 0);
+        let cached = LateObservation::capture(key(), original.clone()).unwrap();
+        assert_eq!(cached.response.staking.unwrap()["freshness"], "cached");
+        assert!(
+            LateReadKey::command(&TypedRuntimeCommand::Staking {
+                operation: Command::Confirm { plan: plan.clone() }
+            })
+            .is_none()
+        );
+        assert!(
+            LateReadKey::command(&TypedRuntimeCommand::Staking {
+                operation: Command::LookupConfirmation { plan: "bad".into() }
+            })
+            .is_none()
+        );
+        assert!(
+            LateObservation::capture(
+                LateReadKey::StakingConfirmation("aa".repeat(32)),
+                original.clone()
+            )
+            .is_none()
+        );
+        for (field, value) in [
+            ("schema", serde_json::json!("wrong")),
+            ("freshness", serde_json::json!("cached")),
+            ("completed", serde_json::json!(false)),
+            ("plan", serde_json::json!("aa".repeat(32))),
+            ("transaction", serde_json::json!("bad")),
+            ("height", serde_json::json!(0)),
+            ("action", serde_json::json!(21)),
+            ("outputs", serde_json::json!("1")),
+            ("payout_atoms", serde_json::json!(-1)),
+            ("payout_nullifier", serde_json::json!("bad")),
+            ("reserve_result", serde_json::json!({"authority":true})),
+            ("authority", serde_json::json!(true)),
+        ] {
+            let mut changed = original.clone();
+            changed.staking.as_mut().unwrap()[field] = value;
+            assert!(
+                LateObservation::capture(key(), changed).is_none(),
+                "{field}"
+            );
+        }
+        let mut unexpected = original.clone();
+        unexpected.command_id = Some("aa".repeat(16));
+        assert!(LateObservation::capture(key(), unexpected).is_none());
+        let mut unknown = original.clone();
+        unknown.status = ResponseStatus::Unknown;
+        assert!(LateObservation::capture(key(), unknown).is_none());
+        let mut absent = original;
+        absent.staking = Some(
+            serde_json::json!({"schema":"cec-dpos-confirmation-observation-v1",
+            "freshness":"current", "plan":plan, "completed":false}),
+        );
+        assert!(LateObservation::capture(key(), absent).is_some());
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]

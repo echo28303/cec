@@ -2216,6 +2216,38 @@ class S06ResidentControllerTests(unittest.TestCase):
                     ns['settle'](runner,'new-close',1,{})
                 self.assertEqual({p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()},preserved)
 
+    def test_lost_confirmation_observes_exact_plan_without_replaying_financial_work(self):
+        for case in ('current','cached','incomplete','unknown','wrong-transaction'):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+                ns=self.load(root,'settle')
+                plan,tx='11'*32,'22'*32
+                original=root/'requests/old-exit-confirmed.json'
+                original.write_text(json.dumps(dict(schema='cec-dpos-s06-command-v1',label='old-exit-confirmed',
+                    owner=1,operation=dict(op='confirm',plan=plan))))
+                retained=root/'requests/old-exit-confirmed.retained'; retained.write_text('original-request-id')
+                (root/'results/old-exit-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(plan=plan)))))
+                (root/'results/old-exit-prove-candidate.json').write_text(json.dumps(dict(transaction=tx)))
+                pins={p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()}
+                confirmation=dict(schema='cec-dpos-confirmation-observation-v1',freshness=case if case=='cached' else 'current',
+                    completed=case!='incomplete',plan=plan,transaction='33'*32 if case=='wrong-transaction' else tx,height=9)
+                calls=[]
+                def command(label,owner,operation):
+                    calls.append((label,owner,operation))
+                    return dict(response=dict(status='unknown' if case=='unknown' else 'observed',
+                                              error_code=None,staking=confirmation))
+                def forbidden(*args,**kwargs):self.fail('lost confirmation replayed financial work')
+                runner=types.SimpleNamespace(command=command,resident_fresh=forbidden,settle_resident=forbidden,
+                    prepare_staking=forbidden,until=forbidden,api=forbidden)
+                if case in ('current','cached'):
+                    self.assertEqual(ns['settle'](runner,'old-exit',1,forbidden),confirmation)
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONFIRMATION_UNRESOLVED_QUERY_ONLY$'):
+                        ns['settle'](runner,'old-exit',1,forbidden)
+                self.assertEqual(calls,[('old-exit-confirmation-observation',1,dict(op='lookup_confirmation',plan=plan))])
+                self.assertEqual({p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()},pins)
+                self.assertFalse((root/'results/old-exit-confirmed.json').exists())
+
     def test_confirmed_resident_without_join_export_witness_is_query_only(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()

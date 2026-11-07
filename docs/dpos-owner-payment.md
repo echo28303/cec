@@ -115,6 +115,17 @@ pending; a different command, work selection or completion invalidates it. It
 does not repeat the original operation or grant current signing/spending
 authority. The fixed IPC reply windows and every fresh financial guard remain.
 
+If an original Confirm loses its reply, `lookup_confirmation` observes that exact
+plan without repeating Confirm. A completed observation rechecks the retained
+proof, authenticated inclusion, private witness, payout/change associations,
+claim rows and released funding locks through the existing confirmation checks.
+An explicit store barrier prevents writes, and this read skips the subsequent
+view refresh. An incomplete or unknown observation preserves uncertainty and
+cannot trigger financial execution. The SDK repeats only the exact lookup after
+a lost reply; its completed informational reply may use the same one-shot cached
+handoff. The controller retains the original request and receipt and records the
+new observation separately, including its provenance in final reconciliation.
+
 Archive recovery uses the publication limit from the authenticated capacity for
 owner controls, retained transactions and native ancestry. It retains and checks
 the complete journal; an older independent 64-record ceiling must not reject

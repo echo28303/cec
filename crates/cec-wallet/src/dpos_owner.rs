@@ -137,6 +137,10 @@ pub enum Command {
     Confirm {
         plan: String,
     },
+    /// Observe fully validated, already durable private confirmation only.
+    LookupConfirmation {
+        plan: String,
+    },
     Sync {
         height: u64,
     },
@@ -167,6 +171,7 @@ impl Command {
                 | Self::Check { .. }
                 | Self::Submit { .. }
                 | Self::Confirm { .. }
+                | Self::LookupConfirmation { .. }
                 | Self::Sync { .. }
                 | Self::Status
         )
@@ -268,7 +273,8 @@ impl Command {
             Self::Prove { plan }
             | Self::Check { plan }
             | Self::Submit { plan }
-            | Self::Confirm { plan } => identity(plan),
+            | Self::Confirm { plan }
+            | Self::LookupConfirmation { plan } => identity(plan),
             Self::Sync { height } => *height > 0,
             Self::Status => true,
             Self::LookupPreparation { original } => {
@@ -827,6 +833,142 @@ pub(crate) fn current_status_observation(value: &Value) -> bool {
         })
 }
 
+/// Closed informational result of the read-only confirmation lookup.
+/// It carries neither current spending authority nor permission to skip guards.
+pub(crate) fn confirmation_observation(value: &Value, plan: &str, current_only: bool) -> bool {
+    fn fields(value: &Value, names: &[&str]) -> bool {
+        value.as_object().is_some_and(|object| {
+            object.len() == names.len() && names.iter().all(|name| object.contains_key(*name))
+        })
+    }
+    fn hash(value: &Value) -> bool {
+        value.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+    if !serde_json::to_vec(value).is_ok_and(|raw| raw.len() <= 64 * 1024)
+        || value["schema"] != "cec-dpos-confirmation-observation-v1"
+        || !(value["freshness"] == "current" || (!current_only && value["freshness"] == "cached"))
+        || value["plan"].as_str() != Some(plan)
+        || !hash(&value["plan"])
+    {
+        return false;
+    }
+    if value["completed"] == false {
+        return fields(value, &["schema", "freshness", "plan", "completed"]);
+    }
+    if value["completed"] != true
+        || !fields(
+            value,
+            &[
+                "schema",
+                "freshness",
+                "completed",
+                "plan",
+                "transaction",
+                "height",
+                "action",
+                "outputs",
+                "payout_atoms",
+                "payout_nullifier",
+                "reserve_result",
+            ],
+        )
+        || !hash(&value["transaction"])
+        || !value["height"].as_u64().is_some_and(|height| height > 0)
+        || !value["action"]
+            .as_u64()
+            .is_some_and(|action| (1..=20).contains(&action))
+        || !value["outputs"]
+            .as_u64()
+            .is_some_and(|outputs| u16::try_from(outputs).is_ok())
+        || value["payout_atoms"].as_u64().is_none()
+        || !(value["payout_nullifier"].is_null() || hash(&value["payout_nullifier"]))
+    {
+        return false;
+    }
+    let result = &value["reserve_result"];
+    if !matches!(value["action"].as_u64(), Some(11 | 12)) {
+        return result.is_null();
+    }
+    fields(
+        result,
+        &[
+            "plan",
+            "transaction",
+            "index",
+            "binding",
+            "profile",
+            "nam_context",
+            "identity",
+            "source",
+            "statement",
+            "pool",
+            "predecessor",
+            "applied_height",
+            "applied_seconds",
+            "applied_nanos",
+            "block",
+            "origin",
+            "origin_height",
+            "amount",
+            "units",
+            "outcome",
+            "realized_height",
+        ],
+    ) && [
+        "plan",
+        "transaction",
+        "binding",
+        "profile",
+        "nam_context",
+        "identity",
+        "source",
+        "statement",
+        "pool",
+        "block",
+        "origin",
+    ]
+    .iter()
+    .all(|key| hash(&result[*key]))
+        && [
+            "predecessor",
+            "applied_height",
+            "applied_seconds",
+            "origin_height",
+            "amount",
+            "units",
+        ]
+        .iter()
+        .all(|key| result[*key].as_u64().is_some())
+        && result["index"]
+            .as_u64()
+            .is_some_and(|index| u32::try_from(index).is_ok())
+        && result["applied_nanos"]
+            .as_u64()
+            .is_some_and(|nanos| nanos < 1_000_000_000)
+        && result["units"] == result["amount"]
+        && result["outcome"]
+            == if result["amount"] == 0 {
+                "EMPTY"
+            } else {
+                "POSITIVE"
+            }
+        && (result["realized_height"].is_null()
+            || result["realized_height"]
+                .as_u64()
+                .is_some_and(|height| height > 0))
+        && if value["action"] == 11 {
+            result["plan"] == value["plan"]
+                && result["transaction"] == value["transaction"]
+                && result["applied_height"] == value["height"]
+        } else {
+            result["realized_height"] == value["height"]
+        }
+}
+
 fn result_summary(row: &ResultData, realized_height: Option<u64>) -> Value {
     json!({"plan":hex::encode(row.plan),"transaction":hex::encode(row.transaction),
         "index":row.index,"binding":hex::encode(row.binding),"profile":hex::encode(row.profile),
@@ -1375,6 +1517,7 @@ impl DposOwnerContext<'_> {
                     | Command::Check { .. }
                     | Command::Submit { .. }
                     | Command::Confirm { .. }
+                    | Command::LookupConfirmation { .. }
             )
         {
             return Err(WalletError::Network);
@@ -1391,6 +1534,7 @@ impl DposOwnerContext<'_> {
                     | Command::Check { .. }
                     | Command::Submit { .. }
                     | Command::Confirm { .. }
+                    | Command::LookupConfirmation { .. }
             )
         {
             return Err(WalletError::Network);
@@ -1441,7 +1585,8 @@ impl DposOwnerContext<'_> {
                 )?
                 .run()
                 .map(|r| r.response),
-            Command::Confirm { plan } => self.dpos_confirm(id(&plan)?),
+            Command::Confirm { plan } => self.dpos_confirm(id(&plan)?, false),
+            Command::LookupConfirmation { plan } => self.lookup_confirmation(id(&plan)?),
             action => Ok(serde_json::to_value(self.dpos_prepare(action)?)
                 .map_err(|_| WalletError::Artifact)?),
         }
@@ -2204,7 +2349,21 @@ impl DposOwnerContext<'_> {
             .runtime_job_write(submission_record(result.plan), &data, false)?;
         self.wallet.refresh_view(self.view)
     }
-    fn dpos_confirm(&mut self, id: Id) -> Result<Value> {
+    fn lookup_confirmation(&mut self, id: Id) -> Result<Value> {
+        let mut value = if self.wallet.store.dpos_status(&id)?.confirmed.is_some() {
+            // This shares every proof, inclusion, ownership and private-row
+            // validation with Confirm, but cannot enter its durable write path.
+            let mut value = self.dpos_confirm(id, true)?;
+            value["completed"] = json!(true);
+            value
+        } else {
+            json!({"plan":hex::encode(id),"completed":false})
+        };
+        value["schema"] = json!("cec-dpos-confirmation-observation-v1");
+        value["freshness"] = json!("current");
+        Ok(value)
+    }
+    fn dpos_confirm(&mut self, id: Id, completed_only: bool) -> Result<Value> {
         let plan = self.wallet.store.dpos_plan(&id)?;
         self.check_selected_claim_actions(&plan.public()?)?;
         let retained = self
@@ -2322,15 +2481,28 @@ impl DposOwnerContext<'_> {
                 )
             })
             .transpose()?;
-        self.wallet.store.dpos_confirm_funded_rows(
-            &plan,
-            retained.id,
-            inclusion,
-            note.as_ref().map(|(n, a)| (n, a)),
-            fee_note.as_ref().map(|(n, a)| (n, a)),
-            reserve_result.as_ref(),
-        )?;
-        self.wallet.refresh_view(self.view)?;
+        if completed_only {
+            self.wallet.store.dpos_check_confirmed_funded_rows(
+                &plan,
+                retained.id,
+                inclusion,
+                note.as_ref().map(|(n, a)| (n, a)),
+                fee_note.as_ref().map(|(n, a)| (n, a)),
+                reserve_result.as_ref(),
+            )?;
+        } else {
+            self.wallet.store.dpos_confirm_funded_rows(
+                &plan,
+                retained.id,
+                inclusion,
+                note.as_ref().map(|(n, a)| (n, a)),
+                fee_note.as_ref().map(|(n, a)| (n, a)),
+                reserve_result.as_ref(),
+            )?;
+        }
+        if !completed_only {
+            self.wallet.refresh_view(self.view)?;
+        }
         Ok(
             json!({"plan":hex::encode(id),"transaction":hex::encode(retained.id),"height":inclusion.0,"action":statement.action as u8,"outputs":statement.outputs.len(),"payout_atoms":statement.payout_atoms,"payout_nullifier":note.as_ref().map(|(n,_)|hex::encode(n.nullifier)),"reserve_result":reserve_result.as_ref().map(|r|result_summary(r,captured_realized_height)).or(realized)}),
         )
@@ -3112,6 +3284,9 @@ mod s06_command_tests {
                 plan: claim.clone(),
             },
             Command::Confirm {
+                plan: claim.clone(),
+            },
+            Command::LookupConfirmation {
                 plan: claim.clone(),
             },
         ] {

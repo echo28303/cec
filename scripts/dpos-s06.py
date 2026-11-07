@@ -569,6 +569,28 @@ class Journey(base.Journey):
                      'S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL')
             return read(root/'results'/f'{label}-confirmed.json')['response']['staking']
         need(not (root/'requests'/f'{label}-session.json').exists(),'S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL')
+        original_confirm = root/'requests'/f'{label}-confirmed.json'
+        if original_confirm.exists():
+            # A prior invocation may have committed before its reply was lost.
+            # Observe it without renewing that invocation or replaying effects.
+            request = read(original_confirm)
+            plan = read(root/'results'/f'{label}-prepare.json')['response']['staking']['plan']
+            candidate = read(root/'results'/f'{label}-prove-candidate.json')
+            need(request == dict(schema='cec-dpos-s06-command-v1',label=label+'-confirmed',owner=owner,
+                                 operation=dict(op='confirm',plan=plan))
+                 and (root/'requests'/f'{label}-confirmed.retained').is_file(),
+                 'S06_EXACT_ORIGINAL_CONFIRMATION_REQUEST')
+            observed = self.command(label+'-confirmation-observation',owner,
+                                    dict(op='lookup_confirmation',plan=plan))['response']
+            confirmation = observed.get('staking') or {}
+            need(observed.get('status') == 'observed' and observed.get('error_code') is None
+                 and confirmation.get('schema') == 'cec-dpos-confirmation-observation-v1'
+                 and confirmation.get('freshness') in ('current','cached')
+                 and confirmation.get('completed') is True and confirmation.get('plan') == plan
+                 and confirmation.get('transaction') == candidate['transaction']
+                 and type(confirmation.get('height')) is int and confirmation['height'] > 0,
+                 'S06_ORIGINAL_CONFIRMATION_UNRESOLVED_QUERY_ONLY')
+            return confirmation
         if self.resident_fresh(label,owner):return self.settle_resident(label,owner,operation)
         plan,tx = self.prepare_staking(label,owner,operation)
         self.command(label+'-submit',owner,dict(op='submit',plan=plan))

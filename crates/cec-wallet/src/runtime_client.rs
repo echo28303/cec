@@ -410,6 +410,32 @@ fn unknown(command_id: Option<&str>) -> RuntimeResponse {
     response
 }
 
+#[cfg(feature = "pndr-local-network-candidate")]
+fn validate_confirmation_observation_response(
+    plan: &str,
+    response: &RuntimeResponse,
+) -> Result<()> {
+    match response.status {
+        ResponseStatus::Unknown | ResponseStatus::Refused | ResponseStatus::Deferred => {
+            return Ok(());
+        }
+        ResponseStatus::Accepted | ResponseStatus::Stopped => return Err(ClientError::Context),
+        ResponseStatus::Observed => (),
+    }
+    let value = response.staking.as_ref().ok_or(ClientError::Context)?;
+    if !crate::dpos_owner::confirmation_observation(value, plan, false) {
+        return Err(ClientError::Context);
+    }
+    let mut expected = RuntimeResponse::new(ResponseStatus::Observed);
+    expected.staking = Some(value.clone());
+    if serde_json::to_vec(response).map_err(|_| ClientError::Context)?
+        != serde_json::to_vec(&expected).map_err(|_| ClientError::Context)?
+    {
+        return Err(ClientError::Context);
+    }
+    Ok(())
+}
+
 impl RuntimeClient {
     /// The daemon is admitted separately. This opens only client-private data.
     pub fn open(socket: &Path, state: &Path) -> Result<Self> {
@@ -687,8 +713,19 @@ impl RuntimeClient {
             2,
         )?;
         let original = new_file(&receipt_path, &original_bytes)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let confirmation_lookup = match &current.record.request.command {
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan },
+            } => Some(plan.clone()),
+            _ => None,
+        };
         let response = runtime_ipc::call(&self.socket, current.record.request.command)
             .unwrap_or_else(|_| unknown(retained.command_id()));
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(plan) = confirmation_lookup {
+            validate_confirmation_observation_response(&plan, &response)?;
+        }
         if !matches!(response.status, ResponseStatus::Unknown) {
             receipt.phase = ReceiptPhase::ReplyObserved;
         }
@@ -706,6 +743,21 @@ impl RuntimeClient {
         }
         #[cfg(feature = "pndr-local-network-candidate")]
         if let TypedRuntimeCommand::Staking { operation } = &current.record.request.command {
+            if let crate::dpos_owner::Command::LookupConfirmation { plan } = operation {
+                // Repeat this exact informational read after a lost response.
+                // Never substitute Status or execute private Confirm effects.
+                let response = runtime_ipc::call(
+                    &self.socket,
+                    TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::LookupConfirmation {
+                            plan: plan.clone(),
+                        },
+                    },
+                )
+                .map_err(|_| ClientError::UnknownQueryOriginal)?;
+                validate_confirmation_observation_response(plan, &response)?;
+                return Ok(response);
+            }
             // The encrypted owner's retained plans/candidates answer uncertainty.
             // Query never repeats preparation, proof dispatch or submission.
             return runtime_ipc::call(
@@ -2610,6 +2662,100 @@ mod tests {
                     ))
                     .exists()
             );
+        }
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn confirmation_lookup_query_repeats_exact_read_and_preserves_original_receipt() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let plan = "a1".repeat(32);
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan: plan.clone() },
+            })
+            .unwrap();
+        assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+        let before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor = std::thread::spawn(move || {
+            let lookup = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(&lookup.command, TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan: requested }
+            } if requested == &plan));
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.staking = Some(
+                serde_json::json!({"schema":"cec-dpos-confirmation-observation-v1",
+                "freshness":"cached", "completed":true, "plan":plan, "transaction":"b2".repeat(32),
+                "height":717, "action":18, "outputs":1, "payout_atoms":0,
+                "payout_nullifier":null, "reserve_result":null}),
+            );
+            lookup.reply.send(response).unwrap();
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        let response = client.query_original(&retained).unwrap();
+        assert!(response.status == ResponseStatus::Observed);
+        assert_eq!(response.staking.unwrap()["completed"], true);
+        actor.join().unwrap();
+        assert_eq!(
+            fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+            before
+        );
+        assert!(matches!(
+            client.continue_original_staking_confirmation(&retained),
+            Err(ClientError::Invalid)
+        ));
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn confirmation_lookup_delivery_refuses_unvalidated_success() {
+        for status in [
+            ResponseStatus::Observed,
+            ResponseStatus::Accepted,
+            ResponseStatus::Stopped,
+        ] {
+            let fixture = Fixture::new();
+            let client = fixture.client();
+            let plan = "a1".repeat(32);
+            let retained = client
+                .retain(TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::LookupConfirmation { plan },
+                })
+                .unwrap();
+            let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+            let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+            let actor = std::thread::spawn(move || {
+                let lookup = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                let mut response = RuntimeResponse::new(status);
+                response.staking = Some(
+                    serde_json::json!({"schema":"cec-dpos-confirmation-observation-v1",
+                    "freshness":"current", "completed":false, "plan":"c3".repeat(32)}),
+                );
+                lookup.reply.send(response).unwrap();
+                assert!(
+                    inbox
+                        .normal
+                        .recv_timeout(Duration::from_millis(100))
+                        .is_err()
+                );
+            });
+            assert!(matches!(
+                client.deliver_once(&retained),
+                Err(ClientError::Context)
+            ));
+            actor.join().unwrap();
+            let receipt: ReceiptRecord =
+                serde_json::from_slice(&fs::read(client.receipt_file(&retained).unwrap()).unwrap())
+                    .unwrap();
+            assert!(receipt.response.status == ResponseStatus::Unknown);
         }
     }
 

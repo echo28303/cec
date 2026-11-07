@@ -970,6 +970,7 @@ impl Run {
                 Staking::Status
                 | Staking::LookupDeposit { .. }
                 | Staking::LookupAdopt { .. }
+                | Staking::LookupConfirmation { .. }
                 | Staking::Prove { .. }
                 | Staking::Check { .. }
                 | Staking::Submit { .. }
