@@ -125,6 +125,10 @@ cannot trigger financial execution. The SDK repeats only the exact lookup after
 a lost reply; its completed informational reply may use the same one-shot cached
 handoff. The controller retains the original request and receipt and records the
 new observation separately, including its provenance in final reconciliation.
+Within a still-live original Confirm invocation, explicit continuation also
+looks up completion first. Only a validated incomplete result may repeat the
+original private effects, after rechecking the same owner and unchanged parent
+immediately before dispatch. Lost/unknown reads grant no fallback permission.
 
 Archive recovery uses the publication limit from the authenticated capacity for
 owner controls, retained transactions and native ancestry. It retains and checks

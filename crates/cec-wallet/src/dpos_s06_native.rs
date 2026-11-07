@@ -1058,7 +1058,9 @@ impl Run {
                 )?
             } else if was_retained && original_confirmation {
                 ck(
-                    client.continue_original_staking_confirmation(&retained),
+                    client.continue_original_staking_confirmation(&retained, || {
+                        owner_live() && Instant::now() < deadline
+                    }),
                     "S06_CONTINUE_ORIGINAL_CONFIRMATION",
                 )?
             } else if was_retained {
@@ -1076,7 +1078,9 @@ impl Run {
                 // a lost prepare never authorizes another randomized plan.
                 response = if original_confirmation {
                     ck(
-                        client.continue_original_staking_confirmation(&retained),
+                        client.continue_original_staking_confirmation(&retained, || {
+                            owner_live() && Instant::now() < deadline
+                        }),
                         "S06_CONTINUE_ORIGINAL_CONFIRMATION",
                     )?
                 } else {
