@@ -44,13 +44,12 @@ fn open_from_genesis(
     genesis: &ApplicationGenesis,
     descriptor: &PagedStateDescriptor,
 ) -> Result<PagedLedger, ReplayError> {
-    let initialized = genesis.ledger().descriptor();
-    Ok(PagedLedger::open_nam(
+    // Reuse the independently authenticated startup ledger. Re-parsing only
+    // its serialized descriptor would discard the checked native genesis
+    // binding that Swap pages require on every reopen.
+    Ok(PagedLedger::open_from_genesis(
         directory,
-        initialized.bytes(),
-        initialized.nam_genesis().bytes(),
-        genesis.initialization_trust(),
-        initialized.nam_artifacts(),
+        genesis.ledger(),
         descriptor,
     )?)
 }
