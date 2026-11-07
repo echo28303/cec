@@ -420,6 +420,12 @@ request/receipt for diagnosis. `continue_original_swap` requires the exact
 original attempted Fund/Claim/Refund and matching retained receipt, then sends
 only Continue for that ID. It does not replace the original request or receipt.
 
+Local S04 submission shares the caller's finite I/O allowance across at most
+three attempts. Only a decoded prequeue `NotReady` with no DATA permits another
+attempt, which receives only the measured unused allowance. Each attempt still
+uses the original absolute parent and fresh write authorization. Transport errors
+and missing acknowledgements grant no retry.
+
 Continue first refreshes authenticated native history. An included original is
 observed without resubmission. An uncommitted outbox whose durable initial
 protection is already established stays guarded. Before initial protection,

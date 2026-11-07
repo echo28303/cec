@@ -71,26 +71,27 @@ impl SubmissionTransport<'_> {
 
 /// Only the exact decoded prequeue refusal permits another local attempt.
 /// Each call reruns the checked transport's readiness and write authorization.
-/// Divide the original I/O allowance rather than granting another allowance;
+/// Carry only the original I/O allowance left after each decoded response;
 /// synchronous guards remain bounded by the same absolute caller parent.
 fn submit_with_prequeue_notready(
     retry: bool,
     timeout: Duration,
     deadline: Option<std::time::Instant>,
-    mut post: impl FnMut(Duration) -> cec_api::Result<cec_api::Response>,
+    mut post: impl FnMut(Duration) -> cec_api::Result<(cec_api::Response, Duration)>,
 ) -> cec_api::Result<cec_api::Response> {
     let attempts = if retry { 3 } else { 1 };
-    let allowance = timeout / attempts;
-    if allowance.is_zero() {
+    let mut remaining = timeout;
+    if remaining.is_zero() {
         return Err(cec_api::Code::Unavailable);
     }
     for attempt in 1..=attempts {
-        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+        if remaining.is_zero() || deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err(cec_api::Code::Unavailable);
         }
         // Err includes uncertain transport, guard and response-hook failures.
         // None of those authorize another HTTP request.
-        let response = post(allowance)?;
+        let (response, unspent) = post(remaining)?;
+        remaining = remaining.min(unspent);
         if !response.ok {
             eprintln!(
                 "PNDR_SUBMIT stage=NATIVE_RESPONSE attempt={attempt} api_code={}",
@@ -1857,12 +1858,23 @@ impl WalletV2 {
             // Checked transport never changes policy or endpoint on failure.
             // Both HTTP implementations invoke this gate again on every actual
             // write, including later writes after backpressure or reply loss.
-            submit_with_prequeue_notready(
-                selection.retry_prequeue_notready(genesis, &request),
-                timeout,
-                deadline,
-                |allowance| selection.post_guarded(&request, max_response, allowance, &mut guard),
-            )
+            let retry = selection.retry_prequeue_notready(genesis, &request);
+            submit_with_prequeue_notready(retry, timeout, deadline, |allowance| {
+                #[cfg(feature = "pndr-local-network-candidate")]
+                if retry && let SubmissionTransport::Local(local) = &selection {
+                    return local.post_guarded_accounted(
+                        &request,
+                        max_response,
+                        allowance,
+                        &mut guard,
+                    );
+                }
+                // Private and nonretry operations retain their existing
+                // single-call transport and have no subsequent allowance.
+                selection
+                    .post_guarded(&request, max_response, allowance, &mut guard)
+                    .map(|response| (response, Duration::ZERO))
+            })
         };
         eprintln!("PNDR_SUBMIT stage=GUARDED_HTTP returned");
         if let Some(error) = guard_failure {

@@ -294,8 +294,19 @@ impl CheckedLocalSelection {
         request: &cec_api::Request,
         maximum: usize,
         timeout: Duration,
-        mut guard: F,
+        guard: F,
     ) -> cec_api::Result<cec_api::Response> {
+        self.post_guarded_accounted(request, maximum, timeout, guard)
+            .map(|(response, _)| response)
+    }
+
+    pub(crate) fn post_guarded_accounted<F: FnMut() -> cec_api::Result<()>>(
+        &self,
+        request: &cec_api::Request,
+        maximum: usize,
+        timeout: Duration,
+        mut guard: F,
+    ) -> cec_api::Result<(cec_api::Response, Duration)> {
         if !matches!(
             request,
             cec_api::Request::SubmitPayment { .. }
@@ -324,39 +335,17 @@ impl CheckedLocalSelection {
             }
             guard()
         };
-        let response = match (deadline, &self.native_ready) {
-            (Some(deadline), Some(ready)) => {
-                cec_api::http::post_blocking_guarded_local_until_ready(
-                    self.address,
-                    request,
-                    maximum,
-                    timeout,
-                    deadline,
-                    checked_guard,
-                    || ready(),
-                )
-            }
-            (Some(deadline), None) => cec_api::http::post_blocking_guarded_local_until(
-                self.address,
-                request,
-                maximum,
-                timeout,
-                deadline,
-                checked_guard,
-            ),
-            // Preserve the original finite behavior when no caller supplied an
-            // absolute parent. Never invent a fresh long-lived allowance.
-            (None, None) => cec_api::http::post_blocking_guarded(
-                self.address,
-                request,
-                maximum,
-                timeout,
-                checked_guard,
-            ),
-            (None, Some(_)) => Err(cec_api::Code::Unavailable),
-        }?;
+        let (response, remaining) = cec_api::http::post_blocking_guarded_local_accounted(
+            self.address,
+            request,
+            maximum,
+            timeout,
+            deadline,
+            checked_guard,
+            self.native_ready.as_ref().map(|ready| move || ready()),
+        )?;
         self.observe_native_response(request, &response, deadline)?;
-        Ok(response)
+        Ok((response, remaining))
     }
 
     fn observe_native_response(

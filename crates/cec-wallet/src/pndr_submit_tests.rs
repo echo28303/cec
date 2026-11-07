@@ -25,20 +25,23 @@ use cec_api::{Code, Response};
 #[test]
 fn prequeue_notready_retries_same_closure_with_one_io_allowance() {
     let mut calls = 0;
-    let mut total = Duration::ZERO;
+    let mut allowances = Vec::new();
     let response = submit_with_prequeue_notready(true, Duration::from_secs(30), None, |io| {
         calls += 1;
-        total += io;
-        Ok(if calls == 3 {
+        allowances.push(io);
+        let response = if calls == 3 {
             Response::success(serde_json::json!({"status": "ACCEPTED"}))
         } else {
             Response::error(Code::NotReady)
-        })
+        };
+        // Transport accounting, not allocated grants: each completed
+        // exchange consumed seven seconds of the original thirty seconds.
+        Ok((response, io - Duration::from_secs(7)))
     })
     .unwrap();
     assert!(response.ok);
     assert_eq!(calls, 3);
-    assert_eq!(total, Duration::from_secs(30));
+    assert_eq!(allowances, [30, 23, 16].map(Duration::from_secs));
 }
 
 #[test]
@@ -68,8 +71,8 @@ fn prequeue_notready_never_retries_errors_or_other_response_shapes() {
         let mut calls = 0;
         let actual = submit_with_prequeue_notready(enabled, Duration::from_secs(30), None, |io| {
             calls += 1;
-            assert_eq!(io, Duration::from_secs(if enabled { 10 } else { 30 }));
-            result.clone()
+            assert_eq!(io, Duration::from_secs(30));
+            result.clone().map(|response| (response, io))
         });
         assert_eq!(calls, 1);
         assert_eq!(actual.is_ok(), result.is_ok());
@@ -81,18 +84,145 @@ fn prequeue_notready_preserves_expired_parent_and_final_refusal() {
     let mut calls = 0;
     let expired = Some(std::time::Instant::now());
     assert!(
-        submit_with_prequeue_notready(true, Duration::from_secs(30), expired, |_| {
+        submit_with_prequeue_notready(true, Duration::from_secs(30), expired, |io| {
             calls += 1;
-            Ok(Response::error(Code::NotReady))
+            Ok((Response::error(Code::NotReady), io))
         })
         .is_err()
     );
     assert_eq!(calls, 0);
-    let response = submit_with_prequeue_notready(true, Duration::from_secs(30), None, |_| {
+    let response = submit_with_prequeue_notready(true, Duration::from_secs(30), None, |io| {
         calls += 1;
-        Ok(Response::error(Code::NotReady))
+        Ok((Response::error(Code::NotReady), io))
     })
     .unwrap();
     assert_eq!(calls, 3);
     assert_eq!(response.code, Some(Code::NotReady));
+}
+
+#[test]
+fn prequeue_notready_never_renews_or_dispatches_an_exhausted_allowance() {
+    let mut calls = 0;
+    let result = submit_with_prequeue_notready(true, Duration::from_secs(30), None, |io| {
+        calls += 1;
+        assert_eq!(io, Duration::from_secs(30));
+        // Even an overstated transport remainder cannot expand the grant.
+        Ok((
+            Response::error(Code::NotReady),
+            if calls == 1 {
+                Duration::from_secs(60)
+            } else {
+                Duration::ZERO
+            },
+        ))
+    });
+    assert_eq!(result.unwrap_err(), Code::Unavailable);
+    assert_eq!(calls, 2, "no third dispatch after I/O exhaustion");
+}
+
+#[test]
+fn prequeue_notready_real_tcp_shares_remaining_io_and_stops_on_timeout() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Instant;
+    // Transport scheduling only: no native candidate, wallet or financial
+    // dispatch. The production client parses delayed headers on two actual
+    // exchanges. The fixture reads bounded requests and owns its one thread.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let entries = Arc::new(AtomicUsize::new(0));
+    let entered = entries.clone();
+    let server = std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(4);
+        while entered.load(Ordering::SeqCst) < 2 && Instant::now() < end {
+            let (mut stream, _) = match listener.accept() {
+                Ok(stream) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("fixture accept: {error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut received = Vec::new();
+            loop {
+                let mut bytes = [0; 1024];
+                let n = stream.read(&mut bytes).unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&bytes[..n]);
+                assert!(received.len() <= 4096);
+                if let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&received[..end]).unwrap();
+                    let size: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|size| size.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if received.len() >= end + 4 + size {
+                        break;
+                    }
+                }
+            }
+            let attempt = entered.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(if attempt == 0 { 450 } else { 900 }));
+            let raw = serde_json::to_vec(&if attempt == 0 {
+                Response::error(Code::NotReady)
+            } else {
+                Response::success(serde_json::json!({"unexpected_late_reply":true}))
+            })
+            .unwrap();
+            // The second response deliberately arrives after client timeout.
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                raw.len()
+            );
+            let _ = stream.write_all(&raw);
+        }
+    });
+    let parent = Instant::now() + Duration::from_secs(5);
+    let mut allowances = Vec::new();
+    let result =
+        submit_with_prequeue_notready(true, Duration::from_millis(900), Some(parent), |io| {
+            allowances.push(io);
+            cec_api::http::post_blocking_guarded_local_accounted(
+                address,
+                &cec_api::Request::GetHealth,
+                1024,
+                io,
+                Some(parent),
+                || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    Ok(())
+                },
+                None::<fn() -> cec_api::Result<()>>,
+            )
+        });
+    server.join().unwrap();
+    assert_eq!(result.unwrap_err(), Code::Unavailable);
+    assert_eq!(
+        allowances.len(),
+        2,
+        "uncertain timeout cannot authorize a third request"
+    );
+    assert_eq!(entries.load(Ordering::SeqCst), 2);
+    assert_eq!(allowances[0], Duration::from_millis(900));
+    assert!(allowances[1] <= Duration::from_millis(450));
+    assert!(
+        allowances[1] > Duration::from_millis(250),
+        "guards are excluded from spent I/O"
+    );
 }
