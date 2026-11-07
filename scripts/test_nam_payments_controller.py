@@ -893,5 +893,100 @@ class FeeContinuationChecks(unittest.TestCase):
                 self.assertEqual(polls,[None])
 
 
+class S04SnapshotChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.driver = controller.module('swaps_s04_controller_checks', Path(__file__).with_name('swaps-s04.py'))
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root/'results').mkdir()
+        selected = patch.object(self.driver.base, 'ROOT', self.root)
+        selected.start()
+        self.addCleanup(selected.stop)
+        self.journey = self.driver.Journey.__new__(self.driver.Journey)
+        self.journey.height = lambda: self.fail('retained evidence must not poll native state')
+        self.journey.step = lambda *args, **kwargs: self.fail('retained evidence must not launch another phase')
+
+    def pair(self, owner=1, height=7):
+        # Synthetic readback DATA only; these tests do not establish native
+        # authentication, wallet recovery or financial completion.
+        snapshot = dict(height=height, owner=self.driver.DEVICES[owner], state_hash='11'*32,
+                        balances={}, notes=[])
+        state = dict(height=height, consensus_time=dict(seconds=123, nanos=0), native_context={},
+                     disk_reopened=True, restored=owner == 1, trade_ids=[], trade_closure_audited=True)
+        snapshot_path = self.root/f's04-retained-reopened-owner-{owner}-snapshot.json'
+        state_path = self.root/'results'/f'state-retained-{owner}.json'
+        snapshot_path.write_text(json.dumps(snapshot))
+        state_path.write_text(json.dumps(state))
+        return snapshot, state, snapshot_path, state_path
+
+    def refused(self, code, owners=(1,)):
+        original = {path: path.read_bytes() for path in self.root.rglob('*.json')}
+        with self.assertRaisesRegex(RuntimeError, code):
+            self.journey.snapshot('retained', owners)
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob('*.json')}, original)
+
+    def test_complete_retained_pairs_reuse_exact_rows_without_work(self):
+        expected = [self.pair(owner)[0] for owner in (2, 0, 1)]
+        original = {path: path.read_bytes() for path in self.root.rglob('*.json')}
+        self.assertEqual(self.journey.snapshot('retained', (2, 0, 1)), expected)
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob('*.json')}, original)
+
+    def test_missing_member_or_partial_owner_set_stays_guarded(self):
+        for missing in (2, 3):
+            with self.subTest(missing=missing):
+                self.pair()[missing].unlink()
+                self.refused('S04_PARTIAL_SNAPSHOT_CONTINUE_ORIGINAL_CUT')
+        self.pair()
+        self.refused('S04_PARTIAL_SNAPSHOT_CONTINUE_ORIGINAL_CUT', (1, 2))
+
+    def test_false_or_missing_audit_completion_flags_refuse(self):
+        for field in ('disk_reopened', 'trade_closure_audited'):
+            for value in (False, None, 1):
+                with self.subTest(field=field, value=value):
+                    _, state, _, path = self.pair()
+                    if value is None:
+                        del state[field]
+                    else:
+                        state[field] = value
+                    path.write_text(json.dumps(state))
+                    self.refused('S04_COMPLETED_SNAPSHOT_AUDIT')
+
+    def test_mismatched_audit_height_or_snapshot_owner_refuses(self):
+        for field, value in (('height', 8), ('height', True), ('owner', 'r')):
+            with self.subTest(field=field, value=value):
+                snapshot, state, snapshot_path, state_path = self.pair()
+                row, path = (snapshot, snapshot_path) if field == 'owner' else (state, state_path)
+                row[field] = value
+                path.write_text(json.dumps(row))
+                self.refused('S04_SNAPSHOT_AUDIT_OWNER_AND_CUT')
+
+    def test_multiple_owners_cannot_mix_retained_cuts(self):
+        self.pair(0)
+        for height, state_hash in ((8, '11'*32), (7, '22'*32)):
+            with self.subTest(height=height, state_hash=state_hash):
+                snapshot, _, path, _ = self.pair(1, height)
+                snapshot['state_hash'] = state_hash
+                path.write_text(json.dumps(snapshot))
+                self.refused('S04_SNAPSHOT_SHARED_CUT', (0, 1))
+
+    def test_new_snapshot_without_audit_cannot_be_reused_or_restarted(self):
+        self.journey.height = lambda: 8
+        calls = []
+        def incomplete_phase(*args, **kwargs):
+            calls.append((args, kwargs))
+            self.pair()[3].unlink()
+        self.journey.step = incomplete_phase
+        with self.assertRaisesRegex(RuntimeError, 'S04_COMPLETE_SNAPSHOT_AUDIT_PAIR'):
+            self.journey.snapshot('retained', (1,))
+        self.assertEqual(calls, [(('snapshot', 7), dict(CEC_SWAPS_S04_LABEL='retained', CEC_SWAPS_S04_OWNER='1'))])
+        self.journey.height = lambda: self.fail('partial evidence must not select a new cut')
+        self.journey.step = lambda *args, **kwargs: self.fail('partial evidence must not restart')
+        self.refused('S04_PARTIAL_SNAPSHOT_CONTINUE_ORIGINAL_CUT')
+
+
 if __name__ == '__main__':
     unittest.main()

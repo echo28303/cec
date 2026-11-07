@@ -388,6 +388,10 @@ owner actor, then reopens the indexed store once to check and save note
 eligibility and balances. That same-cut snapshot is not repeated under a second
 label. The separate reopened swap approval, context and native-history closure
 audits remain required, as do the snapshots across financial and loss boundaries.
+The controller reuses a retained snapshot only with its completed closure-audit
+result, both success flags, matching height and expected snapshot owner. Multiple
+owners must share the same height/state hash. Missing, partial or mismatched pairs
+stop before another observation; retained files are not replaced or repaired.
 
 The fixed committee retains the authenticated 240-block epoch schedule. Epoch
 authority changes still require financial handover. Before release, the S04

@@ -369,12 +369,31 @@ class Journey(base.Journey):
     def snapshot(self,name,owners=(0,1,2)):
         root = base.ROOT
         retained = [root/f's04-{name}-reopened-owner-{owner}-snapshot.json' for owner in owners]
-        if all(p.exists() for p in retained):return [read(p) for p in retained]
-        need(not any(p.exists() for p in retained), 'S04_PARTIAL_SNAPSHOT_CONTINUE_ORIGINAL_CUT')
-        target = max(1,self.height()-1)
-        for owner in owners:
-            self.step('snapshot',target,CEC_SWAPS_S04_LABEL=name,CEC_SWAPS_S04_OWNER=str(owner))
-        return [read(root/f's04-{name}-reopened-owner-{owner}-snapshot.json') for owner in owners]
+        audits = [root/'results'/f'state-{name}-{owner}.json' for owner in owners]
+        present = [os.path.lexists(p) for p in (*retained,*audits)]
+        # The note snapshot is written before the separate swap closure audit.
+        # A partial pair is retained uncertainty, never authority to skip that
+        # audit or run another observation at a newer cut.
+        need(not any(present) or all(present), 'S04_PARTIAL_SNAPSHOT_CONTINUE_ORIGINAL_CUT')
+        if not any(present):
+            target = max(1,self.height()-1)
+            for owner in owners:
+                self.step('snapshot',target,CEC_SWAPS_S04_LABEL=name,CEC_SWAPS_S04_OWNER=str(owner))
+        need(all(p.is_file() and not p.is_symlink() for p in (*retained,*audits)), 'S04_COMPLETE_SNAPSHOT_AUDIT_PAIR')
+        rows = []
+        for owner,path,audit in zip(owners,retained,audits):
+            row,state = read(path),read(audit)
+            need(isinstance(row,dict) and isinstance(state,dict)
+                 and state.get('disk_reopened') is True and state.get('trade_closure_audited') is True,
+                 'S04_COMPLETED_SNAPSHOT_AUDIT')
+            need(type(row.get('height')) is int and 0 < row['height'] < 4095
+                 and type(state.get('height')) is int and state['height'] == row['height']
+                 and row.get('owner') == DEVICES[owner], 'S04_SNAPSHOT_AUDIT_OWNER_AND_CUT')
+            need(isinstance(row.get('state_hash'),str) and len(row['state_hash']) == 64
+                 and all(c in '0123456789abcdef' for c in row['state_hash']), 'S04_SNAPSHOT_STATE_HASH')
+            rows.append(row)
+        need(len({(row['height'],row['state_hash']) for row in rows}) == 1, 'S04_SNAPSHOT_SHARED_CUT')
+        return rows
 
     def command(self,label,owner,operation,drop=False,original_label=None):
         root = base.ROOT
