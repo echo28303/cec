@@ -2354,6 +2354,37 @@ class S06ResidentControllerTests(unittest.TestCase):
             (root/'results/new-close-prove-candidate.json').write_text('{}')
             self.assertEqual(ns['settle'](runner,'new-close',1,{}),confirmed['response']['staking'])
 
+    def test_confirmed_resident_export_continuation_keeps_original_parent_and_never_dispatches(self):
+        for expired in (False,True):
+            with self.subTest(expired=expired), tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+                ns=self.load(root,'settle'); parent=time.monotonic_ns()+30*10**9
+                original=time.monotonic_ns()-1 if expired else parent-10**9
+                (root/'requests/new-close-session.json').write_text('{}')
+                (root/'results/new-close-session.json').write_text(json.dumps(dict(identity=dict(original_deadline_monotonic_ns=str(original)))))
+                confirmed=dict(response=dict(staking=dict(transaction='11'*32,height=9)))
+                (root/'results/new-close-confirmed.json').write_text(json.dumps(confirmed))
+                retained={p:p.read_bytes() for folder in ('requests','results') for p in (root/folder).iterdir()}
+                calls=[]
+                def forbidden(*args,**kwargs):self.fail('confirmed operation redispatched')
+                runner=types.SimpleNamespace(capture=types.SimpleNamespace(deadline_ns=parent),roles={},
+                    resident_fresh=forbidden,settle_resident=forbidden,prepare_staking=forbidden,command=forbidden)
+                def phase(capture,roles,name,height,**env):
+                    calls.append(name); self.assertEqual(name,'owner-session-export'); self.assertEqual(height,10)
+                    self.assertEqual(env['CEC_NAM_PHASE_DEADLINE_NS'],str(original))
+                    self.assertEqual(env['CEC_DPOS_S06_SESSION'],str(root/'requests/new-close-session.json'))
+                    (root/'results/new-close-session-finished.json').write_text(json.dumps(dict(operation_complete=True)))
+                    (root/'results/new-close-prove-candidate.json').write_text('{}')
+                ns['phase']=phase
+                if expired:
+                    with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_EXPORT_PARENT_EXPIRED$'):
+                        ns['settle'](runner,'new-close',1,forbidden)
+                    self.assertEqual(calls,[])
+                else:
+                    self.assertEqual(ns['settle'](runner,'new-close',1,forbidden),confirmed['response']['staking'])
+                    self.assertEqual(calls,['owner-session-export'])
+                self.assertTrue(all(p.read_bytes()==raw for p,raw in retained.items()))
+
 
 
 

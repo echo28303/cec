@@ -172,8 +172,15 @@ fn session_staking_response(record: &Value, observed_only: bool) -> Check<&Value
 }
 
 fn session_plan_row<'a>(status: &'a Value, plan: &str) -> Check<&'a Value> {
+    // Export uses immutable plan/candidate bindings after full Confirm. A cached
+    // informational DTO carries those bindings, never current spend authority.
+    // Normalize only a copy for the existing closed-shape validator.
+    let mut shape = status.clone();
+    if shape["freshness"] == "cached" {
+        shape["freshness"] = json!("current");
+    }
     need(
-        crate::dpos_owner::current_status_observation(status),
+        crate::dpos_owner::current_status_observation(&shape),
         "S06_EXPORT_STATUS",
     )?;
     let mut rows = status["plans"]
@@ -467,16 +474,31 @@ mod confirmed_public_export_tests {
         let check =
             |rows: &[Value; 4]| confirmed_candidate_lineage(&rows[0], &rows[1], &rows[2], &rows[3]);
         let expected = check(&original).unwrap();
-        assert!(
-            confirmed_public_candidate(&artifact(&candidate), &expected, &candidate.body.context)
-                .is_ok()
-        );
+        assert!(confirmed_public_candidate(
+            &artifact(&candidate),
+            &expected,
+            &candidate.body.context
+        )
+        .is_ok());
         let mut completed = original.clone();
         let confirmation = &mut completed[3]["response"]["staking"];
         confirmation["schema"] = json!("cec-dpos-confirmation-observation-v1");
         confirmation["freshness"] = json!("current");
         confirmation["completed"] = json!(true);
         assert!(check(&completed).is_ok());
+        completed[1]["status"]["freshness"] = json!("cached");
+        completed[2]["status"]["freshness"] = json!("cached");
+        completed[3]["response"]["staking"]["freshness"] = json!("cached");
+        assert!(check(&completed).is_ok());
+        assert_eq!(completed[1]["status"]["freshness"], "cached");
+        for invalid in ["unknown", "expired"] {
+            let mut wrong = completed.clone();
+            wrong[1]["status"]["freshness"] = json!(invalid);
+            assert!(check(&wrong).is_err());
+        }
+        let mut wrong = completed.clone();
+        wrong[1]["status"]["unexpected"] = json!(true);
+        assert!(check(&wrong).is_err());
         completed[3]["response"]["staking"]["completed"] = json!(false);
         assert!(check(&completed).is_err());
         for (row, path, value) in [
@@ -550,6 +572,34 @@ mod confirmed_public_export_tests {
         assert!(check(&records).is_err());
     }
     #[test]
+    #[ignore = "retained completed session records required; no wallet or service access"]
+    fn retained_completed_session_lineage() {
+        let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_RETAINED_SESSION").unwrap());
+        let session: OwnerSession = serde_json::from_slice(&read(&path, 16384).unwrap()).unwrap();
+        let root = path.parent().unwrap().parent().unwrap();
+        assert!(cec_core::pndr_dpos_s06_binding::is_fixture_root(root));
+        assert_eq!(
+            path,
+            root.join("requests")
+                .join(format!("{}-session.json", session.label))
+        );
+        let records = ["prepare", "prove", "submit", "confirmed"].map(|suffix| {
+            serde_json::from_slice::<Value>(
+                &read(
+                    &root
+                        .join("results")
+                        .join(format!("{}-{suffix}.json", session.label)),
+                    65536,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        });
+        assert!(
+            confirmed_candidate_lineage(&records[0], &records[1], &records[2], &records[3]).is_ok()
+        );
+    }
+    #[test]
     fn public_wire_export_refuses_wrong_bindings_kinds_and_encodings() {
         let candidate = wire();
         let rows = records(&candidate);
@@ -580,10 +630,12 @@ mod confirmed_public_export_tests {
             transaction: expected.transaction,
             candidate_sha256: Sha256::digest(changed_proof.encode().unwrap()).into(),
         };
-        assert!(
-            confirmed_public_candidate(&crossed_wire, &crossed_expected, &candidate.body.context)
-                .is_err()
-        );
+        assert!(confirmed_public_candidate(
+            &crossed_wire,
+            &crossed_expected,
+            &candidate.body.context
+        )
+        .is_err());
         let mut transfer = candidate.clone();
         transfer.body.kind = Kind::Transfer;
         transfer.body.outputs = vec![field(10)];
@@ -591,14 +643,12 @@ mod confirmed_public_export_tests {
             transaction: transfer.identity().unwrap(),
             candidate_sha256: Sha256::digest(transfer.encode().unwrap()).into(),
         };
-        assert!(
-            confirmed_public_candidate(
-                &artifact(&transfer),
-                &transfer_expected,
-                &transfer.body.context
-            )
-            .is_err()
-        );
+        assert!(confirmed_public_candidate(
+            &artifact(&transfer),
+            &transfer_expected,
+            &transfer.body.context
+        )
+        .is_err());
         let mut trailing = candidate.encode().unwrap();
         trailing.push(0);
         for encoded in [
@@ -958,12 +1008,10 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
                 response.staking = staking;
                 message.reply.send(response).unwrap();
             }
-            assert!(
-                inbox
-                    .normal
-                    .recv_timeout(Duration::from_millis(100))
-                    .is_err()
-            );
+            assert!(inbox
+                .normal
+                .recv_timeout(Duration::from_millis(100))
+                .is_err());
         });
         let link = directory.join("one-child.json");
         let response = continue_refused_preparation(&client, &original, &link, &absent).unwrap();
@@ -1224,6 +1272,106 @@ impl Run {
         )
     }
 
+    // Observation-only continuation after a healthy joined owner and full
+    // private Confirm. It cannot start an actor or issue a financial command.
+    fn s06_owner_session_export(&self) -> Check {
+        let (session, mut identity) = self.s06_session_input()?;
+        let result = |path: &Path| -> Check<Value> {
+            ck(
+                serde_json::from_slice(&read(path, 65536)?),
+                "S06_EXPORT_RESULT",
+            )
+        };
+        let admission_path = self
+            .root
+            .join("results")
+            .join(format!("{}-session.json", session.label));
+        let admission = result(&admission_path)?;
+        let runtime = result(&self.root.join("runtime.json"))?;
+        let original_executable = &admission["identity"]["executable_sha256"];
+        need(
+            original_executable == &identity["executable_sha256"]
+                || original_executable == &runtime["roles"]["wallet_test"]["sha256_hex"],
+            "S06_EXPORT_ORIGINAL_OWNER_EXECUTABLE",
+        )?;
+        identity["executable_sha256"] = original_executable.clone();
+        need(
+            admission["identity"] == identity,
+            "S06_EXPORT_ORIGINAL_ADMISSION",
+        )?;
+        let pid = admission["owner_pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 1)
+            .ok_or("S06_EXPORT_OWNER_IDENTITY")?;
+        let start = admission["owner_start"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or("S06_EXPORT_OWNER_IDENTITY")?;
+        if ck(
+            Path::new(&format!("/proc/{pid}/stat")).try_exists(),
+            "S06_EXPORT_OWNER_IDENTITY",
+        )? {
+            need(
+                session_process_start(pid)? != start,
+                "S06_EXPORT_OWNER_STILL_LIVE",
+            )?;
+        }
+        let report_path = self
+            .root
+            .join(format!("s06-{}-session-actor.json", session.label));
+        need(
+            admission["actor_report"] == json!(report_path),
+            "S06_EXPORT_ORIGINAL_REPORT",
+        )?;
+        let report = result(&report_path)?;
+        need(
+            report["schema"] == "cec-pndr-owner-runtime-v3"
+                && report["outcome"] == "stopped"
+                && ["terminal_error", "terminal_stage", "terminal_wallet_error"]
+                    .iter()
+                    .all(|k| report.get(*k) == Some(&Value::Null))
+                && report["worker_failures"] == 0
+                && self
+                    .root
+                    .join("requests")
+                    .join(format!("{}-session-stop.retained", session.label))
+                    .is_file(),
+            "S06_EXPORT_HEALTHY_JOIN_REQUIRED",
+        )?;
+        let finished = self
+            .root
+            .join("results")
+            .join(format!("{}-session-finished.json", session.label));
+        need(!finished.exists(), "S06_EXPORT_COMPLETION_ALREADY_RETAINED")?;
+        let prepared = result(
+            &self
+                .root
+                .join("results")
+                .join(format!("{}-prepare.json", session.label)),
+        )?;
+        self.s06_export_confirmed_public_candidate(
+            &session,
+            &prepared,
+            &self
+                .root
+                .join("results")
+                .join(format!("{}-prove.json", session.label)),
+            &self
+                .root
+                .join("results")
+                .join(format!("{}-confirmed.json", session.label)),
+            fees::phase_deadline()?,
+        )?;
+        save(
+            &finished,
+            &json!({"schema":"cec-dpos-s06-owner-session-finished-v1",
+            "label":session.label,"owner":session.owner,"actor_report":report_path,
+            "healthy":true,"candidate_exported":true,"operation_complete":true,
+            "export_reconciled":true,"original_admission_sha256":hex::encode(Sha256::digest(read(&admission_path,16384)?))}),
+        )
+    }
+
     fn s06_export_confirmed_public_candidate(
         &self,
         session: &OwnerSession,
@@ -1282,13 +1430,18 @@ impl Run {
         )?;
         // Full Confirm selected this branch. Missing or invalid public DATA
         // fails closed; it never initiates another private reopen or submission.
-        save(
-            &self
-                .root
-                .join("results")
-                .join(format!("{}-prove-candidate.json", session.label)),
-            &export,
-        )
+        let path = self
+            .root
+            .join("results")
+            .join(format!("{}-prove-candidate.json", session.label));
+        if path.exists() {
+            need(
+                result(&path)? == export,
+                "S06_EXPORT_RETAINED_CANDIDATE_CHANGED",
+            )
+        } else {
+            save(&path, &export)
+        }
     }
 
     fn s06_export_candidate(
@@ -2198,7 +2351,7 @@ fn native_s06_phase() {
             std::env::var_os("CEC_DPOS_S06_SESSION").is_none()
                 || matches!(
                     phase.as_str(),
-                    "owner-session" | "owner-session-stop" | "command"
+                    "owner-session" | "owner-session-stop" | "owner-session-export" | "command"
                 ),
             "S06_SESSION_PHASE",
         )?;
@@ -2221,6 +2374,7 @@ fn native_s06_phase() {
             "command" => run.s06_command(height),
             "owner-session" => run.s06_owner_session(height),
             "owner-session-stop" => run.s06_owner_session_stop(),
+            "owner-session-export" => run.s06_owner_session_export(),
             "fee-advice-readonly" => run.s06_fee_advice_readonly(height),
             "transfer" => run.s06_transfer(height, false),
             "transfer-prepare" => run.s06_transfer(height, true),

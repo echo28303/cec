@@ -589,6 +589,17 @@ class Journey(base.Journey):
         if (root/'results'/f'{label}-confirmed.json').exists():
             if (root/'requests'/f'{label}-session.json').exists():
                 closed = root/'results'/f'{label}-session-finished.json'
+                if not closed.exists():
+                    need((root/'results'/f'{label}-session.json').is_file(),
+                         'S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL')
+                    admission = read(root/'results'/f'{label}-session.json')
+                    deadline = int(admission['identity']['original_deadline_monotonic_ns'])
+                    need(time.monotonic_ns() < deadline <= self.capture.deadline_ns,
+                         'S06_ORIGINAL_EXPORT_PARENT_EXPIRED')
+                    confirmed = read(root/'results'/f'{label}-confirmed.json')['response']['staking']
+                    phase(self.capture,self.roles,'owner-session-export',confirmed['height']+1,
+                          CEC_DPOS_S06_SESSION=str(root/'requests'/f'{label}-session.json'),
+                          CEC_NAM_PHASE_DEADLINE_NS=str(deadline))
                 need(closed.is_file() and read(closed).get('operation_complete') is True
                      and (root/'results'/f'{label}-prove-candidate.json').is_file(),
                      'S06_RESIDENT_INCOMPLETE_QUERY_ORIGINAL')
