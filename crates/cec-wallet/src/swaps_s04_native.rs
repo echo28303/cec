@@ -23,7 +23,12 @@ fn payment_checkpointed(tx: &str, row: &Value) -> Check<bool> {
     if row["status"] == "CHECKPOINTED" {
         return Ok(true);
     }
-    if row["status"] == "UNKNOWN" && !row["last_error"].is_null() {
+    // S04's availability relay does not finish a failed collector's receipt.
+    // Retained partial signatures remain uncertain; stop this journey without
+    // treating their presence as ongoing collection or permitting a resend.
+    if matches!(row["status"].as_str(), Some("UNKNOWN" | "PENDING_UNKNOWN"))
+        && !row["last_error"].is_null()
+    {
         return Err(format!(
             "S04_COLLECTOR_ERROR_OUTCOME_UNCERTAIN {}",
             json!({"transaction":tx,"status":row["status"],"last_error":row["last_error"]})
@@ -36,18 +41,25 @@ fn collector_error_retains_uncertainty_and_checkpoint_dominates_stale_error() {
     let tx = "12".repeat(32);
     assert!(!payment_checkpointed(&tx, &json!({"status":"UNKNOWN","last_error":null})).unwrap());
     for status in ["PENDING_UNKNOWN", "FINAL_NOT_YET_SPENDABLE"] {
+        assert!(!payment_checkpointed(&tx, &json!({"status":status,"last_error":null})).unwrap());
+    }
+    assert!(
+        !payment_checkpointed(
+            &tx,
+            &json!({"status":"FINAL_NOT_YET_SPENDABLE","last_error":"UNAVAILABLE"})
+        )
+        .unwrap()
+    );
+    for status in ["UNKNOWN", "PENDING_UNKNOWN"] {
+        let error = payment_checkpointed(&tx, &json!({"status":status,"last_error":"UNAVAILABLE"}))
+            .unwrap_err();
         assert!(
-            !payment_checkpointed(&tx, &json!({"status":status,"last_error":"NOT_READY"})).unwrap()
+            error.contains(&tx)
+                && error.contains(status)
+                && error.contains("UNAVAILABLE")
+                && error.contains("OUTCOME_UNCERTAIN")
         );
     }
-    let error = payment_checkpointed(&tx, &json!({"status":"UNKNOWN","last_error":"NOT_READY"}))
-        .unwrap_err();
-    assert!(
-        error.contains(&tx)
-            && error.contains("UNKNOWN")
-            && error.contains("NOT_READY")
-            && error.contains("OUTCOME_UNCERTAIN")
-    );
     assert!(
         payment_checkpointed(
             &tx,

@@ -387,6 +387,11 @@ guarded when the existing idempotent steps cannot complete. Native admission che
 before new-candidate verification and again before queueing; complete retained
 receipts keep their existing authenticated relay path without new signatures. A prequeue refusal
 does not change an already admitted operation's uncertain outcome.
+Reference and full Publish framing use the same authenticated authority-bound
+certificate limit; certificate verification still selects its own historical
+authority. S04's availability relay does not complete a failed collector's
+receipt. A retained partial publication and collector error stop the S04 journey
+as uncertain, without unlocking inputs or authorizing a resend.
 
 The selected loss case saves Bob's original kit and independently checked trust
 card before any swap, protects an original escrow, then makes his original device

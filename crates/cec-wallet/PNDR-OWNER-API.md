@@ -430,9 +430,12 @@ and missing acknowledgements grant no retry.
 Original-ID `CommandStatus` reads use the same finite observation waits and
 same-ID late-result cache as the equivalent contact-payment query. They do not
 authorize delivery or submission. A reported collector error remains an uncertain
-payment outcome. The S04 controller records an `UNKNOWN` outcome with a collector
-error and stops that journey; pending and final-receipt states continue within the
-original deadline. No error grants permission to release inputs or retry.
+payment outcome. The S04 controller records `UNKNOWN` or `PENDING_UNKNOWN` with
+a collector error and stops that journey without an absence claim. S04's
+availability relay does not finish a failed collector's receipt. Pending states
+without an error and final-receipt states continue within the original deadline;
+an authenticated checkpoint wins over a retained error. No error grants
+permission to release inputs or retry.
 
 Continue first refreshes authenticated native history. An included original is
 observed without resubmission. An uncommitted outbox whose durable initial

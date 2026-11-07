@@ -4,7 +4,7 @@ use crate::{Node, error, peer};
 use cec_api::{Code, Result};
 use cec_core::{
     Id,
-    certificate::Certificate,
+    certificate::{Certificate, Roster},
     wire::{Reader, put_bytes},
 };
 use cec_store::ArtifactKind;
@@ -49,6 +49,32 @@ pub(crate) fn lookup_count() -> u64 {
     LOOKUPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn parse_reference<'a>(
+    envelope: &'a [u8],
+    max_frame: usize,
+    max_payment: usize,
+    current_roster: &Roster,
+) -> Result<(Id, usize, Id, &'a [u8])> {
+    let mut reader = Reader::new(envelope, max_frame).map_err(error::core)?;
+    if reader.u16().map_err(error::core)? != VERSION {
+        return Err(Code::FastPathDisabled);
+    }
+    let tx = reader.fixed().map_err(error::core)?;
+    let length = reader.u32().map_err(error::core)? as usize;
+    if length > max_payment {
+        return Err(Code::Malformed);
+    }
+    let expected = reader.fixed::<32>().map_err(error::core)?;
+    // Match full Publish framing: native authorities carry a forty-byte tag.
+    // The ordinary signing path still authenticates the selected RC's own
+    // historical authority; this bound does not choose or verify that authority.
+    let rc = reader
+        .bytes(Certificate::max_size(current_roster).map_err(error::core)?)
+        .map_err(error::core)?;
+    reader.finish().map_err(error::core)?;
+    Ok((tx, length, expected, rc))
+}
+
 /// None means the unchanged complete Publish body. No remote fetch, reserve,
 /// signing, or certificate substitution occurs while resolving a reference.
 pub(crate) fn resolve<'a>(node: &Node, body: &'a [u8]) -> Result<Option<(Vec<u8>, &'a [u8])>> {
@@ -57,20 +83,12 @@ pub(crate) fn resolve<'a>(node: &Node, body: &'a [u8]) -> Result<Option<(Vec<u8>
     };
     node.require_ready()?;
     let limits = node.descriptor.limits();
-    let mut reader = Reader::new(envelope, limits.max_frame_bytes).map_err(error::core)?;
-    if reader.u16().map_err(error::core)? != VERSION {
-        return Err(Code::FastPathDisabled);
-    }
-    let tx = reader.fixed().map_err(error::core)?;
-    let length = reader.u32().map_err(error::core)? as usize;
-    if length > limits.max_transaction_bytes {
-        return Err(Code::Malformed);
-    }
-    let expected = reader.fixed::<32>().map_err(error::core)?;
-    let rc = reader
-        .bytes(Certificate::max_size(node.descriptor.roster()).map_err(error::core)?)
-        .map_err(error::core)?;
-    reader.finish().map_err(error::core)?;
+    let (tx, length, expected, rc) = parse_reference(
+        envelope,
+        limits.max_frame_bytes,
+        limits.max_transaction_bytes,
+        &node.current_roster()?,
+    )?;
     #[cfg(test)]
     LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
