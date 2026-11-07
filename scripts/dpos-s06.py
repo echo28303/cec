@@ -230,6 +230,7 @@ class Journey(base.Journey):
             exact(self.controller_selection,base.encoded(self.controller_correction))
         self.plan = policy(root/'reviewed-plan.json')
         self.capture.deadline_ns = retained_deadline if retained_deadline is not None else time.monotonic_ns()+self.plan['controller_seconds']*10**9
+        self.original_global_deadline_ns = self.capture.deadline_ns
         self.active_indices = [1,2,3] if (root/'operator-offline.json').exists() else [0,1,2,3]
         self.ordinal = time.time_ns()
         self.fee_height = 1
@@ -933,6 +934,47 @@ class Journey(base.Journey):
     def transfer_gate(self,label):
         root = base.ROOT
         original = 'transfer-'+label
+        if label == 'retain-exact-redemption-fee' and getattr(self,'fee_continuation',False):
+            # A separately approved prospective window never edits the expired
+            # original gate or the retained approval. It covers startup as well
+            # as this exact continuation, and cannot extend the global lifetime.
+            selection = root/'results/fee-transfer-continuation.json'
+            value = read(selection)
+            bindings = ('runtime.json','native/manifest.json','provider-plan',
+                'requests/retain-exact-redemption-fee.json',
+                'requests/retain-exact-redemption-fee-approval.json',
+                'results/readiness-gate-transfer-retain-exact-redemption-fee.json')
+            need(value.get('schema') == 'cec-dpos-s06-fee-continuation-v1'
+                 and value.get('root') == str(root) and value.get('label') == label
+                 and set(value.get('bindings',{})) == set(bindings)
+                 and all(value['bindings'][name] == sha(root/name) for name in bindings),
+                 'S06_EXACT_FEE_CONTINUATION_BINDINGS')
+            correction = self.controller_correction or {}
+            need(value.get('provider_daemon_build_id') is not None
+                 and value['provider_daemon_build_id'] == correction.get('provider_daemon_build_id')
+                 and value.get('owner_build_id') is not None
+                 and value.get('owner_build_id') == self.owner_build
+                 and value.get('provider_daemon_selection_sha256') is not None
+                 and value.get('provider_daemon_selection_sha256') == correction.get('provider_daemon_selection_sha256'),
+                 'S06_EXACT_FEE_CONTINUATION_ROLES')
+            old = read(root/bindings[-1])
+            issued,deadline = value.get('issued_ns'),value.get('deadline_ns')
+            need(old.get('schema') == 'cec-dpos-s06-readiness-gate-v1' and old.get('label') == original
+                 and type(issued) is int and type(deadline) is int
+                 and type(old.get('deadline_ns')) is int
+                 and old['deadline_ns'] <= issued <= time.monotonic_ns() < deadline
+                 and 0 < deadline-issued <= 3600*10**9
+                 and value.get('original_global_deadline_ns') == self.original_global_deadline_ns
+                 and deadline <= self.original_global_deadline_ns,
+                 'S06_FEE_CONTINUATION_BOUNDED_WINDOW')
+            continued = original+'-provider-correction'
+            exact(root/'results/fee-transfer-continuation-started.json',base.encoded(dict(
+                schema='cec-dpos-s06-fee-continuation-started-v1',
+                selection_sha256=sha(selection),gate_label=continued,deadline_ns=deadline)))
+            exact(root/'results'/f'readiness-gate-{continued}.json',base.encoded(dict(
+                schema='cec-dpos-s06-readiness-gate-v1',label=continued,deadline_ns=deadline)))
+            self.readiness_gate(continued,deadline/10**9)
+            return continued
         if label != 'held-before-removal':return original
         first_selection = root/'results/original-transfer-continuation.json'
         first_started = root/'results/original-transfer-continuation-started.json'
@@ -1348,6 +1390,14 @@ class Journey(base.Journey):
             selected = self.snapshot('retain-exact-redemption-fee-received',owners=(1,2))
             need(selected['height'] >= closed_exit['height'],'S06_FEE_SELECTION_AFTER_CLOSE')
             need(int(read(root/'s06-retain-exact-redemption-fee-received-owner-1-snapshot.json')['balances']['00'*32]) == retained_fees,'S06_EXACT_FEE_BEFORE_REDEMPTION')
+            if getattr(self,'fee_continuation',False):
+                save(root/'results/fee-transfer-continuation-complete.json',dict(
+                    status='FEE_SELECTION_COMPLETE_MAIN_NOT_COMPLETE',
+                    transaction=read(root/'results/retain-exact-redemption-fee.json')['transaction'],
+                    snapshot_height=selected['height'],retained_fee_atoms=retained_fees))
+                # Existing finally guards stop services before budget review;
+                # no Redeem, main PASS or stopped financial audit is implied.
+                return
             mature_claim = self.lineage_claim('restored-close-exit','restored-redeem',6,source_pool,'redeem',claims=selected['claims'])
             redemption = self.settle('restored-redeem',1,dict(op='redeem',fee=fee,claim=mature_claim['claim']))
             need(redemption['payout_atoms'] > fee+1 and redemption['payout_atoms']-1 > after_redeem_fees
@@ -1419,6 +1469,7 @@ def main():
     parser.add_argument('--owner-build')
     parser.add_argument('--controller-build')
     parser.add_argument('--provider-daemon-build',help='explicit server-only supplemental artifact; original enrolled worker pins stay unchanged')
+    parser.add_argument('--fee-continuation',action='store_true',help='separately approved bounded original fee transfer and intakes only; stop before Redeem')
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root
@@ -1430,12 +1481,21 @@ def main():
          'S06_PRIMARY_OWNER_ACTION')
     need(args.provider_daemon_build is None or (args.root == ROOTS[1] and args.action == 'resume'),
          'S06_PROVIDER_DAEMON_REQUIRES_EXPLICIT_RESUME')
+    need(not args.fee_continuation or (args.root == ROOTS[1] and args.action == 'resume'
+         and args.provider_daemon_build is not None and args.controller_build is not None),
+         'S06_FEE_CONTINUATION_REQUIRES_EXPLICIT_SUPPLEMENTS')
+    need(not args.fee_continuation or not (args.root/'results/fee-transfer-continuation-complete.json').exists(),
+         'S06_FEE_CONTINUATION_ALREADY_COMPLETE')
     if args.action == 'prepare':
         need(args.roles and args.plan and args.engine_guard_candidate,'S06_PREPARE_INPUTS')
         prepare(args)
     else:
         journey = Journey(controller_build=args.controller_build,owner_build=args.owner_build,
                           provider_daemon_build=args.provider_daemon_build)
+        journey.fee_continuation = args.fee_continuation
+        if args.fee_continuation:
+            gate = journey.transfer_gate('retain-exact-redemption-fee')
+            journey.capture.deadline_ns = min(journey.capture.deadline_ns,journey.readiness_gate(gate)['deadline_ns'])
         if args.action == 'phase':
             need(args.phase is not None,'S06_EXACT_PHASE')
             phase(journey.capture,journey.roles,args.phase,args.height)

@@ -1943,6 +1943,79 @@ class S06FastControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'^RETAINED_BYTES_CHANGED$'):
                 ns['subset_witness'](runner,7,held)
 
+    def fee_continuation_fixture(self,root):
+        for name in ['requests','results','native']:(root/name).mkdir()
+        ns = self.load(root,'readiness_gate','transfer_gate')
+        now = time.monotonic_ns()
+        runner = types.SimpleNamespace(fee_continuation=True,owner_build='ab'*32,
+            original_global_deadline_ns=now+8000*10**9,
+            capture=types.SimpleNamespace(deadline_ns=now+8000*10**9),
+            controller_correction=dict(provider_daemon_build_id='cd'*32,
+                provider_daemon_selection_sha256='ef'*32))
+        runner.readiness_gate = types.MethodType(ns['readiness_gate'],runner)
+        bindings = ['runtime.json','native/manifest.json','provider-plan',
+            'requests/retain-exact-redemption-fee.json',
+            'requests/retain-exact-redemption-fee-approval.json',
+            'results/readiness-gate-transfer-retain-exact-redemption-fee.json']
+        for name in bindings:(root/name).write_text('{}')
+        (root/bindings[-1]).write_text(json.dumps(dict(schema='cec-dpos-s06-readiness-gate-v1',
+            label='transfer-retain-exact-redemption-fee',deadline_ns=now-10**9)))
+        value = dict(schema='cec-dpos-s06-fee-continuation-v1',root=str(root),
+            label='retain-exact-redemption-fee',bindings={name:ns['sha'](root/name) for name in bindings},
+            owner_build_id=runner.owner_build,**runner.controller_correction,
+            issued_ns=now,deadline_ns=now+120*10**9,
+            original_global_deadline_ns=runner.original_global_deadline_ns)
+        selection = root/'results/fee-transfer-continuation.json'
+        selection.write_text(json.dumps(value))
+        return ns,runner,value,selection
+
+    def test_prospective_fee_window_keeps_original_approval_and_expiry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ns,runner,value,selection = self.fee_continuation_fixture(root)
+            old = {name:(root/name).read_bytes() for name in value['bindings']}
+            continued = ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+            self.assertEqual(runner.readiness_gate(continued)['deadline_ns'],value['deadline_ns'])
+            self.assertEqual({name:(root/name).read_bytes() for name in old},old)
+            started = (root/'results/fee-transfer-continuation-started.json').read_bytes()
+            # Reobserving the exact selection retains its window; no refill.
+            self.assertEqual(ns['transfer_gate'](runner,'retain-exact-redemption-fee'),continued)
+            self.assertEqual((root/'results/fee-transfer-continuation-started.json').read_bytes(),started)
+            value['deadline_ns'] += 10**9
+            selection.write_text(json.dumps(value))
+            with self.assertRaisesRegex(RuntimeError,'^RETAINED_BYTES_CHANGED$'):
+                ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+            self.assertEqual(runner.readiness_gate(continued)['deadline_ns'],value['deadline_ns']-10**9)
+            runner.fee_continuation = False
+            self.assertEqual(ns['transfer_gate'](runner,'retain-exact-redemption-fee'),
+                'transfer-retain-exact-redemption-fee')
+
+    def test_prospective_fee_window_refuses_context_and_budget_changes(self):
+        cases = [('provider','S06_EXACT_FEE_CONTINUATION_ROLES'),
+                 ('owner','S06_EXACT_FEE_CONTINUATION_ROLES'),
+                 ('approval','S06_EXACT_FEE_CONTINUATION_BINDINGS'),
+                 ('expired','S06_FEE_CONTINUATION_BOUNDED_WINDOW'),
+                 ('hour','S06_FEE_CONTINUATION_BOUNDED_WINDOW'),
+                 ('global','S06_FEE_CONTINUATION_BOUNDED_WINDOW'),
+                 ('global-overrun','S06_FEE_CONTINUATION_BOUNDED_WINDOW')]
+        for kind,error in cases:
+            with self.subTest(kind=kind),tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                ns,runner,value,selection = self.fee_continuation_fixture(root)
+                if kind=='provider':value['provider_daemon_build_id']='11'*32
+                if kind=='owner':value['owner_build_id']='11'*32
+                if kind=='approval':(root/'requests/retain-exact-redemption-fee-approval.json').write_text('{"changed":true}')
+                if kind=='expired':value['deadline_ns']=time.monotonic_ns()-1
+                if kind=='hour':value['deadline_ns']=value['issued_ns']+3601*10**9
+                if kind=='global':value['original_global_deadline_ns']+=1
+                if kind=='global-overrun':
+                    runner.original_global_deadline_ns=value['issued_ns']+60*10**9
+                    value['original_global_deadline_ns']=runner.original_global_deadline_ns
+                selection.write_text(json.dumps(value))
+                with self.assertRaisesRegex(RuntimeError,'^'+error+'$'):
+                    ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+                self.assertFalse((root/'results/fee-transfer-continuation-started.json').exists())
+
     def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
