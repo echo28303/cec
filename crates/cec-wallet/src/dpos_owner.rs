@@ -2138,9 +2138,8 @@ impl DposSubmitJob {
             {
                 return Err(cec_api::Code::Unavailable);
             }
-            self.authority
-                .check_current(self.selected)
-                .map_err(|_| cec_api::Code::Unavailable)?;
+            // The full head check already challenged both providers after Ready.
+            // Do not repeat that observation before opening the same request.
             Ok(())
         };
         let response = submit_with_readiness_retry(
