@@ -811,11 +811,13 @@ impl Run {
             .map_err(|_| "S04_OWNER")?;
         let name = std::env::var("CEC_SWAPS_S04_LABEL").map_err(|_| "S04_LABEL")?;
         need(selected < 3 && label(&name), "S04_SNAPSHOT_SCOPE")?;
-        self.observe(selected, target, &format!("s04-{name}-owner-{selected}"))?;
-        // observe stops its actor; snapshot reopens the actual indexed store.
-        self.snapshot(
+        // observe_named stops its actor and reopens the indexed store for the
+        // snapshot. Retain that checked result under the controller's final
+        // label instead of reopening and snapshotting the same cut twice.
+        self.observe_named(
             selected,
             target,
+            &format!("s04-{name}-owner-{selected}"),
             &format!("s04-{name}-reopened-owner-{selected}"),
         )?;
         let mut state = self.published(selected, &self.config(selected, target, false)?)?;

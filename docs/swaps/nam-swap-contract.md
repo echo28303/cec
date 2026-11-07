@@ -383,6 +383,12 @@ no authority. Fresh roots must be absent and nonsymlink; retained roots
 require authenticated same-fixture continuation without replacing identities,
 artifacts, histories or original service horizons.
 
+Each S04 snapshot observes through its selected authenticated cut, stops the
+owner actor, then reopens the indexed store once to check and save note
+eligibility and balances. That same-cut snapshot is not repeated under a second
+label. The separate reopened swap approval, context and native-history closure
+audits remain required, as do the snapshots across financial and loss boundaries.
+
 The fixed committee retains the authenticated 240-block epoch schedule. Epoch
 authority changes still require financial handover. Before release, the S04
 controller uses the existing authenticated seal, manifest, install and completion
