@@ -859,6 +859,8 @@ dependencies = [
  "cec-nam",
  "cec-store",
  "cec-swap-core",
+ "cec-wallet-catalog",
+ "cec-wallet-keys",
  "ed25519-dalek",
  "hex",
  "libc",

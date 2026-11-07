@@ -92,6 +92,10 @@ def phase(capture, roles, name, height=1, native_ready=None, **extra):
 def prepare(args):
     root = args.root
     plan = policy(args.plan)
+    wallet_w03 = bool(getattr(args, 'wallet_w03', False))
+    if wallet_w03:
+        need(plan['controller_seconds'] == 7200, 'W03_ORIGINAL_7200_PLAN')
+        plan = {**plan, 'history_address': args.w03_endpoints[-1]}
     need(root in ROOTS and not os.path.lexists(root),'S06_FRESH_ABSENT_ROOT')
     selected = read(args.roles)
     metadata = selected.pop('_build_metadata')
@@ -107,6 +111,22 @@ def prepare(args):
         controller_sha256=sha(Path(__file__)), shared_controller_sha256=sha(C/'scripts/nam-payments.py'),
         current_source_files={name:dict(sha256=sha(C/name),bytes=(C/name).stat().st_size) for name in ('scripts/dpos-s06.py','crates/cec-wallet/src/dpos_s06_native.rs','crates/cec-core/src/pndr_dpos_s06_binding.rs')},
         cargo_locks={str(p.relative_to(C)):sha(p) for p in [C/'Cargo.lock',C/'experiments/pndr-private/Cargo.lock',C/'experiments/pndr-mailbox/Cargo.lock']},build_metadata=metadata)
+    if wallet_w03:
+        provenance['scope'] = 'finite W03 S03 derived-account protected native integration'
+        names = ('scripts/wallet-w03-s03.py', 'crates/cec-wallet/src/wallet_accounts.rs',
+                 'crates/cec-wallet/src/wallet_w03_fixture.rs', 'crates/cec-wallet/src/wallet_w03_s03_native.rs',
+                 'crates/cec-wallet/src/pndr_owner_setup.rs', 'crates/cec-wallet/src/pndr_owner_runtime.rs',
+                 'crates/cec-wallet/src/dpos_genesis.rs', 'crates/cec-wallet/src/nam_payments_native.rs',
+                 'crates/cec-wallet/src/pndr_recovery.rs', 'crates/cec-wallet/src/pndr_send_protection.rs',
+                 'crates/cec-wallet/src/wallet_store.rs', 'crates/cec-wallet/src/lib.rs', 'crates/cec-wallet/Cargo.toml',
+                 'crates/cec-wallet/src/wallet_accounts/tests.rs', 'crates/cec-wallet/src/pndr_owner_setup_derived_tests.rs',
+                 'crates/cec-wallet-keys/src/lib.rs',
+                 'crates/cec-wallet-catalog/src/lib.rs', 'crates/cec-wallet-catalog/src/store.rs',
+                 'crates/cec-wallet-catalog/src/model.rs',
+                 'crates/cec-core/src/pndr_s28_grant.rs', 'experiments/pndr-mailbox/src/laboratory.rs',
+                 'experiments/pndr-private/src/bin/s17-archive-owner.rs', 'scripts/cec-lab')
+        provenance['current_source_files'].update({name: dict(sha256=sha(C/name), bytes=(C/name).stat().st_size) for name in names})
+        need(metadata['wallet_w03_s03_driver_sha256'] == sha(C/'scripts/wallet-w03-s03.py'), 'W03_SOURCE_BOUND_DRIVER')
     runtime_id = store.publish_build({name:paths[name] for name in RUNTIME},provenance)
     worker_id = store.publish_build({name:paths[name] for name in WORKERS},provenance)
     _,runtime = base.validated_build_selection(store,runtime_id)
@@ -116,11 +136,17 @@ def prepare(args):
     # Freeze all public source/role/timing selections before the identity phase.
     # The workspace/build cache is shared. Only the private fixture ancestry
     # owns this permission contract; never change unrelated ancestor modes.
-    parents = (C/f'.local/view-{viewing_slice}',) if viewing_slice else (PARENT.parent.parent, PARENT.parent, PARENT)
+    parents = (C/'.local/w03-s03',) if wallet_w03 else (C/f'.local/view-{viewing_slice}',) if viewing_slice else (PARENT.parent.parent, PARENT.parent, PARENT)
     for parent in parents:
         private_dir(parent)
     private_dir(root)
     for name in ('captures','history','requests','results','surfaces'): private_dir(root/name)
+    if wallet_w03:
+        raw = args.fixture_input.read_bytes()
+        need(len(raw) == 160, 'W03_PRIVATE_FIXTURE_INPUT_LENGTH')
+        exact(root/'fixture-input',raw)
+        del raw
+        save(root/'endpoint-selection.json',dict(schema='cec-wallet-w03-s03-endpoints-v1',native=args.w03_endpoints[:20],history=args.w03_endpoints[-1]))
     bindings = dict(runtime=runtime,workers=workers,provenance=provenance)
     runtime_config = dict(schema='cec-dpos-s06-runtime-v1',native_directory=str(root/'native'),roles=roles,
         runtime_build=runtime_id,worker_build=worker_id,coordinator=roles['provider'],
@@ -134,6 +160,8 @@ def prepare(args):
     save(root/'artifact-bindings.json',bindings)
     save(root/'runtime.json',runtime_config)
     capture = base.Capture(root/'captures')
+    if wallet_w03:
+        capture.deadline_ns = args.w03_deadline_ns
     try:
         phase(capture,roles,'identity')
         value = read(C/'crates/cec-lab/examples/local-plan.json')
@@ -146,18 +174,27 @@ def prepare(args):
             workers={role:{**roles[role],'abi':abi} for role,abi in base.fee_worker_abis().items()})
         value['consensus_limits'].update(max_transaction_bytes=67000,max_frame_bytes=131072,max_checkpoint_bytes=1048576,max_checkpoint_transactions=64)
         value['local'].update(optional_selection=plan['optional_selection'],checkpoint_interval_ms=plan['checkpoint_interval_ms'],
-            initializer_proof_threads=4 if viewing_slice else 8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
+            initializer_proof_threads=4 if viewing_slice or wallet_w03 else 8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
         save(root/'plan.json',value)
         capture.call('s06-initialize',[sys.executable,'-B',C/'scripts/cec-lab','init','--artifact-build',runtime_id,
             '--input',root/'plan.json','--run',root/'native','--engine-guard-candidate',args.engine_guard_candidate],
-            {**os.environ,'CEC_LAB_REPOSITORY':str(C)},timeout=1800)
+            {**os.environ,'CEC_LAB_REPOSITORY':str(C)},timeout=min(1800,max(.001,(capture.deadline_ns-time.monotonic_ns())/10**9)) if wallet_w03 else 1800)
     finally:
         stopped = capture.stop()
         save(root/'prepare-cleanup.json',stopped)
 
 
+def controller_deadline(seconds, original_deadline_ns=None, now=None):
+    now = time.monotonic_ns() if now is None else now
+    if original_deadline_ns is not None:
+        need(type(original_deadline_ns) is int and now < original_deadline_ns <= now+seconds*10**9,
+             'S06_ORIGINAL_CONTROLLER_EXPIRED')
+        return original_deadline_ns
+    return now+seconds*10**9
+
+
 class Journey(base.Journey):
-    def __init__(self, controller_build=None, owner_build=None):
+    def __init__(self, controller_build=None, owner_build=None, original_deadline_ns=None):
         root = base.ROOT
         runtime = read(root/'runtime.json')
         need(runtime.get('schema') == 'cec-dpos-s06-runtime-v1','S06_RUNTIME')
@@ -206,7 +243,7 @@ class Journey(base.Journey):
             self.controller_selection = root/f'controller-selection-{controller_build}.json'
             exact(self.controller_selection,base.encoded(self.controller_correction))
         self.plan = policy(root/'reviewed-plan.json')
-        self.capture.deadline_ns = time.monotonic_ns()+self.plan['controller_seconds']*10**9
+        self.capture.deadline_ns = controller_deadline(self.plan['controller_seconds'], original_deadline_ns)
         self.active_indices = [1,2,3] if (root/'operator-offline.json').exists() else [0,1,2,3]
         self.ordinal = time.time_ns()
         self.fee_height = 1

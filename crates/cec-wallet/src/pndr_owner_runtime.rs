@@ -941,11 +941,27 @@ impl OwnerRuntimeHandle {
     }
 
     pub fn start(config: OwnerRuntimeConfig) -> Result<Self> {
-        Self::start_inner(config, None, None, None, None, None)
+        Self::start_inner(
+            config,
+            None,
+            None,
+            None,
+            None,
+            None,
+            crate::pndr_owner_setup::SetupIdentity::Legacy,
+        )
     }
 
     pub(crate) fn start_until(config: OwnerRuntimeConfig, deadline: Instant) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), None, None, None, None)
+        Self::start_inner(
+            config,
+            Some(deadline),
+            None,
+            None,
+            None,
+            None,
+            crate::pndr_owner_setup::SetupIdentity::Legacy,
+        )
     }
 
     pub(crate) fn start_until_with_native_ready(
@@ -954,7 +970,15 @@ impl OwnerRuntimeHandle {
         ready: NativeReadyHook,
         response: Option<NativeResponseHook>,
     ) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), Some(ready), response, None, None)
+        Self::start_inner(
+            config,
+            Some(deadline),
+            Some(ready),
+            response,
+            None,
+            None,
+            crate::pndr_owner_setup::SetupIdentity::Legacy,
+        )
     }
 
     /// Explicit fixture-only owner recovery. Ordinary configuration and IPC
@@ -970,7 +994,65 @@ impl OwnerRuntimeHandle {
         if recovery.is_some() && (parent.is_none() || ready.is_none()) {
             return Err(Error::Configuration);
         }
-        Self::start_inner(config, parent, ready, None, recovery, Some(auditor))
+        Self::start_inner(
+            config,
+            parent,
+            ready,
+            None,
+            recovery,
+            Some(auditor),
+            crate::pndr_owner_setup::SetupIdentity::Legacy,
+        )
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn start_derived(
+        config: OwnerRuntimeConfig,
+        identity: &crate::pndr_owner_setup::DerivedSetupIdentity<'_>,
+    ) -> Result<Self> {
+        Self::start_inner(
+            config,
+            None,
+            None,
+            None,
+            None,
+            None,
+            crate::pndr_owner_setup::SetupIdentity::Derived(identity),
+        )
+    }
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn start_derived_until(
+        config: OwnerRuntimeConfig,
+        identity: &crate::pndr_owner_setup::DerivedSetupIdentity<'_>,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::start_inner(
+            config,
+            Some(deadline),
+            None,
+            None,
+            None,
+            None,
+            crate::pndr_owner_setup::SetupIdentity::Derived(identity),
+        )
+    }
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn start_derived_until_with_native_ready(
+        config: OwnerRuntimeConfig,
+        identity: &crate::pndr_owner_setup::DerivedSetupIdentity<'_>,
+        deadline: Instant,
+        ready: NativeReadyHook,
+        response: Option<NativeResponseHook>,
+    ) -> Result<Self> {
+        Self::start_inner(
+            config,
+            Some(deadline),
+            Some(ready),
+            response,
+            None,
+            None,
+            crate::pndr_owner_setup::SetupIdentity::Derived(identity),
+        )
     }
 
     fn start_inner(
@@ -980,8 +1062,31 @@ impl OwnerRuntimeHandle {
         native_response: Option<NativeResponseHook>,
         recovery: Option<OwnerProofRecoveryRequest>,
         supplemental_auditor: Option<WorkerPin>,
+        identity: crate::pndr_owner_setup::SetupIdentity<'_>,
     ) -> Result<Self> {
         if parent.is_some_and(|end| Instant::now() >= end) {
+            return Err(Error::Configuration);
+        }
+        // Acquisition order is catalog (bridge only), setup, then actual
+        // financial writer. The actor never reenters setup or the catalog.
+        let setup_lease =
+            crate::pndr_owner_setup::runtime_setup_lease(&config.owner_root, identity)
+                .map_err(|_| Error::PrivateState)?;
+        if matches!(identity, crate::pndr_owner_setup::SetupIdentity::Legacy) {
+            // An ancestor owner_root cannot disguise a derived account behind
+            // independently configurable wallet/keyring directories.
+            for path in [&config.wallet_directory, &config.keyring_directory] {
+                crate::pndr_owner_setup::refuse_derived(path.parent().ok_or(Error::Configuration)?)
+                    .map_err(|_| Error::PrivateState)?;
+            }
+        }
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if matches!(identity, crate::pndr_owner_setup::SetupIdentity::Derived(_))
+            && (config.wallet_directory != config.owner_root.join("wallet")
+                || config.keyring_directory != config.owner_root.join("keyring")
+                || config.public_pages != config.owner_root.join("public-pages")
+                || config.restored_indexed_directory.is_some())
+        {
             return Err(Error::Configuration);
         }
         if native_ready.is_some() || native_response.is_some() {
@@ -1338,7 +1443,7 @@ impl OwnerRuntimeHandle {
                 }
             }
         };
-        let (wallet, view) = match config.open_mode {
+        let (mut wallet, view) = match config.open_mode {
             OpenMode::Unpublished if config.restored_indexed_directory.is_some() => {
                 return Err(Error::Configuration);
             }
@@ -1375,6 +1480,11 @@ impl OwnerRuntimeHandle {
         // remote authority checks above may have overlapped a finishing or
         // failed restore after the initial inexpensive refusal check.
         check_restore_guard(&config.keyring_directory)?;
+        crate::pndr_owner_setup::check_identity_locked(&config.owner_root, identity, false)
+            .map_err(|_| Error::PrivateState)?;
+        crate::pndr_owner_setup::check_store_identity(&mut wallet.store, identity)
+            .map_err(|_| Error::Wallet)?;
+        drop(setup_lease);
         let requests = config
             .requests
             .map(|request| request.checked(context.network))

@@ -819,6 +819,7 @@ impl Run {
                 cec_core::pndr_dpos_s06_binding::VIEW_ROOTS
                     .iter()
                     .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
+                    .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS.iter())
                     .any(|root| self.root == Path::new(root)),
                 "VIEW_MULTI_ASSET_SCOPE",
             )?;
@@ -916,7 +917,15 @@ impl Run {
                 (command_id, retained)
             } else {
                 let command = Command::Quote { legs:legs.clone(),fee,memo:"S06 exact native owner value".into(),request_id:None };
-                let response = ck(client.contact_payment(command.clone()), "S06_TRANSFER_QUOTE")?;
+                let quote_end = deadline.min(Instant::now()+Duration::from_secs(30));
+                let response = loop {
+                    need(!actor.is_finished() && Instant::now()<quote_end,"S06_TRANSFER_QUOTE_PARENT")?;
+                    match client.contact_payment(command.clone()) {
+                        Ok(response) => break response,
+                        Err(ClientError::UnknownQueryOriginal) if Instant::now()<quote_end => std::thread::sleep(Duration::from_millis(200)),
+                        Err(_) => return Err("S06_TRANSFER_QUOTE".into()),
+                    }
+                };
                 need(response.valid_for(&command), "S06_TRANSFER_WHOLE_QUOTE")?;
                 let Response::Quote {quote} = response else { return Err("S06_TRANSFER_QUOTE_RESPONSE".into()); };
                 let id = ck(client.new_contact_command_id(), "S06_TRANSFER_ID")?;
@@ -949,7 +958,14 @@ impl Run {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
-                let response = ck(client.query_original(&retained), "S06_TRANSFER_QUERY_ORIGINAL")?;
+                let response = match client.query_original(&retained) {
+                    Ok(response) => response,
+                    Err(ClientError::UnknownQueryOriginal | ClientError::Deferred) => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    Err(_) => return Err("S06_TRANSFER_QUERY_ORIGINAL".into()),
+                };
                 if let Some(Response::Operation {operation}) = response.contact_payment {
                     need(operation.command_id.as_deref() == Some(command_id.as_str())
                         && operation.legs == legs && operation.fee == Some(fee), "S06_TRANSFER_WHOLE_ORIGINAL_OPERATION")?;
@@ -1222,7 +1238,7 @@ impl Run {
 
 #[test]
 #[ignore = "exact fresh S06 controller, original services and signed native history required"]
-fn native_s06_phase() {
+pub(super) fn native_s06_phase() {
     let result = (|| -> Check {
         retired_selectors_absent(RETIRED_SELECTORS.map(|name| std::env::var_os(name).is_some()))?;
         let root = PathBuf::from(std::env::var_os("CEC_DPOS_S06_ROOT").ok_or("S06_ROOT")?);
@@ -1246,6 +1262,12 @@ fn native_s06_phase() {
         }
         match phase.as_str() {
             "create" => run.create(),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-profile" => run.w03_profile(),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-accounting" => run.w03_accounting(height),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-reconcile" => run.w03_reconcile(),
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "view-export" => run.view_s03_export(height),

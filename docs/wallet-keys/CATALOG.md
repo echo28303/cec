@@ -220,7 +220,7 @@ self-stored metadata alone. S02 adds no sidecar pseudo-anchor. Nonreuse covers t
 supported retained catalog lifecycle and guarded imports; monetary signing and
 recovery protections remain independently required and unchanged.
 
-## Verification and S03 handoff
+## Verification and S03 consumer
 
 The focused command is `cargo test -p cec-wallet-catalog --locked`; tests use real
 encrypted files and synthetic metadata/independent keys. They cover lifecycle and
@@ -231,15 +231,23 @@ private envelope/codec boundaries, actual checkpoint readback/coverage and guard
 imports. Fault hooks exist only in the unit-test binary. This is not a broad
 crash matrix, native payment acceptance or power-loss hardware claim.
 
-S03 receives the durable `Receipt.path` (exact S01 `DerivationPath`) and original
-command/result generation. Root custody stays elsewhere. A later coordinator must
-derive only the required financial leaf, use the existing owner setup/runtime,
-authenticate operating context and validate actual independent material before
-declaring references. No owner is enrolled in S02. Complete recovery composition,
-consumer protection/unlocking, permanent namespaces, multiple-device spending,
-viewer/discovery UX and full recovery/latestness semantics remain later work.
+S03 consumes the durable `Receipt.path` and original command/result generation
+through the [implemented derived-account bridge](ACCOUNTS.md). Root custody stays
+with trusted coordination; the catalog format and metadata meanings are unchanged.
+Complete recovery, consumer unlocking, permanent namespaces, multiple-device
+spending, reusable viewing and latestness remain later work.
 
 Simplification: one encrypted selected snapshot and the already-required request
 receipts; no database, event service, financial ledger, new general filesystem
 framework, key sidecar or invented successful backend. Existing financial engines
-and S01 bytes are unchanged. Stop before S03.
+and S01 bytes are unchanged.
+
+## Implemented S03 consumer
+
+The [derived-account bridge](ACCOUNTS.md) authenticates the original Allocate
+receipt through this live catalog before deriving a leaf. It validates the actual
+backend/context and records deterministic backend/identity/protected dependency
+commands with their original accepted preconditions on retry. It preserves unrelated
+references. Catalog Unenrolled/Pending and Unknown custody remain unchanged; real
+Create/Protect/SaveKit/CheckKit/Ready stages belong to the existing owner runtime.
+No new catalog format, writable imported snapshot or generic ready command is added.

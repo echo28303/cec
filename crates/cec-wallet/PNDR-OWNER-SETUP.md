@@ -33,6 +33,27 @@ passed earlier-kit restore, guarded same-destination continuation, ordinary
 reopen and recovered-note spending with that healthy pair. S09's one-copy-loss
 result remains historical mechanism evidence at its original formats.
 
+## Derived account entry
+
+With Linux `wallet-accounts-candidate`, use the authenticated
+[`AllocatedAccount`](src/wallet_accounts.rs) methods documented in
+[W03 ACCOUNTS](../../docs/wallet-keys/ACCOUNTS.md). Its backend/context and original
+catalog Allocate request are bound to the full existing setup request. The strict
+`derived-account-binding` is durable before `setup-command` and independently
+generated identity. Only bytes 0..32 become the typed leaf; delivery/contact and
+recovery authorities remain independent. Reentry checks exact setup/native seed
+before the identity-ready shortcut, using original publication services when the
+wallet is published. Missing services refuse that published check.
+
+Legacy prepare/create/query/protect/archive-selection and ordinary runtime start
+refuse derived bindings. Derived mode cannot adopt legacy keys or partial standalone
+setup. Exact original retry retains all independent factors and finishes missing
+catalog declarations without allocating another index or changing backend. The
+catalog and setup stores are staged, not atomic; backend metadata alone is not Ready.
+Actual Create/Protect/SaveKit/CheckKit stages below are unchanged. The saved software
+kit is spending-equivalent and not encrypted as a whole by its internal manifest.
+This development integration selects no consumer unlock policy or aggregate recovery.
+
 ## Before the user flow
 
 An operator adapter configures the authenticated local coordinator, two protected provider roles, finite sponsored service allowance, original service enrollment/recovery bootstrap, pinned workers and original public-history source. `create_wallet` does **not** provision service funding or accept provider grants from the user. Native CEC balance is unrelated to the allowance; a zero-balance recipient can proceed when the service is funded and available. Capacity, horizon and funding failures are service availability problems. The current isolated adapter is [`current_local`](../../experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs). The S12 fixture uses three owners and the healthy original two-copy pair, with distinct sender and owned receiving namespaces. `ServiceSettings.receive_enrollment` pins the owner's `own-receive-enrollment`; outgoing recipient enrollment is a separate association. This is a local carrier without a claim of independent physical providers. Select the authenticated history route and immutable roles before protection and the first kit; use the [lab guide](../cec-lab/README.md#controller-procedures) for its fixed-root limitations.

@@ -84,6 +84,9 @@ mod wallet_v2;
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;
 
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod wallet_accounts;
+
 /// Distinct private signing purposes; neither grants note spending authority.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
