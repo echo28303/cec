@@ -3316,6 +3316,11 @@ mod historical_audit_tests {
         let policy = a::Policy::s28_local([3; 32], [4; 32], 100)?;
         let stage = [5; 32];
         let sponsor = [6; 32];
+        let fixture_bytes = u64::from(object_count)
+            .checked_mul(u64::try_from(object_bytes).map_err(|_| Error::Invalid)?)
+            .ok_or(Error::Invalid)?
+            .max(64 * 1024 * 1024);
+        let fixture_objects = u32::from(object_count).max(16);
         let grants = vec![
             p::Grant {
                 capacity: Capacity::S28LocalV1,
@@ -3323,8 +3328,8 @@ mod historical_audit_tests {
                 id: stage,
                 right: 1,
                 max_object: wire::S28Local::MAX_OBJECT_BYTES as u32,
-                max_bytes: 64 * 1024 * 1024,
-                max_objects: 16,
+                max_bytes: fixture_bytes,
+                max_objects: fixture_objects,
                 generation: 1,
             },
             p::Grant {
@@ -3333,8 +3338,8 @@ mod historical_audit_tests {
                 id: [7; 32],
                 right: 2,
                 max_object: wire::S28Local::MAX_OBJECT_BYTES as u32,
-                max_bytes: 64 * 1024 * 1024,
-                max_objects: 16,
+                max_bytes: fixture_bytes,
+                max_objects: fixture_objects,
                 generation: 1,
             },
         ];
@@ -3470,8 +3475,24 @@ mod historical_audit_tests {
             .create(&root.0)
             .map_err(|_| Error::StorageUnavailable)?;
         let metrics = Arc::new(Metrics::default());
-        let (a, ac, payloads, ae, credentials) =
-            fixture_sized(&root.0.join("a"), metrics.clone(), 17, 12, 4 * 1024 * 1024)?;
+        // The default remains the original 48 MiB case. This one explicit
+        // disposable size represents the observed sender-store scale without
+        // reading retained stores or expanding the measured request count.
+        let (object_count, object_bytes) = if std::env::var_os("CEC_PROVIDER_LARGE_READ_COST")
+            .as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            (96, 8 * 1024 * 1024)
+        } else {
+            (12, 4 * 1024 * 1024)
+        };
+        let (a, ac, payloads, ae, credentials) = fixture_sized(
+            &root.0.join("a"),
+            metrics.clone(),
+            17,
+            object_count,
+            object_bytes,
+        )?;
         let (b, _, _, be, _) =
             fixture_with_credentials(&root.0.join("b"), Arc::new(Metrics::default()), 18)?;
         let pair = Pair {
@@ -3511,6 +3532,7 @@ mod historical_audit_tests {
                 .members
                 .iter()
                 .zip(&payloads)
+                .take(12)
             {
                 let member = Association::from_wire(raw)?;
                 let (receipt, bytes) = a.get(read, member.object)?;
@@ -3536,7 +3558,7 @@ mod historical_audit_tests {
                 "PROVIDER_READ_COST round={round} objects={} ciphertext_bytes={} gets={} elapsed_ms={} rchar={} readbacks={} hashes={} verifies={} lookups={}",
                 payloads.len(),
                 payloads.iter().map(Vec::len).sum::<usize>(),
-                payloads.len(),
+                payloads.len().min(12),
                 elapsed.as_millis(),
                 read_bytes,
                 after[metric::READBACK] - before[metric::READBACK],

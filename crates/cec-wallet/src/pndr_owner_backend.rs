@@ -204,6 +204,28 @@ fn protection_query_deferral(
     response.command_id = Some(command_id.clone());
     Some(response)
 }
+#[cfg(feature = "pndr-local-network-candidate")]
+fn staking_status_deferral(
+    request: &TypedRuntimeCommand,
+    staking: Option<Id>,
+    inflight: Option<(JobTicket, Pool)>,
+) -> Option<RuntimeResponse> {
+    if !matches!(
+        request,
+        TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Status
+        }
+    ) || !staking.is_some_and(|plan| inflight.is_some_and(|(ticket, _)| ticket.id == plan))
+    {
+        return None;
+    }
+    // This says only that the owner's exact detached job is still in flight.
+    // Do not queue provider reads behind its submission or delay applying a
+    // proof result just to poll it. No state, proof or authority is asserted.
+    let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
+    response.error_code = Some(ResponseCode::TransportBusy);
+    Some(response)
+}
 fn unavailable_current_refresh(
     authority: &Authority,
     before: DiagnosticPosition<'_>,
@@ -804,6 +826,74 @@ mod protection_responsiveness_tests {
                     inflight,
                 )
                 .is_none()
+            );
+        }
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_status_defers_only_an_actual_owned_flight_without_state() {
+        use crate::dpos_owner::Command as Staking;
+        let plan = [41; 32];
+        let status = TypedRuntimeCommand::Staking {
+            operation: Staking::Status,
+        };
+        let ticket = JobTicket {
+            id: plan,
+            generation: 9,
+        };
+        for pool in [Pool::Proof, Pool::Network] {
+            let response = staking_status_deferral(&status, Some(plan), Some((ticket, pool)))
+                .expect("exact owned worker can report only busy");
+            assert!(response.status == ResponseStatus::Deferred);
+            assert!(response.error_code == Some(ResponseCode::TransportBusy));
+            assert!(response.command_id.is_none());
+            assert!(response.staking.is_none());
+            assert!(response.payload.is_none());
+            assert!(response.contact_payment.is_none());
+            assert!(response.received_spendability.is_none());
+        }
+        // A queued, completed, missing or differently bound job must use the
+        // full current-state path. A ticket alone is never staking authority.
+        for (staking, inflight) in [
+            (None, None),
+            (Some(plan), None),
+            (None, Some((ticket, Pool::Proof))),
+            (Some([42; 32]), Some((ticket, Pool::Network))),
+        ] {
+            assert!(staking_status_deferral(&status, staking, inflight).is_none());
+        }
+        for operation in [
+            Staking::Prove {
+                plan: hex::encode(plan),
+            },
+            Staking::Submit {
+                plan: hex::encode(plan),
+            },
+            Staking::Confirm {
+                plan: hex::encode(plan),
+            },
+            Staking::Check {
+                plan: hex::encode(plan),
+            },
+            Staking::LookupConfirmation {
+                plan: hex::encode(plan),
+            },
+            Staking::Sync { height: 12 },
+        ] {
+            assert!(
+                staking_status_deferral(
+                    &TypedRuntimeCommand::Staking { operation },
+                    Some(plan),
+                    Some((ticket, Pool::Network)),
+                )
+                .is_none()
+            );
+        }
+        for request in [TypedRuntimeCommand::Status, TypedRuntimeCommand::Sync] {
+            assert!(
+                staking_status_deferral(&request, Some(plan), Some((ticket, Pool::Proof)))
+                    .is_none()
             );
         }
     }
@@ -2361,6 +2451,12 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(response) =
+            staking_status_deferral(&request.command, self.staking_inflight, self.inflight)
+        {
+            return Ok(response);
+        }
         // A query of the detached protection job must not queue Current behind
         // that job on the same serial coordinator just to report it is busy.
         // Every other request, and this query after the flight ends, retains

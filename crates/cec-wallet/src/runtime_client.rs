@@ -1176,6 +1176,18 @@ impl RuntimeClient {
         runtime_ipc::call(&self.socket, TypedRuntimeCommand::Status)
             .map_err(|_| ClientError::UnknownQueryOriginal)
     }
+    /// Informational polling has no financial intent to retain. A lost reply
+    /// leaves only this same read unresolved; callers must not infer completion.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn staking_status(&self) -> Result<RuntimeResponse> {
+        runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Status,
+            },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)
+    }
     /// A real backend status DTO, never a default "synced" interpretation of
     /// missing fields or an unsigned target. Still data, not wallet authority.
     pub fn status_details(&self) -> Result<StatusPayload> {
@@ -3318,6 +3330,91 @@ mod tests {
         });
         assert!(matches!(client.status_details(), Err(ClientError::Invalid)));
         assert!(peer.join().is_ok());
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_status_polls_only_the_same_read_without_retaining_actions() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Submit {
+                    plan: "a1".repeat(32),
+                },
+            })
+            .unwrap();
+        let files = || {
+            fs::read_dir(&client.state)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), fs::read(entry.path()).unwrap())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let original_id = retained.local_request_id().to_owned();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let server = UnixServer::bind(&client.socket, channels).unwrap();
+        let peer = std::thread::spawn(move || {
+            // The original admission loses its reply. All later messages are
+            // reads; busy and another lost poll never repeat that admission.
+            for phase in 0..4 {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                if phase == 0 {
+                    assert!(matches!(message.command, TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::Submit { ref plan },
+                    } if plan == &"a1".repeat(32)));
+                } else {
+                    assert!(matches!(
+                        message.command,
+                        TypedRuntimeCommand::Staking {
+                            operation: crate::dpos_owner::Command::Status,
+                        }
+                    ));
+                }
+                if phase == 0 || phase == 2 {
+                    drop(message.reply);
+                } else {
+                    let mut response = RuntimeResponse::new(if phase == 1 {
+                        ResponseStatus::Deferred
+                    } else {
+                        ResponseStatus::Observed
+                    });
+                    if phase == 1 {
+                        response.error_code = Some(ResponseCode::TransportBusy);
+                    } else {
+                        response = submission_status();
+                    }
+                    assert!(message.reply.try_send(response).is_ok());
+                }
+            }
+            assert!(inbox.normal.try_recv().is_err());
+        });
+        let original = client.deliver_once(&retained).unwrap();
+        assert!(original.status == ResponseStatus::Unknown);
+        let before = files();
+        let busy = client.query_original(&retained).unwrap();
+        assert!(busy.status == ResponseStatus::Deferred && busy.staking.is_none());
+        let unknown = client.staking_status().unwrap();
+        assert!(unknown.status == ResponseStatus::Unknown && unknown.staking.is_none());
+        let observed = client.staking_status().unwrap();
+        assert!(observed.status == ResponseStatus::Observed);
+        assert_eq!(
+            observed.staking.unwrap()["plans"][0]["plan"],
+            "a1".repeat(32)
+        );
+        peer.join().unwrap();
+        drop(server);
+        assert!(matches!(
+            client.staking_status(),
+            Err(ClientError::UnknownQueryOriginal)
+        ));
+        assert_eq!(files(), before);
+        assert_eq!(
+            client.load(&original_id).unwrap().request_sha256_hex(),
+            retained.request_sha256_hex()
+        );
     }
 
     #[test]

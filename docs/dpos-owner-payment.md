@@ -121,6 +121,16 @@ pending; a different command, work selection or completion invalidates it. It
 does not repeat the original operation or grant current signing/spending
 authority. The fixed IPC reply windows and every fresh financial guard remain.
 
+While the exact owned staking proof or submission job is in flight, Status
+returns payload-free `Deferred/TransportBusy` before provider refresh. This
+reports only worker occupancy. Completed status and every financial command
+retain their fresh checks. The S06 driver uses transient informational polls,
+at most once per second, instead of retaining another request/receipt for each
+poll. Original Prove/Submit requests, attempts and uncertainty remain retained;
+a lost admission reply uses the original query before polling. Busy or lost
+reads never count as completion, and the original parent is checked again
+before interpreting an observed result.
+
 A successful `lookup_preparation` may use that handoff only for the exact typed
 original command and an already retained plan. Its closed result binds the
 original action, fee and source, carries the stored `proof_started` state and no
@@ -209,6 +219,14 @@ original runtime, native manifest and provider-plan hashes; enrolled provider,
 discovery and archive client pins remain fixed. The selected server and its store
 children use the same retained provider identities, stores and funded horizon.
 Existing operation deadlines, counters and uncertainty locks still apply.
+
+Provider integrity audits reuse index/retry metadata only within the same locked
+audit. Large stores check disjoint object ranges with at most eight workers,
+bounded by available parallelism and object count. Every physical object remains
+covered, including unexpected keys and unrequested ciphertext; signatures,
+payload hashes, quotas and current publication checks remain required before a
+response. Only requested bytes may be retained, under the existing response
+limit. Nothing caches successful authority or integrity across requests.
 
 After an authenticated zero-payout Close, the controller reuses the maturing
 snapshot's liquid balance minus that exact Close fee. The actual fee-transfer

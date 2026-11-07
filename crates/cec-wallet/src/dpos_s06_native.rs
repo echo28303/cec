@@ -572,6 +572,30 @@ mod confirmed_public_export_tests {
         assert!(check(&records).is_err());
     }
     #[test]
+    fn completed_lineage_uses_actual_status_after_original_query_was_busy() {
+        use crate::runtime_ipc::{ResponseCode, RuntimeResponse};
+        let mut rows = records(&wire());
+        let mut busy = RuntimeResponse::new(ResponseStatus::Deferred);
+        busy.error_code = Some(ResponseCode::TransportBusy);
+        for index in [1, 2] {
+            let mut actual = RuntimeResponse::new(ResponseStatus::Observed);
+            actual.staking = Some(rows[index]["status"].clone());
+            assert!(staking_job_record(&busy, &actual, false).is_err());
+            let mut unknown = actual.clone();
+            unknown.status = ResponseStatus::Unknown;
+            assert!(staking_job_record(&busy, &unknown, true).is_err());
+            rows[index] = staking_job_record(&busy, &actual, true).unwrap();
+            assert_eq!(
+                rows[index]["response"],
+                serde_json::to_value(actual).unwrap()
+            );
+        }
+        assert!(confirmed_candidate_lineage(&rows[0], &rows[1], &rows[2], &rows[3]).is_ok());
+        rows[3]["response"]["status"] = json!("unknown");
+        assert!(confirmed_candidate_lineage(&rows[0], &rows[1], &rows[2], &rows[3]).is_err());
+    }
+
+    #[test]
     #[ignore = "retained completed session records required; no wallet or service access"]
     fn retained_completed_session_lineage() {
         let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_RETAINED_SESSION").unwrap());
@@ -711,6 +735,74 @@ fn submission_ready(row: &Value, plan: &str) -> Check<bool> {
         Some("DEFERRED" | "UNKNOWN") => Err("S06_SUBMISSION_DEFERRED_QUERY_ORIGINAL".into()),
         _ => Err("S06_SUBMISSION_IDENTITY".into()),
     }
+}
+
+fn staking_query_busy(
+    response: &crate::runtime_ipc::RuntimeResponse,
+    queried_original: bool,
+    waiting_for_job: bool,
+) -> bool {
+    queried_original
+        && waiting_for_job
+        && response.schema == crate::runtime_ipc::SCHEMA
+        && response.status == ResponseStatus::Deferred
+        && response.error_code == Some(crate::runtime_ipc::ResponseCode::TransportBusy)
+        && response.command_id.is_none()
+        && response.payload.is_none()
+        && response.staking.is_none()
+        && response.contact_payment.is_none()
+        && response.received_spendability.is_none()
+}
+
+fn staking_job_record(
+    initial: &crate::runtime_ipc::RuntimeResponse,
+    observed: &crate::runtime_ipc::RuntimeResponse,
+    queried_original: bool,
+) -> Check<Value> {
+    need(
+        observed.status == ResponseStatus::Observed && observed.error_code.is_none(),
+        "S06_JOB_OBSERVED_RESULT_REQUIRED",
+    )?;
+    let response = if staking_query_busy(initial, queried_original, true) {
+        // Keep the later actual Status as the observation used by existing
+        // export lineage checks. The original attempted receipt stays intact;
+        // its earlier busy response is never relabelled as an admission ACK.
+        observed
+    } else {
+        need(
+            matches!(
+                initial.status,
+                ResponseStatus::Accepted | ResponseStatus::Observed
+            ),
+            "S06_JOB_ORIGINAL_RESPONSE_REQUIRED",
+        )?;
+        initial
+    };
+    Ok(json!({"response":response,"status":observed.staking}))
+}
+
+#[test]
+fn staking_query_busy_only_allows_observing_the_original_waiting_job() {
+    use crate::runtime_ipc::{ResponseCode, RuntimeResponse};
+    let mut busy = RuntimeResponse::new(ResponseStatus::Deferred);
+    busy.error_code = Some(ResponseCode::TransportBusy);
+    assert!(staking_query_busy(&busy, true, true));
+    assert!(!staking_query_busy(&busy, false, true));
+    assert!(!staking_query_busy(&busy, true, false));
+    for status in [
+        ResponseStatus::Refused,
+        ResponseStatus::Unknown,
+        ResponseStatus::Observed,
+    ] {
+        let mut changed = busy.clone();
+        changed.status = status;
+        assert!(!staking_query_busy(&changed, true, true));
+    }
+    let mut changed = busy.clone();
+    changed.error_code = Some(ResponseCode::AuthorityGuarded);
+    assert!(!staking_query_busy(&changed, true, true));
+    busy.staking = Some(json!({"plans": []}));
+    assert!(!staking_query_busy(&busy, true, true));
 }
 
 #[test]
@@ -2069,6 +2161,7 @@ impl Run {
                 )?;
                 retained
             };
+            let mut queried_original = was_retained && !history_refused && !original_confirmation;
             let mut response = if history_refused {
                 continue_refused_preparation(
                     client,
@@ -2109,6 +2202,7 @@ impl Run {
                         "S06_CONTINUE_ORIGINAL_CONFIRMATION",
                     )?
                 } else {
+                    queried_original = true;
                     ck(client.query_original(&retained), "S06_QUERY_ORIGINAL")?
                 };
             }
@@ -2117,7 +2211,7 @@ impl Run {
                 !matches!(
                     response.status,
                     ResponseStatus::Refused | ResponseStatus::Deferred
-                ),
+                ) || staking_query_busy(&response, queried_original, wait.is_some()),
                 "S06_COMMAND_UNCERTAIN_QUERY_RETAINED",
             )?;
             need(
@@ -2134,21 +2228,35 @@ impl Run {
                         owner_live() && Instant::now() < deadline,
                         "S06_RETAINED_JOB_PARENT",
                     )?;
-                    let status = ck(
-                        client.retain(TypedRuntimeCommand::Staking {
-                            operation: Staking::Status,
-                        }),
-                        "S06_JOB_STATUS_RETAIN",
+                    // Keep the original financial request, but do not create
+                    // another durable action/receipt for each read-only poll.
+                    let status = match client.staking_status() {
+                        Ok(status) => status,
+                        Err(ClientError::UnknownQueryOriginal) => {
+                            std::thread::sleep(
+                                Duration::from_secs(1)
+                                    .min(deadline.saturating_duration_since(Instant::now())),
+                            );
+                            continue;
+                        }
+                        Err(_) => return Err("S06_JOB_STATUS".into()),
+                    };
+                    need(
+                        owner_live() && Instant::now() < deadline,
+                        "S06_RETAINED_JOB_PARENT",
                     )?;
-                    let status = ck(client.deliver_once(&status), "S06_JOB_STATUS")?;
-                    let row = status
-                        .staking
-                        .as_ref()
-                        .and_then(|s| s["plans"].as_array())
-                        .and_then(|rows| {
-                            rows.iter()
-                                .find(|r| r["plan"].as_str() == Some(plan.as_str()))
-                        });
+                    let row = if matches!(status.status, ResponseStatus::Observed) {
+                        status
+                            .staking
+                            .as_ref()
+                            .and_then(|s| s["plans"].as_array())
+                            .and_then(|rows| {
+                                rows.iter()
+                                    .find(|r| r["plan"].as_str() == Some(plan.as_str()))
+                            })
+                    } else {
+                        None
+                    };
                     let ready = match row {
                         Some(row) if *proving => row["tx"].is_string(),
                         Some(row) => match submission_ready(row, plan) {
@@ -2175,11 +2283,14 @@ impl Run {
                     if ready {
                         save(
                             &output,
-                            &json!({"response":response,"status":status.staking}),
+                            &staking_job_record(&response, &status, queried_original)?,
                         )?;
                         return Ok(());
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(
+                        Duration::from_secs(1)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
             }
             save(&output, &json!({"response":response}))

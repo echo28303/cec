@@ -649,3 +649,170 @@ fn get_batch_fresh_corruption_never_reuses_prior_success() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn parallel_object_audit_covers_unexpected_rows_and_late_corruption() -> Result<()> {
+    let (f, store) = Fixture::new(&[1024 * 1024; 8])?;
+    let mut requests = f.requests()?;
+    requests.truncate(1);
+    let oracle = store.test_oracle()?;
+    let before = f.metrics.snapshot_s11();
+    assert_eq!(store.get_batch(&requests)?[0].1, f.payloads[0]);
+    let after = f.metrics.snapshot_s11();
+    assert_eq!(after[metric::READBACK] - before[metric::READBACK], 8);
+    assert_eq!(after[metric::CAT_AUDIT] - before[metric::CAT_AUDIT], 1);
+    assert_eq!(after[metric::WAL_BARRIER] - before[metric::WAL_BARRIER], 1);
+    let ns = f.read.grant().namespace;
+    let receipt = store.get(&f.read, f.objects[7])?.0;
+    // Fresh metadata must still match after a prior successful audit. The
+    // receipt memo cannot hide changed I/R bytes or missing sequence/accounting.
+    for changed in [
+        key(b'I', &[&ns, &f.objects[7]]),
+        key(
+            b'R',
+            &[
+                &ns,
+                &receipt.fields().put_grant,
+                &receipt.fields().put_request,
+            ],
+        ),
+        L.to_vec(),
+        T.to_vec(),
+    ] {
+        let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        let original = store.required(&changed, p::RECEIPT_LEN)?;
+        store
+            .db
+            .delete_opt(&changed, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(matches!(store.audit_inner(), Err(Error::IntegrityFailure)));
+        let mut bad = original.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        store
+            .db
+            .put_opt(&changed, bad, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(matches!(store.audit_inner(), Err(Error::IntegrityFailure)));
+        store
+            .db
+            .put_opt(&changed, original, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        drop(_guard);
+        assert_eq!(store.test_oracle()?, oracle);
+    }
+    let mut between = f.objects[0];
+    between[31] += 1;
+    let mut wrong_version = key(b'O', &[&ns, &f.objects[0]]);
+    wrong_version[1] = 2;
+    for extra in [
+        vec![b'O'],
+        key(b'O', &[&ns, &[0; 32]]),
+        key(b'O', &[&ns, &between]),
+        key(b'O', &[&ns, &[255; 32]]),
+        key(b'O', &[&[1; 32], &f.objects[0]]),
+        key(b'O', &[&[3; 32], &f.objects[0]]),
+        wrong_version,
+    ] {
+        let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        store
+            .db
+            .put_opt(&extra, [1], &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        let called = std::cell::Cell::new(false);
+        let selected = [f.objects[0]].into_iter().collect();
+        assert!(matches!(
+            store.audit_inner_collect(&selected, p::MAX_OBJECT, |_, _, _, _| {
+                called.set(true);
+                Ok(())
+            }),
+            Err(Error::IntegrityFailure)
+        ));
+        assert!(!called.get());
+        store
+            .db
+            .delete_opt(&extra, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        drop(_guard);
+        assert_eq!(store.test_oracle()?, oracle);
+    }
+    // Removing an expected object leaves the index/retry and quota untouched.
+    // Even a requested payload in another completed range cannot escape.
+    let last = key(b'O', &[&ns, &f.objects[7]]);
+    {
+        let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        store
+            .db
+            .delete_opt(&last, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(matches!(store.audit_inner(), Err(Error::IntegrityFailure)));
+        store
+            .db
+            .put_opt(&last, &f.payloads[7], &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+    }
+    assert_eq!(store.test_oracle()?, oracle);
+    let mut changed = f.payloads[7].clone();
+    changed[0] ^= 1;
+    store
+        .db
+        .put_opt(&last, changed, &durability())
+        .map_err(|_| Error::PersistenceUncertain)?;
+    assert!(matches!(
+        store.get_batch(&requests),
+        Err(Error::IntegrityFailure)
+    ));
+    assert!(matches!(
+        store.get_batch(&requests),
+        Err(Error::StorageUnavailable)
+    ));
+    Ok(())
+}
+
+#[test]
+fn object_audit_refuses_two_valid_receipts_claiming_one_retry_key() -> Result<()> {
+    let (f, store) = Fixture::new(&[64, 65])?;
+    let first = store.get(&f.read, f.objects[0])?.0;
+    let second = store.get(&f.read, f.objects[1])?.0;
+    let ns = f.read.grant().namespace;
+    let original_retry = key(
+        b'R',
+        &[
+            &ns,
+            &second.fields().put_grant,
+            &second.fields().put_request,
+        ],
+    );
+    let mut fields = second.fields().clone();
+    fields.put_grant = first.fields().put_grant;
+    fields.put_request = first.fields().put_request;
+    let collision = store.signer.receipt(fields)?;
+    let checked = Receipt::verify(collision.bytes(), &f.pin, &ns, &f.objects[1], &f.metrics)?;
+    checked.verify_bytes(&f.payloads[1], &f.metrics)?;
+    assert_ne!(checked.fields().object, first.fields().object);
+    assert_ne!(checked.fields().sequence, first.fields().sequence);
+    {
+        let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        let mut batch = WriteBatch::default();
+        batch.put(key(b'I', &[&ns, &f.objects[1]]), collision.bytes());
+        batch.delete(original_retry);
+        store
+            .db
+            .write_opt(batch, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+    }
+    let mut requests = f.requests()?;
+    requests.truncate(1);
+    let readbacks = f.metrics.snapshot()[metric::READBACK];
+    assert!(matches!(
+        store.get_batch(&requests),
+        Err(Error::IntegrityFailure)
+    ));
+    // Reject the duplicate at the I/R boundary, before object reads or later
+    // funded/catalog validation could hide a missing one-to-one retry check.
+    assert_eq!(f.metrics.snapshot()[metric::READBACK], readbacks);
+    assert!(matches!(
+        store.get_batch(&requests),
+        Err(Error::StorageUnavailable)
+    ));
+    Ok(())
+}
