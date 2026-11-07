@@ -90,8 +90,10 @@ recovery and conditional uncertainty retain their current admission and writer
 guards.
 
 The ordinary NAM path uses direct authenticated NAM genesis and the selected
-compiled `cec-nam` proof artifacts. The original-kit authority vault retains its required Orchard key derivation;
-no Orchard monetary builder, verifier or ciphertext note reader remains. Current signed
+compiled `cec-nam` proof artifacts. The original-kit software authority vault uses
+independently generated X-Wing and MAC secrets; Orchard still supplies RedPallas
+contact signing and canonical tree carriers. No Orchard monetary builder,
+verifier or ciphertext note reader remains. Current signed
 receiving bundles use owner32/grammar2, payment requests bind asset32/grammar2,
 and one `PNDRNAME` padded final envelope replaces paired note/reference formats.
 The owner runtime configuration schema is `cec-pndr-owner-runtime-v3` and requires

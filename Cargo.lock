@@ -873,6 +873,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cec-wallet-keys"
+version = "0.1.0"
+dependencies = [
+ "hkdf 0.12.4",
+ "serde",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "cexpr"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
