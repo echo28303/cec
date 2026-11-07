@@ -19,7 +19,7 @@ s06 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(s06)
 base = s06.base
 need, read, save, exact, sha = base.need, base.read, base.save, base.exact, base.sha
-s06.ROOTS = (ROOTS[1], ROOTS[0])
+s06.ROOTS = ROOTS
 s06.PARENT = PARENT
 s06.SELECTOR = 'nam_payments_native::wallet_w03_s03::native_w03_phase'
 
@@ -133,17 +133,58 @@ def original_before_snapshot(journey, root):
     journey.snapshot('w03-before',height=max(1,journey.height()-1),owners=(0,1))
 
 
+def check_owner_correction(root, original, supplement):
+    """Bind the diagnosed owner repair to this retained fixture and source set."""
+    provenance = supplement['provenance']
+    expected = dict(scope='W03 S03 same-state owner correction',root=str(root),
+        original_runtime_sha256=sha(root/'runtime.json'),
+        native_manifest_sha256=sha(root/'native/manifest.json'),
+        original_controller_sha256=original['build_metadata']['wallet_w03_s03_driver_sha256'],
+        controller_sha256=sha(Path(__file__)))
+    need(root == ROOTS[1] and set(supplement['roles']) == {'wallet_test'}
+         and all(provenance.get(key) == value for key,value in expected.items())
+         and provenance.get('diagnosis'), 'W03_EXACT_RETAINED_OWNER_CORRECTION')
+    current = provenance['current_source_files']
+    need(set(current) == set(original['current_source_files']), 'W03_CORRECTION_SOURCE_SET')
+    changed = {'scripts/wallet-w03-s03.py', 'crates/cec-wallet/src/wallet_accounts.rs',
+               'crates/cec-wallet/src/pndr_owner_setup.rs', 'crates/cec-wallet/src/pndr_owner_runtime.rs',
+               'crates/cec-wallet/src/pndr_owner_setup_derived_tests.rs'}
+    for name,row in current.items():
+        need(sha(C/name) == row['sha256']
+             and (name in changed or row == original['current_source_files'][name]),
+             'W03_CORRECTION_SOURCE_BINDING')
+
+
+def check_source_selection(root, owner_build):
+    check = preflight(root)
+    original = read(root/'artifact-bindings.json')['provenance']
+    original_driver = original['build_metadata']['wallet_w03_s03_driver_sha256']
+    need(read(root/'w03-preflight.json') == {**check,'controller_sha256':original_driver},
+         'W03_RETAINED_PREFLIGHT')
+    if owner_build is None:
+        need(original_driver == check['controller_sha256'], 'W03_FROZEN_CONTROLLER')
+        for name,row in original['current_source_files'].items():
+            need(sha(C/name) == row['sha256'], 'W03_SOURCE_SELECTION_UNCHANGED')
+        return
+    need(len(owner_build) == 64 and all(c in '0123456789abcdef' for c in owner_build),
+         'W03_EXACT_OWNER_BUILD_ID')
+    artifacts = base.module('w03_owner_correction_artifacts',C/'scripts/cec_artifacts.py')
+    store = artifacts.Store(create=False)
+    supplement = read(store.root/'builds'/f'{owner_build}.json')
+    # Authenticate the small manifest here; Journey's maintained select_owner
+    # validates its executable once and retains the original-context selection.
+    need(supplement.get('schema') == 'cec-artifact-build-v1'
+         and base.hashlib.sha256(artifacts.encoded(supplement)).hexdigest() == owner_build,
+         'W03_OWNER_BUILD_MANIFEST')
+    check_owner_correction(root,original,supplement)
+
+
 def run(args):
     root = args.root
-    check = preflight(root)
-    need(read(root/'w03-preflight.json') == check, 'W03_UNCHANGED_CONTROLLER')
-    bindings = read(root/'artifact-bindings.json')
-    need(bindings['provenance']['build_metadata']['wallet_w03_s03_driver_sha256'] == sha(Path(__file__)), 'W03_FROZEN_CONTROLLER')
-    for name, row in bindings['provenance']['current_source_files'].items():
-        need(sha(C/name) == row['sha256'], 'W03_SOURCE_SELECTION_UNCHANGED')
+    check_source_selection(root,args.owner_build)
     end = original_deadline()
     # Journey receives the retained parent at construction; reopen cannot renew it.
-    journey = s06.Journey(original_deadline_ns=end)
+    journey = s06.Journey(owner_build=args.owner_build,original_deadline_ns=end)
     journey.recovery_deadline_ns = end  # Also bounds maintained informational waits.
     previous_alarm = signal.getsignal(signal.SIGALRM)
     signal.signal(signal.SIGALRM,lambda number,frame:(_ for _ in ()).throw(RuntimeError('W03_ORIGINAL_LIVE_PARENT_EXPIRED')))
@@ -191,7 +232,8 @@ def run(args):
         save(root/'result.json',dict(status='PASS',scope='W03 S03 genuine protected derived-account CEC/NAM payment',
             transaction=tx,transfer_height=height,verified_cut=target,signed_successor=target+1,
             original_deadline_monotonic_ns=end,epoch_blocks=5,profile='DposS06Local',
-            accounting=read(root/'results/w03-accounting.json'),controller_sha256=sha(Path(__file__))))
+            accounting=read(root/'results/w03-accounting.json'),controller_sha256=sha(Path(__file__)),
+            owner_build=args.owner_build))
         success = True
     finally:
         signal.setitimer(signal.ITIMER_REAL,0)
@@ -210,9 +252,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=('preflight','prepare','run'))
     parser.add_argument('--root',type=Path,required=True)
+    parser.add_argument('--owner-build',help='Immutable diagnosed same-r2 owner correction; run only')
     for name in ('roles','plan','engine-guard-candidate','fixture-input','correction'):
         parser.add_argument('--'+name,type=Path)
     args = parser.parse_args()
+    need(args.owner_build is None or args.action == 'run','W03_OWNER_CORRECTION_RUN_ONLY')
     preflight(args.root); base.ROOT = args.root
     if args.action == 'preflight': print(preflight(args.root))
     elif args.action == 'prepare':

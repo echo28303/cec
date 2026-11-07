@@ -28,6 +28,7 @@ fn interruption_after_binding_and_before_reply_preserves_every_identity_factor()
     let leaf = leaf(0);
     let identity = DerivedSetupIdentity {
         leaf: &leaf,
+        directory: &root,
         association: [0x17; 32],
         request_digest: Sha256::digest(b"immutable synthetic full setup command").into(),
     };
@@ -67,6 +68,7 @@ fn retained_identity_ready_cannot_bypass_exact_leaf_or_request_binding() {
     let other = self::leaf(1);
     let identity = DerivedSetupIdentity {
         leaf: &leaf,
+        directory: &root,
         association: [0x17; 32],
         request_digest: Sha256::digest(b"immutable synthetic full setup command").into(),
     };
@@ -77,12 +79,22 @@ fn retained_identity_ready_cannot_bypass_exact_leaf_or_request_binding() {
     let before = read(&root.join("setup-secrets"), 224).unwrap();
     let wrong = DerivedSetupIdentity {
         leaf: &other,
+        directory: &root,
         association: identity.association,
         request_digest: identity.request_digest,
     };
     assert!(check_identity_locked(&root, SetupIdentity::Derived(&wrong), true).is_err());
+    let another_directory = root.join("sibling");
+    let wrong_directory = DerivedSetupIdentity {
+        leaf: &leaf,
+        directory: &another_directory,
+        association: identity.association,
+        request_digest: identity.request_digest,
+    };
+    assert!(check_identity_locked(&root, SetupIdentity::Derived(&wrong_directory), false).is_err());
     let wrong_association = DerivedSetupIdentity {
         leaf: &leaf,
+        directory: &root,
         association: [0x18; 32],
         request_digest: identity.request_digest,
     };
@@ -103,6 +115,7 @@ fn strict_binding_and_missing_secret_refuse_without_regeneration() {
     let leaf = leaf(0);
     let identity = DerivedSetupIdentity {
         leaf: &leaf,
+        directory: &root,
         association: [0x17; 32],
         request_digest: Sha256::digest(b"immutable synthetic full setup command").into(),
     };
@@ -141,6 +154,7 @@ fn legacy_identity_is_unchanged_and_cannot_be_relabelled_derived() {
     let leaf = leaf(0);
     let identity = DerivedSetupIdentity {
         leaf: &leaf,
+        directory: &root,
         association: [0x17; 32],
         request_digest: Sha256::digest(b"immutable synthetic full setup command").into(),
     };

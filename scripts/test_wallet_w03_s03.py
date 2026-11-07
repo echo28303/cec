@@ -62,6 +62,30 @@ class ControllerContract(unittest.TestCase):
     def test_conditional_r2_requires_diagnosis(self):
         with self.assertRaises(RuntimeError): controller.corrected_r2(None)
 
+    def test_owner_correction_keeps_exact_fixture_and_unaffected_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'r2';(root/'native').mkdir(parents=True)
+            (root/'runtime.json').write_text('{}')
+            (root/'native/manifest.json').write_text('{}')
+            names=['scripts/wallet-w03-s03.py','crates/cec-wallet/src/pndr_owner_runtime.rs',
+                   'crates/cec-core/src/pndr_dpos_s06_binding.rs']
+            current={name:dict(sha256=controller.sha(controller.C/name)) for name in names}
+            original=dict(build_metadata=dict(wallet_w03_s03_driver_sha256='11'*32),
+                          current_source_files={**current,names[0]:dict(sha256='11'*32)})
+            provenance=dict(scope='W03 S03 same-state owner correction',root=str(root),
+                original_runtime_sha256=controller.sha(root/'runtime.json'),
+                native_manifest_sha256=controller.sha(root/'native/manifest.json'),
+                original_controller_sha256='11'*32,controller_sha256=controller.sha(SOURCE),
+                current_source_files=current,diagnosis='selected account directory differs from service root')
+            supplement=dict(roles=dict(wallet_test={}),provenance=provenance)
+            with patch.object(controller,'ROOTS',(root.parent/'r1',root)):
+                controller.check_owner_correction(root,original,supplement)
+                provenance['original_runtime_sha256']='22'*32
+                with self.assertRaises(RuntimeError): controller.check_owner_correction(root,original,supplement)
+                provenance['original_runtime_sha256']=controller.sha(root/'runtime.json')
+                original['current_source_files'][names[2]]=dict(sha256='33'*32)
+                with self.assertRaises(RuntimeError): controller.check_owner_correction(root,original,supplement)
+
     def test_initializer_exact_scope(self):
         lab=controller.base.module('w03_scope_test_lab',controller.C/'scripts/cec-lab')
         for root in controller.ROOTS: self.assertTrue(lab.dpos_s06_run_path(root/'native'))

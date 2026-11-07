@@ -32,6 +32,8 @@ use zeroize::Zeroizing;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub(crate) struct DerivedSetupIdentity<'a> {
     pub leaf: &'a cec_wallet_keys::NamAccountSeed,
+    /// Exact selected account setup destination; runtime service scope may enclose it.
+    pub directory: &'a Path,
     pub association: Id,
     pub request_digest: Id,
 }
@@ -90,6 +92,9 @@ pub(crate) fn check_identity_locked(
         SetupIdentity::Legacy => refuse_derived(root),
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
         SetupIdentity::Derived(expected) => {
+            if root != expected.directory {
+                return Err(WalletError::RecoveryGuarded);
+            }
             let binding = derived_binding(root, expected)?;
             let path = root.join(DERIVED_BINDING);
             if absent(&path)? {

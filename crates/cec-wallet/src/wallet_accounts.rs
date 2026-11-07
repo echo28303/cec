@@ -139,7 +139,7 @@ impl AllocatedAccount {
     fn identity<'a>(
         &'a self,
         binding: &AccountBinding,
-        request: &setup::CreateWallet,
+        request: &'a setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
     ) -> Result<setup::DerivedSetupIdentity<'a>> {
         let request_digest = setup::derived_request_digest(request, env)?;
@@ -149,6 +149,7 @@ impl AllocatedAccount {
         hash.update(request_digest);
         Ok(setup::DerivedSetupIdentity {
             leaf: &self.leaf,
+            directory: &request.directory,
             association: hash.finalize().into(),
             request_digest,
         })
@@ -276,7 +277,7 @@ impl AllocatedAccount {
             genesis: parse(&config.expected.genesis_hex)?,
         };
         if actual != binding.context
-            || config.owner_root != request.directory
+            || !request.directory.starts_with(&config.owner_root)
             || config.wallet_directory != request.directory.join("wallet")
             || config.keyring_directory != request.directory.join("keyring")
             || config.restored_indexed_directory.is_some()

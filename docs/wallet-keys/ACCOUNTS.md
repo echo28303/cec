@@ -77,6 +77,11 @@ Acquisition order is **catalog lease → setup lease → financial writer**.
 Setup/actor code never reacquires the catalog. Startup checks occur within its
 real opened writer before handing the same wallet to the existing backend/actor;
 there is no separate financial opener that races actor creation.
+The selected setup directory is passed transiently from the original request.
+Runtime `owner_root` scopes services and may enclose that account directory;
+it does not select the account. The setup lease and identity checks use the exact
+selected directory, while wallet/keyring/public-pages paths must match its
+children. An enclosing service scope cannot redirect financial state to a sibling.
 
 Create first checks allocation/context/destination without choosing credentials.
 It records the intended immutable catalog backend, then writes the derived
@@ -156,3 +161,11 @@ Simplification: reuse S01/S02 bytes, the setup lease/request/stages and existing
 publication-aware actor. Only one derived association record and deterministic
 catalog follow-ups are added; there is no general coordinator journal, registry,
 new financial database, compatibility migration or second readiness state machine.
+
+The finite S03 controller can select a diagnosed same-r2 owner correction with
+`run --owner-build <immutable-build-id>`. The supplemental build binds the retained
+runtime, native manifest, original controller and exact corrected source set.
+Only the owner test executable changes; service pins, genesis, original deadline,
+setup factors and payment state remain retained. Original manifests and failed
+captures are preserved. This is a bounded local continuation facility, not a
+wallet migration or replacement payment path.

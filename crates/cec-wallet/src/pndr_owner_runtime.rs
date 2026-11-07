@@ -929,6 +929,26 @@ impl RequestSettings {
     }
 }
 
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+fn check_derived_runtime_paths(
+    service_root: &Path,
+    selected: &Path,
+    wallet: &Path,
+    keyring: &Path,
+    pages: &Path,
+    restored: bool,
+) -> Result<()> {
+    if !selected.starts_with(service_root)
+        || wallet != selected.join("wallet")
+        || keyring != selected.join("keyring")
+        || pages != selected.join("public-pages")
+        || restored
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(())
+}
+
 impl OwnerRuntimeHandle {
     pub fn start_file(configuration: &Path) -> Result<Self> {
         canonical(configuration)?;
@@ -1069,9 +1089,15 @@ impl OwnerRuntimeHandle {
         }
         // Acquisition order is catalog (bridge only), setup, then actual
         // financial writer. The actor never reenters setup or the catalog.
-        let setup_lease =
-            crate::pndr_owner_setup::runtime_setup_lease(&config.owner_root, identity)
-                .map_err(|_| Error::PrivateState)?;
+        // owner_root scopes service workers and endpoints. The selected
+        // account's immutable setup destination is a separate, exact binding.
+        let setup_directory = match identity {
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            crate::pndr_owner_setup::SetupIdentity::Derived(expected) => expected.directory,
+            _ => config.owner_root.as_path(),
+        };
+        let setup_lease = crate::pndr_owner_setup::runtime_setup_lease(setup_directory, identity)
+            .map_err(|_| Error::PrivateState)?;
         if matches!(identity, crate::pndr_owner_setup::SetupIdentity::Legacy) {
             // An ancestor owner_root cannot disguise a derived account behind
             // independently configurable wallet/keyring directories.
@@ -1081,13 +1107,15 @@ impl OwnerRuntimeHandle {
             }
         }
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
-        if matches!(identity, crate::pndr_owner_setup::SetupIdentity::Derived(_))
-            && (config.wallet_directory != config.owner_root.join("wallet")
-                || config.keyring_directory != config.owner_root.join("keyring")
-                || config.public_pages != config.owner_root.join("public-pages")
-                || config.restored_indexed_directory.is_some())
-        {
-            return Err(Error::Configuration);
+        if matches!(identity, crate::pndr_owner_setup::SetupIdentity::Derived(_)) {
+            check_derived_runtime_paths(
+                &config.owner_root,
+                setup_directory,
+                &config.wallet_directory,
+                &config.keyring_directory,
+                &config.public_pages,
+                config.restored_indexed_directory.is_some(),
+            )?;
         }
         if native_ready.is_some() || native_response.is_some() {
             if parent.is_none() {
@@ -1480,7 +1508,7 @@ impl OwnerRuntimeHandle {
         // remote authority checks above may have overlapped a finishing or
         // failed restore after the initial inexpensive refusal check.
         check_restore_guard(&config.keyring_directory)?;
-        crate::pndr_owner_setup::check_identity_locked(&config.owner_root, identity, false)
+        crate::pndr_owner_setup::check_identity_locked(setup_directory, identity, false)
             .map_err(|_| Error::PrivateState)?;
         crate::pndr_owner_setup::check_store_identity(&mut wallet.store, identity)
             .map_err(|_| Error::Wallet)?;
@@ -2308,4 +2336,57 @@ mod dpos_i5_local_selection_tests {
             cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
         );
     }
+}
+
+#[cfg(all(test, feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[test]
+fn derived_account_directory_is_distinct_from_enclosing_service_scope() {
+    let scope = Path::new("/synthetic/fixture");
+    let selected = scope.join("w/p");
+    let wallet = selected.join("wallet");
+    let keyring = selected.join("keyring");
+    let pages = selected.join("public-pages");
+    assert!(
+        check_derived_runtime_paths(scope, &selected, &wallet, &keyring, &pages, false).is_ok()
+    );
+    // Selecting an enclosing service scope must not change any financial path.
+    assert!(check_derived_runtime_paths(scope, scope, &wallet, &keyring, &pages, false).is_err());
+    for sibling in [scope.join("w/r"), PathBuf::from("/another/fixture/w/p")] {
+        assert!(
+            check_derived_runtime_paths(
+                scope,
+                &selected,
+                &sibling.join("wallet"),
+                &keyring,
+                &pages,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_derived_runtime_paths(
+                scope,
+                &selected,
+                &wallet,
+                &sibling.join("keyring"),
+                &pages,
+                false
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        check_derived_runtime_paths(
+            Path::new("/another/fixture"),
+            &selected,
+            &wallet,
+            &keyring,
+            &pages,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        check_derived_runtime_paths(scope, &selected, &wallet, &keyring, &pages, true).is_err()
+    );
 }
