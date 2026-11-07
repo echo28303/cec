@@ -122,7 +122,7 @@ def build_manifest(config, anchor, control_rows=()):
     need(len(scopes) == 4 and [(s['role'],s['domain']) for s in scopes] == [(1,0),(1,1),(2,0),(2,1)],'S05_ORIGINAL_SCOPES')
     for index,scope in enumerate(scopes):
         peer = ('ra','rb','sa','sb')[index]
-        source = root/'q'/peer/'provider.sock'; info = source.stat()
+        source = root/'q'/peer/'m.sock'; info = source.stat()
         need(stat.S_ISSOCK(info.st_mode),'S05_PROVIDER_SOCKET')
         alias = f'/sockets/scope{index}'
         sockets.append(dict(source=str(source),destination=alias,device=info.st_dev,inode=info.st_ino,uid=info.st_uid,
@@ -209,7 +209,7 @@ def main():
     package_binding = dict(package_sha256=sha(root/'observer-input/account.cecav'),
         approved_sha256=sha(root/'observer-input/approved.json'),hook_config_sha256=sha(args.config))
     binding_path = root/'results/observer-package-binding.json'
-    if stage == 'package-ready': save(binding_path,package_binding,exclusive=True)
+    if stage == 'package-ready' and not binding_path.exists(): save(binding_path,package_binding,exclusive=True)
     else: need(load(binding_path) == package_binding,'S05_ONE_UNCHANGED_APPROVED_PACKAGE')
     if stage == 'package-ready':
         manifest,_ = build_manifest(config,anchor)

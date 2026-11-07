@@ -26,7 +26,7 @@ def preflight(root):
     need(C == shared.EXPECTED_C and root in ROOTS and root.resolve() == root,'S05_EXACT_SCOPE')
     paths = [root/f'owner-{n}.sock{suffix}' for n in range(3) for suffix in ('','.control')]
     paths += [root/role/'c.sock' for role in ('p','q','r')]
-    paths += [root/role/peer/'provider.sock' for role in ('p','q','r') for peer in ('sa','sb','ra','rb')]
+    paths += [root/role/peer/'m.sock' for role in ('p','q','r') for peer in ('sa','sb','ra','rb')]
     longest = max(len(os.fsencode(p)) for p in paths)
     need(longest <= 107 and s06.EPOCH_BLOCKS == 5,'S05_SOCKET_FIVE_BLOCK_EPOCH')
     return dict(schema='cec-wallet-w03-s05-preflight-v1',epoch_blocks=5,profile='DposS06Local',
@@ -155,14 +155,99 @@ def offline(root):
     return fingerprint(root)
 
 
-def run(args):
+def retained_package_resume(args):
+    """One explicit diagnosed prepayment continuation; immutable native inputs stay selected."""
     root = args.root
-    need(read(root/'w03-s05-preflight.json') == preflight(root),'S05_FROZEN_PREFLIGHT')
-    provenance = read(root/'artifact-bindings.json')['provenance']
-    need(all(sha(C/name) == row['sha256'] for name,row in provenance['current_source_files'].items()),'S05_FROZEN_SOURCE')
+    need(root == ROOTS[1] and args.correction is not None,'S05_EXACT_PACKAGE_RESUME')
+    correction = read(args.correction)
+    need(set(correction) == {'schema','root','diagnosis','original_deadline_monotonic_ns',
+         'bindings','source_changes','cleanup_path'}
+         and correction['schema'] == 'cec-wallet-w03-s05-package-resume-v1'
+         and correction['root'] == str(root) and isinstance(correction['diagnosis'],str)
+         and correction['diagnosis'],'S05_PACKAGE_RESUME_CORRECTION')
+    need((root.parent/'live-deadline.json').is_file(),'S05_RETAINED_ORIGINAL_DEADLINE_REQUIRED')
+    end = original_deadline()
+    need(correction['original_deadline_monotonic_ns'] == end,'S05_RESUME_ORIGINAL_PARENT')
+    original = read(root/'artifact-bindings.json')['provenance']
+    allowed = {'scripts/wallet-w03-s05.py','scripts/wallet-w03-s05-observer.py'}
+    changes = correction['source_changes']
+    need(set(changes) == allowed,'S05_ONLY_REVIEWED_PYTHON_CORRECTIONS')
+    for name,row in original['current_source_files'].items():
+        current = sha(C/name)
+        if name in allowed:
+            need(set(changes[name]) == {'before_sha256','after_sha256'}
+                 and changes[name]['before_sha256'] == row['sha256']
+                 and changes[name]['after_sha256'] == current,'S05_EXACT_REVIEWED_SOURCE_CORRECTION')
+        else: need(current == row['sha256'],'S05_NO_OTHER_SOURCE_CORRECTION')
+    prior_preflight = preflight(root)
+    prior_preflight['controller_sha256'] = changes['scripts/wallet-w03-s05.py']['before_sha256']
+    need(read(root/'w03-s05-preflight.json') == prior_preflight,'S05_ORIGINAL_PREFLIGHT_RETAINED')
+    cleanup = correction['cleanup_path']
+    need(isinstance(cleanup,str) and '/' not in cleanup and cleanup.startswith('w03-s05-stop-')
+         and cleanup.endswith('.json'),'S05_EXACT_PRIOR_CLEANUP_PATH')
+    fixed = {'runtime.json','native/manifest.json','artifact-bindings.json','observer-hooks.json',
+        'isolation-preflight.json','w03-s05-preflight.json','setup-result.json','contacts-result.json',
+        'results/w03-s05-export.json','results/observer-package-binding.json',
+        'observer-input/account.cecav','observer-input/approved.json','requests/account-view-export.json',
+        's06-s05-initial-owner-0-snapshot.json','s06-s05-initial-owner-1-snapshot.json',
+        'results/snapshot-s05-initial-0.json','results/snapshot-s05-initial-1.json',
+        'captures/observer-package-ready/process.json','captures/observer-package-ready/wait.json',
+        'captures/observer-package-ready/stdout','captures/observer-package-ready/stderr',cleanup}
+    need(set(correction['bindings']) == fixed and all(sha(root/name) == digest
+         for name,digest in correction['bindings'].items()),'S05_ORIGINAL_PACKAGE_BOUNDARY_BYTES')
+    failed = read(root/'captures/observer-package-ready/wait.json')
+    need(failed.get('actual_exit') == 1 and failed.get('timed_out') is False
+         and not read(root/cleanup)['success'],'S05_RETAINED_PREFINANCIAL_PACKAGE_FAILURE')
+    for n in range(3):
+        need((root/'w'/('p','q','r')[n]/'saved-kit-checked').is_file(),'S05_RETAINED_KITS_REQUIRED')
+    need(not list((root/'requests').glob('*-approval.json'))
+         and not (root/'q-financial-offline.json').exists()
+         and not (root/'native-result.json').exists()
+         and not (root/'results/observer-package-ready.json').exists(),
+         'S05_NO_APPROVAL_FINANCIAL_OR_COMPLETED_OBSERVER_STATE')
+    for label in ('incoming1','incoming2','later-spend'):
+        need(not (root/'requests'/f'{label}.json').exists()
+             and not list((root/'results').glob(label+'*')),'S05_NO_ATTEMPTED_APPLICATION_PAYMENT')
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    children = [read(path) for path in (root/'captures').glob('*/process.json')]
+    if (root/'native/processes.json').exists(): children += read(root/'native/processes.json')['processes']
+    for child in children:
+        proc = Path(f"/proc/{child['pid']}/stat")
+        if child.get('boot_id') == boot and proc.exists():
+            need(proc.read_text().rsplit(')',1)[1].split()[19] != str(child['start_ticks']),
+                 'S05_PRIOR_OWNED_PROCESS_STILL_ACTIVE')
     selected_hooks = validate_hooks(root/'observer-hooks.json')
     recorded = read(root/'isolation-preflight.json')['boundary']
-    need(boundary_identity(selected_hooks,Path(recorded['manifest_path'])) == recorded,'S05_UNCHANGED_OBSERVER_BOUNDARY')
+    current = boundary_identity(selected_hooks,Path(recorded['manifest_path']))
+    expected = dict(recorded,adapter_sha256=changes['scripts/wallet-w03-s05-observer.py']['after_sha256'])
+    need(current == expected,'S05_ONLY_REVIEWED_OBSERVER_BOUNDARY_CORRECTION')
+    config = observer_adapter().validate_config(Path(recorded['config_path']))
+    need(not os.path.lexists(Path(config['viewer_directory'])/'cache'),'S05_NO_UNCERTAIN_OBSERVER_CACHE')
+    package = read(root/'results/observer-package-binding.json')
+    need(package == dict(package_sha256=sha(root/'observer-input/account.cecav'),
+        approved_sha256=sha(root/'observer-input/approved.json'),hook_config_sha256=recorded['config_sha256']),
+        'S05_SAME_EXPORTED_PACKAGE_AND_OBSERVER_CONFIG')
+    selected = root/'results/package-resume-started.json'
+    need(not selected.exists(),'S05_PACKAGE_RESUME_ALREADY_ATTEMPTED_RECONCILE_ORIGINAL')
+    exact(selected,base.encoded(dict(schema='cec-wallet-w03-s05-package-resume-started-v1',
+        correction_path=str(args.correction),correction_sha256=sha(args.correction),root=str(root),
+        original_deadline_monotonic_ns=end,started_monotonic_ns=time.monotonic_ns(),
+        prior_failed_capture='captures/observer-package-ready',source_changes=changes)))
+    return selected_hooks
+
+
+def run(args):
+    root = args.root
+    resume = args.action == 'resume-package'
+    if resume:
+        selected_hooks = retained_package_resume(args)
+    else:
+        need(read(root/'w03-s05-preflight.json') == preflight(root),'S05_FROZEN_PREFLIGHT')
+        provenance = read(root/'artifact-bindings.json')['provenance']
+        need(all(sha(C/name) == row['sha256'] for name,row in provenance['current_source_files'].items()),'S05_FROZEN_SOURCE')
+        selected_hooks = validate_hooks(root/'observer-hooks.json')
+        recorded = read(root/'isolation-preflight.json')['boundary']
+        need(boundary_identity(selected_hooks,Path(recorded['manifest_path'])) == recorded,'S05_UNCHANGED_OBSERVER_BOUNDARY')
     hooks = selected_hooks['hooks']
     end = original_deadline()
     for n in range(3):
@@ -200,13 +285,15 @@ def run(args):
         journey.clock(resume=(root/'clock').exists()); journey.start_native()
         journey.until(journey.height,lambda h:h>=2,'S05_INITIAL_SIGNED_HISTORY',seconds=900)
         journey.history(2); journey.start_recovery_history(2)
-        if not (root/'create-result.json').exists(): journey.step('create',1)
-        journey.start_providers(); shared.resume_protection(journey,root)
-        if not (root/'contacts-result.json').exists(): journey.step('contacts',1)
-        journey.snapshot('s05-initial',height=max(1,journey.height()-1),owners=(0,1))
+        if not resume and not (root/'create-result.json').exists(): journey.step('create',1)
+        journey.start_providers()
+        if not resume:
+            shared.resume_protection(journey,root)
+            if not (root/'contacts-result.json').exists(): journey.step('contacts',1)
+            journey.snapshot('s05-initial',height=max(1,journey.height()-1),owners=(0,1))
         initial = [read(root/f's06-s05-initial-owner-{n}-snapshot.json')['balances'] for n in (0,1)]
         need([[int(row.get(asset,'0')) for asset in ('00'*32,'01'*32)] for row in initial] == [[1000,700],[30,0]],'S05_AUTHENTICATED_INITIAL_HOLDINGS')
-        journey.step('w03-s05-export',1,CEC_W03_S05_EXPORT=str(args.export_input))
+        if not resume: journey.step('w03-s05-export',1,CEC_W03_S05_EXPORT=str(args.export_input))
         hook('package-ready',max(1,journey.height()-1))
         before = offline(root); save(root/'q-offline-before.json',before)
         incoming1,h1 = transfer('incoming1',0,1,5,True)
@@ -262,7 +349,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('preflight','prepare','run','phase'))
+    parser.add_argument('action',choices=('preflight','prepare','run','resume-package','phase'))
     parser.add_argument('--root',required=True,type=Path)
     for name in ('roles','plan','engine-guard-candidate','fixture-input','correction','hook-manifest','isolation-preflight','export-input','controls-input'):
         parser.add_argument('--'+name,type=Path)
