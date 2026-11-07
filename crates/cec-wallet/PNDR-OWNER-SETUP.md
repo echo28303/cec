@@ -49,6 +49,10 @@ worktree, Alice `w/p`/endpoint `p`, Bob `w/q`/endpoint `q`, Carol `w/r`/endpoint
 Four fixed native validators run at 12,000ms over loopback. Full root strings,
 original worker/owner pins, signed service capacity and native context must
 agree; a path match, alternate profile or copied kit alone cannot select it.
+Fixed membership does not remove epoch financial handover. The controller
+maintains it through the original operators and their guarded signing histories,
+using the existing authenticated four-party completion procedure. A restored
+wallet's successor FENCE remains a separate authorization boundary.
 The original map requires all eight worker pins: provider, archive, envelope,
 seal, contact, verifier, current_discovery and escrow. The dedicated escrow
 signer/opener uses ABI `pndr-s04-escrow-stdio-v1`; runtime `escrow_worker` must

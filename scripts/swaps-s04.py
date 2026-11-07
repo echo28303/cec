@@ -311,14 +311,58 @@ class Journey(base.Journey):
 
     def height(self):return min(self.api(i,'get_health')['height'] for i in self.active_indices)
 
+    def financial_member_keys(self):
+        nodes = self.run.manifest['validators']
+        public = read(self.native_directory/'generated-public.json')['validators']
+        operators = {row['operator_id'] for row in nodes}
+        by_operator = {row['operator_id']:row['cec_public_key_hex'] for row in public}
+        need(len(nodes) == len(public) == len(operators) == len(by_operator) == 4
+             and operators == set(by_operator), 'S04_ORIGINAL_PUBLIC_OPERATOR_JOIN')
+        keys = set(by_operator.values())
+        need(len(keys) == 4 and all(isinstance(key,str) and len(key) == 64
+             and all(c in '0123456789abcdef' for c in key) for key in keys),
+             'S04_ORIGINAL_PUBLIC_MEMBER_KEYS')
+        return keys
+
+    def fee_assemble(self,request):
+        keys = self.financial_member_keys() if request['operation'] == 'manifest' else None
+        value = super().fee_assemble(request)
+        if request['operation'] == 'manifest':
+            for side in ('old','target'):
+                members = value[side+'_members']
+                need(len(members) == 4 and {row['cec_key_hex'] for row in members} == keys,
+                     'S04_HANDOVER_EXACT_ORIGINAL_FOUR')
+            reference = value['target_authority']['effective_height']-1
+            need(type(reference) is int and 0 < reference < 4096, 'S04_HANDOVER_REFERENCE')
+            self.history(reference+1)
+            self.fee_height = reference
+        return value
+
+    def financial_ready(self,deadline):
+        controller, recovery = self.capture.deadline_ns, self.recovery_deadline_ns
+        self.capture.deadline_ns = min(controller,int(deadline*10**9))
+        self.recovery_deadline_ns = min(recovery,self.capture.deadline_ns)
+        try:
+            need(time.monotonic_ns() < self.capture.deadline_ns, 'S04_ORIGINAL_READY_PARENT_EXPIRED')
+            nodes = self.run.manifest['validators']
+            states = [self.fee_control(node,'status') for node in nodes]
+            if all(row['financial_ready'] for row in states):return
+            self.fee_height = max(1,self.height()-1)
+            self.history(self.fee_height+1)
+            self.fee_ready()
+            need(time.monotonic_ns() < self.capture.deadline_ns, 'S04_ORIGINAL_READY_PARENT_EXPIRED')
+        finally:
+            self.capture.deadline_ns, self.recovery_deadline_ns = controller, recovery
+
     def step(self,name,height=None,release=False,restore=False,completed_without_ready=False,**extra):
         target = max(1,self.height()-1) if height is None else height
         need(0 < target < 4095, 'S04_FINITE_NATIVE_CUT')
         self.until(self.height,lambda h:h>target,'S04_SIGNED_SUCCESSOR',seconds=240)
         self.history(target+1)
         self.start_recovery_history(target+1)
-        def native_ready(_deadline):
+        def native_ready(deadline):
             need(all(self.api(i,'get_health')['height'] >= target for i in self.active_indices), 'S04_FIXED_COMMITTEE_AVAILABLE')
+            self.financial_ready(deadline)
         phase(self.capture,self.roles,name,target,native_ready=native_ready if release else None,
               restore_wrapper=self.restore_sandbox if restore else None,completed_without_ready=completed_without_ready,**extra)
 

@@ -43,7 +43,10 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
         // The caller's original operation deadline and service horizon apply.
         return (Duration::from_secs(180), Duration::from_secs(362));
     }
-    let extended = matches!(command, TypedRuntimeCommand::Status);
+    let extended = matches!(
+        command,
+        TypedRuntimeCommand::Status | TypedRuntimeCommand::CommandStatus { .. }
+    );
     #[cfg(feature = "pndr-send-candidate")]
     let extended = extended
         || matches!(
@@ -993,10 +996,13 @@ pub fn call_guarded(
     #[cfg(feature = "pndr-send-candidate")]
     let contact_operation = match &command {
         TypedRuntimeCommand::ContactPayment { operation } => Some(operation.clone()),
+        TypedRuntimeCommand::CommandStatus { command_id } => {
+            Some(crate::pndr_api::Command::Query {
+                command_id: command_id.clone(),
+            })
+        }
         _ => None,
     };
-    #[cfg(feature = "pndr-send-candidate")]
-    let command_query = matches!(&command, TypedRuntimeCommand::CommandStatus { .. });
     #[cfg(feature = "pndr-send-candidate")]
     let swap_query = matches!(&command, TypedRuntimeCommand::Swap { .. });
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -1036,9 +1042,7 @@ pub fn call_guarded(
             && r.contact_payment.as_ref().is_none_or(|p| {
                 contact_operation
                     .as_ref()
-                    .map_or(command_query && p.valid(), |operation| {
-                        p.valid_for(operation)
-                    })
+                    .is_some_and(|operation| p.valid_for(operation))
             })
     });
     #[cfg(not(feature = "pndr-send-candidate"))]
@@ -1173,8 +1177,11 @@ mod tests {
             command_reply_waits(&TypedRuntimeCommand::Status),
             (Duration::from_secs(30), Duration::from_secs(62))
         );
+        assert_eq!(
+            command_reply_waits(&send()),
+            (Duration::from_secs(30), Duration::from_secs(62))
+        );
         for command in [
-            send(),
             TypedRuntimeCommand::Stop,
             TypedRuntimeCommand::Sync,
             TypedRuntimeCommand::Pause,
@@ -1290,7 +1297,7 @@ mod tests {
         use crate::pndr_api::{self as api, Command, Response};
         let original = "01".repeat(16);
         let foreign = "02".repeat(16);
-        for evidence in [false, true] {
+        for (evidence, command_status) in [(false, false), (true, false), (false, true)] {
             let directory = TestDirectory::new();
             let (channels, normal, _control, _emergency) = channels();
             let _server = UnixServer::bind(&directory.socket(), channels).unwrap();
@@ -1359,7 +1366,11 @@ mod tests {
                 let actor = scope.spawn(move || {
                     for (index, payload) in [Some(payload), Some(wrong), None].into_iter().enumerate() {
                         let message = normal.recv_timeout(Duration::from_secs(3)).unwrap();
-                        assert!(matches!(&message.command, TypedRuntimeCommand::ContactPayment { operation: selected } if selected == &expected_operation));
+                        if command_status {
+                            assert!(matches!(&message.command, TypedRuntimeCommand::CommandStatus { command_id } if command_id == &expected_id));
+                        } else {
+                            assert!(matches!(&message.command, TypedRuntimeCommand::ContactPayment { operation: selected } if selected == &expected_operation));
+                        }
                         if index == 0 {
                             // Exceeds both former 800ms server and 1800ms client
                             // waits on the actual framed Unix IPC path.
@@ -1375,8 +1386,16 @@ mod tests {
                         // same original ID; it never creates another command.
                     }
                 });
-                let command = || TypedRuntimeCommand::ContactPayment {
-                    operation: operation.clone(),
+                let command = || {
+                    if command_status {
+                        TypedRuntimeCommand::CommandStatus {
+                            command_id: original.clone(),
+                        }
+                    } else {
+                        TypedRuntimeCommand::ContactPayment {
+                            operation: operation.clone(),
+                        }
+                    }
                 };
                 let response = call(&directory.socket(), command()).unwrap();
                 assert!(matches!(response.status, ResponseStatus::Observed));

@@ -170,6 +170,43 @@ impl Node {
         }
         Ok(())
     }
+    fn require_submission_ready(&self, payment: &[u8], tx: Id) -> Result<()> {
+        let readiness = self.require_ready();
+        #[cfg(test)]
+        let readiness = if readiness.is_ok()
+            && crate::low_disk_tests::readiness_handoff_tests::financial_pause(self, tx)
+        {
+            Err(Code::NotReady)
+        } else {
+            readiness
+        };
+        match readiness {
+            Ok(()) => return Ok(()),
+            Err(Code::NotReady) => self.require_consensus_ready()?,
+            Err(code) => return Err(code),
+        }
+        // Only a complete receipt already retained by this guarded writer can
+        // cross a financial pause. Resolve both certificates against authentic
+        // historical rosters; RC-only knowledge never authorizes this route.
+        // Match the collector's first local variant and exact original bytes.
+        let raw = self
+            .writer
+            .artifacts(ArtifactKind::Receipt, tx, 1)
+            .map_err(error::store)?
+            .pop()
+            .ok_or(Code::NotReady)?;
+        if !self.complete_receipt_matches(&raw, payment, tx) {
+            return Err(Code::NotReady);
+        }
+        Ok(())
+    }
+    fn complete_receipt_matches(&self, raw: &[u8], payment: &[u8], tx: Id) -> bool {
+        self.decode_receipt(raw).is_ok_and(|receipt| {
+            receipt.payment == payment
+                && receipt.reserve.tx_id() == tx
+                && receipt.publish.tx_id() == tx
+        })
+    }
     /// Called inside the already bounded worker after ordinary validation.
     /// Parsing yields only an advisory root, never a verified-payment token.
     fn anchor_result<T>(&self, payment: &[u8], result: Result<T>) -> (Result<T>, Option<Id>) {
@@ -360,11 +397,21 @@ impl Node {
                     })?
                     .map_err(|code| (code, Origin::StorageRead));
             }
+            // A new candidate must never be acknowledged/queued while its
+            // financial authority awaits the authenticated epoch handover.
+            // Checkpointed retries above remain read-only observations; exact
+            // retained complete receipts retain their historical relay route.
+            self.require_submission_ready(&payment, id).map_err(|code| (code, Origin::OtherFixed))?;
             self.validate_observed_for(payment.clone()).await?;
+            #[cfg(test)]
+            crate::low_disk_tests::readiness_handoff_tests::after_submit_validation(self, id).await;
             let mut pending = self
                 .collecting
                 .lock()
                 .map_err(|_| (Code::SafetyHalt, Origin::PendingLock))?;
+            // Proof verification can cross an epoch boundary. Recheck at the
+            // actual queue boundary without creating DATA or a collector job.
+            self.require_submission_ready(&payment, id).map_err(|code| (code, Origin::OtherFixed))?;
             if pending.insert(id) {
                 let mut queued = Diagnostic::new(
                     Some(id),

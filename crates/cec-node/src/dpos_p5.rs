@@ -17,6 +17,19 @@ use std::sync::Arc;
 
 pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
 
+fn swaps_s04_action_allowed(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Status {}
+            | Action::CandidateStatus { .. }
+            | Action::Seal {}
+            | Action::Upload { .. }
+            | Action::Install { .. }
+            | Action::Release { .. }
+            | Action::Vote { .. }
+    )
+}
+
 pub(crate) fn preflight(max_body: usize) -> Result<()> {
     // Base64 expansion plus the finite strict upload envelope must fit the
     // existing HTTP admission bound; this never widens a global transport cap.
@@ -231,14 +244,10 @@ async fn control_for_profile(
     if authorization != Some(node.metrics_authorization.as_str()) {
         return Err(Code::LocalAuthRequired);
     }
-    // S04 keeps the original fixed committee. Only status/reconciliation and
-    // exact ordinary native voting use this authenticated owner endpoint.
-    if node.descriptor.swaps_s04_local()
-        && !matches!(
-            &action,
-            Action::Status {} | Action::CandidateStatus { .. } | Action::Vote { .. }
-        )
-    {
+    // S04 keeps the original fixed committee, but each epoch still changes its
+    // authenticated financial authority. Complete the existing all-old/all-target
+    // handover before new votes; callers cannot choose a transition or membership.
+    if node.descriptor.swaps_s04_local() && !swaps_s04_action_allowed(&action) {
         return Err(Code::WrongProfile);
     }
     // The loaded descriptor has passed admission and the exact profile check.
@@ -391,6 +400,38 @@ fn transition_view(transition: &Transition, pending: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swaps_s04_handover_actions_keep_the_fixed_committee() {
+        // These are the exact existing fee_ready maintenance steps. Uploads
+        // remain DATA; the guarded writer verifies every manifest/completion.
+        for raw in [
+            r#"{"kind":"status"}"#,
+            r#"{"kind":"candidate_status","tx_id_hex":"00"}"#,
+            r#"{"kind":"seal"}"#,
+            r#"{"kind":"upload","record":"manifest","sha256_hex":"00","total_bytes":1,"offset":0,"chunk_b64":"AA=="}"#,
+            r#"{"kind":"upload","record":"completion","sha256_hex":"00","total_bytes":1,"offset":0,"chunk_b64":"AA=="}"#,
+            r#"{"kind":"install","sha256_hex":"00"}"#,
+            r#"{"kind":"release","sha256_hex":"00"}"#,
+            r#"{"kind":"vote","phase":"reserve","payment_b64":"AA==","reservation_b64":null,"continuation":false}"#,
+        ] {
+            assert!(swaps_s04_action_allowed(&serde_json::from_str(raw).unwrap()));
+        }
+        for raw in [
+            r#"{"kind":"transition"}"#,
+            r#"{"kind":"seal_transition","transition_b64":"AA=="}"#,
+            r#"{"kind":"learn_receipt","receipt_b64":"AA=="}"#,
+            r#"{"kind":"learn_reservation","payment_b64":"AA==","reservation_b64":"AA=="}"#,
+        ] {
+            assert!(!swaps_s04_action_allowed(&serde_json::from_str(raw).unwrap()));
+        }
+        for raw in [
+            r#"{"kind":"set_members","members":[]}"#,
+            r#"{"kind":"seal","transition_b64":"AA=="}"#,
+            r#"{"kind":"status","ready":true}"#,
+        ] {
+            assert!(serde_json::from_str::<Action>(raw).is_err());
+        }
+    }
     #[test]
     fn fixed_transition_view_preserves_all_slots_and_exact_active_members() {
         let keys = (1..=4)

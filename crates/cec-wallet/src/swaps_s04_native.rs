@@ -18,6 +18,44 @@ struct Request {
 fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
+fn payment_checkpointed(tx: &str, row: &Value) -> Check<bool> {
+    // Inclusion remains authoritative when a prior collector error is retained.
+    if row["status"] == "CHECKPOINTED" {
+        return Ok(true);
+    }
+    if row["status"] == "UNKNOWN" && !row["last_error"].is_null() {
+        return Err(format!(
+            "S04_COLLECTOR_ERROR_OUTCOME_UNCERTAIN {}",
+            json!({"transaction":tx,"status":row["status"],"last_error":row["last_error"]})
+        ));
+    }
+    Ok(false)
+}
+#[test]
+fn collector_error_retains_uncertainty_and_checkpoint_dominates_stale_error() {
+    let tx = "12".repeat(32);
+    assert!(!payment_checkpointed(&tx, &json!({"status":"UNKNOWN","last_error":null})).unwrap());
+    for status in ["PENDING_UNKNOWN", "FINAL_NOT_YET_SPENDABLE"] {
+        assert!(
+            !payment_checkpointed(&tx, &json!({"status":status,"last_error":"NOT_READY"})).unwrap()
+        );
+    }
+    let error = payment_checkpointed(&tx, &json!({"status":"UNKNOWN","last_error":"NOT_READY"}))
+        .unwrap_err();
+    assert!(
+        error.contains(&tx)
+            && error.contains("UNKNOWN")
+            && error.contains("NOT_READY")
+            && error.contains("OUTCOME_UNCERTAIN")
+    );
+    assert!(
+        payment_checkpointed(
+            &tx,
+            &json!({"status":"CHECKPOINTED","last_error":"NOT_READY"})
+        )
+        .unwrap()
+    );
+}
 fn original_guarded(response: &crate::runtime_ipc::RuntimeResponse, command: &str) -> bool {
     use crate::pndr_api::{FinancialState, Freshness, ProtectionState, Response};
     matches!(&response.contact_payment, Some(Response::Operation { operation })
@@ -398,7 +436,8 @@ impl Run {
             request.operation
         };
         let command = TypedRuntimeCommand::Swap { operation };
-        self.actor_until_with_recovery(request.owner, target, true,
+        let mut native_observation = None;
+        let outcome = self.actor_until_with_recovery(request.owner, target, true,
             &self.unused_label(&format!("s04-{}", request.label))?, Some(deadline), native_ready,
             None, native_response, |client, actor| {
                 let retained_before = retained_path.exists();
@@ -428,7 +467,7 @@ impl Run {
                             "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),
                             "status":"ACKNOWLEDGEMENT_DROPPED","response":response}));
                     }
-                    need(!actor.is_finished() && Instant::now() < deadline, "S04_ORIGINAL_COMMAND_PARENT")?;
+                    need(Instant::now() < deadline, "S04_ORIGINAL_COMMAND_PARENT")?;
                     let mut completed = !is_financial && !matches!(response.status, ResponseStatus::Unknown | ResponseStatus::Accepted);
                     if is_financial {
                         if original_guarded(&response, retained.command_id().ok_or("S04_ORIGINAL_COMMAND_ID")?) {
@@ -444,8 +483,10 @@ impl Run {
                                 .or_else(|| match &response.contact_payment {Some(Response::Operation{operation})=>operation.transaction_id_hex.clone(),_=>None});
                             if let Some(tx) = tx {
                                 let address = ck(self.manifest["validators"][request.owner]["api_address"].as_str().ok_or("S04_SUBMISSION_API")?.parse(), "S04_SUBMISSION_API")?;
-                                completed = cec_api::http::post_blocking(address, &cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()}, 65536, Duration::from_secs(3))
-                                    .is_ok_and(|r|r.into_result().is_ok_and(|row|row["status"]=="CHECKPOINTED"));
+                                if let Ok(Ok(row)) = cec_api::http::post_blocking(address, &cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()}, 65536, Duration::from_secs(3)).map(|r|r.into_result()) {
+                                    native_observation = Some(json!({"transaction":tx,"status":row["status"],"last_error":row["last_error"]}));
+                                    completed = payment_checkpointed(&tx, &row)?;
+                                }
                                 if completed {
                                     let meta = swap.get_or_insert_with(||json!({}));
                                     meta["transaction_id_hex"] = json!(tx);
@@ -458,6 +499,7 @@ impl Run {
                         return save(&output, &json!({"schema":"cec-swaps-s04-command-result-v1","request_sha256":request_hash,
                             "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),"response":response}));
                     }
+                    need(!actor.is_finished(), "S04_ORIGINAL_COMMAND_PARENT")?;
                     std::thread::sleep(Duration::from_millis(100));
                     let queried = client.query_original(&retained);
                     // The deliberate post-HTTP cut can stop the actor while
@@ -468,14 +510,35 @@ impl Run {
                     }
                     response = ck(queried, "S04_QUERY_ORIGINAL")?;
                 }
-            })?;
-        if let Some(id) = financial_id {
-            self.s04_command_capture(request.owner, target, &request.label, &id)
+            });
+        let capture = if let Some(id) = financial_id {
+            self.s04_command_capture(
+                request.owner,
+                target,
+                &request.label,
+                &id,
+                native_observation.as_ref(),
+            )
         } else {
             Ok(())
+        };
+        if let Err(error) = outcome {
+            if let Err(capture_error) = capture {
+                eprintln!("S04_FINANCIAL_CAPTURE_FAIL class={capture_error}");
+            }
+            Err(error)
+        } else {
+            capture
         }
     }
-    fn s04_command_capture(&self, owner: usize, target: u64, name: &str, id: &str) -> Check {
+    fn s04_command_capture(
+        &self,
+        owner: usize,
+        target: u64,
+        name: &str,
+        id: &str,
+        native_observation: Option<&Value>,
+    ) -> Check {
         let command: [u8; 16] = ck(hex::decode(id), "S04_CAPTURE_COMMAND")?
             .try_into()
             .map_err(|_| "S04_CAPTURE_COMMAND")?;
@@ -527,6 +590,7 @@ impl Run {
             "branch":approval.branch,"fee":approval.fee,"transaction":hex::encode(outbox.tx),
             "candidate_sha256":hex::encode(Sha256::digest(&outbox.bytes)),"proof_sha256":hex::encode(Sha256::digest(&candidate.proof)),
             "frames":frames,"inputs":intent.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"locks":locks,
+            "native_observation":native_observation,"collector_error_grants_no_retry_or_release":true,
             "proof_dispatched":ck(state.wallet.pndr_owner_proof_dispatched(operation.native_command),"S04_CAPTURE_DISPATCH")?,
             "possibly_exposed":if approval.branch==2 {ck(state.wallet.store.swap_exposed(&operation.native_command),"S04_CAPTURE_EXPOSURE")?}else{false}}),
         )
@@ -656,11 +720,12 @@ impl Run {
                     need(operation.legs == legs && operation.fee == Some(fee), "S04_TRANSFER_EXACT_TERMS")?;
                     if let Some(tx) = operation.transaction_id_hex {
                         let address = ck(self.manifest["validators"][sender]["api_address"].as_str().ok_or("S04_TRANSFER_API")?.parse(), "S04_TRANSFER_API")?;
-                        if cec_api::http::post_blocking(address, &cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()}, 65536, Duration::from_secs(3))
-                            .is_ok_and(|reply| reply.into_result().is_ok_and(|row| row["status"] == "CHECKPOINTED")) {
+                        if let Ok(Ok(row)) = cec_api::http::post_blocking(address, &cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()}, 65536, Duration::from_secs(3)).map(|reply|reply.into_result()) {
+                          if payment_checkpointed(&tx, &row)? {
                             save(&output, &json!({"schema":"cec-swaps-s04-transfer-result-v1","transaction":tx,"command":retained.command_id(),
                                 "asset_hex":asset,"amount":amount,"fee":fee,"required_input":required.map(hex::encode)}))?;
                             return Ok(());
+                          }
                         }
                     }
                 }
@@ -847,7 +912,7 @@ fn native_swaps_s04_phase() {
                     | Swap::Refund { command_id, .. } => command_id,
                     _ => return Err("S04_CAPTURE_FINANCIAL_REQUEST".into()),
                 };
-                run.s04_command_capture(request.owner, target, &request.label, id)
+                run.s04_command_capture(request.owner, target, &request.label, id, None)
             }
             "snapshot" => run.s04_snapshot(target),
             "transfer" => run.s04_transfer(target),

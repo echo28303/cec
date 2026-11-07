@@ -595,7 +595,8 @@ impl LateReadKey {
                 operation: operation @ crate::pndr_api::Command::Quote { .. },
             } if operation.valid() => Some(Self::Quote(operation.clone())),
             #[cfg(feature = "pndr-send-candidate")]
-            TypedRuntimeCommand::ContactPayment {
+            TypedRuntimeCommand::CommandStatus { command_id }
+            | TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Query { command_id },
             } if crate::pndr_api::hex_id(command_id, 32) => {
                 Some(Self::OutgoingQuery(command_id.clone()))
@@ -1699,6 +1700,39 @@ mod late_read_tests {
         response
     }
     #[cfg(feature = "pndr-send-candidate")]
+    fn outgoing(command: &str) -> RuntimeResponse {
+        use crate::pndr_api::*;
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.command_id = Some(command.into());
+        response.contact_payment = Some(Response::Operation {
+            operation: ActivityItem {
+                activity_id: format!("outgoing:{command}"),
+                direction: ActivityDirection::Outgoing,
+                command_id: Some(command.into()),
+                sender_identity: SenderIdentity::Unverified,
+                transaction_id_hex: Some("22".repeat(32)),
+                supply: None,
+                contribution: None,
+                reserve_only: false,
+                legs: vec![PaymentLeg {
+                    root_hex: "33".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 1,
+                }],
+                fee: Some(7),
+                request_id: None,
+                financial: FinancialState::VerifiedFinal,
+                delivery: DeliveryState::Protected,
+                protection: ProtectionState::Protected,
+                initial_protection: InitialProtection::Established,
+                display: DisplayState::Sent,
+                freshness: Freshness::Current,
+                verified_height: 7,
+            },
+        });
+        response
+    }
+    #[cfg(feature = "pndr-send-candidate")]
     fn quote(command: &crate::pndr_api::Command, generation: u64) -> RuntimeResponse {
         use crate::pndr_api::{Command, Quote, QuoteLeg, Response, ServiceAllowance};
         let Command::Quote {
@@ -1753,6 +1787,21 @@ mod late_read_tests {
             !self.busy && !self.job.load(Ordering::SeqCst)
         }
         fn execute(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
+            #[cfg(feature = "pndr-send-candidate")]
+            if let TypedRuntimeCommand::CommandStatus { command_id }
+            | TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Query { command_id },
+            } = &request.command
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.slow.swap(false, Ordering::SeqCst) {
+                    self.entered.try_send(()).map_err(|_| ActorError::Backend)?;
+                    self.release
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| ActorError::Backend)?;
+                }
+                return Ok(outgoing(command_id));
+            }
             #[cfg(feature = "pndr-send-candidate")]
             if let TypedRuntimeCommand::ContactPayment {
                 operation: operation @ crate::pndr_api::Command::Quote { .. },
@@ -1871,6 +1920,9 @@ mod late_read_tests {
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Discover { limit: 1 },
             },
+            TypedRuntimeCommand::CommandStatus {
+                command_id: "11".repeat(16),
+            },
         ];
         for (index, command) in commands.into_iter().enumerate() {
             let root = std::env::temp_dir().join(format!(
@@ -1908,7 +1960,7 @@ mod late_read_tests {
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             // Exceed both former actor800ms and client1800ms waits with the
             // backend gated; success cannot come from a completed/cached reply.
-            thread::sleep(Duration::from_millis(2100));
+            thread::sleep(Duration::from_millis(2200));
             assert!(!call.is_finished());
             release.try_send(()).unwrap();
             let response = call.join().unwrap();
@@ -1916,13 +1968,19 @@ mod late_read_tests {
             assert!(response.error_code.is_none());
             if index == 0 {
                 assert!(response.payload.unwrap().valid());
-            } else {
+            } else if index == 1 {
                 assert!(matches!(
                     response.contact_payment,
                     Some(crate::pndr_api::Response::Discovery {
                         new_requests: 0,
                         new_payments: 1
                     })
+                ));
+            } else {
+                assert!(response.contact_payment.unwrap().valid_for(
+                    &crate::pndr_api::Command::Query {
+                        command_id: "11".repeat(16),
+                    }
                 ));
             }
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2499,36 +2557,114 @@ mod late_read_tests {
     }
     #[cfg(feature = "pndr-send-candidate")]
     #[test]
+    fn late_command_status_replays_original_id_once_and_rejects_other_id() {
+        use crate::pndr_api::{Command, Freshness, Response};
+        let root = std::env::temp_dir().join(format!(
+            "cec-late-command-status-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let socket = root.join("a.sock");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicBool::new(true));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let (applied, _) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            Model {
+                calls: calls.clone(),
+                slow: slow.clone(),
+                turns: turns.clone(),
+                job: Arc::new(AtomicBool::new(false)),
+                busy: false,
+                generation: 0,
+                entered,
+                release: release_rx,
+                applied,
+                completed_discovery: None,
+                discovery_passes: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .unwrap();
+        let original = "11".repeat(16);
+        let command = |id: &str| TypedRuntimeCommand::CommandStatus {
+            command_id: id.into(),
+        };
+        let late = || {
+            slow.store(true, Ordering::SeqCst);
+            let (reply, receiver) = mpsc::sync_channel(1);
+            drop(receiver);
+            actor
+                .channels()
+                .normal
+                .try_send(ActorMessage {
+                    command: command(&original),
+                    reply,
+                })
+                .unwrap_or_else(|_| panic!("LATE_COMMAND_STATUS_DELIVERY"));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let turn = turns.load(Ordering::SeqCst);
+            release.try_send(()).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while turns.load(Ordering::SeqCst) <= turn {
+                assert!(Instant::now() < end);
+                thread::yield_now();
+            }
+        };
+        let observe = |id: &str, freshness| {
+            let observed = runtime_ipc::call(&socket, command(id)).unwrap();
+            assert!(observed.status == ResponseStatus::Observed);
+            assert_eq!(observed.command_id.as_deref(), Some(id));
+            let payload = observed.contact_payment.unwrap();
+            assert!(payload.valid_for(&Command::Query {
+                command_id: id.into()
+            }));
+            let Response::Operation { operation } = payload else {
+                panic!("OUTGOING_QUERY_PAYLOAD")
+            };
+            assert!(operation.freshness == freshness);
+        };
+        late();
+        observe(&original, Freshness::Cached);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        observe(&original, Freshness::Current);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "cache consumed once");
+        late();
+        observe(&"44".repeat(16), Freshness::Current);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "another ID cannot replay original observation"
+        );
+        observe(&original, Freshness::Current);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert!(actor.shutdown().unwrap().result.is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
     fn cached_outgoing_sent_preserves_verified_evidence_and_exact_query() {
         use crate::pndr_api::*;
         let command = "11".repeat(16);
-        let item = ActivityItem {
-            activity_id: format!("outgoing:{command}"),
-            direction: ActivityDirection::Outgoing,
-            command_id: Some(command.clone()),
-            sender_identity: SenderIdentity::Unverified,
-            transaction_id_hex: Some("22".repeat(32)),
-            supply: None,
-            contribution: None,
-            reserve_only: false,
-            legs: vec![PaymentLeg {
-                root_hex: "33".repeat(32),
-                asset_hex: "aa".repeat(32),
-                amount: 1,
-            }],
-            fee: Some(7),
-            request_id: None,
-            financial: FinancialState::VerifiedFinal,
-            delivery: DeliveryState::Protected,
-            protection: ProtectionState::Protected,
-            initial_protection: InitialProtection::Established,
-            display: DisplayState::Sent,
-            freshness: Freshness::Current,
-            verified_height: 7,
-        };
-        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
-        response.command_id = Some(command.clone());
-        response.contact_payment = Some(Response::Operation { operation: item });
+        assert!(
+            matches!(LateReadKey::command(&TypedRuntimeCommand::CommandStatus {
+            command_id:command.clone(),
+        }), Some(LateReadKey::OutgoingQuery(id)) if id == command)
+        );
+        assert!(
+            LateReadKey::command(&TypedRuntimeCommand::CommandStatus {
+                command_id: "not-an-id".into(),
+            })
+            .is_none()
+        );
+        let mut response = outgoing(&command);
         assert!(
             LateObservation::capture(
                 LateReadKey::OutgoingQuery("44".repeat(16)),

@@ -427,6 +427,13 @@ attempt, which receives only the measured unused allowance. Each attempt still
 uses the original absolute parent and fresh write authorization. Transport errors
 and missing acknowledgements grant no retry.
 
+Original-ID `CommandStatus` reads use the same finite observation waits and
+same-ID late-result cache as the equivalent contact-payment query. They do not
+authorize delivery or submission. A reported collector error remains an uncertain
+payment outcome. The S04 controller records an `UNKNOWN` outcome with a collector
+error and stops that journey; pending and final-receipt states continue within the
+original deadline. No error grants permission to release inputs or retry.
+
 Continue first refreshes authenticated native history. An included original is
 observed without resubmission. An uncommitted outbox whose durable initial
 protection is already established stays guarded. Before initial protection,

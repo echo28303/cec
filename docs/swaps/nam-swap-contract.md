@@ -377,6 +377,17 @@ no authority. Fresh roots must be absent and nonsymlink; retained roots
 require authenticated same-fixture continuation without replacing identities,
 artifacts, histories or original service horizons.
 
+The fixed committee retains the authenticated 240-block epoch schedule. Epoch
+authority changes still require financial handover. Before release, the S04
+controller uses the existing authenticated seal, manifest, install and completion
+procedure with all four original operators. Live writers check their retained
+signing history and current authority; neither a height check nor a caller's
+readiness declaration replaces those checks. Interrupted handover remains
+guarded when the existing idempotent steps cannot complete. Native admission checks financial readiness
+before new-candidate verification and again before queueing; complete retained
+receipts keep their existing authenticated relay path without new signatures. A prequeue refusal
+does not change an already admitted operation's uncertain outcome.
+
 The selected loss case saves Bob's original kit and independently checked trust
 card before any swap, protects an original escrow, then makes his original device
 inaccessible. Restore uses that kit/card, generic pinned artifacts and the
