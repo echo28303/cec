@@ -530,6 +530,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
     need(
         !cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
             .iter()
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
             .any(|root| input.starts_with(root) || output.starts_with(root)),
         "W03_ACCOUNT_FEATURE_REQUIRED",
     )?;
@@ -566,6 +567,8 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
         ]
         .iter()
         .any(|root| input.starts_with(root) || output.starts_with(root))
@@ -720,6 +723,7 @@ mod p3 {
                 &root.join(
                     if cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
                         .iter()
+                        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
                         .any(|allowed| root == Path::new(allowed))
                     {
                         "w/reserve/setup-secrets"
@@ -778,6 +782,7 @@ mod p3 {
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
             if cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
                 .iter()
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
                 .any(|allowed| root == Path::new(allowed))
                 && matches!(name, "p" | "q")
             {
@@ -1620,6 +1625,7 @@ mod p3 {
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
             let derived = cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
                 .iter()
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
                 .any(|allowed| root == Path::new(allowed))
                 && matches!(owner, "p" | "q");
             #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
@@ -1715,7 +1721,15 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0])
+            if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0])
+            {
+                cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1])
+            {
+                cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0])
                 || output.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0])
             {
                 cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0]
@@ -1886,7 +1900,10 @@ mod p3 {
                     )
                     .unwrap()
             );
-            for selected in cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS {
+            for selected in cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS
+                .into_iter()
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS)
+            {
                 let selected = Path::new(selected);
                 assert_eq!(
                     schema(selected, "genesis-prepared"),

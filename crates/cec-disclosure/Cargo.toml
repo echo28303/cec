@@ -13,7 +13,11 @@ sha2.workspace = true
 age = { version = "=0.12.1", default-features = false }
 cec-abci = { path = "../cec-abci" }
 cec-core = { path = "../cec-core" }
+cec-crypto = { path = "../cec-crypto" }
 cec-nam = { path = "../cec-nam" }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+serde.workspace = true
 libc = { version = "=0.2.189", default-features = false }
 hex.workspace = true
 serde_json.workspace = true
@@ -25,7 +29,6 @@ pasta_curves = "=0.6.0"
 rand = { version = "=0.10.2", default-features = false, features = ["sys_rng"] }
 
 [dev-dependencies]
-cec-crypto = { path = "../cec-crypto" }
 cec-ledger = { path = "../cec-ledger" }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid", "ed25519", "rand"] }

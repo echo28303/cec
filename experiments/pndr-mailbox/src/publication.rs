@@ -135,19 +135,23 @@ impl Store {
             Err(_) => return Err(Error::Busy),
         }
         let result = (|| {
-            // A valid first request reaches this point with no mutation lock.
-            // These observations are prechecks only; they confer no authority.
-            let (pair, domain) = self.publication_context()?;
-            let id = checked(s.identity())?;
-            self.publication_check_candidate(&pair, domain, s, &self.publication_state()?)?;
-            if domain == 0 {
-                if peer.is_some() {
-                    return Err(Error::Invalid);
+            {
+                // Advisory prechecks share one owned read point. Release the
+                // lock before connecting/waiting; PREPARE still repeats all
+                // authorization and currentness checks after the pause.
+                let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+                let (pair, domain) = self.publication_context()?;
+                self.publication_check_candidate(&pair, domain, s, &self.publication_state()?)?;
+                if domain == 0 {
+                    if peer.is_some() {
+                        return Err(Error::Invalid);
+                    }
+                } else {
+                    checked(peer.ok_or(Error::Invalid)?.matches(s, wire::PREPARED_A))?;
                 }
-            } else {
-                checked(peer.ok_or(Error::Invalid)?.matches(s, wire::PREPARED_A))?;
+                self.publication_validate_closure(s, domain, true)?;
             }
-            self.publication_validate_closure(s, domain, true)?;
+            let id = checked(s.identity())?;
             let metadata = std::fs::symlink_metadata(&pause.endpoint)
                 .map_err(|_| Error::StorageUnavailable)?;
             use std::os::unix::fs::FileTypeExt;
@@ -2031,20 +2035,14 @@ impl Store {
         &self,
         ledger: Option<&super::admission::HistoricalProtectionAudit>,
         associations: &super::AuditedAssociations,
+        rows: &super::AuditedRows,
     ) -> Result<()> {
         if !self.publication_enrolled()? {
-            let mut it = self.db.raw_iterator();
-            it.seek_to_first();
-            while it.valid() {
-                if self.publication_key(
-                    it.key().ok_or(Error::IntegrityFailure)?,
-                    it.value().ok_or(Error::IntegrityFailure)?,
-                ) {
-                    return Err(Error::IntegrityFailure);
-                }
-                it.next()
-            }
-            return it.status().map_err(|_| Error::IntegrityFailure);
+            return if rows.publication.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::IntegrityFailure)
+            };
         }
         let mut expected_keys = BTreeSet::new();
         if self.read(FUNDING, 32)?.is_some() {
@@ -2080,23 +2078,11 @@ impl Store {
         {
             return Err(Error::IntegrityFailure);
         }
-        let mut actual = BTreeSet::new();
-        let mut bytes = 0usize;
-        let mut it = self.db.raw_iterator();
-        it.seek_to_first();
-        while it.valid() {
-            let k = it.key().ok_or(Error::IntegrityFailure)?;
-            let v = it.value().ok_or(Error::IntegrityFailure)?;
-            if self.publication_key(k, v) {
-                actual.insert(k.to_vec());
-                bytes = bytes
-                    .checked_add(k.len() + v.len())
-                    .ok_or(Error::IntegrityFailure)?;
-            }
-            it.next()
-        }
-        it.status().map_err(|_| Error::IntegrityFailure)?;
-        if actual != expected_keys || bytes > self.publication_capacity()?.reserved_metadata() {
+        // The owning full scan already classified every key and length at
+        // this same locked DB point. Replaying metadata must not scan O again.
+        if rows.publication != expected_keys
+            || rows.publication_bytes > self.publication_capacity()?.reserved_metadata()
+        {
             return Err(Error::IntegrityFailure);
         }
         Ok(())
@@ -3057,29 +3043,36 @@ impl Store {
         self.publication_auth(cap, &[j::WRITER])?;
         let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
-            self.audit_inner()?;
-            self.publication_auth(cap, &[j::WRITER])?;
-            self.migration_check_write()?;
-            let (pair, domain) = self.publication_context()?;
-            let state = self.publication_state()?;
-            if domain != 0
-                || state.pending != ZERO
-                || intent.pair != checked(pair.identity())?
-                || state.head != intent.native_head
-                || state.publication != intent.publication
-                || state.generation != intent.generation
-                || state.session != intent.session
-            {
-                return Err(Error::ImmutableConflict);
-            }
-            let now = self.clock.seconds()?;
-            if now == 0 || now >= intent.until {
-                return Err(Error::Denied);
-            }
-            // The exact current native archive/closure remains authenticated,
-            // retained, catalogued and protected through its funded horizon.
-            let published = self.publication_statement(&state.publication)?;
-            self.publication_validate_closure(&published, domain, true)?;
+            let (pair, now) = self.audit_inner_with(|_, associations, ledger| {
+                self.publication_auth(cap, &[j::WRITER])?;
+                self.migration_check_write()?;
+                let (pair, domain) = self.publication_context()?;
+                let state = self.publication_state()?;
+                if domain != 0
+                    || state.pending != ZERO
+                    || intent.pair != checked(pair.identity())?
+                    || state.head != intent.native_head
+                    || state.publication != intent.publication
+                    || state.generation != intent.generation
+                    || state.session != intent.session
+                {
+                    return Err(Error::ImmutableConflict);
+                }
+                let now = self.clock.seconds()?;
+                if now == 0 || now >= intent.until {
+                    return Err(Error::Denied);
+                }
+                // Reuse only this locked audit's checked physical associations
+                // and funded ledger. Latest protection and current expiry are
+                // still checked; borrowed views end before any decision write.
+                let published = self.publication_statement(&state.publication)?;
+                self.publication_validate_closure_checked(
+                    &published.closure[domain],
+                    true,
+                    ledger.map(|ledger| (associations, ledger)),
+                )?;
+                Ok((pair, now))
+            })?;
             let id = intent.identity().map_err(|_| Error::Invalid)?;
             let key = self.publication_row_key(b'z', &id)?;
             if let Some(old) = self.read(&key, send_wire::RECORD_LEN)? {
@@ -3304,6 +3297,21 @@ mod historical_audit_tests {
         j::Enrollment,
         j::Credentials,
     )> {
+        fixture_sized(root, metrics, seed, 3, 64)
+    }
+    fn fixture_sized(
+        root: &std::path::Path,
+        metrics: Arc<Metrics>,
+        seed: u8,
+        object_count: u8,
+        object_bytes: usize,
+    ) -> Result<(
+        Store,
+        Vec<wire::Closure>,
+        Vec<Vec<u8>>,
+        j::Enrollment,
+        j::Credentials,
+    )> {
         let namespace = [2; 32];
         let policy = a::Policy::s28_local([3; 32], [4; 32], 100)?;
         let stage = [5; 32];
@@ -3394,8 +3402,13 @@ mod historical_audit_tests {
         let mut members = Vec::new();
         let mut sets = Vec::new();
         let mut payloads = Vec::new();
-        for index in 0..3u8 {
-            let payload = vec![index + 21; 64];
+        for index in 0..object_count {
+            let mut payload = vec![index + 21; object_bytes];
+            if object_bytes > 64 {
+                // Incompressible ciphertext-like DATA keeps the focused read
+                // measurement honest; signatures and funded writes are real.
+                getrandom::fill(&mut payload).map_err(|_| Error::StorageUnavailable)?;
+            }
             let object = [index + 31; 32];
             let request = [index + 41; 32];
             let set = [index + 51; 32];
@@ -3441,6 +3454,98 @@ mod historical_audit_tests {
             payloads.push(payload);
         }
         Ok((store, closures, payloads, enrollment, credentials))
+    }
+    #[test]
+    #[ignore = "focused provider read-cost measurement; fresh private fixture only"]
+    fn funded_provider_read_cost() -> Result<()> {
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = Temp(std::env::temp_dir().join(format!(
+            "cec-provider-read-cost-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix),
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let metrics = Arc::new(Metrics::default());
+        let (a, ac, payloads, ae, credentials) =
+            fixture_sized(&root.0.join("a"), metrics.clone(), 17, 12, 4 * 1024 * 1024)?;
+        let (b, _, _, be, _) =
+            fixture_with_credentials(&root.0.join("b"), Arc::new(Metrics::default()), 18)?;
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [1; 160],
+            domains: [&ae, &be].map(|e| wire::Domain {
+                service: *e.pin.service(),
+                key: *e.pin.public_key(),
+                enrollment: e.identity(&metrics),
+            }),
+        };
+        a.enroll_publication(&pair, 0, ZERO)?;
+        b.enroll_publication(&pair, 1, ZERO)?;
+        a.audit()?;
+        fn rchar() -> u64 {
+            std::fs::read_to_string("/proc/self/io")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        let read = a
+            .config
+            .grants
+            .iter()
+            .find(|cap| cap.grant().right == 2)
+            .ok_or(Error::Invalid)?;
+        for round in 0..3 {
+            let before = metrics.snapshot();
+            let read_before = rchar();
+            let started = std::time::Instant::now();
+            for (raw, payload) in ac
+                .last()
+                .ok_or(Error::Invalid)?
+                .members
+                .iter()
+                .zip(&payloads)
+            {
+                let member = Association::from_wire(raw)?;
+                let (receipt, bytes) = a.get(read, member.object)?;
+                assert!(Association::from_receipt(&receipt) == member);
+                assert_eq!(&bytes, payload);
+            }
+            let observation = a.publication_observe(
+                &credentials.read,
+                [80 + round; 32],
+                0,
+                checked(pair.identity())?,
+            )?;
+            checked(wire::Snapshot::verify(
+                &observation.snapshot,
+                &pair,
+                [80 + round; 32],
+                0,
+            ))?;
+            let elapsed = started.elapsed();
+            let read_bytes = rchar() - read_before;
+            let after = metrics.snapshot();
+            eprintln!(
+                "PROVIDER_READ_COST round={round} objects={} ciphertext_bytes={} gets={} elapsed_ms={} rchar={} readbacks={} hashes={} verifies={} lookups={}",
+                payloads.len(),
+                payloads.iter().map(Vec::len).sum::<usize>(),
+                payloads.len(),
+                elapsed.as_millis(),
+                read_bytes,
+                after[metric::READBACK] - before[metric::READBACK],
+                after[metric::HASH] - before[metric::HASH],
+                after[metric::VERIFY] - before[metric::VERIFY],
+                after[metric::LOOKUP] - before[metric::LOOKUP],
+            );
+        }
+        Ok(())
     }
     #[test]
     fn publication_audit_reuses_signed_records_but_rechecks_rows_and_replay() -> Result<()> {
@@ -3860,6 +3965,17 @@ mod historical_audit_tests {
         let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
         for _ in 0..2 {
             let before = metrics.snapshot();
+            store.historical_protection_audit()?;
+            // Standalone ledger reconstruction keeps all current/funding and
+            // accounting checks, but each repeated O/I/R reference is checked
+            // only once in this call. The next call checks every object anew.
+            assert_eq!(
+                metrics.snapshot()[metric::READBACK] - before[metric::READBACK],
+                payloads.len() as u64
+            );
+        }
+        for _ in 0..2 {
+            let before = metrics.snapshot();
             store.audit_inner()?;
             let after = metrics.snapshot();
             // association() performs the complete receipt/O/I/R/byte check.
@@ -3976,6 +4092,222 @@ mod historical_audit_tests {
         assert!(
             matches!(expired, Err(Error::Denied)),
             "current protection result={expired:?}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn escape_reuses_locked_audit_and_preserves_current_decision_guards() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Clock(AtomicU64);
+        impl a::Clock for Clock {
+            fn seconds(&self) -> Result<u64> {
+                Ok(self.0.load(Ordering::SeqCst))
+            }
+        }
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = Temp(std::env::temp_dir().join(format!(
+            "cec-escape-audit-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix),
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let metrics = Arc::new(Metrics::default());
+        let (mut a, ac, payloads, ae, a_credentials) =
+            fixture_with_credentials(&root.0.join("a"), metrics.clone(), 17)?;
+        let (b, bc, _, be, b_credentials) =
+            fixture_with_credentials(&root.0.join("b"), Arc::new(Metrics::default()), 18)?;
+        let clock = Arc::new(Clock(AtomicU64::new(100)));
+        a.clock = clock.clone();
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [1; 160],
+            domains: [&ae, &be].map(|e| wire::Domain {
+                service: *e.pin.service(),
+                key: *e.pin.public_key(),
+                enrollment: e.identity(&metrics),
+            }),
+        };
+        a.enroll_publication(&pair, 0, ZERO)?;
+        b.enroll_publication(&pair, 1, ZERO)?;
+        let closure = [ac[2].clone(), bc[2].clone()];
+        let statement = Statement {
+            capacity: pair.capacity,
+            pair: checked(pair.identity())?,
+            request: [61; 32],
+            kind: wire::PUBLISH,
+            generation: ae.lane.writer_generation,
+            session: ae.lane.writer_session,
+            native: wire::NativeBinding {
+                parent: ZERO,
+                head: [62; 32],
+                private_manifest: [63; 32],
+                public_record: [64; 32],
+                command: [65; 32],
+                command_kind: 1,
+                archive_digest: [66; 32],
+                archive_length: 64,
+            },
+            intents: closure.each_ref().map(|c| *c.members.last().unwrap()),
+            closure,
+            expected: [[0; 112]; 2],
+            next_session: ZERO,
+            next_grants: [ZERO; 2],
+        };
+        let id = checked(statement.identity())?;
+        let prepared_a = a.publication_prepare(&a_credentials.writer, &statement, None)?;
+        let prepared_b =
+            b.publication_prepare(&b_credentials.writer, &statement, Some(&prepared_a))?;
+        let decision = a.publication_decide(&a_credentials.writer, id, Some(&prepared_b), true)?;
+        let resolved =
+            b.publication_resolve(&b_credentials.recovery, &statement, &prepared_a, &decision)?;
+        let settled = a.publication_settle(&a_credentials.recovery, id, &resolved)?;
+        checked(wire::Committed::verify(
+            &pair,
+            statement,
+            [
+                prepared_a.bytes(),
+                prepared_b.bytes(),
+                decision.bytes(),
+                resolved.bytes(),
+                settled.bytes(),
+            ],
+        ))?;
+        let protection_until = a.fc()?.policy.max_funded_until;
+        let intent = send_wire::EscapeIntent {
+            pair: checked(pair.identity())?,
+            command: [71; 32],
+            candidate: [72; 32],
+            local_state: [73; 32],
+            native_head: [62; 32],
+            publication: id,
+            obligation: [74; 32],
+            coverage: [75; 32],
+            generation: ae.lane.writer_generation,
+            session: ae.lane.writer_session,
+            // Keep the intent live after protection expiry to isolate that
+            // distinct current-protection check on an existing decision.
+            until: protection_until.checked_add(2).ok_or(Error::Invalid)?,
+        };
+        let funding = a.publication_funding()?;
+        let accounting_readbacks = {
+            let _guard = a.write.lock().map_err(|_| Error::StorageUnavailable)?;
+            let published = a.publication_statement(&id)?;
+            let before = metrics.snapshot();
+            let checked = a.audit_inner_with(|_, associations, ledger| {
+                let ledger = ledger.ok_or(Error::IntegrityFailure)?;
+                let before = metrics.snapshot();
+                let result = a.publication_validate_closure_checked(
+                    &published.closure[0],
+                    true,
+                    Some((associations, ledger)),
+                )?;
+                assert_eq!(
+                    metrics.snapshot()[metric::READBACK],
+                    before[metric::READBACK]
+                );
+                Ok(result)
+            })?;
+            assert_eq!(
+                metrics.snapshot()[metric::READBACK] - before[metric::READBACK],
+                payloads.len() as u64
+            );
+            let before = metrics.snapshot();
+            assert_eq!(
+                a.publication_validate_closure(&published, 0, true)?,
+                checked
+            );
+            // The unshared closure checks each member once, then reconstructs
+            // a ledger that checks each distinct association once.
+            assert_eq!(
+                metrics.snapshot()[metric::READBACK] - before[metric::READBACK],
+                2 * payloads.len() as u64
+            );
+            let before = metrics.snapshot();
+            // This distinct mutation-accounting ledger remains after the
+            // read-only audit callback. Construct only a scratch batch here.
+            a.publication_fund_batch(&mut WriteBatch::default(), funding)?;
+            let readbacks = metrics.snapshot()[metric::READBACK] - before[metric::READBACK];
+            assert_eq!(readbacks, payloads.len() as u64);
+            readbacks
+        };
+        let before = metrics.snapshot();
+        let record = a.publication_escape(&a_credentials.writer, &intent)?;
+        let verified = send_wire::EscapeDecision::verify(&record, &pair, &intent)
+            .map_err(|_| Error::IntegrityFailure)?;
+        assert_eq!(verified.recorded_at(), 100);
+        let after = metrics.snapshot();
+        // The two full audits and separate mutation-accounting ledger remain;
+        // the production closure path adds no duplicate physical read.
+        assert_eq!(
+            after[metric::READBACK] - before[metric::READBACK],
+            2 * payloads.len() as u64 + accounting_readbacks
+        );
+        assert_eq!(after[metric::SYNC_BATCH] - before[metric::SYNC_BATCH], 1);
+        assert_eq!(after[metric::WAL_BARRIER] - before[metric::WAL_BARRIER], 1);
+        let charged = a.publication_funding()?;
+        assert!(
+            charged
+                == Funding {
+                    spent: funding.spent + 2,
+                    transactions: funding.transactions + 1,
+                    ..funding
+                }
+        );
+        let before = metrics.snapshot();
+        assert_eq!(
+            a.publication_escape(&a_credentials.writer, &intent)?,
+            record
+        );
+        let after = metrics.snapshot();
+        assert_eq!(
+            after[metric::READBACK] - before[metric::READBACK],
+            payloads.len() as u64
+        );
+        assert_eq!(after[metric::SYNC_BATCH], before[metric::SYNC_BATCH]);
+        assert_eq!(after[metric::WAL_BARRIER] - before[metric::WAL_BARRIER], 1);
+        assert!(a.publication_funding()? == charged);
+        for changed in [
+            send_wire::EscapeIntent {
+                native_head: [99; 32],
+                ..intent.clone()
+            },
+            send_wire::EscapeIntent {
+                generation: intent.generation + 1,
+                ..intent.clone()
+            },
+        ] {
+            assert_eq!(
+                a.publication_escape(&a_credentials.writer, &changed),
+                Err(Error::ImmutableConflict)
+            );
+        }
+        assert_eq!(
+            a.publication_escape(&a_credentials.read, &intent),
+            Err(Error::Denied)
+        );
+        clock.0.store(protection_until + 1, Ordering::SeqCst);
+        assert_eq!(
+            a.publication_escape(&a_credentials.writer, &intent),
+            Err(Error::Denied)
+        );
+        assert!(a.publication_funding()? == charged);
+        // Even a repeated old intent must freshly check physical bytes before
+        // considering its retained signed decision. No request-spanning memo.
+        let object_key = super::super::key(b'O', &[&a.config.namespace, &[31; 32]]);
+        let mut corrupted = payloads[0].clone();
+        corrupted[0] ^= 1;
+        {
+            let _guard = a.write.lock().map_err(|_| Error::StorageUnavailable)?;
+            a.db.put_opt(&object_key, corrupted, &durability())
+                .map_err(|_| Error::PersistenceUncertain)?;
+        }
+        assert_eq!(
+            a.publication_escape(&a_credentials.writer, &intent),
+            Err(Error::IntegrityFailure)
         );
         Ok(())
     }

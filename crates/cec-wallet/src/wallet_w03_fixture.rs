@@ -10,6 +10,7 @@ use std::path::Path;
 pub(crate) fn exact_root(root: &Path) -> bool {
     cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
         .iter()
+        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
         .any(|allowed| root == Path::new(allowed))
 }
 

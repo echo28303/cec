@@ -1430,10 +1430,48 @@ impl Store {
         }
     }
     fn ledger(&self) -> Result<Ledger> {
-        self.ledger_with_receipts(|object| self.association(object).map(|(receipt, _)| receipt))
+        // Reservation, protection and completion rows can refer to the same
+        // immutable O/I/R association. Callers hold Store.write (or exclusively
+        // own unopened state); authenticate each object once within this call.
+        let mut receipts = BTreeMap::new();
+        self.ledger_with_receipts(|object| {
+            if let Some(receipt) = receipts.get(object) {
+                return Ok(Receipt::clone(receipt));
+            }
+            if receipts.len() >= self.config.limits.objects as usize {
+                return Err(Error::IntegrityFailure);
+            }
+            let (receipt, _) = self.association(object)?;
+            receipts.insert(*object, receipt.clone());
+            Ok(receipt)
+        })
     }
-    fn ledger_with_receipts(
+    fn ledger_with_receipts(&self, receipt: impl FnMut(&Id) -> Result<Receipt>) -> Result<Ledger> {
+        self.ledger_with_rows(
+            |visit| {
+                let row_limit = self.catalog_row_limit()?;
+                let mut it = self.db.raw_iterator();
+                it.seek_to_first();
+                let mut seen = 0;
+                while it.valid() {
+                    seen += 1;
+                    if seen > row_limit {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    visit(
+                        it.key().ok_or(Error::IntegrityFailure)?,
+                        it.value().ok_or(Error::IntegrityFailure)?,
+                    )?;
+                    it.next();
+                }
+                it.status().map_err(|_| Error::IntegrityFailure)
+            },
+            receipt,
+        )
+    }
+    fn ledger_with_rows(
         &self,
+        rows: impl FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()>,
         mut receipt: impl FnMut(&Id) -> Result<Receipt>,
     ) -> Result<Ledger> {
         let f = self.fc()?;
@@ -1441,16 +1479,7 @@ impl Store {
         l.publication = self.publication_funding()?;
         l.migration_spent = self.migration_spent()?;
         let mut refs = BTreeSet::new();
-        let mut it = self.db.raw_iterator();
-        it.seek_to_first();
-        let mut seen = 0;
-        while it.valid() {
-            seen += 1;
-            if seen > self.catalog_row_limit()? {
-                return Err(Error::IntegrityFailure);
-            }
-            let k = it.key().ok_or(Error::IntegrityFailure)?;
-            let v = it.value().ok_or(Error::IntegrityFailure)?;
+        rows(&mut |k, v| {
             match k[0] {
                 b'V' => {
                     let ticket = Ticket::parse(&v[..TICKET_LEN], &self.audit_pin, &self.metrics)?;
@@ -1569,9 +1598,8 @@ impl Store {
                 }
                 _ => (),
             }
-            it.next();
-        }
-        it.status().map_err(|_| Error::IntegrityFailure)?;
+            Ok(())
+        })?;
         // A late V transition requires exactly one matching terminal certificate;
         // an orphan, an early-materialization certificate or released hold fails.
         for (k, r) in &l.stages {
@@ -1783,6 +1811,7 @@ impl Store {
     }
     // The caller has just checked every physical O/I/R association in the
     // same immutable Store audit. Only that call may provide this metadata.
+    #[cfg(test)]
     pub(super) fn admission_audit(
         &self,
         associations: &super::AuditedAssociations,
@@ -1796,6 +1825,34 @@ impl Store {
                 .map(|(receipt, _)| receipt.clone())
                 .ok_or(Error::IntegrityFailure)
         })
+        .map(|ledger| Some(HistoricalProtectionAudit { ledger }))
+        .map_err(|_| Error::IntegrityFailure)
+    }
+    /// The owning complete scan supplies all funded rows in DB order. This
+    /// shares its small metadata reads without revisiting ciphertext or
+    /// retaining anything across requests; standalone ledger() still scans.
+    pub(super) fn admission_audit_rows(
+        &self,
+        associations: &super::AuditedAssociations,
+        rows: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Option<HistoricalProtectionAudit>> {
+        if !self.funded() {
+            return Ok(None);
+        }
+        self.ledger_with_rows(
+            |visit| {
+                for (key, value) in rows {
+                    visit(key, value)?;
+                }
+                Ok(())
+            },
+            |object| {
+                associations
+                    .get(object)
+                    .map(|(receipt, _)| receipt.clone())
+                    .ok_or(Error::IntegrityFailure)
+            },
+        )
         .map(|ledger| Some(HistoricalProtectionAudit { ledger }))
         .map_err(|_| Error::IntegrityFailure)
     }

@@ -39,3 +39,7 @@ path = "src/bin/cec-mailbox-host.rs"
 [[bin]]
 name = "account-view-scopes"
 path = "src/bin/account-view-scopes.rs"
+
+[[bin]]
+name = "account-view-reader"
+path = "src/bin/account-view-reader.rs"

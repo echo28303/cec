@@ -121,6 +121,7 @@ pub struct ImportExpectations {
 pub struct PinnedHelpers {
     crypto: process::PinnedSealWorker,
     scopes: process::PinnedSealWorker,
+    enclosing_deadline: Option<Instant>,
 }
 impl PinnedHelpers {
     pub fn pin(
@@ -134,7 +135,14 @@ impl PinnedHelpers {
                 .map_err(|_| Error::Helper)?,
             scopes: process::PinnedSealWorker::pin(scopes_path, scopes_sha256)
                 .map_err(|_| Error::Helper)?,
+            enclosing_deadline: None,
         })
+    }
+    /// Clip every pure helper operation to the caller's original enclosing
+    /// budget. The existing per-operation 30-second maximum is unchanged.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.enclosing_deadline = Some(deadline);
+        self
     }
     fn call(
         &self,
@@ -147,6 +155,9 @@ impl PinnedHelpers {
         let deadline = Instant::now()
             .checked_add(HELPER_TIMEOUT)
             .ok_or(Error::Helper)?;
+        let deadline = self
+            .enclosing_deadline
+            .map_or(deadline, |end| deadline.min(end));
         process::exchange(
             worker,
             raw,

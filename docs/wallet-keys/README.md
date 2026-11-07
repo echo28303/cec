@@ -32,6 +32,11 @@ export and independent strict import. It adds no observer, financial opener or
 service access. Both original delivery generations and exact signed object
 READ/catalog DISCOVER scopes are the only exported credentials.
 
+S05 implements the [independent observer](OBSERVATION.md): bounded authenticated
+reads, private encrypted evidence/cache, original proofs and later spent observation.
+Its independent cache secret authenticates local snapshot selection; the package
+recipient identity decrypts approved exports. Both remain outside wallet derivation.
+
 ## Current authority inventory
 
 “Independent” means independent of the financial seed, not a second factor.
@@ -119,9 +124,10 @@ whole-directory rollback or independently writable clones cannot be detected
 from self-stored metadata. See the catalog contract for exact format, bounds,
 Linux/local-filesystem scope and protection/durability limitations.
 
-## Account-view package and the deferred observer
+## Account-view package and independent observer
 
-S04 implements step 1 below; S05 owns transport and observation in steps 2–4.
+S04 implements step1; [S05](OBSERVATION.md) implements the separate bounded
+reader, encrypted cache and original-proof/later-history composition in steps2–4.
 
 1. Use [`account_view::preview` / `export`](../../crates/cec-wallet/src/account_view.rs)
    on the authenticated S03 selection, then the independent
@@ -134,8 +140,8 @@ S04 implements step 1 below; S05 owns transport and observation in steps 2–4.
 2. Verify catalogs through [`catalog::Verifier`](../../experiments/pndr-mailbox/src/catalog.rs)
    and object bytes/receipts through [`protocol::verify_get`](../../experiments/pndr-mailbox/src/protocol.rs).
    Keep limits, exact receipt equality and scope/context checks. Then use
-   [`pndr_envelope::open`](../../crates/cec-wallet/src/pndr_envelope.rs) with the
-   selected `DeliveryGrant` and pinned ND1 worker. Request binding, full EOF,
+   `ValidatedAccountView::open_delivery` with the approved package and pinned
+   native crypto helper. Request binding, full EOF,
    successful worker exit and exact payload association are still required.
 3. For supported ordinary Transfer outputs, map the authenticated payload's NAM
    context, transaction, output index and opening to `SelectedOutputDisclosureV1`.
@@ -143,34 +149,24 @@ S04 implements step 1 below; S05 owns transport and observation in steps 2–4.
    only; `verify_receipt` needs independently selected `ApplicationGenesis` and
    genuine `VerifiedReplay`, including signed successor R=F+1. Decryption or a
    provider receipt alone is not monetary inclusion or finality.
-4. Use an observer-owned cache/cursor, never `WalletStore`, financial intake or
+4. Use the authenticated encrypted observer snapshot and complete-prefix floors,
+   never `WalletStore`, financial intake or
    writer acquisition. Missing verified nullifier evidence yields **UNKNOWN**
    spent status; no balance/spendability inference follows. Existing
    [`control::verify`](../../crates/cec-disclosure/src/control.rs) alone creates
    `VerifiedNullifier` from a verified proof, and
    [`verify_control`](../../crates/cec-disclosure/src/composed.rs) joins it to the
    authenticated selected receipt/spend cut. Control-only remains `NotChecked`.
-   Any future later-cut observation needs its own contract; do not retarget fixed
-   grants or trust bare owner-supplied nullifiers.
+   `observe_later_spent` consumes the opaque original composition and genuine
+   later history; it preserves the original proof cut and full spend-index join.
 
-The missing portable reader is small but real. In
-[`s17_coordinator/delivery.rs`](../../experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs),
-`current_original_request` accepts `PNDRS17D` v1 role 3, derives the fixture root
-from the kit path and requires the output in that same recognized root.
-`authenticate_current_delivery_original` additionally requires exact p/q/r owner
-paths and `own-receive-original`/`sender-original` filenames (or narrowly checked
-imported restore paths); it authenticates endpoint/config/enrollment files there.
-`retrieve_current_original_domain` already verifies catalog limits, GET signatures
-and exact receipt equality. A portable export cannot satisfy these checks merely
-by moving its files.
-
-Propose `experiments/pndr-mailbox/src/account_reader.rs` for a read-only adapter
-accepting explicit exported scopes plus independent trust and a bounded transport.
-Reuse the catalog/GET checks above; replace fixture-path provenance with a reviewed
-portable trust contract, not removal of existing guards. S04 supplies a strict
-portable package and an immutable handle with signed scope access and native
-`open_delivery`; provider transport, receipt/history joins and an observer cache
-remain S05 work. The owner adapter never calls the path-bound original reader.
+The implemented [`account_reader`](../../experiments/pndr-mailbox/src/account_reader.rs)
+uses only HEAD/PAGE/GET from exported signed scopes and independent provider
+mapping. Its pinned helper authenticates complete prefixes from zero and exact
+catalog-to-GET receipt equality. The original owner reader keeps its exact-root
+checks. [`account_observer`](../../crates/cec-disclosure/src/account_observer.rs)
+reconstructs genuine receipts and original/later control results on cache reopen;
+failed sources and unresolved objects preserve previous facts with explicit gaps.
 
 The ordinary owner route is unsuitable: [`PndrOwnerServices::discover`](../../crates/cec-wallet/src/pndr_owner_services.rs)
 uses the original recovery backend to recover the delivery key. Its
@@ -251,15 +247,15 @@ coverage metadata and uncertainty without promising seed-only discovery.
 ## Integration ownership and coordination triggers
 
 `cec-wallet-keys` is implemented in S01 and `cec-wallet-catalog` in S02.
-The S03 setup/runtime adapter and S04 portable package are implemented; the
-network observer and complete-recovery adapters below remain **proposed**.
+The S03 setup/runtime adapter, S04 portable package and S05 observer are
+implemented. Complete-recovery composition remains **proposed**.
 Current paths are inspection references, not blanket edit permission.
 
 | Boundary | New location / merge-sensitive adapters | Actual consumers and invariant | Coordinate when |
 | --- | --- | --- | --- |
 | Setup/financial | Implemented `crates/cec-wallet-keys` and S03 `wallet_accounts.rs`, with narrow `pndr_owner_setup.rs` / `pndr_owner_runtime.rs` seams | Setup supplies one financial leaf to the unchanged NAM terminal relation; the existing actor keeps account authority, reservations and outbox. Independent credentials survive exact retries. | Preserve the binding-before-identity order, byte-exact native leaf check and original request/context. No master root in IPC/status/actor configuration. |
 | Catalog/setup handoff | Implemented `crates/cec-wallet-catalog` and `cec-wallet/src/wallet_accounts.rs`, with narrow owner setup/runtime adapters | Live catalog lookup authenticates the original Allocate receipt. A strict versioned association precedes independent identity; real setup and selected runtime check exact leaf/context. Checked role references extend metadata coverage without claiming custody. | Preserve catalog → setup → financial acquisition order, original setup/catalog requests and independent factors. No root/sibling/config secret authority enters the ordinary actor. |
-| Reader/disclosure | Implemented owner `account_view.rs`, portable `cec-disclosure::account_view`, and native crypto/scope helpers; proposed `experiments/pndr-mailbox/src/account_reader.rs` | The original package has independently approved owner/context/content trust. S05 must add separately trusted transport and authenticated history. Fixed grants keep cut/mode/challenge; no financial import, writer or root. | Preserve strict package validation and original reader guards. Carry the provider optimization before actual provider access; coordinate shared parser changes. |
+| Reader/disclosure | Implemented owner `account_view.rs`, portable `cec-disclosure::account_view`, native crypto/scope/reader helpers and `cec-disclosure::account_observer` | The original package has independently approved owner/context/content trust. S05 supplies separately trusted transport and authenticated history. Fixed grants keep cut/mode/challenge; no financial import, writer or root. | Preserve strict package validation and original reader guards. Retain the carried provider audit/read reuse and coordinate shared parser changes. |
 | Recovery | New outer `wallet_recovery_package.rs`; `pndr_recovery_kit.rs`, `pndr_recovery.rs`, `pndr_owner_restore.rs`, `pndr_sender_restore.rs`, `secret_store.rs`, `pndr_owner_runtime.rs` | Protected aggregate preserves original material and delegates guarded restore/FENCE/reopen; later accounts change coverage. | Select protection/coverage semantics and exact current-format cutover before changing kit/setup APIs; never convert retained kits silently. |
 | Contact/escrow | `pndr_owner_setup.rs`, `pndr_contact_store.rs`, `pndr_request_worker.rs`; concurrent swaps `pndr_escrow.rs` | Contact issuer and delivery seeds have different authority. At swaps `c6c639ea4b3196adb6c7029ba6109bb3bdaa3558`, `seal` passes issuer recovery bytes to pinned `PNDRS25W` role 4; `open_authenticated_for_approved_participant` uses delivery seed/role 5 and independent approval. Contact authentication is not funding/claim eligibility. | Before changing contact material, envelope ABI, owner configuration or archive role records, recheck and coordinate with swaps. Its escrow module is context from that commit, absent at the W03 parent. |
 | Validator operations | Existing `crates/cec-store/src/{identity,writer}.rs`, `tools/engine-guard`, node signer/startup and private signing history; no W03 validator module | Validator signing authority and prior sign decisions remain separate from wallet recovery and account viewing. Public replay cannot reconstruct missing private signing history. | Any key replacement/recovery or signer API change needs the specific validator owner and supported recovery procedure; account restore alone never restarts voting. |
@@ -298,17 +294,13 @@ all-origin completeness, privacy-service defaults, genesis distribution/enrollme
 and GUI design. S00/S01/S02 choose none of these through hidden defaults;
 the S02 supplied-key adapter is a development boundary only.
 
-**Next slice only: S05 — Genuine independent read-only observation.**
-Consume the implemented [S04 package/import contract](ACCOUNT-VIEW.md), original
-receive/change generation 1, four exact signed READ/DISCOVER scopes, independently
-approved account/native context/content digest and trusted helper pins. Add only
-separately authorized transport/observation work. Before provider access, carry
-`d711a1b9e1d1b8c731365e5902099ddc2745ecdd` plus
-`9c89aef34c1eeb4cd7424935f3481f694a6da9d6` or a verified equivalent and verify the
-actual executable. No S04 parser/crypto check executes that provider path.
-Current availability, later-payment observation, full history, spent state and
-available balance remain unproved. Consumer custody, complete recovery and
-latestness remain open. S04 stops before S05.
+**Next slice only: S06 — Protected portable recovery composition.**
+Consume the [S05 observer contract](OBSERVATION.md), unchanged S04 package grammar
+and independent credential inventory. The observer's separate cache secret and
+recipient identity add recovery dependencies; neither is derived from the wallet
+root. Preserve original proof cuts, retained evidence, UNKNOWN states and explicit
+coverage gaps. Consumer custody, all-origin completeness, globally latest state
+and complete recovery remain open. S05 does not execute S06.
 
 Simplification: reuse the existing terminal NAM relation, actor, catalog/receipt
 verifiers and restore engine. Add only missing derivation, reader and package
@@ -323,3 +315,7 @@ the current setup stages and sole actor. Superseded next-S03 guidance is replace
 with its concrete successor handoff. S04 reuses the native parsers and bounded
 helper transport, adding one canonical allowlist and no observer database,
 revision registry, financial opener or owner recovery-container export.
+
+S05 reuses the native catalog/GET, receipt, control and complete spend-index
+verifiers, one encrypted snapshot and explicit finite polls. It adds no financial
+engine, new circuit, background scheduler, compatibility reader or scanner database.

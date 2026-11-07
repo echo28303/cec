@@ -211,7 +211,9 @@ pub fn exchange(
     if raw.is_empty()
         || raw.len() > limits.input
         || limits.output == 0
-        || limits.output > 1024 * 1024
+        // Network reader evidence has its own explicit finite 4 MiB bound.
+        // Pure S04 callers retain their smaller limits and 30-second deadlines.
+        || limits.output > 8 * 1024 * 1024
         || limits.diagnostic > 1024 * 1024
         || deadline <= Instant::now()
         || deadline.duration_since(Instant::now()) > Duration::from_secs(120)

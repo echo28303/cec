@@ -1,4 +1,4 @@
-//! S04 only: fresh five-block-epoch authenticated creation/spend/successor.
+//! Fixed five-block-epoch authenticated creation/spend/successor.
 //! Native signatures are real; no live owner/provider/network is started.
 #![cfg(feature = "pndr-local-network-candidate")]
 use cec_abci::{
@@ -12,9 +12,9 @@ use cec_core::{
 };
 use cec_crypto::NativeCrypto;
 use cec_disclosure::{
-    SelectedOutputDisclosureV1,
+    LaterObservationError, SelectedOutputDisclosureV1, SpentStatus,
     control::{self, ControlBinding, Mode},
-    verify_control, verify_receipt,
+    observe_later_spent, verify_control, verify_receipt,
 };
 use cec_ledger::{
     BlockContext, ConsensusTime, InitializationTrust, Ledger, NativeBlockInput, NativePower,
@@ -195,6 +195,7 @@ fn assert_refusal(output: std::process::Output) {
     assert!(output.stdout.is_empty(), "refusal emitted partial success");
     assert!(output.stderr.starts_with(b"VERIFICATION_FAILED "));
 }
+
 #[test]
 #[ignore = "explicit S04 real proofs, fresh signed fast-profile fixture and production replay"]
 fn genuine_control_and_spent_at_authenticated_cut() {
@@ -877,6 +878,75 @@ fn finish_fixture(directory: &Path, helper: &Path, expected: &ApplicationGenesis
     assert!(matches!(
         checked_only.spent_status(),
         cec_disclosure::SpentStatus::NotChecked
+    ));
+    // Later observation consumes the original composed proof authority. At R2
+    // the complete index already contains the H2 spend, but F1 excludes it.
+    let at_anchor = observe_later_spent(&checked1, &short, expected, &record).unwrap();
+    assert_eq!(
+        at_anchor.spent_status(),
+        SpentStatus::Unspent { cut_height: 1 }
+    );
+    let later = observe_later_spent(&checked1, &full, expected, &record).unwrap();
+    assert_eq!(later.original_binding().cut_height, 1);
+    assert_eq!(later.original_binding().anchor_height, 2);
+    assert_eq!(later.receipt().cut_height(), 2);
+    assert_eq!(later.receipt().anchor_height(), 3);
+    assert_eq!(
+        later.receipt().commitment(),
+        checked1.receipt().commitment()
+    );
+    assert_eq!(later.receipt().position(), checked1.receipt().position());
+    assert_eq!(
+        later.spent_status(),
+        SpentStatus::Spent {
+            cut_height: 2,
+            height: 2,
+            transaction_index: 0,
+            transaction: spend_tx,
+        }
+    );
+    assert_eq!(
+        checked1.spent_status(),
+        SpentStatus::Unspent { cut_height: 1 }
+    );
+    assert!(
+        verify_control(
+            &record_bytes,
+            &nf1.encode().unwrap(),
+            Mode::Nullifier,
+            challenge,
+            &full,
+            expected,
+        )
+        .is_err(),
+        "direct verification cannot rebind the original attachment"
+    );
+    for wrong in [
+        SelectedOutputDisclosureV1 {
+            output_index: 1,
+            ..record.clone()
+        },
+        SelectedOutputDisclosureV1 {
+            transaction: [17; 32],
+            ..record.clone()
+        },
+        SelectedOutputDisclosureV1 {
+            opening: Opening::new(NATIVE, 100, owner(44)).unwrap(),
+            ..record.clone()
+        },
+    ] {
+        assert!(matches!(
+            observe_later_spent(&checked1, &full, expected, &wrong),
+            Err(LaterObservationError::RecordMismatch)
+        ));
+    }
+    assert!(matches!(
+        observe_later_spent(&checked2, &short, expected, &record),
+        Err(LaterObservationError::HistoryMismatch)
+    ));
+    assert!(matches!(
+        observe_later_spent(&checked_only, &full, expected, &record),
+        Err(LaterObservationError::NullifierRequired)
     ));
     let mut reports = vec![];
     for (height, file, mode, status) in [

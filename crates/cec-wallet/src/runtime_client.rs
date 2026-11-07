@@ -361,6 +361,9 @@ impl Drop for ControlCancellation<'_> {
 /// Explicitly authorize the previewed mode/challenge/cut, then collect through
 /// finite private calls while the sole-owner actor remains responsive. No path
 /// is sent to the daemon. Failures cancel only this process-local disclosure.
+/// A lost reply permits only collection of this original token within its
+/// original lifetime. The token is not persisted: a crash/process exit cannot
+/// resume approval and must conservatively block rather than start it again.
 #[cfg(feature = "pndr-send-candidate")]
 pub fn control_generate(
     socket: &Path,
@@ -383,29 +386,59 @@ pub fn control_generate(
         armed: true,
     };
     let deadline = std::time::Instant::now() + CONTROL_LIFETIME;
-    let mut response = runtime_ipc::call(
+    let started = runtime_ipc::call(
         socket,
         TypedRuntimeCommand::ControlStart {
             request: request.clone(),
             preview_digest,
             token,
         },
-    )
-    .map_err(|_| ClientError::Io)?;
-    direct_disclosure_status(&response)?;
-    let job = response.control_job.take().ok_or(ClientError::Context)?;
-    if !job.valid_for(&token)
-        || job.preview_digest != preview_digest
-        || job.state != ControlJobState::Pending
-    {
-        return Err(ClientError::Context);
+    );
+    match started {
+        // Delivery/reply loss cannot authorize another Start. Reconcile only
+        // the exact original token; a retained refusal is still a refusal.
+        Ok(response) if response.status == ResponseStatus::Unknown => (),
+        Err(runtime_ipc::IpcError::Io) => (),
+        Err(_) => return Err(ClientError::Io),
+        Ok(mut response) => {
+            direct_disclosure_status(&response)?;
+            let job = response.control_job.take().ok_or(ClientError::Context)?;
+            if !job.valid_for(&token)
+                || job.preview_digest != preview_digest
+                || job.state != ControlJobState::Pending
+            {
+                return Err(ClientError::Context);
+            }
+        }
     }
     loop {
         if std::time::Instant::now() >= deadline {
             return Err(ClientError::Deferred);
         }
-        let mut response = runtime_ipc::call(socket, TypedRuntimeCommand::ControlCollect { token })
-            .map_err(|_| ClientError::Io)?;
+        let collected = runtime_ipc::call_guarded(
+            socket,
+            TypedRuntimeCommand::ControlCollect { token },
+            || {
+                (std::time::Instant::now() < deadline)
+                    .then_some(())
+                    .ok_or(runtime_ipc::IpcError::Io)
+            },
+        );
+        if std::time::Instant::now() >= deadline {
+            return Err(ClientError::Deferred);
+        }
+        let mut response = match collected {
+            Ok(response) if response.status == ResponseStatus::Unknown => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            Err(runtime_ipc::IpcError::Io) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            Err(_) => return Err(ClientError::Io),
+            Ok(response) => response,
+        };
         direct_disclosure_status(&response)?;
         let job = response.control_job.take().ok_or(ClientError::Context)?;
         if !job.valid_for(&token) || job.preview_digest != preview_digest {
@@ -1994,6 +2027,143 @@ mod tests {
         TypedRuntimeCommand::CommandStatus {
             command_id: "01".repeat(16),
         }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    fn control_reply_loss(lost_collect: bool, wrong_preview: bool) {
+        use crate::pndr_control::{
+            ControlJobResponse, ControlJobState, ControlMode, ControlRequest,
+        };
+        use crate::pndr_disclosure::DisclosureSelector;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        fn receive(listener: &UnixListener) -> (UnixStream, TypedRuntimeCommand) {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut bytes = vec![0; u32::from_be_bytes(length) as usize];
+            assert!(bytes.len() <= runtime_ipc::MAX_FRAME);
+            stream.read_exact(&mut bytes).unwrap();
+            (stream, runtime_ipc::decode_request(&bytes).unwrap().command)
+        }
+        fn reply(mut stream: UnixStream, response: RuntimeResponse) {
+            let bytes = serde_json::to_vec(&response).unwrap();
+            stream
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&bytes).unwrap();
+        }
+        let fixture = Fixture::new();
+        let socket = fixture.socket();
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, Permissions::from_mode(0o600)).unwrap();
+        let request = ControlRequest {
+            selector: DisclosureSelector::Incoming {
+                transaction_id: [1; 32],
+                output_index: 0,
+                include_change: false,
+            },
+            mode: ControlMode::Nullifier,
+            challenge: [2; 32],
+        };
+        let expected = request.clone();
+        let preview_digest = [3; 32];
+        let actor = std::thread::spawn(move || {
+            let (stream, command) = receive(&listener);
+            let TypedRuntimeCommand::ControlStart {
+                request,
+                preview_digest: preview,
+                token,
+            } = command
+            else {
+                panic!("expected one original Start");
+            };
+            assert!(request == expected);
+            assert_eq!(preview, preview_digest);
+            assert_ne!(token, [0; 32]);
+            if lost_collect {
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.control_job = Some(ControlJobResponse {
+                    token,
+                    preview_digest,
+                    state: ControlJobState::Pending,
+                    attachment: Vec::new(),
+                });
+                reply(stream, response);
+                let (stream, command) = receive(&listener);
+                assert!(
+                    matches!(command, TypedRuntimeCommand::ControlCollect { token: selected } if selected == token)
+                );
+                drop(stream); // The exact Collect reply is lost.
+            } else {
+                drop(stream); // The original Start reply is lost.
+            }
+            let (stream, command) = receive(&listener);
+            assert!(
+                matches!(command, TypedRuntimeCommand::ControlCollect { token: selected } if selected == token)
+            );
+            if wrong_preview {
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.control_job = Some(ControlJobResponse {
+                    token,
+                    preview_digest: [4; 32],
+                    state: ControlJobState::Pending,
+                    attachment: Vec::new(),
+                });
+                reply(stream, response);
+            } else {
+                // No synthetic proof success: an explicit refusal stops this
+                // original approval without ever issuing a second Start.
+                reply(
+                    stream,
+                    RuntimeResponse::refused(ResponseCode::ActorUnavailable),
+                );
+            }
+            let (stream, command) = receive(&listener);
+            assert!(
+                matches!(command, TypedRuntimeCommand::ControlCancel { token: selected } if selected == token)
+            );
+            reply(
+                stream,
+                RuntimeResponse::refused(ResponseCode::ActorUnavailable),
+            );
+        });
+        let destination = fixture.directory.join("control.cecvsp");
+        let result = control_generate(&socket, request, preview_digest, &destination);
+        assert!(if wrong_preview {
+            matches!(result, Err(ClientError::Context))
+        } else {
+            matches!(result, Err(ClientError::RuntimeRefused))
+        });
+        actor.join().unwrap();
+        assert!(!destination.exists());
+        assert_eq!(
+            fs::read_dir(fixture.directory.join("state"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn control_lost_start_reply_collects_only_the_original_token() {
+        control_reply_loss(false, false);
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn control_lost_collect_reply_collects_only_the_original_token() {
+        control_reply_loss(true, false);
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn control_reconciled_reply_requires_the_original_preview() {
+        control_reply_loss(false, true);
     }
 
     #[cfg(feature = "pndr-send-candidate")]

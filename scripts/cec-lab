@@ -2664,7 +2664,9 @@ def dpos_s06_run_path(path):
     view = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s03")
     view_s07 = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s07")
     wallet_w03 = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03")
-    return Path(path) in (wallet_w03 / "r1/native", wallet_w03 / "r2/native",
+    wallet_w03_s05 = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s05")
+    return Path(path) in (wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",
+                          wallet_w03 / "r1/native", wallet_w03 / "r2/native",
                           base / "preflight-01/native", base / "run-01/native",
                           view / "r1/native", view / "r2/native",
                           view_s07 / "r1/native", view_s07 / "r2/native")
@@ -2934,10 +2936,11 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
             new_directory(private_api_root / f"v{index:03}")
     proxy_enabled = native_peer_proxies
     w03_roots = tuple(Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03") / attempt for attempt in ("r1", "r2"))
-    if run.parent in w03_roots:
+    w03_s05_roots = tuple(Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s05") / attempt for attempt in ("r1", "r2"))
+    if run.parent in w03_roots + w03_s05_roots:
         endpoints = read_json(run.parent / "endpoint-selection.json", 4096)
         require(set(endpoints) == {"schema", "native", "history"}
-                and endpoints["schema"] == "cec-wallet-w03-s03-endpoints-v1"
+                and endpoints["schema"] == ("cec-wallet-w03-s05-endpoints-v1" if run.parent in w03_s05_roots else "cec-wallet-w03-s03-endpoints-v1")
                 and len(endpoints["native"]) == 20 and not proxy_enabled, "W03_PINNED_ENDPOINTS")
         addresses = endpoints["native"] + [endpoints["history"]]
         require(len(set(addresses)) == 21, "W03_DISTINCT_ENDPOINTS")

@@ -173,6 +173,9 @@ mod wallet_w03_s03;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 #[path = "wallet_w03_s04.rs"]
 mod wallet_w03_s04;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s05_native.rs"]
+mod wallet_w03_s05;
 const FEE_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
 const FEE_PREFLIGHT_ROOT: &str = cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT;
 const RECOVERY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
@@ -199,6 +202,8 @@ fn selected_root() -> Check<PathBuf> {
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
         ]
         .into_iter()
         .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
@@ -506,6 +511,10 @@ impl Run {
     fn public_contacts_selected(&self) -> bool {
         self.restored_bob_selected()
             || self.s06_journey() && self.root.join("operator-offline.json").exists()
+            || cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS
+                .iter()
+                .any(|root| self.root == Path::new(root))
+                && self.root.join("q-financial-offline.json").exists()
     }
     fn restored_bob_selected(&self) -> bool {
         self.recovery_journey()
@@ -592,6 +601,7 @@ impl Run {
             .iter()
             .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
             .any(|selected| root == Path::new(selected))
         {
             need(
@@ -664,6 +674,7 @@ impl Run {
     fn w03_journey(&self) -> bool {
         cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
             .iter()
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
             .any(|root| self.root == Path::new(root))
     }
     fn create(&self) -> Check {
@@ -939,6 +950,10 @@ impl Run {
         }
     }
     pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
+        need(
+            n != 1 || !self.root.join("q-financial-offline.json").exists(),
+            "W03_S05_Q_OFFLINE_NO_FINANCIAL_CONFIG",
+        )?;
         if self.restored_bob_selected() && n == 1 {
             return self.recovery_config(target, change);
         }

@@ -3,7 +3,8 @@
 This is the Linux headless candidate boundary for exporting one authenticated
 original S03 account arrangement. It implements owner selection → preview →
 recipient/content approval → protected saved bytes → independent strict import
-→ reuse or explicit replacement. S05 transport and observation are unimplemented.
+→ reuse or explicit replacement. The separate [S05 observer](OBSERVATION.md) adds
+authenticated provider reads, receipt/history composition and an encrypted cache.
 The existing [fixed CEC-VIEW grants](../disclosure/CONTRACT.md) remain unchanged.
 
 ## Owner API and offline source trust
@@ -174,7 +175,7 @@ decrypted returned data and process memory are outside an erasure guarantee.
 Credentials and identity metadata must remain out of Git, routine logs and public
 exports. Error classes contain no private input values.
 
-## Scope limits and S05 handoff
+## Scope limits and observer integration
 
 ND1 reconstructs the raw X-Wing keypair from a seed. Context authenticates each
 frame, not a separately derived private key for each role/account/network. Wrong
@@ -190,8 +191,8 @@ availability. No current epoch is invented, no window is extended and no origina
 capability is reissued. Crypto fixtures are not new payments. Knowledge-boundary
 refusal of a delivery seed as the NAM financial secret is not a spend-proof test.
 
-S05 must independently select transport/provider pins and authenticate ordinary
-payment inclusion/history. Spent knowledge remains UNKNOWN without sufficient
+The [S05 observer](OBSERVATION.md) independently selects transport/provider pins
+and authenticates ordinary payment inclusion/history. Spent knowledge remains UNKNOWN without sufficient
 owner-produced nullifier knowledge and authenticated later history. S04 proves
 no later-payment observation, full history, genesis/issuance/staking/reward/swap
 completeness, available balance, physical provider independence or production

@@ -390,6 +390,323 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
     }
 }
 
+// Observe an already attempted ordinary payment before scheduling its original
+// continuation. A lost query reply is observation uncertainty, not permission
+// to repeat protection/release. The caller still owns the original parent and
+// all post-actor candidate/input checks and paired intakes.
+fn observe_completed_transfer(
+    client: &RuntimeClient,
+    retained: &crate::runtime_client::RetainedCommand,
+    legs: &[api::PaymentLeg],
+    fee: u64,
+    deadline: Instant,
+    alive: impl Fn() -> bool,
+    mut checkpointed: impl FnMut(&str) -> bool,
+) -> Check<Option<String>> {
+    let original = ck(
+        client.validate_original_contact_attempt(retained),
+        "S06_TRANSFER_ORIGINAL_ATTEMPT",
+    )?;
+    need(
+        matches!(&original, Command::Confirm { quote, .. }
+            if quote.payments() == legs && quote.fee == fee),
+        "S06_TRANSFER_ORIGINAL_TERMS",
+    )?;
+    loop {
+        need(
+            alive() && Instant::now() < deadline,
+            "S06_TRANSFER_QUERY_PARENT",
+        )?;
+        let reply = client.query_original(retained);
+        need(
+            alive() && Instant::now() < deadline,
+            "S06_TRANSFER_QUERY_PARENT",
+        )?;
+        match reply {
+            Err(ClientError::UnknownQueryOriginal) => (),
+            Err(_) => return Err("S06_TRANSFER_QUERY_ORIGINAL".into()),
+            Ok(reply)
+                if matches!(
+                    reply.status,
+                    ResponseStatus::Unknown | ResponseStatus::Deferred
+                ) =>
+            {
+                ()
+            }
+            Ok(reply) => {
+                need(
+                    reply.status == ResponseStatus::Observed,
+                    "S06_TRANSFER_QUERY_OBSERVATION",
+                )?;
+                let payload = reply
+                    .contact_payment
+                    .ok_or("S06_TRANSFER_QUERY_OPERATION")?;
+                need(
+                    payload.valid_for(&original),
+                    "S06_TRANSFER_WHOLE_ORIGINAL_OPERATION",
+                )?;
+                let Response::Operation { operation } = payload else {
+                    return Err("S06_TRANSFER_QUERY_OPERATION".into());
+                };
+                match operation.financial {
+                    api::FinancialState::IntentRetained
+                    | api::FinancialState::Preparing
+                    | api::FinancialState::OutcomeUncertain => return Ok(None),
+                    api::FinancialState::VerifiedFinal => {
+                        need(
+                            operation.initial_protection == api::InitialProtection::Established,
+                            "S06_TRANSFER_INITIAL_PROTECTION",
+                        )?;
+                        let tx = operation
+                            .transaction_id_hex
+                            .ok_or("S06_TRANSFER_FINAL_TRANSACTION")?;
+                        let observed = checkpointed(&tx);
+                        need(
+                            alive() && Instant::now() < deadline,
+                            "S06_TRANSFER_QUERY_PARENT",
+                        )?;
+                        if observed {
+                            return Ok(Some(tx));
+                        }
+                        // Private finality is already established. Missing node
+                        // observation must never fall back to another Continue.
+                    }
+                    _ => return Err("S06_TRANSFER_QUERY_FINANCIAL_STATE".into()),
+                }
+            }
+        }
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+#[test]
+fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observation() {
+    use crate::runtime_ipc::{ResponseCode, RuntimeResponse, UnixServer};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let directory = std::env::temp_dir().join(format!(
+        "cec-s06-query-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let state = directory.join("client");
+    for path in [&directory, &state] {
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let socket = directory.join("ipc");
+    let client = RuntimeClient::open(&socket, &state).unwrap();
+    let id = "ab".repeat(16);
+    let legs = vec![api::PaymentLeg {
+        root_hex: "22".repeat(32),
+        asset_hex: hex::encode(cec_nam::note::NATIVE),
+        amount: 98,
+    }];
+    let quote = api::Quote {
+        legs: vec![api::QuoteLeg {
+            payment: legs[0].clone(),
+            bundle_id_hex: "33".repeat(32),
+            policy_commitment_hex: "44".repeat(32),
+            bundle_generation: 1,
+        }],
+        sender_bundle_id_hex: "33".repeat(32),
+        sender_policy_commitment_hex: "44".repeat(32),
+        sender_bundle_generation: 1,
+        quote_id: "11".repeat(32),
+        network_hex: "55".repeat(32),
+        config_hex: "66".repeat(32),
+        profile_hex: "77".repeat(32),
+        genesis_hex: "88".repeat(32),
+        fee: 1,
+        memo: "retained ordinary payment".into(),
+        request_id: None,
+        valid_until: 1,
+        service_allowance: api::ServiceAllowance::Covered,
+    };
+    let retained = client
+        .retain_contact_confirmation(id.clone(), quote)
+        .unwrap();
+    assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+    let request_path = client.request_file(&retained).unwrap();
+    let receipt_path = client.receipt_file(&retained).unwrap();
+    let request_before = std::fs::read(&request_path).unwrap();
+    let receipt_before = std::fs::read(&receipt_path).unwrap();
+    let mut changed: Value = serde_json::from_slice(&receipt_before).unwrap();
+    changed["request_sha256_hex"] = json!("ff".repeat(32));
+    std::fs::write(&receipt_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert_eq!(
+        observe_completed_transfer(
+            &client,
+            &retained,
+            &legs,
+            1,
+            Instant::now(),
+            || false,
+            |_| panic!("lookup after bad receipt")
+        ),
+        Err("S06_TRANSFER_ORIGINAL_ATTEMPT".into())
+    );
+    std::fs::write(&receipt_path, &receipt_before).unwrap();
+
+    // Typed transport DATA tests caller routing and retained bytes. It does not
+    // claim to generate a monetary proof or native finality; the genuine owner
+    // Query remains responsible for those checks before returning these fields.
+    for case in [
+        "complete",
+        "incomplete",
+        "unprotected",
+        "wrong-fee",
+        "reserve",
+        "request",
+        "no-checkpoint",
+        "expired",
+        "late-incomplete",
+        "late-final",
+        "actor-ended",
+        "late-checkpoint",
+    ] {
+        let financial = if matches!(case, "incomplete" | "late-incomplete") {
+            api::FinancialState::OutcomeUncertain
+        } else {
+            api::FinancialState::VerifiedFinal
+        };
+        let initial = if case == "unprotected" {
+            api::InitialProtection::NotEstablished
+        } else {
+            api::InitialProtection::Established
+        };
+        let tx = "cd".repeat(32);
+        let operation = api::ActivityItem {
+            activity_id: format!("outgoing:{id}"),
+            direction: api::ActivityDirection::Outgoing,
+            command_id: Some(id.clone()),
+            sender_identity: api::SenderIdentity::Unverified,
+            transaction_id_hex: Some(tx.clone()),
+            legs: legs.clone(),
+            supply: None,
+            contribution: None,
+            reserve_only: case == "reserve",
+            fee: Some(if case == "wrong-fee" { 2 } else { 1 }),
+            request_id: (case == "request").then(|| "ef".repeat(32)),
+            financial,
+            delivery: api::DeliveryState::Protected,
+            protection: api::ProtectionState::Protected,
+            initial_protection: initial,
+            display: api::project_display(financial, initial),
+            freshness: api::Freshness::Cached,
+            verified_height: 13,
+        };
+        assert!(operation.valid());
+        let mut observed = RuntimeResponse::new(ResponseStatus::Observed);
+        observed.command_id = Some(id.clone());
+        observed.contact_payment = Some(Response::Operation { operation });
+        let replies = if case == "complete" {
+            let mut unknown = RuntimeResponse::new(ResponseStatus::Unknown);
+            unknown.command_id = Some(id.clone());
+            let mut deferred = RuntimeResponse::new(ResponseStatus::Deferred);
+            deferred.command_id = Some(id.clone());
+            deferred.error_code = Some(ResponseCode::TransportBusy);
+            vec![
+                None,
+                Some(unknown),
+                Some(deferred),
+                Some(observed.clone()),
+                Some(observed),
+            ]
+        } else if case == "expired" {
+            vec![]
+        } else {
+            vec![Some(observed)]
+        };
+        let (channels, inbox) = crate::runtime_ipc::bounded_actor_channels();
+        let server = UnixServer::bind(&socket, channels).unwrap();
+        let expected_id = id.clone();
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let actor_alive = alive.clone();
+        let deadline = Instant::now()
+            + match case {
+                "expired" => Duration::ZERO,
+                "late-incomplete" | "late-final" | "late-checkpoint" => Duration::from_secs(1),
+                _ => Duration::from_secs(5),
+            };
+        let actor = std::thread::spawn(move || {
+            for reply in replies {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(
+                    matches!(&message.command, TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Query { command_id }
+                } if command_id == &expected_id)
+                );
+                if matches!(case, "late-incomplete" | "late-final") {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                if case == "actor-ended" {
+                    actor_alive.store(false, std::sync::atomic::Ordering::Release);
+                }
+                if let Some(reply) = reply {
+                    message.reply.send(reply).unwrap();
+                }
+            }
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(200))
+                    .is_err()
+            );
+        });
+        let mut lookups = 0;
+        let result = observe_completed_transfer(
+            &client,
+            &retained,
+            &legs,
+            1,
+            deadline,
+            || alive.load(std::sync::atomic::Ordering::Acquire),
+            |observed| {
+                assert_eq!(observed, tx);
+                lookups += 1;
+                if case == "late-checkpoint" {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    true
+                } else {
+                    if case == "no-checkpoint" {
+                        alive.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    case == "complete" && lookups == 2
+                }
+            },
+        );
+        match case {
+            "complete" => {
+                assert_eq!(result, Ok(Some(tx)));
+                assert_eq!(lookups, 2);
+            }
+            "incomplete" => {
+                assert_eq!(result, Ok(None));
+                assert_eq!(lookups, 0);
+            }
+            "late-incomplete" | "late-final" | "actor-ended" => {
+                assert_eq!(result, Err("S06_TRANSFER_QUERY_PARENT".into()));
+                assert_eq!(lookups, 0);
+            }
+            "late-checkpoint" | "no-checkpoint" => {
+                assert_eq!(result, Err("S06_TRANSFER_QUERY_PARENT".into()));
+                assert_eq!(lookups, 1);
+            }
+            _ => assert!(result.is_err(), "{case}"),
+        }
+        actor.join().unwrap();
+        drop(server);
+        assert_eq!(std::fs::read(&request_path).unwrap(), request_before);
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_before);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 impl Run {
     fn s06_fee_advice_readonly(&self, target: u64) -> Check {
         let deadline = fees::phase_deadline()?;
@@ -793,7 +1110,8 @@ impl Run {
             "S06_TRANSFER_SCOPE",
         )?;
         need(
-            sender != 0 || !self.root.join("operator-offline.json").exists(),
+            (sender != 0 || !self.root.join("operator-offline.json").exists())
+                && (sender != 1 || !self.root.join("q-financial-offline.json").exists()),
             "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
         )?;
         let fee = input["fee"].as_u64().ok_or("S06_TRANSFER_FEE")?;
@@ -801,6 +1119,29 @@ impl Run {
             .as_u64()
             .filter(|a| *a > 0)
             .ok_or("S06_TRANSFER_AMOUNT")?;
+        if cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS
+            .iter()
+            .any(|root| self.root == Path::new(root))
+        {
+            let expected = match label {
+                "incoming1" => (0, 1, 5, true),
+                "incoming2" => (0, 1, 7, true),
+                "later-spend" => (1, 0, 35, false),
+                _ => return Err("W03_S05_THREE_PAYMENT_SCOPE".into()),
+            };
+            need(
+                (
+                    sender,
+                    recipient,
+                    amount,
+                    input.get("additional_asset_hex").is_some(),
+                ) == expected
+                    && fee == 1
+                    && input["required_input"].is_null()
+                    && !prepare_only,
+                "W03_S05_EXACT_PAYMENT_TERMS",
+            )?;
+        }
         let output = self.root.join("results").join(format!("{label}.json"));
         let approval = self
             .root
@@ -820,6 +1161,7 @@ impl Run {
                     .iter()
                     .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
                     .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS.iter())
+                    .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
                     .any(|root| self.root == Path::new(root)),
                 "VIEW_MULTI_ASSET_SCOPE",
             )?;
@@ -937,7 +1279,21 @@ impl Run {
             // it never quotes, confirms, or creates a replacement candidate.
             let receipt = ck(client.receipt_file(&retained), "S06_TRANSFER_RECEIPT")?;
             let admission = match std::fs::symlink_metadata(receipt) {
-                Ok(_) => client.continue_original_contact_payment(&retained),
+                Ok(_) => {
+                    let address = ck(self.manifest["validators"][sender]["api_address"].as_str().ok_or("S06_TRANSFER_API")?.parse(), "S06_TRANSFER_API")?;
+                    let observed = observe_completed_transfer(client, &retained, &legs, fee, deadline,
+                        || !actor.is_finished(), |tx| {
+                            cec_api::http::post_blocking(address, &cec_api::Request::GetPaymentStatus {tx_id_hex:tx.into()}, 65536,
+                                Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())))
+                                .is_ok_and(|reply| reply.into_result().is_ok_and(|value| value["status"] == "CHECKPOINTED"))
+                        })?;
+                    if let Some(tx) = observed {
+                        save(&output, &json!({"transaction":tx,"approval":approval,"amount":amount,"fee":fee}))?;
+                        return Ok(());
+                    }
+                    need(!actor.is_finished() && Instant::now() < deadline, "S06_TRANSFER_QUERY_PARENT")?;
+                    client.continue_original_contact_payment(&retained)
+                },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     // Persist the attempted marker before admitting this original approval.
                     client.deliver_once(&retained)
@@ -1265,6 +1621,12 @@ pub(super) fn native_s06_phase() {
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
             "w03-profile" => run.w03_profile(),
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-s05-export" => run.w03_s05_export(),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-s05-controls" => run.w03_s05_controls(height),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-s05-accounting" => run.w03_s05_accounting(height),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
             "w03-accounting" => run.w03_accounting(height),
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
             "w03-reconcile" => run.w03_reconcile(),
@@ -1309,6 +1671,10 @@ pub(super) fn native_s06_phase() {
                 need(
                     !owners.contains(&0) || !run.root.join("operator-offline.json").exists(),
                     "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
+                )?;
+                need(
+                    !owners.contains(&1) || !run.root.join("q-financial-offline.json").exists(),
+                    "W03_S05_Q_OFFLINE_NO_INTAKE",
                 )?;
                 for owner in owners {
                     run.s06_snapshot(height, &label, owner)?;

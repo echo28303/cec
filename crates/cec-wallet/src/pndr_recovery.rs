@@ -4614,6 +4614,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4850,6 +4852,8 @@ mod archive_reader_codec_tests {
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
         ] {
             let root = Path::new(selected);
             for child in ["p/c.sock", "q/c.sock", "r/c.sock", "w/p/original"] {

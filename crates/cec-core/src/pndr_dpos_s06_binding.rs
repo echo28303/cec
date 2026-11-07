@@ -10,6 +10,7 @@ pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-01/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-01/restored/bob";
 pub const WALLET_W03_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S03_ROOTS;
+pub const WALLET_W03_S05_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S05_ROOTS;
 pub const VIEW_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S03_ROOTS;
 pub const VIEW_CONTROL_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S04_ROOTS;
 pub const VIEW_SNAPSHOT_ROOTS: [&str; 2] = [
@@ -30,6 +31,7 @@ pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
         .chain(VIEW_GRANT_ROOTS)
         .chain(VIEW_INTEGRATED_ROOTS)
         .chain(WALLET_W03_ROOTS)
+        .chain(WALLET_W03_S05_ROOTS)
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     fixture_roots().any(|allowed| root == std::path::Path::new(allowed))
@@ -76,7 +78,7 @@ mod tests {
     }
     #[test]
     fn wallet_w03_scope_is_exact_and_cannot_cross_attempts() {
-        for root in WALLET_W03_ROOTS {
+        for root in WALLET_W03_ROOTS.into_iter().chain(WALLET_W03_S05_ROOTS) {
             assert!(is_fixture_root(std::path::Path::new(root)));
             assert!(verify(&binding(root)).is_ok());
             for other in fixture_roots().filter(|other| *other != root) {
@@ -91,13 +93,11 @@ mod tests {
                 "{root}-other"
             ))));
         }
-        assert!(!is_fixture_root(
-            std::path::Path::new(WALLET_W03_ROOTS[0])
-                .parent()
-                .unwrap()
-                .join("r3")
-                .as_path()
-        ));
+        for roots in [WALLET_W03_ROOTS, WALLET_W03_S05_ROOTS] {
+            let third = std::path::Path::new(roots[0]).parent().unwrap().join("r3");
+            assert!(!is_fixture_root(&third));
+            assert!(verify(&binding(third.to_str().unwrap())).is_err());
+        }
     }
     #[test]
     fn view_s03_scope_is_exact_and_cannot_cross_attempts() {

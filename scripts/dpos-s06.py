@@ -61,7 +61,7 @@ def owner_sandbox(argv):
     root = base.ROOT
     args = ['/usr/bin/bwrap','--ro-bind','/','/','--dev','/dev','--proc','/proc','--unshare-user','--die-with-parent',
             '--tmpfs','/tmp','--bind',str(root),str(root)]
-    if (root/'original-owner-offline.json').exists():args += ['--perms','0700','--tmpfs',str(root/'w/q')]
+    if (root/'original-owner-offline.json').exists() or (root/'q-financial-offline.json').exists():args += ['--perms','0700','--tmpfs',str(root/'w/q')]
     if (root/'operator-offline.json').exists():args += ['--perms','0700','--tmpfs',str(root/'w/p')]
     return args+list(map(str,argv))
 
@@ -77,7 +77,7 @@ def phase(capture, roles, name, height=1, native_ready=None, **extra):
            'CEC_DPOS_S06_HEIGHT':str(height),'CEC_NAM_PHASE_DEADLINE_NS':str(deadline),**extra}
     if native_ready is not None:env['CEC_NAM_NATIVE_READY_NONCE'] = secrets.token_hex(32)
     argv = [roles['wallet_test']['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1']
-    if (root/'original-owner-offline.json').exists() or (root/'operator-offline.json').exists():
+    if (root/'original-owner-offline.json').exists() or (root/'operator-offline.json').exists() or (root/'q-financial-offline.json').exists():
         argv = owner_sandbox(argv)
     completed_without_ready = False
     if name == 'transfer' and 'CEC_DPOS_S06_REQUEST' in extra:
@@ -93,6 +93,7 @@ def prepare(args):
     root = args.root
     plan = policy(args.plan)
     wallet_w03 = bool(getattr(args, 'wallet_w03', False))
+    w03_slice = 's05' if getattr(args, 'wallet_w03_s05', False) else 's03'
     if wallet_w03:
         need(plan['controller_seconds'] == 7200, 'W03_ORIGINAL_7200_PLAN')
         plan = {**plan, 'history_address': args.w03_endpoints[-1]}
@@ -112,8 +113,8 @@ def prepare(args):
         current_source_files={name:dict(sha256=sha(C/name),bytes=(C/name).stat().st_size) for name in ('scripts/dpos-s06.py','crates/cec-wallet/src/dpos_s06_native.rs','crates/cec-core/src/pndr_dpos_s06_binding.rs')},
         cargo_locks={str(p.relative_to(C)):sha(p) for p in [C/'Cargo.lock',C/'experiments/pndr-private/Cargo.lock',C/'experiments/pndr-mailbox/Cargo.lock']},build_metadata=metadata)
     if wallet_w03:
-        provenance['scope'] = 'finite W03 S03 derived-account protected native integration'
-        names = ('scripts/wallet-w03-s03.py', 'crates/cec-wallet/src/wallet_accounts.rs',
+        provenance['scope'] = f'finite W03 {w03_slice.upper()} derived-account protected native integration'
+        names = (f'scripts/wallet-w03-{w03_slice}.py', 'crates/cec-wallet/src/wallet_accounts.rs',
                  'crates/cec-wallet/src/wallet_w03_fixture.rs', 'crates/cec-wallet/src/wallet_w03_s03_native.rs',
                  'crates/cec-wallet/src/pndr_owner_setup.rs', 'crates/cec-wallet/src/pndr_owner_runtime.rs',
                  'crates/cec-wallet/src/dpos_genesis.rs', 'crates/cec-wallet/src/nam_payments_native.rs',
@@ -125,8 +126,12 @@ def prepare(args):
                  'crates/cec-wallet-catalog/src/model.rs',
                  'crates/cec-core/src/pndr_s28_grant.rs', 'experiments/pndr-mailbox/src/laboratory.rs',
                  'experiments/pndr-private/src/bin/s17-archive-owner.rs', 'scripts/cec-lab')
+        if w03_slice == 's05':
+            names += ('crates/cec-wallet/src/wallet_w03_s05_native.rs', 'scripts/wallet-w03-s03.py',
+                      'scripts/wallet-w03-s05-observer.py', 'scripts/wallet-w03-observer-sandbox.py')
+            provenance['observer_boundary'] = args.w03_observer_boundary
         provenance['current_source_files'].update({name: dict(sha256=sha(C/name), bytes=(C/name).stat().st_size) for name in names})
-        need(metadata['wallet_w03_s03_driver_sha256'] == sha(C/'scripts/wallet-w03-s03.py'), 'W03_SOURCE_BOUND_DRIVER')
+        need(metadata[f'wallet_w03_{w03_slice}_driver_sha256'] == sha(C/f'scripts/wallet-w03-{w03_slice}.py'), 'W03_SOURCE_BOUND_DRIVER')
     runtime_id = store.publish_build({name:paths[name] for name in RUNTIME},provenance)
     worker_id = store.publish_build({name:paths[name] for name in WORKERS},provenance)
     _,runtime = base.validated_build_selection(store,runtime_id)
@@ -136,7 +141,7 @@ def prepare(args):
     # Freeze all public source/role/timing selections before the identity phase.
     # The workspace/build cache is shared. Only the private fixture ancestry
     # owns this permission contract; never change unrelated ancestor modes.
-    parents = (C/'.local/w03-s03',) if wallet_w03 else (C/f'.local/view-{viewing_slice}',) if viewing_slice else (PARENT.parent.parent, PARENT.parent, PARENT)
+    parents = (C/f'.local/w03-{w03_slice}',) if wallet_w03 else (C/f'.local/view-{viewing_slice}',) if viewing_slice else (PARENT.parent.parent, PARENT.parent, PARENT)
     for parent in parents:
         private_dir(parent)
     private_dir(root)
@@ -146,7 +151,7 @@ def prepare(args):
         need(len(raw) == 160, 'W03_PRIVATE_FIXTURE_INPUT_LENGTH')
         exact(root/'fixture-input',raw)
         del raw
-        save(root/'endpoint-selection.json',dict(schema='cec-wallet-w03-s03-endpoints-v1',native=args.w03_endpoints[:20],history=args.w03_endpoints[-1]))
+        save(root/'endpoint-selection.json',dict(schema=f'cec-wallet-w03-{w03_slice}-endpoints-v1',native=args.w03_endpoints[:20],history=args.w03_endpoints[-1]))
     bindings = dict(runtime=runtime,workers=workers,provenance=provenance)
     runtime_config = dict(schema='cec-dpos-s06-runtime-v1',native_directory=str(root/'native'),roles=roles,
         runtime_build=runtime_id,worker_build=worker_id,coordinator=roles['provider'],

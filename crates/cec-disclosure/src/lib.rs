@@ -8,6 +8,11 @@
 //! See `docs/disclosure/CONTRACT.md` for the wire format and trust boundary.
 
 #[cfg(target_os = "linux")]
+pub mod account_observer;
+#[cfg(target_os = "linux")]
+pub mod account_reader;
+pub mod account_reader_wire;
+#[cfg(target_os = "linux")]
 pub mod account_view;
 pub mod account_view_wire;
 #[cfg(target_os = "linux")]
@@ -15,8 +20,13 @@ pub mod bounded_worker;
 mod composed;
 pub mod control;
 pub mod grant;
+#[cfg(target_os = "linux")]
+pub mod observation_cache;
 pub mod snapshot;
-pub use composed::{AuthenticatedControl, ControlVerificationError, SpentStatus, verify_control};
+pub use composed::{
+    AuthenticatedControl, AuthenticatedLaterSpent, ControlVerificationError, LaterObservationError,
+    SpentStatus, observe_later_spent, verify_control,
+};
 
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_core::wire::Context as LedgerContext;
