@@ -21,6 +21,13 @@ struct OwnerSession {
     prepare_request_sha256: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferPhase {
+    Prepare,
+    Complete,
+    ObserveOriginal,
+}
+
 fn session_process_start(pid: u32) -> Check<String> {
     let stat = ck(
         std::fs::read_to_string(format!("/proc/{pid}/stat")),
@@ -869,19 +876,16 @@ fn retired_selectors_absent(present: [bool; 5]) -> Check {
     )
 }
 
-// Observe an already attempted ordinary payment before scheduling its original
-// continuation. A lost query reply is observation uncertainty, not permission
-// to repeat protection/release. The caller still owns the original parent and
-// all post-actor candidate/input checks and paired intakes.
-fn observe_completed_transfer(
+// Query only the exact attempted approval. This helper cannot schedule a
+// continuation, create an approval, or use a node reply as financial authority.
+fn query_original_transfer(
     client: &RuntimeClient,
     retained: &crate::runtime_client::RetainedCommand,
     legs: &[api::PaymentLeg],
     fee: u64,
     deadline: Instant,
     alive: impl Fn() -> bool,
-    mut checkpointed: impl FnMut(&str) -> bool,
-) -> Check<Option<String>> {
+) -> Check<api::ActivityItem> {
     let original = ck(
         client.validate_original_contact_attempt(retained),
         "S06_TRANSFER_ORIGINAL_ATTEMPT",
@@ -927,32 +931,52 @@ fn observe_completed_transfer(
                 let Response::Operation { operation } = payload else {
                     return Err("S06_TRANSFER_QUERY_OPERATION".into());
                 };
-                match operation.financial {
-                    api::FinancialState::IntentRetained
-                    | api::FinancialState::Preparing
-                    | api::FinancialState::OutcomeUncertain => return Ok(None),
-                    api::FinancialState::VerifiedFinal => {
-                        need(
-                            operation.initial_protection == api::InitialProtection::Established,
-                            "S06_TRANSFER_INITIAL_PROTECTION",
-                        )?;
-                        let tx = operation
-                            .transaction_id_hex
-                            .ok_or("S06_TRANSFER_FINAL_TRANSACTION")?;
-                        let observed = checkpointed(&tx);
-                        need(
-                            alive() && Instant::now() < deadline,
-                            "S06_TRANSFER_QUERY_PARENT",
-                        )?;
-                        if observed {
-                            return Ok(Some(tx));
-                        }
-                        // Private finality is already established. Missing node
-                        // observation must never fall back to another Continue.
-                    }
-                    _ => return Err("S06_TRANSFER_QUERY_FINANCIAL_STATE".into()),
-                }
+                return Ok(operation);
             }
+        }
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+// Observe an already attempted ordinary payment before scheduling its original
+// continuation. Lost replies remain query-only. The caller still owns all
+// post-actor candidate/input checks and paired intakes.
+fn observe_completed_transfer(
+    client: &RuntimeClient,
+    retained: &crate::runtime_client::RetainedCommand,
+    legs: &[api::PaymentLeg],
+    fee: u64,
+    deadline: Instant,
+    alive: impl Fn() -> bool,
+    mut checkpointed: impl FnMut(&str) -> bool,
+) -> Check<Option<String>> {
+    loop {
+        let operation = query_original_transfer(client, retained, legs, fee, deadline, &alive)?;
+        match operation.financial {
+            api::FinancialState::IntentRetained
+            | api::FinancialState::Preparing
+            | api::FinancialState::OutcomeUncertain => return Ok(None),
+            api::FinancialState::VerifiedFinal => {
+                need(
+                    operation.initial_protection == api::InitialProtection::Established,
+                    "S06_TRANSFER_INITIAL_PROTECTION",
+                )?;
+                let tx = operation
+                    .transaction_id_hex
+                    .ok_or("S06_TRANSFER_FINAL_TRANSACTION")?;
+                let observed = checkpointed(&tx);
+                need(
+                    alive() && Instant::now() < deadline,
+                    "S06_TRANSFER_QUERY_PARENT",
+                )?;
+                if observed {
+                    return Ok(Some(tx));
+                }
+                // Missing node observation cannot authorize another Continue.
+            }
+            _ => return Err("S06_TRANSFER_QUERY_FINANCIAL_STATE".into()),
         }
         std::thread::sleep(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
@@ -1047,13 +1071,22 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
         "late-final",
         "actor-ended",
         "late-checkpoint",
+        "observe-incomplete",
+        "observe-final",
+        "observe-unknown",
+        "observe-expired",
+        "observe-unprotected",
+        "observe-wrong-fee",
     ] {
-        let financial = if matches!(case, "incomplete" | "late-incomplete") {
+        let financial = if matches!(
+            case,
+            "incomplete" | "late-incomplete" | "observe-incomplete"
+        ) {
             api::FinancialState::OutcomeUncertain
         } else {
             api::FinancialState::VerifiedFinal
         };
-        let initial = if case == "unprotected" {
+        let initial = if matches!(case, "unprotected" | "observe-unprotected") {
             api::InitialProtection::NotEstablished
         } else {
             api::InitialProtection::Established
@@ -1069,7 +1102,11 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
             supply: None,
             contribution: None,
             reserve_only: case == "reserve",
-            fee: Some(if case == "wrong-fee" { 2 } else { 1 }),
+            fee: Some(if matches!(case, "wrong-fee" | "observe-wrong-fee") {
+                2
+            } else {
+                1
+            }),
             request_id: (case == "request").then(|| "ef".repeat(32)),
             financial,
             delivery: api::DeliveryState::Protected,
@@ -1096,7 +1133,11 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
                 Some(observed.clone()),
                 Some(observed),
             ]
-        } else if case == "expired" {
+        } else if case == "observe-unknown" {
+            let mut unknown = RuntimeResponse::new(ResponseStatus::Unknown);
+            unknown.command_id = Some(id.clone());
+            vec![None, Some(unknown), Some(observed)]
+        } else if matches!(case, "expired" | "observe-expired") {
             vec![]
         } else {
             vec![Some(observed)]
@@ -1108,7 +1149,7 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
         let actor_alive = alive.clone();
         let deadline = Instant::now()
             + match case {
-                "expired" => Duration::ZERO,
+                "expired" | "observe-expired" => Duration::ZERO,
                 "late-incomplete" | "late-final" | "late-checkpoint" => Duration::from_secs(1),
                 _ => Duration::from_secs(5),
             };
@@ -1138,27 +1179,40 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
             );
         });
         let mut lookups = 0;
-        let result = observe_completed_transfer(
-            &client,
-            &retained,
-            &legs,
-            1,
-            deadline,
-            || alive.load(std::sync::atomic::Ordering::Acquire),
-            |observed| {
-                assert_eq!(observed, tx);
-                lookups += 1;
-                if case == "late-checkpoint" {
-                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                    true
-                } else {
-                    if case == "no-checkpoint" {
-                        alive.store(false, std::sync::atomic::Ordering::Release);
+        let result = if case.starts_with("observe-") {
+            // No native lookup or financial command follows any returned state,
+            // including OutcomeUncertain and unprotected private finality DATA.
+            query_original_transfer(&client, &retained, &legs, 1, deadline, || {
+                alive.load(std::sync::atomic::Ordering::Acquire)
+            })
+            .map(|operation| {
+                assert!(operation.financial == financial);
+                assert!(operation.initial_protection == initial);
+                operation.transaction_id_hex
+            })
+        } else {
+            observe_completed_transfer(
+                &client,
+                &retained,
+                &legs,
+                1,
+                deadline,
+                || alive.load(std::sync::atomic::Ordering::Acquire),
+                |observed| {
+                    assert_eq!(observed, tx);
+                    lookups += 1;
+                    if case == "late-checkpoint" {
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                        true
+                    } else {
+                        if case == "no-checkpoint" {
+                            alive.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                        case == "complete" && lookups == 2
                     }
-                    case == "complete" && lookups == 2
-                }
-            },
-        );
+                },
+            )
+        };
         match case {
             "complete" => {
                 assert_eq!(result, Ok(Some(tx)));
@@ -1166,6 +1220,10 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
             }
             "incomplete" => {
                 assert_eq!(result, Ok(None));
+                assert_eq!(lookups, 0);
+            }
+            "observe-incomplete" | "observe-final" | "observe-unknown" | "observe-unprotected" => {
+                assert_eq!(result, Ok(Some(tx)));
                 assert_eq!(lookups, 0);
             }
             "late-incomplete" | "late-final" | "actor-ended" => {
@@ -1185,7 +1243,6 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
-
 #[test]
 fn retired_selectors_refuse_every_nonempty_presence_mask() {
     for mask in 0u8..32 {
@@ -2330,7 +2387,8 @@ impl Run {
         }
         Ok(())
     }
-    fn s06_transfer(&self, target: u64, prepare_only: bool) -> Check {
+    fn s06_transfer(&self, target: u64, phase: TransferPhase) -> Check {
+        let prepare_only = phase == TransferPhase::Prepare;
         let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_REQUEST").ok_or("S06_REQUEST")?);
         let input: Value = ck(
             serde_json::from_slice(&read(&path, 16384)?),
@@ -2373,6 +2431,63 @@ impl Run {
             amount,
         }];
         let phase_deadline = fees::phase_deadline()?;
+        if phase == TransferPhase::ObserveOriginal {
+            // A separate observation never enters the expired financial gate
+            // or any Prepare/Continue/Confirm command path. Ordinary published
+            // reopening may reconcile a retained publication; its authority,
+            // recovery guards and original locks remain unchanged.
+            let saved: Value = ck(
+                serde_json::from_slice(&read(&approval, 16384)?),
+                "S06_TRANSFER_APPROVAL",
+            )?;
+            let actor_label = self.unused_label(&format!("s06-{label}-original-query"))?;
+            let began = Instant::now();
+            eprintln!("S06_ORIGINAL_QUERY stage=OWNER_OPEN begin");
+            let deny_write: NativeReadyHook = Arc::new(|| Err(cec_api::Code::RecoveryGuarded));
+            let observation = self.actor_until(sender, target, true, &actor_label,
+                Some(phase_deadline), Some(deny_write), |client, actor| {
+                    let open_ms = began.elapsed().as_millis();
+                    eprintln!("S06_ORIGINAL_QUERY stage=OWNER_OPEN done elapsed_ms={open_ms}");
+                    let retained = ck(client.load(saved["local_request_id"].as_str().ok_or("S06_TRANSFER_RETAINED")?), "S06_TRANSFER_LOAD")?;
+                    need(retained.command_id() == saved["command"].as_str()
+                        && Some(retained.request_sha256_hex()) == saved["request_sha256"].as_str(),
+                        "S06_TRANSFER_EXACT_RETAINED_APPROVAL")?;
+                    let query_started = Instant::now();
+                    eprintln!("S06_ORIGINAL_QUERY stage=QUERY begin");
+                    let queried = query_original_transfer(client, &retained, &legs, fee,
+                        phase_deadline, || !actor.is_finished());
+                    eprintln!("S06_ORIGINAL_QUERY stage=QUERY end elapsed_ms={} observed={}",
+                        query_started.elapsed().as_millis(), queried.is_ok());
+                    let operation = queried?;
+                    Ok(json!({"schema":"cec-dpos-s06-original-query-v1", "label":label,
+                        "request_sha256":saved["request_sha256"], "operation":operation,
+                        "owner_open_ms":open_ms, "query_ms":query_started.elapsed().as_millis(),
+                        "scope":"Ordinary published reopen and original query only; opening may reconcile an existing publication. No new financial command, native inclusion, paired intake or whole-journey claim"}))
+                })?;
+            let report: Value = ck(
+                serde_json::from_slice(&read(
+                    &self.root.join(format!("{actor_label}-actor.json")),
+                    16384,
+                )?),
+                "S06_QUERY_ACTOR_REPORT",
+            )?;
+            need(
+                report["schema"] == "cec-pndr-owner-runtime-v3"
+                    && report["outcome"] == "stopped"
+                    && report["proof_jobs_started"] == 0
+                    && report["network_jobs_started"] == 0
+                    && report["worker_failures"] == 0
+                    && report["terminal_error"].is_null(),
+                "S06_QUERY_NO_FINANCIAL_JOBS",
+            )?;
+            return save(
+                &self
+                    .root
+                    .join("results")
+                    .join(format!("{actor_label}.json")),
+                &observation,
+            );
+        }
         let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (deadline, ready): (_, NativeReadyHook) = if prepare_only {
             need(
@@ -2842,8 +2957,9 @@ fn native_s06_phase() {
             "owner-session-stop" => run.s06_owner_session_stop(),
             "owner-session-export" => run.s06_owner_session_export(),
             "fee-advice-readonly" => run.s06_fee_advice_readonly(height),
-            "transfer" => run.s06_transfer(height, false),
-            "transfer-prepare" => run.s06_transfer(height, true),
+            "transfer" => run.s06_transfer(height, TransferPhase::Complete),
+            "transfer-prepare" => run.s06_transfer(height, TransferPhase::Prepare),
+            "transfer-observe-original" => run.s06_transfer(height, TransferPhase::ObserveOriginal),
             "snapshot" => {
                 let label = std::env::var("CEC_DPOS_S06_LABEL").map_err(|_| "S06_LABEL")?;
                 need(

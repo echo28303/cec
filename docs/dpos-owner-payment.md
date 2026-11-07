@@ -95,6 +95,19 @@ imports retain their existing contracts. Long proofs may span epochs; an
 authenticated scheduling handoff runs before dispatch, followed by fresh write
 authorization. A lost reply retains the original candidate and locks.
 
+The `transfer-observe-original` phase opens the original owner and queries only
+an already attempted approval, using its exact retained command and receipt.
+It cannot quote, prepare, continue or submit a payment. A refusing native-write
+hook provides a second barrier, and a healthy actor report must show zero proof
+and network jobs before a separate private observation is saved. Lost query
+replies repeat only that same query within the phase parent. This path measures
+owner opening and query time without restarting consensus or renewing the
+financial readiness gate. Its output does not satisfy transfer completion,
+native inclusion or paired recipient/change intakes.
+Normal published opening can reconcile an already retained private publication
+or history transition under the existing guards. The zero-job report covers
+actor commands; it does not claim that opening left all private files unchanged.
+
 After completed restore, a wholly fresh Bob claim plan uses one bounded owner
 actor for Prepare, Prove, Submit and Confirm. Existing retained command namespaces
 keep their established continuation. The controller refreshes actual signed
