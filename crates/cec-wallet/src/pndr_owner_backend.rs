@@ -179,6 +179,31 @@ fn protection_inflight(phase: Phase, command: Id, inflight: Option<(JobTicket, P
     matches!(phase, Phase::ProtectionFlight | Phase::ReleaseFlight)
         && inflight.is_some_and(|(ticket, pool)| pool == Pool::Network && ticket.id == command)
 }
+fn protection_query_deferral(
+    request: &TypedRuntimeCommand,
+    command: [u8; 16],
+    native_command: Id,
+    phase: Phase,
+    inflight: Option<(JobTicket, Pool)>,
+) -> Option<RuntimeResponse> {
+    let TypedRuntimeCommand::ContactPayment {
+        operation: Command::Query { command_id },
+    } = request
+    else {
+        return None;
+    };
+    if local(command_id).ok() != Some(command)
+        || !protection_inflight(phase, native_command, inflight)
+    {
+        return None;
+    }
+    // This is only a busy observation of the exact owned job. No cached
+    // wallet state, financial result, or current authority is asserted.
+    let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
+    response.error_code = Some(ResponseCode::TransportBusy);
+    response.command_id = Some(command_id.clone());
+    Some(response)
+}
 fn unavailable_current_refresh(
     authority: &Authority,
     before: DiagnosticPosition<'_>,
@@ -675,6 +700,111 @@ mod protection_responsiveness_tests {
                 command,
                 Some((ticket, Pool::Network))
             ));
+        }
+    }
+
+    #[test]
+    fn protection_query_defers_only_the_matching_inflight_operation() {
+        let command = [17; 16];
+        let native_command = [18; 32];
+        let query = TypedRuntimeCommand::ContactPayment {
+            operation: Command::Query {
+                command_id: hex::encode(command),
+            },
+        };
+        let ticket = JobTicket {
+            id: native_command,
+            generation: 9,
+        };
+        for phase in [Phase::ProtectionFlight, Phase::ReleaseFlight] {
+            let response = protection_query_deferral(
+                &query,
+                command,
+                native_command,
+                phase,
+                Some((ticket, Pool::Network)),
+            )
+            .unwrap();
+            assert!(response.status == ResponseStatus::Deferred);
+            assert!(response.error_code == Some(ResponseCode::TransportBusy));
+            assert_eq!(response.command_id, Some(hex::encode(command)));
+            assert!(response.contact_payment.is_none());
+            assert!(response.payload.is_none());
+            assert!(response.received_spendability.is_none());
+        }
+        for (phase, inflight) in [
+            (Phase::ProtectionReady, Some((ticket, Pool::Network))),
+            (Phase::ReleaseReady, Some((ticket, Pool::Network))),
+            (Phase::Deferred, Some((ticket, Pool::Network))),
+            (Phase::ProtectionFlight, None),
+            (Phase::ReleaseFlight, None),
+            (Phase::ProtectionFlight, Some((ticket, Pool::Proof))),
+            (
+                Phase::ProtectionFlight,
+                Some((
+                    JobTicket {
+                        id: [19; 32],
+                        ..ticket
+                    },
+                    Pool::Network,
+                )),
+            ),
+        ] {
+            assert!(
+                protection_query_deferral(&query, command, native_command, phase, inflight)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn protection_query_keeps_other_commands_on_the_refresh_path() {
+        let command = [17; 16];
+        let native_command = [18; 32];
+        let inflight = Some((
+            JobTicket {
+                id: native_command,
+                generation: 9,
+            },
+            Pool::Network,
+        ));
+        for request in [
+            TypedRuntimeCommand::Status,
+            TypedRuntimeCommand::Sync,
+            TypedRuntimeCommand::CommandStatus {
+                command_id: hex::encode(command),
+            },
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Continue {
+                    command_id: hex::encode(command),
+                },
+            },
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::FeeEvidence {
+                    command_id: hex::encode(command),
+                },
+            },
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Query {
+                    command_id: hex::encode([19; 16]),
+                },
+            },
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Query {
+                    command_id: "invalid".into(),
+                },
+            },
+        ] {
+            assert!(
+                protection_query_deferral(
+                    &request,
+                    command,
+                    native_command,
+                    Phase::ProtectionFlight,
+                    inflight,
+                )
+                .is_none()
+            );
         }
     }
 
@@ -2231,6 +2361,26 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        // A query of the detached protection job must not queue Current behind
+        // that job on the same serial coordinator just to report it is busy.
+        // Every other request, and this query after the flight ends, retains
+        // the ordinary fresh view checks below.
+        if let Some(response) = self
+            .pending
+            .as_ref()
+            .filter(|p| p.native.is_some())
+            .and_then(|pending| {
+                protection_query_deferral(
+                    &request.command,
+                    pending.operation.command,
+                    pending.operation.native_command,
+                    pending.phase,
+                    self.inflight,
+                )
+            })
+        {
+            return Ok(response);
+        }
         let recovery_targeted = match &request.command {
             TypedRuntimeCommand::ContactPayment {
                 operation:
