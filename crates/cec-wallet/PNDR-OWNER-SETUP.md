@@ -42,7 +42,8 @@ The implemented S04 route selects `SwapsS04HistorySourceV1`, schema
 provider pair with `DposI5LocalV1` capacity and the maintained audited encrypted
 archive/FENCE/reopen path. This profile grants neither DPoS operations nor S28
 provider replacement. The [exact S04 binding](../cec-core/src/pndr_swaps_s04_binding.rs)
-pins the two roots `CEC-SWAPS/S04/r1` and optional `p1` under the retained swaps
+pins exact roots `CEC-SWAPS/S04/r1`, optional `p1`, and the owner-authorized
+fresh `r2` under the retained swaps
 worktree, Alice `w/p`/endpoint `p`, Bob `w/q`/endpoint `q`, Carol `w/r`/endpoint
 `r`, native state `native` and only that root's `restored/bob` destination.
 Four fixed native validators run at 12,000ms over loopback. Full root strings,

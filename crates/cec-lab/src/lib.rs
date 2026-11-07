@@ -2258,48 +2258,53 @@ mod tests {
         value["swaps_s04"]["local_profile_hex"] = json!(hex::encode(
             cec_core::pndr_s28_capacity::SwapsS04Local::identity()
         ));
-        let mut binding = value
+        let binding = value
             .as_object_mut()
             .unwrap()
             .remove("nam_s12_binding")
             .unwrap();
-        let root = Path::new(cec_core::pndr_swaps_s04_binding::RUN_ROOT);
-        for (i, role) in ["p", "q", "r"].into_iter().enumerate() {
-            binding["owners"][i]["owner_root"] = json!(root.join("w").join(role));
-            binding["owners"][i]["endpoint_root"] = json!(root.join(role));
-        }
-        binding["workers"]["escrow"] = json!({"path":"/immutable/escrow", "sha256_hex":hex::encode([99;32]), "abi":cec_core::pndr_swaps_s04_binding::abi("escrow")});
-        binding["restored_owner_root"] = json!(root.join("restored/bob"));
-        value["swaps_s04_binding"] = binding;
-        value["local"]["checkpoint_interval_ms"] =
-            json!(cec_core::pndr_s28_capacity::SwapsS04Local::BLOCK_INTERVAL_MS);
-        let plan: Plan = serde_json::from_value(value).unwrap();
-        #[cfg(feature = "pndr-local-network-candidate")]
-        assert!(plan.validate().is_ok());
-        for interval in [100, 1_000, 11_999, 12_001, 15_000] {
+        let base_binding = binding;
+        for selected in cec_core::pndr_swaps_s04_binding::ROOTS {
+            let mut value = value.clone();
+            let mut binding = base_binding.clone();
+            let root = Path::new(selected);
+            for (i, role) in ["p", "q", "r"].into_iter().enumerate() {
+                binding["owners"][i]["owner_root"] = json!(root.join("w").join(role));
+                binding["owners"][i]["endpoint_root"] = json!(root.join(role));
+            }
+            binding["workers"]["escrow"] = json!({"path":"/immutable/escrow", "sha256_hex":hex::encode([99;32]), "abi":cec_core::pndr_swaps_s04_binding::abi("escrow")});
+            binding["restored_owner_root"] = json!(root.join("restored/bob"));
+            value["swaps_s04_binding"] = binding;
+            value["local"]["checkpoint_interval_ms"] =
+                json!(cec_core::pndr_s28_capacity::SwapsS04Local::BLOCK_INTERVAL_MS);
+            let plan: Plan = serde_json::from_value(value).unwrap();
+            #[cfg(feature = "pndr-local-network-candidate")]
+            assert!(plan.validate().is_ok());
+            for interval in [100, 1_000, 11_999, 12_001, 15_000] {
+                let mut bad = plan.clone();
+                bad.local.checkpoint_interval_ms = interval;
+                assert!(bad.validate().is_err());
+            }
             let mut bad = plan.clone();
-            bad.local.checkpoint_interval_ms = interval;
+            bad.swaps_s04.as_mut().unwrap().evidence_seconds += 1;
+            assert!(bad.validate().is_err());
+            let mut bad = plan.clone();
+            bad.swaps_s04.as_mut().unwrap().local_profile_hex =
+                hex::encode(cec_core::pndr_s28_capacity::NamS12Local::identity());
+            assert!(bad.validate().is_err());
+            let mut bad = plan.clone();
+            bad.swaps_s04_binding.as_mut().unwrap()["restored_owner_root"] =
+                json!(cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT);
+            assert!(bad.validate().is_err());
+            for count in [1, 3, 5, 9] {
+                let mut bad = plan.clone();
+                bad.validator_count = count;
+                assert!(bad.validate().is_err());
+            }
+            let mut bad = plan;
+            bad.local.optional_selection = None;
             assert!(bad.validate().is_err());
         }
-        let mut bad = plan.clone();
-        bad.swaps_s04.as_mut().unwrap().evidence_seconds += 1;
-        assert!(bad.validate().is_err());
-        let mut bad = plan.clone();
-        bad.swaps_s04.as_mut().unwrap().local_profile_hex =
-            hex::encode(cec_core::pndr_s28_capacity::NamS12Local::identity());
-        assert!(bad.validate().is_err());
-        let mut bad = plan.clone();
-        bad.swaps_s04_binding.as_mut().unwrap()["restored_owner_root"] =
-            json!(cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT);
-        assert!(bad.validate().is_err());
-        for count in [1, 3, 5, 9] {
-            let mut bad = plan.clone();
-            bad.validator_count = count;
-            assert!(bad.validate().is_err());
-        }
-        let mut bad = plan;
-        bad.local.optional_selection = None;
-        assert!(bad.validate().is_err());
     }
     #[test]
     fn s06_plan_requires_distinct_profile_root_and_prospective_clock() {

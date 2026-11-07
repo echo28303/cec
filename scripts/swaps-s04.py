@@ -24,7 +24,8 @@ base = module('swaps_s04_maintained', C/'scripts/nam-payments.py')
 history_helpers = module('swaps_s04_history_helpers', C/'scripts/dpos-s06.py')
 history_helpers.base = base
 need, read, save, exact, sha, private_dir = base.need, base.read, base.save, base.exact, base.sha, base.private_dir
-ROOTS = tuple(C/'.local/CEC-SWAPS/S04'/name for name in ('r1','p1'))
+ROOTS = tuple(C/'.local/CEC-SWAPS/S04'/name for name in ('r1','p1','r2'))
+RUN_ROOTS = (ROOTS[0], ROOTS[2])
 SELECTOR = 'nam_payments_native::swaps_s04::native_swaps_s04_phase'
 RUNTIME = {'engine','helper','node','wallet','generator','engine_guard','driver','artifact_helper'}
 WORKERS = {'wallet_test','provider','archive','envelope','seal','contact','verifier','history','current_discovery','escrow'}
@@ -63,16 +64,27 @@ def owner_sandbox(argv):
 
 def phase(capture, roles, name, height=1, native_ready=None, restore_wrapper=None, completed_without_ready=False, **extra):
     root = base.ROOT
+    capture_label = 's04-'+name
     deadline = min(capture.deadline_ns, time.monotonic_ns()+7200*10**9)
+    if native_ready is not None and name in ('command','transfer'):
+        request_path = Path(extra['CEC_SWAPS_S04_REQUEST'])
+        request = read(request_path)
+        original = request.get('original_label',request['label'])
+        need(isinstance(original,str) and original and len(original)<=80
+             and all(c in 'abcdefghijklmnopqrstuvwxyz0123456789-' for c in original), 'S04_ORIGINAL_PHASE_LABEL')
+        capture_label += '-'+original
+        retained = capture.retained_native_ready_parent(capture_label)
+        if retained is not None:deadline = min(deadline,retained)
     if 'CEC_NAM_PHASE_DEADLINE_NS' in extra:
         deadline = min(deadline,int(extra['CEC_NAM_PHASE_DEADLINE_NS']))
     need(time.monotonic_ns() < deadline, 'S04_ORIGINAL_PHASE_PARENT_EXPIRED')
     env = {**os.environ,'RAYON_NUM_THREADS':'2','RUST_TEST_THREADS':'1',
            'CEC_SWAPS_S04_ROOT':str(root),'CEC_SWAPS_S04_PHASE':name,'CEC_SWAPS_S04_HEIGHT':str(height),
            **extra,'CEC_NAM_PHASE_DEADLINE_NS':str(deadline)}
+    if native_ready is not None:env['CEC_NAM_NATIVE_READY_NONCE'] = os.urandom(32).hex()
     argv = [roles['wallet_test']['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1']
     argv = restore_wrapper(argv) if restore_wrapper else owner_sandbox(argv)
-    folder = capture.call('s04-'+name,argv,env,timeout=max(.001,(deadline-time.monotonic_ns())/10**9),
+    folder = capture.call(capture_label,argv,env,timeout=max(.001,(deadline-time.monotonic_ns())/10**9),
                           native_ready=native_ready,native_ready_deadline_ns=deadline if native_ready else None,
                           completed_without_ready=completed_without_ready)
     stdout = (folder/'stdout').read_bytes()
@@ -329,7 +341,7 @@ class Journey(base.Journey):
         result = root/'results'/f'{label}.json'
         if not result.exists():
             retained_parent = {}
-            if original_label == 'claim-fund':
+            if root == ROOTS[0] and original_label == 'claim-fund':
                 parent = read(root/'captures/s04-command-03/native-ready-parent.json')
                 need(parent['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
                      and parent['label'] == 's04-command' and parent['capture'] == 's04-command-03'
@@ -636,7 +648,7 @@ def main():
             need(args.root == ROOTS[1], 'S04_PREFLIGHT_ONLY_P1')
             journey.preflight()
         else:
-            need(args.root == ROOTS[0], 'S04_GENUINE_RUN_ONLY_R1')
+            need(args.root in RUN_ROOTS, 'S04_EXACT_GENUINE_RUN_ROOT')
             journey.execute()
 
 if __name__ == '__main__':

@@ -345,9 +345,14 @@ S04 selects only these exact roots beneath the retained swaps worktree:
 ```text
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r2
 ```
 
-`r1` owns the monetary/recovery journey; `p1` is optional focused preflight.
+`r1` retains its original incomplete journey and guarded state; `p1` is optional
+focused preflight. The owner explicitly authorized one fresh `r2` for the same
+claim and original-kit refund qualification after r1's funding window expired.
+R2 creates fresh identities, genesis, wallets and original funded services; it
+does not reuse r1 private/signing state or release its input locks.
 Alice is `w/p` with endpoint `p`, Bob is `w/q` with endpoint `q`, Carol is `w/r`
 with endpoint `r`; native state is `native`, and only `restored/bob` is a restore
 destination. The maintained [controller](../../scripts/swaps-s04.py) uses four

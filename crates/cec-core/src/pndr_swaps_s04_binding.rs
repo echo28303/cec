@@ -21,13 +21,16 @@ pub fn abi(role: &str) -> Option<&'static str> {
 }
 use serde_json::Value;
 
+pub use crate::pndr_s28_grant::SWAPS_S04_ROOTS as ROOTS;
+pub const RUN_R2_ROOT: &str = ROOTS[2];
+pub const RUN_R2_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r2/restored/bob";
 pub const RUN_ROOT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[0];
 
 pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[1];
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1/restored/bob";
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
-    [RUN_ROOT, PREFLIGHT_ROOT]
+    ROOTS
         .into_iter()
         .any(|allowed| root.as_os_str() == std::path::Path::new(allowed).as_os_str())
 }
@@ -51,7 +54,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
     let escrow =
         pndr_p6_binding::verify_worker(&escrow, abi("escrow").ok_or(Error::InvalidAuthorization)?)?;
 
-    [RUN_ROOT, PREFLIGHT_ROOT]
+    ROOTS
         .into_iter()
         .find_map(|root| {
             if selected.as_str() != restored_owner_root(std::path::Path::new(root))?.to_str() {
@@ -83,13 +86,15 @@ mod tests {
     }
     #[test]
     fn exact_fresh_original_pair_and_destination_refuse_crossed_authority() {
-        for root in [RUN_ROOT, PREFLIGHT_ROOT] {
+        for root in ROOTS {
             assert_eq!(
                 restored_owner_root(std::path::Path::new(root)).unwrap(),
                 std::path::Path::new(if root == RUN_ROOT {
                     RESTORED_OWNER_ROOT
-                } else {
+                } else if root == PREFLIGHT_ROOT {
                     PREFLIGHT_RESTORED_OWNER_ROOT
+                } else {
+                    RUN_R2_RESTORED_OWNER_ROOT
                 })
             );
             let selected = binding(root);
@@ -135,16 +140,14 @@ mod tests {
                 *changed.pointer_mut(pointer).unwrap() = value;
                 assert!(verify(&changed).is_err(), "{pointer}");
             }
-            let mut crossed = selected.clone();
-            crossed["restored_owner_root"] = json!(format!(
-                "{}/restored/bob",
-                if root == RUN_ROOT {
-                    PREFLIGHT_ROOT
-                } else {
-                    RUN_ROOT
-                }
-            ));
-            assert!(verify(&crossed).is_err());
+            for other in ROOTS.into_iter().filter(|other| *other != root) {
+                let mut crossed = selected.clone();
+                crossed["restored_owner_root"] = json!(format!("{other}/restored/bob"));
+                assert!(verify(&crossed).is_err());
+                let mut crossed = selected.clone();
+                crossed["owners"][1]["endpoint_root"] = json!(format!("{other}/q"));
+                assert!(verify(&crossed).is_err());
+            }
         }
         assert!(!is_fixture_root(std::path::Path::new(&format!(
             "{RUN_ROOT}/."
@@ -155,7 +158,7 @@ mod tests {
         assert!(verify(&binding(crate::pndr_nam_s10_binding::RUN_ROOT)).is_err());
         assert!(verify(&binding(crate::pndr_dpos_s06_binding::RUN_ROOT)).is_err());
         for refused in [
-            "r2",
+            "r3",
             "p2",
             "r1-copy",
             "preflight-02",

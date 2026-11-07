@@ -6190,6 +6190,15 @@ pub(crate) fn recovery_same_pair_restore_layout(
                 owner_root,
             )
         })
+        .or_else(|| {
+            selected_recovery_layout(
+                crate::pndr_owner_restore::RecoveryProfile::SwapsS04R2,
+                original,
+                endpoint,
+                writer,
+                owner_root,
+            )
+        })
 }
 fn selected_recovery_layout(
     profile: crate::pndr_owner_restore::RecoveryProfile,
@@ -6908,8 +6917,8 @@ mod i5_same_pair_restore_tests {
     }
     #[test]
     fn swaps_s04_restored_layout_keeps_original_pair_and_refuses_crossed_roots() {
-        use cec_core::pndr_swaps_s04_binding::{PREFLIGHT_ROOT, RUN_ROOT};
-        for root in [RUN_ROOT, PREFLIGHT_ROOT] {
+        use cec_core::pndr_swaps_s04_binding::{PREFLIGHT_ROOT, ROOTS, RUN_ROOT};
+        for root in ROOTS {
             let run = Path::new(root);
             let restored = run.join("restored/bob");
             let original = restored.join("original-inputs/original");
@@ -6919,6 +6928,26 @@ mod i5_same_pair_restore_tests {
                 recovery_same_pair_restore_layout(&original, &endpoint, &writer, &restored),
                 Some(restored.clone())
             );
+            for other in ROOTS.into_iter().filter(|other| *other != root) {
+                assert!(
+                    recovery_same_pair_restore_layout(
+                        &original,
+                        &Path::new(other).join("q"),
+                        &writer,
+                        &restored,
+                    )
+                    .is_none()
+                );
+                assert!(
+                    recovery_same_pair_restore_layout(
+                        &original,
+                        &endpoint,
+                        &Path::new(other).join("restored/bob/writer-context"),
+                        &restored,
+                    )
+                    .is_none()
+                );
+            }
             for (original, endpoint, writer, owner) in [
                 (
                     run.join("w/q/original"),

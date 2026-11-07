@@ -4683,6 +4683,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
         cec_core::pndr_swaps_s04_binding::RUN_ROOT,
         cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4916,6 +4917,7 @@ mod archive_reader_codec_tests {
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
             cec_core::pndr_swaps_s04_binding::RUN_ROOT,
             cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
         ] {
             let root = Path::new(selected);
             for child in [

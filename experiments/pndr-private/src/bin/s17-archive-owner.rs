@@ -22,6 +22,7 @@ const NAM_S12_PREFLIGHT_ROOT: &str =
 const NAM_S12_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
 const SWAPS_S04_ROOT: &str = pndr_private::s28_grant::SWAPS_S04_ROOTS[0];
 const SWAPS_S04_PREFLIGHT_ROOT: &str = pndr_private::s28_grant::SWAPS_S04_ROOTS[1];
+const SWAPS_S04_R2_ROOT: &str = pndr_private::s28_grant::SWAPS_S04_ROOTS[2];
 const DPOS_S06_PREFLIGHT_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[1];
 const DPOS_S06_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[0];
 const DPOS_I5_ROOT: &str =
@@ -36,7 +37,7 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 18] = [
+const ROOTS: [&str; 19] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -47,6 +48,7 @@ const ROOTS: [&str; 18] = [
     NAM_S12_ROOT,
     SWAPS_S04_ROOT,
     SWAPS_S04_PREFLIGHT_ROOT,
+    SWAPS_S04_R2_ROOT,
     DPOS_S06_PREFLIGHT_ROOT,
     DPOS_S06_ROOT,
     DPOS_I5_ROOT,
@@ -115,7 +117,7 @@ impl<'a> Request<'a> {
 }
 fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Error::Storage)?;
-    for root in [SWAPS_S04_ROOT, SWAPS_S04_PREFLIGHT_ROOT] {
+    for root in pndr_private::s28_grant::SWAPS_S04_ROOTS {
         let root = Path::new(root);
         if path.starts_with(root.join("restored")) && !path.starts_with(root.join("restored/bob")) {
             return Err(Error::Storage);
@@ -290,6 +292,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(DPOS_S06_ROOT)
                 || original_path.starts_with(SWAPS_S04_ROOT)
                 || original_path.starts_with(SWAPS_S04_PREFLIGHT_ROOT)
+                || original_path.starts_with(SWAPS_S04_R2_ROOT)
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
@@ -544,7 +547,7 @@ mod tests {
     use super::*;
     #[test]
     fn swaps_s04_archive_requires_exact_fresh_fixture_and_original_pair_framing() {
-        for selected in [SWAPS_S04_PREFLIGHT_ROOT, SWAPS_S04_ROOT] {
+        for selected in pndr_private::s28_grant::SWAPS_S04_ROOTS {
             let root = Path::new(selected);
             let original = root.join("restored/bob/original-inputs/original");
             let backend = root.join("restored/bob/original-inputs/software-backend");
@@ -552,12 +555,12 @@ mod tests {
             assert!(
                 s28_scope(&[&original, &Path::new(NAM_S12_ROOT).join("q/enrollment")]).is_err()
             );
-            let other = Path::new(if selected == SWAPS_S04_ROOT {
-                SWAPS_S04_PREFLIGHT_ROOT
-            } else {
-                SWAPS_S04_ROOT
-            });
-            assert!(s28_scope(&[&original, &other.join("q/enrollment")]).is_err());
+            for other in pndr_private::s28_grant::SWAPS_S04_ROOTS
+                .into_iter()
+                .filter(|other| *other != selected)
+            {
+                assert!(s28_scope(&[&original, &Path::new(other).join("q/enrollment")]).is_err());
+            }
             assert!(inside(&root.join("restored/alice/original-inputs/original")).is_err());
             let mut request = S28_LOCAL_TAG.to_vec();
             request.push(2);
@@ -576,6 +579,7 @@ mod tests {
             }
         }
         for refused in [
+            "r3",
             "preflight-02",
             "preflight-03",
             "preflight-04",

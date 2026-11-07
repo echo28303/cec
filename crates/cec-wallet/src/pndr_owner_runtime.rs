@@ -389,6 +389,15 @@ impl CheckedLocalSelection {
         let candidate = cec_nam::operation::Candidate::decode(&payment)
             .map_err(|_| cec_api::Code::Malformed)?;
         let id = candidate.identity().map_err(|_| cec_api::Code::Malformed)?;
+        // Only this decoded prequeue refusal can reach the sender's existing
+        // bounded retry policy. It has no successful reply to observe or lose.
+        if matches!(request, cec_api::Request::SubmitPayment { .. })
+            && !response.ok
+            && response.code == Some(cec_api::Code::NotReady)
+            && response.data.is_none()
+        {
+            return check_deadline();
+        }
         let data = response.clone().into_result()?;
         let expected = match request {
             cec_api::Request::SubmitPayment { .. } => serde_json::json!({
@@ -1883,6 +1892,22 @@ mod archive_codec_settings_tests {
         assert!(observed[ready + 1..reply].contains(&"guard"));
         assert_eq!(observed.last(), Some(&"response"));
         events.lock().unwrap().clear();
+        let not_ready = cec_api::Response::error(cec_api::Code::NotReady);
+        assert_eq!(
+            selected.observe_native_response(&request, &not_ready, selected.deadline),
+            Ok(())
+        );
+        assert!(events.lock().unwrap().is_empty());
+        let mut malformed_not_ready = not_ready.clone();
+        malformed_not_ready.data = Some(serde_json::json!({}));
+        assert_eq!(
+            selected.observe_native_response(&request, &malformed_not_ready, selected.deadline),
+            Err(cec_api::Code::Malformed)
+        );
+        assert_eq!(
+            selected.observe_native_response(&request, &not_ready, Some(Instant::now())),
+            Err(cec_api::Code::Unavailable)
+        );
         let mut wrong = response.clone();
         wrong.data.as_mut().unwrap()["tx_id_hex"] = serde_json::json!("00".repeat(32));
         assert_eq!(

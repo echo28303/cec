@@ -24,6 +24,7 @@ pub const PRIVATE_NAM_S12_PREFLIGHT: &str =
 pub const PRIVATE_NAM_S12: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
 pub const PRIVATE_SWAPS_S04: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[0];
 pub const PRIVATE_SWAPS_S04_PREFLIGHT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[1];
+pub const PRIVATE_SWAPS_S04_R2: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[2];
 pub const PRIVATE_DPOS_S06_PREFLIGHT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
 pub const PRIVATE_DPOS_S06: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 pub const PRIVATE_DPOS_I5: &str =
@@ -82,7 +83,7 @@ pub fn is_dpos_s06_root(path: &Path) -> bool {
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 pub fn is_swaps_s04_root(path: &Path) -> bool {
-    [PRIVATE_SWAPS_S04, PRIVATE_SWAPS_S04_PREFLIGHT]
+    crate::pndr_s28_grant::SWAPS_S04_ROOTS
         .into_iter()
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
@@ -248,6 +249,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(PRIVATE_NAM_S12),
         PathBuf::from(PRIVATE_SWAPS_S04),
         PathBuf::from(PRIVATE_SWAPS_S04_PREFLIGHT),
+        PathBuf::from(PRIVATE_SWAPS_S04_R2),
         PathBuf::from(PRIVATE_DPOS_S06_PREFLIGHT),
         PathBuf::from(PRIVATE_DPOS_S06),
         PathBuf::from(PRIVATE_DPOS_I5),
@@ -287,6 +289,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(PRIVATE_NAM_S12),
             PathBuf::from(PRIVATE_SWAPS_S04),
             PathBuf::from(PRIVATE_SWAPS_S04_PREFLIGHT),
+            PathBuf::from(PRIVATE_SWAPS_S04_R2),
             PathBuf::from(PRIVATE_DPOS_S06_PREFLIGHT),
             PathBuf::from(PRIVATE_DPOS_S06),
             PathBuf::from(PRIVATE_DPOS_I5),
@@ -1451,7 +1454,7 @@ mod current_local_policy_tests {
     use super::*;
     #[test]
     fn swaps_s04_routes_only_exact_fresh_roots_with_original_pair_capacity() {
-        for selected in [PRIVATE_SWAPS_S04_PREFLIGHT, PRIVATE_SWAPS_S04] {
+        for selected in crate::pndr_s28_grant::SWAPS_S04_ROOTS {
             let root = Path::new(selected);
             assert!(is_swaps_s04_root(root));
             assert!(is_current_local_owner_root(root) && uses_dpos_local_capacity(root));
@@ -1487,6 +1490,7 @@ mod current_local_policy_tests {
         }
         let parent = Path::new(PRIVATE_SWAPS_S04).parent().unwrap();
         for name in [
+            "r3",
             "run-00",
             "run-02",
             "run-03",

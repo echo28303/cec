@@ -329,6 +329,7 @@ pub(crate) enum RecoveryProfile {
     DposS06Preflight,
     SwapsS04,
     SwapsS04Preflight,
+    SwapsS04R2,
 }
 impl RecoveryProfile {
     pub(crate) fn from_destination(destination: &Path) -> Result<Self> {
@@ -359,12 +360,17 @@ impl RecoveryProfile {
             Ok(Self::SwapsS04)
         } else if destination == Self::SwapsS04Preflight.restored_root() {
             Ok(Self::SwapsS04Preflight)
+        } else if destination == Self::SwapsS04R2.restored_root() {
+            Ok(Self::SwapsS04R2)
         } else {
             Err(WalletError::Network)
         }
     }
     pub(crate) fn is_swaps_s04(self) -> bool {
-        matches!(self, Self::SwapsS04 | Self::SwapsS04Preflight)
+        matches!(
+            self,
+            Self::SwapsS04 | Self::SwapsS04Preflight | Self::SwapsS04R2
+        )
     }
     pub(crate) fn is_nam_s12(self) -> bool {
         matches!(self, Self::NamS12 | Self::NamS12Preflight)
@@ -394,6 +400,7 @@ impl RecoveryProfile {
             Self::DposS06 => cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             Self::DposS06Preflight => cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
             Self::SwapsS04 => cec_core::pndr_swaps_s04_binding::RUN_ROOT,
+            Self::SwapsS04R2 => cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
             Self::SwapsS04Preflight => cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         })
     }
@@ -404,6 +411,7 @@ impl RecoveryProfile {
             Self::NamS12 => cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT,
             Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
             Self::SwapsS04 => cec_core::pndr_swaps_s04_binding::RESTORED_OWNER_ROOT,
+            Self::SwapsS04R2 => cec_core::pndr_swaps_s04_binding::RUN_R2_RESTORED_OWNER_ROOT,
             Self::SwapsS04Preflight => {
                 cec_core::pndr_swaps_s04_binding::PREFLIGHT_RESTORED_OWNER_ROOT
             }
@@ -418,7 +426,7 @@ impl RecoveryProfile {
         value: &serde_json::Value,
     ) -> Result<cec_core::pndr_p6_binding::Binding> {
         match self {
-            Self::SwapsS04 | Self::SwapsS04Preflight => {
+            Self::SwapsS04 | Self::SwapsS04Preflight | Self::SwapsS04R2 => {
                 cec_core::pndr_swaps_s04_binding::verify(value)
             }
             Self::ReserveP10 => cec_core::pndr_p10_binding::verify(value),
@@ -432,7 +440,9 @@ impl RecoveryProfile {
     }
     fn stale_schema(self) -> &'static str {
         match self {
-            Self::SwapsS04 | Self::SwapsS04Preflight => SWAPS_S04_STALE_WRITER_SCHEMA,
+            Self::SwapsS04 | Self::SwapsS04Preflight | Self::SwapsS04R2 => {
+                SWAPS_S04_STALE_WRITER_SCHEMA
+            }
             Self::ReserveP10 => P10_STALE_WRITER_SCHEMA,
             Self::ShareP11 => "cec-pndr-p11-stale-writer-request-v1",
             Self::NamS12 | Self::NamS12Preflight => NAM_STALE_WRITER_SCHEMA,
@@ -447,7 +457,8 @@ impl RecoveryProfile {
             | Self::DposS06
             | Self::DposS06Preflight
             | Self::SwapsS04
-            | Self::SwapsS04Preflight => {
+            | Self::SwapsS04Preflight
+            | Self::SwapsS04R2 => {
                 let value = if self.is_swaps_s04() {
                     SwapsS04HistorySourceV1::decode(raw, original)?.into()
                 } else if self.is_dpos_s06() {
@@ -1282,6 +1293,7 @@ fn nam_stale_writer_path(path: &Path) -> Result<&'static Path> {
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
         cec_core::pndr_swaps_s04_binding::RUN_ROOT,
         cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
+        cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
     ]
     .into_iter()
     .map(Path::new)
@@ -5267,8 +5279,8 @@ mod original_i5_history_tests {
 
     #[test]
     fn swaps_s04_original_history_binds_exact_pair_roles_permit_and_destination() {
-        use cec_core::pndr_swaps_s04_binding::{PREFLIGHT_ROOT, ROLES, RUN_ROOT, abi};
-        for root in [RUN_ROOT, PREFLIGHT_ROOT] {
+        use cec_core::pndr_swaps_s04_binding::{ROLES, ROOTS, abi};
+        for root in ROOTS {
             let (mut history, original) = fixture();
             history.profile = "swaps-s04-local-v1".into();
             let binding = serde_json::json!({
@@ -5318,12 +5330,12 @@ mod original_i5_history_tests {
                 assert!(RecoveryProfile::from_destination(&Path::new(root).join(refused)).is_err());
             }
             assert!(profile.history(&raw, &original).is_ok());
-            let other = if root == RUN_ROOT {
-                RecoveryProfile::SwapsS04Preflight
-            } else {
-                RecoveryProfile::SwapsS04
-            };
-            assert!(other.history(&raw, &original).is_err());
+            for other in ROOTS.into_iter().filter(|other| *other != root) {
+                let other =
+                    RecoveryProfile::from_destination(&Path::new(other).join("restored/bob"))
+                        .unwrap();
+                assert!(other.history(&raw, &original).is_err());
+            }
             let value = serde_json::to_value(&source).unwrap();
             for (pointer, replacement) in [
                 ("/history/profile", serde_json::json!("dpos-p11-local-v1")),

@@ -551,6 +551,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
             cec_core::pndr_swaps_s04_binding::RUN_ROOT,
             cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
         ]
         .iter()
         .any(|root| input.starts_with(root) || output.starts_with(root))
@@ -1666,14 +1667,11 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT)
-                || output.starts_with(cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT)
+            if let Some(root) = cec_core::pndr_swaps_s04_binding::ROOTS
+                .into_iter()
+                .find(|root| input.starts_with(root) || output.starts_with(root))
             {
-                cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT
-            } else if input.starts_with(cec_core::pndr_swaps_s04_binding::RUN_ROOT)
-                || output.starts_with(cec_core::pndr_swaps_s04_binding::RUN_ROOT)
-            {
-                cec_core::pndr_swaps_s04_binding::RUN_ROOT
+                root
             } else if input.starts_with(cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT)
                 || output.starts_with(cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT)
             {
@@ -1783,53 +1781,55 @@ mod p3 {
                 FieldBytes::new(bytes).unwrap()
             };
             let owners = [owner(1), owner(2), owner(3), owner(4)];
-            let root = Path::new(cec_core::pndr_swaps_s04_binding::RUN_ROOT);
-            assert_eq!(
-                schema(root, "genesis-prepared"),
-                "cec-swaps-s04-genesis-prepared-v1"
-            );
-            let allocations = allocation_plan(root, &owners, owner(5), None).unwrap();
-            assert_eq!(allocations.len(), 14);
-            assert_eq!(
-                allocations
-                    .iter()
-                    .filter(|a| a.asset == NATIVE)
-                    .map(|a| a.amount)
-                    .sum::<u64>(),
-                supply::GENESIS_CEC as u64
-            );
-            let instructions = owner_instructions(root);
-            for (i, expected) in [(0, vec![1000]), (1, vec![30]), (2, vec![40, 30])] {
+            for selected in cec_core::pndr_swaps_s04_binding::ROOTS {
+                let root = Path::new(selected);
+                assert_eq!(
+                    schema(root, "genesis-prepared"),
+                    "cec-swaps-s04-genesis-prepared-v1"
+                );
+                let allocations = allocation_plan(root, &owners, owner(5), None).unwrap();
+                assert_eq!(allocations.len(), 14);
                 assert_eq!(
                     allocations
                         .iter()
-                        .filter(|a| a.asset == NATIVE
-                            && a.owner == owners[i]
-                            && !instructions.iter().any(|x| x.0 == a.ordinal))
+                        .filter(|a| a.asset == NATIVE)
                         .map(|a| a.amount)
-                        .collect::<Vec<_>>(),
-                    expected
+                        .sum::<u64>(),
+                    supply::GENESIS_CEC as u64
                 );
+                let instructions = owner_instructions(root);
+                for (i, expected) in [(0, vec![1000]), (1, vec![30]), (2, vec![40, 30])] {
+                    assert_eq!(
+                        allocations
+                            .iter()
+                            .filter(|a| a.asset == NATIVE
+                                && a.owner == owners[i]
+                                && !instructions.iter().any(|x| x.0 == a.ordinal))
+                            .map(|a| a.amount)
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+                assert!(
+                    allocations
+                        == allocation_plan(
+                            Path::new(cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT),
+                            &owners,
+                            owner(5),
+                            None
+                        )
+                        .unwrap()
+                );
+                let mut current = prepared();
+                current.schema = "cec-swaps-s04-genesis-prepared-v1".into();
+                for registration in &mut current.registrations {
+                    registration.metadata = "CEC SWAPS S04 isolated development".into();
+                }
+                let plan = genesis_plan(&current, [1; 32]).unwrap();
+                assert_eq!(plan.config.classes.len(), 14);
+                current.schema = "cec-nam-s12-genesis-prepared-v1".into();
+                assert!(genesis_plan(&current, [1; 32]).is_err());
             }
-            assert!(
-                allocations
-                    == allocation_plan(
-                        Path::new(cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT),
-                        &owners,
-                        owner(5),
-                        None
-                    )
-                    .unwrap()
-            );
-            let mut current = prepared();
-            current.schema = "cec-swaps-s04-genesis-prepared-v1".into();
-            for registration in &mut current.registrations {
-                registration.metadata = "CEC SWAPS S04 isolated development".into();
-            }
-            let plan = genesis_plan(&current, [1; 32]).unwrap();
-            assert_eq!(plan.config.classes.len(), 14);
-            current.schema = "cec-nam-s12-genesis-prepared-v1".into();
-            assert!(genesis_plan(&current, [1; 32]).is_err());
         }
 
         #[test]

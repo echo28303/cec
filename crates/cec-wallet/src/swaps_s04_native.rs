@@ -459,7 +459,14 @@ impl Run {
                             "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),"response":response}));
                     }
                     std::thread::sleep(Duration::from_millis(100));
-                    response = ck(client.query_original(&retained), "S04_QUERY_ORIGINAL")?;
+                    let queried = client.query_original(&retained);
+                    // The deliberate post-HTTP cut can stop the actor while
+                    // this read-only query is in flight. Preserve its actual
+                    // cut and prior response before propagating a socket error.
+                    if request.drop_native_ack && cut.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    response = ck(queried, "S04_QUERY_ORIGINAL")?;
                 }
             })?;
         if let Some(id) = financial_id {
