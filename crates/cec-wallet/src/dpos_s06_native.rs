@@ -143,6 +143,484 @@ fn resident_session_admits_only_one_plan_and_fresh_original_namespace() {
     ));
 }
 
+struct ConfirmedCandidate {
+    transaction: Id,
+    candidate_sha256: Id,
+}
+
+fn session_staking_response(record: &Value, observed_only: bool) -> Check<&Value> {
+    let response: crate::runtime_ipc::RuntimeResponse = ck(
+        serde_json::from_value(record["response"].clone()),
+        "S06_EXPORT_RUNTIME_RESPONSE",
+    )?;
+    need(
+        response.schema == crate::runtime_ipc::SCHEMA
+            && (matches!(response.status, ResponseStatus::Observed)
+                || !observed_only && matches!(response.status, ResponseStatus::Accepted)),
+        "S06_EXPORT_RUNTIME_STATUS",
+    )?;
+    need(
+        response.error_code.is_none()
+            && response.command_id.is_none()
+            && response.payload.is_none()
+            && response.received_spendability.is_none()
+            && response.contact_payment.is_none()
+            && response.staking.is_some(),
+        "S06_EXPORT_RUNTIME_RESPONSE",
+    )?;
+    Ok(&record["response"]["staking"])
+}
+
+fn session_plan_row<'a>(status: &'a Value, plan: &str) -> Check<&'a Value> {
+    need(
+        crate::dpos_owner::current_status_observation(status),
+        "S06_EXPORT_STATUS",
+    )?;
+    let mut rows = status["plans"]
+        .as_array()
+        .ok_or("S06_EXPORT_STATUS")?
+        .iter()
+        .filter(|row| row["plan"].as_str() == Some(plan));
+    let row = rows.next().ok_or("S06_EXPORT_PLAN")?;
+    need(rows.next().is_none(), "S06_EXPORT_PLAN")?;
+    Ok(row)
+}
+
+fn session_reply_binds_plan(record: &Value, plan: &str, tx: &str) -> Check {
+    let reply = session_staking_response(record, false)?;
+    if reply.get("schema").is_some() {
+        // An original queued reply may have been lost. query_original returns
+        // a closed, read-only Status observation, possibly before proof ends.
+        session_staking_response(record, true)?;
+        let row = session_plan_row(reply, plan)?;
+        need(
+            row["tx"].is_null() || row["tx"].as_str() == Some(tx),
+            "S06_EXPORT_TRANSACTION",
+        )
+    } else {
+        need(reply["plan"].as_str() == Some(plan), "S06_EXPORT_PLAN")?;
+        if let Some(value) = reply.get("transaction") {
+            need(value.as_str() == Some(tx), "S06_EXPORT_TRANSACTION")?;
+        }
+        Ok(())
+    }
+}
+
+fn confirmed_candidate_lineage(
+    prepared: &Value,
+    proved: &Value,
+    submitted: &Value,
+    confirmed: &Value,
+) -> Check<ConfirmedCandidate> {
+    let prepare = session_staking_response(prepared, false)?;
+    let plan = prepare["plan"].as_str().ok_or("S06_EXPORT_PLAN")?;
+    hash(plan)?;
+    let proof = session_plan_row(&proved["status"], plan)?;
+    let submit = session_plan_row(&submitted["status"], plan)?;
+    let tx = proof["tx"].as_str().ok_or("S06_EXPORT_TRANSACTION")?;
+    let transaction = hash(tx)?;
+    need(
+        submit["tx"].as_str() == Some(tx)
+            && proof["proof_started"] == true
+            && submit["proof_started"] == true
+            && submission_ready(submit, plan)?,
+        "S06_EXPORT_TRANSACTION",
+    )?;
+    for record in [proved, submitted] {
+        session_reply_binds_plan(record, plan, tx)?;
+    }
+    let bound_reply = &submit["submission_reply"];
+    need(
+        bound_reply["plan"].as_str() == Some(plan)
+            && bound_reply["transaction"].as_str() == Some(tx)
+            && bound_reply["submission"]["tx_id_hex"].as_str() == Some(tx),
+        "S06_EXPORT_SUBMISSION",
+    )?;
+    let candidate_sha256 = hash(
+        bound_reply["candidate_sha256"]
+            .as_str()
+            .ok_or("S06_EXPORT_SUBMISSION")?,
+    )?;
+    let confirmation = session_staking_response(confirmed, true)?;
+    // Reuse the maintained completed-observation shape check for both actual
+    // Confirm's eight fields and its eleven-field read-only observation. Adding
+    // the DTO envelope here validates shape only; it creates no confirmation.
+    let mut observation = confirmation.clone();
+    if let Some(fields) = observation.as_object_mut() {
+        let normal = [
+            "plan",
+            "transaction",
+            "height",
+            "action",
+            "outputs",
+            "payout_atoms",
+            "payout_nullifier",
+            "reserve_result",
+        ];
+        if fields.len() == normal.len() && normal.iter().all(|name| fields.contains_key(*name)) {
+            fields.insert(
+                "schema".into(),
+                json!("cec-dpos-confirmation-observation-v1"),
+            );
+            fields.insert("freshness".into(), json!("current"));
+            fields.insert("completed".into(), json!(true));
+        }
+    }
+    need(
+        crate::dpos_owner::confirmation_observation(&observation, plan, false)
+            && observation["completed"] == true
+            && observation["transaction"].as_str() == Some(tx),
+        "S06_EXPORT_FULL_CONFIRM_REQUIRED",
+    )?;
+    need(
+        proof["action"] == observation["action"]
+            && submit["action"] == observation["action"]
+            && proof["outputs"] == submit["outputs"]
+            && proof["outputs"].as_array().map(|rows| rows.len() as u64)
+                == observation["outputs"].as_u64(),
+        "S06_EXPORT_CONFIRM_TERMS",
+    )?;
+    for field in ["action", "payout_atoms"] {
+        if let Some(value) = prepare.get(field) {
+            need(
+                value.as_u64().is_some() && value == &observation[field],
+                "S06_EXPORT_CONFIRM_TERMS",
+            )?;
+        }
+    }
+    if let Some(outputs) = prepare.get("outputs") {
+        need(outputs == &proof["outputs"], "S06_EXPORT_CONFIRM_TERMS")?;
+    }
+    Ok(ConfirmedCandidate {
+        transaction,
+        candidate_sha256,
+    })
+}
+
+fn confirmed_public_candidate(
+    artifact: &Value,
+    expected: &ConfirmedCandidate,
+    context: &cec_nam::operation::Context,
+) -> Check<Value> {
+    need(
+        artifact.as_object().is_some_and(|fields| {
+            fields.len() == 3
+                && ["tx_id_hex", "kind", "artifact_b64"]
+                    .iter()
+                    .all(|name| fields.contains_key(*name))
+        }) && artifact["tx_id_hex"] == hex::encode(expected.transaction)
+            && artifact["kind"] == json!(cec_api::ArtifactKind::Payment),
+        "S06_EXPORT_PUBLIC_ARTIFACT",
+    )?;
+    let encoded = artifact["artifact_b64"]
+        .as_str()
+        .ok_or("S06_EXPORT_PUBLIC_ARTIFACT")?;
+    let raw = ck(
+        cec_api::decode(encoded, cec_nam::operation::MAX_CANDIDATE),
+        "S06_EXPORT_PUBLIC_ENCODING",
+    )?;
+    let candidate = ck(
+        cec_nam::operation::Candidate::decode(&raw),
+        "S06_EXPORT_PUBLIC_CANDIDATE",
+    )?;
+    need(
+        ck(candidate.encode(), "S06_EXPORT_PUBLIC_CANDIDATE")? == raw
+            && cec_api::encode(&raw) == encoded
+            && ck(candidate.identity(), "S06_EXPORT_PUBLIC_CANDIDATE")? == expected.transaction
+            && candidate.body.context == *context
+            && matches!(
+                candidate.body.kind,
+                cec_nam::operation::Kind::DposClaim { .. }
+            )
+            && <Id>::from(Sha256::digest(&raw)) == expected.candidate_sha256,
+        "S06_EXPORT_PUBLIC_BINDING",
+    )?;
+    Ok(
+        json!({"transaction":hex::encode(expected.transaction),"candidate_b64":encoded,
+        "candidate_sha256":hex::encode(expected.candidate_sha256)}),
+    )
+}
+
+#[cfg(test)]
+mod confirmed_public_export_tests {
+    use super::*;
+    use cec_nam::{
+        dpos::{self, Action, Class, Exposure, Metadata, Units},
+        genesis_partition::Role,
+        note::FieldBytes,
+        operation::{Body, Candidate, Context, Kind},
+    };
+
+    fn field(value: u8) -> FieldBytes {
+        let mut bytes = [0; 32];
+        bytes[0] = value;
+        FieldBytes::new(bytes).unwrap()
+    }
+    // Canonical decoder DATA, with opaque test proof bytes. This fixture makes
+    // no monetary proof, signature, native inclusion or authorization claim.
+    fn wire() -> Candidate {
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let metadata = Metadata {
+            pool: [1; 32],
+            role: Role::Delegation,
+            class: Class::Active,
+            units: Units::new(6).unwrap(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![
+                Exposure::new([10; 32], Units::new(12).unwrap()),
+                Exposure::new([11; 32], Units::new(18).unwrap()),
+            ],
+        };
+        let statement = dpos::Statement {
+            nam_context: context.identity(),
+            native_root: field(12),
+            binding: [5; 32],
+            profile: [6; 32],
+            checkpoint: [7; 32],
+            action: Action::RequestExit,
+            reserve_selection: None,
+            target_atoms: None,
+            move_destination: None,
+            entitlement: [0; 32],
+            commission_selection: None,
+            genesis_owner: field(0),
+            root: field(8),
+            nullifiers: vec![field(9)],
+            inputs: vec![metadata.clone()],
+            outputs: vec![(field(10), metadata.clone()), (field(11), metadata)],
+            payout_atoms: 0,
+            payout_commitment: None,
+        };
+        Candidate {
+            body: Body {
+                context,
+                root: field(12),
+                nullifiers: statement.nullifiers.clone(),
+                outputs: vec![],
+                fee: 0,
+                kind: Kind::DposClaim {
+                    statement: statement.encode().unwrap(),
+                },
+            },
+            proof: vec![1; 16],
+            signature: None,
+        }
+    }
+    fn artifact(candidate: &Candidate) -> Value {
+        json!({"tx_id_hex":hex::encode(candidate.identity().unwrap()),"kind":cec_api::ArtifactKind::Payment,
+            "artifact_b64":cec_api::encode(&candidate.encode().unwrap())})
+    }
+    fn response(staking: Value, status: ResponseStatus) -> Value {
+        let mut response = crate::runtime_ipc::RuntimeResponse::new(status);
+        response.staking = Some(staking);
+        json!({"response":response})
+    }
+    fn records(candidate: &Candidate) -> [Value; 4] {
+        let plan = "21".repeat(32);
+        let tx = hex::encode(candidate.identity().unwrap());
+        let outputs = json!([
+            hex::encode(field(10).bytes()),
+            hex::encode(field(11).bytes())
+        ]);
+        let action = Action::RequestExit as u8;
+        let prepared = response(
+            json!({"plan":plan,"action":action,"outputs":outputs,"payout_atoms":0}),
+            ResponseStatus::Observed,
+        );
+        let row = json!({"submission_reply":null,"plan":plan,"tx":tx,"confirmed":null,"proof_started":true,
+            "action":action,"source":"00".repeat(32),"inputs":[],"nullifiers":[],"outputs":outputs});
+        let status = json!({"schema":"cec-dpos-owner-status-v1","freshness":"current","height":9,
+            "claims":[],"plans":[row],"reserve_results":[]});
+        let mut proved = response(
+            json!({"plan":plan,"proof":"QUEUED"}),
+            ResponseStatus::Accepted,
+        );
+        proved["status"] = status.clone();
+        let mut submitted = response(
+            json!({"plan":plan,"submission":"QUEUED"}),
+            ResponseStatus::Accepted,
+        );
+        submitted["status"] = status;
+        submitted["status"]["plans"][0]["submission_reply"] = json!({"plan":plan,"transaction":tx,
+            "candidate_sha256":hex::encode(Sha256::digest(candidate.encode().unwrap())),
+            "submission":{"status":"PENDING_UNKNOWN","tx_id_hex":tx}});
+        let confirmed = response(
+            json!({"plan":plan,"transaction":tx,"height":10,"action":action,"outputs":2,
+            "payout_atoms":0,"payout_nullifier":null,"reserve_result":null}),
+            ResponseStatus::Observed,
+        );
+        [prepared, proved, submitted, confirmed]
+    }
+    #[test]
+    fn full_confirm_lineage_accepts_only_exact_completed_records() {
+        let candidate = wire();
+        let original = records(&candidate);
+        let check =
+            |rows: &[Value; 4]| confirmed_candidate_lineage(&rows[0], &rows[1], &rows[2], &rows[3]);
+        let expected = check(&original).unwrap();
+        assert!(
+            confirmed_public_candidate(&artifact(&candidate), &expected, &candidate.body.context)
+                .is_ok()
+        );
+        let mut completed = original.clone();
+        let confirmation = &mut completed[3]["response"]["staking"];
+        confirmation["schema"] = json!("cec-dpos-confirmation-observation-v1");
+        confirmation["freshness"] = json!("current");
+        confirmation["completed"] = json!(true);
+        assert!(check(&completed).is_ok());
+        completed[3]["response"]["staking"]["completed"] = json!(false);
+        assert!(check(&completed).is_err());
+        for (row, path, value) in [
+            (3, "/response/status", json!("unknown")),
+            (3, "/response/status", json!("refused")),
+            (3, "/response/staking/height", json!(0)),
+            (3, "/response/staking/transaction", json!("31".repeat(32))),
+            (3, "/response/staking/plan", json!("32".repeat(32))),
+            (3, "/response/staking/outputs", json!(1)),
+            (3, "/response/staking/payout_atoms", json!(1)),
+            (2, "/status/plans/0/tx", json!("33".repeat(32))),
+            (
+                2,
+                "/status/plans/0/submission_reply/transaction",
+                json!("34".repeat(32)),
+            ),
+            (
+                2,
+                "/status/plans/0/submission_reply/submission/tx_id_hex",
+                json!("35".repeat(32)),
+            ),
+            (
+                2,
+                "/status/plans/0/submission_reply/submission/status",
+                json!("UNKNOWN"),
+            ),
+            (1, "/status/plans/0/plan", json!("36".repeat(32))),
+        ] {
+            let mut changed = original.clone();
+            *changed[row].pointer_mut(path).unwrap() = value;
+            assert!(
+                check(&changed).is_err(),
+                "crossed or incomplete record {path}"
+            );
+        }
+        let mut incomplete = original;
+        incomplete[3]["response"]["staking"]
+            .as_object_mut()
+            .unwrap()
+            .remove("payout_nullifier");
+        assert!(check(&incomplete).is_err());
+    }
+    #[test]
+    fn completed_lineage_accepts_early_observed_original_status_only_when_bound() {
+        let mut records = records(&wire());
+        let mut proof_status = records[1]["status"].clone();
+        proof_status["plans"][0]["tx"] = Value::Null;
+        proof_status["plans"][0]["proof_started"] = json!(false);
+        records[1]["response"] =
+            response(proof_status, ResponseStatus::Observed)["response"].clone();
+        let mut submit_status = records[2]["status"].clone();
+        submit_status["plans"][0]["submission_reply"] = Value::Null;
+        records[2]["response"] =
+            response(submit_status, ResponseStatus::Observed)["response"].clone();
+        let check =
+            |rows: &[Value; 4]| confirmed_candidate_lineage(&rows[0], &rows[1], &rows[2], &rows[3]);
+        assert!(check(&records).is_ok());
+        for row in [1, 2] {
+            for (path, value) in [
+                ("/response/staking/plans/0/plan", json!("41".repeat(32))),
+                ("/response/staking/plans/0/tx", json!("42".repeat(32))),
+                ("/response/status", json!("accepted")),
+                ("/response/staking/schema", json!("untyped-status")),
+            ] {
+                let mut crossed = records.clone();
+                *crossed[row].pointer_mut(path).unwrap() = value;
+                assert!(check(&crossed).is_err(), "crossed status {row} {path}");
+            }
+        }
+        records[3]["response"]["staking"]["height"] = json!(0);
+        assert!(check(&records).is_err());
+    }
+    #[test]
+    fn public_wire_export_refuses_wrong_bindings_kinds_and_encodings() {
+        let candidate = wire();
+        let rows = records(&candidate);
+        let expected = confirmed_candidate_lineage(&rows[0], &rows[1], &rows[2], &rows[3]).unwrap();
+        let original = artifact(&candidate);
+        let mut context = candidate.body.context.clone();
+        context.genesis[0] ^= 1;
+        assert!(confirmed_public_candidate(&original, &expected, &context).is_err());
+        for wrong in [
+            ConfirmedCandidate {
+                transaction: [99; 32],
+                candidate_sha256: expected.candidate_sha256,
+            },
+            ConfirmedCandidate {
+                transaction: expected.transaction,
+                candidate_sha256: [99; 32],
+            },
+        ] {
+            assert!(
+                confirmed_public_candidate(&original, &wrong, &candidate.body.context).is_err()
+            );
+        }
+        let mut changed_proof = candidate.clone();
+        changed_proof.proof[0] ^= 1;
+        let mut crossed_wire = artifact(&changed_proof);
+        crossed_wire["tx_id_hex"] = original["tx_id_hex"].clone();
+        let crossed_expected = ConfirmedCandidate {
+            transaction: expected.transaction,
+            candidate_sha256: Sha256::digest(changed_proof.encode().unwrap()).into(),
+        };
+        assert!(
+            confirmed_public_candidate(&crossed_wire, &crossed_expected, &candidate.body.context)
+                .is_err()
+        );
+        let mut transfer = candidate.clone();
+        transfer.body.kind = Kind::Transfer;
+        transfer.body.outputs = vec![field(10)];
+        let transfer_expected = ConfirmedCandidate {
+            transaction: transfer.identity().unwrap(),
+            candidate_sha256: Sha256::digest(transfer.encode().unwrap()).into(),
+        };
+        assert!(
+            confirmed_public_candidate(
+                &artifact(&transfer),
+                &transfer_expected,
+                &transfer.body.context
+            )
+            .is_err()
+        );
+        let mut trailing = candidate.encode().unwrap();
+        trailing.push(0);
+        for encoded in [
+            cec_api::encode(&trailing),
+            cec_api::encode(&vec![0; cec_nam::operation::MAX_CANDIDATE + 1]),
+            format!("{}\n", original["artifact_b64"].as_str().unwrap()),
+            "%%%".into(),
+        ] {
+            let mut malformed = original.clone();
+            malformed["artifact_b64"] = json!(encoded);
+            assert!(
+                confirmed_public_candidate(&malformed, &expected, &candidate.body.context).is_err()
+            );
+        }
+        let mut wrong_kind = original;
+        wrong_kind["kind"] = json!("receipt");
+        assert!(
+            confirmed_public_candidate(&wrong_kind, &expected, &candidate.body.context).is_err()
+        );
+    }
+}
+
 fn s06_ready() -> Check<(Instant, NativeReadyHook)> {
     let phase = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
         .map_err(|_| "S06_ORIGINAL_PARENT")?
@@ -684,15 +1162,25 @@ impl Run {
                 )?),
                 "S06_SESSION_PLAN",
             )?;
-            self.s06_export_candidate(
-                session.owner,
-                target,
-                &format!("{}-prove", session.label),
-                prepared["response"]["staking"]["plan"]
-                    .as_str()
-                    .ok_or("S06_SESSION_PLAN")?,
-                Some(deadline),
-            )?;
+            let confirmed = self
+                .root
+                .join("results")
+                .join(format!("{}-confirmed.json", session.label));
+            if confirmed.exists() {
+                self.s06_export_confirmed_public_candidate(
+                    &session, &prepared, &proved, &confirmed, deadline,
+                )?;
+            } else {
+                self.s06_export_candidate(
+                    session.owner,
+                    target,
+                    &format!("{}-prove", session.label),
+                    prepared["response"]["staking"]["plan"]
+                        .as_str()
+                        .ok_or("S06_SESSION_PLAN")?,
+                    Some(deadline),
+                )?;
+            }
             true
         } else {
             false
@@ -733,6 +1221,73 @@ impl Run {
         need(
             matches!(response.status, ResponseStatus::Stopped),
             "S06_SESSION_STOP_UNCERTAIN",
+        )
+    }
+
+    fn s06_export_confirmed_public_candidate(
+        &self,
+        session: &OwnerSession,
+        prepared: &Value,
+        proved: &Path,
+        confirmed: &Path,
+        deadline: Instant,
+    ) -> Check {
+        let result = |path: &Path| -> Check<Value> {
+            ck(
+                serde_json::from_slice(&read(path, 65536)?),
+                "S06_EXPORT_RESULT",
+            )
+        };
+        let submitted = self
+            .root
+            .join("results")
+            .join(format!("{}-submit.json", session.label));
+        let expected = confirmed_candidate_lineage(
+            prepared,
+            &result(proved)?,
+            &result(&submitted)?,
+            &result(confirmed)?,
+        )?;
+        let address = ck(
+            self.manifest["validators"][session.owner]["api_address"]
+                .as_str()
+                .ok_or("S06_EXPORT_PUBLIC_API")?
+                .parse(),
+            "S06_EXPORT_PUBLIC_API",
+        )?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("S06_EXPORT_PARENT")?;
+        let timeout = (remaining / 2).min(Duration::from_secs(3));
+        need(!timeout.is_zero(), "S06_EXPORT_PARENT")?;
+        let response = ck(
+            cec_api::http::post_blocking_guarded_local_until(
+                address,
+                &cec_api::Request::GetArtifact {
+                    tx_id_hex: hex::encode(expected.transaction),
+                    kind: cec_api::ArtifactKind::Payment,
+                },
+                128 * 1024,
+                timeout,
+                deadline,
+                || Ok(()),
+            ),
+            "S06_EXPORT_PUBLIC_REQUEST",
+        )?;
+        let artifact = ck(response.into_result(), "S06_EXPORT_PUBLIC_REPLY")?;
+        let export = confirmed_public_candidate(
+            &artifact,
+            &expected,
+            self.genesis.ledger().descriptor().nam_context(),
+        )?;
+        // Full Confirm selected this branch. Missing or invalid public DATA
+        // fails closed; it never initiates another private reopen or submission.
+        save(
+            &self
+                .root
+                .join("results")
+                .join(format!("{}-prove-candidate.json", session.label)),
+            &export,
         )
     }
 

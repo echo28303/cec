@@ -7,8 +7,8 @@ use serde_json::Value;
 pub const RUN_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 
 pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
-pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-01/restored/bob";
-pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-01/restored/bob";
+pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02/restored/bob";
+pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02/restored/bob";
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     [RUN_ROOT, PREFLIGHT_ROOT]
         .into_iter()
@@ -103,13 +103,13 @@ mod tests {
         }
         assert!(verify(&binding(crate::pndr_nam_s10_binding::RUN_ROOT)).is_err());
         for refused in [
-            "preflight-02",
+            "preflight-01",
             "preflight-03",
             "preflight-04",
             "preflight-05",
             "preflight-06",
             "cold-05",
-            "run-02",
+            "run-01",
             "run-03",
             "run-04",
         ] {

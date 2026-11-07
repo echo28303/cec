@@ -28,8 +28,8 @@ const NAM_S10_ROOTS: [&str; 2] = [
 // Shared with standalone archive/provider consumers to keep their exact routing
 // scope aligned with the native binding. These names grant no live authority.
 pub const S06_ROOTS: [&str; 2] = [
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-01",
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-01",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02",
 ];
 const NAM_S12_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
@@ -1002,13 +1002,13 @@ mod tests {
                 assert!(s28_endpoint_root(&run.join(tail)).is_err());
             }
             for sibling in [
-                "preflight-02",
+                "preflight-01",
                 "preflight-03",
                 "preflight-04",
                 "preflight-05",
                 "preflight-06",
                 "cold-05",
-                "run-02",
+                "run-01",
                 "run-03",
                 "run-04",
                 "membership-01",

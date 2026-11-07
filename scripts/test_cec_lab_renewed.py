@@ -1450,8 +1450,8 @@ class S06FreshObserverTests(unittest.TestCase):
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(DRIVER), 'exec'), namespace)
         prefix = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS')
         base = prefix/'S06-FAST/v1'
-        for name, admitted in [('preflight-01',True),('run-01',True),('run-02',False),
-                               ('preflight-06',False),('run-04',False),('run-01-copy',False)]:
+        for name, admitted in [('preflight-02',True),('run-02',True),('preflight-01',False),('run-01',False),
+                               ('preflight-06',False),('run-04',False),('run-02-copy',False)]:
             with self.subTest(root=name):
                 self.assertEqual(namespace['dpos_s06_run_path'](base/name/'native'),admitted)
         for version in ('v1','v2'):

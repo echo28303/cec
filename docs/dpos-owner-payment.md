@@ -75,11 +75,17 @@ The existing trust/evidence/maturity clocks and original paid service horizon st
 unchanged. Public/default admission remains separately gated.
 
 `scripts/dpos-s06.py` constructs only absent fresh roots
-`S06-FAST/v1/preflight-01` and `S06-FAST/v1/run-01` below the retained DPoS source
+`S06-FAST/v1/preflight-02` and `S06-FAST/v1/run-02` below the retained DPoS source
 checkout. Supported actions are `prepare`, `cold-preflight`, `run`, `resume` and
 `phase`. Retired initializer/correction selectors and S06v1/v2 state refuse;
 old runs, private history and uncertain payments remain retained without restart
 or rebinding. Immutable artifacts are selected before keys or provider obligations.
+
+The current producer refuses the retired `preflight-01` and `run-01` roots. The
+one-use remaining-stage continuation and its orphan tests were removed after the
+original ledger exhausted its immutable 4096-height horizon. Earlier commits,
+frozen artifacts and private evidence remain historical; the fresh 02 fixture
+uses new identities and state, without an alias, reset or rebinding of 01.
 
 The journey saves the original kit before staking and protects the complete
 liquid/claim/result graph and required public history. Earlier-kit restore uses
@@ -212,25 +218,12 @@ also check the spent payout row, origin, amount and remaining fee inventory.
 These checks replace two redundant diagnostic snapshot reopenings.
 
 
-The retained FAST original Close may explicitly select one new operational
-invocation through `continue_original_close_remaining_stage16`. It binds the
-original request/session/gate and exported candidate, actual informational
-observations, all-owned STOP, selected artifacts, boot and a prospective parent
-of at most7200 seconds. The old expired gate and incomplete resident record remain
-unchanged. The same original gate label retains its two-cut allowance and global
-T50 accounting; exclusive STARTED prevents another financial attempt.
-
-This path permits only first Submit, actual three-node inclusion, signed successor
-history and Confirm, with separate completion provenance. It never prepares or
-proves again or attaches the old resident session. Providers and owner reopen
-against the retained authenticated history before the actual Ready callback starts
-the three surviving native slots once. Native then runs continuously through the
-authorized tail; the same live Journey skips duplicate startup. The caller retains
-failure cleanup ownership. The new parent covers Close; it does not extend the
-signed provider horizon or the existing tail's controller parent.
-
-Check15 lost its reply and its retained query returned Status, not eligibility.
-Those bytes remain unresolved history. No separate Check eligibility is required:
-normal Submit owns the full checked-candidate, release and completion preflights,
-with the existing fresh post-Ready and write guards. This removes a duplicate
-diagnostic prerequisite without changing candidate or native validation.
+After healthy resident Stop/join and full confirmed Prepare/Prove/Submit lineage,
+S06 exports the committed candidate through the existing public Payment artifact
+read. It binds canonical bytes, complete transaction identity, genesis NAM context,
+DposClaim kind and the recorded Submit digest. Early original-query Status replies
+remain observations; later ready records and full Confirm establish completion.
+The original parent bounds the read. Missing or mismatched public DATA fails closed
+without financial retry or private fallback. Incomplete, standalone and held
+candidates retain their private export path. This removes one post-confirm wallet
+reopen; no measured wall-time saving is claimed.

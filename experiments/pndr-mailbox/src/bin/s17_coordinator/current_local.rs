@@ -2872,7 +2872,13 @@ mod tests {
                     ));
                 }
             }
-            for retired in ["preflight-04", "preflight-05", "run-03"] {
+            for retired in [
+                "preflight-01",
+                "run-01",
+                "preflight-04",
+                "preflight-05",
+                "run-03",
+            ] {
                 assert!(matches!(
                     Plan::parse(&encode(&root.parent().unwrap().join(retired), None)),
                     Err(Error::Invalid)

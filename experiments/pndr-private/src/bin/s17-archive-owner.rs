@@ -563,12 +563,12 @@ mod tests {
             }
         }
         for refused in [
-            "preflight-02",
+            "preflight-01",
             "preflight-03",
             "preflight-04",
             "preflight-05",
             "preflight-06",
-            "run-02",
+            "run-01",
             "run-03",
             "run-04",
         ] {
@@ -953,6 +953,21 @@ mod tests {
                 );
                 assert_eq!(refused.status.code(), Some(10));
                 assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+            }
+            if [DPOS_S06_ROOT, DPOS_S06_PREFLIGHT_ROOT].contains(&root.to_str().unwrap()) {
+                for retired_name in ["run-01", "preflight-01"] {
+                    let retired = root.parent().unwrap().join(retired_name).join(relative);
+                    let refused = invoke(
+                        &format!("{name}-retired-{retired_name}.request"),
+                        &encode(
+                            TAG,
+                            1,
+                            &[&retired.join("original"), &retired.join("software-backend")],
+                        ),
+                    );
+                    assert_eq!(refused.status.code(), Some(10));
+                    assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+                }
             }
             assert_eq!(
                 fs::read(&host_backend).unwrap(),
