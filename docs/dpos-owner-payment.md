@@ -195,3 +195,18 @@ discovery has stopped and joined its actor. This removes a duplicate full reopen
 for the same authenticated target. Monetary checks and staking's before/after
 current protected-selection/provider checks still run; this read context is not
 reused for later financial operations. Non-S06 snapshot behavior is unchanged.
+
+
+A retained primary S06 `resume` may explicitly select `--provider-daemon-build`
+with a new frozen controller build. The existing server-only selector binds the
+original runtime, native manifest and provider-plan hashes; enrolled provider,
+discovery and archive client pins remain fixed. The selected server and its store
+children use the same retained provider identities, stores and funded horizon.
+Existing operation deadlines, counters and uncertainty locks still apply.
+
+After an authenticated zero-payout Close, the controller reuses the maturing
+snapshot's liquid balance minus that exact Close fee. The actual fee-transfer
+intake still checks the retained balance. The redeemed note is demonstrated by
+its exact native onward spend and the required recipient/change intakes, which
+also check the spent payout row, origin, amount and remaining fee inventory.
+These checks replace two redundant diagnostic snapshot reopenings.

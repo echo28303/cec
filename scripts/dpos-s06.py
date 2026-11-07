@@ -155,7 +155,7 @@ def prepare(args):
 
 
 class Journey(base.Journey):
-    def __init__(self, controller_build=None, owner_build=None):
+    def __init__(self, controller_build=None, owner_build=None, provider_daemon_build=None):
         root = base.ROOT
         runtime = read(root/'runtime.json')
         need(runtime.get('schema') == 'cec-dpos-s06-runtime-v1','S06_RUNTIME')
@@ -166,6 +166,8 @@ class Journey(base.Journey):
         shared_sha = sha(C/'scripts/nam-payments.py')
         need(build['provenance']['shared_controller_sha256'] == shared_sha,'S06_SHARED_EXECUTING_SOURCE')
         need(owner_build is None or root == ROOTS[1], 'S06_PRIMARY_OWNER_ADAPTER')
+        need(provider_daemon_build is None or (root == ROOTS[1] and controller_build is not None),
+             'S06_EXPLICIT_PRIMARY_DAEMON_ADAPTER')
         self.controller_correction = None
         self.controller_selection = None
         self.owner_build = owner_build
@@ -194,13 +196,17 @@ class Journey(base.Journey):
         for name in ('driver','artifact_helper'):
             expected = C/('scripts/cec-lab' if name == 'driver' else 'scripts/cec_artifacts.py')
             need(sha(expected) == build['roles'][name]['sha256'],'S06_FROZEN_LIFECYCLE')
-        super().__init__(owner_build=owner_build)
+        super().__init__(owner_build=owner_build,provider_daemon_build=provider_daemon_build)
         need({key:value for key,value in self.roles.items() if key != 'wallet_test'}
              == {key:value for key,value in original_roles.items() if key != 'wallet_test'}
              and (owner_build is not None or self.roles == original_roles), 'S06_EFFECTIVE_SERVICE_ROLE_PINS')
         if self.controller_correction is not None:
             if owner_build is not None:
                 self.controller_correction['owner_selection_sha256'] = sha(root/f'owner-selection-{owner_build}.json')
+            if provider_daemon_build is not None:
+                self.controller_correction['provider_daemon_build_id'] = provider_daemon_build
+                self.controller_correction['provider_daemon_selection_sha256'] = sha(
+                    root/f'provider-daemon-selection-{provider_daemon_build}.json')
             self.controller_selection = root/f'controller-selection-{controller_build}.json'
             exact(self.controller_selection,base.encoded(self.controller_correction))
         self.plan = policy(root/'reviewed-plan.json')
@@ -1271,8 +1277,20 @@ class Journey(base.Journey):
                 return int(datetime.fromisoformat(header['time'].replace('Z','+00:00')).timestamp()) >= maturity
             self.until(mature,bool,'S06_ACTUAL_FINALIZED_MATURITY',seconds=self.plan['controller_seconds'])
             closed_exit = self.settle('restored-close-exit',1,dict(op='close',fee=fee,claim=exit_claim['claim']))
-            self.snapshot('redemption-fee-before')
-            available = int(read(root/'s06-redemption-fee-before-owner-1-snapshot.json')['balances']['00'*32])
+            # The completed zero-payout Close only consumed its exact fee.
+            # Reuse the authenticated maturing balance; the transfer's paired
+            # snapshot below still verifies actual funds and retained fees.
+            close_request = read(root/'requests/restored-close-exit-prepare.json')
+            close_plan = read(root/'results/restored-close-exit-prepare.json')['response']['staking']['plan']
+            close_candidate = read(root/'results/restored-close-exit-prove-candidate.json')
+            liquid_before_close = read(root/'s06-maturing-owner-1-snapshot.json')
+            need(close_request == dict(schema='cec-dpos-s06-command-v1',label='restored-close-exit-prepare',owner=1,
+                                       operation=dict(op='close',fee=fee,claim=exit_claim['claim']))
+                 and closed_exit['plan'] == close_plan and closed_exit['transaction'] == close_candidate['transaction']
+                 and closed_exit['action'] == 7 and closed_exit['payout_atoms'] == 0
+                 and closed_exit['height'] >= cut['height'] == liquid_before_close['height'],
+                 'S06_EXACT_ZERO_PAYOUT_CLOSE_FOR_FEE_REUSE')
+            available = int(liquid_before_close['balances']['00'*32])-fee
             retained_fees = 4*fee-1
             after_redeem_fees = retained_fees-fee
             need(available > fee+retained_fees,'S06_EXACT_REDEMPTION_FEE_HEADROOM')
@@ -1287,19 +1305,22 @@ class Journey(base.Journey):
             redemption = self.settle('restored-redeem',1,dict(op='redeem',fee=fee,claim=mature_claim['claim']))
             need(redemption['payout_atoms'] > fee+1 and redemption['payout_atoms']-1 > after_redeem_fees
                  and redemption['payout_nullifier'],'S06_USABLE_REDEEMED_NOTE')
-            self.snapshot('redemption')
-            liquid = read(root/'s06-redemption-owner-1-snapshot.json')
-            spendable = [row for row in liquid['notes'] if row['eligible'] and row['asset'] == '00'*32]
-            payout = [row for row in spendable if row['nullifier'] == redemption['payout_nullifier']]
-            need(len(payout) == 1 and int(payout[0]['amount']) == redemption['payout_atoms']
-                 and sum(int(row['amount']) for row in spendable if row['nullifier'] != redemption['payout_nullifier']) == after_redeem_fees,
-                 'S06_EXACT_AUTHENTICATED_PAYOUT_AND_RETAINED_FEES')
+            # A genuine exact-input spend establishes payout spendability.
+            # The native adapter asserts the selected input after execution;
+            # the paired recipient/change snapshots retain the result checks.
             onward = self.transfer('exact-redeemed-note-onward',1,2,redemption['payout_atoms']-fee-1,redemption['payout_nullifier'])
             received = read(root/'s06-exact-redeemed-note-onward-received-owner-2-snapshot.json')
             need(any(row['origin'] == onward and row['eligible'] and row['asset'] == '00'*32
                      and int(row['amount']) == redemption['payout_atoms']-fee-1 for row in received['notes']),'S06_EXACT_PAYOUT_RECIPIENT_SPENDABLE')
             change = read(root/'s06-exact-redeemed-note-onward-received-owner-1-snapshot.json')
             need(any(row['origin'] == onward and row['eligible'] and row['asset'] == '00'*32 and int(row['amount']) == 1 for row in change['notes']),'S06_EXACT_OWNER_CHANGE_SPENDABLE')
+            spent_payout = [row for row in change['notes'] if row['nullifier'] == redemption['payout_nullifier']]
+            need(len(spent_payout) == 1 and spent_payout[0]['origin'] == redemption['transaction']
+                 and spent_payout[0]['asset'] == '00'*32 and spent_payout[0]['spent'] is True
+                 and int(spent_payout[0]['amount']) == redemption['payout_atoms'],
+                 'S06_EXACT_REDEEMED_NOTE_SPENT')
+            need(int(change['balances']['00'*32]) == after_redeem_fees+1,
+                 'S06_EXACT_RETAINED_FEES_AFTER_PAYOUT_SPEND')
             self.settle('restored-realize-move',1,lambda:self.claim_operation(1,[11],source_pool,'realize_move'))
             moved_ids = read(root/'results/restored-realize-move-prepare.json')['response']['staking']['outputs']
             destination_claim = next(c for c in self.status(1)['claims'] if c['claim'] in moved_ids and c['class'] == 3 and c['pool'] == target_pool)
@@ -1349,6 +1370,7 @@ def main():
     parser.add_argument('--height',type=int,default=1)
     parser.add_argument('--owner-build')
     parser.add_argument('--controller-build')
+    parser.add_argument('--provider-daemon-build',help='explicit server-only supplemental artifact; original enrolled worker pins stay unchanged')
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root
@@ -1358,11 +1380,14 @@ def main():
          'S06_CONTROLLER_ACTION')
     need(args.owner_build is None or (args.root == ROOTS[1] and args.action in ('run','resume','phase')),
          'S06_PRIMARY_OWNER_ACTION')
+    need(args.provider_daemon_build is None or (args.root == ROOTS[1] and args.action == 'resume'),
+         'S06_PROVIDER_DAEMON_REQUIRES_EXPLICIT_RESUME')
     if args.action == 'prepare':
         need(args.roles and args.plan and args.engine_guard_candidate,'S06_PREPARE_INPUTS')
         prepare(args)
     else:
-        journey = Journey(controller_build=args.controller_build,owner_build=args.owner_build)
+        journey = Journey(controller_build=args.controller_build,owner_build=args.owner_build,
+                          provider_daemon_build=args.provider_daemon_build)
         if args.action == 'phase':
             need(args.phase is not None,'S06_EXACT_PHASE')
             phase(journey.capture,journey.roles,args.phase,args.height)

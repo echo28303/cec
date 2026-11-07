@@ -1789,15 +1789,15 @@ class S06FastControllerTests(unittest.TestCase):
 
     def test_controller_correction_admission_is_same_fixture_and_action_bounded(self):
         roots = (Path('/isolated/preflight-01'),Path('/isolated/run-01'))
-        ns = self.load(roots[0],'main'); events = []
+        ns = self.load(roots[0],'main'); events = []; constructed = []
         ns['ROOTS'] = roots
-        ns['Journey'] = lambda **kw:types.SimpleNamespace(execute_s06=lambda **flags:events.append(flags),
-            original_controller_sha256='original',plan=dict(clock={}),runtime=dict(roles={}))
+        ns['Journey'] = lambda **kw:(constructed.append(kw) or types.SimpleNamespace(execute_s06=lambda **flags:events.append(flags),
+            original_controller_sha256='original',plan=dict(clock={}),runtime=dict(roles={})))
         class Parser:
             def add_argument(self,*a,**kw):pass
             def parse_args(self):return selected
         ns['argparse'] = types.SimpleNamespace(ArgumentParser=lambda **kw:Parser())
-        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None)
+        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None,provider_daemon_build=None)
         ns['main'](); self.assertEqual(events,[dict(cold=True)])
         for root,action,error in [(roots[0],'run','S06_CONTROLLER_ACTION'),
                                   (Path('/retired/run-04'),'cold-preflight','S06_EXACT_ROOT')]:
@@ -1810,6 +1810,14 @@ class S06FastControllerTests(unittest.TestCase):
         ns['main'](); self.assertEqual(events,[dict(cold=True),dict(cold=False)])
         frozen['controller_sha256']='unbound-replacement'
         with self.assertRaisesRegex(RuntimeError,'^S06_COLD_PREFLIGHT_FIRST$'):ns['main']()
+        frozen['controller_sha256']='original'
+        selected.provider_daemon_build='daemon'
+        for root,action in [(roots[0],'cold-preflight'),(roots[1],'run'),(roots[1],'phase')]:
+            selected.root=root; selected.action=action
+            with self.assertRaisesRegex(RuntimeError,'^S06_PROVIDER_DAEMON_REQUIRES_EXPLICIT_RESUME$'):ns['main']()
+        selected.root=roots[1]; selected.action='resume'
+        ns['main']()
+        self.assertEqual(constructed[-1]['provider_daemon_build'],'daemon')
 
     def test_submit_and_transfer_hooks_follow_proof_and_share_logical_gate(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2076,6 +2084,78 @@ class S06ControllerReuseTests(unittest.TestCase):
             cut['height'] = 19
             with self.assertRaisesRegex(RuntimeError,'^S06_FEE_SELECTION_AFTER_CLOSE$'):exec(code,ns)
 
+
+
+    def test_close_fee_delta_reuses_authenticated_maturing_cash(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns=self.load(root,'lineage_claim')
+            claim,plan,tx='33'*32,'44'*32,'55'*32
+            request=dict(schema='cec-dpos-s06-command-v1',label='restored-close-exit-prepare',owner=1,
+                         operation=dict(op='close',fee=1,claim=claim))
+            (root/'results/restored-close-exit-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(plan=plan)))))
+            (root/'results/restored-close-exit-prove-candidate.json').write_text(json.dumps(dict(transaction=tx)))
+            req_path=root/'requests/restored-close-exit-prepare.json'
+            money_path=root/'s06-maturing-owner-1-snapshot.json'
+            closed=dict(plan=plan,transaction=tx,height=21,action=7,payout_atoms=0)
+            def forbidden(*args,**kwargs):self.fail('fee calculation reopened a wallet or sent a payment')
+            runner=types.SimpleNamespace(settle=lambda *a:dict(closed),snapshot=forbidden,transfer=forbidden)
+            ns.update(self=runner,root=root,fee=1,exit_claim=dict(claim=claim),cut=dict(height=20))
+            code=self.tail_block('closed_exit','retained_fees')
+            def reset():
+                req_path.write_text(json.dumps(request))
+                money_path.write_text(json.dumps(dict(height=20,balances={'00'*32:'10'})))
+            reset();exec(code,ns);self.assertEqual(ns['available'],9)
+            for field,value in [('plan','66'*32),('transaction','66'*32),('height',19),('action',9),('payout_atoms',1)]:
+                with self.subTest(field=field):
+                    before=closed[field];closed[field]=value
+                    with self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ZERO_PAYOUT_CLOSE_FOR_FEE_REUSE$'):exec(code,ns)
+                    closed[field]=before
+            for change in ('fee','owner','claim','height'):
+                with self.subTest(change=change):
+                    reset()
+                    if change=='height':money_path.write_text(json.dumps(dict(height=19,balances={'00'*32:'10'})))
+                    else:
+                        bad=json.loads(req_path.read_text())
+                        if change=='fee':bad['operation']['fee']=2
+                        elif change=='claim':bad['operation']['claim']='77'*32
+                        else:bad['owner']=2
+                        req_path.write_text(json.dumps(bad))
+                    with self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ZERO_PAYOUT_CLOSE_FOR_FEE_REUSE$'):exec(code,ns)
+            self.assertFalse((root/'s06-redemption-fee-before-owner-1-snapshot.json').exists())
+
+    def test_exact_payout_spend_uses_existing_intakes_and_preserves_fee_inventory(self):
+        for case in ('valid','recipient','change','payout-origin','payout-amount','payout-spent','payout-nullifier','fees'):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);(root/'results').mkdir();(root/'requests').mkdir()
+                ns=self.load(root,'lineage_claim');tx,payout_tx,nf='11'*32,'22'*32,'33'*32
+                recipient=dict(notes=[dict(origin=tx,eligible=True,asset='00'*32,amount='3')])
+                owner=dict(balances={'00'*32:'3'},notes=[
+                    dict(origin=tx,nullifier='44'*32,eligible=True,spent=False,asset='00'*32,amount='1'),
+                    dict(origin=payout_tx,nullifier=nf,eligible=False,spent=True,asset='00'*32,amount='5')])
+                if case=='recipient':recipient['notes'][0]['amount']='2'
+                if case=='change':owner['notes'][0]['amount']='2'
+                if case=='payout-origin':owner['notes'][1]['origin']='55'*32
+                if case=='payout-amount':owner['notes'][1]['amount']='4'
+                if case=='payout-spent':owner['notes'][1]['spent']=False
+                if case=='payout-nullifier':owner['notes'][1]['nullifier']='66'*32
+                if case=='fees':owner['balances']['00'*32]='4'
+                (root/'s06-exact-redeemed-note-onward-received-owner-2-snapshot.json').write_text(json.dumps(recipient))
+                (root/'s06-exact-redeemed-note-onward-received-owner-1-snapshot.json').write_text(json.dumps(owner))
+                events=[]
+                def transfer(*args):events.append(('transfer',args));return tx
+                def settle(*args):events.append(('settle',args[0]))
+                runner=types.SimpleNamespace(transfer=transfer,settle=settle)
+                ns.update(self=runner,root=root,fee=1,after_redeem_fees=2,source_pool='77'*32,
+                          redemption=dict(transaction=payout_tx,payout_nullifier=nf,payout_atoms=5))
+                code=self.tail_block('onward','moved_ids')
+                if case=='valid':
+                    exec(code,ns);self.assertEqual(events[-1],('settle','restored-realize-move'))
+                else:
+                    with self.assertRaises(RuntimeError):exec(code,ns)
+                    self.assertFalse(any(event[0]=='settle' for event in events))
+                self.assertEqual(events[0],('transfer',('exact-redeemed-note-onward',1,2,3,nf)))
+                self.assertFalse((root/'s06-redemption-owner-1-snapshot.json').exists())
 
 
 class S06ResidentControllerTests(unittest.TestCase):
