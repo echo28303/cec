@@ -546,3 +546,196 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cec_disclosure::{control::Mode, observe_later_spent, verify_control, verify_receipt};
+
+    #[test]
+    #[ignore = "explicit frozen S05 public inputs and private observer cache COPY only"]
+    fn genuine_original_controls_refuse_rebinding_and_substitution() {
+        let config_path = PathBuf::from(
+            std::env::var_os("CEC_W03_S05_CONTROL_TEST_CONFIG")
+                .expect("independently prepared private test config"),
+        );
+        let raw = read_private(&config_path, 128 * 1024).expect("private test config");
+        let c: Config = serde_json::from_slice(&raw).expect("strict observer config");
+        // A fresh copied directory beside this test's config is mandatory. The
+        // native observer's real cache must never be opened or locked here.
+        assert_eq!(
+            c.cache_path,
+            config_path
+                .parent()
+                .unwrap()
+                .join("control-test-cache-copy")
+        );
+        assert!(!c.controls.is_empty() && c.controls.len() <= 128);
+        assert!(c.controls.iter().all(|p| (2..c.anchor).contains(&p.anchor)));
+        assert!(c.replacement.is_none());
+        let deadline = deadline(&c).expect("bounded test deadline");
+        let expected = ImportExpectations {
+            owner: id(&c.owner).unwrap(),
+            context: NativeContext {
+                network: id(&c.context.network).unwrap(),
+                configuration: id(&c.context.configuration).unwrap(),
+                profile: id(&c.context.profile).unwrap(),
+                genesis: id(&c.context.genesis).unwrap(),
+            },
+            content_digest: id(&c.package_digest).unwrap(),
+        };
+        let secret = read_private(&c.cache_key_path, 32).expect("independent cache key");
+        let key = CacheKey::new(Zeroizing::new(secret.as_slice().try_into().unwrap()));
+        let identity_bytes = grant::read_audit_key(&c.recipient_identity_path).unwrap();
+        let recipient: account_view::Identity = std::str::from_utf8(&identity_bytes)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap()
+            .parse()
+            .unwrap();
+        let helpers = PinnedHelpers::pin(
+            &c.helpers.crypto.path,
+            id(&c.helpers.crypto.sha256).unwrap(),
+            &c.helpers.scopes.path,
+            id(&c.helpers.scopes.sha256).unwrap(),
+        )
+        .unwrap()
+        .with_deadline(deadline);
+        let reader = PinnedReader::pin(
+            &c.helpers.reader.path,
+            id(&c.helpers.reader.sha256).unwrap(),
+        )
+        .unwrap();
+        let genesis = initialize(&c, deadline).expect("independent public initialization");
+        let cache = ObservationCache::reopen(
+            &c.cache_path,
+            key,
+            account_observer::cache_identity(&expected, &genesis),
+        )
+        .expect("authenticated copied cache");
+        let mut heights = account_observer::required_histories(cache.snapshot().unwrap()).unwrap();
+        heights.insert(c.anchor);
+        heights.extend(c.controls.iter().map(|p| p.anchor));
+        let histories = replay(&c, &genesis, heights, deadline).expect("genuine signed prefixes");
+        let observer = Observer::reopen(
+            cache, &recipient, &expected, &helpers, &reader, &histories, &genesis, deadline,
+        )
+        .expect("reconstruct original evidence from copied cache");
+        let notes = observer.notes().unwrap().collect::<Vec<_>>();
+        let later = histories.get(&c.anchor).unwrap();
+        for supplied in &c.controls {
+            let transaction = id(&supplied.transaction).unwrap();
+            let selected = notes
+                .iter()
+                .find(|note| {
+                    let record = note.receipt().disclosure();
+                    record.transaction == transaction
+                        && record.output_index == supplied.output_index
+                })
+                .expect("control selects an existing canonical observed record");
+            let record = selected.receipt().disclosure();
+            let bytes = record.encode().unwrap();
+            let attachment = read_private(&supplied.attachment_path, MAX_ATTACHMENT_BYTES).unwrap();
+            let challenge = id(&supplied.challenge).unwrap();
+            let original_history = histories.get(&supplied.anchor).unwrap();
+            let original = verify_control(
+                &bytes,
+                &attachment,
+                Mode::Nullifier,
+                challenge,
+                original_history,
+                &genesis,
+            )
+            .expect("genuine attachment verifies at its exact original cut");
+            let original_binding = *original.control().binding();
+            let original_status = original.spent_status();
+            let cached = selected
+                .original_control()
+                .expect("retained original control");
+            assert!(cached.control().binding() == &original_binding);
+            assert_eq!(cached.spent_status(), original_status);
+            assert!(
+                verify_control(
+                    &bytes,
+                    &attachment,
+                    Mode::Nullifier,
+                    challenge,
+                    later,
+                    &genesis,
+                )
+                .is_err(),
+                "original attachment must refuse a changed direct-verification cut"
+            );
+            let mut wrong_challenge = challenge;
+            wrong_challenge[0] ^= 1;
+            assert!(
+                verify_control(
+                    &bytes,
+                    &attachment,
+                    Mode::Nullifier,
+                    wrong_challenge,
+                    original_history,
+                    &genesis,
+                )
+                .is_err(),
+                "wrong independently supplied challenge must refuse"
+            );
+            assert!(
+                verify_control(
+                    &bytes,
+                    &attachment,
+                    Mode::ControlOnly,
+                    challenge,
+                    original_history,
+                    &genesis,
+                )
+                .is_err(),
+                "wrong independently supplied mode must refuse"
+            );
+            let other = notes
+                .iter()
+                .find_map(|note| {
+                    let candidate = note.receipt().disclosure();
+                    if candidate == record {
+                        return None;
+                    }
+                    let encoded = candidate.encode().unwrap();
+                    verify_receipt(&encoded, original_history, &genesis)
+                        .ok()
+                        .map(|_| encoded)
+                })
+                .expect("another canonical receipt valid at the original cut");
+            assert!(
+                verify_control(
+                    &other,
+                    &attachment,
+                    Mode::Nullifier,
+                    challenge,
+                    original_history,
+                    &genesis,
+                )
+                .is_err(),
+                "attachment substitution onto another genuine record must refuse"
+            );
+            let observation = observe_later_spent(&original, later, &genesis, record)
+                .expect("separate later composition preserves original proof authority");
+            assert!(observation.original_binding() == &original_binding);
+            assert_eq!(observation.receipt().anchor_height(), c.anchor);
+            assert!(original.control().binding() == &original_binding);
+            assert_eq!(original.spent_status(), original_status);
+            verify_control(
+                &bytes,
+                &attachment,
+                Mode::Nullifier,
+                challenge,
+                original_history,
+                &genesis,
+            )
+            .expect("historical proof remains valid after all refusals and later observation");
+        }
+        check_deadline(deadline).unwrap();
+        println!(
+            "PASS: genuine original-cut controls, four refusal classes, later composition and historical preservation"
+        );
+    }
+}

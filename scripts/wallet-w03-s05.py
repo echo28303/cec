@@ -34,11 +34,12 @@ def preflight(root):
                 receive_max_objects=8,receive_max_object_bytes=65536,receive_max_bytes=524288)
 
 
-def original_deadline(parent=PARENT, now=None, boot=None):
+def original_deadline(parent=PARENT, now=None, boot=None, create=False):
     now = time.monotonic_ns() if now is None else now
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip() if boot is None else boot
     path = parent/'live-deadline.json'
     if not os.path.lexists(path):
+        need(create,'S05_RETAINED_ORIGINAL_DEADLINE_REQUIRED')
         exact(path,base.encoded(dict(schema='cec-wallet-w03-s05-original-deadline-v1',boot_id=boot,
             started_monotonic_ns=now,deadline_monotonic_ns=now+7200*10**9)))
     value = read(path)
@@ -121,7 +122,7 @@ def prepare(args):
     args.w03_endpoints = [f'127.0.0.1:{p}' for p in lab.choose_ports(21)]
     shared.free_endpoints(args.w03_endpoints)
     base.private_dir(PARENT)
-    args.w03_deadline_ns = original_deadline()
+    args.w03_deadline_ns = original_deadline(create=args.root == ROOTS[0])
     args.wallet_w03 = args.wallet_w03_s05 = True
     s06.prepare(args)
     save(args.root/'w03-s05-preflight.json',check)
@@ -156,159 +157,14 @@ def offline(root):
     return fingerprint(root)
 
 
-def retained_package_resume(args):
-    """One explicit diagnosed prepayment continuation; immutable native inputs stay selected."""
-    root = args.root
-    need(root == ROOTS[1] and args.correction is not None,'S05_EXACT_PACKAGE_RESUME')
-    correction = read(args.correction)
-    ready_package = args.action == 'resume-ready-package'
-    verified_package = args.action in ('resume-verified-package','resume-ready-package')
-    keys = {'schema','root','diagnosis','original_deadline_monotonic_ns',
-            'bindings','source_changes','cleanup_path'}
-    if verified_package: keys.add('cache_bindings')
-    need(set(correction) == keys
-         and correction['schema'] == ('cec-wallet-w03-s05-ready-package-resume-v1' if ready_package else
-             'cec-wallet-w03-s05-verified-package-resume-v1' if verified_package
-             else 'cec-wallet-w03-s05-package-resume-v1')
-         and correction['root'] == str(root) and isinstance(correction['diagnosis'],str)
-         and correction['diagnosis'],'S05_PACKAGE_RESUME_CORRECTION')
-    need((root.parent/'live-deadline.json').is_file(),'S05_RETAINED_ORIGINAL_DEADLINE_REQUIRED')
-    end = original_deadline()
-    need(correction['original_deadline_monotonic_ns'] == end,'S05_RESUME_ORIGINAL_PARENT')
-    original = read(root/'artifact-bindings.json')['provenance']
-    allowed = {'scripts/wallet-w03-s05.py','scripts/wallet-w03-s05-observer.py'}
-    changes = correction['source_changes']
-    need(set(changes) == allowed,'S05_ONLY_REVIEWED_PYTHON_CORRECTIONS')
-    for name,row in original['current_source_files'].items():
-        current = sha(C/name)
-        if name in allowed:
-            need(set(changes[name]) == {'before_sha256','after_sha256'}
-                 and changes[name]['before_sha256'] == row['sha256']
-                 and changes[name]['after_sha256'] == current,'S05_EXACT_REVIEWED_SOURCE_CORRECTION')
-        else: need(current == row['sha256'],'S05_NO_OTHER_SOURCE_CORRECTION')
-    prior_preflight = preflight(root)
-    prior_preflight['controller_sha256'] = changes['scripts/wallet-w03-s05.py']['before_sha256']
-    need(read(root/'w03-s05-preflight.json') == prior_preflight,'S05_ORIGINAL_PREFLIGHT_RETAINED')
-    cleanup = correction['cleanup_path']
-    need(isinstance(cleanup,str) and '/' not in cleanup and cleanup.startswith('w03-s05-stop-')
-         and cleanup.endswith('.json'),'S05_EXACT_PRIOR_CLEANUP_PATH')
-    fixed = {'runtime.json','native/manifest.json','artifact-bindings.json','observer-hooks.json',
-        'isolation-preflight.json','w03-s05-preflight.json','setup-result.json','contacts-result.json',
-        'results/w03-s05-export.json','results/observer-package-binding.json',
-        'observer-input/account.cecav','observer-input/approved.json','requests/account-view-export.json',
-        's06-s05-initial-owner-0-snapshot.json','s06-s05-initial-owner-1-snapshot.json',
-        'results/snapshot-s05-initial-0.json','results/snapshot-s05-initial-1.json',
-        'captures/observer-package-ready/process.json','captures/observer-package-ready/wait.json',
-        'captures/observer-package-ready/stdout','captures/observer-package-ready/stderr',cleanup}
-    failed_capture = ('observer-package-ready-03' if ready_package else
-                      'observer-package-ready-02' if verified_package else 'observer-package-ready')
-    if verified_package:
-        fixed -= {f'captures/observer-package-ready/{name}' for name in ('process.json','wait.json','stdout','stderr')}
-        fixed |= {f'captures/{failed_capture}/{name}' for name in ('process.json','wait.json','stdout','stderr')}
-        fixed |= {'results/package-resume-started.json'}
-        fixed |= {f'results/observer-package-ready-{command}{suffix}.json'
-                  for command in ('create','poll') for suffix in ('','-manifest','-process')}
-    if ready_package:
-        fixed |= {'results/verified-package-resume-started.json','results/observer-package-ready.json'}
-        fixed |= {f'results/observer-package-ready-retained-{command}{suffix}.json'
-                  for command in ('reopen','poll') for suffix in ('','-manifest','-process')}
-    need(set(correction['bindings']) == fixed and all(sha(root/name) == digest
-         for name,digest in correction['bindings'].items()),'S05_ORIGINAL_PACKAGE_BOUNDARY_BYTES')
-    failed = read(root/'captures'/failed_capture/'wait.json')
-    need(failed.get('actual_exit') == (0 if ready_package else 1) and failed.get('timed_out') is False
-         and not read(root/cleanup)['success'],'S05_RETAINED_PREFINANCIAL_PACKAGE_FAILURE')
-    for n in range(3):
-        need((root/'w'/('p','q','r')[n]/'saved-kit-checked').is_file(),'S05_RETAINED_KITS_REQUIRED')
-    need(not list((root/'requests').glob('*-approval.json'))
-         and not (root/'q-financial-offline.json').exists()
-         and not (root/'native-result.json').exists()
-         and (ready_package or not (root/'results/observer-package-ready.json').exists()),
-         'S05_NO_APPROVAL_FINANCIAL_OR_COMPLETED_OBSERVER_STATE')
-    for label in ('incoming1','incoming2','later-spend'):
-        need(not (root/'requests'/f'{label}.json').exists()
-             and not list((root/'results').glob(label+'*')),'S05_NO_ATTEMPTED_APPLICATION_PAYMENT')
-    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    children = [read(path) for path in (root/'captures').glob('*/process.json')]
-    if (root/'native/processes.json').exists(): children += read(root/'native/processes.json')['processes']
-    for child in children:
-        proc = Path(f"/proc/{child['pid']}/stat")
-        if child.get('boot_id') == boot and proc.exists():
-            need(proc.read_text().rsplit(')',1)[1].split()[19] != str(child['start_ticks']),
-                 'S05_PRIOR_OWNED_PROCESS_STILL_ACTIVE')
-    selected_hooks = validate_hooks(root/'observer-hooks.json')
-    recorded = read(root/'isolation-preflight.json')['boundary']
-    current = boundary_identity(selected_hooks,Path(recorded['manifest_path']))
-    expected = dict(recorded,adapter_sha256=changes['scripts/wallet-w03-s05-observer.py']['after_sha256'])
-    need(current == expected,'S05_ONLY_REVIEWED_OBSERVER_BOUNDARY_CORRECTION')
-    config = observer_adapter().validate_config(Path(recorded['config_path']))
-    cache = Path(config['viewer_directory'])/'cache'
-    if verified_package:
-        prior_resume = read(root/'results/package-resume-started.json')
-        need(prior_resume['schema'] == 'cec-wallet-w03-s05-package-resume-started-v1'
-             and prior_resume['root'] == str(root)
-             and prior_resume['original_deadline_monotonic_ns'] == end,'S05_EXACT_PREVIOUS_PACKAGE_RESUME')
-        need(set(correction['cache_bindings']) == {'observation.enc','observer.lock'}
-             and cache.is_dir() and not cache.is_symlink()
-             and all(sha(cache/name) == digest for name,digest in correction['cache_bindings'].items()),
-             'S05_RETAINED_VERIFIED_CACHE_BYTES')
-        for command in ('create','poll'):
-            process = read(root/'results'/f'observer-package-ready-{command}-process.json')
-            report = read(root/'results'/f'observer-package-ready-{command}.json')
-            need(process['returncode'] == 0 and report['schema'] == 'cec-account-observer-report-v1'
-                 and report['status'] == 'VERIFIED' and report['command'] == command
-                 and report['notes'] == [],'S05_RETAINED_SUCCESSFUL_PACKAGE_READER_DATA')
-        poll = read(root/'results/observer-package-ready-poll.json')
-        need(len(poll['poll_scopes']) == 4 and all(scope['outcome'] == 'Complete'
-             for scope in poll['poll_scopes']),'S05_RETAINED_COMPLETE_PACKAGE_POLL_DATA')
-        if ready_package:
-            previous = read(root/'results/verified-package-resume-started.json')
-            need(previous['schema'] == 'cec-wallet-w03-s05-verified-package-resume-started-v1'
-                 and previous['root'] == str(root) and previous['original_deadline_monotonic_ns'] == end,
-                 'S05_EXACT_PREVIOUS_VERIFIED_PACKAGE_RESUME')
-            complete = read(root/'results/observer-package-ready.json')
-            need(complete['status'] == 'PASS' and complete['stage'] == 'package-ready',
-                 'S05_COMPLETED_ACTUAL_PACKAGE_READY')
-            for command in ('reopen','poll'):
-                process = read(root/'results'/f'observer-package-ready-retained-{command}-process.json')
-                report = read(root/'results'/f'observer-package-ready-retained-{command}.json')
-                need(process['returncode'] == 0 and report['schema'] == 'cec-account-observer-report-v1'
-                     and report['status'] == 'VERIFIED' and report['command'] == command
-                     and report['notes'] == [],'S05_RETAINED_AUTHENTICATED_PACKAGE_REOPEN_DATA')
-            need(all(scope['outcome'] == 'Complete' for scope in report['poll_scopes'])
-                 and len(report['poll_scopes']) == 4 and complete['report'] == report,
-                 'S05_RETAINED_ACTUAL_PACKAGE_READY_REPORT')
-        # These files select retained evidence only. The corrected hook must
-        # authenticate/reconstruct this encrypted cache before any payment.
-    else:
-        need(not os.path.lexists(cache),'S05_NO_UNCERTAIN_OBSERVER_CACHE')
-    package = read(root/'results/observer-package-binding.json')
-    need(package == dict(package_sha256=sha(root/'observer-input/account.cecav'),
-        approved_sha256=sha(root/'observer-input/approved.json'),hook_config_sha256=recorded['config_sha256']),
-        'S05_SAME_EXPORTED_PACKAGE_AND_OBSERVER_CONFIG')
-    selected = root/'results'/('ready-package-resume-started.json' if ready_package else
-        'verified-package-resume-started.json' if verified_package else 'package-resume-started.json')
-    need(not selected.exists(),'S05_PACKAGE_RESUME_ALREADY_ATTEMPTED_RECONCILE_ORIGINAL')
-    exact(selected,base.encoded(dict(schema=('cec-wallet-w03-s05-ready-package-resume-started-v1' if ready_package else
-        'cec-wallet-w03-s05-verified-package-resume-started-v1' if verified_package
-        else 'cec-wallet-w03-s05-package-resume-started-v1'),
-        correction_path=str(args.correction),correction_sha256=sha(args.correction),root=str(root),
-        original_deadline_monotonic_ns=end,started_monotonic_ns=time.monotonic_ns(),
-        prior_failed_capture='captures/'+failed_capture,source_changes=changes)))
-    return selected_hooks
-
-
 def run(args):
     root = args.root
-    resume = args.action in ('resume-package','resume-verified-package','resume-ready-package')
-    if resume:
-        selected_hooks = retained_package_resume(args)
-    else:
-        need(read(root/'w03-s05-preflight.json') == preflight(root),'S05_FROZEN_PREFLIGHT')
-        provenance = read(root/'artifact-bindings.json')['provenance']
-        need(all(sha(C/name) == row['sha256'] for name,row in provenance['current_source_files'].items()),'S05_FROZEN_SOURCE')
-        selected_hooks = validate_hooks(root/'observer-hooks.json')
-        recorded = read(root/'isolation-preflight.json')['boundary']
-        need(boundary_identity(selected_hooks,Path(recorded['manifest_path'])) == recorded,'S05_UNCHANGED_OBSERVER_BOUNDARY')
+    need(read(root/'w03-s05-preflight.json') == preflight(root),'S05_FROZEN_PREFLIGHT')
+    provenance = read(root/'artifact-bindings.json')['provenance']
+    need(all(sha(C/name) == row['sha256'] for name,row in provenance['current_source_files'].items()),'S05_FROZEN_SOURCE')
+    selected_hooks = validate_hooks(root/'observer-hooks.json')
+    recorded = read(root/'isolation-preflight.json')['boundary']
+    need(boundary_identity(selected_hooks,Path(recorded['manifest_path'])) == recorded,'S05_UNCHANGED_OBSERVER_BOUNDARY')
     hooks = selected_hooks['hooks']
     end = original_deadline()
     for n in range(3):
@@ -346,16 +202,14 @@ def run(args):
         journey.clock(resume=(root/'clock').exists()); journey.start_native()
         journey.until(journey.height,lambda h:h>=2,'S05_INITIAL_SIGNED_HISTORY',seconds=900)
         journey.history(2); journey.start_recovery_history(2)
-        if not resume and not (root/'create-result.json').exists(): journey.step('create',1)
-        journey.start_providers()
-        if not resume:
-            shared.resume_protection(journey,root)
-            if not (root/'contacts-result.json').exists(): journey.step('contacts',1)
-            journey.snapshot('s05-initial',height=max(1,journey.height()-1),owners=(0,1))
+        if not (root/'create-result.json').exists(): journey.step('create',1)
+        journey.start_providers(); shared.resume_protection(journey,root)
+        if not (root/'contacts-result.json').exists(): journey.step('contacts',1)
+        journey.snapshot('s05-initial',height=max(1,journey.height()-1),owners=(0,1))
         initial = [read(root/f's06-s05-initial-owner-{n}-snapshot.json')['balances'] for n in (0,1)]
         need([[int(row.get(asset,'0')) for asset in ('00'*32,'01'*32)] for row in initial] == [[1000,700],[30,0]],'S05_AUTHENTICATED_INITIAL_HOLDINGS')
-        if not resume: journey.step('w03-s05-export',1,CEC_W03_S05_EXPORT=str(args.export_input))
-        if args.action != 'resume-ready-package': hook('package-ready',max(1,journey.height()-1))
+        journey.step('w03-s05-export',1,CEC_W03_S05_EXPORT=str(args.export_input))
+        hook('package-ready',max(1,journey.height()-1))
         before = offline(root); save(root/'q-offline-before.json',before)
         incoming1,h1 = transfer('incoming1',0,1,5,True)
         hook('incoming1',journey.height()-1)
@@ -395,7 +249,7 @@ def run(args):
         need([[int(row.get(asset,'0')) for asset in ('00'*32,'01'*32)] for row in totals] == [[1021,688],[6,12]],'S05_THREE_PAYMENTS_FEE_ACCOUNTING')
         save(root/'native-result.json',dict(status='PASS',scope='three genuine payments and owner accounting; observer hooks reported separately',
             incoming1=incoming1,incoming2=incoming2,later_spend=outgoing,inclusion_heights=[h1,h2,hs],
-            final_cut=target,anchor=target+1,cec_fees=3,original_deadline_monotonic_ns=end))
+            final_cut=target-1,anchor=target,cec_fees=3,original_deadline_monotonic_ns=end))
         journey.lifecycle('w03-s05-native-stop','stop'); stopped = success = True
     finally:
         signal.setitimer(signal.ITIMER_REAL,0); signal.signal(signal.SIGALRM,previous)
@@ -410,7 +264,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('preflight','prepare','run','resume-package','resume-verified-package','resume-ready-package','phase'))
+    parser.add_argument('action',choices=('preflight','prepare','run','phase'))
     parser.add_argument('--root',required=True,type=Path)
     for name in ('roles','plan','engine-guard-candidate','fixture-input','correction','hook-manifest','isolation-preflight','export-input','controls-input'):
         parser.add_argument('--'+name,type=Path)

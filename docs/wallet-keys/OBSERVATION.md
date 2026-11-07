@@ -151,6 +151,20 @@ change are checked; final Q total6 does not prescribe change6. Q change remains
 UNKNOWN absent its own proof. Final account totals are P1021/688 and Q6/12 with
 three CEC fees, established separately through ordinary owner accounting.
 
+The private live deadline is created only by fresh r1 preparation. Retained run,
+phase and conditional r2 entry points refuse a missing, expired or changed clock.
+The diagnosed pre-payment continuations used for the completed S05 run remain
+in its source commits and private correction records; their one-use command modes
+are removed from the maintained driver. No new run or payment follows from those
+historical records. Catalog event counts and stored object counts are distinct;
+the initial receive inventory check counts authenticated objects.
+
+Driver final-cut labels use the owner accounting replay's actual F=R−1. The
+independent observer's receipt, original-proof and later-observation cuts remain
+separate. An ignored observer test can verify genuine original proofs and four
+refusal classes from a separately copied encrypted cache and public histories;
+it neither opens the live cache nor makes provider or financial requests.
+
 Provider binaries carry the focused d711a1b9/9c89aef corrections, retaining fresh
 locked audits, corruption checks, response bounds, authorization, accounting and
 WAL durability. Exact owned in-flight native/network Query can defer with
