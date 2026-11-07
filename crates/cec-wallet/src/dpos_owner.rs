@@ -347,6 +347,135 @@ impl ClaimPreparationTerms {
     }
 }
 
+/// Exact bounded key for an informational lookup of original claim preparation.
+/// The typed original includes every fee/source/units/destination selector.
+pub(crate) fn preparation_observation_key(original: &Command) -> Option<Vec<u8>> {
+    ClaimPreparationTerms::original(original).ok()?;
+    let encoded = serde_json::to_vec(original).ok()?;
+    (encoded.len() <= crate::runtime_ipc::MAX_FRAME).then_some(encoded)
+}
+
+/// Closed retained DATA only; the current owner performs all preparation lookup
+/// checks before producing it. This shape check carries no execution authority.
+pub(crate) fn current_preparation_observation(value: &Value, original: &[u8]) -> bool {
+    fn fields(value: &Value, names: &[&str]) -> bool {
+        value.as_object().is_some_and(|object| {
+            object.len() == names.len() && names.iter().all(|name| object.contains_key(*name))
+        })
+    }
+    fn hash(value: &Value) -> bool {
+        value.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+    fn hashes(value: &Value, minimum: usize, maximum: usize) -> bool {
+        value.as_array().is_some_and(|rows| {
+            (minimum..=maximum).contains(&rows.len())
+                && rows.iter().all(hash)
+                && rows
+                    .iter()
+                    .enumerate()
+                    .all(|(i, row)| !rows[..i].contains(row))
+        })
+    }
+    fn position(value: &Value) -> bool {
+        value.is_null()
+            || value.as_array().is_some_and(|at| {
+                at.len() == 2
+                    && at[0].as_u64().is_some_and(|height| height > 0)
+                    && at[1]
+                        .as_u64()
+                        .is_some_and(|index| u32::try_from(index).is_ok())
+            })
+    }
+    if original.len() > crate::runtime_ipc::MAX_FRAME {
+        return false;
+    }
+    let Ok(command) = serde_json::from_slice::<Command>(original) else {
+        return false;
+    };
+    let Ok(terms) = ClaimPreparationTerms::original(&command) else {
+        return false;
+    };
+    if preparation_observation_key(&command).as_deref() != Some(original) {
+        return false;
+    }
+    let Ok(expected_original) = serde_json::to_value(&command) else {
+        return false;
+    };
+    let output_maximum = match terms.action {
+        Action::RequestExit | Action::RequestMove | Action::RealizeMove | Action::RealizeEntry => 2,
+        _ => 1,
+    };
+    fields(
+        value,
+        &[
+            "schema",
+            "freshness",
+            "audited",
+            "retained",
+            "plan",
+            "action",
+            "original",
+            "inputs",
+            "input_claims",
+            "outputs",
+            "fee",
+            "payout_atoms",
+            "funding_inputs",
+            "owner",
+            "binding",
+            "profile",
+            "nam_context",
+            "policy",
+            "transaction",
+            "proof_started",
+            "confirmed",
+            "included",
+            "original_advice_available",
+        ],
+    ) && serde_json::to_vec(value).is_ok_and(|raw| raw.len() <= crate::runtime_ipc::MAX_RESPONSE)
+        && value["schema"] == "cec-dpos-retained-preparation-v1"
+        && value["freshness"] == "current"
+        && value["audited"] == true
+        && value["retained"] == true
+        && value["original"] == expected_original
+        && value["action"].as_u64() == Some(terms.action as u64)
+        && value["fee"].as_u64() == Some(terms.fee)
+        && value["input_claims"] == json!([hex::encode(terms.claim)])
+        && [
+            "plan",
+            "owner",
+            "binding",
+            "profile",
+            "nam_context",
+            "policy",
+        ]
+        .iter()
+        .all(|key| hash(&value[*key]))
+        && hashes(&value["inputs"], 1, 1)
+        && hashes(&value["outputs"], 1, output_maximum)
+        && hashes(
+            &value["funding_inputs"],
+            usize::from(terms.fee > 0),
+            cec_nam::note::INPUTS,
+        )
+        && value["payout_atoms"].as_u64().is_some()
+        && value["proof_started"].is_boolean()
+        && (value["transaction"].is_null() || hash(&value["transaction"]))
+        && ((value["transaction"].is_null()
+            && value["included"].is_null()
+            && value["confirmed"].is_null())
+            || value["proof_started"] == true)
+        && position(&value["included"])
+        && position(&value["confirmed"])
+        && (!value["transaction"].is_null() || value["included"].is_null())
+        && (value["confirmed"].is_null() || value["confirmed"] == value["included"])
+        && value["original_advice_available"] == false
+}
+
 fn retained_claim_preparation(
     plans: Vec<PlanData>,
     terms: &ClaimPreparationTerms,
@@ -1644,7 +1773,7 @@ impl DposOwnerContext<'_> {
             }
         }
         Ok(
-            json!({"schema":"cec-dpos-retained-preparation-v1","audited":true,"retained":true,
+            json!({"schema":"cec-dpos-retained-preparation-v1","freshness":"current","audited":true,"retained":true,
             "plan":hex::encode(plan.id),"action":statement.action as u8,"original":original,
             "inputs":statement.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
             "input_claims":[hex::encode(terms.claim)],
@@ -1654,7 +1783,7 @@ impl DposOwnerContext<'_> {
             "owner":hex::encode(self.wallet.nam_owner()?.bytes()),"binding":hex::encode(state.binding()),
             "profile":hex::encode(statement.profile),"nam_context":hex::encode(context.identity()),
             "policy":hex::encode(context.policy),"transaction":status.tx.map(hex::encode),
-            "confirmed":status.confirmed,"included":inclusion,"original_advice_available":false}),
+            "proof_started":status.proof_started,"confirmed":status.confirmed,"included":inclusion,"original_advice_available":false}),
         )
     }
     fn lookup_adopt(&mut self, fee: u64, entitlement: Id) -> Result<Value> {

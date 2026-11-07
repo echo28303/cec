@@ -115,6 +115,13 @@ pending; a different command, work selection or completion invalidates it. It
 does not repeat the original operation or grant current signing/spending
 authority. The fixed IPC reply windows and every fresh financial guard remain.
 
+A successful `lookup_preparation` may use that handoff only for the exact typed
+original command and an already retained plan. Its closed result binds the
+original action, fee and source, carries the stored `proof_started` state and no
+original fee advice, and is marked `current` or `cached`. Preparation execution,
+absence and refusal are never retained by this handoff; all lookup and later
+financial guards still run.
+
 If an original Confirm loses its reply, `lookup_confirmation` observes that exact
 plan without repeating Confirm. A completed observation rechecks the retained
 proof, authenticated inclusion, private witness, payout/change associations,
