@@ -426,11 +426,19 @@ fn request(
     intent: &mut IntentData,
     plan: SwapPlanData,
 ) -> pndr_send_store::SendRequestData {
+    let trade = store.swap_trade(&plan.trade).unwrap();
+    let handoff = store.swap_handoff(&trade.id).unwrap().unwrap();
+    request_with_contact(store, intent, plan, handoff.funder_contact)
+}
+fn request_with_contact(
+    store: &mut WalletStore,
+    intent: &mut IntentData,
+    plan: SwapPlanData,
+    root: Id,
+) -> pndr_send_store::SendRequestData {
     use crate::pndr_send_contact::CheckedReceivingPolicy;
     use cec_crypto::pndr_nd1::{Context, Purpose};
     let trade = store.swap_trade(&plan.trade).unwrap();
-    let handoff = store.swap_handoff(&trade.id).unwrap().unwrap();
-    let root = handoff.funder_contact;
     let policy = store.pndr_contact(&root).unwrap().unwrap().history[0].clone();
     let context = Context::new(
         trade.native.network,
@@ -580,6 +588,250 @@ fn install(store: &mut WalletStore, intent: &IntentData, r: &pndr_send_store::Se
     batch.metadata.intent_count = 1;
     store.commit(batch).unwrap();
 }
+
+/// Reservation DATA fixture, not an authenticated ledger or proof fixture.
+/// Openings, ownership/nullifiers, paths, original approval, signed policies and
+/// workflow are checked by the maintained reservation entrypoint. In particular,
+/// the CEC principal has surplus, but only a distinct CEC note may pay the fee.
+fn funding_reservation(
+    fee: u64,
+    fee_atoms: u64,
+) -> (
+    std::path::PathBuf,
+    WalletStore,
+    TradeData,
+    IntentData,
+    pndr_send_store::SendRequestData,
+    Vec<(Id, WitnessData)>,
+) {
+    let original = fixture(Role::NativeContributor);
+    let (path, mut store) = fresh(&original);
+    let approval = original.approval_data();
+    store.retain_swap_approval(&approval).unwrap();
+    let command = [91; 32];
+    let trade = store.funding_swap_trade(command, &approval).unwrap();
+    let (_, _, contact) = handoff_auth(&mut store, &trade, [92; 32]);
+    let principal = approval
+        .restore(&trade.native, trade.owner)
+        .unwrap()
+        .intent()
+        .principal;
+    let owner = field(trade.owner).unwrap();
+    let notes = [principal + 1000, fee_atoms, 1, 1]
+        .map(|amount| Opening::new(NATIVE, amount, owner).unwrap());
+    let commitments = notes
+        .iter()
+        .map(|note| note.commitment().unwrap())
+        .collect::<Vec<_>>();
+    let tree = NoteTree::new(&commitments).unwrap();
+    let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+    let mut inputs = Vec::new();
+    let mut batch = store.batch();
+    for (position, note) in notes.iter().enumerate() {
+        let nullifier = note.nullifier(secret.field()).unwrap().bytes();
+        let membership = tree.membership(position as u32).unwrap();
+        let row = NamNoteData {
+            origin: trade.native.nam.genesis,
+            output_index: position as u16,
+            nullifier,
+            commitment: commitments[position].bytes(),
+            opening: note.encode().unwrap().to_vec(),
+            internal: false,
+            position: position as u64,
+        };
+        assert!(store.nam_stage_note(&mut batch, &row).unwrap());
+        inputs.push((
+            nullifier,
+            WitnessData {
+                position: membership.position,
+                siblings: membership.siblings.iter().map(|f| f.bytes()).collect(),
+            },
+        ));
+    }
+    store.commit(batch).unwrap();
+    let principal_nf = inputs[0].0;
+    let mut selected = inputs[..2].to_vec();
+    selected.sort_by_key(|(nf, _)| *nf);
+    let mut intent = IntentData {
+        id: command,
+        snapshot: CursorData {
+            height: 1,
+            state_hash: [93; 32],
+        },
+        anchor: tree.root().bytes(),
+        inputs: selected.iter().map(|(nf, _)| *nf).collect(),
+        receiver: vec![0; 32],
+        sequence: 1,
+        witnesses: selected.into_iter().map(|(_, path)| path).collect(),
+        selection_hash: [94; 32],
+    };
+    let change = |amount| {
+        cec_api::encode(
+            &Opening::new(NATIVE, amount, owner)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        )
+    };
+    let mut plan = SwapPlanData {
+        schema: "cec-swap-owner-plan-v1".into(),
+        trade: trade.id,
+        branch: 1,
+        fee,
+        swap_profile: [43; 32],
+        statement: String::new(),
+        principal_input: Some(
+            intent
+                .inputs
+                .iter()
+                .position(|nf| *nf == principal_nf)
+                .unwrap() as u8,
+        ),
+        payout: None,
+        principal_change: Some(change(1000)),
+        fee_change: fee_atoms.checked_sub(fee).filter(|n| *n > 0).map(change),
+        escrow_membership: None,
+        preimage: None,
+    };
+    plan.statement = cec_api::encode(
+        &plan
+            .build_statement(&trade, &intent)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    );
+    let request = request_with_contact(&mut store, &mut intent, plan, contact);
+    confirm_request(&mut store, &request);
+    (path, store, trade, intent, request, inputs)
+}
+
+/// Hash every selected index row and metadata without displaying private DATA.
+/// This catches leaked credits/events, requests, dispatches, outboxes, ordinary
+/// locks and typed-N associations, rather than checking only the intent count.
+fn reservation_snapshot(store: &mut WalletStore) -> (u64, Id) {
+    let mut digest = Sha256::new();
+    digest.update(store.financial_metadata_bytes().unwrap().as_slice());
+    let mut cursor = None;
+    loop {
+        let page = store
+            .engine
+            .page(cursor.as_ref(), indexed_store::MAX_PAGE_ROWS)
+            .unwrap();
+        for (key, value) in page.rows {
+            digest.update((key.len() as u64).to_be_bytes());
+            digest.update(key);
+            digest.update((value.len() as u64).to_be_bytes());
+            digest.update(value.as_slice());
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    (store.generation(), digest.finalize().into())
+}
+
+#[derive(Clone, Copy)]
+enum ReservationRefusal {
+    FeeCap,
+    IndependentFee,
+    Duplicate,
+    Oversized,
+}
+
+fn assert_reservation_refusal(case: ReservationRefusal) {
+    let (fee, fee_atoms) = match case {
+        ReservationRefusal::FeeCap => (12, 17), // Original funding cap is 11.
+        ReservationRefusal::IndependentFee => (5, 4),
+        _ => (5, 17),
+    };
+    let (path, mut store, trade, mut intent, request, all_inputs) =
+        funding_reservation(fee, fee_atoms);
+    match case {
+        ReservationRefusal::Duplicate => {
+            intent.inputs.insert(0, intent.inputs[0]);
+            intent.witnesses.insert(0, intent.witnesses[0].clone());
+            assert!(intent.inputs.windows(2).all(|w| w[0] <= w[1]));
+        }
+        ReservationRefusal::Oversized => {
+            let mut selected = all_inputs.clone();
+            selected.sort_by_key(|(nf, _)| *nf);
+            intent.inputs = selected.iter().map(|(nf, _)| *nf).collect();
+            intent.witnesses = selected.into_iter().map(|(_, path)| path).collect();
+            assert!(intent.inputs.len() > cec_nam::note::INPUTS);
+        }
+        _ => (),
+    }
+    store.pndr_check_swap_workflow(&request).unwrap();
+    assert!(!store.pndr_workflow_proof_dispatched(&intent.id).unwrap());
+    let before = reservation_snapshot(&mut store);
+    let result = store.pndr_reserve_send(intent.clone(), &request, 32768);
+    match case {
+        ReservationRefusal::FeeCap | ReservationRefusal::IndependentFee => {
+            assert!(matches!(result, Err(WalletError::Request)))
+        }
+        _ => assert!(matches!(result, Err(WalletError::RecoveryGuarded))),
+    }
+    assert_eq!(reservation_snapshot(&mut store), before);
+    assert!(store.pndr_send_request(&intent.id).unwrap().is_none());
+    assert!(store.intent_state(&intent.id).unwrap().is_none());
+    assert!(store.pndr_outbox(&intent.id).unwrap().is_none());
+    assert!(!store.pndr_workflow_proof_dispatched(&intent.id).unwrap());
+    for (nf, _) in &all_inputs {
+        assert!(store.lock_data(nf).unwrap().is_none());
+    }
+    assert!(
+        store
+            .engine
+            .read(current_key(LOCK, &trade.consumption).unwrap().as_bytes())
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+
+    // Independent fresh control, with its own original approval/opening/history;
+    // no failed command or retained monetary history is reset for the control.
+    let (path, mut store, trade, intent, request, _) = funding_reservation(5, 17);
+    let reserved = store.pndr_reserve_send(intent, &request, 32768).unwrap();
+    store
+        .check_swap_reservation(&reserved, request.swap.as_ref().unwrap())
+        .unwrap();
+    for nf in &reserved.inputs {
+        assert_eq!(store.lock_data(nf).unwrap().unwrap().original, reserved.id);
+    }
+    assert!(store.pndr_send_request(&reserved.id).unwrap().is_some());
+    assert!(store.pndr_outbox(&reserved.id).unwrap().is_none());
+    assert!(!store.pndr_workflow_proof_dispatched(&reserved.id).unwrap());
+    assert!(
+        store
+            .engine
+            .read(current_key(LOCK, &trade.consumption).unwrap().as_bytes())
+            .unwrap()
+            .is_none()
+    );
+    store.audit_swap_owner().unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn swap_reservation_fee_cap_refuses_before_dispatch() {
+    assert_reservation_refusal(ReservationRefusal::FeeCap);
+}
+#[test]
+fn swap_reservation_independent_cec_deficit_refuses_before_dispatch() {
+    assert_reservation_refusal(ReservationRefusal::IndependentFee);
+}
+#[test]
+fn swap_reservation_duplicate_input_refuses_before_dispatch() {
+    assert_reservation_refusal(ReservationRefusal::Duplicate);
+}
+#[test]
+fn swap_reservation_oversized_inputs_refuse_before_dispatch() {
+    assert_reservation_refusal(ReservationRefusal::Oversized);
+}
+
 #[test]
 fn retained_approval_exact_reopen_rejects_foreign_and_missing_dependencies() {
     let trade = fixture(Role::ExternalContributor);
