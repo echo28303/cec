@@ -185,11 +185,9 @@ fn selected_root() -> Check<PathBuf> {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
-            cec_core::pndr_swaps_s04_binding::RUN_ROOT,
-            cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
-            cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
         ]
         .into_iter()
+        .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
         "EXPLICIT_CANONICAL_NAM_ROOT_REQUIRED",
     )?;
@@ -5256,10 +5254,10 @@ fn native_ready_root_scope_and_prospective_parent() {
     for root in [
         cec_core::pndr_dpos_s06_binding::RUN_ROOT,
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
-        cec_core::pndr_swaps_s04_binding::RUN_ROOT,
-        cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
-        cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
-    ] {
+    ]
+    .into_iter()
+    .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
+    {
         assert!(native_ready_repeats(Path::new(root)));
         assert!(!native_ready_repeats(Path::new(&format!("{root}/other"))));
     }
@@ -5274,10 +5272,10 @@ fn native_ready_root_scope_and_prospective_parent() {
         RECOVERY_ROOT,
         cec_core::pndr_nam_s12_binding::RUN_ROOT,
         cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
-        cec_core::pndr_swaps_s04_binding::RUN_ROOT,
-        cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
-        cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
-    ] {
+    ]
+    .into_iter()
+    .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
+    {
         assert!(native_ready_bwrap_root(Path::new(root)));
         assert_eq!(
             native_ready_maximum_parent_ns(Some(std::ffi::OsStr::new(root))),

@@ -22,6 +22,7 @@ pub const PRIVATE_NAM_S10: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CE
 pub const PRIVATE_NAM_S12_PREFLIGHT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 pub const PRIVATE_NAM_S12: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
+pub use crate::pndr_s28_grant::SWAPS_S04_ROOTS as PRIVATE_SWAPS_S04_ROOTS;
 pub const PRIVATE_SWAPS_S04: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[0];
 pub const PRIVATE_SWAPS_S04_PREFLIGHT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[1];
 pub const PRIVATE_SWAPS_S04_R2: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[2];
@@ -247,9 +248,6 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(PRIVATE_NAM_S10),
         PathBuf::from(PRIVATE_NAM_S12_PREFLIGHT),
         PathBuf::from(PRIVATE_NAM_S12),
-        PathBuf::from(PRIVATE_SWAPS_S04),
-        PathBuf::from(PRIVATE_SWAPS_S04_PREFLIGHT),
-        PathBuf::from(PRIVATE_SWAPS_S04_R2),
         PathBuf::from(PRIVATE_DPOS_S06_PREFLIGHT),
         PathBuf::from(PRIVATE_DPOS_S06),
         PathBuf::from(PRIVATE_DPOS_I5),
@@ -264,6 +262,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02"),
         PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
     ])
+    .chain(PRIVATE_SWAPS_S04_ROOTS.into_iter().map(PathBuf::from))
     .find(|root| {
         path.starts_with(root)
             && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
@@ -287,9 +286,6 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(PRIVATE_NAM_S10),
             PathBuf::from(PRIVATE_NAM_S12_PREFLIGHT),
             PathBuf::from(PRIVATE_NAM_S12),
-            PathBuf::from(PRIVATE_SWAPS_S04),
-            PathBuf::from(PRIVATE_SWAPS_S04_PREFLIGHT),
-            PathBuf::from(PRIVATE_SWAPS_S04_R2),
             PathBuf::from(PRIVATE_DPOS_S06_PREFLIGHT),
             PathBuf::from(PRIVATE_DPOS_S06),
             PathBuf::from(PRIVATE_DPOS_I5),
@@ -309,16 +305,17 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             ),
             PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
         ]
-        .iter()
+        .into_iter()
+        .chain(PRIVATE_SWAPS_S04_ROOTS.into_iter().map(PathBuf::from))
         .any(|root| {
-            path.starts_with(root)
-                && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
-                && (!is_bob_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
-                && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
-                && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
-                && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
-                && (!is_dpos_p9_root(root) || is_dpos_p9_path(path))
-                && (!is_dpos_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
+            path.starts_with(&root)
+                && (!is_nam_s10_root(&root) || is_dpos_recovery_path(path, &root))
+                && (!is_bob_same_pair_recovery_root(&root) || is_dpos_recovery_path(path, &root))
+                && (!is_dpos_i5_root(&root) || is_dpos_i5_path(path))
+                && (!is_dpos_p6_root(&root) || is_dpos_p6_path(path))
+                && (!is_dpos_p7_root(&root) || is_dpos_p7_path(path))
+                && (!is_dpos_p9_root(&root) || is_dpos_p9_path(path))
+                && (!is_dpos_same_pair_recovery_root(&root) || is_dpos_recovery_path(path, &root))
         })
         && path.components().all(|part| {
             matches!(
@@ -1490,7 +1487,7 @@ mod current_local_policy_tests {
         }
         let parent = Path::new(PRIVATE_SWAPS_S04).parent().unwrap();
         for name in [
-            "r3",
+            "r7",
             "run-00",
             "run-02",
             "run-03",

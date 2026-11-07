@@ -346,13 +346,21 @@ S04 selects only these exact roots beneath the retained swaps worktree:
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r2
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r3
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r4
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r5
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r6
 ```
 
-`r1` retains its original incomplete journey and guarded state; `p1` is optional
-focused preflight. The owner explicitly authorized one fresh `r2` for the same
-claim and original-kit refund qualification after r1's funding window expired.
-R2 creates fresh identities, genesis, wallets and original funded services; it
-does not reuse r1 private/signing state or release its input locks.
+`r1` and `r2` retain their incomplete journeys and guarded state; `p1` is optional
+focused preflight. After their funding windows expired, the owner authorized
+fresh `r3` and, if needed, `r4`, `r5` and `r6` for the same claim and original-kit
+refund qualification. New fixtures use fresh identities, genesis, wallets and
+original funded services, with prospectively signed 7,200-second refund windows
+and the existing 21,600-second controller limit. Start each backup only after
+correcting or identifying the cause of a failed attempt. The controller does
+not automatically create backups. Never reuse another root's private/signing
+state, renew its signed terms or release its uncertain input locks.
 Alice is `w/p` with endpoint `p`, Bob is `w/q` with endpoint `q`, Carol is `w/r`
 with endpoint `r`; native state is `native`, and only `restored/bob` is a restore
 destination. The maintained [controller](../../scripts/swaps-s04.py) uses four

@@ -23,12 +23,29 @@ use serde_json::Value;
 
 pub use crate::pndr_s28_grant::SWAPS_S04_ROOTS as ROOTS;
 pub const RUN_R2_ROOT: &str = ROOTS[2];
+pub const RUN_R3_ROOT: &str = ROOTS[3];
+pub const RUN_R4_ROOT: &str = ROOTS[4];
+pub const RUN_R5_ROOT: &str = ROOTS[5];
+pub const RUN_R6_ROOT: &str = ROOTS[6];
 pub const RUN_R2_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r2/restored/bob";
+pub const RUN_R3_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r3/restored/bob";
+pub const RUN_R4_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r4/restored/bob";
+pub const RUN_R5_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r5/restored/bob";
+pub const RUN_R6_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r6/restored/bob";
 pub const RUN_ROOT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[0];
 
 pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[1];
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1/restored/bob";
+pub const RESTORED_ROOTS: [&str; 7] = [
+    RESTORED_OWNER_ROOT,
+    PREFLIGHT_RESTORED_OWNER_ROOT,
+    RUN_R2_RESTORED_OWNER_ROOT,
+    RUN_R3_RESTORED_OWNER_ROOT,
+    RUN_R4_RESTORED_OWNER_ROOT,
+    RUN_R5_RESTORED_OWNER_ROOT,
+    RUN_R6_RESTORED_OWNER_ROOT,
+];
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     ROOTS
         .into_iter()
@@ -86,16 +103,10 @@ mod tests {
     }
     #[test]
     fn exact_fresh_original_pair_and_destination_refuse_crossed_authority() {
-        for root in ROOTS {
+        for (root, restored) in ROOTS.into_iter().zip(RESTORED_ROOTS) {
             assert_eq!(
                 restored_owner_root(std::path::Path::new(root)).unwrap(),
-                std::path::Path::new(if root == RUN_ROOT {
-                    RESTORED_OWNER_ROOT
-                } else if root == PREFLIGHT_ROOT {
-                    PREFLIGHT_RESTORED_OWNER_ROOT
-                } else {
-                    RUN_R2_RESTORED_OWNER_ROOT
-                })
+                std::path::Path::new(restored)
             );
             let selected = binding(root);
             let verified = verify(&selected).unwrap();
@@ -158,7 +169,7 @@ mod tests {
         assert!(verify(&binding(crate::pndr_nam_s10_binding::RUN_ROOT)).is_err());
         assert!(verify(&binding(crate::pndr_dpos_s06_binding::RUN_ROOT)).is_err());
         for refused in [
-            "r3",
+            "r7",
             "p2",
             "r1-copy",
             "preflight-02",

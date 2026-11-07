@@ -330,8 +330,21 @@ pub(crate) enum RecoveryProfile {
     SwapsS04,
     SwapsS04Preflight,
     SwapsS04R2,
+    SwapsS04R3,
+    SwapsS04R4,
+    SwapsS04R5,
+    SwapsS04R6,
 }
 impl RecoveryProfile {
+    pub(crate) const SWAPS_S04_PROFILES: [Self; 7] = [
+        Self::SwapsS04,
+        Self::SwapsS04Preflight,
+        Self::SwapsS04R2,
+        Self::SwapsS04R3,
+        Self::SwapsS04R4,
+        Self::SwapsS04R5,
+        Self::SwapsS04R6,
+    ];
     pub(crate) fn from_destination(destination: &Path) -> Result<Self> {
         if destination.components().collect::<PathBuf>().as_os_str() != destination.as_os_str()
             || destination
@@ -356,20 +369,24 @@ impl RecoveryProfile {
             Ok(Self::DposS06)
         } else if destination == Self::DposS06Preflight.restored_root() {
             Ok(Self::DposS06Preflight)
-        } else if destination == Self::SwapsS04.restored_root() {
-            Ok(Self::SwapsS04)
-        } else if destination == Self::SwapsS04Preflight.restored_root() {
-            Ok(Self::SwapsS04Preflight)
-        } else if destination == Self::SwapsS04R2.restored_root() {
-            Ok(Self::SwapsS04R2)
         } else {
-            Err(WalletError::Network)
+            Self::SWAPS_S04_PROFILES
+                .into_iter()
+                .find(|profile| destination.as_os_str() == profile.restored_root().as_os_str())
+                .ok_or(WalletError::Network)
         }
     }
+
     pub(crate) fn is_swaps_s04(self) -> bool {
         matches!(
             self,
-            Self::SwapsS04 | Self::SwapsS04Preflight | Self::SwapsS04R2
+            Self::SwapsS04
+                | Self::SwapsS04Preflight
+                | Self::SwapsS04R2
+                | Self::SwapsS04R3
+                | Self::SwapsS04R4
+                | Self::SwapsS04R5
+                | Self::SwapsS04R6
         )
     }
     pub(crate) fn is_nam_s12(self) -> bool {
@@ -401,6 +418,10 @@ impl RecoveryProfile {
             Self::DposS06Preflight => cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
             Self::SwapsS04 => cec_core::pndr_swaps_s04_binding::RUN_ROOT,
             Self::SwapsS04R2 => cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
+            Self::SwapsS04R3 => cec_core::pndr_swaps_s04_binding::RUN_R3_ROOT,
+            Self::SwapsS04R4 => cec_core::pndr_swaps_s04_binding::RUN_R4_ROOT,
+            Self::SwapsS04R5 => cec_core::pndr_swaps_s04_binding::RUN_R5_ROOT,
+            Self::SwapsS04R6 => cec_core::pndr_swaps_s04_binding::RUN_R6_ROOT,
             Self::SwapsS04Preflight => cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         })
     }
@@ -412,6 +433,10 @@ impl RecoveryProfile {
             Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
             Self::SwapsS04 => cec_core::pndr_swaps_s04_binding::RESTORED_OWNER_ROOT,
             Self::SwapsS04R2 => cec_core::pndr_swaps_s04_binding::RUN_R2_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R3 => cec_core::pndr_swaps_s04_binding::RUN_R3_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R4 => cec_core::pndr_swaps_s04_binding::RUN_R4_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R5 => cec_core::pndr_swaps_s04_binding::RUN_R5_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R6 => cec_core::pndr_swaps_s04_binding::RUN_R6_RESTORED_OWNER_ROOT,
             Self::SwapsS04Preflight => {
                 cec_core::pndr_swaps_s04_binding::PREFLIGHT_RESTORED_OWNER_ROOT
             }
@@ -426,9 +451,13 @@ impl RecoveryProfile {
         value: &serde_json::Value,
     ) -> Result<cec_core::pndr_p6_binding::Binding> {
         match self {
-            Self::SwapsS04 | Self::SwapsS04Preflight | Self::SwapsS04R2 => {
-                cec_core::pndr_swaps_s04_binding::verify(value)
-            }
+            Self::SwapsS04
+            | Self::SwapsS04Preflight
+            | Self::SwapsS04R2
+            | Self::SwapsS04R3
+            | Self::SwapsS04R4
+            | Self::SwapsS04R5
+            | Self::SwapsS04R6 => cec_core::pndr_swaps_s04_binding::verify(value),
             Self::ReserveP10 => cec_core::pndr_p10_binding::verify(value),
             Self::ShareP11 => cec_core::pndr_p11_binding::verify(value),
             Self::NamS12 | Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::verify(value),
@@ -440,9 +469,13 @@ impl RecoveryProfile {
     }
     fn stale_schema(self) -> &'static str {
         match self {
-            Self::SwapsS04 | Self::SwapsS04Preflight | Self::SwapsS04R2 => {
-                SWAPS_S04_STALE_WRITER_SCHEMA
-            }
+            Self::SwapsS04
+            | Self::SwapsS04Preflight
+            | Self::SwapsS04R2
+            | Self::SwapsS04R3
+            | Self::SwapsS04R4
+            | Self::SwapsS04R5
+            | Self::SwapsS04R6 => SWAPS_S04_STALE_WRITER_SCHEMA,
             Self::ReserveP10 => P10_STALE_WRITER_SCHEMA,
             Self::ShareP11 => "cec-pndr-p11-stale-writer-request-v1",
             Self::NamS12 | Self::NamS12Preflight => NAM_STALE_WRITER_SCHEMA,
@@ -458,7 +491,11 @@ impl RecoveryProfile {
             | Self::DposS06Preflight
             | Self::SwapsS04
             | Self::SwapsS04Preflight
-            | Self::SwapsS04R2 => {
+            | Self::SwapsS04R2
+            | Self::SwapsS04R3
+            | Self::SwapsS04R4
+            | Self::SwapsS04R5
+            | Self::SwapsS04R6 => {
                 let value = if self.is_swaps_s04() {
                     SwapsS04HistorySourceV1::decode(raw, original)?.into()
                 } else if self.is_dpos_s06() {
@@ -1291,11 +1328,9 @@ fn nam_stale_writer_path(path: &Path) -> Result<&'static Path> {
         cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
         cec_core::pndr_dpos_s06_binding::RUN_ROOT,
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
-        cec_core::pndr_swaps_s04_binding::RUN_ROOT,
-        cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
-        cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
     ]
     .into_iter()
+    .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
     .map(Path::new)
     .find(|root| {
         path.as_os_str()

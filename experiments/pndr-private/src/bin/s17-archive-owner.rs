@@ -21,8 +21,6 @@ const NAM_S12_PREFLIGHT_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 const NAM_S12_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
 const SWAPS_S04_ROOT: &str = pndr_private::s28_grant::SWAPS_S04_ROOTS[0];
-const SWAPS_S04_PREFLIGHT_ROOT: &str = pndr_private::s28_grant::SWAPS_S04_ROOTS[1];
-const SWAPS_S04_R2_ROOT: &str = pndr_private::s28_grant::SWAPS_S04_ROOTS[2];
 const DPOS_S06_PREFLIGHT_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[1];
 const DPOS_S06_ROOT: &str = pndr_private::s28_grant::S06_ROOTS[0];
 const DPOS_I5_ROOT: &str =
@@ -37,7 +35,7 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 19] = [
+const ROOTS: [&str; 16] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -46,9 +44,6 @@ const ROOTS: [&str; 19] = [
     NAM_S10_ROOT,
     NAM_S12_PREFLIGHT_ROOT,
     NAM_S12_ROOT,
-    SWAPS_S04_ROOT,
-    SWAPS_S04_PREFLIGHT_ROOT,
-    SWAPS_S04_R2_ROOT,
     DPOS_S06_PREFLIGHT_ROOT,
     DPOS_S06_ROOT,
     DPOS_I5_ROOT,
@@ -64,7 +59,8 @@ const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
 const TAG: &[u8] = b"PNDRS17A\x01";
 fn s28_scope(paths: &[&Path]) -> Result<()> {
     let selected = ROOTS
-        .iter()
+        .into_iter()
+        .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
         .find(|root| paths.first().is_some_and(|path| path.starts_with(root)))
         .ok_or(Error::Permission)?;
     for path in paths {
@@ -125,7 +121,10 @@ fn inside(path: &Path) -> Result<()> {
     }
     need(
         path.is_absolute()
-            && ROOTS.iter().any(|root| path.starts_with(root))
+            && ROOTS
+                .into_iter()
+                .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
+                .any(|root| path.starts_with(root))
             && text.len() <= 1000
             && text
                 .split('/')
@@ -143,7 +142,11 @@ fn parent(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Error::Storage,
         )?;
-        if ROOTS.iter().any(|root| part.starts_with(root)) {
+        if ROOTS
+            .into_iter()
+            .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
+            .any(|root| part.starts_with(root))
+        {
             need(
                 meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
                 Error::Storage,
@@ -290,9 +293,9 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(NAM_S12_ROOT)
                 || original_path.starts_with(DPOS_S06_PREFLIGHT_ROOT)
                 || original_path.starts_with(DPOS_S06_ROOT)
-                || original_path.starts_with(SWAPS_S04_ROOT)
-                || original_path.starts_with(SWAPS_S04_PREFLIGHT_ROOT)
-                || original_path.starts_with(SWAPS_S04_R2_ROOT)
+                || pndr_private::s28_grant::SWAPS_S04_ROOTS
+                    .into_iter()
+                    .any(|root| original_path.starts_with(root))
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
@@ -579,7 +582,7 @@ mod tests {
             }
         }
         for refused in [
-            "r3",
+            "r7",
             "preflight-02",
             "preflight-03",
             "preflight-04",

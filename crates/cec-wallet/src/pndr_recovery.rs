@@ -4681,9 +4681,6 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
         cec_core::pndr_dpos_s06_binding::RUN_ROOT,
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
-        cec_core::pndr_swaps_s04_binding::RUN_ROOT,
-        cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
-            cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4696,7 +4693,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
     ]
-    .into_iter()
+    .into_iter().chain(cec_core::pndr_swaps_s04_binding::ROOTS)
     .map(std::path::PathBuf::from)
     .find(|root| path.starts_with(root))
     .ok_or(WalletError::Permissions)
@@ -4915,10 +4912,10 @@ mod archive_reader_codec_tests {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
-            cec_core::pndr_swaps_s04_binding::RUN_ROOT,
-            cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
-            cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
-        ] {
+        ]
+        .into_iter()
+        .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
+        {
             let root = Path::new(selected);
             for child in [
                 "p/c.sock",

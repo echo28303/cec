@@ -549,11 +549,9 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
-            cec_core::pndr_swaps_s04_binding::RUN_ROOT,
-            cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
-            cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
         ]
-        .iter()
+        .into_iter()
+        .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .any(|root| input.starts_with(root) || output.starts_with(root))
     {
         return p3::run(stage, input, output);

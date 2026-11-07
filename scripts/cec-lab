@@ -2842,7 +2842,7 @@ def nam_s12_run_path(path):
 
 def swaps_s04_run_path(path):
     base = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04")
-    return Path(path) in (base / "r1/native", base / "p1/native", base / "r2/native")
+    return Path(path) in tuple(base / name / "native" for name in ("r1", "p1", "r2", "r3", "r4", "r5", "r6"))
 
 
 def dpos_s06_run_path(path):

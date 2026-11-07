@@ -6173,31 +6173,11 @@ pub(crate) fn recovery_same_pair_restore_layout(
             )
         })
         .or_else(|| {
-            selected_recovery_layout(
-                crate::pndr_owner_restore::RecoveryProfile::SwapsS04,
-                original,
-                endpoint,
-                writer,
-                owner_root,
-            )
-        })
-        .or_else(|| {
-            selected_recovery_layout(
-                crate::pndr_owner_restore::RecoveryProfile::SwapsS04Preflight,
-                original,
-                endpoint,
-                writer,
-                owner_root,
-            )
-        })
-        .or_else(|| {
-            selected_recovery_layout(
-                crate::pndr_owner_restore::RecoveryProfile::SwapsS04R2,
-                original,
-                endpoint,
-                writer,
-                owner_root,
-            )
+            crate::pndr_owner_restore::RecoveryProfile::SWAPS_S04_PROFILES
+                .into_iter()
+                .find_map(|profile| {
+                    selected_recovery_layout(profile, original, endpoint, writer, owner_root)
+                })
         })
 }
 fn selected_recovery_layout(

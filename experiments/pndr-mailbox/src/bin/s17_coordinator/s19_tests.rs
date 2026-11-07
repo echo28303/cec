@@ -4,11 +4,7 @@ use std::os::unix::fs::DirBuilderExt;
 
 #[test]
 fn swaps_s04_partial_publication_routes_only_exact_original_senders() {
-    for root in [
-        l::PRIVATE_SWAPS_S04,
-        l::PRIVATE_SWAPS_S04_PREFLIGHT,
-        l::PRIVATE_SWAPS_S04_R2,
-    ] {
+    for root in l::PRIVATE_SWAPS_S04_ROOTS {
         let root = Path::new(root);
         for owner in ["p", "q", "r"] {
             let sender = root.join(owner).join("send");
@@ -20,7 +16,7 @@ fn swaps_s04_partial_publication_routes_only_exact_original_senders() {
         assert!(!current_nam_sender(&root.join("x/send")));
         assert!(!current_nam_sender(&root.join("restored/bob/send")));
         assert!(!current_nam_sender(
-            &root.with_file_name("r3").join("q/send")
+            &root.with_file_name("r7").join("q/send")
         ));
     }
 }
