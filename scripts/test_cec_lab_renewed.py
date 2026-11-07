@@ -1556,6 +1556,16 @@ class S06NativeRecoveryContinuationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_PRELOSS_SNAPSHOTS_REQUIRED$'):
                 namespace['native_prefix'](runner)
 
+            # No late authorization means the already mixed inventory is sufficient.
+            write('s06-removed-operator-owner-1-snapshot.json',snapshots['removed-operator'])
+            (root/'results/bob-pending-topup-confirmed.json').unlink()
+            (root/'results/bob-pending-topup-prove-candidate.json').unlink()
+            self.assertIsNone(namespace['native_prefix'](runner)[4])
+            # Even a lost preparation reply retains the original obligation.
+            write('requests/bob-pending-topup-prepare.json',dict(operation=dict(op='deposit')))
+            with self.assertRaises(FileNotFoundError):
+                namespace['native_prefix'](runner)
+
 
 class S06FastControllerTests(unittest.TestCase):
     """Controller ordering/data checks; these do not establish native finality."""
@@ -2343,6 +2353,75 @@ class S06ResidentControllerTests(unittest.TestCase):
                 ns['settle'](runner,'new-close',1,{})
             (root/'results/new-close-prove-candidate.json').write_text('{}')
             self.assertEqual(ns['settle'](runner,'new-close',1,{}),confirmed['response']['staking'])
+
+
+
+
+class S06SnapshotProducerLineageTests(unittest.TestCase):
+    load = S06FastControllerTests.load
+
+    def test_multi_output_selection_keeps_exact_producer_and_current_sdk_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'results').mkdir();(root/'requests').mkdir()
+            a,b,pool='11'*32,'22'*32,'33'*32
+            path=root/'results/producer-prepare.json'
+            path.write_text(json.dumps(dict(response=dict(staking=dict(outputs=[a,b])))))
+            ns=self.load(root,'lineage_claim')
+            runner=types.SimpleNamespace(plan=dict(offered_fee_atoms=1))
+            rows=[dict(claim=a,pool=pool,**{'class':3}),dict(claim=b,pool=pool,**{'class':7})]
+            call=lambda claims:ns['lineage_claim'](runner,'producer','consumer',7,pool,'realize',claims,allow_multiple=True)
+            self.assertEqual(call(rows),rows[1])
+            for claims in [rows[:1],[dict(rows[1],claim='44'*32)],
+                           [dict(rows[1],pool='44'*32)],[rows[1],rows[1]]]:
+                with self.subTest(claims=claims),self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ORIGINAL_EXIT_LINEAGE_METADATA$'):
+                    call(claims)
+            retained=root/'requests/consumer-prepare.json'
+            retained.write_text(json.dumps(dict(operation=dict(op='realize',fee=1,claim=a))))
+            original=retained.read_bytes()
+            with self.assertRaisesRegex(RuntimeError,'^S06_RETAINED_ORIGINAL_EXIT_LINEAGE$'):
+                call(rows)
+            self.assertEqual(retained.read_bytes(),original)
+            retained.unlink()
+            for outputs in [[a,a],[],[a,'foreign']]:
+                path.write_text(json.dumps(dict(response=dict(staking=dict(outputs=outputs)))))
+                with self.subTest(outputs=outputs),self.assertRaisesRegex(RuntimeError,'^S06_EXACT_ORIGINAL_EXIT_LINEAGE_OUTPUT$'):
+                    call(rows)
+
+
+
+
+class S06RetainedControllerDeadlineTests(unittest.TestCase):
+    def test_supplement_preserves_birth_bound_and_refuses_duplicate_or_renewed_controller(self):
+        source=DRIVER.with_name('dpos-s06.py');tree=ast.parse(source.read_text())
+        ctor=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='__init__')
+        block=None
+        for node in ast.walk(ctor):
+            for _,items in ast.iter_fields(node):
+                if isinstance(items,list):
+                    for i,item in enumerate(items):
+                        if isinstance(item,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='prior' for t in item.targets):
+                            block=items[i:i+3]
+        self.assertIsNotNone(block)
+        code=compile(ast.Module(body=block,type_ignores=[]),str(source),'exec')
+        boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        ticks=int(Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')',1)[1].split()[19])
+        bound=ticks*10**9//os.sysconf('SC_CLK_TCK')+50400*10**9
+        record=dict(boot_id=boot,pid=2147483647,start_ticks=ticks,deadline_ns=bound)
+        def need(ok,why):
+            if not ok:raise RuntimeError(why)
+        def check(prior):
+            ns=dict(supplement=dict(provenance=dict(retained_controller=prior)),root=Path('/disposable/primary'),
+                    ROOTS=(Path('/disposable/preflight'),Path('/disposable/primary')),need=need,Path=Path,
+                    os=os,time=time,policy=lambda p:dict(controller_seconds=50400),retained_deadline=None)
+            exec(code,ns);return ns['retained_deadline']
+        self.assertEqual(check(record),bound)
+        for prior,why in [(None,'S06_PRIMARY_REQUIRES_ORIGINAL_CONTROLLER_DEADLINE'),
+                          (dict(record,boot_id='foreign'),'S06_RETAINED_CONTROLLER_IDENTITY'),
+                          (dict(record,pid=os.getpid()),'S06_PREVIOUS_CONTROLLER_STILL_LIVE'),
+                          (dict(record,deadline_ns=bound+1),'S06_ORIGINAL_CONTROLLER_DEADLINE_BOUND'),
+                          (dict(record,deadline_ns=time.monotonic_ns()-1),'S06_ORIGINAL_CONTROLLER_DEADLINE_BOUND')]:
+            with self.subTest(why=why),self.assertRaisesRegex(RuntimeError,'^'+why+'$'):
+                check(prior)
 
 
 if __name__ == "__main__":

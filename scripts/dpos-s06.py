@@ -170,6 +170,7 @@ class Journey(base.Journey):
              'S06_EXPLICIT_PRIMARY_DAEMON_ADAPTER')
         self.controller_correction = None
         self.controller_selection = None
+        retained_deadline = None
         self.owner_build = owner_build
         if controller_build is None:
             need(build['provenance']['controller_sha256'] == sha(Path(__file__)),'S06_EXECUTING_SOURCE')
@@ -182,6 +183,24 @@ class Journey(base.Journey):
             need(set(supplement['roles']) == {'s06_controller'}
                  and all(supplement['provenance'].get(key) == value for key,value in expected.items())
                  and supplement['roles']['s06_controller']['sha256'] == sha(Path(__file__)), 'S06_EXACT_CONTROLLER_BUILD')
+            prior = supplement['provenance'].get('retained_controller')
+            need(root != ROOTS[1] or prior is not None,'S06_PRIMARY_REQUIRES_ORIGINAL_CONTROLLER_DEADLINE')
+            if prior is not None:
+                need(prior.get('boot_id') == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                     and type(prior.get('pid')) is int and type(prior.get('start_ticks')) is int
+                     and type(prior.get('deadline_ns')) is int, 'S06_RETAINED_CONTROLLER_IDENTITY')
+                previous = Path('/proc')/str(prior['pid'])/'stat'
+                if previous.exists():
+                    fields = previous.read_text().rsplit(')',1)[1].split()
+                    need(fields[19] != str(prior['start_ticks']) or fields[0] == 'Z',
+                         'S06_PREVIOUS_CONTROLLER_STILL_LIVE')
+                # Process birth precedes the original constructor's deadline.
+                # This conservative bound can never grant extra native lifetime.
+                ticks_ns = prior['start_ticks']*10**9//os.sysconf('SC_CLK_TCK')
+                limit_ns = policy(root/'reviewed-plan.json')['controller_seconds']*10**9
+                need(time.monotonic_ns() < prior['deadline_ns'] <= ticks_ns+limit_ns,
+                     'S06_ORIGINAL_CONTROLLER_DEADLINE_BOUND')
+                retained_deadline = prior['deadline_ns']
             self.controller_correction = dict(schema='cec-dpos-s06-controller-selection-v1',
                 build_id=controller_build,build=supplement,controller_sha256=sha(Path(__file__)),
                 owner_build_id=owner_build,
@@ -210,7 +229,7 @@ class Journey(base.Journey):
             self.controller_selection = root/f'controller-selection-{controller_build}.json'
             exact(self.controller_selection,base.encoded(self.controller_correction))
         self.plan = policy(root/'reviewed-plan.json')
-        self.capture.deadline_ns = time.monotonic_ns()+self.plan['controller_seconds']*10**9
+        self.capture.deadline_ns = retained_deadline if retained_deadline is not None else time.monotonic_ns()+self.plan['controller_seconds']*10**9
         self.active_indices = [1,2,3] if (root/'operator-offline.json').exists() else [0,1,2,3]
         self.ordinal = time.time_ns()
         self.fee_height = 1
@@ -626,16 +645,23 @@ class Journey(base.Journey):
         if op == 'move':operation['units'] = max(1,claim['units']//2)
         return operation
 
-    def lineage_claim(self,producer,consumer,claim_class,pool,op,claims):
+    def lineage_claim(self,producer,consumer,claim_class,pool,op,claims,allow_multiple=False):
         root = base.ROOT
         outputs = read(root/'results'/f'{producer}-prepare.json')['response']['staking']['outputs']
-        need(len(outputs) == 1 and isinstance(outputs[0],str), 'S06_EXACT_ORIGINAL_EXIT_LINEAGE_OUTPUT')
-        claims = [row for row in claims if row['claim'] == outputs[0]]
+        if allow_multiple:
+            need(isinstance(outputs,list) and outputs
+                 and all(isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value) for value in outputs)
+                 and len(outputs) == len(set(outputs)), 'S06_EXACT_ORIGINAL_EXIT_LINEAGE_OUTPUT')
+            claims = [row for row in claims if row['claim'] in outputs
+                      and row['class'] == claim_class and row['pool'] == pool]
+        else:
+            need(len(outputs) == 1 and isinstance(outputs[0],str), 'S06_EXACT_ORIGINAL_EXIT_LINEAGE_OUTPUT')
+            claims = [row for row in claims if row['claim'] == outputs[0]]
         need(len(claims) == 1 and claims[0]['class'] == claim_class and claims[0]['pool'] == pool,
              'S06_EXACT_ORIGINAL_EXIT_LINEAGE_METADATA')
         retained = root/'requests'/f'{consumer}-prepare.json'
         if retained.exists():
-            need(read(retained)['operation'] == dict(op=op,fee=self.plan['offered_fee_atoms'],claim=outputs[0]),
+            need(read(retained)['operation'] == dict(op=op,fee=self.plan['offered_fee_atoms'],claim=claims[0]['claim']),
                  'S06_RETAINED_ORIGINAL_EXIT_LINEAGE')
         return claims[0]
 
@@ -1111,7 +1137,8 @@ class Journey(base.Journey):
                      and (root/f's06-{label}-owner-1-snapshot.json').is_file() for label in labels),
                  'S06_RETAINED_PRELOSS_SNAPSHOTS_REQUIRED')
             completed = ('alice-topup','bob-deposit','bob-realize-entry','bob-move','alice-adopt',
-                         'alice-full-self-exit','alice-realize-entry','independent-inactive-exit','bob-pending-topup')
+                         'alice-full-self-exit','alice-realize-entry','independent-inactive-exit')
+            if any(next((root/folder).glob('bob-pending-topup*'),None) is not None for folder in ('requests','results')):completed += ('bob-pending-topup',)
             confirmed = {}
             for label in completed:
                 result = read(root/'results'/f'{label}-confirmed.json')['response']
@@ -1134,7 +1161,7 @@ class Journey(base.Journey):
             removed = self.snapshot('removed-operator')
             need(len(removed['power']) == 3,'S06_GENUINE_FOUR_TO_THREE')
             preloss = self.snapshot('protected-original-exit-unrealized')
-            return source_pool,target_pool,removed,preloss,confirmed['bob-pending-topup'],confirmed['independent-inactive-exit']
+            return source_pool,target_pool,removed,preloss,confirmed.get('bob-pending-topup'),confirmed['independent-inactive-exit']
         initial = self.snapshot('initial')
         self.transfer('alice-liquid-funding',0,1,100)
         alice = read(root/'owners.json')['alice']
@@ -1209,7 +1236,9 @@ class Journey(base.Journey):
             need(active['units'] > 1, 'S06_PROPER_PARTIAL_EXIT')
             return dict(op='request',fee=fee,claim=active['claim'],units=active['units']//2)
         independent_exit = self.settle('independent-inactive-exit',1,partial_inactive_exit)
-        late_deposit = self.settle('bob-pending-topup',1,dict(op='deposit',fee=fee,pool=target_pool,role='delegation',principal_atoms=1,source='43'*32))
+        # Existing accepted or uncertain work retains its original continuation.
+        # A new late entry adds no required recovery fact to the already mixed inventory.
+        late_deposit = self.settle('bob-pending-topup',1,dict(op='deposit',fee=fee,pool=target_pool,role='delegation',principal_atoms=1,source='43'*32)) if any(next((root/folder).glob('bob-pending-topup*'),None) is not None for folder in ('requests','results')) else None
         preloss = self.snapshot('protected-original-exit-unrealized')
         return source_pool,target_pool,removed,preloss,late_deposit,independent_exit
 
@@ -1248,11 +1277,18 @@ class Journey(base.Journey):
             fee = self.plan['offered_fee_atoms']
             source_pool,target_pool,removed,preloss,late_deposit,independent_exit = self.native_prefix()
             need(len(preloss['exits']) == 1 and preloss['exits'][0]['effective_height'] == independent_exit['height'],'S06_PRELOSS_ACCEPTED_IMMUTABLE_INACTIVE_EXIT')
-            late_entry = next(e for e in preloss['entries'] if e['source'] == '43'*32)
-            need(late_entry['accepted_height'] == late_deposit['height']
-                 and late_entry['pool'] == target_pool and late_entry['principal'] == 4096
-                 and late_entry['realized_height'] is None,
-                 'S06_ORIGINAL_UNREALIZED_FUNDED_ENTRY_AT_LOSS')
+            if late_deposit is not None:
+                late_entry = next(e for e in preloss['entries'] if e['source'] == '43'*32)
+                need(late_entry['accepted_height'] == late_deposit['height']
+                     and late_entry['pool'] == target_pool and late_entry['principal'] == 4096
+                     and late_entry['realized_height'] is None,
+                     'S06_ORIGINAL_UNREALIZED_FUNDED_ENTRY_AT_LOSS')
+            else:
+                need(any(e['source'] == '41'*32 and e['principal'] == 20*4096
+                         and e['realized_height'] is not None for e in preloss['entries'])
+                     and any(c['class'] == 11 and c['pool'] == source_pool for c in preloss['claims'])
+                     and any(c['class'] == 7 and c['pool'] == source_pool for c in preloss['claims']),
+                     'S06_EXISTING_DEPOSIT_MOVE_EXIT_MIXED_INVENTORY')
             self.restore()
             recovered_move = self.snapshot('recovered-unrealized-move')
             need(len(removed['moves']) == len(recovered_move['moves']) == 1 and removed['moves'][0] == recovered_move['moves'][0],
@@ -1264,7 +1300,7 @@ class Journey(base.Journey):
                  and destination['backing']*move_quote['destination_supply'] > move_quote['destination_backing']*destination['supply'],
                  'S06_DESTINATION_EARNS_REAL_REWARDS_BEFORE_PRIVATE_REALIZATION')
             # Keep the recovered exit and exact payout-note spend on their original lineage.
-            realized_exit = self.settle('restored-realize-exit',1,lambda:self.claim_operation(1,[7],source_pool,'realize'))
+            realized_exit = self.settle('restored-realize-exit',1,lambda:dict(op='realize',fee=fee,claim=self.lineage_claim('independent-inactive-exit','restored-realize-exit',7,source_pool,'realize',claims=recovered_move['claims'],allow_multiple=True)['claim']))
             cut = self.snapshot('maturing')
             need(cut['height'] >= realized_exit['height'],'S06_MATURING_SNAPSHOT_AFTER_REALIZATION')
             exit_claim = self.lineage_claim('restored-realize-exit','restored-close-exit',4,source_pool,'close',claims=cut['claims'])
@@ -1321,16 +1357,17 @@ class Journey(base.Journey):
                  'S06_EXACT_REDEEMED_NOTE_SPENT')
             need(int(change['balances']['00'*32]) == after_redeem_fees+1,
                  'S06_EXACT_RETAINED_FEES_AFTER_PAYOUT_SPEND')
-            self.settle('restored-realize-move',1,lambda:self.claim_operation(1,[11],source_pool,'realize_move'))
+            self.settle('restored-realize-move',1,lambda:dict(op='realize_move',fee=fee,claim=self.lineage_claim('bob-move','restored-realize-move',11,source_pool,'realize_move',claims=recovered_move['claims'],allow_multiple=True)['claim']))
             moved_ids = read(root/'results/restored-realize-move-prepare.json')['response']['staking']['outputs']
-            destination_claim = next(c for c in self.status(1)['claims'] if c['claim'] in moved_ids and c['class'] == 3 and c['pool'] == target_pool)
-            need(destination_claim['units'] == move_quote['destination_units'],'S06_MOVE_REALIZATION_DOES_NOT_REPRICE')
-            self.boundary(late_deposit['height'])
-            # The following original Submit has its own fresh dispatch gate.
-            self.settle('restored-realize-pending',1,lambda:self.claim_operation(1,[12],target_pool,'realize_entry'))
+            if late_deposit is not None:
+                self.boundary(late_deposit['height'])
+                # The following original Submit has its own fresh dispatch gate.
+                self.settle('restored-realize-pending',1,lambda:self.claim_operation(1,[12],target_pool,'realize_entry'))
             self.refund_entry_residuals(1)
             self.step('recovery-reopen')
             final = self.snapshot('final')
+            destination_claim = next(c for c in final['claims'] if c['claim'] in moved_ids and c['class'] == 3 and c['pool'] == target_pool)
+            need(destination_claim['units'] == move_quote['destination_units'],'S06_MOVE_REALIZATION_DOES_NOT_REPRICE')
             need(len(final['power']) == 3 and final['latest_reward_atoms'] == 4000000
                  and int(final['funded_subsidy_atoms']) == final['height']*4000000,'S06_ONE_SUBSIDY_PER_SIGNED_BLOCK')
             monetary = read(root/'s06-final-owner-1-snapshot.json')
