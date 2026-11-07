@@ -369,7 +369,9 @@ fn get_batch_one_fresh_audit_equivalent_singles_and_preserves_accounting() -> Re
     let values = store.get_batch(&requests)?;
     let after = f.metrics.snapshot_s11();
     assert_eq!(after[metric::CAT_AUDIT] - before[metric::CAT_AUDIT], 1);
-    assert_eq!(after[metric::READBACK] - before[metric::READBACK], 6);
+    // The exact returned payloads were authenticated by this same complete
+    // locked audit; response construction performs no second physical pass.
+    assert_eq!(after[metric::READBACK] - before[metric::READBACK], 3);
     assert_eq!(after[metric::WAL_BARRIER] - before[metric::WAL_BARRIER], 1);
     let raw = p::get_batch_response(&requests, Ok(values))?;
     let queries: Vec<_> = requests.iter().map(|r| r.request).collect();
@@ -390,7 +392,7 @@ fn get_batch_one_fresh_audit_equivalent_singles_and_preserves_accounting() -> Re
     }
     let after = f.metrics.snapshot_s11();
     assert_eq!(after[metric::CAT_AUDIT] - before[metric::CAT_AUDIT], 3);
-    assert_eq!(after[metric::READBACK] - before[metric::READBACK], 12);
+    assert_eq!(after[metric::READBACK] - before[metric::READBACK], 9);
     assert_eq!(after[metric::WAL_BARRIER] - before[metric::WAL_BARRIER], 3);
     assert_eq!(store.test_oracle()?, oracle);
     Ok(())
@@ -437,6 +439,29 @@ fn get_batch_denied_missing_duplicate_and_aggregate_refuse_whole_response() -> R
         large_store.get_batch(&large.requests()?),
         Err(Error::Invalid)
     ));
+    {
+        let _guard = large_store
+            .write
+            .lock()
+            .map_err(|_| Error::StorageUnavailable)?;
+        let selected = large.objects.iter().copied().collect();
+        let overhead = p::get_batch_response_length(&[1, 1])? - 2;
+        let before = large.metrics.snapshot();
+        large_store.audit_inner_collect(
+            &selected,
+            p::GET_BATCH_MAX_RESPONSE - overhead,
+            |_, _, _, payloads| {
+                // An oversized response retains no partial payload after the
+                // bounded collector overflows, but still completes the audit.
+                assert!(payloads.is_empty());
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            large.metrics.snapshot()[metric::READBACK] - before[metric::READBACK],
+            2
+        );
+    }
     assert_eq!(large_store.test_oracle()?, oracle);
     Ok(())
 }
@@ -604,8 +629,11 @@ fn get_batch_real_opt_in_server_and_strict_order_framing() -> Result<()> {
 #[test]
 fn get_batch_fresh_corruption_never_reuses_prior_success() -> Result<()> {
     let (f, store) = Fixture::new(&[64, 65])?;
-    let requests = f.requests()?;
+    let mut requests = f.requests()?;
     assert_eq!(store.get_batch(&requests)?.len(), 2);
+    // The requested object's bytes are cached first in the scan. A later,
+    // unrequested corrupt object must still prevent the entire response.
+    requests.truncate(1);
     let changed = key(b'O', &[&f.read.grant().namespace, &f.objects[1]]);
     store
         .db
