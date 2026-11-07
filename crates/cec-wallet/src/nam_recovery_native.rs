@@ -487,17 +487,23 @@ impl Run {
         let mut recipients = serde_json::Map::new();
         let recipient_indices = if guarded {
             Vec::new()
-        } else if self.s06_journey() || self.s04_journey() {
+        } else if self.s04_journey() {
+            vec![0, 1, 2]
+        } else if self.s06_journey() {
             vec![0, 2]
         } else {
             vec![0]
         };
         for n in recipient_indices {
-            let key = self
-                .root
-                .join("public-contacts")
-                .join(NAMES[n])
-                .join("receive-key.cipher");
+            let key = if self.s04_journey() && n == 1 {
+                // Original-kit role-1 bytes, not the lost device's owner path.
+                material.join("receive-key-cipher")
+            } else {
+                self.root
+                    .join("public-contacts")
+                    .join(NAMES[n])
+                    .join("receive-key.cipher")
+            };
             let locator = pin(&key)?.sha256_hex;
             // S30's single original-authorized outgoing namespace is carried
             // by the endpoint enrollment; its per-key route stores recv/ only.

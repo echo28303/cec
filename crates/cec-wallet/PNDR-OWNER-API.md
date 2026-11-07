@@ -377,6 +377,12 @@ bootstrap/current writer rather than a newly supplied raw authority file. The
 [S04 observer lock](../../artifacts/abci-observer-swaps-s04-lock.json) independently
 pins the fixed-four helper; standard/S06 observer identities remain separate.
 
+Claim and Refund pay to the owner's own receiving policy. Their
+`services.recipients` map therefore includes that original receive route as well
+as counterparty routes, using its existing enrollment and receive-key cipher.
+The restored S04 owner uses the authenticated `original-inputs/receive-key-cipher`
+recovered from its original kit.
+
 | Operation | Required private inputs and result |
 | --- | --- |
 | `Approve` | Canonical bilateral `agreement_b64`, independently retained `expected_b64`, own `role` and `identity_hex`; current timing and selected native context are checked before retaining `approval_id_hex`. A packet cannot create its own independent approval. |

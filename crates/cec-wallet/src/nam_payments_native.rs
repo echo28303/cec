@@ -723,7 +723,7 @@ impl Run {
         let endpoint = self.endpoint(n);
         let mut recipients = serde_json::Map::new();
         for recipient in 0..3 {
-            if recipient == n {
+            if recipient == n && !self.s04_journey() {
                 continue;
             }
             let key_root = if self.public_contacts_selected() {
