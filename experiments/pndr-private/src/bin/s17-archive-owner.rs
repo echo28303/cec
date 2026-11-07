@@ -582,7 +582,7 @@ mod tests {
             }
         }
         for refused in [
-            "r9",
+            "r11",
             "preflight-02",
             "preflight-03",
             "preflight-04",

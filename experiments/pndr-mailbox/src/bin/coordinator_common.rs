@@ -1,7 +1,7 @@
 //! Shared current owner-local coordinator primitives.
 use pndr_mailbox::{
-    Error, Metrics, Result, admission as a, catalog as c, journal as j, laboratory as l,
-    protocol as p, publication as v,
+    admission as a, catalog as c, journal as j, laboratory as l, protocol as p, publication as v,
+    Error, Metrics, Result,
 };
 use std::{
     io::{Read, Write},
@@ -376,10 +376,14 @@ impl Coordinator {
     ) -> Result<a::Association> {
         // Each original expression executes once; only a failure is diagnosed.
         macro_rules! traced {
-            ($stage:literal, $action:expr) => {{ s17::deposit_stage(i, ordinal, $stage, || $action) }};
+            ($stage:literal, $action:expr) => {{
+                s17::deposit_stage(i, ordinal, $stage, || $action)
+            }};
         }
         macro_rules! exchange {
-            ($op:literal, $permission:expr, $request:expr, $body:expr) => {{ self.ten(i, $op, $permission, $request, $body) }};
+            ($op:literal, $permission:expr, $request:expr, $body:expr) => {{
+                self.ten(i, $op, $permission, $request, $body)
+            }};
         }
         let receipt_path = dir.join(format!("receipt-{i}-{ordinal:02}"));
         let q = self.id(&dir.join(format!("request-{i}-{ordinal:02}")))?;
@@ -771,7 +775,9 @@ impl Coordinator {
         plan: Option<&CheckedProtectionPlan>,
     ) -> Result<[u8; 64]> {
         macro_rules! traced {
-            ($stage:literal, $action:expr) => {{ s17::deposit_stage(i, batch, $stage, || $action) }};
+            ($stage:literal, $action:expr) => {{
+                s17::deposit_stage(i, batch, $stage, || $action)
+            }};
         }
         let fields = traced!(
             "protect_fields",
@@ -902,7 +908,17 @@ impl Coordinator {
         body: &[u8],
     ) -> Result<Vec<u8>> {
         let request = v::request_for_capacity(op, cap, q, body, self.pair.capacity)?;
-        let response = l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?;
+        let response =
+            if l::current_local_root(&self.work).is_some_and(|root| l::is_swaps_s04_root(&root)) {
+                l::exchange_s04_publication(
+                    &self.work,
+                    self.pair.capacity,
+                    &self.services[i].endpoint,
+                    &request,
+                )?
+            } else {
+                l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?
+            };
         Ok(v::response_body_for_capacity(&response, op, &q, self.pair.capacity)?.to_vec())
     }
     fn get(&self, i: usize, id: p::Id) -> Result<v::Transaction> {
@@ -1039,6 +1055,11 @@ impl Coordinator {
         abort_peer: Option<&w::Record>,
     ) -> Result<v::Transaction> {
         l::need(abort || abort_peer.is_none())?;
+        // Every provider phase shares this original control deadline; a GET,
+        // PREPARE or exact retained re-entry cannot renew an inherited parent.
+        let _s04_scope = l::current_local_root(&self.work)
+            .is_some_and(|root| l::is_swaps_s04_root(&root))
+            .then(|| l::s23_request_scope(Instant::now() + Duration::from_secs(120)));
         let id = checked(s.identity())?;
         let cap = |i: usize| -> Result<&j::Capability12> {
             if s.kind == w::FENCE {
@@ -1267,8 +1288,8 @@ mod catalog_deposit_tests {
     }
 
     #[test]
-    fn late_completion_catalog_recovery_authenticates_old_ticket_and_every_receipt_binding()
-    -> Result<()> {
+    fn late_completion_catalog_recovery_authenticates_old_ticket_and_every_receipt_binding(
+    ) -> Result<()> {
         // Genuine provider signatures and public synthetic ciphertext only.
         // No Store, wallet, provider process or retained fixture is opened.
         let metrics = Metrics::default();
@@ -1343,22 +1364,20 @@ mod catalog_deposit_tests {
         }
         let mut corrupt = ticket_raw;
         *corrupt.last_mut().ok_or(Error::Invalid)? ^= 1;
-        assert!(
-            a::Ticket::verify_retained_request_timing(&corrupt, &pin, &planned, 1000, &metrics)
-                .is_err()
-        );
+        assert!(a::Ticket::verify_retained_request_timing(
+            &corrupt, &pin, &planned, 1000, &metrics
+        )
+        .is_err());
         let mut changed = planned;
         changed.admitted_at = 102;
-        assert!(
-            a::Ticket::verify_retained_request_timing(
-                ticket.bytes(),
-                &pin,
-                &changed,
-                1000,
-                &metrics
-            )
-            .is_err()
-        );
+        assert!(a::Ticket::verify_retained_request_timing(
+            ticket.bytes(),
+            &pin,
+            &changed,
+            1000,
+            &metrics
+        )
+        .is_err());
         Ok(())
     }
 }
@@ -1366,7 +1385,7 @@ mod catalog_deposit_tests {
 #[cfg(test)]
 mod stable_file_tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::os::unix::fs::{symlink, DirBuilderExt};
 
     #[test]
     fn retained_archive_uses_exact_length_and_preserves_private_guards() -> Result<()> {

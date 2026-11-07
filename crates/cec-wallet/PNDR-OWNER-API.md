@@ -102,6 +102,21 @@ guard. Other operations on that transport retain 120 seconds. This changes no ab
 HTTP I/O allowance, signed policy, service lifetime, quota or unknown-decision
 handling; missing replies retain possible exposure and the original reservations.
 
+At the coordinator-to-provider control boundary, exact S04 roots using I5
+capacity share one 120-second response budget across reconciliation phases,
+clipped by the original caller deadline. A later phase cannot renew that budget;
+standalone selected publication reads also have a finite 120-second budget.
+Other exchanges, request ingress and writes retain their 10-second limits, and
+native HTTP I/O retains 30 seconds. The existing blocking socket connection is
+not covered by a hard wall-clock bound. Missing replies remain uncertain and do
+not trigger an automatic resend, new proof, refund or reservation release.
+
+Provider reads reuse authenticated object bytes, receipts and metadata only
+within one complete, write-locked audit or ledger call. Every later request
+still checks all physical objects, current authority, funding, expiry and
+accounting. Requested payload reuse stays within the existing response bound;
+corruption in any object still refuses the entire response.
+
 S28 protection evidence retains every physical catalog association, including
 separate object IDs for identical ciphertext, within the selected capacity and
 response-byte limits. The recipient obligation still permits only its exact
@@ -363,8 +378,8 @@ S04 adds [`swap_owner::Command`](src/swap_owner.rs) through
 [`S04 local selection`](../../docs/swaps/nam-swap-contract.md#selected-s04-local-scope-and-evidence-boundary)
 requires four fixed validators at 12,000ms, loopback APIs, original pinned
 workers/services and exact `CEC-SWAPS/S04/r1`, optional `p1`, or owner-authorized
-`r2` through `r8` in the retained swaps worktree. Earlier runs and their guarded
-state remain retained; the owner authorized conditional fresh `r7`/`r8` after
+`r2` through `r10` in the retained swaps worktree. Earlier runs and their guarded
+state remain retained; the owner authorized conditional fresh `r9`/`r10` after
 an identified cause or correction, never automatic retries. This interface is implemented; its native/recovery acceptance
 journeys are pending execution. It grants no external-chain or public authority.
 

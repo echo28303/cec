@@ -383,7 +383,9 @@ impl PinnedArchiveWorker {
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R5
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R6
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R7
-                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R8 => {
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R8
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R9
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R10 => {
                         crate::pndr_owner_restore::recovery_imported_guarded_resume(recovery)?
                     }
                 }

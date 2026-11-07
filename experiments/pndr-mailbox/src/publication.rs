@@ -4,10 +4,10 @@
 pub mod send_wire;
 #[path = "../../../crates/cec-core/src/pndr_publication.rs"]
 pub mod wire;
-use super::super::{Error, Result, metric};
+use super::super::{metric, Error, Result};
 use super::admission::Association;
 use super::journal::{self as j, Capability12};
-use super::{Store, durability};
+use super::{durability, Store};
 use rocksdb::WriteBatch;
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{Capacity, Id, Pair, Record, Statement};
@@ -3247,7 +3247,7 @@ mod observation_capacity_tests {
 #[cfg(test)]
 mod historical_audit_tests {
     use super::*;
-    use crate::{Metrics, admission as a, catalog as c, metric, protocol as p, store::Limits};
+    use crate::{admission as a, catalog as c, metric, protocol as p, store::Limits, Metrics};
     use std::{os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc};
 
     struct FixedClock;
@@ -3312,13 +3312,39 @@ mod historical_audit_tests {
         j::Enrollment,
         j::Credentials,
     )> {
+        fixture_sized_capacity(
+            root,
+            metrics,
+            seed,
+            object_count,
+            object_bytes,
+            Capacity::S28LocalV1,
+        )
+    }
+    fn fixture_sized_capacity(
+        root: &std::path::Path,
+        metrics: Arc<Metrics>,
+        seed: u8,
+        object_count: u8,
+        object_bytes: usize,
+        capacity: Capacity,
+    ) -> Result<(
+        Store,
+        Vec<wire::Closure>,
+        Vec<Vec<u8>>,
+        j::Enrollment,
+        j::Credentials,
+    )> {
         let namespace = [2; 32];
-        let policy = a::Policy::s28_local([3; 32], [4; 32], 100)?;
+        let policy = match capacity {
+            Capacity::S28LocalV1 => a::Policy::s28_local([3; 32], [4; 32], 100)?,
+            Capacity::DposI5LocalV1 => a::Policy::dpos_i5_local([3; 32], [4; 32], 100)?,
+        };
         let stage = [5; 32];
         let sponsor = [6; 32];
         let grants = vec![
             p::Grant {
-                capacity: Capacity::S28LocalV1,
+                capacity,
                 namespace,
                 id: stage,
                 right: 1,
@@ -3328,7 +3354,7 @@ mod historical_audit_tests {
                 generation: 1,
             },
             p::Grant {
-                capacity: Capacity::S28LocalV1,
+                capacity,
                 namespace,
                 id: [7; 32],
                 right: 2,
@@ -3358,12 +3384,7 @@ mod historical_audit_tests {
         let lane_id = [10; 32];
         let lane = j::LaneFields {
             lane: lane_id,
-            config: Capacity::S28LocalV1.config_binding(
-                namespace,
-                policy.account,
-                policy.id,
-                lane_id,
-            ),
+            config: capacity.config_binding(namespace, policy.account, policy.id, lane_id),
             writer_generation: 1,
             writer_session: [11; 32],
             writer_grant: [12; 32],
@@ -3745,7 +3766,7 @@ mod historical_audit_tests {
             io::{Read, Write},
             net::Shutdown,
             os::unix::net::UnixStream,
-            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
             thread,
             time::Duration,
         };
@@ -3776,11 +3797,17 @@ mod historical_audit_tests {
                 .create(&path)
                 .map_err(|_| Error::StorageUnavailable)?;
             let metrics = Arc::new(Metrics::default());
+            let capacity = if current {
+                Capacity::DposI5LocalV1
+            } else {
+                Capacity::S28LocalV1
+            };
             let (a, ac, _, ae, credentials) =
-                fixture_with_credentials(&path.join("a"), metrics.clone(), 17)?;
-            let (b, bc, _, be, _) = fixture_with_credentials(&path.join("b"), metrics.clone(), 18)?;
+                fixture_sized_capacity(&path.join("a"), metrics.clone(), 17, 3, 64, capacity)?;
+            let (b, bc, _, be, b_credentials) =
+                fixture_sized_capacity(&path.join("b"), metrics.clone(), 18, 3, 64, capacity)?;
             let pair = Pair {
-                capacity: Capacity::S28LocalV1,
+                capacity,
                 original: [1; 160],
                 domains: [&ae, &be].map(|e| wire::Domain {
                     service: *e.pin.service(),
@@ -3815,14 +3842,24 @@ mod historical_audit_tests {
                 next_grants: [ZERO; 2],
             };
             checked(statement.encode())?;
+            let prepared_a = if current {
+                Some(a.publication_prepare(&credentials.writer, &statement, None)?)
+            } else {
+                None
+            };
+            let credentials = if current { b_credentials } else { credentials };
+            let server_root = path.join(if current { "b" } else { "a" });
             drop(a);
-            let mut node = Node::open_with_clock(&path.join("a"), metrics, Arc::new(FixedClock))?;
+            drop(b);
+            let mut node = Node::open_with_clock(&server_root, metrics, Arc::new(FixedClock))?;
             let calls = Arc::new(AtomicUsize::new(0));
             let observed = calls.clone();
+            let delay = Arc::new(AtomicU64::new(if current { 11000 } else { 2100 }));
+            let work_delay = delay.clone();
             node.set_hook(Arc::new(move |stage| {
                 if stage == Stage::BeforeWork {
                     observed.fetch_add(1, Ordering::SeqCst);
-                    thread::sleep(Duration::from_millis(2100));
+                    thread::sleep(Duration::from_millis(work_delay.load(Ordering::SeqCst)));
                 }
                 Ok(())
             }));
@@ -3843,12 +3880,27 @@ mod historical_audit_tests {
                 PREPARE,
                 &credentials.writer,
                 statement.request,
-                &prepare_body(&statement, None)?,
+                &prepare_body(&statement, prepared_a.as_ref())?,
                 pair.capacity,
             )?;
             let exchange = || -> Result<Vec<u8>> {
-                let mut stream = UnixStream::connect(path.join("a/m.sock"))
+                let mut stream = UnixStream::connect(server_root.join("m.sock"))
                     .map_err(|_| Error::StorageUnavailable)?;
+                if current {
+                    let deadline = crate::laboratory::s04_publication_deadline(
+                        std::path::Path::new(crate::laboratory::PRIVATE_SWAPS_S04),
+                        pair.capacity,
+                        &request,
+                    )?;
+                    let _scope = crate::laboratory::s23_request_scope(deadline);
+                    return Ok(crate::laboratory::exchange_connected(
+                        stream,
+                        &request,
+                        MAX_WIRE,
+                        Some(Duration::from_secs(120)),
+                    )?
+                    .to_vec());
+                }
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .map_err(|_| Error::StorageUnavailable)?;
@@ -3861,12 +3913,26 @@ mod historical_audit_tests {
                     .map_err(|_| Error::PersistenceUncertain)?;
                 Ok(raw)
             };
+            let started = std::time::Instant::now();
             let raw = exchange()?;
+            if current {
+                assert!(started.elapsed() >= Duration::from_secs(10));
+                delay.store(25, Ordering::SeqCst);
+            }
             let id = checked(statement.identity())?;
             let saved = retained.publication_get(&credentials.read, id)?;
-            assert_eq!(saved.records.len(), 1);
-            let record = &saved.records[0];
-            checked(record.matches(&statement, wire::PREPARED_A))?;
+            assert_eq!(saved.records.len(), if current { 2 } else { 1 });
+            let phase = if current {
+                wire::PREPARED_B
+            } else {
+                wire::PREPARED_A
+            };
+            let record = saved
+                .records
+                .iter()
+                .find(|r| r.fields().phase == phase)
+                .ok_or(Error::IntegrityFailure)?;
+            checked(record.matches(&statement, phase))?;
             checked(wire::Record::parse(record.bytes(), &pair))?;
             if current {
                 assert_eq!(
@@ -3882,7 +3948,7 @@ mod historical_audit_tests {
             // A reply loss never re-signs or charges the exact prepared retry.
             assert_eq!(
                 retained
-                    .publication_prepare(&credentials.writer, &statement, None)?
+                    .publication_prepare(&credentials.writer, &statement, prepared_a.as_ref())?
                     .bytes(),
                 record.bytes()
             );
@@ -3895,9 +3961,95 @@ mod historical_audit_tests {
             }
             assert_eq!(retained.publication_state()?.encode(), before_state);
             assert_eq!(retained.publication_funding()?.encode(), before_funding);
+            if current {
+                // This is the production transport with a shorter inherited
+                // absolute parent. A reply loss does not replay the mutation.
+                delay.store(300, Ordering::SeqCst);
+                let before_calls = calls.load(Ordering::SeqCst);
+                {
+                    let _parent = crate::laboratory::s23_request_scope(
+                        std::time::Instant::now() + Duration::from_millis(80),
+                    );
+                    assert!(matches!(exchange(), Err(Error::PersistenceUncertain)));
+                    // Another phase under the same parent cannot renew it or
+                    // dispatch the same mutation again after this timeout.
+                    assert!(matches!(exchange(), Err(Error::Invalid)));
+                }
+                thread::sleep(Duration::from_millis(350));
+                assert_eq!(calls.load(Ordering::SeqCst), before_calls + 1);
+                assert_eq!(retained.publication_state()?.encode(), before_state);
+                assert_eq!(retained.publication_funding()?.encode(), before_funding);
+                delay.store(25, Ordering::SeqCst);
+                let reconciled = exchange()?;
+                assert_eq!(
+                    response_body_for_capacity(
+                        &reconciled,
+                        PREPARE,
+                        &statement.request,
+                        pair.capacity
+                    )?,
+                    record.bytes()
+                );
+                assert_eq!(retained.publication_state()?.encode(), before_state);
+                assert_eq!(retained.publication_funding()?.encode(), before_funding);
+                let before_calls = calls.load(Ordering::SeqCst);
+                {
+                    let _expired = crate::laboratory::s23_request_scope(
+                        std::time::Instant::now() - Duration::from_millis(1),
+                    );
+                    assert!(matches!(exchange(), Err(Error::Invalid)));
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), before_calls);
+                for (work, capacity, raw) in [
+                    (
+                        std::path::Path::new(crate::laboratory::PRIVATE_DPOS_S06),
+                        pair.capacity,
+                        request.to_vec(),
+                    ),
+                    (
+                        std::path::Path::new(crate::laboratory::PRIVATE_SWAPS_S04),
+                        Capacity::S28LocalV1,
+                        request.to_vec(),
+                    ),
+                    (
+                        std::path::Path::new(crate::laboratory::PRIVATE_SWAPS_S04),
+                        pair.capacity,
+                        request[..request.len() - 1].to_vec(),
+                    ),
+                ] {
+                    assert!(matches!(
+                        crate::laboratory::s04_publication_deadline(work, capacity, &raw),
+                        Err(Error::Invalid)
+                    ));
+                    assert!(crate::laboratory::exchange_s04_publication(
+                        work,
+                        capacity,
+                        &server_root.join("absent.sock"),
+                        &raw,
+                    )
+                    .is_err());
+                }
+                let mut invalid_op = request.to_vec();
+                invalid_op[13] = 255;
+                assert!(matches!(
+                    crate::laboratory::s04_publication_deadline(
+                        std::path::Path::new(crate::laboratory::PRIVATE_SWAPS_S04),
+                        pair.capacity,
+                        &invalid_op,
+                    ),
+                    Err(Error::Invalid)
+                ));
+                assert!(crate::laboratory::exchange_s04_publication(
+                    std::path::Path::new(crate::laboratory::PRIVATE_SWAPS_S04),
+                    pair.capacity,
+                    &server_root.join("absent.sock"),
+                    &invalid_op,
+                )
+                .is_err());
+            }
             let completed = calls.load(Ordering::SeqCst);
             for slow in [false, true] {
-                let mut stream = UnixStream::connect(path.join("a/m.sock"))
+                let mut stream = UnixStream::connect(server_root.join("m.sock"))
                     .map_err(|_| Error::StorageUnavailable)?;
                 stream
                     .set_read_timeout(Some(Duration::from_secs(4)))
@@ -3916,15 +4068,13 @@ mod historical_audit_tests {
                 stream
                     .read_to_end(&mut refusal)
                     .map_err(|_| Error::StorageUnavailable)?;
-                assert!(
-                    response_body_for_capacity(
-                        &refusal,
-                        PREPARE,
-                        &statement.request,
-                        pair.capacity
-                    )
-                    .is_err()
-                );
+                assert!(response_body_for_capacity(
+                    &refusal,
+                    PREPARE,
+                    &statement.request,
+                    pair.capacity
+                )
+                .is_err());
                 assert_eq!(calls.load(Ordering::SeqCst), completed);
             }
             retained.audit_inner()?;
@@ -4509,14 +4659,12 @@ mod historical_audit_tests {
             .db
             .write_opt(batch, &durability())
             .map_err(|_| Error::PersistenceUncertain)?;
-        assert!(
-            store
-                .publication_validate_historical_closure(
-                    &closures[2],
-                    &mut HistoricalClosureAudit::default()
-                )
-                .is_err()
-        );
+        assert!(store
+            .publication_validate_historical_closure(
+                &closures[2],
+                &mut HistoricalClosureAudit::default()
+            )
+            .is_err());
         let mut batch = WriteBatch::default();
         batch.put(&protection_key, &original);
         batch.delete(&object_key);

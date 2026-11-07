@@ -1,8 +1,8 @@
 //! Current local provider composition. Private files keep authority out of argv.
 use super::{
-    Error, Metrics, Result, admission as a, catalog as c, journal as j, protocol as p,
-    publication as v,
+    admission as a, catalog as c, journal as j, protocol as p, publication as v,
     store::{Limits, Store},
+    Error, Metrics, Result,
 };
 use std::{
     io::{Read, Write},
@@ -460,7 +460,11 @@ pub(crate) fn write_exchange_request(stream: &mut UnixStream, mut request: &[u8]
 }
 
 pub fn need(b: bool) -> Result<()> {
-    if b { Ok(()) } else { Err(Error::Invalid) }
+    if b {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
 }
 pub fn random() -> Result<p::Id> {
     let mut id = [0; 32];
@@ -887,6 +891,51 @@ fn provision_domain(
 pub fn exchange(endpoint: &Path, request: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>> {
     exchange_with_response_deadline(endpoint, request, max, None)
 }
+/// Selected S04 control publication only. The absolute allowance starts before
+/// dispatch and cannot extend an inherited request parent. A missing reply is
+/// still uncertain; this performs exactly one exchange.
+pub fn exchange_s04_publication(
+    work: &Path,
+    capacity: v::wire::Capacity,
+    endpoint: &Path,
+    request: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let deadline = s04_publication_deadline(work, capacity, request)?;
+    let _scope = s23_request_scope(deadline);
+    exchange_with_response_deadline(
+        endpoint,
+        request,
+        v::MAX_WIRE,
+        Some(Duration::from_secs(120)),
+    )
+}
+pub(crate) fn s04_publication_deadline(
+    work: &Path,
+    capacity: v::wire::Capacity,
+    request: &[u8],
+) -> Result<Instant> {
+    need(
+        current_local_root(work).is_some_and(|root| is_swaps_s04_root(&root))
+            && capacity == v::wire::Capacity::DposI5LocalV1
+            && request.len() >= 4 + v::HEADER
+            && request.len() <= v::MAX_WIRE
+            && request.get(4..13) == Some(b"PNDRPUBQ\x01")
+            && (v::PREPARE..=v::CURRENT_WRITER_AUTHORITY).contains(&request[13])
+            && u32::from_be_bytes(request[..4].try_into().map_err(|_| Error::Invalid)?) as usize
+                == request.len() - 4
+            && u32::from_be_bytes(
+                request[v::HEADER..4 + v::HEADER]
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            ) as usize
+                == request.len() - 4 - v::HEADER
+            && request.len() - 4 - v::HEADER <= capacity.max_body(),
+    )?;
+    let now = Instant::now();
+    let deadline = s23_scoped_deadline(now + Duration::from_secs(120));
+    need(deadline > now)?;
+    Ok(deadline)
+}
 /// Current provider startup readiness only: a complete authenticated catalog
 /// HEAD request, bounded by the existing common startup deadline.
 pub fn exchange_catalog_head_until(
@@ -1000,7 +1049,7 @@ fn exchange_with_response_deadline(
     address.check_current().map_err(|error| {
         exchange_failure("PIN_AFTER_CONNECT", Error::StorageUnavailable, Some(&error))
     })?;
-    let mut stream = connected
+    let stream = connected
         .map_err(|error| exchange_failure("CONNECT", Error::StorageUnavailable, Some(&error)))?;
     let current = std::fs::symlink_metadata(endpoint).map_err(|error| {
         exchange_failure(
@@ -1025,6 +1074,16 @@ fn exchange_with_response_deadline(
         } == 0
             && peer.uid == unsafe { libc::geteuid() },
     )?;
+    exchange_connected(stream, request, max, response_budget)
+}
+// The validated socket and disposable genuine-provider tests share the exact
+// request/response implementation; socket path and peer checks stay above.
+pub(crate) fn exchange_connected(
+    mut stream: UnixStream,
+    request: &[u8],
+    max: usize,
+    response_budget: Option<Duration>,
+) -> Result<Zeroizing<Vec<u8>>> {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|error| {
@@ -1077,8 +1136,8 @@ pub fn observation_exchange(
     request: &[u8],
     max: usize,
 ) -> std::result::Result<Zeroizing<Vec<u8>>, ObservationExchangeError> {
-    use ObservationExchangeError::{Fault, Unavailable};
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use ObservationExchangeError::{Fault, Unavailable};
     inside(endpoint).map_err(Fault)?;
     super::private_root(endpoint.parent().ok_or(Fault(Error::Denied))?).map_err(Fault)?;
     let meta = match std::fs::symlink_metadata(endpoint) {
@@ -1487,7 +1546,7 @@ mod current_local_policy_tests {
         }
         let parent = Path::new(PRIVATE_SWAPS_S04).parent().unwrap();
         for name in [
-            "r9",
+            "r11",
             "run-00",
             "run-02",
             "run-03",
