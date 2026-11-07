@@ -313,25 +313,36 @@ class Journey(base.Journey):
             and cp.commit == (corpus/f'commit-{through}.json').read_bytes(),'S06_INDEPENDENT_PUBLIC_HISTORY',seconds=60)
         self.history_through = through
 
-    def start_native(self):
+    def start_native(self,deadline_ns=None):
+        if deadline_ns is not None:
+            need(self.active_indices == [1,2,3] and (base.ROOT/'operator-offline.json').is_file()
+                 and read(base.ROOT/'operator-offline.json').get('never_restart') is True,
+                 'S06_REMAINING_SURVIVORS_ONLY')
         if not (base.ROOT/'operator-offline.json').exists():return self.lifecycle('s06-native-start','start')
         # Resume only the three retained target slots. Whole Run.start would
         # restart the explicitly retired source signer.
         with self.run.lock():
             self.run.require_reference_signing(); self.run.enforce_workload_envelope()
             processes = self.run.processes()
-            for i in self.active_indices:self.run.spawn(self.nodes[i],'node',processes)
-            for i in self.active_indices:
-                host,port = self.nodes[i]['abci_address'].rsplit(':',1)
-                deadline = time.monotonic()+300
-                while True:
-                    try:
-                        with socket.create_connection((host,int(port)),timeout=.2):break
-                    except OSError:
-                        need(time.monotonic()<deadline,'S06_RETAINED_TARGET_ABCI_STARTUP'); time.sleep(.1)
-            for i in self.active_indices:self.run.spawn(self.nodes[i],'engine',processes)
-            self.run.save_processes(processes)
-        self.until(self.height,lambda h:h>0,'S06_RETAINED_THREE_READY',seconds=300)
+            try:
+                def launch(i,kind):
+                    if deadline_ns is not None:need(time.monotonic_ns() < deadline_ns,'S06_NATIVE_STARTUP_PARENT_EXPIRED')
+                    self.run.spawn(self.nodes[i],kind,processes)
+                    if deadline_ns is not None:need(time.monotonic_ns() < deadline_ns,'S06_NATIVE_STARTUP_PARENT_EXPIRED')
+                for i in self.active_indices:launch(i,'node')
+                for i in self.active_indices:
+                    host,port = self.nodes[i]['abci_address'].rsplit(':',1)
+                    deadline = min(time.monotonic()+300,deadline_ns/10**9) if deadline_ns is not None else time.monotonic()+300
+                    while True:
+                        try:
+                            with socket.create_connection((host,int(port)),timeout=.2):break
+                        except OSError:
+                            need(time.monotonic()<deadline,'S06_RETAINED_TARGET_ABCI_STARTUP'); time.sleep(.1)
+                for i in self.active_indices:launch(i,'engine')
+            finally:self.run.save_processes(processes)
+        left = min(300,(deadline_ns-time.monotonic_ns())/10**9) if deadline_ns is not None else 300
+        need(left > 0,'S06_NATIVE_STARTUP_PARENT_EXPIRED')
+        self.until(self.height,lambda h:h>0,'S06_RETAINED_THREE_READY',seconds=left)
 
     def stop_operator(self):
         root = base.ROOT
@@ -567,6 +578,9 @@ class Journey(base.Journey):
 
     def settle(self,label,owner,operation):
         root = base.ROOT
+        if label == 'restored-close-exit' and owner == 1:
+            actual = self.original_close_remaining_stage16_completion()
+            if actual is not None:return actual
         if (root/'results'/f'{label}-confirmed.json').exists():
             if (root/'requests'/f'{label}-session.json').exists():
                 closed = root/'results'/f'{label}-session-finished.json'
@@ -662,15 +676,375 @@ class Journey(base.Journey):
         self.history(effective+1)
         return effective
 
-    def readiness_gate(self,label,deadline=None):
+    def _remaining_close_boot_id(self):
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+    def _remaining_close_cut_ids(self,label=None):
+        rows = [read(p) for p in (base.ROOT/'results').glob('handover-*.json')
+                if re.fullmatch(r'handover-[0-9]+',p.stem)]
+        ids = sorted(row['pin']['transition_id_hex'] for row in rows
+                     if label is None or row.get('gate_label') == label)
+        need(all(re.fullmatch(r'[0-9a-f]{64}',item) for item in ids)
+             and len(set(ids)) == len(ids) <= (50 if label is None else 2),
+             'S06_REMAINING_UNCHANGED_CUT_CAPACITY')
+        return ids
+
+    def _remaining_close_stage16_inputs(self,selection_path,active=False):
+        root = base.ROOT
+        label = 'restored-close-exit'
+        need(root == ROOTS[1] and selection_path == root/'results/remaining-stage16-selection.json'
+             and selection_path.is_file() and not selection_path.is_symlink(),
+             'S06_REMAINING_EXPLICIT_SELECTION')
+        value = read(selection_path)
+        identifier = lambda item:isinstance(item,str) and re.fullmatch(r'[0-9a-f]{64}',item) is not None
+        need(value.get('schema') == 'cec-dpos-s06-original-close-remaining-stage16-v1'
+             and value.get('root') == str(root) and value.get('label') == label and value.get('owner') == 1
+             and value.get('old_deadline_ns') == 325339045914800
+             and value.get('retained_history_through') == 4036 and value.get('phase_height') == 4035
+             and value.get('stopped_native_height') == 4041
+             and value.get('runtime_sha256') == sha(root/'runtime.json')
+             and value.get('native_manifest_sha256') == sha(root/'native/manifest.json')
+             and all(identifier(value.get(key)) for key in ('plan','transaction','candidate_sha256','controller_sha256')),
+             'S06_REMAINING_EXACT_ORIGINAL_CONTEXT')
+        need(type(value.get('created_ns')) is int and type(value.get('deadline_ns')) is int
+             and value['old_deadline_ns'] < value['created_ns'] < value['deadline_ns']
+             and value['deadline_ns']-value['created_ns'] <= 7200*10**9,
+             'S06_REMAINING_BOUNDED_NEW_ALLOWANCE')
+        if active:
+            need(value.get('boot_id') == self._remaining_close_boot_id()
+                 and value['created_ns'] <= time.monotonic_ns() < value['deadline_ns'] <= self.capture.deadline_ns
+                 and value['controller_sha256'] == sha(Path(__file__)),
+                 'S06_REMAINING_CURRENT_ALLOWANCE')
+        def pinned(path,digest):
+            need(identifier(digest) and path.is_file() and not path.is_symlink()
+                 and path.resolve() == path and sha(path) == digest,'S06_REMAINING_IMMUTABLE_BINDING')
+        artifacts = value.get('artifact_bindings',{})
+        need(set(artifacts) == {'controller','owner','daemon'},'S06_REMAINING_EFFECTIVE_ARTIFACTS')
+        patterns = dict(controller=r'controller-selection-[0-9a-f]{64}\.json',
+                        owner=r'owner-selection-[0-9a-f]{64}\.json',
+                        daemon=r'provider-daemon-selection-[0-9a-f]{64}\.json')
+        for role,row in artifacts.items():
+            need(re.fullmatch(patterns[role],row.get('path','')) is not None,'S06_REMAINING_EFFECTIVE_ARTIFACTS')
+            pinned(root/row['path'],row.get('sha256'))
+        controller = read(root/artifacts['controller']['path'])
+        need(controller.get('controller_sha256') == value['controller_sha256'],
+             'S06_REMAINING_EFFECTIVE_ARTIFACTS')
+        if active:
+            need(self.controller_selection == root/artifacts['controller']['path']
+                 and artifacts['owner']['path'] == f'owner-selection-{self.owner_build}.json'
+                 and artifacts['daemon']['path'] == 'provider-daemon-selection-'+self.controller_correction['provider_daemon_build_id']+'.json',
+                 'S06_REMAINING_EFFECTIVE_ARTIFACTS')
+        nine = {f'requests/{label}-prepare.json',f'requests/{label}-prepare.retained',
+                f'requests/{label}-session.json',f'results/{label}-session.json',
+                f'results/{label}-prepare.json',f'results/{label}-session-finished.json',
+                f'results/readiness-gate-{label}-submit.json',
+                f'requests/{label}-prove.json',f'requests/{label}-prove.retained'}
+        other = {f'results/{label}-serial-started.json',f'results/{label}-prove.json',
+                 f'results/{label}-prove-candidate.json',f'results/{label}-proof-observation13.json',
+                 f'requests/{label}-candidate-check15.json',f'requests/{label}-candidate-check15.retained',
+                 f'results/{label}-candidate-check15.json'}
+        need(set(value.get('bindings',{})) == nine|other,'S06_REMAINING_EXACT_INPUT_SET')
+        for name,digest in value['bindings'].items():pinned(root/name,digest)
+        original = read(root/f'requests/{label}-prepare.json')
+        operation = original.get('operation',{})
+        need(original == dict(schema='cec-dpos-s06-command-v1',label=label+'-prepare',owner=1,
+                             operation=dict(op='close',fee=1,claim=operation.get('claim')))
+             and type(operation.get('fee')) is int and identifier(operation.get('claim')),
+             'S06_REMAINING_ORIGINAL_CLOSE')
+        prepared = read(root/f'results/{label}-prepare.json')['response']['staking']
+        need(prepared['plan'] == value['plan'] and prepared['original'] == operation
+             and prepared['action'] == 7 and prepared['fee'] == 1 and prepared['payout_atoms'] == 0
+             and prepared['input_claims'] == [operation['claim']], 'S06_REMAINING_ORIGINAL_PREPARATION')
+        for suffix,op in (('prove','prove'),('candidate-check15','check')):
+            need(read(root/f'requests/{label}-{suffix}.json') == dict(schema='cec-dpos-s06-command-v1',
+                 label=label+'-'+suffix,owner=1,operation=dict(op=op,plan=value['plan'])),
+                 'S06_REMAINING_EXACT_ORIGINAL_PLAN_COMMAND')
+        session = read(root/f'requests/{label}-session.json')
+        need(session.get('schema') == 'cec-dpos-s06-owner-session-v1'
+             and session.get('label') == label and session.get('owner') == 1
+             and session.get('prepare_request_sha256') == value['bindings'][f'requests/{label}-prepare.json'],
+             'S06_REMAINING_OLD_SESSION_UNCHANGED')
+        old_gate = read(root/f'results/readiness-gate-{label}-submit.json')
+        need(old_gate == dict(schema='cec-dpos-s06-readiness-gate-v1',label=label+'-submit',deadline_ns=value['old_deadline_ns']),
+             'S06_REMAINING_OLD_GATE_UNCHANGED')
+        old_finished = read(root/f'results/{label}-session-finished.json')
+        need(old_finished.get('schema') == 'cec-dpos-s06-owner-session-finished-v1'
+             and old_finished.get('label') == label and old_finished.get('owner') == 1
+             and old_finished.get('healthy') is True and old_finished.get('operation_complete') is False,
+             'S06_REMAINING_OLD_SESSION_UNCHANGED')
+        began = read(root/f'results/{label}-serial-started.json')
+        need(began.get('schema') == 'cec-dpos-s06-original-close-serial-started-v1'
+             and began['deadline_ns'] == value['old_deadline_ns']
+             and set(began['pins']) == nine-{f'requests/{label}-prove.json',f'requests/{label}-prove.retained'}
+             and all(value['bindings'][name] == digest for name,digest in began['pins'].items()),
+             'S06_REMAINING_SERIAL12_UNCHANGED')
+        status_response = read(root/f'results/{label}-proof-observation13.json')['response']
+        status = status_response.get('staking') or {}
+        plans = [row for row in status.get('plans',[]) if row['plan'] == value['plan']]
+        claims = [row for row in status.get('claims',[]) if row['claim'] == operation['claim']]
+        need(status_response.get('status') == 'observed' and status_response.get('error_code') is None
+             and status.get('schema') == 'cec-dpos-owner-status-v1'
+             and len(plans) == 1 and plans[0]['proof_started'] is True
+             and plans[0]['tx'] == value['transaction'] and plans[0]['submission_reply'] is None
+             and plans[0]['confirmed'] is None and plans[0]['action'] == 7
+             and plans[0]['inputs'] == prepared['input_claims'] and plans[0]['nullifiers'] == prepared['inputs']
+             and plans[0]['outputs'] == prepared['outputs'] and len(claims) == 1 and claims[0]['locked'] is True,
+             'S06_REMAINING_ACTUAL_STATUS14')
+        candidate = read(root/f'results/{label}-prove-candidate.json')
+        need(candidate['transaction'] == value['transaction'] and candidate['candidate_sha256'] == value['candidate_sha256']
+             and base.hashlib.sha256(base64.b64decode(candidate['candidate_b64'],validate=True)).hexdigest() == value['candidate_sha256'],
+             'S06_REMAINING_EXACT_EXPORTED_CANDIDATE')
+        proved = [row for row in read(root/f'results/{label}-prove.json')['status']['plans'] if row['plan'] == value['plan']]
+        # Check15 lost its first reply; its retained query returned Status,
+        # not Check's eligible DTO. Keep those exact bytes as unresolved history.
+        # Normal prepare_submit still calls dpos_checked_candidate itself.
+        need(len(proved) == 1 and proved[0]['tx'] == value['transaction'] and proved[0]['proof_started'] is True,
+             'S06_REMAINING_ACTUAL_QUERY_EXPORT15')
+        evidence = value.get('evidence',{})
+        need(set(evidence) == {'status14','export15','cleanup15','all_stop15'},'S06_REMAINING_ACTUAL_EVIDENCE')
+        folder = C/'.local/dpos-s06-finish-session/preparation-observation-proposal01'
+        filenames = dict(status14='original-proof-observation14-result.json',
+                         export15='original-candidate-export15-observation.json',cleanup15='data-only-stop15.json',
+                         all_stop15='stop-audit-candidate-export15.json')
+        for role,row in evidence.items():
+            path = Path(row['path'])
+            need(path.parent == folder and path.name == filenames[role],
+                 'S06_REMAINING_ACTUAL_EVIDENCE')
+            pinned(path,row.get('sha256'))
+        observed = read(Path(evidence['status14']['path']))
+        need(observed.get('proof_started') is True and observed.get('candidate_present') is True
+             and observed.get('submission_recorded') is False and observed.get('confirmed') is None
+             and observed.get('original_claim_locked') is True
+             and observed.get('result_sha256') == value['bindings'][f'results/{label}-proof-observation13.json'],
+             'S06_REMAINING_ACTUAL_STATUS14')
+        exported = read(Path(evidence['export15']['path']))
+        need(exported.get('status') == 'PASS_EXISTING_ORIGINAL_CANDIDATE_EXPORT_CHECK15_UNRESOLVED'
+             and exported.get('check15_eligible') == 'UNKNOWN_REPLY_LOST_STATUS_ONLY'
+             and exported.get('original_query_result_sha256') == value['bindings'][f'results/{label}-prove.json']
+             and exported.get('candidate_file_sha256') == value['bindings'][f'results/{label}-prove-candidate.json']
+             and exported.get('check_result_sha256') == value['bindings'][f'results/{label}-candidate-check15.json'],
+             'S06_REMAINING_ACTUAL_EXPORT15_CHECK_UNRESOLVED')
+        cleanup = read(Path(evidence['cleanup15']['path']))
+        audit = read(Path(evidence['all_stop15']['path']))
+        need(cleanup.get('success') is False and cleanup.get('clock_error') is None
+             and cleanup.get('native_services_started') is False and cleanup.get('native_process_ledger_unchanged') is True
+             and audit.get('status') == 'PASS_ORIGINAL_CANDIDATE_EXPORT_CHECK_UNRESOLVED_ALL_OWNED_STOPPED'
+             and audit.get('stopped_native_height') == value['stopped_native_height']
+             and audit.get('native_process_ledger_sha256') == value['native_ledger_before']['sha256']
+             and all(key in audit and not audit[key] for key in
+                     ('live_matching_identities','remaining_group_or_session_members','unreadable_owned_processes')),
+             'S06_REMAINING_ACTUAL_ALL_STOP15')
+        need(value.get('gate_cut_ids_before') == [] and len(value.get('global_cut_ids_before',[])) == 19
+             and len(set(value['global_cut_ids_before'])) == 19
+             and all(identifier(item) for item in value['global_cut_ids_before']),
+             'S06_REMAINING_ORIGINAL_COUNTS')
+        if active:
+            need(value['gate_cut_ids_before'] == self._remaining_close_cut_ids(label+'-submit')
+                 and value['global_cut_ids_before'] == self._remaining_close_cut_ids(),
+                 'S06_REMAINING_ORIGINAL_COUNTS')
+        return value
+
+    def _remaining_close_no_attempt(self):
+        for folder in ('requests','results'):
+            for suffix in ('submit','confirmed'):
+                need(not any((base.ROOT/folder).glob('restored-close-exit-'+suffix+'*')),
+                     'S06_REMAINING_NO_PREVIOUS_SUBMIT_OR_CONFIRM')
+        need('CEC_DPOS_S06_SESSION' not in os.environ,'S06_REMAINING_NO_OLD_SESSION_ATTACH')
+
+    def _remaining_close_native_ready(self,context,deadline):
+        need(context is getattr(self,'_remaining_close_stage16',None),'S06_EXPLICIT_REMAINING_STAGE_REQUIRED')
+        self.readiness_gate('restored-close-exit-submit',deadline,context)
+        # Original immutable bindings remain checked; the mutable process ledger
+        # is deliberately excluded once the selected startup can append to it.
+        self._remaining_close_stage16_inputs(context['selection_path'])
+        if not context['native_started']:
+            need(not context['native_start_attempted'],'S06_REMAINING_NATIVE_START_ONCE')
+            context['native_start_attempted'] = True
+            need(threading.current_thread() is threading.main_thread(),'S06_REMAINING_MAIN_THREAD_STARTUP')
+            remaining = (context['deadline_ns']-time.monotonic_ns())/10**9
+            need(remaining > 0,'S06_NATIVE_STARTUP_PARENT_EXPIRED')
+            old_handler,old_timer = signal.getsignal(signal.SIGALRM),signal.getitimer(signal.ITIMER_REAL)
+            if old_timer[0] > 0:remaining = min(remaining,old_timer[0])
+            started = time.monotonic()
+            def expired(signum,frame):raise RuntimeError('S06_NATIVE_STARTUP_PARENT_EXPIRED')
+            signal.signal(signal.SIGALRM,expired); signal.setitimer(signal.ITIMER_REAL,remaining)
+            try:self.start_native(deadline_ns=context['deadline_ns'])
+            finally:
+                signal.setitimer(signal.ITIMER_REAL,0); signal.signal(signal.SIGALRM,old_handler)
+                if old_timer[0] > 0:
+                    signal.setitimer(signal.ITIMER_REAL,max(.000001,old_timer[0]-(time.monotonic()-started)),old_timer[1])
+            context['native_started'] = True
+            save(base.ROOT/'results/remaining-stage16-native-ready.json',dict(
+                schema='cec-dpos-s06-remaining-stage16-native-ready-v1',deadline_ns=context['deadline_ns'],
+                started_sha256=context['started_sha256'],survivors=[1,2,3],ready_ns=time.monotonic_ns()))
+        self.handover('restored-close-exit-submit',deadline,remaining_stage=context)
+
+    def continue_original_close_remaining_stage16(self,selection_path):
+        """Explicit first Submit of one already-proved Close. Never auto-loaded."""
+        root = base.ROOT
+        started_path = root/'results/remaining-stage16-started.json'
+        completed_path = root/'results/remaining-stage16-completed.json'
+        need(not started_path.exists() and not completed_path.exists(),'S06_REMAINING_ONCE_ONLY')
+        need(not getattr(self,'_remaining_close_stage16',None) and self.active_indices == [1,2,3]
+             and self.provider is None and self.history_server is None and self.clock_thread is None,
+             'S06_REMAINING_COLD_EXCLUSIVE_JOURNEY')
+        value = self._remaining_close_stage16_inputs(selection_path,active=True)
+        with self.run.lock():
+            self._remaining_close_no_attempt()
+            need(not (root/'owner-1.sock').exists() and not (root/'owner-1.sock.control').exists(),
+                 'S06_REMAINING_NO_COMPETING_OWNER')
+            need(not started_path.exists() and not completed_path.exists(),'S06_REMAINING_ONCE_ONLY')
+            native = value['native_ledger_before']
+            need(native.get('path') == 'native/processes.json' and native.get('count') == 106
+                 and native.get('sha256') == sha(root/'native/processes.json')
+                 and len(self.run.processes()) == 106
+                 and not any(self.run.check_process(row) for row in self.run.processes()),
+                 'S06_REMAINING_STOPPED_NATIVE_LEDGER106')
+            self._remaining_close_no_attempt()
+            save(started_path,dict(schema='cec-dpos-s06-original-close-remaining-stage16-started-v1',
+                selection_sha256=sha(selection_path),boot_id=value['boot_id'],started_ns=time.monotonic_ns(),
+                deadline_ns=value['deadline_ns'],old_gate_sha256=value['bindings']['results/readiness-gate-restored-close-exit-submit.json'],
+                gate_cut_ids_before=value['gate_cut_ids_before'],global_cut_ids_before=value['global_cut_ids_before']))
+        context = dict(selection_path=selection_path,selection_sha256=sha(selection_path),deadline_ns=value['deadline_ns'],
+            old_gate_sha256=sha(root/'results/readiness-gate-restored-close-exit-submit.json'),
+            started_sha256=sha(started_path),native_started=False,native_start_attempted=False)
+        self._remaining_close_stage16 = context
+        previous_parent,previous_recovery = self.capture.deadline_ns,self.recovery_deadline_ns
+        self.capture.deadline_ns = self.recovery_deadline_ns = value['deadline_ns']
+        def remaining():
+            need(sha(selection_path) == context['selection_sha256'],'S06_REMAINING_SELECTION_UNCHANGED')
+            self._remaining_close_stage16_inputs(selection_path)
+            left = (value['deadline_ns']-time.monotonic_ns())/10**9
+            need(left > 0,'S06_REMAINING_OPERATIONAL_PARENT_EXPIRED')
+            return left
+        def command(suffix,op,height,ready=None):
+            remaining()
+            path = root/'requests'/f'restored-close-exit-{suffix}.json'
+            exact(path,base.encoded(dict(schema='cec-dpos-s06-command-v1',label='restored-close-exit-'+suffix,
+                                        owner=1,operation=dict(op=op,plan=value['plan']))))
+            phase(self.capture,self.roles,'command',height,native_ready=ready,
+                  CEC_DPOS_S06_REQUEST=str(path),CEC_NAM_PHASE_DEADLINE_NS=str(value['deadline_ns']))
+        try:
+            self.clock(resume=True)
+            self.start_recovery_history(value['retained_history_through'])
+            self.start_providers()
+            remaining(); self._remaining_close_no_attempt()
+            command('submit','submit',value['phase_height'],
+                    lambda end:self._remaining_close_native_ready(context,end))
+            def included():
+                rows = [dict(node=i,**{key:reply.get(key) for key in ('status','tx_id_hex','checkpoint_height')})
+                        for i in (1,2,3) for reply in [self.api(i,'get_payment_status',tx_id_hex=value['transaction'])]]
+                heights = {row['checkpoint_height'] for row in rows if row['status'] == 'CHECKPOINTED'}
+                return rows if len(heights) == 1 and all(row['status'] == 'CHECKPOINTED'
+                    and row['tx_id_hex'] == value['transaction'] and type(row['checkpoint_height']) is int
+                    and 0 < row['checkpoint_height'] <= 4094 for row in rows) else None
+            inclusion = self.until(included,lambda rows:rows is not None,'S06_GENUINE_INCLUSION',seconds=min(240,remaining()))
+            at = inclusion[0]['checkpoint_height']
+            self.until(self.height,lambda h:h>=at+1,'S06_SIGNED_FOLLOW_ON',seconds=min(240,remaining()))
+            remaining(); self.history(at+1); self.start_recovery_history(at+1)
+            command('confirmed','confirm',at+1)
+            remaining()
+            record = self._remaining_close_stage16_outputs(value,inclusion)
+            save(completed_path,dict(schema='cec-dpos-s06-original-close-remaining-stage16-completed-v1',
+                selection_sha256=sha(selection_path),started_sha256=sha(started_path),completed_ns=time.monotonic_ns(),
+                deadline_ns=value['deadline_ns'],native_ready_sha256=sha(root/'results/remaining-stage16-native-ready.json'),
+                gate_cut_ids_after=self._remaining_close_cut_ids('restored-close-exit-submit'),
+                global_cut_ids_after=self._remaining_close_cut_ids(),inclusion=inclusion,output_pins=record))
+            result = self.original_close_remaining_stage16_completion()
+            need(context['native_started'],'S06_REMAINING_ACTUAL_READY_REQUIRED')
+            self._remaining_close_stage16_live = True
+            return result
+        finally:
+            # The caller owns cleanup on failure. No restart/retry or old-session
+            # mutation follows, and STARTED remains exclusive even on uncertainty.
+            self.capture.deadline_ns,self.recovery_deadline_ns = previous_parent,previous_recovery
+            self._remaining_close_stage16 = None
+
+    def _remaining_close_stage16_outputs(self,value,inclusion):
+        root,label = base.ROOT,'restored-close-exit'
+        rows = [row for row in read(root/f'results/{label}-submit.json')['status']['plans'] if row['plan'] == value['plan']]
+        need(len(rows) == 1 and rows[0]['tx'] == value['transaction'] and rows[0]['proof_started'] is True,
+             'S06_REMAINING_ACTUAL_SUBMIT_RESULT')
+        reply = rows[0]['submission_reply']
+        need(reply['plan'] == value['plan'] and reply['transaction'] == value['transaction']
+             and reply['candidate_sha256'] == value['candidate_sha256']
+             and reply['submission']['status'] in ('PENDING_UNKNOWN','CHECKPOINTED')
+             and reply['submission']['tx_id_hex'] == value['transaction'],'S06_REMAINING_ACTUAL_SUBMIT_RESULT')
+        response = read(root/f'results/{label}-confirmed.json')['response']
+        confirmed = response.get('staking') or {}
+        need(response.get('status') == 'observed' and response.get('error_code') is None
+             and confirmed.get('plan') == value['plan'] and confirmed.get('transaction') == value['transaction']
+             and type(confirmed.get('height')) is int and 0 < confirmed['height'] <= 4094
+             and confirmed.get('action') == 7 and confirmed.get('outputs') == 1 and confirmed.get('payout_atoms') == 0
+             and confirmed.get('payout_nullifier') is None and confirmed.get('reserve_result') is None
+             and inclusion == [dict(node=i,status='CHECKPOINTED',tx_id_hex=value['transaction'],
+                                    checkpoint_height=confirmed['height']) for i in (1,2,3)],
+             'S06_REMAINING_ACTUAL_CLOSE_CONFIRMATION')
+        for suffix,op in (('submit','submit'),('confirmed','confirm')):
+            need(read(root/f'requests/{label}-{suffix}.json') == dict(schema='cec-dpos-s06-command-v1',
+                 label=label+'-'+suffix,owner=1,operation=dict(op=op,plan=value['plan'])),
+                 'S06_REMAINING_EXACT_ORIGINAL_PLAN_COMMAND')
+        at = confirmed['height']
+        names = [f'{folder}/{label}-{suffix}{extension}' for folder,extension in
+                 (('requests','.json'),('requests','.retained'),('results','.json')) for suffix in ('submit','confirmed')]
+        names += [f'history/block-{at+1}.json',f'history/commit-{at+1}.json',f'history/replay-{at+1}.json']
+        return {name:sha(root/name) for name in names}
+
+    def original_close_remaining_stage16_completion(self):
+        root = base.ROOT
+        path = root/'results/remaining-stage16-completed.json'
+        if not path.exists():return None
+        selection_path = root/'results/remaining-stage16-selection.json'
+        value = self._remaining_close_stage16_inputs(selection_path)
+        done,began = read(path),read(root/'results/remaining-stage16-started.json')
+        need(done.get('schema') == 'cec-dpos-s06-original-close-remaining-stage16-completed-v1'
+             and began.get('schema') == 'cec-dpos-s06-original-close-remaining-stage16-started-v1'
+             and done.get('selection_sha256') == began.get('selection_sha256') == sha(selection_path)
+             and done.get('started_sha256') == sha(root/'results/remaining-stage16-started.json')
+             and began.get('boot_id') == value['boot_id']
+             and done.get('deadline_ns') == began.get('deadline_ns') == value['deadline_ns']
+             and value['created_ns'] <= began['started_ns'] <= done['completed_ns'] < value['deadline_ns']
+             and began.get('old_gate_sha256') == value['bindings']['results/readiness-gate-restored-close-exit-submit.json']
+             and began.get('gate_cut_ids_before') == value['gate_cut_ids_before']
+             and began.get('global_cut_ids_before') == value['global_cut_ids_before'],
+             'S06_REMAINING_ACTUAL_COMPLETION_PROVENANCE')
+        need(done['output_pins'] == self._remaining_close_stage16_outputs(value,done['inclusion'])
+             and done['gate_cut_ids_after'] == self._remaining_close_cut_ids('restored-close-exit-submit')
+             and set(value['gate_cut_ids_before']) <= set(done['gate_cut_ids_after'])
+             and set(value['global_cut_ids_before']) <= set(done['global_cut_ids_after'])
+             and set(done['global_cut_ids_after']) <= set(self._remaining_close_cut_ids())
+             and len(set(done['global_cut_ids_after'])) == len(done['global_cut_ids_after']) <= 50,
+             'S06_REMAINING_ACTUAL_COMPLETION_PINS')
+        ready_path = root/'results/remaining-stage16-native-ready.json'
+        ready = read(ready_path)
+        need(done['native_ready_sha256'] == sha(ready_path)
+             and ready.get('schema') == 'cec-dpos-s06-remaining-stage16-native-ready-v1'
+             and ready.get('started_sha256') == done['started_sha256'] and ready.get('survivors') == [1,2,3]
+             and ready.get('deadline_ns') == value['deadline_ns']
+             and began['started_ns'] <= ready['ready_ns'] <= done['completed_ns'],
+             'S06_REMAINING_ACTUAL_READY_PROVENANCE')
+        return read(root/'results/restored-close-exit-confirmed.json')['response']['staking']
+
+    def readiness_gate(self,label,deadline=None,remaining_stage=None):
         need(isinstance(label,str) and re.fullmatch(r'[a-z0-9-]+',label) is not None,'S06_READINESS_GATE_LABEL')
         path = base.ROOT/'results'/f'readiness-gate-{label}.json'
         if not path.exists():
+            need(remaining_stage is None,'S06_REMAINING_ORIGINAL_GATE_REQUIRED')
             limit = min(self.capture.deadline_ns,time.monotonic_ns()+7200*10**9)
             save(path,dict(schema='cec-dpos-s06-readiness-gate-v1',label=label,deadline_ns=limit))
         gate = read(path)
         need(gate.get('schema') == 'cec-dpos-s06-readiness-gate-v1' and gate.get('label') == label
              and type(gate.get('deadline_ns')) is int,'S06_READINESS_GATE_RECORD')
+        if remaining_stage is not None:
+            need(remaining_stage is getattr(self,'_remaining_close_stage16',None)
+                 and label == 'restored-close-exit-submit'
+                 and gate['deadline_ns'] == 325339045914800
+                 and sha(path) == remaining_stage['old_gate_sha256']
+                 and sha(base.ROOT/'results/remaining-stage16-started.json') == remaining_stage['started_sha256']
+                 and sha(remaining_stage['selection_path']) == remaining_stage['selection_sha256'],
+                 'S06_EXPLICIT_REMAINING_STAGE_REQUIRED')
+            # A separately selected operational allowance, never a rewritten gate.
+            gate = {**gate,'deadline_ns':remaining_stage['deadline_ns']}
         need(time.monotonic_ns() < gate['deadline_ns'] <= self.capture.deadline_ns,'S06_ORIGINAL_READINESS_PARENT_EXPIRED')
         if deadline is not None:
             need(abs(deadline-gate['deadline_ns']/10**9) < .000001,'S06_UNCHANGED_NATIVE_READY_DEADLINE')
@@ -708,14 +1082,14 @@ class Journey(base.Journey):
             'target_authority_hex','old_members','target_members','old_signers','target_signers')} | dict(
                 reference_height=target_height-1,target_epoch=(target_height-2)//EPOCH_BLOCKS)
 
-    def handover(self,gate_label,deadline=None):
-        gate = self.readiness_gate(gate_label,deadline)
+    def handover(self,gate_label,deadline=None,remaining_stage=None):
+        gate = self.readiness_gate(gate_label,deadline,remaining_stage)
         # Bound all control/history/assembly work by the ORIGINAL gate parent.
         controller_parent = self.capture.deadline_ns
         self.capture.deadline_ns = min(controller_parent,gate['deadline_ns'])
         try:
             while True:
-                gate = self.readiness_gate(gate_label,deadline)
+                gate = self.readiness_gate(gate_label,deadline,remaining_stage)
                 available = [n for n in self.nodes if n['cec_public_key_hex'] in self.financial_members]
                 states = [(n,self.fee_control(n,'status')) for n in available]
                 pins = {(row['pending_transition_b64'],row['pending_transition_id_hex'])
@@ -1213,7 +1587,7 @@ class Journey(base.Journey):
         preloss = self.snapshot('protected-original-exit-unrealized')
         return source_pool,target_pool,removed,preloss,late_deposit,independent_exit
 
-    def execute_s06(self,cold=False):
+    def execute_s06(self,cold=False,already_live=False):
         root = base.ROOT
         success = False
         began = time.monotonic()
@@ -1222,13 +1596,21 @@ class Journey(base.Journey):
                 need(all((root/name).is_file() for name in ('create-result.json','setup-result.json',
                      'contacts-result.json','saved-recovery/bob-original-writer-header.saved.json','recovery-kit-check.json')),
                      'S06_LOST_OWNER_SETUP_ALREADY_COMPLETE')
-            self.clock(resume=(root/'clock').exists())
-            self.start_native()
-            self.until(self.height,lambda h:h>=2,'S06_INITIAL_SIGNED_HISTORY',seconds=900)
-            self.history(2)
-            self.start_recovery_history(2)
-            if not (root/'create-result.json').exists(): self.step('create',1)
-            self.start_providers()
+            if already_live:
+                need(not cold and getattr(self,'_remaining_close_stage16_live',False)
+                     and self.original_close_remaining_stage16_completion() is not None
+                     and self.active_indices == [1,2,3] and self.provider is not None
+                     and self.provider.poll() is None and self.clock_thread is not None
+                     and self.clock_thread.is_alive() and not self.stop_clock.is_set()
+                     and self.clock_error is None,'S06_SAME_JOURNEY_ALREADY_LIVE_REQUIRED')
+            else:
+                self.clock(resume=(root/'clock').exists())
+                self.start_native()
+                self.until(self.height,lambda h:h>=2,'S06_INITIAL_SIGNED_HISTORY',seconds=900)
+                self.history(2)
+                self.start_recovery_history(2)
+                if not (root/'create-result.json').exists(): self.step('create',1)
+                self.start_providers()
             if not (root/'setup-result.json').exists():
                 self.step('protect',1)
                 self.step('recovery-authority-preflight',1)
