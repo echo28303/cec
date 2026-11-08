@@ -144,10 +144,22 @@ fn replay(root: &Path, helper: &Path) {
     let public = read(root.join("public.json"));
     let selection = read(root.join("cut.json"));
     let submission = read(root.join("evidence-submission.json"));
+    let submitted_identity = read(root.join("stopped-submission-identity.json"));
     let h = selection["H"].as_u64().unwrap();
     assert!(h >= 3 && h < 64);
     assert_eq!(submission["status"], "SUBMITTED_NOT_FINALIZED");
     assert_eq!(submission["offenders"].as_array().unwrap().len(), 4);
+    assert_eq!(submitted_identity["status"], "PASS");
+    assert_eq!(submitted_identity["H"], selection["H"]);
+    assert_eq!(
+        submitted_identity["terminal_block_hash_hex"],
+        selection["block_hash"]
+    );
+    assert_eq!(
+        submitted_identity["comet_lookup_hash_hex"],
+        submission["evidence_hash_hex"]
+    );
+    assert_eq!(submitted_identity["exact_original_request_included"], true);
     let mut common = None;
     for index in 0..4 {
         let started = Instant::now();
@@ -179,7 +191,10 @@ fn replay(root: &Path, helper: &Path) {
         assert_eq!(s.serious_events().len(), 4);
         assert_eq!(s.evidence_verdicts().len(), 1);
         let verdict = &s.evidence_verdicts()[0].verdict;
-        assert_eq!(verdict.identity, id(&submission["evidence_hash_hex"]));
+        assert_eq!(
+            verdict.identity,
+            id(&submitted_identity["canonical_evidence_sha256"])
+        );
         assert_eq!(
             verdict.category,
             Some(EvidenceCategory::AttributableLightClientAttack)

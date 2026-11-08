@@ -24,7 +24,7 @@
     "tools/engine-observer/swaps_fixture_test.go": "0202ae056350a25012f3481116eb3207b367b3e2018cdbf582391766838755a9",
     "tools/engine-observer/s07_evidence_test.go": "b2e37756c3566a85563fffa09c4256b1be925234447046de5da916c6b4f4af92",
     "tools/engine-observer/s07_native_test.go": "5c393b5cace4a6648c88bd47580af0090b243c2f5e3e3cda8a55db6566805022",
-    "tools/engine-observer/s07_terminal_native_test.go": "588076baeae0d58c6f5ff69f5bc8027155b482ebca79db75c3de6fd65caa9840"
+    "tools/engine-observer/s07_terminal_native_test.go": "0e53d01a51bb7a995f17111b7f38211ed6c8a85ae5d502e726831cf6a9996d97"
   },
   "binary_sha256": "4383986ee221bc61af6503b6cdc8835ff2f205c22f74b9456574c5fc7a73985b",
   "build_flags": [

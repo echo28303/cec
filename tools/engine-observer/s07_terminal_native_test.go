@@ -152,7 +152,7 @@ func TestS07H01NativeAllOffenders(t *testing.T) {
 	for _, v := range attack.ByzantineValidators {
 		offenders = append(offenders, hex.EncodeToString(v.PubKey.Bytes()))
 	}
-	resultRaw, err := json.Marshal(map[string]interface{}{"status": "SUBMITTED_NOT_FINALIZED", "evidence_hash_hex": hex.EncodeToString(attack.Hash()), "offense_height": 1, "comparison_height": 2, "offenders": offenders})
+	resultRaw, err := json.Marshal(map[string]interface{}{"status": "SUBMITTED_NOT_FINALIZED", "evidence_hash_hex": hex.EncodeToString(attack.Hash()), "canonical_evidence_sha256": digest(attack.Bytes()), "offense_height": 1, "comparison_height": 2, "offenders": offenders})
 	if err != nil || llwrWrite(filepath.Join(root, "evidence-submission.json"), resultRaw) != nil {
 		t.Fatal("submission evidence durability")
 	}
@@ -209,5 +209,84 @@ func TestS07H01NativeStoppedExport(t *testing.T) {
 	encoded, err := json.Marshal(rows)
 	if err != nil || llwrWrite(filepath.Join(root, "stopped-native-metadata.json"), encoded) != nil {
 		t.Fatal("metadata evidence")
+	}
+	TestS07H01StoppedEvidenceIdentity(t)
+}
+
+// Comet's LCA lookup hash deliberately omits parts of the evidence. CEC binds
+// the full canonical evidence bytes. Join both to the retained original request
+// and signed terminal block without generating another signature or submission.
+func TestS07H01StoppedEvidenceIdentity(t *testing.T) {
+	root := os.Getenv("CEC_S07_H01_ROOT")
+	if root == "" {
+		t.Skip("explicit stopped H01 evidence only")
+	}
+	var stopped []struct {
+		Exit *int `json:"exit_code"`
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "stopped.json"))
+	if err != nil || json.Unmarshal(raw, &stopped) != nil || len(stopped) < 8 {
+		t.Fatal("stopped original handles required")
+	}
+	for _, child := range stopped {
+		if child.Exit == nil {
+			t.Fatal("owned child still active")
+		}
+	}
+	var cut struct {
+		H         int64  `json:"H"`
+		BlockHash string `json:"block_hash"`
+	}
+	raw, err = os.ReadFile(filepath.Join(root, "cut.json"))
+	if err != nil || json.Unmarshal(raw, &cut) != nil || cut.H < 3 || cut.H >= 64 {
+		t.Fatal("terminal cut")
+	}
+	var request struct {
+		Method string `json:"method"`
+		Params struct {
+			Evidence types.Evidence `json:"evidence"`
+		} `json:"params"`
+	}
+	raw, err = os.ReadFile(filepath.Join(root, "evidence-request.json"))
+	if err != nil || cmtjson.Unmarshal(raw, &request) != nil || request.Method != "broadcast_evidence" || request.Params.Evidence == nil {
+		t.Fatal("exact retained original request")
+	}
+	var submission struct {
+		Status string `json:"status"`
+		Hash   string `json:"evidence_hash_hex"`
+	}
+	raw, err = os.ReadFile(filepath.Join(root, "evidence-submission.json"))
+	if err != nil || json.Unmarshal(raw, &submission) != nil || submission.Status != "SUBMITTED_NOT_FINALIZED" {
+		t.Fatal("original submission record")
+	}
+	evidence := request.Params.Evidence
+	if _, ok := evidence.(*types.LightClientAttackEvidence); !ok || evidence.ValidateBasic() != nil || hex.EncodeToString(evidence.Hash()) != submission.Hash {
+		t.Fatal("original LCA lookup hash")
+	}
+	var block rpctypes.ResultBlock
+	raw, err = os.ReadFile(filepath.Join(root, fmt.Sprintf("history/v0/block-%d.json", cut.H)))
+	if err != nil || decodeResult(raw, &block) != nil || block.Block == nil || block.Block.Height != cut.H || hex.EncodeToString(block.Block.Hash()) != cut.BlockHash || !bytes.Equal(block.Block.Hash(), block.BlockID.Hash) || len(block.Block.Evidence.Evidence) != 1 {
+		t.Fatal("terminal block evidence")
+	}
+	included := block.Block.Evidence.Evidence[0]
+	if included.ValidateBasic() != nil || !bytes.Equal(included.Bytes(), evidence.Bytes()) || !bytes.Equal(block.Block.EvidenceHash, block.Block.Evidence.Evidence.Hash()) {
+		t.Fatal("submitted canonical evidence differs from inclusion")
+	}
+	var commit rpctypes.ResultCommit
+	raw, err = os.ReadFile(filepath.Join(root, fmt.Sprintf("history/v0/commit-%d.json", cut.H)))
+	if err != nil || decodeResult(raw, &commit) != nil || commit.Header == nil || !bytes.Equal(commit.Header.Hash(), block.Block.Hash()) {
+		t.Fatal("terminal signed header")
+	}
+	raw, err = os.ReadFile(filepath.Join(root, "engine-genesis.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, validators, err := loadGenesis(raw)
+	if err != nil || len(validators.Validators) != 4 || !bytes.Equal(validators.Hash(), block.Block.ValidatorsHash) || validators.VerifyCommit(genesis.ChainID, block.BlockID, cut.H, commit.Commit) != nil {
+		t.Fatal("terminal commit authentication")
+	}
+	output, err := json.Marshal(map[string]interface{}{"status": "PASS", "H": cut.H, "terminal_block_hash_hex": cut.BlockHash, "comet_lookup_hash_hex": submission.Hash, "canonical_evidence_sha256": digest(included.Bytes()), "exact_original_request_included": true})
+	if err != nil || llwrWrite(filepath.Join(root, "stopped-submission-identity.json"), output) != nil {
+		t.Fatal("stopped evidence identity")
 	}
 }
