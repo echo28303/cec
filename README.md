@@ -43,7 +43,7 @@ The following components are present in the development code. Local tests and ex
 | **Private delivery and recovery** | Opt-in PNDR components for encrypted notes, mailbox storage and retrieval, recovery protection, and recovery from retained history. |
 | **Persistent wallets** | A command-line wallet and encrypted runtime with indexed history, incremental synchronization, restart handling, exact payment retries, and backup/restore tools. |
 | **Derived accounts and independent observation** | W03 account derivation, durable catalog and account selection, portable account-view export, and independent observation with encrypted cache and later-spend verification. See the [wallet account guides](docs/wallet-keys/README.md). |
-| **Native swaps** | Signed bilateral terms, native settlement and wallet integration with retained uncertainty and recovery state. The S04 original-kit recovery journey remains incomplete. |
+| **Native swaps** | Signed bilateral terms, native settlement and wallet integration with retained uncertainty and recovery state. S04 R15 passed the selected local wallet and original-kit recovery journey; external-chain execution and public activation remain closed. |
 | **Viewing keys and selective disclosure** | Selected ordinary Transfer receipts, control proofs, and encrypted fixed snapshots with independent verification. See the [disclosure contract](docs/disclosure/CONTRACT.md). |
 | **Nodes and consensus** | Rust node software, validator networking, APIs, durable storage, and CometBFT integration. Current isolated profiles include authenticated DPoS power updates. |
 | **Private transport** | Opt-in Tor/SOCKS routing for supported PNDR services, plus optional note-envelope padding and less revealing external error responses. |
@@ -54,7 +54,7 @@ The DPoS, viewing-key, native-swap and W03 wallet development branches are integ
 DPoS also reuses resident wallet work, paired snapshots and bounded provider reads
 under fresh authority checks. The [S06 development closeout](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S06-P13/SUMMARY.md)
 records its completed isolated financial, recovery and stopped-replay scope.
-The DPoS review branch implements [S07 terminal evidence, historical collection
+DPoS includes [S07 terminal evidence, historical collection
 and composed H+2 exclusion](docs/dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
 Empty-set handling and accountable downtime remain unresolved; whole-S07
 qualification and public activation stay closed.
