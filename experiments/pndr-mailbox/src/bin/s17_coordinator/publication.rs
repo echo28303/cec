@@ -814,9 +814,9 @@ fn checked_committed_replay(
     Ok(encoded)
 }
 
-fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
+pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     if capacity == w::Capacity::DposI5LocalV1 {
-        return work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
+        return work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
             || [l::PRIVATE_DPOS_P10, l::PRIVATE_DPOS_P11]
                 .into_iter()
                 .any(|root| work.as_os_str() == Path::new(root).join("p/send").as_os_str())
@@ -827,6 +827,7 @@ fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
                 l::PRIVATE_DPOS_S06,
             ]
             .into_iter()
+            .chain(l::PRIVATE_SWAPS_S04_ROOTS)
             .any(|root| work.as_os_str() == Path::new(root).join("q/send").as_os_str());
     }
     capacity == w::Capacity::S28LocalV1
@@ -1093,6 +1094,23 @@ mod successor_tests {
     fn authenticated_nam_s12_bob_successor_requires_exact_pair_epoch_grants_and_head() {
         check_original_pair_successor(l::PRIVATE_NAM_S12_PREFLIGHT);
         check_original_pair_successor(l::PRIVATE_NAM_S12);
+    }
+    #[test]
+    fn authenticated_swaps_s04_bob_successor_requires_exact_pair_epoch_grants_and_head() {
+        for root in l::PRIVATE_SWAPS_S04_ROOTS {
+            check_original_pair_successor(root);
+            assert!(!successor_fence_work(
+                &PathBuf::from(format!("{root}-other/q/send")),
+                w::Capacity::DposI5LocalV1,
+            ));
+        }
+        assert!(!successor_fence_work(
+            &Path::new(l::PRIVATE_SWAPS_S04)
+                .parent()
+                .unwrap()
+                .join("r13/q/send"),
+            w::Capacity::DposI5LocalV1,
+        ));
     }
     fn check_original_pair_successor(selected_root: &str) {
         // Genuine publication authentication: all five original-pair records

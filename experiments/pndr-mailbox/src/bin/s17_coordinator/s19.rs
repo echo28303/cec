@@ -2907,6 +2907,13 @@ mod startup_pending_tests {
         check_original_pair_published_restart(l::PRIVATE_NAM_S12_PREFLIGHT)?;
         check_original_pair_published_restart(l::PRIVATE_NAM_S12)
     }
+    #[test]
+    fn swaps_s04_bob_restart_requires_complete_authenticated_successor() -> Result<()> {
+        for root in l::PRIVATE_SWAPS_S04_ROOTS {
+            check_original_pair_published_restart(root)?;
+        }
+        Ok(())
+    }
     fn check_original_pair_published_restart(selected_root: &str) -> Result<()> {
         let metrics = Metrics::default();
         let enrollments = [bare_writer_enrollment(0)?, bare_writer_enrollment(1)?];
@@ -5361,17 +5368,7 @@ pub(super) fn discover_current_startup(
 // sealed candidate remains outside it until its exact writer/material pass.
 // Reuse only the already issued successor of the retained exact FENCE.
 fn published_successor_restart_work(work: &Path) -> bool {
-    [
-        Path::new(l::PRIVATE_DPOS_I5).join("r/send"),
-        Path::new(l::PRIVATE_DPOS_P10).join("p/send"),
-        Path::new(l::PRIVATE_DPOS_P11).join("p/send"),
-        Path::new(l::PRIVATE_NAM_S12_PREFLIGHT).join("q/send"),
-        Path::new(l::PRIVATE_NAM_S12).join("q/send"),
-        Path::new(l::PRIVATE_DPOS_S06_PREFLIGHT).join("q/send"),
-        Path::new(l::PRIVATE_DPOS_S06).join("q/send"),
-    ]
-    .iter()
-    .any(|selected| work.as_os_str() == selected.as_os_str())
+    publication::successor_fence_work(work, w::Capacity::DposI5LocalV1)
 }
 
 fn check_i5_published_writer_context(
