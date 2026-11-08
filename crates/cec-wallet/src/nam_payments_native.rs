@@ -864,7 +864,7 @@ impl Run {
     }
     fn recovery_kit_deferred(&self) -> bool {
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
-        if self.w03_s07_journey() {
+        if self.w03_s07_journey() || self.w03_s08_journey() {
             return false;
         }
         self.recovery_journey() && !self.root.join("recovery-save-kit-authorized.json").exists()
