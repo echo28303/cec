@@ -957,6 +957,32 @@ pub(crate) fn s04_publication_deadline(
     need(deadline > now)?;
     Ok(deadline)
 }
+fn publication_prepare_response_budget(request: &[u8]) -> Result<Duration> {
+    need(
+        request.len() >= 4 + v::HEADER
+            && request.len() <= v::MAX_WIRE
+            && u32::from_be_bytes(request[..4].try_into().map_err(|_| Error::Invalid)?) as usize
+                == request.len() - 4
+            && &request[4..13] == b"PNDRPUBQ\x01"
+            && request[13] == v::PREPARE
+            && u32::from_be_bytes(
+                request[4 + v::HEADER - 4..4 + v::HEADER]
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            ) as usize
+                == request.len() - 4 - v::HEADER,
+    )?;
+    Ok(Duration::from_secs(120))
+}
+/// PREPARE includes a fresh physical audit and durable preparation.
+/// Use one bounded response deadline across length and body, rather than the
+/// ordinary ten-second per-read timeout. Any lexical parent still wins; the
+/// owner deadline is not transmitted here. Writes and all other operations
+/// retain their limits, and a lost reply remains PersistenceUncertain.
+pub fn exchange_publication_prepare(endpoint: &Path, request: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let budget = publication_prepare_response_budget(request)?;
+    exchange_with_response_deadline(endpoint, request, v::MAX_WIRE, Some(budget))
+}
 /// Current provider startup readiness only: a complete authenticated catalog
 /// HEAD request, bounded by the existing common startup deadline.
 pub fn exchange_catalog_head_until(
@@ -1227,6 +1253,90 @@ pub fn observation_exchange(
 #[cfg(test)]
 mod observation_error_tests {
     use super::*;
+    fn prepare_transport_request() -> Vec<u8> {
+        // Framing only; authentic capability/statement checks remain at the
+        // provider and are covered by the genuine publication tests.
+        let mut request = vec![0; 4 + v::HEADER];
+        request[..4].copy_from_slice(&(v::HEADER as u32).to_be_bytes());
+        request[4..13].copy_from_slice(b"PNDRPUBQ\x01");
+        request[13] = v::PREPARE;
+        request
+    }
+    #[test]
+    fn publication_prepare_response_survives_the_ordinary_ten_second_read_limit() {
+        let request = prepare_transport_request();
+        let budget = publication_prepare_response_budget(&request).unwrap();
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(11));
+            peer.write_all(&[0, 0, 0, 1, 42]).unwrap();
+        });
+        let deadline = Some(s23_scoped_deadline(Instant::now() + budget));
+        let mut length = [0; 4];
+        read_exchange_response(&mut client, &mut length, deadline).unwrap();
+        assert_eq!(u32::from_be_bytes(length), 1);
+        let mut body = [0];
+        read_exchange_response(&mut client, &mut body, deadline).unwrap();
+        assert_eq!(body, [42]);
+        worker.join().unwrap();
+    }
+    #[test]
+    fn publication_prepare_partial_reply_keeps_one_shorter_parent_deadline() {
+        let request = prepare_transport_request();
+        let budget = publication_prepare_response_budget(&request).unwrap();
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            peer.write_all(&[0, 0, 0, 2, 42]).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = peer.write_all(&[43]);
+        });
+        let started = Instant::now();
+        let parent = started + Duration::from_millis(250);
+        let _scope = s23_request_scope(parent);
+        let deadline = Some(s23_scoped_deadline(started + budget));
+        assert_eq!(deadline, Some(parent));
+        let mut length = [0; 4];
+        read_exchange_response(&mut client, &mut length, deadline).unwrap();
+        let mut body = [0; 2];
+        assert_eq!(
+            read_exchange_response(&mut client, &mut body, deadline),
+            Err(Error::PersistenceUncertain)
+        );
+        assert_eq!(body[0], 42);
+        worker.join().unwrap();
+    }
+    #[test]
+    fn publication_prepare_response_budget_refuses_other_operations_and_bad_framing() {
+        let original = prepare_transport_request();
+        for op in v::COMMIT..=v::GET_BATCH {
+            let mut request = original.clone();
+            request[13] = op;
+            assert_eq!(
+                publication_prepare_response_budget(&request),
+                Err(Error::Invalid)
+            );
+        }
+        for index in [0, 4, 4 + v::HEADER - 1] {
+            let mut request = original.clone();
+            request[index] ^= 1;
+            assert_eq!(
+                publication_prepare_response_budget(&request),
+                Err(Error::Invalid)
+            );
+        }
+        assert_eq!(
+            publication_prepare_response_budget(&[]),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            publication_prepare_response_budget(&original[..13]),
+            Err(Error::Invalid)
+        );
+    }
     #[test]
     fn s23_scoped_write_backpressure_obeys_absolute_deadline_without_replaying_bytes() {
         use super::*;

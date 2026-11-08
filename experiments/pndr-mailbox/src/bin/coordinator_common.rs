@@ -910,6 +910,8 @@ impl Coordinator {
                     &self.services[i].endpoint,
                     &request,
                 )?
+            } else if op == v::PREPARE {
+                l::exchange_publication_prepare(&self.services[i].endpoint, &request)?
             } else {
                 l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?
             };
