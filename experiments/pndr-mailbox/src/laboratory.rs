@@ -1677,7 +1677,7 @@ mod current_local_policy_tests {
         }
         let parent = Path::new(PRIVATE_SWAPS_S04).parent().unwrap();
         for name in [
-            "r13",
+            "r17",
             "run-00",
             "run-02",
             "run-03",

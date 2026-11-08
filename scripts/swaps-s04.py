@@ -24,7 +24,7 @@ base = module('swaps_s04_maintained', C/'scripts/nam-payments.py')
 history_helpers = module('swaps_s04_history_helpers', C/'scripts/dpos-s06.py')
 history_helpers.base = base
 need, read, save, exact, sha, private_dir = base.need, base.read, base.save, base.exact, base.sha, base.private_dir
-ROOTS = tuple(C/'.local/CEC-SWAPS/S04'/name for name in ('r1','p1','r2','r3','r4','r5','r6','r7','r8','r9','r10','r11','r12'))
+ROOTS = tuple(C/'.local/CEC-SWAPS/S04'/name for name in ('r1','p1','r2','r3','r4','r5','r6','r7','r8','r9','r10','r11','r12','r13','r14','r15','r16'))
 RUN_ROOTS = tuple(root for root in ROOTS if root.name != 'p1')
 SELECTOR = 'nam_payments_native::swaps_s04::native_swaps_s04_phase'
 RUNTIME = {'engine','helper','node','wallet','generator','engine_guard','driver','artifact_helper'}

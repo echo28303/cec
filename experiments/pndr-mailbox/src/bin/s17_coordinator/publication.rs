@@ -1115,7 +1115,7 @@ mod successor_tests {
             &Path::new(l::PRIVATE_SWAPS_S04)
                 .parent()
                 .unwrap()
-                .join("r13/q/send"),
+                .join("r17/q/send"),
             w::Capacity::DposI5LocalV1,
         ));
     }

@@ -807,6 +807,7 @@ fn s12_imported_discovery(kit: &Path) -> Option<(PathBuf, bool)> {
         l::PRIVATE_DPOS_S06,
     ]
     .into_iter()
+    .chain(l::PRIVATE_SWAPS_S04_ROOTS)
     .find_map(|selected| {
         let run = Path::new(selected);
         let inputs = run.join("restored/bob/original-inputs");
@@ -1084,8 +1085,29 @@ mod original_scope_tests {
             PathBuf::from(std::env::var_os("CEC_W03_S07_AUTHORITY_ROOT").ok_or(Error::Denied)?);
         let owner = std::env::var("CEC_W03_S07_AUTHORITY_OWNER").map_err(|_| Error::Denied)?;
         l::need(w03_imported_root(&run) && matches!(owner.as_str(), "p" | "q"))?;
-        let root = run.join(&owner);
         let inputs = run.join("restored").join(&owner).join("original-inputs");
+        check_imported_discovery_authenticated_inputs(&run, &owner, &inputs)
+    }
+
+    #[test]
+    #[ignore = "read-only genuine selected S04 restored/service authority; no network or original device"]
+    fn swaps_s04_imported_discovery_authenticates_signed_scopes() -> Result<()> {
+        let run =
+            PathBuf::from(std::env::var_os("CEC_SWAPS_S04_AUTHORITY_ROOT").ok_or(Error::Denied)?);
+        l::need(l::is_swaps_s04_root(&run))?;
+        check_imported_discovery_authenticated_inputs(
+            &run,
+            "q",
+            &run.join("restored/bob/original-inputs"),
+        )
+    }
+
+    fn check_imported_discovery_authenticated_inputs(
+        run: &Path,
+        owner: &str,
+        inputs: &Path,
+    ) -> Result<()> {
+        let root = run.join(owner);
         let mut paths = vec![
             inputs.join("original"),
             inputs.join("enrollment"),
@@ -1119,6 +1141,15 @@ mod original_scope_tests {
             let (capacity, scopes) = parse_original_scopes(&raw)?;
             assert_eq!(capacity, w::Capacity::DposI5LocalV1);
             authenticate_current_delivery_original(&kit, &scopes)?;
+            for wrong_path in [
+                run.join("restored/alice/original-inputs").join(name),
+                inputs.join(format!("{name}-other")),
+                PathBuf::from(format!("{}/./{name}", inputs.display())),
+                PathBuf::from(format!("{}//{name}", inputs.display())),
+                PathBuf::from(format!("{}/../original-inputs/{name}", inputs.display())),
+            ] {
+                assert!(authenticate_current_delivery_original(&wrong_path, &scopes).is_err());
+            }
             let check = |endpoint: &Path,
                          scopes: &[OriginalReadScope],
                          original: &[u8],
@@ -1675,8 +1706,11 @@ mod original_scope_tests {
     }
 
     #[test]
-    fn dpos_s06_imported_discovery_routes_only_exact_bob_original_inputs() {
-        for selected in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
+    fn bob_imported_discovery_routes_only_exact_original_inputs() {
+        for selected in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06]
+            .into_iter()
+            .chain(l::PRIVATE_SWAPS_S04_ROOTS)
+        {
             let root = Path::new(selected);
             let inputs = root.join("restored/bob/original-inputs");
             assert_eq!(
@@ -1689,10 +1723,30 @@ mod original_scope_tests {
             );
             for name in [
                 "restored/operator/original-inputs/receive-discovery",
+                "restored/alice/original-inputs/receive-discovery",
                 "w/q/receive-discovery",
                 "restored/bob/original-inputs/./receive-discovery",
+                "restored/bob/original-inputs//receive-discovery",
+                "restored/bob/original-inputs/../original-inputs/receive-discovery",
+                "restored/bob/original-inputs/receive-discovery-other",
             ] {
                 assert!(s12_imported_discovery(&root.join(name)).is_none());
+            }
+            for name in ["receive-discovery", "change-discovery"] {
+                assert!(
+                    s12_imported_discovery(&PathBuf::from(format!(
+                        "{selected}-other/restored/bob/original-inputs/{name}"
+                    )))
+                    .is_none()
+                );
+                let mut request = b"PNDRS17D\x01\x03".to_vec();
+                path_blob(&mut request, &inputs.join(name)).unwrap();
+                path_blob(&mut request, &root.join("recovery-checks/delivery-objects")).unwrap();
+                assert!(current_original_request(&request).is_ok());
+                for role in [0, 1, 2, 4, 255] {
+                    request[b"PNDRS17D\x01".len()] = role;
+                    assert!(current_original_request(&request).is_err());
+                }
             }
         }
     }

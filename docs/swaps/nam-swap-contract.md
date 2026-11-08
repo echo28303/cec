@@ -4,13 +4,16 @@ S01 supplies bilateral signed terms and independent trade approval. S03 connects
 protected native escrow proofs to common monetary verification, certificates,
 fees and guarded application. S04 extends the existing wallet owner, encrypted
 store, exact outbox, private delivery and original-kit recovery with typed swap
-state. These are implemented interfaces; S04's native claim, interruption and
-original-kit refund journeys are pending execution, not recorded PASS here.
+state. R12 demonstrated the native Claim, real lost acknowledgement, exact
+Continue and original payout onward. Original-kit restoration stopped after
+FENCE at delivery discovery; the same-run Refund tail and full S04 acceptance
+remain incomplete.
 
 The cumulative `codex/swaps-s01` lane retains the common ordinary/staking proof
 prefix and reviewed DPoS safeguards. VIEW remains separate; its ordinary-Transfer
-disclosure does not establish swap disclosure. External-chain execution, public
-admission, main promotion, release, deployment and real funds remain unselected.
+disclosure does not establish swap disclosure. Between-run integration with main
+is owner-authorized. External-chain execution, public admission, release,
+deployment and real funds remain unselected.
 
 The [NAM contract](../nam-contract.md) identifies removed pre-NAM formats.
 Historical external component APIs retain their existing callers, but S01 terms
@@ -338,6 +341,22 @@ outcome before any permitted continuation. Status/query is read-only. See the
 [owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#native-swap-owner-operations)
 and [original-kit contract](../../crates/cec-wallet/PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
 
+## S05 adapter handoff boundary
+
+A future adapter can use [`swap_owner::Command`](../../crates/cec-wallet/src/swap_owner.rs)
+through [`RuntimeClient`](../../crates/cec-wallet/src/runtime_client.rs):
+`retain_swap`, `deliver_or_query_swap`, `query_original` and
+`continue_original_swap`. These retain the original approved trade and protected
+Fund/Claim/Refund command, exact uncertainty continuation, authenticated native
+observations/receipts, participant import, recoverable local state and the
+ordinary payout import/spend path. The current response is
+`RuntimeResponse.swap: Option<serde_json::Value>`; no separate typed observation
+API is implied. Claim currently requires `native_only_test: true`.
+
+S04 supplies neither external-chain observations nor production reveal
+authorization. A future VIEW disclosure seam remains separate. This handoff
+documents existing entry points only; S05 implementation is outside this scope.
+
 ## Selected S04 local scope and evidence boundary
 
 S04 selects only these exact roots beneath the retained swaps worktree:
@@ -356,11 +375,15 @@ S04 selects only these exact roots beneath the retained swaps worktree:
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r10
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r11
 /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r12
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r13
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r14
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r15
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r16
 ```
 
 `r1` through `r8` retain their histories, guarded operations and any committed
 escrows; `p1` is optional focused preflight. The owner authorized conditional
-fresh `r9` through `r12` for the same claim and original-kit refund qualification.
+fresh `r9` through `r16` for the same claim and original-kit refund qualification.
 New fixtures use fresh identities, genesis, wallets and
 original funded services, with prospectively signed 7,200-second refund windows
 and the existing 21,600-second controller limit. Start each backup only after
@@ -429,7 +452,7 @@ the original mature refund and exact payout's onward spend. Decryption, provider
 ACK, an available-note count or a returned restore object alone does not establish
 that journey. Maturity/FENCE cannot override retained claim/exposure conflicts.
 
-S04 acceptance remains pending execution. Full network qualification, claimant
+Full S04 acceptance remains incomplete. Full network qualification, claimant
 device-loss recovery, provider replacement, viewing-key swap disclosure,
 external-chain execution, bounded crosschain liveness and public qualification
 are separate NOT_RUN scopes. The current financial handover can pause signing

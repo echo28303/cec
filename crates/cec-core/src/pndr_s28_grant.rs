@@ -61,7 +61,7 @@ pub const VIEW_S07_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s07/r1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s07/r2",
 ];
-pub const SWAPS_S04_ROOTS: [&str; 13] = [
+pub const SWAPS_S04_ROOTS: [&str; 17] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r2",
@@ -75,6 +75,10 @@ pub const SWAPS_S04_ROOTS: [&str; 13] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r10",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r11",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r12",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r13",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r14",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r15",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r16",
 ];
 const NAM_S12_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
@@ -1082,7 +1086,7 @@ mod tests {
                 "run-04",
                 "membership-01",
                 if SWAPS_S04_ROOTS.contains(&selected) {
-                    "r13"
+                    "r17"
                 } else {
                     "r3"
                 },

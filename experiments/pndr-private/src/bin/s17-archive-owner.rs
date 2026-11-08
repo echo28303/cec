@@ -670,7 +670,7 @@ mod tests {
             }
         }
         for refused in [
-            "r13",
+            "r17",
             "preflight-02",
             "preflight-03",
             "preflight-04",
@@ -1258,7 +1258,7 @@ mod tests {
             assert_eq!(codec.status.code(), Some(10));
             assert_eq!(codec.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
             let foreign_runs = if swaps_s04 {
-                vec![("r13", ""), ("r10", "-other")]
+                vec![("r17", ""), ("r10", "-other")]
             } else if root == Path::new(DPOS_P11_ROOT) {
                 vec![("run-02", ""), ("run-03", ""), ("run-01", "-other")]
             } else {

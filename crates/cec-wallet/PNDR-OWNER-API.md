@@ -394,10 +394,11 @@ S04 adds [`swap_owner::Command`](src/swap_owner.rs) through
 [`S04 local selection`](../../docs/swaps/nam-swap-contract.md#selected-s04-local-scope-and-evidence-boundary)
 requires four fixed validators at 12,000ms, loopback APIs, original pinned
 workers/services and exact `CEC-SWAPS/S04/r1`, optional `p1`, or owner-authorized
-`r2` through `r12` in the retained swaps worktree. Earlier runs and their guarded
-state remain retained; the owner authorized conditional fresh `r9` through `r12` after
-an identified cause or correction, never automatic retries. This interface is implemented; its native/recovery acceptance
-journeys are pending execution. It grants no external-chain or public authority.
+`r2` through `r16` in the retained swaps worktree. Earlier runs and their guarded
+state remain retained; the owner authorized conditional fresh `r9` through `r16` after
+an identified cause or correction, never automatic retries. This interface is
+implemented; full same-run native/recovery acceptance remains incomplete.
+It grants no external-chain or public authority.
 
 The original S04 binding requires eight pinned worker roles: provider, archive,
 envelope, seal, contact, verifier, current_discovery and escrow. The dedicated
