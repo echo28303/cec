@@ -35,6 +35,9 @@ pub const GET_ESCAPE_FOR: u8 = 13;
 /// Read-only current WRITER check, without historical DATA authorization.
 /// Success is an observation at this store point, never a mutation permit.
 pub const CURRENT_WRITER_AUTHORITY: u8 = 14;
+/// Bounded historical DATA reads from one freshly audited, locked store point.
+pub const GET_BATCH: u8 = 15;
+pub const GET_BATCH_MAX_COUNT: usize = 8;
 pub const HEADER: usize = 416;
 pub const MAX_BODY: usize = 32768;
 pub const MAX_WIRE: usize = wire::S28Local::MAX_BODY_BYTES + HEADER + 4;
@@ -476,6 +479,10 @@ pub struct Transaction {
     pub records: Vec<Record>,
 }
 impl Transaction {
+    /// Conservative reply budget before a caller batches known statements.
+    pub fn maximum_encoded_len(statement: &Statement) -> Result<usize> {
+        Ok(checked(statement.encode())?.len() + 5 + 5 * (4 + RECORD_LEN))
+    }
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut v = Vec::new();
         blob(&mut v, &checked(self.statement.encode())?);
@@ -1881,6 +1888,17 @@ impl Store {
         Ok(false)
     }
     pub fn publication_get(&self, cap: &Capability12, id: Id) -> Result<Transaction> {
+        self.publication_get_batch(cap, &[id])?
+            .pop()
+            .flatten()
+            .ok_or(Error::MissingObject)
+    }
+    pub fn publication_get_batch(
+        &self,
+        cap: &Capability12,
+        ids: &[Id],
+    ) -> Result<Vec<Option<Transaction>>> {
+        get_batch_body(ids)?;
         self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])?;
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
@@ -1894,21 +1912,43 @@ impl Store {
             {
                 scopes.push(active);
             }
-            for scope in scopes {
-                let Some(raw) = self.read(&scope.row(b't', Some(&id)), 184)? else {
-                    continue;
-                };
-                let tx = Tx::parse(&raw)?;
-                let statement = self.publication_statement_in(&id, &scope)?;
-                let mut records = Vec::new();
-                for id in tx.records {
-                    if id != ZERO {
-                        records.push(self.publication_record_in(&id, &scope.pair, &scope)?);
+            let mut out = Vec::with_capacity(ids.len());
+            let mut length = 1;
+            for id in ids {
+                let mut found = None;
+                for scope in &scopes {
+                    let Some(raw) = self.read(&scope.row(b't', Some(id)), 184)? else {
+                        continue;
+                    };
+                    let tx = Tx::parse(&raw)?;
+                    let statement = self.publication_statement_in(id, scope)?;
+                    let mut records = Vec::new();
+                    for record in tx.records {
+                        if record != ZERO {
+                            records.push(self.publication_record_in(
+                                &record,
+                                &scope.pair,
+                                scope,
+                            )?);
+                        }
                     }
+                    found = Some(Transaction { statement, records });
+                    break;
                 }
-                return Ok(Transaction { statement, records });
+                length += 36
+                    + found
+                        .as_ref()
+                        .map(Transaction::encode)
+                        .transpose()?
+                        .map_or(0, |v| v.len());
+                if length > self.publication_capacity()?.max_body() {
+                    return Err(Error::Invalid);
+                }
+                // Absence is DATA at this read point only. Every integrity,
+                // authorization or storage error still fails the whole batch.
+                out.push(found);
             }
-            Err(Error::MissingObject)
+            Ok(out)
         })())
     }
     pub fn publication_current(&self, cap: &Capability12) -> Result<Transaction> {
@@ -2736,7 +2776,7 @@ impl Header {
     ) -> Result<Self> {
         if raw.len() != HEADER
             || &raw[..9] != b"PNDRPUBQ\x01"
-            || !(PREPARE..=CURRENT_WRITER_AUTHORITY).contains(&raw[9])
+            || !(PREPARE..=GET_BATCH).contains(&raw[9])
         {
             return Err(Error::Invalid);
         }
@@ -2744,6 +2784,9 @@ impl Header {
             u32::from_be_bytes(raw[412..416].try_into().map_err(|_| Error::Invalid)?) as usize;
         if length > capacity.max_body()
             || (raw[9] == CURRENT_WRITER_AUTHORITY && length != 0)
+            || (raw[9] == GET_BATCH
+                && (!(33..=1 + 32 * GET_BATCH_MAX_COUNT).contains(&length)
+                    || (length - 1) % 32 != 0))
             || HEADER.checked_add(length) != Some(declared)
             || declared + 4 > MAX_WIRE
         {
@@ -2766,7 +2809,7 @@ pub fn request_for_capacity(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if !(PREPARE..=CURRENT_WRITER_AUTHORITY).contains(&op)
+    if !(PREPARE..=GET_BATCH).contains(&op)
         || (op == CURRENT_WRITER_AUTHORITY && !body.is_empty())
         || body.len() > capacity.max_body()
         || HEADER
@@ -2784,6 +2827,61 @@ pub fn request_for_capacity(
     v.extend((body.len() as u32).to_be_bytes());
     v.extend(body);
     Ok(v)
+}
+pub fn get_batch_body(ids: &[Id]) -> Result<Vec<u8>> {
+    if ids.is_empty()
+        || ids.len() > GET_BATCH_MAX_COUNT
+        || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+    {
+        return Err(Error::Invalid);
+    }
+    let mut out = vec![ids.len() as u8];
+    for id in ids {
+        out.extend(id);
+    }
+    Ok(out)
+}
+fn get_batch_ids(body: &[u8]) -> Result<Vec<Id>> {
+    let mut cursor = Cursor::new(body);
+    let count = cursor.byte()? as usize;
+    if !(1..=GET_BATCH_MAX_COUNT).contains(&count) {
+        return Err(Error::Invalid);
+    }
+    let ids = (0..count)
+        .map(|_| cursor.id())
+        .collect::<Result<Vec<_>>>()?;
+    cursor.end()?;
+    get_batch_body(&ids)?;
+    Ok(ids)
+}
+pub fn parse_get_batch(raw: &[u8], ids: &[Id], pair: &Pair) -> Result<Vec<Option<Transaction>>> {
+    get_batch_body(ids)?;
+    if raw.len() > pair.capacity.max_body() {
+        return Err(Error::Invalid);
+    }
+    let mut cursor = Cursor::with_capacity(raw, pair.capacity);
+    if cursor.byte()? as usize != ids.len() {
+        return Err(Error::Invalid);
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if cursor.id()? != *id {
+            return Err(Error::Denied);
+        }
+        let bytes = cursor.blob()?;
+        let transaction = if bytes.is_empty() {
+            None
+        } else {
+            let transaction = Transaction::parse(bytes, pair)?;
+            if checked(transaction.statement.identity())? != *id {
+                return Err(Error::Denied);
+            }
+            Some(transaction)
+        };
+        out.push(transaction);
+    }
+    cursor.end()?;
+    Ok(out)
 }
 pub fn prepare_body(s: &Statement, peer: Option<&Record>) -> Result<Vec<u8>> {
     let mut v = Vec::new();
@@ -2918,6 +3016,20 @@ impl Store {
                 let id = r.id()?;
                 r.end()?;
                 self.publication_get(&h.capability, id)?.encode()?
+            }
+            GET_BATCH => {
+                let ids = get_batch_ids(body)?;
+                let transactions = self.publication_get_batch(&h.capability, &ids)?;
+                let mut out = vec![ids.len() as u8];
+                for (id, transaction) in ids.iter().zip(transactions) {
+                    out.extend(id);
+                    let bytes = transaction.as_ref().map(Transaction::encode).transpose()?;
+                    blob(&mut out, bytes.as_deref().unwrap_or_default());
+                }
+                if out.len() > capacity.max_body() {
+                    return Err(Error::Invalid);
+                }
+                out
             }
             CURRENT => {
                 r.end()?;
@@ -3342,6 +3454,11 @@ mod historical_audit_tests {
         };
         let stage = [5; 32];
         let sponsor = [6; 32];
+        let fixture_bytes = u64::from(object_count)
+            .checked_mul(u64::try_from(object_bytes).map_err(|_| Error::Invalid)?)
+            .ok_or(Error::Invalid)?
+            .max(64 * 1024 * 1024);
+        let fixture_objects = u32::from(object_count).max(16);
         let grants = vec![
             p::Grant {
                 capacity,
@@ -3349,8 +3466,8 @@ mod historical_audit_tests {
                 id: stage,
                 right: 1,
                 max_object: wire::S28Local::MAX_OBJECT_BYTES as u32,
-                max_bytes: 64 * 1024 * 1024,
-                max_objects: 16,
+                max_bytes: fixture_bytes,
+                max_objects: fixture_objects,
                 generation: 1,
             },
             p::Grant {
@@ -3359,8 +3476,8 @@ mod historical_audit_tests {
                 id: [7; 32],
                 right: 2,
                 max_object: wire::S28Local::MAX_OBJECT_BYTES as u32,
-                max_bytes: 64 * 1024 * 1024,
-                max_objects: 16,
+                max_bytes: fixture_bytes,
+                max_objects: fixture_objects,
                 generation: 1,
             },
         ];
@@ -3491,8 +3608,24 @@ mod historical_audit_tests {
             .create(&root.0)
             .map_err(|_| Error::StorageUnavailable)?;
         let metrics = Arc::new(Metrics::default());
-        let (a, ac, payloads, ae, credentials) =
-            fixture_sized(&root.0.join("a"), metrics.clone(), 17, 12, 4 * 1024 * 1024)?;
+        // The default remains the original 48 MiB case. This one explicit
+        // disposable size represents the observed sender-store scale without
+        // reading retained stores or expanding the measured request count.
+        let (object_count, object_bytes) = if std::env::var_os("CEC_PROVIDER_LARGE_READ_COST")
+            .as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            (96, 8 * 1024 * 1024)
+        } else {
+            (12, 4 * 1024 * 1024)
+        };
+        let (a, ac, payloads, ae, credentials) = fixture_sized(
+            &root.0.join("a"),
+            metrics.clone(),
+            17,
+            object_count,
+            object_bytes,
+        )?;
         let (b, _, _, be, _) =
             fixture_with_credentials(&root.0.join("b"), Arc::new(Metrics::default()), 18)?;
         let pair = Pair {
@@ -3522,49 +3655,248 @@ mod historical_audit_tests {
             .iter()
             .find(|cap| cap.grant().right == 2)
             .ok_or(Error::Invalid)?;
+        let members = ac
+            .last()
+            .ok_or(Error::Invalid)?
+            .members
+            .iter()
+            .take(12)
+            .map(|raw| Association::from_wire(raw))
+            .collect::<Result<Vec<_>>>()?;
         for round in 0..3 {
-            let before = metrics.snapshot();
-            let read_before = rchar();
-            let started = std::time::Instant::now();
-            for (raw, payload) in ac
-                .last()
-                .ok_or(Error::Invalid)?
-                .members
-                .iter()
-                .zip(&payloads)
-            {
-                let member = Association::from_wire(raw)?;
-                let (receipt, bytes) = a.get(read, member.object)?;
-                assert!(Association::from_receipt(&receipt) == member);
-                assert_eq!(&bytes, payload);
+            // Same immutable fixture and exact objects; alternate order to
+            // avoid attributing a warm-cache advantage to either read path.
+            for width in if round % 2 == 0 { [1, 8] } else { [8, 1] } {
+                let before = metrics.snapshot();
+                let read_before = rchar();
+                let started = std::time::Instant::now();
+                for (group, chunk) in members.chunks(width).enumerate() {
+                    let requests = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(index, member)| p::Header {
+                            op: 2,
+                            capability: read.clone(),
+                            request: [100 + (group * width + index) as u8; 32],
+                            object: member.object,
+                            length: 0,
+                        })
+                        .collect::<Vec<_>>();
+                    let values = if width == 1 {
+                        let request = &requests[0];
+                        let raw = p::response(2, &request.request, a.get(read, request.object));
+                        vec![p::verify_get(
+                            &raw,
+                            &request.request,
+                            &ae.namespace,
+                            &request.object,
+                            &ae.pin,
+                            &metrics,
+                        )?]
+                    } else {
+                        let raw = p::get_batch_response(&requests, a.get_batch(&requests))?;
+                        p::verify_get_batch(
+                            &raw,
+                            &requests.iter().map(|r| r.request).collect::<Vec<_>>(),
+                            &ae.namespace,
+                            &requests.iter().map(|r| r.object).collect::<Vec<_>>(),
+                            &ae.pin,
+                            &metrics,
+                        )?
+                    };
+                    for (index, (receipt, bytes)) in values.iter().enumerate() {
+                        assert!(Association::from_receipt(receipt) == chunk[index]);
+                        assert_eq!(bytes, &payloads[group * width + index]);
+                    }
+                }
+                let observation = a.publication_observe(
+                    &credentials.read,
+                    [80 + round; 32],
+                    0,
+                    checked(pair.identity())?,
+                )?;
+                checked(wire::Snapshot::verify(
+                    &observation.snapshot,
+                    &pair,
+                    [80 + round; 32],
+                    0,
+                ))?;
+                let elapsed = started.elapsed();
+                let read_bytes = rchar() - read_before;
+                let after = metrics.snapshot();
+                eprintln!(
+                    "PROVIDER_READ_COST round={round} width={width} objects={} ciphertext_bytes={} gets={} elapsed_ms={} rchar={} readbacks={} hashes={} verifies={} lookups={}",
+                    payloads.len(),
+                    payloads.iter().map(Vec::len).sum::<usize>(),
+                    payloads.len().min(12),
+                    elapsed.as_millis(),
+                    read_bytes,
+                    after[metric::READBACK] - before[metric::READBACK],
+                    after[metric::HASH] - before[metric::HASH],
+                    after[metric::VERIFY] - before[metric::VERIFY],
+                    after[metric::LOOKUP] - before[metric::LOOKUP],
+                );
             }
-            let observation = a.publication_observe(
-                &credentials.read,
-                [80 + round; 32],
-                0,
-                checked(pair.identity())?,
-            )?;
-            checked(wire::Snapshot::verify(
-                &observation.snapshot,
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "isolated publication certificate/audit cost; fresh private fixture only"]
+    fn funded_publication_read_cost() -> Result<()> {
+        let started = std::time::Instant::now();
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = Temp(std::env::temp_dir().join(format!(
+            "cec-publication-read-cost-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix),
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let metrics = Arc::new(Metrics::default());
+        // Change only store size between the two supported measurements.
+        // Eight distinct completed certificates and three read rounds stay fixed.
+        let (objects, bytes) = if std::env::var_os("CEC_PROVIDER_LARGE_READ_COST").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            (96, 8 * 1024 * 1024)
+        } else {
+            (12, 4 * 1024 * 1024)
+        };
+        let (a, ac, payloads, ae, ca) =
+            fixture_sized(&root.0.join("a"), metrics.clone(), 17, objects, bytes)?;
+        let (b, bc, _, be, cb) =
+            fixture_with_credentials(&root.0.join("b"), Arc::new(Metrics::default()), 18)?;
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [1; 160],
+            domains: [&ae, &be].map(|e| wire::Domain {
+                service: *e.pin.service(),
+                key: *e.pin.public_key(),
+                enrollment: e.identity(&metrics),
+            }),
+        };
+        a.enroll_publication(&pair, 0, ZERO)?;
+        b.enroll_publication(&pair, 1, ZERO)?;
+        let store_ms = started.elapsed().as_millis();
+        let mut parent = ZERO;
+        let mut expected = Vec::new();
+        for ordinal in 0..8u8 {
+            // Genuine funded objects and provider signatures. Native bindings
+            // are structural DATA: this fixture makes no native payment claim.
+            let closure = [ac.last().ok_or(Error::Invalid)?.clone(), bc[2].clone()];
+            let statement = Statement {
+                capacity: pair.capacity,
+                pair: checked(pair.identity())?,
+                request: [80 + ordinal; 32],
+                kind: wire::PUBLISH,
+                generation: ae.lane.writer_generation,
+                session: ae.lane.writer_session,
+                native: wire::NativeBinding {
+                    parent,
+                    head: [90 + ordinal; 32],
+                    private_manifest: [63; 32],
+                    public_record: [64; 32],
+                    command: [100 + ordinal; 32],
+                    command_kind: 1,
+                    archive_digest: [110 + ordinal; 32],
+                    archive_length: 64,
+                },
+                intents: closure.each_ref().map(|c| *c.members.last().unwrap()),
+                closure,
+                expected: [[0; 112]; 2],
+                next_session: ZERO,
+                next_grants: [ZERO; 2],
+            };
+            let id = checked(statement.identity())?;
+            let pa = a.publication_prepare(&ca.writer, &statement, None)?;
+            let pb = b.publication_prepare(&cb.writer, &statement, Some(&pa))?;
+            let decision = a.publication_decide(&ca.writer, id, Some(&pb), true)?;
+            let resolved = b.publication_resolve(&cb.recovery, &statement, &pa, &decision)?;
+            let settled = a.publication_settle(&ca.recovery, id, &resolved)?;
+            checked(wire::Committed::verify(
                 &pair,
-                [80 + round; 32],
-                0,
+                statement.clone(),
+                [
+                    pa.bytes(),
+                    pb.bytes(),
+                    decision.bytes(),
+                    resolved.bytes(),
+                    settled.bytes(),
+                ],
             ))?;
-            let elapsed = started.elapsed();
-            let read_bytes = rchar() - read_before;
-            let after = metrics.snapshot();
-            eprintln!(
-                "PROVIDER_READ_COST round={round} objects={} ciphertext_bytes={} gets={} elapsed_ms={} rchar={} readbacks={} hashes={} verifies={} lookups={}",
-                payloads.len(),
-                payloads.iter().map(Vec::len).sum::<usize>(),
-                payloads.len(),
-                elapsed.as_millis(),
-                read_bytes,
-                after[metric::READBACK] - before[metric::READBACK],
-                after[metric::HASH] - before[metric::HASH],
-                after[metric::VERIFY] - before[metric::VERIFY],
-                after[metric::LOOKUP] - before[metric::LOOKUP],
-            );
+            parent = statement.native.head;
+            expected.push((id, a.publication_get(&ca.read, id)?.encode()?));
+        }
+        eprintln!(
+            "PUBLICATION_COST_SETUP objects={objects} ciphertext_bytes={} certificates=8 store_ms={store_ms} total_setup_ms={}",
+            payloads.iter().map(Vec::len).sum::<usize>(),
+            started.elapsed().as_millis()
+        );
+        let rchar = || -> u64 {
+            std::fs::read_to_string("/proc/self/io")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        for round in 0..3 {
+            for component in ["certificate_gets", "full_audits", "certificate_batch"] {
+                let before = metrics.snapshot();
+                let bytes_before = rchar();
+                let timer = std::time::Instant::now();
+                if component == "certificate_batch" {
+                    let ids = expected.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                    let body = get_batch_body(&ids)?;
+                    let request =
+                        request_for_capacity(GET_BATCH, &ca.read, [123; 32], &body, pair.capacity)?;
+                    let header = Header::parse_for_capacity(
+                        request.len() - 4,
+                        &request[4..4 + HEADER],
+                        &a.pin(),
+                        &metrics,
+                        pair.capacity,
+                    )?;
+                    let response = a.handle_publication(&header, &body)?;
+                    for (transaction, (_, bytes)) in parse_get_batch(&response, &ids, &pair)?
+                        .into_iter()
+                        .zip(&expected)
+                    {
+                        assert_eq!(&transaction.ok_or(Error::MissingObject)?.encode()?, bytes);
+                    }
+                } else {
+                    for (id, bytes) in &expected {
+                        if component == "certificate_gets" {
+                            assert_eq!(&a.publication_get(&ca.read, *id)?.encode()?, bytes);
+                        } else {
+                            a.audit()?;
+                        }
+                    }
+                }
+                let elapsed = timer.elapsed().as_millis();
+                let after = metrics.snapshot();
+                assert_eq!(
+                    after[metric::READBACK] - before[metric::READBACK],
+                    objects as u64
+                        * if component == "certificate_batch" {
+                            1
+                        } else {
+                            8
+                        }
+                );
+                eprintln!(
+                    "PUBLICATION_COMPONENT_COST round={round} component={component} calls=8 elapsed_ms={elapsed} rchar={} readbacks={} hashes={} verifies={} lookups={}",
+                    rchar() - bytes_before,
+                    after[metric::READBACK] - before[metric::READBACK],
+                    after[metric::HASH] - before[metric::HASH],
+                    after[metric::VERIFY] - before[metric::VERIFY],
+                    after[metric::LOOKUP] - before[metric::LOOKUP]
+                );
+            }
         }
         Ok(())
     }
@@ -3656,6 +3988,59 @@ mod historical_audit_tests {
                 settled.bytes(),
             ],
         ))?;
+
+        // The batch retains exact ordered DATA and audits unrequested objects.
+        // Only absent transaction rows become None; other errors are fatal.
+        let missing = [119; 32];
+        let ids = [missing, id];
+        let batch_body = get_batch_body(&ids)?;
+        let batch_header = Header {
+            op: GET_BATCH,
+            capability: a_credentials.read.clone(),
+            query: [120; 32],
+            length: batch_body.len(),
+        };
+        let before = a.metrics.snapshot();
+        let batch_bytes = a.handle_publication(&batch_header, &batch_body)?;
+        assert_eq!(
+            a.metrics.snapshot()[metric::READBACK] - before[metric::READBACK],
+            3
+        );
+        let batch = parse_get_batch(&batch_bytes, &ids, &pair)?;
+        assert!(batch[0].is_none());
+        assert_eq!(
+            batch[1].as_ref().ok_or(Error::MissingObject)?.encode()?,
+            a.publication_get(&a_credentials.read, id)?.encode()?
+        );
+        assert!(matches!(
+            a.publication_get_batch(&b_credentials.read, &ids),
+            Err(Error::Denied)
+        ));
+        for bad in [vec![], vec![id, id], vec![id; GET_BATCH_MAX_COUNT + 1]] {
+            assert!(matches!(
+                a.publication_get_batch(&a_credentials.read, &bad),
+                Err(Error::Invalid)
+            ));
+        }
+        let mut extra = batch_bytes.clone();
+        extra.push(0);
+        let mut wrong_count = batch_bytes.clone();
+        wrong_count[0] = 1;
+        let mut wrong_id = batch_bytes.clone();
+        wrong_id[1] ^= 1;
+        let mut bad_signature = batch_bytes.clone();
+        *bad_signature.last_mut().unwrap() ^= 1;
+        for bad in [
+            &extra[..],
+            &wrong_count,
+            &wrong_id,
+            &bad_signature,
+            &batch_bytes[..batch_bytes.len() - 1],
+        ] {
+            assert!(parse_get_batch(bad, &ids, &pair).is_err());
+        }
+        assert!(parse_get_batch(&batch_bytes, &[id, missing], &pair).is_err());
+        assert!(parse_get_batch(&vec![0; pair.capacity.max_body() + 1], &ids, &pair).is_err());
 
         let full = a.publication_observe(&a_credentials.read, [83; 32], 0, pair_id)?;
         let full_snapshot = checked(wire::Snapshot::verify(&full.snapshot, &pair, [83; 32], 0))?;
@@ -3753,6 +4138,21 @@ mod historical_audit_tests {
         a.db.put_opt(&object_key, corrupted, &durability())
             .map_err(|_| Error::PersistenceUncertain)?;
         drop(_guard);
+        // Use the other fresh store for the batch corruption check: a failed
+        // guarded audit poisons that Store, so a second call must refuse before
+        // auditing again rather than reproduce the first error classification.
+        let b_object_key = super::super::key(b'O', &[&b.config.namespace, &[31; 32]]);
+        let mut b_corrupted = b.required(&b_object_key, 64)?;
+        b_corrupted[0] ^= 1;
+        {
+            let _guard = b.write.lock().map_err(|_| Error::StorageUnavailable)?;
+            b.db.put_opt(&b_object_key, b_corrupted, &durability())
+                .map_err(|_| Error::PersistenceUncertain)?;
+        }
+        assert!(matches!(
+            b.publication_get_batch(&b_credentials.read, &ids),
+            Err(Error::IntegrityFailure)
+        ));
         assert!(matches!(
             a.publication_observe(&a_credentials.read, [87; 32], floor.revision, floor.cut),
             Err(Error::IntegrityFailure)

@@ -220,7 +220,14 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let root = driver.sender.work.parent().ok_or(Error::Denied)?;
     let recovery_root = l::current_local_root(&driver.sender.work)
         .filter(|run| l::is_current_same_pair_recovery_root(run));
-    l::need(
+    let w03 = l::current_local_root(&driver.sender.work).filter(|run| {
+        pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|p| run == Path::new(p))
+    });
+    l::need(if let Some(run) = w03 {
+        ["p", "q"].iter().any(|name| root == run.join(name))
+    } else {
         root == if let Some(recovery_root) = recovery_root {
             recovery_root.join(if l::is_bob_same_pair_recovery_root(&recovery_root) {
                 "q"
@@ -229,8 +236,8 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
             })
         } else {
             Path::new(l::PRIVATE_DPOS_I5).join("r")
-        },
-    )?;
+        }
+    })?;
     let pin = l::read(&root.join("archive-worker-pin"), 2048)?;
     let mut pin = l::Cursor::new(&pin);
     let worker = PathBuf::from(std::str::from_utf8(pin.blob(1000)?).map_err(|_| Error::Invalid)?);
@@ -834,8 +841,12 @@ pub(super) fn protect_keys(
     change: Option<&[u8]>,
 ) -> Result<()> {
     let quarantined = driver.startup_pending.is_some();
-    let nam = l::current_local_root(&driver.sender.work)
-        .is_some_and(|root| root == Path::new(l::PRIVATE_NAM_S09));
+    let nam = l::current_local_root(&driver.sender.work).is_some_and(|root| {
+        root == Path::new(l::PRIVATE_NAM_S09)
+            || pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+                .iter()
+                .any(|p| root == Path::new(p))
+    });
     let mut present = [false; 2];
     if nam && !quarantined {
         for (scope, expected) in [receive, change].into_iter().enumerate() {

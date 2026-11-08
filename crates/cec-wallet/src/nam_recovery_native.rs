@@ -245,8 +245,21 @@ impl Run {
             "endpoint_root":self.root.join(dir)})
             })
             .collect::<Vec<_>>();
-        let binding = json!({"capacity_id_hex":hex::encode(if self.healthy_original_pair_journey() { cec_core::pndr_publication::Capacity::DposI5LocalV1.identity() } else { cec_core::pndr_publication::S28Local::identity() }),
+        let mut binding = json!({"capacity_id_hex":hex::encode(if self.healthy_original_pair_journey() { cec_core::pndr_publication::Capacity::DposI5LocalV1.identity() } else { cec_core::pndr_publication::S28Local::identity() }),
             "owners":owner_bindings,"workers":workers,"restored_owner_root":self.root.join("restored/bob")});
+        // S07 enrolls both exact selected restore destinations in its original
+        // public permit. No legacy Bob substitution can qualify P or Q.
+        if cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|root| self.root == Path::new(root))
+        {
+            binding
+                .as_object_mut()
+                .ok_or("W03_S07_BINDING")?
+                .remove("restored_owner_root");
+            binding["restored_owner_roots"] = json!({
+                "alice":self.root.join("restored/p"),"bob":self.root.join("restored/q")});
+        }
         ck(
             if self.s04_journey() {
                 cec_core::pndr_swaps_s04_binding::verify(&binding)
@@ -1890,11 +1903,26 @@ impl Run {
         need(self.s06_journey(), "S06_RECOVERED_CHECK_SCOPE")?;
         let config = self.recovery_config(target, false)?;
         let mut owner = self.published(1, &config)?;
+        self.s06_recovery_checks_with_owner(target, reopened, &config, &mut owner)
+            .map(|_| ())
+    }
+
+    pub(super) fn s06_recovery_checks_with_owner(
+        &self,
+        target: u64,
+        reopened: bool,
+        config: &Value,
+        owner: &mut Owner,
+    ) -> Check<PathBuf> {
+        need(
+            self.s06_journey() && owner.root == self.owner(1),
+            "S06_RECOVERED_CHECK_SCOPE",
+        )?;
         // Direct published-open restores the selected view. Advance the same
         // successor through ordinary authenticated history before inspecting a
         // later captured bound; this is not another recovery or FENCE.
         ck(
-            self.services(&config)?.advance_history(
+            self.services(config)?.advance_history(
                 &mut owner.wallet,
                 &mut owner.view,
                 target,
@@ -1976,6 +2004,7 @@ impl Run {
             "healthy_original_pair":true,"disk_reopened":true,"inventory":inventory,
             "note_associations":associations,"scope":"authenticated-mixed-liquid-funded-entry-move-exit-history",
             "new_financial_approval_or_proof":false}),
-        )
+        )?;
+        Ok(path)
     }
 }

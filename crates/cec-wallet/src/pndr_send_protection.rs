@@ -1305,10 +1305,25 @@ fn coordinator_s06_fence_deadline(
         || ![
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
-        .any(|root| endpoint.as_os_str() == std::path::Path::new(root).join("q/c.sock").as_os_str())
+        .any(|root| {
+            endpoint.as_os_str() == std::path::Path::new(root).join("q/c.sock").as_os_str()
+                || cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.contains(&root)
+                    && endpoint.as_os_str()
+                        == std::path::Path::new(root).join("p/c.sock").as_os_str()
+        })
     {
         return None;
     }
@@ -2896,6 +2911,16 @@ mod evidence_wire_tests {
         let roots = [
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS);
@@ -2924,6 +2949,17 @@ mod evidence_wire_tests {
                     Capacity::DposI5LocalV1,
                 ),
                 (endpoint.join(".."), 33, Capacity::DposI5LocalV1),
+                (
+                    Path::new(root).parent().unwrap().join(
+                        if cec_core::pndr_swaps_s04_binding::ROOTS.contains(&root) {
+                            "r13/q/c.sock"
+                        } else {
+                            "r3/q/c.sock"
+                        },
+                    ),
+                    33,
+                    Capacity::DposI5LocalV1,
+                ),
                 (endpoint.clone(), 32, Capacity::DposI5LocalV1),
                 (endpoint.clone(), 41, Capacity::DposI5LocalV1),
                 (endpoint.clone(), 33, Capacity::S28LocalV1),

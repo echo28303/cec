@@ -139,7 +139,70 @@ pub struct KitCheckReport {
     pub original_files: usize,
     pub transport: TransportMode,
 }
+/// Independent intended account, supplied by trusted root/path/native context.
+/// None of these fields may be selected by the kit under examination.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedKitAccount {
+    pub owner: [u8; 32],
+    pub network: [u8; 32],
+    pub config: [u8; 32],
+    pub profile: [u8; 32],
+    pub genesis: [u8; 32],
+    /// Original setup association, including its original identity data.
+    pub association: [u8; 32],
+}
+/// Nonsecret material identities using the original W03 catalog hash domain.
+pub struct CheckedKitMaterial {
+    pub delivery: [[u8; 32]; 2],
+    pub contact: [[u8; 32]; 2],
+    pub recovery: [u8; 32],
+    pub provider: Vec<[u8; 32]>,
+}
+pub struct BoundKitCheckReport {
+    pub report: KitCheckReport,
+    pub material: CheckedKitMaterial,
+    pub roles: Vec<KitFileRole>,
+}
 pub struct SoftwareRecoveryKitV1;
+
+fn material_hash(association: &[u8; 32], role: &[u8], bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-W03-CHECKED-MATERIAL\x01");
+    hash.update(association);
+    hash.update((role.len() as u32).to_be_bytes());
+    hash.update(role);
+    hash.update(bytes);
+    hash.finalize().into()
+}
+fn provider_material(association: &[u8; 32], enrollment: &[u8]) -> Result<Vec<[u8; 32]>> {
+    let (_, receive, change) = crate::pndr_send_protection::enrollment_context(enrollment)
+        .map_err(|_| WalletError::Artifact)?;
+    Ok([receive, change]
+        .into_iter()
+        .map(|refs| {
+            let mut ids = Vec::with_capacity(96);
+            ids.extend(refs.directory);
+            ids.extend(refs.arrangement);
+            ids.extend(refs.policy);
+            material_hash(association, b"provider-context", &ids)
+        })
+        .collect())
+}
+fn expected_grant(
+    grant: &crate::pndr_envelope::DeliveryGrant,
+    expected: &ExpectedKitAccount,
+) -> Result<()> {
+    let context = grant.context();
+    if grant.association().recipient != expected.owner
+        || context.network() != expected.network
+        || context.config() != expected.config
+        || context.profile() != expected.profile
+        || context.genesis() != expected.genesis
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
 
 fn supported(factor: &RecoveryFactor) -> Result<()> {
     match factor {
@@ -579,7 +642,8 @@ fn service_recovery_structure(
     sender: &cec_core::pndr_publication::Pair,
     contexts: &[crate::pndr_send_protection::CatalogEnrollment],
     change: &[u8],
-) -> Result<()> {
+    association: Option<&[u8; 32]>,
+) -> Result<Vec<[u8; 32]>> {
     use cec_core::pndr_publication::{Capacity, Pair};
     if raw.len() > 16 * 1024 {
         return Err(WalletError::Limit);
@@ -724,7 +788,38 @@ fn service_recovery_structure(
             return Err(WalletError::Artifact);
         }
     }
-    Ok(())
+    let mut provider = Vec::new();
+    if let Some(association) = association {
+        // Reuse the production enrollment reference derivation on the exact
+        // outgoing contexts authenticated above, preserving original identity.
+        let mut enrollment = b"PNDRS17EN\x01".to_vec();
+        blob(
+            &mut enrollment,
+            &sender.encode().map_err(|_| WalletError::Artifact)?,
+        )?;
+        blob(
+            &mut enrollment,
+            &recipient.encode().map_err(|_| WalletError::Artifact)?,
+        )?;
+        for e in &outgoing_contexts {
+            for id in [
+                e.network,
+                e.service,
+                e.key,
+                e.failure_domain,
+                e.namespace,
+                e.account,
+                e.policy,
+                e.catalog,
+                e.config,
+            ] {
+                enrollment.extend(id);
+            }
+            enrollment.extend(e.max_events.to_be_bytes());
+        }
+        provider = provider_material(association, &enrollment)?;
+    }
+    Ok(provider)
 }
 fn semantic_check(
     trust: &KitTrust,
@@ -732,7 +827,8 @@ fn semantic_check(
     worker: &PinnedArchiveWorker,
     backend: &Path,
     workspace: &Path,
-) -> Result<()> {
+    expected: Option<&ExpectedKitAccount>,
+) -> Result<Option<CheckedKitMaterial>> {
     use cec_core::pndr_publication::Pair;
     use cec_crypto::pndr_nd1::Purpose;
     let enrollment = file(checked, KitFileRole::Enrollment)?;
@@ -801,6 +897,7 @@ fn semantic_check(
         1,
     )?;
     let original = Original(trust.original);
+    let mut delivery = [[0; 32]; 2];
     for (role, expected_role) in [
         (KitFileRole::ReceiveKeyCipher, 1),
         (KitFileRole::ChangeKeyCipher, 2),
@@ -818,6 +915,16 @@ fn semantic_check(
             || c.genesis() != trust.original[96..128]
         {
             return Err(WalletError::Network);
+        }
+        if let Some(expected) = expected {
+            expected_grant(&grant, expected)?;
+            let name: &[u8] = if expected_role == 1 {
+                b"receive-key.cipher"
+            } else {
+                b"change-key.cipher"
+            };
+            delivery[expected_role as usize - 1] =
+                material_hash(&expected.association, name, file(checked, role)?);
         }
     }
     let owner = worker.open_owner_record(
@@ -848,11 +955,12 @@ fn semantic_check(
     {
         return Err(WalletError::Network);
     }
-    service_recovery_structure(
+    let mut provider = service_recovery_structure(
         file(checked, KitFileRole::ServiceRecovery)?,
         &sender,
         &contexts,
         file(checked, KitFileRole::ChangeDiscovery)?,
+        expected.map(|e| &e.association),
     )?;
     if let Some((_, bootstrap)) = checked
         .files
@@ -861,7 +969,31 @@ fn semantic_check(
     {
         crate::pndr_owner_replacement::check_original(bootstrap, &sender, trust.required_until)?;
     }
-    Ok(())
+    if let Some(expected) = expected {
+        provider.extend(provider_material(&expected.association, enrollment)?);
+        provider.sort();
+        provider.dedup();
+        let recovery_public = worker.recovery_public_key(&original, backend, workspace)?;
+        Ok(Some(CheckedKitMaterial {
+            delivery,
+            contact: [
+                material_hash(
+                    &expected.association,
+                    b"receive-contact",
+                    &trust.receive_root,
+                ),
+                material_hash(&expected.association, b"change-contact", &trust.change_root),
+            ],
+            recovery: material_hash(
+                &expected.association,
+                b"original-recovery",
+                &recovery_public,
+            ),
+            provider,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 impl SoftwareRecoveryKitV1 {
     /// Inspect original public identity DATA, without claiming authenticity.
@@ -919,7 +1051,10 @@ impl SoftwareRecoveryKitV1 {
             path: request.output.clone(),
         })
     }
-    fn checked(request: &KitCheckRequest) -> Result<Checked> {
+    fn checked(
+        request: &KitCheckRequest,
+        expected_account: Option<&ExpectedKitAccount>,
+    ) -> Result<(Checked, Option<CheckedKitMaterial>)> {
         supported(&request.factor)?;
         valid_trust(&request.trust)?;
         let raw = read(&request.kit, MAX_KIT)?;
@@ -960,21 +1095,22 @@ impl SoftwareRecoveryKitV1 {
         if actual.as_slice() != expected.as_slice() {
             return Err(WalletError::Artifact);
         }
-        semantic_check(
+        let material = semantic_check(
             &request.trust,
             &checked,
             &worker,
             &backend_path,
             &request.workspace,
+            expected_account,
         )?;
-        Ok(checked)
+        Ok((checked, material))
     }
     /// Read and decrypt the actual selected kit in a fresh isolated workspace.
     /// This verifies actual covered identities, capability signatures, both
     /// delivery keys and owner contact authorities. It does not establish
     /// future retention, service readiness or latest-state truth.
     pub fn self_check(request: &KitCheckRequest) -> Result<KitCheckReport> {
-        let checked = Self::checked(request)?;
+        let (checked, _) = Self::checked(request, None)?;
         Ok(KitCheckReport {
             kit: request.kit.clone(),
             read_back_authenticated: true,
@@ -982,10 +1118,29 @@ impl SoftwareRecoveryKitV1 {
             transport: request.trust.transport,
         })
     }
+    /// Authenticate the original kit and bind both recovered grants to an
+    /// independently intended owner and native context. Returned hashes identify
+    /// captured factors; they confer no service, writer or spending authority.
+    pub fn self_check_expected(
+        request: &KitCheckRequest,
+        expected: &ExpectedKitAccount,
+    ) -> Result<BoundKitCheckReport> {
+        let (checked, material) = Self::checked(request, Some(expected))?;
+        Ok(BoundKitCheckReport {
+            report: KitCheckReport {
+                kit: request.kit.clone(),
+                read_back_authenticated: true,
+                original_files: checked.files.len(),
+                transport: request.trust.transport,
+            },
+            material: material.ok_or(WalletError::Artifact)?,
+            roles: checked.files.iter().map(|(role, _)| *role).collect(),
+        })
+    }
     /// Materialize only authenticated original inputs. No raw archive import
     /// grants current writer or spending permission.
     pub fn materialize(request: &KitImportRequest) -> Result<KitArtifact> {
-        let checked = Self::checked(&request.check)?;
+        let (checked, _) = Self::checked(&request.check, None)?;
         new_directory(&request.destination)?;
         write(
             &request.destination.join("original"),
@@ -1012,6 +1167,66 @@ impl SoftwareRecoveryKitV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_account_binding_checks_each_delivery_role_and_context_field() {
+        use cec_crypto::pndr_nd1::{Context, Purpose};
+        let owner = cec_nam::note::FieldBytes::from_field(
+            cec_nam::note::owner(
+                cec_nam::note::FieldBytes::new({
+                    let mut bytes = [0; 32];
+                    bytes[0] = 7;
+                    bytes
+                })
+                .unwrap()
+                .field(),
+            )
+            .unwrap(),
+        )
+        .bytes();
+        for role in [1, 2] {
+            let context = Context::new(
+                [1; 32],
+                [2; 32],
+                [3; 32],
+                [4; 32],
+                Purpose::Delivery,
+                role,
+                1,
+            )
+            .unwrap();
+            let grant = crate::pndr_envelope::DeliveryGrant::new(
+                [9; 32],
+                context,
+                cec_nam::private::Association {
+                    recipient: owner,
+                    delivery_key: [5; 32],
+                    recovery_key: [6; 32],
+                    generation: 1,
+                    purpose: cec_nam::private::KeyPurpose::Delivery,
+                },
+            );
+            for changed in 0..=5 {
+                let mut expected = ExpectedKitAccount {
+                    owner,
+                    network: [1; 32],
+                    config: [2; 32],
+                    profile: [3; 32],
+                    genesis: [4; 32],
+                    association: [8; 32],
+                };
+                match changed {
+                    0 => {}
+                    1 => expected.owner[0] ^= 1,
+                    2 => expected.network[0] ^= 1,
+                    3 => expected.config[0] ^= 1,
+                    4 => expected.profile[0] ^= 1,
+                    5 => expected.genesis[0] ^= 1,
+                    _ => unreachable!(),
+                }
+                assert_eq!(expected_grant(&grant, &expected).is_ok(), changed == 0);
+            }
+        }
+    }
     #[cfg(feature = "pndr-local-network-candidate")]
     #[test]
     #[ignore = "offline retained S10 history and original saved-kit factor readback"]

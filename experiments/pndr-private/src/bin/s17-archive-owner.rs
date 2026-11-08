@@ -35,7 +35,13 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 16] = [
+// Offline original-factor checking only; no enrollment, sealing or archives.
+const WALLET_W03_S06_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
+const ROOTS: [&str; 27] = [
+    WALLET_W03_S06_ROOT,
+    pndr_private::s28_grant::WALLET_W03_S07_ROOTS[0],
+    pndr_private::s28_grant::WALLET_W03_S07_ROOTS[1],
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -46,6 +52,14 @@ const ROOTS: [&str; 16] = [
     NAM_S12_ROOT,
     DPOS_S06_PREFLIGHT_ROOT,
     DPOS_S06_ROOT,
+    pndr_private::s28_grant::VIEW_S03_ROOTS[0],
+    pndr_private::s28_grant::VIEW_S03_ROOTS[1],
+    pndr_private::s28_grant::VIEW_S07_ROOTS[0],
+    pndr_private::s28_grant::VIEW_S07_ROOTS[1],
+    pndr_private::s28_grant::WALLET_W03_S03_ROOTS[0],
+    pndr_private::s28_grant::WALLET_W03_S03_ROOTS[1],
+    pndr_private::s28_grant::WALLET_W03_S05_ROOTS[0],
+    pndr_private::s28_grant::WALLET_W03_S05_ROOTS[1],
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
@@ -92,6 +106,8 @@ fn need(ok: bool, error: Error) -> Result<()> {
 struct Request<'a> {
     bytes: &'a [u8],
     at: usize,
+    offline_root: Option<&'static str>,
+    paths_read: usize,
 }
 impl<'a> Request<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -105,6 +121,12 @@ impl<'a> Request<'a> {
         need(n > 0 && n <= 1000, Error::Bounds)?;
         let path = PathBuf::from(std::str::from_utf8(self.take(n)?).map_err(|_| Error::Encoding)?);
         inside(&path)?;
+        if let Some(root) = self.offline_root {
+            need(path.starts_with(root), Error::Permission)?;
+        } else if self.paths_read >= 2 {
+            need(!path.starts_with(WALLET_W03_S06_ROOT), Error::Permission)?;
+        }
+        self.paths_read += 1;
         Ok(path)
     }
     fn end(&self) -> Result<()> {
@@ -260,8 +282,29 @@ fn delivery_record(raw: &[u8], e: &Enrollment) -> Result<Vec<u8>> {
     let key = pndr_private::nd1::DeliveryKey::from_seed(seed).map_err(|_| Error::Key)?;
     Ok(key.public_key().to_vec())
 }
+fn offline_scope(
+    tag: &[u8],
+    role: u8,
+    original: &Path,
+    backend: &Path,
+) -> Result<Option<&'static str>> {
+    let selected = original.starts_with(WALLET_W03_S06_ROOT);
+    let backend_selected = backend.starts_with(WALLET_W03_S06_ROOT);
+    if selected || backend_selected {
+        need(selected && backend_selected, Error::Permission)?;
+        need(tag == TAG && matches!(role, 5 | 6 | 8), Error::Permission)?;
+        Ok(Some(WALLET_W03_S06_ROOT))
+    } else {
+        Ok(None)
+    }
+}
 fn run(raw: &[u8]) -> Result<u8> {
-    let mut r = Request { bytes: raw, at: 0 };
+    let mut r = Request {
+        bytes: raw,
+        at: 0,
+        offline_root: None,
+        paths_read: 0,
+    };
     let tag = r.take(TAG.len())?;
     need(
         tag == TAG || tag == S28_LOCAL_TAG || tag == DPOS_I5_TAG,
@@ -285,6 +328,7 @@ fn run(raw: &[u8]) -> Result<u8> {
     )?;
     let original_path = r.path()?;
     let backend_path = r.path()?;
+    r.offline_root = offline_scope(tag, role, &original_path, &backend_path)?;
     if local {
         need(
             i5 == (original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
@@ -293,8 +337,13 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(NAM_S12_ROOT)
                 || original_path.starts_with(DPOS_S06_PREFLIGHT_ROOT)
                 || original_path.starts_with(DPOS_S06_ROOT)
-                || pndr_private::s28_grant::SWAPS_S04_ROOTS
-                    .into_iter()
+                || pndr_private::s28_grant::VIEW_S03_ROOTS
+                    .iter()
+                    .chain(pndr_private::s28_grant::VIEW_S07_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS.iter())
                     .any(|root| original_path.starts_with(root))
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
@@ -549,6 +598,45 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn w03_s06_offline_route_only_opens_original_factors_within_one_root() {
+        let root = Path::new(WALLET_W03_S06_ROOT);
+        let original = root.join("check/original");
+        let backend = root.join("check/software-backend");
+        assert!(inside(&original).is_ok());
+        assert!(inside(&root.with_file_name("w03-s06-other").join("original")).is_err());
+        for tag in [TAG, S28_LOCAL_TAG, DPOS_I5_TAG] {
+            for role in 1..=8 {
+                assert_eq!(
+                    offline_scope(tag, role, &original, &backend).is_ok(),
+                    tag == TAG && matches!(role, 5 | 6 | 8)
+                );
+            }
+        }
+        let foreign = Path::new(NAM_S12_ROOT).join("check/input");
+        assert!(offline_scope(TAG, 5, &original, &foreign).is_err());
+        assert!(offline_scope(TAG, 5, &foreign, &backend).is_err());
+        let encode_path = |path: &Path| {
+            let raw = path.to_str().unwrap().as_bytes();
+            let mut bytes = (raw.len() as u32).to_be_bytes().to_vec();
+            bytes.extend(raw);
+            bytes
+        };
+        for (selected, candidate, allowed) in [
+            (Some(WALLET_W03_S06_ROOT), root.join("check/output"), true),
+            (Some(WALLET_W03_S06_ROOT), foreign, false),
+            (None, root.join("check/output"), false),
+        ] {
+            let bytes = encode_path(&candidate);
+            let mut request = Request {
+                bytes: &bytes,
+                at: 0,
+                offline_root: selected,
+                paths_read: 2,
+            };
+            assert_eq!(request.path().is_ok(), allowed);
+        }
+    }
+    #[test]
     fn swaps_s04_archive_requires_exact_fresh_fixture_and_original_pair_framing() {
         for selected in pndr_private::s28_grant::SWAPS_S04_ROOTS {
             let root = Path::new(selected);
@@ -608,8 +696,27 @@ mod tests {
     }
     #[test]
     fn dpos_s06_archive_requires_exact_fresh_fixture_and_original_pair_framing() {
-        for selected in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT] {
+        for selected in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT]
+            .into_iter()
+            .chain(pndr_private::s28_grant::VIEW_S03_ROOTS)
+            .chain(pndr_private::s28_grant::VIEW_S07_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS)
+        {
             let root = Path::new(selected);
+            let third = root.parent().unwrap().join("r3/q/enrollment");
+            assert!(inside(&third).is_err());
+            assert!(s28_scope(&[&third]).is_err());
+            for other in ROOTS.into_iter().filter(|other| *other != selected) {
+                assert!(
+                    s28_scope(&[
+                        &root.join("q/enrollment"),
+                        &Path::new(other).join("q/enrollment")
+                    ])
+                    .is_err()
+                );
+            }
             let original = root.join("restored/bob/original-inputs/original");
             let backend = root.join("restored/bob/original-inputs/software-backend");
             assert!(s28_scope(&[&original, &backend, &root.join("q/enrollment")]).is_ok());
@@ -639,12 +746,12 @@ mod tests {
             }
         }
         for refused in [
-            "preflight-02",
+            "preflight-01",
             "preflight-03",
             "preflight-04",
             "preflight-05",
             "preflight-06",
-            "run-02",
+            "run-01",
             "run-03",
             "run-04",
         ] {
@@ -825,6 +932,20 @@ mod tests {
         frozen_archive_namespaces(Path::new(DPOS_P11_ROOT), &worker, &expected);
     }
 
+    #[test]
+    #[ignore = "requires CEC_W03_S07_ARCHIVE_WORKER, SHA256 and bubblewrap; disposable mount overlay only"]
+    fn w03_s07_frozen_binary_accepts_staged_import_checker_and_restored_namespaces() {
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_W03_S07_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected =
+            std::env::var("CEC_W03_S07_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        frozen_archive_namespaces(
+            Path::new(pndr_private::s28_grant::WALLET_W03_S07_ROOTS[0]),
+            &worker,
+            &expected,
+        );
+    }
+
     /// Real enrollment/key opening in a mount overlay; no prospective or retained
     /// fixture, original wallet, provider or financial operation is accessed.
     #[test]
@@ -833,7 +954,14 @@ mod tests {
         let worker =
             PathBuf::from(std::env::var_os("CEC_S06_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
         let expected = std::env::var("CEC_S06_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
-        for root in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT] {
+        for root in [DPOS_S06_PREFLIGHT_ROOT, DPOS_S06_ROOT]
+            .into_iter()
+            .chain(pndr_private::s28_grant::VIEW_S03_ROOTS)
+            .chain(pndr_private::s28_grant::VIEW_S07_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS)
+        {
             frozen_archive_namespaces(Path::new(root), &worker, &expected);
         }
     }
@@ -911,7 +1039,20 @@ mod tests {
         let swaps_s04 = pndr_private::s28_grant::SWAPS_S04_ROOTS
             .into_iter()
             .any(|selected| root == Path::new(selected));
-        let namespaces: &[(&str, &str)] = if root == Path::new(DPOS_P11_ROOT) {
+        let namespaces: &[(&str, &str)] = if pndr_private::s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|r| root == Path::new(r))
+        {
+            &[
+                ("original-p", "w/p"),
+                ("original-q", "w/q"),
+                ("import-p", "imports/p/originals"),
+                ("import-q", "imports/q/originals"),
+                ("checker", "recovery-checks/factor-check"),
+                ("restored-p", "restored/p/original-inputs"),
+                ("restored-q", "restored/q/original-inputs"),
+            ]
+        } else if root == Path::new(DPOS_P11_ROOT) {
             &[
                 ("original", "w/operator"),
                 ("imported", "restored/operator/original-inputs"),
@@ -1068,6 +1209,32 @@ mod tests {
                     );
                 }
             }
+            if pndr_private::s28_grant::WALLET_W03_S07_ROOTS
+                .iter()
+                .any(|r| root == Path::new(r))
+            {
+                let plain = root.join(relative).join("plain");
+                let cipher = root.join(relative).join("cipher");
+                let opened = root.join(relative).join("opened");
+                write_private(
+                    &shadow.join(relative).join("plain"),
+                    b"disposable exact namespace seal/open",
+                );
+                let seal = invoke(
+                    &format!("{name}-seal.request"),
+                    &encode(TAG, 4, &[&source, &backend, &plain, &cipher]),
+                );
+                assert!(seal.status.success(), "ACTUAL_NAMESPACE_SEAL_REFUSED");
+                let open = invoke(
+                    &format!("{name}-unseal.request"),
+                    &encode(TAG, 5, &[&source, &backend, &cipher, &opened]),
+                );
+                assert!(open.status.success(), "ACTUAL_NAMESPACE_OPEN_REFUSED");
+                assert_eq!(
+                    fs::read(shadow.join(relative).join("opened")).unwrap(),
+                    b"disposable exact namespace seal/open"
+                );
+            }
             let wrong_source = root.join(relative).join("wrong-original");
             let mut wrong = context;
             wrong[0] ^= 1;
@@ -1114,6 +1281,21 @@ mod tests {
                 );
                 assert_eq!(refused.status.code(), Some(10));
                 assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+            }
+            if [DPOS_S06_ROOT, DPOS_S06_PREFLIGHT_ROOT].contains(&root.to_str().unwrap()) {
+                for retired_name in ["run-01", "preflight-01"] {
+                    let retired = root.parent().unwrap().join(retired_name).join(relative);
+                    let refused = invoke(
+                        &format!("{name}-retired-{retired_name}.request"),
+                        &encode(
+                            TAG,
+                            1,
+                            &[&retired.join("original"), &retired.join("software-backend")],
+                        ),
+                    );
+                    assert_eq!(refused.status.code(), Some(10));
+                    assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+                }
             }
             assert_eq!(
                 fs::read(&host_backend).unwrap(),

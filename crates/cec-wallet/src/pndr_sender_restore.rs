@@ -358,11 +358,18 @@ impl PinnedArchiveWorker {
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::RESTORED_ROOTS)
-        .map(Path::new)
+        .map(std::path::PathBuf::from)
+        .chain(
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
+                .into_iter()
+                .flat_map(|root| {
+                    ["p", "q"].map(|role| Path::new(root).join("restored").join(role))
+                }),
+        )
         .find(|root| {
             private_root == root.join("archive-work") && quarantine == root.join("restored")
         });
-        if let Some(recovery) = recovery {
+        if let Some(recovery) = recovery.as_deref() {
             if backend != recovery.join("original-inputs/software-backend")
                 || !match crate::pndr_owner_restore::RecoveryProfile::from_destination(recovery)? {
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
@@ -375,6 +382,10 @@ impl PinnedArchiveWorker {
                     | crate::pndr_owner_restore::RecoveryProfile::NamS12Preflight
                     | crate::pndr_owner_restore::RecoveryProfile::DposS06
                     | crate::pndr_owner_restore::RecoveryProfile::DposS06Preflight
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW03S07P
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW03S07Q
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW03S07R2P
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW03S07R2Q
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS04
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS04Preflight
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R2

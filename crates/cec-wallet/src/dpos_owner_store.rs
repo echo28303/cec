@@ -1376,6 +1376,30 @@ impl WalletStore {
         fee_note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
         result: Option<&ResultData>,
     ) -> Result<()> {
+        self.dpos_confirm_funded_rows_inner(plan, tx, inclusion, note, fee_note, result, false)
+    }
+    /// Revalidate all durable private effects without permitting a write branch.
+    pub(crate) fn dpos_check_confirmed_funded_rows(
+        &mut self,
+        plan: &PlanData,
+        tx: Id,
+        inclusion: (u64, u32),
+        note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
+        fee_note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
+        result: Option<&ResultData>,
+    ) -> Result<()> {
+        self.dpos_confirm_funded_rows_inner(plan, tx, inclusion, note, fee_note, result, true)
+    }
+    fn dpos_confirm_funded_rows_inner(
+        &mut self,
+        plan: &PlanData,
+        tx: Id,
+        inclusion: (u64, u32),
+        note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
+        fee_note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
+        result: Option<&ResultData>,
+        completed_only: bool,
+    ) -> Result<()> {
         if self.dpos_plan(&plan.id)? != *plan {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1496,6 +1520,9 @@ impl WalletStore {
                 }
             }
             return Ok(());
+        }
+        if completed_only {
+            return Err(WalletError::RecoveryGuarded);
         }
         for nf in &plan.funding {
             if self.lock_data(nf)?.is_none_or(|l| l.original != plan.id) {

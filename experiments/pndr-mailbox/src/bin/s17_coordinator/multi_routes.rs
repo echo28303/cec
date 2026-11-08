@@ -1153,3 +1153,71 @@ mod tests {
         }
     }
 }
+
+/// Finite S07 route additions. Only delivery-scoped peer factors are accepted;
+/// original self-enrollment and recovery kit remain byte-for-byte immutable.
+pub(super) fn initialize_staged(
+    driver: &mut Driver,
+    change: &[u8],
+    peers: &[(RecipientDelivery, Vec<u8>)],
+) -> Result<()> {
+    let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+    l::need(
+        pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|p| root == Path::new(p))
+            && !peers.is_empty()
+            && peers.len() <= 2,
+    )?;
+    let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
+    stable_private_file(&owner.join("original-change-key-cipher"), change)?;
+    driver.route_sender_key = Some(p::hash(change, &driver.sender.m));
+    s26::directory(&owner.join("routes"))?;
+    for (peer, key) in peers {
+        l::need(
+            peer.pair.capacity == driver.sender.pair.capacity
+                && peer.pair.original[..128] == driver.sender.pair.original[..128],
+        )?;
+        let locator = p::hash(key, &driver.sender.m);
+        let route = owner.join("routes").join(hex_id(&locator));
+        s26::directory(&route)?;
+        s26::directory(&route.join("recv"))?;
+        stable_private_file(&route.join("original-receive-key-cipher"), key)?;
+        let recipient = RecipientDelivery::from_recovery(
+            peer.pair.clone(),
+            [peer.services[0].clone(), peer.services[1].clone()],
+            route.join("recv"),
+            driver.sender.clock.clone(),
+            true,
+        )?;
+        let mut enrolled = b"PNDRS17EN\x01".to_vec();
+        l::blob(&mut enrolled, &checked(driver.sender.pair.encode())?)?;
+        l::blob(&mut enrolled, &checked(recipient.pair.encode())?)?;
+        for domain in 0..2 {
+            enrollment(
+                &mut enrolled,
+                &recipient.services[domain].catalog,
+                driver.domains[domain],
+            )?;
+            enrollment(
+                &mut enrolled,
+                &driver.sender.services[domain].catalog,
+                driver.domains[domain],
+            )?;
+        }
+        s26::stable(&route.join("enrollment"), &enrolled)?;
+        l::need(
+            driver
+                .routes
+                .insert(
+                    locator,
+                    RecipientRoute {
+                        recipient,
+                        uploads: BTreeMap::new(),
+                    },
+                )
+                .is_none(),
+        )?;
+    }
+    Ok(())
+}

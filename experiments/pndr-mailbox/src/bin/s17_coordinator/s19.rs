@@ -25,7 +25,7 @@ pub(super) fn save_catalog(out: &mut Vec<u8>, e: &c::Enrollment) {
     out.extend(e.read().bytes());
 }
 
-fn load_catalog(
+pub(super) fn load_catalog(
     r: &mut l::Cursor<'_>,
     pair: &w::Pair,
     domain: usize,
@@ -868,11 +868,21 @@ fn current_nam_sender(work: &Path) -> bool {
                 .any(|owner| work == root.join(owner).join("send"))
     })
 }
+fn w03_imported_sender(work: &Path) -> bool {
+    pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+        .into_iter()
+        .any(|root| {
+            ["p/send", "q/send"]
+                .into_iter()
+                .any(|role| work.as_os_str() == Path::new(root).join(role).as_os_str())
+        })
+}
 fn s12_same_pair_work(work: &Path) -> bool {
-    l::current_local_root(work).is_some_and(|root| {
-        l::is_bob_same_pair_recovery_root(&root)
-            && work.as_os_str() == root.join("q/send").as_os_str()
-    })
+    w03_imported_sender(work)
+        || l::current_local_root(work).is_some_and(|root| {
+            l::is_bob_same_pair_recovery_root(&root)
+                && work.as_os_str() == root.join("q/send").as_os_str()
+        })
 }
 fn s12_history_parent_matches(
     work: &Path,
@@ -1463,6 +1473,18 @@ fn pending_predecessor(
             let fence = v::Transaction::parse(&raw, &driver.sender.pair)?;
             let proof = certificate(&driver.sender.pair, &fence)?;
             let parent = proof.statement();
+            if w03_imported_sender(&driver.sender.work) && predecessor.0.kind == w::FENCE {
+                l::need(
+                    raw.as_slice() == predecessor.1.as_slice()
+                        && s12_history_parent_matches(
+                            &driver.sender.work,
+                            binding,
+                            parent,
+                            checked(driver.sender.pair.identity())?,
+                        ),
+                )?;
+                return Ok((parent.clone(), raw.to_vec()));
+            }
             if parent.generation == predecessor.0.generation {
                 l::need(
                     parent.kind == w::FENCE
@@ -1486,6 +1508,150 @@ fn pending_predecessor(
     }
     Ok(predecessor.clone())
 }
+// A missing original-device local journal prefix is never reconstructed.
+// This only parses the exact retained post-FENCE kind2 suffix provisionally;
+// fresh full discovery below must still establish every actual serial ordinal.
+fn w03_sparse_first_matches(
+    work: &Path,
+    serial: u64,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    w03_imported_sender(work)
+        && serial > 1
+        && serial <= w::S28Local::MAX_PUBLICATIONS as u64
+        && parent.kind == w::FENCE
+        && s12_history_parent_matches(work, binding, parent, pair)
+}
+fn w03_sparse_local_parent(
+    driver: &Driver,
+    operations: &[(u64, PathBuf)],
+) -> Result<Option<(u64, w::Statement, Vec<u8>)>> {
+    let Some((serial, dir)) = operations.first() else {
+        return Ok(None);
+    };
+    if !w03_imported_sender(&driver.sender.work) || *serial == 1 {
+        return Ok(None);
+    }
+    let binding = checked(w::NativeBinding::parse(&l::read(
+        &dir.join("native-binding"),
+        201,
+    )?))?;
+    let raw = l::read(
+        &dir.join("parent-committed"),
+        driver.sender.pair.capacity.max_body(),
+    )?;
+    let parent = v::Transaction::parse(&raw, &driver.sender.pair)?;
+    certificate(&driver.sender.pair, &parent)?;
+    l::need(
+        w03_sparse_first_matches(
+            &driver.sender.work,
+            *serial,
+            &binding,
+            &parent.statement,
+            checked(driver.sender.pair.identity())?,
+        ) && raw.as_slice()
+            == l::read(
+                &driver.sender.work.join("fence/committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?
+            .as_slice(),
+    )?;
+    if dir.join("committed").exists() {
+        let child = v::Transaction::parse(
+            &l::read(
+                &dir.join("committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?,
+            &driver.sender.pair,
+        )?;
+        certificate(&driver.sender.pair, &child)?;
+        l::need(
+            child.statement.kind == w::PUBLISH
+                && child.statement.native == binding
+                && child.statement.generation
+                    == parent
+                        .statement
+                        .generation
+                        .checked_add(1)
+                        .ok_or(Error::Invalid)?
+                && child.statement.session == parent.statement.next_session,
+        )?;
+    } else {
+        l::need(
+            operations.len() == 1 && pre_statement_stage(dir)? == PreStatementStage::ParentBound,
+        )?;
+        let current = driver.sender.current()?;
+        certificate(&driver.sender.pair, &current)?;
+        l::need(current.encode()?.as_slice() == raw.as_slice())?;
+    }
+    Ok(Some((*serial - 1, parent.statement, raw.to_vec())))
+}
+// Called only after complete signature, object, ancestry and fresh audit checks
+// in discover_at. A local numeric suffix cannot appoint its own serial floor.
+fn w03_local_ordinals_match(
+    local: &[(u64, w::NativeBinding, bool)],
+    rows: &[(u64, w::Statement)],
+) -> bool {
+    if local.is_empty() {
+        // No local journal claims a serial floor. The ordinary authenticated
+        // discovery/currentness checks still own the provider result.
+        return true;
+    }
+    let mut ordered = rows.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(revision, _)| *revision);
+    let mut ordinals = std::collections::BTreeMap::new();
+    for (_, statement) in ordered {
+        if statement.kind == w::PUBLISH && !ordinals.contains_key(&statement.native.head) {
+            let n = ordinals.len() as u64 + 1;
+            ordinals.insert(statement.native.head, n);
+        }
+    }
+    !ordinals.is_empty()
+        && local
+            .windows(2)
+            .all(|w| w[0].0.checked_add(1) == Some(w[1].0) && w[0].2)
+        && local
+            .iter()
+            .enumerate()
+            .all(|(at, (serial, binding, committed))| {
+                if *committed {
+                    ordinals.get(&binding.head) == Some(serial)
+                } else {
+                    at + 1 == local.len()
+                        && ordinals.len() as u64 + 1 == *serial
+                        && !ordinals.contains_key(&binding.head)
+                }
+            })
+}
+fn check_w03_local_ordinals(driver: &Driver, rows: &[(u64, w::Statement)]) -> Result<()> {
+    if !w03_imported_sender(&driver.sender.work) {
+        return Ok(());
+    }
+    let mut local = Vec::new();
+    for entry in std::fs::read_dir(&driver.sender.work).map_err(|_| Error::StorageUnavailable)? {
+        let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("native-")) else {
+            continue;
+        };
+        let serial = suffix.parse::<u64>().map_err(|_| Error::Invalid)?;
+        l::need(
+            suffix == serial.to_string()
+                && serial > 0
+                && serial <= w::S28Local::MAX_PUBLICATIONS as u64,
+        )?;
+        let binding = checked(w::NativeBinding::parse(&l::read(
+            &entry.path().join("native-binding"),
+            201,
+        )?))?;
+        local.push((serial, binding, entry.path().join("committed").exists()));
+    }
+    local.sort_by_key(|row| row.0);
+    l::need(w03_local_ordinals_match(&local, rows))
+}
+
 fn load_startup_pending_at(
     driver: &Driver,
     original_s30_binding: bool,
@@ -1516,8 +1682,11 @@ fn load_startup_pending_at(
         operations.push((serial, entry.path()));
     }
     operations.sort_by_key(|(serial, _)| *serial);
-    let mut prior = 0;
-    let mut predecessor = None;
+    let imported = w03_sparse_local_parent(driver, &operations)?;
+    let (mut prior, mut predecessor) = match imported {
+        Some((prior, parent, raw)) => (prior, Some((parent, raw))),
+        None => (0, None),
+    };
     let mut pending = None;
     for (serial, dir) in operations {
         l::need(serial == prior + 1 && pending.is_none())?;
@@ -2192,6 +2361,124 @@ mod startup_pending_tests {
         }
         Ok(())
     }
+    #[test]
+    fn w03_imported_pending_prefix_requires_signed_parent_and_authenticated_ordinals() -> Result<()>
+    {
+        assert!(w03_local_ordinals_match(&[], &[]));
+        let (pair, template) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
+        let mut initial = template.statement.clone();
+        initial.kind = w::PUBLISH;
+        initial.native.parent = [0; 32];
+        initial.native.command_kind = 1;
+        initial.next_session = [0; 32];
+        initial.next_grants = [[0; 32]; 2];
+        let initial = signed_statement(&pair, initial, 0, false)?;
+        let fence = signed_statement(&pair, template.statement, 3, false)?;
+        certificate(&pair, &initial)?;
+        certificate(&pair, &fence)?;
+        let mut binding = fence.statement.native.clone();
+        binding.parent = fence.statement.native.head;
+        binding.head = [61; 32];
+        binding.public_record = [62; 32];
+        binding.private_manifest = [63; 32];
+        binding.command_kind = 2;
+        let mut child = fence.statement.clone();
+        child.kind = w::PUBLISH;
+        child.generation += 1;
+        child.session = fence.statement.next_session;
+        child.next_session = [0; 32];
+        child.next_grants = [[0; 32]; 2];
+        child.native = binding.clone();
+        let child = signed_statement(&pair, child, 6, false)?;
+        certificate(&pair, &child)?;
+        let mut later = child.statement.clone();
+        later.native.parent = later.native.head;
+        later.native.head = [64; 32];
+        later.native.public_record = [65; 32];
+        later.native.private_manifest = [66; 32];
+        let later = signed_statement(&pair, later, 9, false)?;
+        certificate(&pair, &later)?;
+        let row = |transaction: &v::Transaction| -> Result<(u64, w::Statement)> {
+            let proof = certificate(&pair, transaction)?;
+            Ok((
+                proof.records()[4].fields().revision,
+                transaction.statement.clone(),
+            ))
+        };
+        let prefix = vec![row(&initial)?, row(&fence)?];
+        let completed = vec![row(&initial)?, row(&fence)?, row(&child)?, row(&later)?];
+        for root in pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS {
+            for role in ["p/send", "q/send"] {
+                let work = Path::new(root).join(role);
+                assert!(w03_sparse_first_matches(
+                    &work,
+                    2,
+                    &binding,
+                    &fence.statement,
+                    checked(pair.identity())?
+                ));
+                assert!(w03_local_ordinals_match(
+                    &[(2, binding.clone(), false)],
+                    &prefix
+                ));
+                assert!(w03_local_ordinals_match(
+                    &[
+                        (2, binding.clone(), true),
+                        (3, later.statement.native.clone(), true)
+                    ],
+                    &completed
+                ));
+                assert!(!w03_local_ordinals_match(
+                    &[(26, binding.clone(), false)],
+                    &prefix
+                ));
+                assert!(!w03_local_ordinals_match(
+                    &[
+                        (2, binding.clone(), false),
+                        (3, later.statement.native.clone(), false)
+                    ],
+                    &prefix
+                ));
+                assert!(!w03_local_ordinals_match(
+                    &[
+                        (2, binding.clone(), true),
+                        (4, later.statement.native.clone(), true)
+                    ],
+                    &completed
+                ));
+                assert!(!w03_local_ordinals_match(
+                    &[(2, binding.clone(), true)],
+                    &completed[1..]
+                ));
+                let mut wrong = fence.statement.clone();
+                wrong.native.head = [71; 32];
+                wrong.native.parent = [71; 32];
+                let wrong = signed_statement(&pair, wrong, 3, false)?;
+                certificate(&pair, &wrong)?;
+                assert!(!w03_sparse_first_matches(
+                    &work,
+                    2,
+                    &binding,
+                    &wrong.statement,
+                    checked(pair.identity())?
+                ));
+                let foreign = Path::new(root).parent().unwrap().join("r3").join(role);
+                assert!(!w03_sparse_first_matches(
+                    &foreign,
+                    2,
+                    &binding,
+                    &fence.statement,
+                    checked(pair.identity())?
+                ));
+            }
+            assert!(!w03_imported_sender(&Path::new(root).join("r/send")));
+        }
+        let mut foreign = pair.clone();
+        foreign.original[0] ^= 1;
+        assert!(certificate(&foreign, &fence).is_err());
+        Ok(())
+    }
+
     #[test]
     fn i5_bare_history_requires_signed_current_fence_and_exact_unallocated_request() -> Result<()> {
         let (pair, current) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
@@ -4489,6 +4776,49 @@ mod startup_pending_tests {
             w::Capacity::DposI5LocalV1 => w::Capacity::S28LocalV1,
         };
         assert!(complete_terminal_retry(&old_pair, &first.statement, &first, &peer).is_err());
+
+        let pair = w::Pair {
+            capacity: w::Capacity::S28LocalV1,
+            ..old_pair
+        };
+        let (_, second) = signed_terminal_kind(0, false, 2)?;
+        let copy = |t: &v::Transaction| v::Transaction {
+            statement: t.statement.clone(),
+            records: t.records.clone(),
+        };
+        let expected = [&first.statement, &second.statement];
+        let full = complete_terminal_batch(
+            &pair,
+            &expected,
+            vec![Some(copy(&first)), Some(copy(&second))],
+            vec![Some(copy(&peer)), Some(copy(&second))],
+        )?
+        .ok_or(Error::Denied)?;
+        assert_eq!(full.len(), 2);
+        // Even a valid first item is dropped when a later item is absent or
+        // incomplete. No prefetched result can reach scalar reconciliation.
+        let mut pending_second = copy(&second);
+        pending_second.records.pop();
+        for tail in [None, Some(pending_second)] {
+            assert!(
+                complete_terminal_batch(
+                    &pair,
+                    &expected,
+                    vec![Some(copy(&first)), Some(copy(&second))],
+                    vec![Some(copy(&peer)), tail]
+                )?
+                .is_none()
+            );
+        }
+        assert!(
+            complete_terminal_batch(
+                &pair,
+                &expected,
+                vec![Some(copy(&first))],
+                vec![Some(copy(&peer))]
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -5151,13 +5481,33 @@ pub(super) fn discover_current_startup(
             .sender
             .work
             .join(format!("native-{}", driver.publication_serial));
-        let retained = v::Transaction::parse(
-            &l::read(
-                &retained_dir.join("committed"),
-                driver.sender.pair.capacity.max_body(),
-            )?,
-            &driver.sender.pair,
-        )?;
+        let retained = if w03_imported_sender(&driver.sender.work)
+            && !retained_dir.join("committed").exists()
+        {
+            let dir = driver
+                .sender
+                .work
+                .join(format!("native-{}", pending.serial));
+            l::need(
+                pending.statement.is_none()
+                    && pre_statement_stage(&dir)? == PreStatementStage::ParentBound,
+            )?;
+            v::Transaction::parse(
+                &l::read(
+                    &dir.join("parent-committed"),
+                    driver.sender.pair.capacity.max_body(),
+                )?,
+                &driver.sender.pair,
+            )?
+        } else {
+            v::Transaction::parse(
+                &l::read(
+                    &retained_dir.join("committed"),
+                    driver.sender.pair.capacity.max_body(),
+                )?,
+                &driver.sender.pair,
+            )?
+        };
         certificate(&driver.sender.pair, &retained)?;
         let selected_parent = pending_predecessor(
             driver,
@@ -6657,6 +7007,28 @@ fn complete_terminal_retry(
     l::need(first.encode()? == peer.encode()?)?;
     Ok(true)
 }
+// A batch is usable only if EVERY item is a complete immutable retry. Dropping
+// the whole group on an absent/incomplete item keeps all reconciliation on the
+// original fresh scalar path; no prefetched answer can cross a mutation.
+fn complete_terminal_batch(
+    pair: &w::Pair,
+    statements: &[&w::Statement],
+    first: Vec<Option<v::Transaction>>,
+    peer: Vec<Option<v::Transaction>>,
+) -> Result<Option<std::collections::BTreeMap<p::Id, v::Transaction>>> {
+    l::need(first.len() == statements.len() && peer.len() == statements.len())?;
+    let mut out = std::collections::BTreeMap::new();
+    for ((statement, first), peer) in statements.iter().zip(first).zip(peer) {
+        let (Some(first), Some(peer)) = (first, peer) else {
+            return Ok(None);
+        };
+        if !complete_terminal_retry(pair, statement, &first, &peer)? {
+            return Ok(None);
+        }
+        l::need(out.insert(checked(statement.identity())?, first).is_none())?;
+    }
+    Ok(Some(out))
+}
 /// Same-owner post-reconciliation strict inventory: no pending exception.
 /// Every original decode/closure/ancestry/fresh-CURRENT check still executes.
 pub(super) fn discover_current_complete(
@@ -7066,24 +7438,33 @@ fn discover_at(
                 .iter()
                 .enumerate()
                 .filter(|(_, (digest, _))| Some(**digest) == pending_control),
-        );
-    for (ordinal, (_, cipher)) in ordered_controls {
-        *stage = 4;
-        let input = dir.join(format!("control-{ordinal}"));
-        let plain = dir.join(format!("intent-{ordinal}"));
-        d.sender.stable(&input, cipher)?;
-        let owner_dir = dir.join(format!("owner-{ordinal}"));
-        d.sender.private_dir(&owner_dir)?;
-        d.invoke_owner(&owner_dir, 5, &[&input, &plain])?;
-        *stage = 5;
-        let opened_intent =
-            l::read(&plain, d.sender.pair.capacity.max_statement()).inspect_err(|error| {
-                eprintln!(
-                    "S19_DISCOVERY_STAGE5_FAIL step=INTENT_READ ordinal={ordinal} class={}",
-                    *error as u8
-                );
-            })?;
-        let intent = checked(w::Intent::parse_for_capacity(
+        )
+        .collect::<Vec<_>>();
+    let batch_complete_only =
+        same_owner_complete_retry && startup_pending.is_none() && quarantined_data.is_none();
+    for controls_chunk in ordered_controls.chunks(if batch_complete_only {
+        v::GET_BATCH_MAX_COUNT
+    } else {
+        1
+    }) {
+        let mut decoded = Vec::with_capacity(controls_chunk.len());
+        for &(ordinal, (_, cipher)) in controls_chunk {
+            *stage = 4;
+            let input = dir.join(format!("control-{ordinal}"));
+            let plain = dir.join(format!("intent-{ordinal}"));
+            d.sender.stable(&input, cipher)?;
+            let owner_dir = dir.join(format!("owner-{ordinal}"));
+            d.sender.private_dir(&owner_dir)?;
+            d.invoke_owner(&owner_dir, 5, &[&input, &plain])?;
+            *stage = 5;
+            let opened_intent = l::read(&plain, d.sender.pair.capacity.max_statement())
+                .inspect_err(|error| {
+                    eprintln!(
+                        "S19_DISCOVERY_STAGE5_FAIL step=INTENT_READ ordinal={ordinal} class={}",
+                        *error as u8
+                    );
+                })?;
+            let intent = checked(w::Intent::parse_for_capacity(
             &opened_intent,
             d.sender.pair.capacity,
         ).inspect_err(|error| {
@@ -7092,206 +7473,239 @@ fn discover_at(
                 opened_intent.len(), Error::Invalid as u8
             );
         }))?;
-        checked(d.sender.pair.identity())
-            .and_then(|pair| l::need(intent.template().pair == pair))
-            .inspect_err(|error| {
-                eprintln!(
-                    "S19_DISCOVERY_STAGE5_FAIL step=PAIR ordinal={ordinal} class={}",
-                    *error as u8
-                );
-            })?;
-        let mut self_associations = [[0; 140]; 2];
-        for domain in 0..2 {
-            let matching = maps[domain]
-                .iter()
-                .filter(|(_, b)| *b == cipher)
-                .collect::<Vec<_>>();
-            l::need(matching.len() == 1).inspect_err(|error| {
+            checked(d.sender.pair.identity())
+                .and_then(|pair| l::need(intent.template().pair == pair))
+                .inspect_err(|error| {
+                    eprintln!(
+                        "S19_DISCOVERY_STAGE5_FAIL step=PAIR ordinal={ordinal} class={}",
+                        *error as u8
+                    );
+                })?;
+            let mut self_associations = [[0; 140]; 2];
+            for domain in 0..2 {
+                let matching = maps[domain]
+                    .iter()
+                    .filter(|(_, b)| *b == cipher)
+                    .collect::<Vec<_>>();
+                l::need(matching.len() == 1).inspect_err(|error| {
                 eprintln!(
                     "S19_DISCOVERY_STAGE5_FAIL step=SELF_ASSOCIATION ordinal={ordinal} domain={domain} count={} class={}",
                     matching.len(), *error as u8
                 );
             })?;
-            self_associations[domain] = *matching[0].0;
-        }
-        let statement = checked(intent.finish(self_associations).inspect_err(|error| {
+                self_associations[domain] = *matching[0].0;
+            }
+            let statement = checked(intent.finish(self_associations).inspect_err(|error| {
             eprintln!(
                 "S19_DISCOVERY_STAGE5_FAIL step=FINISH ordinal={ordinal} class={} wire_class={error:?}",
                 Error::Invalid as u8
             );
         }))?;
-        *stage = 6;
-        for domain in 0..2 {
-            for member in &statement.closure[domain].members {
-                maps[domain].get(member).ok_or_else(|| {
-                    eprintln!("S19_DISCOVERY_STAGE6=CLOSURE_MEMBER_MISSING");
-                    Error::MissingObject
-                })?;
+            *stage = 6;
+            for domain in 0..2 {
+                for member in &statement.closure[domain].members {
+                    maps[domain].get(member).ok_or_else(|| {
+                        eprintln!("S19_DISCOVERY_STAGE6=CLOSURE_MEMBER_MISSING");
+                        Error::MissingObject
+                    })?;
+                }
             }
+            decoded.push((cipher, opened_intent, statement));
         }
-        let id = checked(statement.identity())?;
-        let exact_pending =
-            StartupPendingNative::matching(startup_pending, &statement, cipher, &opened_intent);
-        if let Some(pending) = exact_pending {
-            l::need(!pending_seen)?;
-            if pending_control == Some(pending.control) {
-                restore_i5_sealed_pending_writer(d, pending, &transactions, &maps).inspect_err(
-                    |error| {
+        let mut terminal_batch = if batch_complete_only {
+            let started = std::time::Instant::now();
+            let statements = decoded
+                .iter()
+                .map(|(_, _, statement)| statement)
+                .collect::<Vec<_>>();
+            let batch = complete_terminal_batch(
+                &d.sender.pair,
+                &statements,
+                d.sender.get_many(0, &statements)?,
+                d.sender.get_many(1, &statements)?,
+            )?;
+            eprintln!(
+                "S19_DISCOVERY_CERTIFICATE_BATCH count={} complete={} elapsed_ms={}",
+                statements.len(),
+                batch.is_some(),
+                started.elapsed().as_millis()
+            );
+            batch
+        } else {
+            None
+        };
+        for (cipher, opened_intent, statement) in decoded {
+            let id = checked(statement.identity())?;
+            let exact_pending =
+                StartupPendingNative::matching(startup_pending, &statement, cipher, &opened_intent);
+            if let Some(pending) = exact_pending {
+                l::need(!pending_seen)?;
+                if pending_control == Some(pending.control) {
+                    restore_i5_sealed_pending_writer(d, pending, &transactions, &maps)
+                        .inspect_err(|error| {
+                            eprintln!(
+                                "S28_STARTUP_PENDING_FAIL stage=RESTORED_WRITER serial={} class={}",
+                                pending.serial, *error as u8
+                            );
+                        })?;
+                }
+                pending
+                    .authenticate_retained_material(d)
+                    .inspect_err(|error| {
                         eprintln!(
-                            "S28_STARTUP_PENDING_FAIL stage=RESTORED_WRITER serial={} class={}",
+                            "S28_STARTUP_PENDING_FAIL stage=MATERIAL serial={} class={}",
                             pending.serial, *error as u8
                         );
-                    },
-                )?;
+                    })?;
+                pending_seen = true;
             }
-            pending
-                .authenticate_retained_material(d)
-                .inspect_err(|error| {
-                    eprintln!(
-                        "S28_STARTUP_PENDING_FAIL stage=MATERIAL serial={} class={}",
-                        pending.serial, *error as u8
-                    );
-                })?;
-            pending_seen = true;
-        }
-        // Cold/original-only callers never receive this exception. Every
-        // closure object above is mandatory even for a quarantined candidate.
-        let first = d.sender.get(0, id);
-        if exact_pending.is_some() {
-            let peer = d.sender.get(1, id);
-            for result in [&first, &peer] {
-                match result {
-                    Ok(transaction) => {
-                        l::need(transaction.statement == statement)?;
-                        l::need(!transaction.records.iter().any(|record| {
-                            matches!(
-                                record.fields().phase,
-                                w::ABORT | w::RESOLVED_ABORT | w::SETTLED_ABORT
-                            )
-                        }))?;
+            // Cold/original-only callers never receive this exception. Every
+            // closure object above is mandatory even for a quarantined candidate.
+            let batched_complete = terminal_batch.is_some();
+            let first = match terminal_batch.as_mut() {
+                Some(batch) => Ok(batch.remove(&id).ok_or(Error::Denied)?),
+                None => d.sender.get(0, id),
+            };
+            if exact_pending.is_some() {
+                let peer = d.sender.get(1, id);
+                for result in [&first, &peer] {
+                    match result {
+                        Ok(transaction) => {
+                            l::need(transaction.statement == statement)?;
+                            l::need(!transaction.records.iter().any(|record| {
+                                matches!(
+                                    record.fields().phase,
+                                    w::ABORT | w::RESOLVED_ABORT | w::SETTLED_ABORT
+                                )
+                            }))?;
+                        }
+                        Err(Error::MissingObject) => (),
+                        Err(error) => return Err(*error),
                     }
-                    Err(Error::MissingObject) => (),
-                    Err(error) => return Err(*error),
+                }
+                // B's signed preparation/resolution cannot be explained by an
+                // absent A record. Such evidence loss is not a fresh pending job.
+                l::need(!matches!(
+                    (&first, &peer),
+                    (Err(Error::MissingObject), Ok(_))
+                ))?;
+                let committed_a = first.as_ref().is_ok_and(|transaction| {
+                    transaction
+                        .records
+                        .iter()
+                        .any(|record| record.fields().phase == w::COMMIT)
+                });
+                let committed_b = peer.as_ref().is_ok_and(|transaction| {
+                    transaction.records.iter().any(|record| {
+                        matches!(
+                            record.fields().phase,
+                            w::RESOLVED_COMMIT | w::SETTLED_COMMIT
+                        )
+                    })
+                });
+                l::need(!committed_b || committed_a)?;
+                if !committed_a {
+                    eprintln!("S19_DISCOVERY_STAGE6=EXACT_PENDING_UNDECIDED_OR_GET_ABSENT");
+                    continue;
                 }
             }
-            // B's signed preparation/resolution cannot be explained by an
-            // absent A record. Such evidence loss is not a fresh pending job.
-            l::need(!matches!(
-                (&first, &peer),
-                (Err(Error::MissingObject), Ok(_))
-            ))?;
-            let committed_a = first.as_ref().is_ok_and(|transaction| {
-                transaction
-                    .records
-                    .iter()
-                    .any(|record| record.fields().phase == w::COMMIT)
-            });
-            let committed_b = peer.as_ref().is_ok_and(|transaction| {
-                transaction.records.iter().any(|record| {
-                    matches!(
-                        record.fields().phase,
-                        w::RESOLVED_COMMIT | w::SETTLED_COMMIT
-                    )
-                })
-            });
-            l::need(!committed_b || committed_a)?;
-            if !committed_a {
-                eprintln!("S19_DISCOVERY_STAGE6=EXACT_PENDING_UNDECIDED_OR_GET_ABSENT");
-                continue;
-            }
-        }
-        let retained = first.map_err(|error| {
-            eprintln!("S19_DISCOVERY_STAGE6=PUBLICATION_GET_FAILED");
-            error
-        })?;
-        *stage = 7;
-        l::need(checked(retained.statement.encode())? == checked(statement.encode())?)?;
-        if !retained
-            .records
-            .iter()
-            .any(|r| matches!(r.fields().phase, w::COMMIT | w::ABORT))
-        {
-            return Err(Error::Busy);
-        }
-        if same_owner_complete_retry {
-            l::need(!retained.records.iter().any(|record| {
-                matches!(
-                    record.fields().phase,
-                    w::ABORT | w::RESOLVED_ABORT | w::SETTLED_ABORT
-                )
-            }))?;
-        }
-        let complete_retry = if same_owner_complete_retry
-            && retained
+            let retained = first.map_err(|error| {
+                eprintln!("S19_DISCOVERY_STAGE6=PUBLICATION_GET_FAILED");
+                error
+            })?;
+            *stage = 7;
+            l::need(checked(retained.statement.encode())? == checked(statement.encode())?)?;
+            if !retained
                 .records
                 .iter()
-                .any(|record| record.fields().phase == w::SETTLED_COMMIT)
-        {
-            // A missing peer after A settled is evidence loss: GET errors
-            // propagate rather than turning this shortcut into repair authority.
-            let peer = d.sender.get(1, id)?;
-            complete_terminal_retry(&d.sender.pair, &statement, &retained, &peer)?
-        } else {
-            false
-        };
-        // I5 read-only discovery still requires a complete terminal prefix.
-        l::need(!complete_read_only || complete_retry)?;
-        let bare_pending = quarantined_data.is_some_and(|pending| pending.statement.is_none());
-        // Bare DATA cannot authorize reconciliation/signing. A's independently
-        // completed certificate is mandatory below; the existing terminal-DATA
-        // copy may retain its authentic settlement at B without a new decision.
-        let transaction = if complete_retry || bare_pending {
-            retained
-        } else {
-            d.sender.reconcile(&statement, true)?
-        };
-        *stage = 8;
-        let committed = certificate(&d.sender.pair, &transaction)?;
-        if current_local_path(&d.sender.work) {
-            authenticated_statements.push((
-                committed.records()[4].fields().revision,
-                committed.statement().clone(),
-            ));
-        }
-        // B has the signed resolution but ordinary reconciliation returns
-        // A's later settlement only to the caller. Retain that exact verified
-        // terminal certificate through the existing recovery API before
-        // requiring either domain's CURRENT to supply all five records.
-        if !complete_retry {
-            d.sender.call(
-                1,
-                v::RETAIN_TERMINAL,
-                &d.sender.services[1].recovery,
-                id,
-                &transaction.encode()?,
-            )?;
-        }
-        transactions.push(transaction);
-        for domain in 0..2 {
-            let closure = &statement.closure[domain];
-            let root = maps[domain]
-                .get(&closure.root)
-                .ok_or(Error::MissingObject)?;
-            if statement.kind == w::PUBLISH && root.starts_with(b"PNDRS12R\x28") {
-                let start = closure
-                    .members
-                    .iter()
-                    .position(|a| *a == closure.root)
-                    .ok_or(Error::Denied)?;
-                for (offset, member) in closure.members[start..closure.members.len() - 1]
-                    .iter()
-                    .enumerate()
-                {
-                    let bytes = maps[domain].get(member).ok_or(Error::MissingObject)?;
-                    native_objects.insert(
-                        p::hash(bytes, &d.sender.m),
-                        (u8::from(offset != 0), bytes.clone()),
-                    );
-                }
-                archive_heads.insert(statement.native.head);
+                .any(|r| matches!(r.fields().phase, w::COMMIT | w::ABORT))
+            {
+                return Err(Error::Busy);
             }
+            if same_owner_complete_retry {
+                l::need(!retained.records.iter().any(|record| {
+                    matches!(
+                        record.fields().phase,
+                        w::ABORT | w::RESOLVED_ABORT | w::SETTLED_ABORT
+                    )
+                }))?;
+            }
+            let complete_retry = if batched_complete {
+                // Both exact full certificates were freshly verified together.
+                // This path cannot reconcile, restore a writer or retain DATA.
+                true
+            } else if same_owner_complete_retry
+                && retained
+                    .records
+                    .iter()
+                    .any(|record| record.fields().phase == w::SETTLED_COMMIT)
+            {
+                // A missing peer after A settled is evidence loss: GET errors
+                // propagate rather than turning this shortcut into repair authority.
+                let peer = d.sender.get(1, id)?;
+                complete_terminal_retry(&d.sender.pair, &statement, &retained, &peer)?
+            } else {
+                false
+            };
+            // I5 read-only discovery still requires a complete terminal prefix.
+            l::need(!complete_read_only || complete_retry)?;
+            let bare_pending = quarantined_data.is_some_and(|pending| pending.statement.is_none());
+            // Bare DATA cannot authorize reconciliation/signing. A's independently
+            // completed certificate is mandatory below; the existing terminal-DATA
+            // copy may retain its authentic settlement at B without a new decision.
+            let transaction = if complete_retry || bare_pending {
+                retained
+            } else {
+                d.sender.reconcile(&statement, true)?
+            };
+            *stage = 8;
+            let committed = certificate(&d.sender.pair, &transaction)?;
+            if current_local_path(&d.sender.work) {
+                authenticated_statements.push((
+                    committed.records()[4].fields().revision,
+                    committed.statement().clone(),
+                ));
+            }
+            // B has the signed resolution but ordinary reconciliation returns
+            // A's later settlement only to the caller. Retain that exact verified
+            // terminal certificate through the existing recovery API before
+            // requiring either domain's CURRENT to supply all five records.
+            if !complete_retry {
+                d.sender.call(
+                    1,
+                    v::RETAIN_TERMINAL,
+                    &d.sender.services[1].recovery,
+                    id,
+                    &transaction.encode()?,
+                )?;
+            }
+            transactions.push(transaction);
+            for domain in 0..2 {
+                let closure = &statement.closure[domain];
+                let root = maps[domain]
+                    .get(&closure.root)
+                    .ok_or(Error::MissingObject)?;
+                if statement.kind == w::PUBLISH && root.starts_with(b"PNDRS12R\x28") {
+                    let start = closure
+                        .members
+                        .iter()
+                        .position(|a| *a == closure.root)
+                        .ok_or(Error::Denied)?;
+                    for (offset, member) in closure.members[start..closure.members.len() - 1]
+                        .iter()
+                        .enumerate()
+                    {
+                        let bytes = maps[domain].get(member).ok_or(Error::MissingObject)?;
+                        native_objects.insert(
+                            p::hash(bytes, &d.sender.m),
+                            (u8::from(offset != 0), bytes.clone()),
+                        );
+                    }
+                    archive_heads.insert(statement.native.head);
+                }
+            }
+            native_objects.insert(p::hash(cipher, &d.sender.m), (2, cipher.clone()));
         }
-        native_objects.insert(p::hash(cipher, &d.sender.m), (2, cipher.clone()));
     }
     if startup_pending.is_some() {
         l::need(pending_seen)?;
@@ -7340,6 +7754,7 @@ fn discover_at(
             archive_heads.len() as u64,
         )
     };
+    check_w03_local_ordinals(d, &authenticated_statements)?;
     d.upload = Some(uploads);
     d.native_upload = std::array::from_fn(|_| empty_upload());
     d.native_copies = copies;

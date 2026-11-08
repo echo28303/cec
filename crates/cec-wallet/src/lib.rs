@@ -1,5 +1,7 @@
 //! Local-only native CEC wallet. Finality and eligible witnesses originate in
 //! the independently verified full checkpoint history, never a server status.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod account_view;
 pub mod bench_events;
 pub mod cli;
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -30,6 +32,10 @@ pub mod pndr_api;
 pub mod pndr_archive_verifier;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_contact_runtime;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_control;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_disclosure;
 #[cfg(feature = "pndr-note-import-candidate")]
 mod pndr_envelope;
 #[cfg(feature = "pndr-send-candidate")]
@@ -68,7 +74,7 @@ pub(crate) mod pndr_send_contact;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_send_protection;
 #[cfg(feature = "pndr-send-candidate")]
-pub mod swap_owner;
+pub mod pndr_snapshot;
 mod private_authority_store;
 mod private_network;
 mod runtime_actor;
@@ -76,11 +82,18 @@ pub mod runtime_client;
 mod runtime_history;
 pub mod runtime_ipc;
 mod secret_store;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod swap_owner;
 mod wallet_store;
 mod wallet_v2;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;
+
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod wallet_accounts;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod wallet_recovery_package;
 
 /// Distinct private signing purposes; neither grants note spending authority.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

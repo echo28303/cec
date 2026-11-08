@@ -318,68 +318,17 @@ fn load_admitted_genesis(
         #[cfg(feature = "pndr-local-network-candidate")]
         {
             let authorization = private(path, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64)?;
-            // The canonical schema selects a parser, never authority. Each
-            // loader independently verifies the original genesis/profile pins
-            // and requires its distinct descriptor-bound local permit.
-            let permit =
-                cec_core::cj::parse(&authorization, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)
-                    .map_err(|_| Code::SafetyHalt)?;
-            let load = match permit
-                .get("schema_version")
-                .and_then(|value| value.as_str())
-            {
-                Some("cec-swaps-s04-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_swaps_s04_local
-                }
-                Some("cec-dpos-s06-local-network-authorization-v3") => {
-                    ApplicationGenesis::load_dpos_s06_local
-                }
-                Some("cec-nam-s12-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_nam_s12_local
-                }
-                Some("cec-nam-s10-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_nam_s10_local
-                }
-                Some("cec-dpos-s05-p11-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_dpos_p11_local
-                }
-                Some("cec-dpos-s05-p10-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_dpos_p10_local
-                }
-                Some("cec-dpos-s05-p9-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_dpos_p9_local
-                }
-                Some("cec-dpos-s05-p7-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_dpos_p7_local
-                }
-                Some("cec-dpos-s05-p6-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_dpos_p6_local
-                }
-                Some("cec-dpos-s05-p5-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_dpos_p5_local
-                }
-                Some("cec-dpos-s05-p3-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_dpos_p3_local
-                }
-                Some("cec-dpos-i5-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_dpos_i5_local
-                }
-                Some("cec-nam-local-network-authorization-v1") => {
-                    ApplicationGenesis::load_nam_local
-                }
-                _ => return Err(Code::SafetyHalt),
-            };
             let genesis = Arc::new(
-                load(
-                    &config.native_observer,
-                    &config.engine_genesis,
-                    cec_api::id(&config.engine_genesis_sha256_hex)?,
-                    cec_api::id(&config.config_hash_hex)?,
-                    profile.artifacts(),
-                    profile.trust(),
-                    &authorization,
-                )
-                .map_err(|_| Code::SafetyHalt)?,
+                profile
+                    .load_application(
+                        &config.native_observer,
+                        &config.engine_genesis,
+                        cec_api::id(&config.engine_genesis_sha256_hex)?,
+                        cec_api::id(&config.config_hash_hex)?,
+                        Some(&authorization),
+                        std::time::Instant::now() + cec_abci::cli::PUBLIC_NATIVE_WAIT,
+                    )
+                    .map_err(|_| Code::SafetyHalt)?,
             );
             crate::local_authorization::validate_configuration(config, &genesis)?;
             return Ok(genesis);

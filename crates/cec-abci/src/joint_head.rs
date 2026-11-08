@@ -3556,6 +3556,121 @@ mod tests {
         drop(lease);
         assert!(fixture.open().is_ok());
     }
+    fn history_pages(
+        fixture: &Fixture,
+    ) -> (
+        cec_ledger::page_store::PageStore,
+        cec_ledger::page_store::Root,
+    ) {
+        use cec_ledger::page_store::{Budget, Change, Coverage, PageStore};
+        // Real authenticated pages holding structural DATA, not signed replay
+        // and not a way to construct VerifiedIncremental or financial authority.
+        let mut store = PageStore::open(
+            &fixture.root.join("history-pages"),
+            [9; 32],
+            cec_ledger::page_store::Context {
+                network: fixture.context.network,
+                config: fixture.context.config,
+                genesis: fixture.context.genesis,
+                profile: fixture.context.profile,
+            },
+            "block_evidence",
+            Coverage::DenseU64 { first: 1 },
+        )
+        .unwrap();
+        let mut changes: Vec<_> = [1u64, 2]
+            .into_iter()
+            .map(|height| {
+                let evidence = crate::observer::BlockEvidence {
+                    height,
+                    consensus_time: None,
+                    block_hash: [0; 32],
+                    block_file_sha256: [0; 32],
+                    commit_file_sha256: [0; 32],
+                    data_hash: [0; 32],
+                    validator_hash: [0; 32],
+                    result_hash: [0; 32],
+                    state_hash: [height as u8; 32],
+                    resource_usage: [0; 7],
+                    fee_rates: vec![],
+                };
+                Change::Put(
+                    height.to_be_bytes().to_vec(),
+                    serde_json::to_vec(&evidence).unwrap(),
+                )
+            })
+            .collect();
+        changes.push(Change::Put(
+            3u64.to_be_bytes().to_vec(),
+            b"malformed".to_vec(),
+        ));
+        let root = store
+            .apply(&store.empty_root(), &changes, Budget::default())
+            .unwrap();
+        (store, root)
+    }
+    #[test]
+    fn batched_history_hashes_keep_fresh_edges_and_read_each_height_once() {
+        use crate::{incremental::protected_state_hashes_at, observer::ReplayError};
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let lease = opened.protected_read_lease().unwrap();
+        let (mut store, root) = history_pages(&fixture);
+        let before = lease.work().head_reads;
+        store.clear_cache();
+        store.enable_observations();
+        for _ in 0..3 {
+            assert_eq!(
+                protected_state_hashes_at(&lease, &mut store, &root, 3, [0; 32], [1]).unwrap(),
+                [[1; 32]]
+            );
+        }
+        assert_eq!(lease.work().head_reads - before, 6);
+        assert_eq!(store.observation().unwrap().lookup_read.calls, 6);
+
+        let before = lease.work().head_reads;
+        store.clear_cache();
+        store.enable_observations();
+        assert_eq!(
+            protected_state_hashes_at(&lease, &mut store, &root, 3, [0; 32], [1, 1, 1]).unwrap(),
+            [[1; 32]; 3]
+        );
+        assert_eq!(lease.work().head_reads - before, 2);
+        assert_eq!(store.observation().unwrap().lookup_read.calls, 2);
+
+        let before = lease.work().head_reads;
+        store.clear_cache();
+        store.enable_observations();
+        assert_eq!(
+            protected_state_hashes_at(&lease, &mut store, &root, 3, [0; 32], [0, 2, 1, 2]).unwrap(),
+            [[0; 32], [2; 32], [1; 32], [2; 32]]
+        );
+        assert_eq!(lease.work().head_reads - before, 2);
+        assert_eq!(store.observation().unwrap().lookup_read.calls, 4);
+
+        // Errors still pass through the second live check before returning.
+        for (root, height) in [(&root, 4), (&root, 3), (&store.empty_root(), 1)] {
+            let before = lease.work().head_reads;
+            let result = protected_state_hashes_at(&lease, &mut store, root, 3, [0; 32], [1, height]);
+            if height == 4 {
+                assert!(matches!(result, Err(ReplayError::Evidence)));
+            } else {
+                assert!(matches!(result, Err(ReplayError::ProtectedState)));
+            }
+            assert_eq!(lease.work().head_reads - before, 2);
+        }
+        let private = private(&opened, b"private-progress-after-history-batch".to_vec());
+        opened.commit_fixture_private(private).unwrap();
+        assert!(matches!(
+            protected_state_hashes_at(&lease, &mut store, &root, 3, [0; 32], [1, 1, 1]),
+            Err(ReplayError::ProtectedState)
+        ));
+        let next = opened.protected_read_lease().unwrap();
+        assert_eq!(
+            protected_state_hashes_at(&next, &mut store, &root, 3, [0; 32], [1]).unwrap(),
+            [[1; 32]]
+        );
+    }
     #[test]
     fn protected_read_diagnostics_use_attached_authority_not_new_connection() {
         use crate::pndr_publication::{
@@ -3650,6 +3765,18 @@ mod tests {
         assert_eq!(failure.error(), PublicationError::Unavailable);
         assert_eq!(failure.head(), lease.selection_hash());
         assert!(failure.candidate().is_none());
+        let before = observed.diagnostic_position().unwrap();
+        let (mut pages, root) = history_pages(&fixture);
+        assert!(matches!(
+            crate::incremental::protected_state_hashes_at(
+                &lease, &mut pages, &root, 3, [0; 32], [1, 1, 1]
+            ),
+            Err(crate::observer::ReplayError::ProtectedState)
+        ));
+        let failure = observed.diagnostic_failure_since(before).unwrap().unwrap();
+        assert!(failure.stage() == FailureStage::Current);
+        assert_eq!(failure.error(), PublicationError::Unavailable);
+        assert_eq!(failure.head(), lease.selection_hash());
         for publication in [
             PublicationMode::Guarded,
             PublicationMode::Recovering(attached),

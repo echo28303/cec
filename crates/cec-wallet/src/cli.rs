@@ -102,6 +102,193 @@ fn dpos_fixture_error(code: String) -> CliError {
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+fn disclosure_selector(
+    options: &mut BTreeMap<&str, &str>,
+) -> Result<crate::pndr_disclosure::DisclosureSelector> {
+    use crate::pndr_disclosure::DisclosureSelector;
+    let source = take(options, "--source")?;
+    let id = take(options, "--id")?;
+    let index = take(options, "--output-index")?;
+    let output_index = index.parse::<u16>().map_err(|_| CliError::Command)?;
+    if output_index.to_string() != index || id != id.to_ascii_lowercase() {
+        return Err(CliError::Command);
+    }
+    let include_change = match options.remove("--include-change") {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err(CliError::Command),
+    };
+    let bytes = hex::decode(id).map_err(|_| CliError::Command)?;
+    let selector = match source {
+        "outgoing" => DisclosureSelector::Outgoing {
+            workflow_id: bytes.try_into().map_err(|_| CliError::Command)?,
+            output_index,
+            include_change,
+        },
+        "incoming" => DisclosureSelector::Incoming {
+            transaction_id: bytes.try_into().map_err(|_| CliError::Command)?,
+            output_index,
+            include_change,
+        },
+        _ => return Err(CliError::Command),
+    };
+    if !selector.valid() {
+        return Err(CliError::Command);
+    }
+    Ok(selector)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn snapshot_request(
+    options: &mut BTreeMap<&str, &str>,
+) -> Result<crate::pndr_snapshot::SnapshotRequest> {
+    use crate::pndr_snapshot::{SnapshotMode, SnapshotRequest};
+    let raw = take(options, "--selectors")?;
+    let mut selectors = Vec::new();
+    for item in raw.split(',') {
+        let fields: Vec<_> = item.split(':').collect();
+        if fields.len() != 4 || selectors.len() == cec_disclosure::snapshot::MAX_ROWS {
+            return Err(CliError::Command);
+        }
+        let id = fields[1];
+        let output_index = fields[2].parse().map_err(|_| CliError::Command)?;
+        let include_change = match fields[3] {
+            "true" => true,
+            "false" => false,
+            _ => return Err(CliError::Command),
+        };
+        selectors.push(match fields[0] {
+            "incoming" => crate::pndr_disclosure::DisclosureSelector::Incoming {
+                transaction_id: control_hex(id)?,
+                output_index,
+                include_change,
+            },
+            "outgoing" => crate::pndr_disclosure::DisclosureSelector::Outgoing {
+                workflow_id: {
+                    if id.len() != 32 || id != id.to_ascii_lowercase() {
+                        return Err(CliError::Command);
+                    }
+                    hex::decode(id)
+                        .map_err(|_| CliError::Command)?
+                        .try_into()
+                        .map_err(|_| CliError::Command)?
+                },
+                output_index,
+                include_change,
+            },
+            _ => return Err(CliError::Command),
+        });
+    }
+    let mut assets = take(options, "--assets")?
+        .split(',')
+        .map(control_hex)
+        .collect::<Result<Vec<_>>>()?;
+    assets.sort();
+    let mode = match take(options, "--mode")? {
+        "receipt-only" => SnapshotMode::ReceiptOnly,
+        "control-only" => SnapshotMode::ControlOnly,
+        "nullifier" => SnapshotMode::Nullifier,
+        _ => return Err(CliError::Command),
+    };
+    let challenge = options.remove("--challenge").map(control_hex).transpose()?;
+    let owner_asserted = match options.remove("--coverage").unwrap_or("selected-records") {
+        "selected-records" => false,
+        "owner-asserted-snapshot" => true,
+        _ => return Err(CliError::Command),
+    };
+    let r = SnapshotRequest {
+        selectors,
+        assets,
+        creation_start: take(options, "--creation-start")?
+            .parse()
+            .map_err(|_| CliError::Command)?,
+        creation_end: take(options, "--creation-end")?
+            .parse()
+            .map_err(|_| CliError::Command)?,
+        cut_height: take(options, "--cut")?
+            .parse()
+            .map_err(|_| CliError::Command)?,
+        mode,
+        challenge,
+        owner_asserted,
+    };
+    if !r.valid() {
+        return Err(CliError::Command);
+    }
+    Ok(r)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn control_request(
+    options: &mut BTreeMap<&str, &str>,
+) -> Result<crate::pndr_control::ControlRequest> {
+    use crate::pndr_control::{ControlMode, ControlRequest};
+    let selector = disclosure_selector(options)?;
+    let mode = match take(options, "--mode")? {
+        "control-only" => ControlMode::ControlOnly,
+        "nullifier" => ControlMode::Nullifier,
+        _ => return Err(CliError::Command),
+    };
+    let challenge = control_hex(take(options, "--challenge")?)?;
+    Ok(ControlRequest {
+        selector,
+        mode,
+        challenge,
+    })
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn control_hex(value: &str) -> Result<[u8; 32]> {
+    if value.len() != 64 || value != value.to_ascii_lowercase() {
+        return Err(CliError::Command);
+    }
+    hex::decode(value)
+        .map_err(|_| CliError::Command)?
+        .try_into()
+        .map_err(|_| CliError::Command)
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn control_preview_value(preview: crate::pndr_control::ControlPreview) -> Result<Value> {
+    let mut value = serde_json::to_value(&preview).map_err(|_| CliError::Evidence)?;
+    value["selection"] = disclosure_preview_value(preview.selection.clone())?;
+    value["request"]["challenge"] = json!(hex::encode(preview.request.challenge));
+    value["proof_profile"] = json!(hex::encode(preview.proof_profile));
+    value["statement_digest"] = json!(hex::encode(preview.statement_digest));
+    value["preview_digest"] = json!(hex::encode(preview.preview_digest));
+    for (field, id) in [
+        ("engine_genesis_sha256", preview.cut.engine_genesis_sha256),
+        ("cut_state_hash", preview.cut.cut_state_hash),
+        ("anchor_block_hash", preview.cut.anchor_block_hash),
+    ] {
+        value["cut"][field] = json!(hex::encode(id));
+    }
+    value["status"] = json!("OWNER_CONTROL_PREVIEW");
+    value["knowledge_time"] =
+        json!("Proof generation; historical cut does not prove past ownership");
+    Ok(value)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn disclosure_preview_value(preview: crate::pndr_disclosure::DisclosurePreview) -> Result<Value> {
+    // Explicit preview DTO only: it has neither rho nor encoded opening bytes.
+    let mut value = serde_json::to_value(&preview).map_err(|_| CliError::Evidence)?;
+    for (field, bytes) in [
+        ("transaction_id", preview.transaction_id),
+        ("asset_id", preview.asset_id),
+        ("commitment", preview.commitment),
+        ("owner_field", preview.owner_field),
+        ("network", preview.network),
+        ("config", preview.config),
+        ("profile", preview.profile),
+        ("genesis", preview.genesis),
+        ("preview_digest", preview.preview_digest),
+    ] {
+        value[field] = json!(hex::encode(bytes));
+    }
+    value["status"] = json!("SELECTED_DISCLOSURE_PREVIEW");
+    Ok(value)
+}
+
 pub fn run(args: &[String]) -> Result<Outcome> {
     #[cfg(feature = "pndr-local-network-candidate")]
     if args.first().is_some_and(|a| a == "dpos-genesis") {
@@ -175,6 +362,134 @@ pub fn run(args: &[String]) -> Result<Outcome> {
     let (command, rest) = args.split_first().ok_or(CliError::Command)?;
     let mut options = parse_options(rest)?;
     match command.as_str() {
+        #[cfg(feature = "pndr-send-candidate")]
+        "snapshot-preview" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = snapshot_request(&mut options)?;
+            done(&options)?;
+            let p = crate::runtime_client::snapshot_preview(socket, request)?;
+            let mut v = serde_json::to_value(&p).map_err(|_| CliError::Evidence)?;
+            v["manifest_digest"] = json!(hex::encode(p.manifest_digest));
+            v["preview_digest"] = json!(hex::encode(p.preview_digest));
+            v["status"] = json!("OWNER_SNAPSHOT_PREVIEW");
+            v["coverage_notice"] = json!(if p.request.owner_asserted {
+                "Owner asserted, completeness not independently verified"
+            } else {
+                "SelectedRecords only"
+            });
+            v["encrypted_delivery_notice"] = json!(
+                "Encrypted export uses a fresh independent disclosure key, delivered separately. It opens all approved fields in this snapshot. Recipients can retain the key, ciphertext and plaintext indefinitely; deleting or rotating your copy cannot revoke theirs."
+            );
+            Ok(success(v))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "snapshot-generate" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = snapshot_request(&mut options)?;
+            let digest = control_hex(take(&mut options, "--preview-digest")?)?;
+            let destination = take(&mut options, "--out")?;
+            if destination.len() > 4096 {
+                return Err(CliError::Command);
+            }
+            done(&options)?;
+            crate::runtime_client::snapshot_generate(
+                socket,
+                request,
+                digest,
+                Path::new(destination),
+            )?;
+            Ok(success(
+                json!({"status":"OWNER_SNAPSHOT_EXPORTED","path":destination}),
+            ))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "snapshot-generate-encrypted" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = snapshot_request(&mut options)?;
+            let digest = control_hex(take(&mut options, "--preview-digest")?)?;
+            let destination = take(&mut options, "--out")?;
+            let key_destination = take(&mut options, "--audit-key-out")?;
+            if destination.len() > 4096 || key_destination.len() > 4096 {
+                return Err(CliError::Command);
+            }
+            done(&options)?;
+            crate::runtime_client::snapshot_generate_encrypted(
+                socket,
+                request,
+                digest,
+                Path::new(destination),
+                Path::new(key_destination),
+            )?;
+            Ok(success(json!({
+                "status":"OWNER_ENCRYPTED_SNAPSHOT_EXPORTED",
+                "grant_path":destination,
+                "audit_key_path":key_destination
+            })))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "control-preview" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = control_request(&mut options)?;
+            done(&options)?;
+            Ok(success(control_preview_value(
+                crate::runtime_client::control_preview(socket, request)?,
+            )?))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "control-generate" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let request = control_request(&mut options)?;
+            let digest = control_hex(take(&mut options, "--preview-digest")?)?;
+            let destination = take(&mut options, "--out")?;
+            if destination.len() > 4096 {
+                return Err(CliError::Command);
+            }
+            done(&options)?;
+            crate::runtime_client::control_generate(
+                socket,
+                request,
+                digest,
+                Path::new(destination),
+            )?;
+            Ok(success(
+                json!({"status":"OWNER_CONTROL_EXPORTED","path":destination}),
+            ))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "disclosure-preview" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let selector = disclosure_selector(&mut options)?;
+            done(&options)?;
+            let preview = crate::runtime_client::disclosure_preview(socket, selector)?;
+            Ok(success(disclosure_preview_value(preview)?))
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        "disclosure-export" => {
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let selector = disclosure_selector(&mut options)?;
+            let digest = take(&mut options, "--preview-digest")?;
+            if digest.len() != 64 || digest != digest.to_ascii_lowercase() {
+                return Err(CliError::Command);
+            }
+            let digest = hex::decode(digest)
+                .map_err(|_| CliError::Command)?
+                .try_into()
+                .map_err(|_| CliError::Command)?;
+            let destination = take(&mut options, "--out")?;
+            if destination.len() > 4096 {
+                return Err(CliError::Command);
+            }
+            done(&options)?;
+            crate::runtime_client::disclosure_export(
+                socket,
+                selector,
+                digest,
+                Path::new(destination),
+            )?;
+            Ok(success(
+                json!({"status":"SELECTED_DISCLOSURE_EXPORTED","path":destination}),
+            ))
+        }
         "runtime-command" => {
             use crate::runtime_client::{OperatorResult, PrivateOutput, RuntimeClient};
             let socket = Path::new(take(&mut options, "--socket")?);
@@ -216,6 +531,14 @@ pub fn main_entry() -> ExitCode {
         println!(
             "cec-wallet runtime-command --socket ABS --state PRIVATE_DIR --request PRIVATE_JSON|--query-retained PRIVATE_JSON --out NEW_PRIVATE_JSON"
         );
+        #[cfg(feature = "pndr-send-candidate")]
+        println!(
+            "cec-wallet disclosure-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false]\ncec-wallet disclosure-export --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --preview-digest HEX --out NEW_PRIVATE_BINARY\nOutgoing IDs are 16-byte workflow IDs; incoming IDs are 32-byte transaction IDs. Change requires explicit true. Export reveals asset, amount, owner and rho; preview contains no rho. Destination parent must be owner-owned 0700; existing files/symlinks refuse."
+        );
+        #[cfg(feature = "pndr-send-candidate")]
+        println!(
+            "cec-wallet snapshot-preview --socket ABS --selectors incoming:HEX32:INDEX:false,outgoing:HEX16:INDEX:true --assets HEX32[,HEX32] --creation-start L --creation-end U --cut F --mode receipt-only|control-only|nullifier [--challenge HEX32] [--coverage selected-records|owner-asserted-snapshot]\ncec-wallet snapshot-generate (same options) --preview-digest HEX32 --out NEW_PRIVATE_BUNDLE\ncec-wallet snapshot-generate-encrypted (same options) --preview-digest HEX32 --out NEW_ABSOLUTE_GRANT --audit-key-out NEW_ABSOLUTE_KEY\nEncrypted grants: max32768 bytes, decrypted payload max18485 bytes, key file max256 bytes. Both outputs must be new in separate non-nested canonical private directories. A fresh independent age X25519 key opens every approved snapshot field; deliver it separately through a confidential channel. Keys are not expiring or revocable; recipients can retain copies indefinitely. Two-file publication is not atomic: a crash can leave private partial files. After an uncertain or failed collected export, obtain a fresh preview and use new paths; never reuse its key. Encryption does not establish sender identity, completeness, balances or provenance.\nSnapshots: 1-4 explicit rows, 1-4 assets, max18473 binary bytes; proof modes require challenge; receipt-only forbids challenge and owner assertion. Nullifiers reveal lasting spend linkage. No independently verified complete-wallet coverage.\ncec-wallet control-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --mode control-only|nullifier --challenge HEX32\ncec-wallet control-generate (same selection/mode/challenge) --preview-digest HEX32 --out NEW_PRIVATE_ATTACHMENT\nNullifier mode explicitly reveals this note's spend-linking nullifier, potentially indefinitely. Knowledge is at proof generation, not historical ownership at the bound cut. The preview expires after 120 seconds."
+        );
         return ExitCode::SUCCESS;
     }
     match run(&args) {
@@ -227,5 +550,44 @@ pub fn main_entry() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod disclosure_cli_tests {
+    use super::*;
+    use crate::pndr_disclosure::DisclosureSelector;
+    #[test]
+    fn disclosure_cli_requires_exact_source_ids_and_explicit_change() {
+        fn options<'a>(source: &'a str, id: &'a str) -> BTreeMap<&'static str, &'a str> {
+            BTreeMap::from([("--source", source), ("--id", id), ("--output-index", "0")])
+        }
+        let outgoing = "ab".repeat(16);
+        let incoming = "cd".repeat(32);
+        assert!(matches!(
+            disclosure_selector(&mut options("outgoing", &outgoing)).unwrap(),
+            DisclosureSelector::Outgoing {
+                include_change: false,
+                ..
+            }
+        ));
+        let mut explicit = options("incoming", &incoming);
+        explicit.insert("--include-change", "true");
+        assert!(matches!(
+            disclosure_selector(&mut explicit).unwrap(),
+            DisclosureSelector::Incoming {
+                include_change: true,
+                ..
+            }
+        ));
+        assert!(disclosure_selector(&mut options("outgoing", &incoming)).is_err());
+        assert!(disclosure_selector(&mut options("incoming", &outgoing)).is_err());
+        assert!(disclosure_selector(&mut options("incoming", &incoming.to_uppercase())).is_err());
+        let mut invalid = options("incoming", &incoming);
+        invalid.insert("--include-change", "yes");
+        assert!(disclosure_selector(&mut invalid).is_err());
+        let mut invalid = options("incoming", &incoming);
+        invalid.insert("--output-index", "00");
+        assert!(disclosure_selector(&mut invalid).is_err());
     }
 }

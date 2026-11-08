@@ -910,6 +910,8 @@ impl Coordinator {
                     &self.services[i].endpoint,
                     &request,
                 )?
+            } else if op == v::PREPARE {
+                l::exchange_publication_prepare(&self.services[i].endpoint, &request)?
             } else {
                 l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?
             };
@@ -920,6 +922,39 @@ impl Coordinator {
             &self.call(i, v::GET, &self.services[i].read, id, &id)?,
             &self.pair,
         )
+    }
+    /// Same-call historical DATA only. Every response keeps its exact service,
+    /// capacity, statement identity and signed-record bindings.
+    fn get_many(
+        &self,
+        i: usize,
+        statements: &[&w::Statement],
+    ) -> Result<Vec<Option<v::Transaction>>> {
+        let mut out = Vec::with_capacity(statements.len());
+        let mut pending = statements;
+        while !pending.is_empty() {
+            let mut length = 1usize;
+            let mut ids = Vec::new();
+            for statement in pending.iter().take(v::GET_BATCH_MAX_COUNT) {
+                let next = length + 36 + v::Transaction::maximum_encoded_len(statement)?;
+                if next > self.pair.capacity.max_body() {
+                    break;
+                }
+                l::need(
+                    statement.capacity == self.pair.capacity
+                        && statement.pair == checked(self.pair.identity())?,
+                )?;
+                ids.push(checked(statement.identity())?);
+                length = next;
+            }
+            l::need(!ids.is_empty())?;
+            let body = v::get_batch_body(&ids)?;
+            let response =
+                self.call(i, v::GET_BATCH, &self.services[i].read, l::random()?, &body)?;
+            out.extend(v::parse_get_batch(&response, &ids, &self.pair)?);
+            pending = &pending[ids.len()..];
+        }
+        Ok(out)
     }
     fn current(&self) -> Result<v::Transaction> {
         v::Transaction::parse(

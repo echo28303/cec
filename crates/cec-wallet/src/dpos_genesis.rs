@@ -1,5 +1,9 @@
 //! Fresh isolated I5 and fixed-four DPoS genesis composition. Existing owner identities/proofs and
 //! the current authenticated initializer retain all monetary authority.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_fixture.rs"]
+pub(crate) mod w03_fixture;
+
 use crate::pndr_owner_setup as setup;
 use cec_nam::{
     genesis, genesis_partition as gp,
@@ -522,6 +526,15 @@ fn finish(input: &Path, output: &Path) -> Check<Value> {
 }
 /// Fixed fresh fixture entry. It never reads an old NAM wallet or a native key.
 pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
+    #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+    need(
+        !cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
+            .iter()
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+            .any(|root| input.starts_with(root) || output.starts_with(root)),
+        "W03_ACCOUNT_FEATURE_REQUIRED",
+    )?;
     need(
         input.is_absolute() && output.is_absolute(),
         "DPOS_GENESIS_ABSOLUTE_PATHS",
@@ -549,6 +562,16 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
@@ -706,7 +729,21 @@ mod p3 {
             "DPOS_P3_KEY_PURPOSE",
         )?;
         let master = ck(
-            setup::read(&root.join("w/p/setup-secrets"), 224),
+            setup::read(
+                &root.join(
+                    if cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
+                        .iter()
+                        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+                        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+                        .any(|allowed| root == Path::new(allowed))
+                    {
+                        "w/reserve/setup-secrets"
+                    } else {
+                        "w/p/setup-secrets"
+                    },
+                ),
+                224,
+            ),
             "DPOS_P3_SETUP_SECRET",
         )?;
         need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
@@ -749,12 +786,40 @@ mod p3 {
         directory(&root.join("w"))?;
         let mut owners = BTreeMap::new();
         for (name, label) in OWNERS.into_iter().chain([("reserve", "reserve")]) {
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            if super::w03_fixture::staged_root(root) && name == "q" {
+                // Genesis may plan Q's public credit; no Q allocation/directory
+                // or independent private material exists before old capture.
+                owners.insert(
+                    label,
+                    hex::encode(super::w03_fixture::public_owner(root, 1)?),
+                );
+                continue;
+            }
             let path = root.join("w").join(name);
             directory(&path)?;
             need(
                 !path.join("setup-command").exists(),
                 "DPOS_P3_PRE_ENROLLMENT_ONLY",
             )?;
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            if cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
+                .iter()
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+                .any(|allowed| root == Path::new(allowed))
+                && matches!(name, "p" | "q")
+            {
+                owners.insert(
+                    label,
+                    hex::encode(super::w03_fixture::selected_owner(
+                        root,
+                        usize::from(name == "q"),
+                        true,
+                    )?),
+                );
+                continue;
+            }
             owners.insert(
                 label,
                 hex::encode(ck(
@@ -1597,13 +1662,58 @@ mod p3 {
                 !directory.join("setup-command").exists(),
                 "DPOS_P3_PRE_ENROLLMENT_ONLY",
             )?;
-            let master = ck(
-                setup::read(&directory.join("setup-secrets"), 224),
-                "DPOS_P3_OWNER_SECRET",
-            )?;
-            need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
-            let seed: &[u8; 32] = ck(master[..32].try_into(), "DPOS_P3_SEED")?;
-            let secret = ck(crate::nam_spending_secret(seed), "DPOS_P3_OWNER_SECRET")?;
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            let derived = cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
+                .iter()
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+                .any(|allowed| root == Path::new(allowed))
+                && matches!(owner, "p" | "q");
+            #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+            let derived = false;
+            let secret = if derived {
+                #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+                {
+                    if super::w03_fixture::staged_root(root) {
+                        super::w03_fixture::with_public_leaf(
+                            root,
+                            usize::from(owner == "q"),
+                            |leaf| {
+                                ck(
+                                    crate::nam_spending_secret(leaf.borrow_for_nam()),
+                                    "W03_GENESIS_OWNER_SECRET",
+                                )
+                            },
+                        )?
+                    } else {
+                        super::w03_fixture::with_selected(
+                            root,
+                            usize::from(owner == "q"),
+                            false,
+                            |_, account| {
+                                account.with_financial_leaf(|leaf| {
+                                    ck(
+                                        crate::nam_spending_secret(leaf.borrow_for_nam()),
+                                        "W03_GENESIS_OWNER_SECRET",
+                                    )
+                                })
+                            },
+                        )?
+                    }
+                }
+                #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+                {
+                    return Err("W03_ACCOUNT_FEATURE_REQUIRED".into());
+                }
+            } else {
+                let master = ck(
+                    setup::read(&directory.join("setup-secrets"), 224),
+                    "DPOS_P3_OWNER_SECRET",
+                )?;
+                need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
+                let seed: &[u8; 32] = ck(master[..32].try_into(), "DPOS_P3_SEED")?;
+                ck(crate::nam_spending_secret(seed), "DPOS_P3_OWNER_SECRET")?
+            };
             let instruction = gp::Instruction {
                 allocation: gp::AllocationKey {
                     asset: NATIVE,
@@ -1665,7 +1775,44 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if let Some(root) = cec_core::pndr_swaps_s04_binding::ROOTS
+            if let Some(root) = cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
+                .into_iter()
+                .find(|root| input.starts_with(root) || output.starts_with(root))
+            {
+                root
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0])
+            {
+                cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1])
+            {
+                cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0])
+            {
+                cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1])
+            {
+                cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0])
+            {
+                cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1])
+            {
+                cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0])
+            {
+                cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0]
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1])
+                || output.starts_with(cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1])
+            {
+                cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1]
+            } else if let Some(root) = cec_core::pndr_swaps_s04_binding::ROOTS
                 .into_iter()
                 .find(|root| input.starts_with(root) || output.starts_with(root))
             {
@@ -1876,6 +2023,19 @@ mod p3 {
                     )
                     .unwrap()
             );
+            for selected in cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS
+                .into_iter()
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS)
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS)
+            {
+                let selected = Path::new(selected);
+                assert_eq!(
+                    schema(selected, "genesis-prepared"),
+                    "cec-dpos-s06-genesis-prepared-v1"
+                );
+                assert!(allocation_plan(selected, &owners, owner(5), None).unwrap() == allocations);
+                assert!(owner_instructions(selected) == instructions);
+            }
             let mut current = prepared();
             current.schema = "cec-dpos-s06-genesis-prepared-v1".into();
             for registration in &mut current.registrations {

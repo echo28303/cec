@@ -28,8 +28,38 @@ const NAM_S10_ROOTS: [&str; 2] = [
 // Shared with standalone archive/provider consumers to keep their exact routing
 // scope aligned with the native binding. These names grant no live authority.
 pub const S06_ROOTS: [&str; 2] = [
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-01",
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-01",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02",
+];
+/// Finite W03 S03 native account integration scopes; no wildcard enrollment.
+pub const WALLET_W03_S03_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03/r2",
+];
+/// Finite fresh W03 S07 selected-account recovery scopes.
+pub const WALLET_W03_S07_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s07/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s07/r2",
+];
+/// Finite fresh W03 S05 observer fixture scopes; no reuse or wildcard routing.
+pub const WALLET_W03_S05_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s05/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s05/r2",
+];
+/// Independently authorized CEC-VIEW S03 attempts; no retained DPoS state reuse.
+pub const VIEW_S03_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s03/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s03/r2",
+];
+/// Independently authorized S04 signed-history fixtures; no retained state reuse.
+pub const VIEW_S04_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s04/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s04/r2",
+];
+/// Independently authorized S07 integrated attempts; no retained state reuse.
+pub const VIEW_S07_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s07/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s07/r2",
 ];
 pub const SWAPS_S04_ROOTS: [&str; 13] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1",
@@ -801,6 +831,11 @@ pub fn verify_local_endpoint_files(
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
             .iter()
+            .chain(VIEW_S03_ROOTS.iter())
+            .chain(VIEW_S07_ROOTS.iter())
+            .chain(WALLET_W03_S03_ROOTS.iter())
+            .chain(WALLET_W03_S05_ROOTS.iter())
+            .chain(WALLET_W03_S07_ROOTS.iter())
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
@@ -823,7 +858,12 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .into_iter()
         .chain(NAM_S12_ROOTS)
         .chain(S06_ROOTS)
+        .chain(VIEW_S03_ROOTS)
+        .chain(VIEW_S07_ROOTS)
         .chain(SWAPS_S04_ROOTS)
+        .chain(WALLET_W03_S03_ROOTS)
+        .chain(WALLET_W03_S05_ROOTS)
+        .chain(WALLET_W03_S07_ROOTS)
     {
         for role in ["p", "q", "r"] {
             let root = std::path::Path::new(run).join(role);
@@ -1002,7 +1042,15 @@ mod tests {
     }
     #[test]
     fn s06_transport_routes_only_exact_fresh_original_endpoints() {
-        for selected in S06_ROOTS.into_iter().chain(SWAPS_S04_ROOTS) {
+        for selected in S06_ROOTS
+            .into_iter()
+            .chain(VIEW_S03_ROOTS)
+            .chain(VIEW_S07_ROOTS)
+            .chain(SWAPS_S04_ROOTS)
+            .chain(WALLET_W03_S03_ROOTS)
+            .chain(WALLET_W03_S05_ROOTS)
+            .chain(WALLET_W03_S07_ROOTS)
+        {
             let run = std::path::Path::new(selected);
             for role in ["p", "q", "r"] {
                 assert_eq!(
@@ -1023,16 +1071,21 @@ mod tests {
                 assert!(s28_endpoint_root(&run.join(tail)).is_err());
             }
             for sibling in [
-                "preflight-02",
+                "preflight-01",
                 "preflight-03",
                 "preflight-04",
                 "preflight-05",
                 "preflight-06",
                 "cold-05",
-                "run-02",
+                "run-01",
                 "run-03",
                 "run-04",
                 "membership-01",
+                if SWAPS_S04_ROOTS.contains(&selected) {
+                    "r13"
+                } else {
+                    "r3"
+                },
             ] {
                 assert!(
                     s28_endpoint_root(&run.parent().unwrap().join(sibling).join("p/c.sock"))

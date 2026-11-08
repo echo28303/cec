@@ -409,6 +409,104 @@ fn bootstrap_binding_matches(
     binding.command_kind == 3 && binding.parent == [0; 32] && binding.head == head
 }
 
+/// Route only identical imported scope bytes through the original worker's
+/// existing current-local descriptor names. This supplies no new authority.
+fn w03_discovery_descriptor(
+    restored: &Path,
+    endpoint: &Path,
+    imported: (&Path, &[u8]),
+    descriptor: (&Path, &[u8]),
+) -> Result<PathBuf> {
+    let profile = crate::pndr_owner_restore::RecoveryProfile::from_destination(restored)?;
+    if !profile.is_wallet_w03_s07()
+        || endpoint != profile.run_root().join(profile.coordinator_role())
+        || imported.1.is_empty()
+        || imported.1 != descriptor.1
+        || ![
+            ("receive-discovery", "own-receive-original"),
+            ("change-discovery", "sender-original"),
+        ]
+        .into_iter()
+        .any(|(original, public)| {
+            imported.0 == restored.join("original-inputs").join(original)
+                && descriptor.0 == endpoint.join(public)
+        })
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(descriptor.0.to_path_buf())
+}
+
+#[cfg(test)]
+#[test]
+fn w03_discovery_descriptor_keeps_imported_scope_and_exact_owner() {
+    let run = Path::new(cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS[1]);
+    let restored = run.join("restored/p");
+    let endpoint = run.join("p");
+    for (name, public) in [
+        ("receive-discovery", "own-receive-original"),
+        ("change-discovery", "sender-original"),
+    ] {
+        let imported = restored.join("original-inputs").join(name);
+        let descriptor = endpoint.join(public);
+        let original = (imported.as_path(), b"original signed scopes".as_slice());
+        assert_eq!(
+            w03_discovery_descriptor(&restored, &endpoint, original, (&descriptor, original.1))
+                .unwrap(),
+            descriptor
+        );
+        assert!(
+            w03_discovery_descriptor(
+                &restored,
+                &endpoint,
+                original,
+                (&descriptor, b"changed scopes")
+            )
+            .is_err()
+        );
+        assert!(
+            w03_discovery_descriptor(
+                &restored,
+                &run.join("q"),
+                original,
+                (&run.join("q").join(public), original.1)
+            )
+            .is_err()
+        );
+        assert!(
+            w03_discovery_descriptor(
+                &restored,
+                &endpoint,
+                (
+                    &run.join("restored/q/original-inputs").join(name),
+                    original.1
+                ),
+                (&descriptor, original.1)
+            )
+            .is_err()
+        );
+        assert!(
+            w03_discovery_descriptor(
+                &restored,
+                &endpoint,
+                original,
+                (&endpoint.join("unselected-original"), original.1)
+            )
+            .is_err()
+        );
+        let foreign = Path::new(cec_core::pndr_s28_grant::S06_ROOTS[0]);
+        assert!(
+            w03_discovery_descriptor(
+                &foreign.join("restored/bob"),
+                &foreign.join("q"),
+                original,
+                (&descriptor, original.1)
+            )
+            .is_err()
+        );
+    }
+}
+
 fn check_workflow_horizon(
     now: u64,
     required_until: u64,
@@ -1721,6 +1819,8 @@ impl PndrOwnerServices {
             self.config.required_until,
             self.config.required_until,
         )?;
+        #[cfg(test)]
+        let capacity_stage_started = Instant::now();
         let inventory = guarded(protection::coordinator_request_for_capacity(
             &self.config.endpoint_root.join("c.sock"),
             24,
@@ -1742,6 +1842,11 @@ impl PndrOwnerServices {
             inventory.blob(pair.capacity.max_object())?;
         }
         inventory.end()?;
+        #[cfg(test)]
+        eprintln!(
+            "DPOS_COMPLETION_COST stage=INVENTORY elapsed_ms={}",
+            capacity_stage_started.elapsed().as_millis()
+        );
         let planned = observed
             .checked_add(PUBLICATIONS)
             .ok_or(WalletError::Limit)?;
@@ -1758,6 +1863,8 @@ impl PndrOwnerServices {
         request.extend(self.config.required_until.to_be_bytes());
         request.extend(32768u64.to_be_bytes());
         request.extend([0, 0]);
+        #[cfg(test)]
+        let capacity_stage_started = Instant::now();
         let response = guarded(protection::coordinator_route_request(
             &self.config.endpoint_root.join("c.sock"),
             [0; 32],
@@ -1809,6 +1916,13 @@ impl PndrOwnerServices {
             }
         }
         parsed.end()?;
+        #[cfg(test)]
+        eprintln!(
+            "DPOS_COMPLETION_COST stage=CAPACITY elapsed_ms={}",
+            capacity_stage_started.elapsed().as_millis()
+        );
+        #[cfg(test)]
+        let capacity_stage_started = Instant::now();
         let head = wallet.store.joint_head()?;
         let selected = head.selection_hash().map_err(|_| WalletError::History)?;
         let authority = head
@@ -1821,9 +1935,8 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        authority
-            .check_current(selected)
-            .map_err(|_| WalletError::RecoveryGuarded)?;
+        // verified_current_head already challenged both providers at this head.
+        // Keep the fresh check below after the potentially long reserve audit.
         let reserve = wallet
             .store
             .prepare_export()?
@@ -1844,6 +1957,11 @@ impl PndrOwnerServices {
         authority
             .check_current(selected)
             .map_err(|_| WalletError::RecoveryGuarded)?;
+        #[cfg(test)]
+        eprintln!(
+            "DPOS_COMPLETION_COST stage=RESERVE_AND_CURRENT elapsed_ms={}",
+            capacity_stage_started.elapsed().as_millis()
+        );
         let mut hash = Sha256::new();
         if self.genesis.ledger().descriptor().dpos_s06_local() {
             hash.update(b"CEC-DPOS-S06-ORIGINAL-COMPLETION-v1\0");
@@ -2034,6 +2152,22 @@ impl PndrOwnerServices {
             self.genesis.ledger().genesis_hash(),
         ]
         .concat();
+        let expected_plan = if cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|root| Path::new(run_root) == Path::new(root))
+        {
+            let role = selected
+                .endpoint_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(WalletError::Network)?;
+            if !matches!(role, "p" | "q") {
+                return Err(WalletError::Network);
+            }
+            Path::new(run_root).join(format!("provider-setup-plan-{role}"))
+        } else {
+            Path::new(run_root).join("provider-setup-plan")
+        };
         if self.config.original != selected.owner_root.join("original")
             || self.config.recovery_backend != selected.owner_root.join("recovery-backend")
             || self.config.sender_key_cipher != selected.owner_root.join("change-key.cipher")
@@ -2059,7 +2193,7 @@ impl PndrOwnerServices {
                 .config
                 .current_local_plan
                 .as_ref()
-                .is_none_or(|plan| plan.path != Path::new(run_root).join("provider-setup-plan"))
+                .is_none_or(|plan| plan.path != expected_plan)
         {
             return Err(WalletError::Network);
         }
@@ -5012,7 +5146,44 @@ impl PndrOwnerServices {
         } else {
             request = b"PNDRS17D\x01".to_vec();
             request.push(3);
-            for path in [&self.config.discovery_original, &output] {
+            let mut discovery = self.config.discovery_original.clone();
+            if let Some(restored) = recovery_same_pair_restore_layout(
+                &self.config.original,
+                &self.config.endpoint_root,
+                &self.config.writer_context,
+                &self.config.owner_root,
+            ) {
+                if crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)?
+                    .is_wallet_w03_s07()
+                {
+                    // Preserve the complete original kit/context/enrollment,
+                    // worker, FENCE and current-writer checks before routing.
+                    if !self.current_local_capacity()? {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                    let name = match self
+                        .config
+                        .discovery_original
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                    {
+                        Some("receive-discovery") => "own-receive-original",
+                        Some("change-discovery") => "sender-original",
+                        _ => return Err(WalletError::Network),
+                    };
+                    let descriptor = self.config.endpoint_root.join(name);
+                    discovery = w03_discovery_descriptor(
+                        &restored,
+                        &self.config.endpoint_root,
+                        (
+                            &self.config.discovery_original,
+                            &read(&self.config.discovery_original, 4096)?,
+                        ),
+                        (&descriptor, &read(&descriptor, 4096)?),
+                    )?;
+                }
+            }
+            for path in [&discovery, &output] {
                 blob(
                     &mut request,
                     path.to_str().ok_or(WalletError::Request)?.as_bytes(),
@@ -6171,6 +6342,13 @@ pub(crate) fn recovery_same_pair_restore_layout(
                 writer,
                 owner_root,
             )
+        })
+        .or_else(|| {
+            crate::pndr_owner_restore::RecoveryProfile::WALLET_W03_S07_PROFILES
+                .into_iter()
+                .find_map(|profile| {
+                    selected_recovery_layout(profile, original, endpoint, writer, owner_root)
+                })
         })
         .or_else(|| {
             crate::pndr_owner_restore::RecoveryProfile::SWAPS_S04_PROFILES

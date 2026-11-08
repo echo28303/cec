@@ -140,9 +140,27 @@ fn confirm_funded(
         core, secret, network, genesis, change, 0, &checked, at,
     )
     .unwrap();
+    let before = store.generation();
+    assert!(
+        store
+            .dpos_check_confirmed_funded_rows(plan, tx, at, None, Some((&note, &association)), None)
+            .is_err()
+    );
+    assert_eq!(store.generation(), before);
     store
         .dpos_confirm_funded_rows(plan, tx, at, None, Some((&note, &association)), None)
         .unwrap();
+    let confirmed = store.generation();
+    store
+        .dpos_check_confirmed_funded_rows(plan, tx, at, None, Some((&note, &association)), None)
+        .unwrap();
+    assert_eq!(store.generation(), confirmed);
+    assert!(
+        store
+            .dpos_check_confirmed_funded_rows(plan, tx, at, None, None, None)
+            .is_err()
+    );
+    assert_eq!(store.generation(), confirmed);
     public_positions(store, core);
     note
 }

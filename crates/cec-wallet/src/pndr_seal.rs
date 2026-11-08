@@ -2,111 +2,24 @@
 //! separately pinned role; sealing alone conveys no release or monetary authority.
 use cec_crypto::pndr_nd1::{self as codec, Context};
 use rand_core::{OsRng, RngCore};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::{
-            fs::{MetadataExt, OpenOptionsExt},
-            process::{CommandExt, ExitStatusExt},
-        },
-    },
+    fs::OpenOptions,
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
+};
+use std::{
+    os::unix::process::ExitStatusExt,
+    process::ExitStatus,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorKind {
-    Worker,
-    Input,
-    Random,
-    Spawn,
-    Io,
-    Timeout,
-    Output,
-    Child,
-}
-/// Captures have no Debug/Display/serde implementation. Callers may retain them
-/// only in owner-private evidence; public reporting uses kind and numeric exits.
-pub struct SealError {
-    kind: ErrorKind,
-    stdout: Zeroizing<Vec<u8>>,
-    stderr: Zeroizing<Vec<u8>>,
-    status: Option<ExitStatus>,
-}
-impl SealError {
-    fn new(kind: ErrorKind) -> Self {
-        Self {
-            kind,
-            stdout: Zeroizing::new(Vec::new()),
-            stderr: Zeroizing::new(Vec::new()),
-            status: None,
-        }
-    }
-    pub fn kind(&self) -> ErrorKind {
-        self.kind
-    }
-    pub fn stdout_capture(&self) -> &[u8] {
-        &self.stdout
-    }
-    pub fn stderr_capture(&self) -> &[u8] {
-        &self.stderr
-    }
-    pub fn exit_code(&self) -> Option<i32> {
-        self.status.and_then(|s| s.code())
-    }
-    pub fn signal(&self) -> Option<i32> {
-        self.status.and_then(|s| s.signal())
-    }
-}
+pub use cec_disclosure::bounded_worker::{ErrorKind, PinnedSealWorker, SealError};
 pub type Result<T> = std::result::Result<T, SealError>;
-
-/// A held descriptor pins the selected immutable executable bytes across pathname
-/// replacement. Expected hash comes from the reviewed source-bound role manifest.
-pub struct PinnedSealWorker {
-    executable: File,
-}
-impl PinnedSealWorker {
-    pub fn pin(path: &Path, expected_sha256: [u8; 32]) -> Result<Self> {
-        let mut executable = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|_| SealError::new(ErrorKind::Worker))?;
-        let meta = executable
-            .metadata()
-            .map_err(|_| SealError::new(ErrorKind::Worker))?;
-        if !meta.is_file()
-            || meta.uid() != unsafe { libc::geteuid() }
-            || meta.mode() & 0o222 != 0
-            || meta.mode() & 0o111 == 0
-            || meta.mode() & 0o7000 != 0
-            || meta.len() == 0
-            || meta.len() > 2 * 1024 * 1024 * 1024
-        {
-            return Err(SealError::new(ErrorKind::Worker));
-        }
-        let mut hash = Sha256::new();
-        let mut buffer = [0; 65536];
-        loop {
-            let n = executable
-                .read(&mut buffer)
-                .map_err(|_| SealError::new(ErrorKind::Worker))?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buffer[..n]);
-        }
-        if <[u8; 32]>::from(hash.finalize()) != expected_sha256 {
-            return Err(SealError::new(ErrorKind::Worker));
-        }
-        Ok(Self { executable })
-    }
-}
 /// Exact returned ciphertext, constructed only by the pinned seal caller after
 /// bounded request binding, complete EOF, empty diagnostics, and normal exit.
 /// This token is private DATA, not a provider receipt or outward release grant.
@@ -127,84 +40,6 @@ impl SealedEnvelope {
     }
     pub fn child_signal(&self) -> Option<i32> {
         self.child_status.signal()
-    }
-}
-
-struct OwnedChild {
-    child: Child,
-    reaped: bool,
-}
-impl OwnedChild {
-    fn terminate(&mut self) -> Option<ExitStatus> {
-        if self.reaped {
-            return None;
-        }
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        let _ = self.child.kill();
-        let status = self.child.wait().ok();
-        self.reaped = status.is_some();
-        status
-    }
-    fn reap_exited(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        if unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.child.id(),
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        if unsafe { info.si_pid() } == 0 {
-            return Ok(None);
-        }
-        // Leave the leader unreaped until group cleanup: its PID cannot be
-        // reused while descendants are killed and the normal exit is retained.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        let status = self.child.wait()?;
-        self.reaped = true;
-        Ok(Some(status))
-    }
-}
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        self.terminate();
-    }
-}
-fn nonblocking(fd: RawFd) -> std::io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-fn drain(
-    input: &mut impl Read,
-    out: &mut Vec<u8>,
-    cap: usize,
-) -> std::result::Result<bool, ErrorKind> {
-    let mut buffer = Zeroizing::new([0; 4096]);
-    loop {
-        match input.read(buffer.as_mut()) {
-            Ok(0) => return Ok(true),
-            Ok(n) => {
-                let remaining = cap.saturating_sub(out.len());
-                out.extend_from_slice(&buffer[..n.min(remaining)]);
-                if n > remaining {
-                    return Err(ErrorKind::Output);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(ErrorKind::Io),
-        }
     }
 }
 
@@ -262,19 +97,23 @@ pub fn seal_with_policy(
     .map_err(|_| SealError::new(ErrorKind::Input))?;
     let binding = codec::request_binding(&raw);
     let mut evidence = exchange(worker, &raw, deadline)?;
-    let frame =
-        match codec::decode_seal_response_for_policy(&evidence.stdout, &binding, context, policy) {
-            Ok(frame) => frame,
-            Err(_) => {
-                evidence.kind = ErrorKind::Output;
-                return Err(evidence);
-            }
-        };
+    let frame = match codec::decode_seal_response_for_policy(
+        evidence.stdout_capture(),
+        &binding,
+        context,
+        policy,
+    ) {
+        Ok(frame) => frame,
+        Err(_) => {
+            evidence.set_kind(ErrorKind::Output);
+            return Err(evidence);
+        }
+    };
     Ok(SealedEnvelope {
         context: context.clone(),
         frame: Zeroizing::new(frame.to_vec()),
         child_status: evidence
-            .status
+            .status()
             .ok_or_else(|| SealError::new(ErrorKind::Child))?,
     })
 }
@@ -296,122 +135,22 @@ pub(crate) fn exchange_bounded(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| SealError::new(ErrorKind::Input))?;
-    Ok(exchange(worker, raw, deadline)?.stdout)
+    Ok(exchange(worker, raw, deadline)?.into_stdout())
 }
 
-/// One bounded pipe exchange, also used by sentinel tests. Success requires both
-/// output EOFs and a reaped normal exit, not merely a complete-looking response.
+// Retain the existing seal role's limits and no-argument execution contract.
 fn exchange(worker: &PinnedSealWorker, raw: &[u8], deadline: Instant) -> Result<SealError> {
-    let executable_fd = worker.executable.as_raw_fd();
-    let mut command = Command::new(format!("/proc/self/fd/{executable_fd}"));
-    command
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::umask(0o077);
-            let no_core = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            if libc::setrlimit(libc::RLIMIT_CORE, &no_core) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // CLOEXEC keeps std's exec-error pipe usable; close-all would break it.
-            if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::fcntl(executable_fd, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut owned = OwnedChild {
-        child: command
-            .spawn()
-            .map_err(|_| SealError::new(ErrorKind::Spawn))?,
-        reaped: false,
-    };
-    let mut stdin = owned.child.stdin.take();
-    let mut stdout = owned
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| SealError::new(ErrorKind::Io))?;
-    let mut stderr = owned
-        .child
-        .stderr
-        .take()
-        .ok_or_else(|| SealError::new(ErrorKind::Io))?;
-    if let Some(input) = &stdin {
-        nonblocking(input.as_raw_fd()).map_err(|_| SealError::new(ErrorKind::Io))?;
-    }
-    nonblocking(stdout.as_raw_fd()).map_err(|_| SealError::new(ErrorKind::Io))?;
-    nonblocking(stderr.as_raw_fd()).map_err(|_| SealError::new(ErrorKind::Io))?;
-    let mut evidence = SealError::new(ErrorKind::Io);
-    let mut written = 0;
-    let mut stdout_eof = false;
-    let mut stderr_eof = false;
-    let result = (|| -> std::result::Result<(), ErrorKind> {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ErrorKind::Timeout);
-            }
-            if let Some(input) = &mut stdin {
-                match input.write(&raw[written..]) {
-                    Ok(0) => return Err(ErrorKind::Io),
-                    Ok(n) => written += n,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => return Err(ErrorKind::Io),
-                }
-                if written == raw.len() {
-                    stdin.take();
-                }
-            }
-            if !stdout_eof {
-                stdout_eof = drain(&mut stdout, &mut evidence.stdout, codec::OUTPUT_CAP)?;
-            }
-            if !stderr_eof {
-                stderr_eof = drain(&mut stderr, &mut evidence.stderr, codec::DIAGNOSTIC_CAP)?;
-            }
-            if evidence.status.is_none() && stdout_eof && stderr_eof {
-                evidence.status = owned.reap_exited().map_err(|_| ErrorKind::Io)?;
-            }
-            if evidence.status.is_some() && stdout_eof && stderr_eof {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if written != raw.len() {
-            return Err(ErrorKind::Io);
-        }
-        if !evidence
-            .status
-            .is_some_and(|status| status.code() == Some(0))
-        {
-            return Err(ErrorKind::Child);
-        }
-        if !evidence.stderr.is_empty() {
-            return Err(ErrorKind::Output);
-        }
-        Ok(())
-    })();
-    if let Err(kind) = result {
-        evidence.kind = kind;
-        if evidence.status.is_none() {
-            evidence.status = owned.terminate();
-        }
-        return Err(evidence);
-    }
-    Ok(evidence)
+    cec_disclosure::bounded_worker::exchange(
+        worker,
+        raw,
+        deadline,
+        cec_disclosure::bounded_worker::Limits {
+            input: codec::INPUT_CAP,
+            output: codec::OUTPUT_CAP,
+            diagnostic: codec::DIAGNOSTIC_CAP,
+        },
+        &[],
+    )
 }
 
 #[cfg(test)]
@@ -751,7 +490,7 @@ mod tests {
             b"PNDRNAMF\x01\x01",
             Instant::now() + Duration::from_secs(5),
         ));
-        let generated = generated.stdout;
+        let generated = generated.into_stdout();
         assert_eq!(generated.len(), 32 + codec::DELIVERY_PUBLIC_KEY_LEN);
         let seed = good(generated[..32].try_into());
         let recovered = good(exchange(
@@ -762,7 +501,7 @@ mod tests {
         let (context, plain) = data();
         let mut payload = good(Payload::decode(&plain));
         payload.association.delivery_key = good(codec::key_id(&generated[32..]));
-        payload.association.recovery_key = good(codec::key_id(&recovered.stdout[32..]));
+        payload.association.recovery_key = good(codec::key_id(&recovered.stdout_capture()[32..]));
         let association = payload.association.clone();
         let plain = good(payload.encode());
         let sealed = good(seal(

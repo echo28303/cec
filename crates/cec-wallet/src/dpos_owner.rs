@@ -137,6 +137,10 @@ pub enum Command {
     Confirm {
         plan: String,
     },
+    /// Observe fully validated, already durable private confirmation only.
+    LookupConfirmation {
+        plan: String,
+    },
     Sync {
         height: u64,
     },
@@ -167,6 +171,7 @@ impl Command {
                 | Self::Check { .. }
                 | Self::Submit { .. }
                 | Self::Confirm { .. }
+                | Self::LookupConfirmation { .. }
                 | Self::Sync { .. }
                 | Self::Status
         )
@@ -268,7 +273,8 @@ impl Command {
             Self::Prove { plan }
             | Self::Check { plan }
             | Self::Submit { plan }
-            | Self::Confirm { plan } => identity(plan),
+            | Self::Confirm { plan }
+            | Self::LookupConfirmation { plan } => identity(plan),
             Self::Sync { height } => *height > 0,
             Self::Status => true,
             Self::LookupPreparation { original } => {
@@ -339,6 +345,135 @@ impl ClaimPreparationTerms {
                 })
             })
     }
+}
+
+/// Exact bounded key for an informational lookup of original claim preparation.
+/// The typed original includes every fee/source/units/destination selector.
+pub(crate) fn preparation_observation_key(original: &Command) -> Option<Vec<u8>> {
+    ClaimPreparationTerms::original(original).ok()?;
+    let encoded = serde_json::to_vec(original).ok()?;
+    (encoded.len() <= crate::runtime_ipc::MAX_FRAME).then_some(encoded)
+}
+
+/// Closed retained DATA only; the current owner performs all preparation lookup
+/// checks before producing it. This shape check carries no execution authority.
+pub(crate) fn current_preparation_observation(value: &Value, original: &[u8]) -> bool {
+    fn fields(value: &Value, names: &[&str]) -> bool {
+        value.as_object().is_some_and(|object| {
+            object.len() == names.len() && names.iter().all(|name| object.contains_key(*name))
+        })
+    }
+    fn hash(value: &Value) -> bool {
+        value.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+    fn hashes(value: &Value, minimum: usize, maximum: usize) -> bool {
+        value.as_array().is_some_and(|rows| {
+            (minimum..=maximum).contains(&rows.len())
+                && rows.iter().all(hash)
+                && rows
+                    .iter()
+                    .enumerate()
+                    .all(|(i, row)| !rows[..i].contains(row))
+        })
+    }
+    fn position(value: &Value) -> bool {
+        value.is_null()
+            || value.as_array().is_some_and(|at| {
+                at.len() == 2
+                    && at[0].as_u64().is_some_and(|height| height > 0)
+                    && at[1]
+                        .as_u64()
+                        .is_some_and(|index| u32::try_from(index).is_ok())
+            })
+    }
+    if original.len() > crate::runtime_ipc::MAX_FRAME {
+        return false;
+    }
+    let Ok(command) = serde_json::from_slice::<Command>(original) else {
+        return false;
+    };
+    let Ok(terms) = ClaimPreparationTerms::original(&command) else {
+        return false;
+    };
+    if preparation_observation_key(&command).as_deref() != Some(original) {
+        return false;
+    }
+    let Ok(expected_original) = serde_json::to_value(&command) else {
+        return false;
+    };
+    let output_maximum = match terms.action {
+        Action::RequestExit | Action::RequestMove | Action::RealizeMove | Action::RealizeEntry => 2,
+        _ => 1,
+    };
+    fields(
+        value,
+        &[
+            "schema",
+            "freshness",
+            "audited",
+            "retained",
+            "plan",
+            "action",
+            "original",
+            "inputs",
+            "input_claims",
+            "outputs",
+            "fee",
+            "payout_atoms",
+            "funding_inputs",
+            "owner",
+            "binding",
+            "profile",
+            "nam_context",
+            "policy",
+            "transaction",
+            "proof_started",
+            "confirmed",
+            "included",
+            "original_advice_available",
+        ],
+    ) && serde_json::to_vec(value).is_ok_and(|raw| raw.len() <= crate::runtime_ipc::MAX_RESPONSE)
+        && value["schema"] == "cec-dpos-retained-preparation-v1"
+        && value["freshness"] == "current"
+        && value["audited"] == true
+        && value["retained"] == true
+        && value["original"] == expected_original
+        && value["action"].as_u64() == Some(terms.action as u64)
+        && value["fee"].as_u64() == Some(terms.fee)
+        && value["input_claims"] == json!([hex::encode(terms.claim)])
+        && [
+            "plan",
+            "owner",
+            "binding",
+            "profile",
+            "nam_context",
+            "policy",
+        ]
+        .iter()
+        .all(|key| hash(&value[*key]))
+        && hashes(&value["inputs"], 1, 1)
+        && hashes(&value["outputs"], 1, output_maximum)
+        && hashes(
+            &value["funding_inputs"],
+            usize::from(terms.fee > 0),
+            cec_nam::note::INPUTS,
+        )
+        && value["payout_atoms"].as_u64().is_some()
+        && value["proof_started"].is_boolean()
+        && (value["transaction"].is_null() || hash(&value["transaction"]))
+        && ((value["transaction"].is_null()
+            && value["included"].is_null()
+            && value["confirmed"].is_null())
+            || value["proof_started"] == true)
+        && position(&value["included"])
+        && position(&value["confirmed"])
+        && (!value["transaction"].is_null() || value["included"].is_null())
+        && (value["confirmed"].is_null() || value["confirmed"] == value["included"])
+        && value["original_advice_available"] == false
 }
 
 fn retained_claim_preparation(
@@ -596,6 +731,373 @@ fn id(value: &str) -> Result<Id> {
 fn checked<T>(result: std::result::Result<T, dpos::Reject>) -> Result<T> {
     result.map_err(|_| WalletError::History)
 }
+
+/// Closed informational DTO accepted by the actor's one-shot lost-read handoff.
+/// This checks shape only; current signing/publication authority is never carried.
+pub(crate) fn current_status_observation(value: &Value) -> bool {
+    fn fields(value: &Value, names: &[&str]) -> bool {
+        value.as_object().is_some_and(|object| {
+            object.len() == names.len() && names.iter().all(|name| object.contains_key(*name))
+        })
+    }
+    fn hash(value: &Value) -> bool {
+        value.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+    fn optional(value: &Value, check: impl Fn(&Value) -> bool) -> bool {
+        value.is_null() || check(value)
+    }
+    fn rows(value: &Value, check: impl Fn(&Value) -> bool) -> bool {
+        value.as_array().is_some_and(|rows| rows.iter().all(check))
+    }
+    fn numbers(value: &Value, names: &[&str]) -> bool {
+        names.iter().all(|name| value[*name].as_u64().is_some())
+    }
+    fn hashes(value: &Value, names: &[&str]) -> bool {
+        names.iter().all(|name| hash(&value[*name]))
+    }
+    fn submission(value: &Value, plan: &Value, tx: &Value) -> bool {
+        if value.is_null() {
+            return true;
+        }
+        if !fields(
+            value,
+            &["plan", "transaction", "candidate_sha256", "submission"],
+        ) || &value["plan"] != plan
+            || &value["transaction"] != tx
+            || !hashes(value, &["plan", "transaction", "candidate_sha256"])
+        {
+            return false;
+        }
+        let reply = &value["submission"];
+        match (reply["status"].as_str(), reply["observation"].as_str()) {
+            (Some("PENDING_UNKNOWN"), None) if fields(reply, &["status", "tx_id_hex"]) => {
+                &reply["tx_id_hex"] == tx
+            }
+            (Some(status @ ("PENDING_UNKNOWN" | "CHECKPOINTED")), None) => {
+                // Node::local_status is also the already-checkpointed Submit
+                // reply. Keep its exact DATA shape and the existing 64 KiB
+                // native response bound; receipt bytes grant no authority here.
+                fields(
+                    reply,
+                    &[
+                        "tx_id_hex",
+                        "status",
+                        "receipt_b64",
+                        "checkpoint_height",
+                        "last_error",
+                    ],
+                ) && &reply["tx_id_hex"] == tx
+                    && serde_json::to_vec(reply).is_ok_and(|raw| raw.len() <= 64 * 1024)
+                    && optional(&reply["last_error"], |code| {
+                        serde_json::from_value::<cec_api::Code>(code.clone()).is_ok()
+                    })
+                    && optional(&reply["receipt_b64"], |receipt| {
+                        receipt.as_str().is_some_and(|encoded| {
+                            cec_api::decode(encoded, 64 * 1024).is_ok_and(|raw| !raw.is_empty())
+                        })
+                    })
+                    && if status == "CHECKPOINTED" {
+                        reply["checkpoint_height"]
+                            .as_u64()
+                            .is_some_and(|height| height > 0)
+                    } else {
+                        reply["checkpoint_height"].is_null() && reply["receipt_b64"].is_null()
+                    }
+            }
+            (
+                Some("UNKNOWN"),
+                Some("JOB_DEADLINE" | "READY_WITHOUT_PARENT" | "MALFORMED_REPLY"),
+            ) => fields(reply, &["status", "observation"]),
+            (Some("UNKNOWN"), Some("TRANSPORT_UNCERTAIN"))
+            | (Some("DEFERRED"), Some("NATIVE_ERROR_REPLY")) => {
+                fields(reply, &["status", "observation", "api_code"])
+                    && serde_json::from_value::<cec_api::Code>(reply["api_code"].clone()).is_ok()
+            }
+            _ => false,
+        }
+    }
+    fields(
+        value,
+        &[
+            "schema",
+            "freshness",
+            "height",
+            "claims",
+            "plans",
+            "reserve_results",
+        ],
+    ) && value["schema"] == "cec-dpos-owner-status-v1"
+        && value["freshness"] == "current"
+        && value["height"].as_u64().is_some()
+        && rows(&value["claims"], |claim| {
+            fields(
+                claim,
+                &[
+                    "claim",
+                    "class",
+                    "units",
+                    "pool",
+                    "effective_height",
+                    "exposures",
+                    "locked",
+                ],
+            ) && hashes(claim, &["claim", "pool"])
+                && numbers(claim, &["units", "effective_height"])
+                && claim["class"]
+                    .as_u64()
+                    .is_some_and(|class| (1..=13).contains(&class))
+                && claim["locked"].is_boolean()
+                && rows(&claim["exposures"], |exposure| {
+                    fields(exposure, &["history", "basis", "accounted", "paid", "debt"])
+                        && hash(&exposure["history"])
+                        && numbers(exposure, &["basis", "accounted", "paid", "debt"])
+                })
+        })
+        && rows(&value["plans"], |plan| {
+            fields(
+                plan,
+                &[
+                    "submission_reply",
+                    "plan",
+                    "tx",
+                    "confirmed",
+                    "proof_started",
+                    "action",
+                    "source",
+                    "inputs",
+                    "nullifiers",
+                    "outputs",
+                ],
+            ) && hashes(plan, &["plan", "source"])
+                && optional(&plan["tx"], hash)
+                && optional(&plan["confirmed"], |at| {
+                    at.as_array().is_some_and(|at| {
+                        at.len() == 2
+                            && at[0].as_u64().is_some_and(|height| height > 0)
+                            && at[1]
+                                .as_u64()
+                                .is_some_and(|index| u32::try_from(index).is_ok())
+                    })
+                })
+                && plan["proof_started"].is_boolean()
+                && plan["action"]
+                    .as_u64()
+                    .is_some_and(|action| (1..=20).contains(&action))
+                && ["inputs", "nullifiers", "outputs"]
+                    .iter()
+                    .all(|name| rows(&plan[*name], hash))
+                && submission(&plan["submission_reply"], &plan["plan"], &plan["tx"])
+        })
+        && rows(&value["reserve_results"], |result| {
+            fields(
+                result,
+                &[
+                    "plan",
+                    "transaction",
+                    "index",
+                    "binding",
+                    "profile",
+                    "nam_context",
+                    "identity",
+                    "source",
+                    "statement",
+                    "pool",
+                    "predecessor",
+                    "applied_height",
+                    "applied_seconds",
+                    "applied_nanos",
+                    "block",
+                    "origin",
+                    "origin_height",
+                    "amount",
+                    "units",
+                    "outcome",
+                    "realized_height",
+                ],
+            ) && hashes(
+                result,
+                &[
+                    "plan",
+                    "transaction",
+                    "binding",
+                    "profile",
+                    "nam_context",
+                    "identity",
+                    "source",
+                    "statement",
+                    "pool",
+                    "block",
+                    "origin",
+                ],
+            ) && numbers(
+                result,
+                &[
+                    "predecessor",
+                    "applied_height",
+                    "applied_seconds",
+                    "origin_height",
+                    "amount",
+                    "units",
+                ],
+            ) && result["index"]
+                .as_u64()
+                .is_some_and(|index| u32::try_from(index).is_ok())
+                && result["applied_nanos"]
+                    .as_u64()
+                    .is_some_and(|nanos| nanos < 1_000_000_000)
+                && result["units"] == result["amount"]
+                && result["outcome"]
+                    == if result["amount"] == 0 {
+                        "EMPTY"
+                    } else {
+                        "POSITIVE"
+                    }
+                && optional(&result["realized_height"], |height| {
+                    height.as_u64().is_some()
+                })
+        })
+}
+
+/// Closed informational result of the read-only confirmation lookup.
+/// It carries neither current spending authority nor permission to skip guards.
+pub(crate) fn confirmation_observation(value: &Value, plan: &str, current_only: bool) -> bool {
+    fn fields(value: &Value, names: &[&str]) -> bool {
+        value.as_object().is_some_and(|object| {
+            object.len() == names.len() && names.iter().all(|name| object.contains_key(*name))
+        })
+    }
+    fn hash(value: &Value) -> bool {
+        value.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+    if !serde_json::to_vec(value).is_ok_and(|raw| raw.len() <= 64 * 1024)
+        || value["schema"] != "cec-dpos-confirmation-observation-v1"
+        || !(value["freshness"] == "current" || (!current_only && value["freshness"] == "cached"))
+        || value["plan"].as_str() != Some(plan)
+        || !hash(&value["plan"])
+    {
+        return false;
+    }
+    if value["completed"] == false {
+        return fields(value, &["schema", "freshness", "plan", "completed"]);
+    }
+    if value["completed"] != true
+        || !fields(
+            value,
+            &[
+                "schema",
+                "freshness",
+                "completed",
+                "plan",
+                "transaction",
+                "height",
+                "action",
+                "outputs",
+                "payout_atoms",
+                "payout_nullifier",
+                "reserve_result",
+            ],
+        )
+        || !hash(&value["transaction"])
+        || !value["height"].as_u64().is_some_and(|height| height > 0)
+        || !value["action"]
+            .as_u64()
+            .is_some_and(|action| (1..=20).contains(&action))
+        || !value["outputs"]
+            .as_u64()
+            .is_some_and(|outputs| u16::try_from(outputs).is_ok())
+        || value["payout_atoms"].as_u64().is_none()
+        || !(value["payout_nullifier"].is_null() || hash(&value["payout_nullifier"]))
+    {
+        return false;
+    }
+    let result = &value["reserve_result"];
+    if !matches!(value["action"].as_u64(), Some(11 | 12)) {
+        return result.is_null();
+    }
+    fields(
+        result,
+        &[
+            "plan",
+            "transaction",
+            "index",
+            "binding",
+            "profile",
+            "nam_context",
+            "identity",
+            "source",
+            "statement",
+            "pool",
+            "predecessor",
+            "applied_height",
+            "applied_seconds",
+            "applied_nanos",
+            "block",
+            "origin",
+            "origin_height",
+            "amount",
+            "units",
+            "outcome",
+            "realized_height",
+        ],
+    ) && [
+        "plan",
+        "transaction",
+        "binding",
+        "profile",
+        "nam_context",
+        "identity",
+        "source",
+        "statement",
+        "pool",
+        "block",
+        "origin",
+    ]
+    .iter()
+    .all(|key| hash(&result[*key]))
+        && [
+            "predecessor",
+            "applied_height",
+            "applied_seconds",
+            "origin_height",
+            "amount",
+            "units",
+        ]
+        .iter()
+        .all(|key| result[*key].as_u64().is_some())
+        && result["index"]
+            .as_u64()
+            .is_some_and(|index| u32::try_from(index).is_ok())
+        && result["applied_nanos"]
+            .as_u64()
+            .is_some_and(|nanos| nanos < 1_000_000_000)
+        && result["units"] == result["amount"]
+        && result["outcome"]
+            == if result["amount"] == 0 {
+                "EMPTY"
+            } else {
+                "POSITIVE"
+            }
+        && (result["realized_height"].is_null()
+            || result["realized_height"]
+                .as_u64()
+                .is_some_and(|height| height > 0))
+        && if value["action"] == 11 {
+            result["plan"] == value["plan"]
+                && result["transaction"] == value["transaction"]
+                && result["applied_height"] == value["height"]
+        } else {
+            result["realized_height"] == value["height"]
+        }
+}
+
 fn result_summary(row: &ResultData, realized_height: Option<u64>) -> Value {
     json!({"plan":hex::encode(row.plan),"transaction":hex::encode(row.transaction),
         "index":row.index,"binding":hex::encode(row.binding),"profile":hex::encode(row.profile),
@@ -1144,6 +1646,7 @@ impl DposOwnerContext<'_> {
                     | Command::Check { .. }
                     | Command::Submit { .. }
                     | Command::Confirm { .. }
+                    | Command::LookupConfirmation { .. }
             )
         {
             return Err(WalletError::Network);
@@ -1160,6 +1663,7 @@ impl DposOwnerContext<'_> {
                     | Command::Check { .. }
                     | Command::Submit { .. }
                     | Command::Confirm { .. }
+                    | Command::LookupConfirmation { .. }
             )
         {
             return Err(WalletError::Network);
@@ -1210,7 +1714,8 @@ impl DposOwnerContext<'_> {
                 )?
                 .run()
                 .map(|r| r.response),
-            Command::Confirm { plan } => self.dpos_confirm(id(&plan)?),
+            Command::Confirm { plan } => self.dpos_confirm(id(&plan)?, false),
+            Command::LookupConfirmation { plan } => self.lookup_confirmation(id(&plan)?),
             action => Ok(serde_json::to_value(self.dpos_prepare(action)?)
                 .map_err(|_| WalletError::Artifact)?),
         }
@@ -1268,7 +1773,7 @@ impl DposOwnerContext<'_> {
             }
         }
         Ok(
-            json!({"schema":"cec-dpos-retained-preparation-v1","audited":true,"retained":true,
+            json!({"schema":"cec-dpos-retained-preparation-v1","freshness":"current","audited":true,"retained":true,
             "plan":hex::encode(plan.id),"action":statement.action as u8,"original":original,
             "inputs":statement.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
             "input_claims":[hex::encode(terms.claim)],
@@ -1278,7 +1783,7 @@ impl DposOwnerContext<'_> {
             "owner":hex::encode(self.wallet.nam_owner()?.bytes()),"binding":hex::encode(state.binding()),
             "profile":hex::encode(statement.profile),"nam_context":hex::encode(context.identity()),
             "policy":hex::encode(context.policy),"transaction":status.tx.map(hex::encode),
-            "confirmed":status.confirmed,"included":inclusion,"original_advice_available":false}),
+            "proof_started":status.proof_started,"confirmed":status.confirmed,"included":inclusion,"original_advice_available":false}),
         )
     }
     fn lookup_adopt(&mut self, fee: u64, entitlement: Id) -> Result<Value> {
@@ -1497,7 +2002,7 @@ impl DposOwnerContext<'_> {
             results.push(result_summary(&row, result.realized_height));
         }
         Ok(
-            json!({"schema":"cec-dpos-owner-status-v1","height":self.view.height(),"claims":claims,"plans":plans,"reserve_results":results}),
+            json!({"schema":"cec-dpos-owner-status-v1","freshness":"current","height":self.view.height(),"claims":claims,"plans":plans,"reserve_results":results}),
         )
     }
     fn dpos_prepare(&mut self, command: Command) -> Result<PlanSummary> {
@@ -1973,7 +2478,21 @@ impl DposOwnerContext<'_> {
             .runtime_job_write(submission_record(result.plan), &data, false)?;
         self.wallet.refresh_view(self.view)
     }
-    fn dpos_confirm(&mut self, id: Id) -> Result<Value> {
+    fn lookup_confirmation(&mut self, id: Id) -> Result<Value> {
+        let mut value = if self.wallet.store.dpos_status(&id)?.confirmed.is_some() {
+            // This shares every proof, inclusion, ownership and private-row
+            // validation with Confirm, but cannot enter its durable write path.
+            let mut value = self.dpos_confirm(id, true)?;
+            value["completed"] = json!(true);
+            value
+        } else {
+            json!({"plan":hex::encode(id),"completed":false})
+        };
+        value["schema"] = json!("cec-dpos-confirmation-observation-v1");
+        value["freshness"] = json!("current");
+        Ok(value)
+    }
+    fn dpos_confirm(&mut self, id: Id, completed_only: bool) -> Result<Value> {
         let plan = self.wallet.store.dpos_plan(&id)?;
         self.check_selected_claim_actions(&plan.public()?)?;
         let retained = self
@@ -2091,15 +2610,28 @@ impl DposOwnerContext<'_> {
                 )
             })
             .transpose()?;
-        self.wallet.store.dpos_confirm_funded_rows(
-            &plan,
-            retained.id,
-            inclusion,
-            note.as_ref().map(|(n, a)| (n, a)),
-            fee_note.as_ref().map(|(n, a)| (n, a)),
-            reserve_result.as_ref(),
-        )?;
-        self.wallet.refresh_view(self.view)?;
+        if completed_only {
+            self.wallet.store.dpos_check_confirmed_funded_rows(
+                &plan,
+                retained.id,
+                inclusion,
+                note.as_ref().map(|(n, a)| (n, a)),
+                fee_note.as_ref().map(|(n, a)| (n, a)),
+                reserve_result.as_ref(),
+            )?;
+        } else {
+            self.wallet.store.dpos_confirm_funded_rows(
+                &plan,
+                retained.id,
+                inclusion,
+                note.as_ref().map(|(n, a)| (n, a)),
+                fee_note.as_ref().map(|(n, a)| (n, a)),
+                reserve_result.as_ref(),
+            )?;
+        }
+        if !completed_only {
+            self.wallet.refresh_view(self.view)?;
+        }
         Ok(
             json!({"plan":hex::encode(id),"transaction":hex::encode(retained.id),"height":inclusion.0,"action":statement.action as u8,"outputs":statement.outputs.len(),"payout_atoms":statement.payout_atoms,"payout_nullifier":note.as_ref().map(|(n,_)|hex::encode(n.nullifier)),"reserve_result":reserve_result.as_ref().map(|r|result_summary(r,captured_realized_height)).or(realized)}),
         )
@@ -2138,9 +2670,8 @@ impl DposSubmitJob {
             {
                 return Err(cec_api::Code::Unavailable);
             }
-            self.authority
-                .check_current(self.selected)
-                .map_err(|_| cec_api::Code::Unavailable)?;
+            // The full head check already challenged both providers after Ready.
+            // Do not repeat that observation before opening the same request.
             Ok(())
         };
         let response = submit_with_readiness_retry(
@@ -2472,6 +3003,8 @@ pub(crate) struct DposProofResult {
 }
 impl DposProofJob {
     pub(crate) fn run(self) -> Result<DposProofResult> {
+        #[cfg(test)]
+        let proving_started = std::time::Instant::now();
         if std::time::Instant::now() >= self.deadline {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -2489,6 +3022,11 @@ impl DposProofJob {
             .map_err(|_| WalletError::Crypto)?;
         // Preserve completed bytes even if observation elapsed during proving.
         // Current writer/admission checks still own any later publication/release.
+        #[cfg(test)]
+        eprintln!(
+            "DPOS_PROOF_COST stage=PROVE elapsed_ms={}",
+            proving_started.elapsed().as_millis()
+        );
         Ok(DposProofResult {
             plan: self.plan,
             candidate,
@@ -2882,6 +3420,9 @@ mod s06_command_tests {
                 plan: claim.clone(),
             },
             Command::Confirm {
+                plan: claim.clone(),
+            },
+            Command::LookupConfirmation {
                 plan: claim.clone(),
             },
         ] {

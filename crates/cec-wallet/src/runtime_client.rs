@@ -274,6 +274,578 @@ impl PrivateOutput {
     }
 }
 
+/// A single explicit private read. It creates no retained financial request or
+/// response file and does not reopen the wallet beside its sole owner actor.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn disclosure_preview(
+    socket: &Path,
+    selector: crate::pndr_disclosure::DisclosureSelector,
+) -> Result<crate::pndr_disclosure::DisclosurePreview> {
+    let mut response =
+        runtime_ipc::call(socket, TypedRuntimeCommand::DisclosurePreview { selector })
+            .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    response
+        .disclosure_preview
+        .take()
+        .ok_or(ClientError::Context)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn direct_disclosure_status(response: &RuntimeResponse) -> Result<()> {
+    match response.status {
+        ResponseStatus::Observed if response.error_code.is_none() => Ok(()),
+        ResponseStatus::Deferred => Err(ClientError::Deferred),
+        ResponseStatus::Unknown => Err(ClientError::Io),
+        _ => Err(ClientError::RuntimeRefused),
+    }
+}
+
+/// Export exactly one selected record, publishing only after canonical decoding
+/// and synchronized exclusive creation. The daemon never receives this path.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn disclosure_export(
+    socket: &Path,
+    selector: crate::pndr_disclosure::DisclosureSelector,
+    preview_digest: [u8; 32],
+    destination: &Path,
+) -> Result<()> {
+    let mut response = runtime_ipc::call(
+        socket,
+        TypedRuntimeCommand::DisclosureExport {
+            selector,
+            preview_digest,
+        },
+    )
+    .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    let export = response
+        .disclosure_export
+        .take()
+        .ok_or(ClientError::Context)?;
+    PrivateBinaryOutput::write(destination, &export.record)
+}
+
+/// Preview is a public consent description. It contains no opening, nullifier
+/// or reusable secret, and never enters RuntimeClient's financial persistence.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn control_preview(
+    socket: &Path,
+    request: crate::pndr_control::ControlRequest,
+) -> Result<crate::pndr_control::ControlPreview> {
+    let mut response = runtime_ipc::call(socket, TypedRuntimeCommand::ControlPreview { request })
+        .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    response.control_preview.take().ok_or(ClientError::Context)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+struct ControlCancellation<'a> {
+    socket: &'a Path,
+    token: [u8; 32],
+    armed: bool,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl Drop for ControlCancellation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = runtime_ipc::call(
+                self.socket,
+                TypedRuntimeCommand::ControlCancel { token: self.token },
+            );
+        }
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
+}
+
+/// Explicitly authorize the previewed mode/challenge/cut, then collect through
+/// finite private calls while the sole-owner actor remains responsive. No path
+/// is sent to the daemon. Failures cancel only this process-local disclosure.
+/// A lost reply permits only collection of this original token within its
+/// original lifetime. The token is not persisted: a crash/process exit cannot
+/// resume approval and must conservatively block rather than start it again.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn control_generate(
+    socket: &Path,
+    request: crate::pndr_control::ControlRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+) -> Result<()> {
+    use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
+    use rand_core::RngCore;
+    let mut token = [0; 32];
+    rand_core::OsRng
+        .try_fill_bytes(&mut token)
+        .map_err(|_| ClientError::Io)?;
+    if token == [0; 32] {
+        return Err(ClientError::Io);
+    }
+    let mut cancel = ControlCancellation {
+        socket,
+        token,
+        armed: true,
+    };
+    let deadline = std::time::Instant::now() + CONTROL_LIFETIME;
+    let started = runtime_ipc::call(
+        socket,
+        TypedRuntimeCommand::ControlStart {
+            request: request.clone(),
+            preview_digest,
+            token,
+        },
+    );
+    match started {
+        // Delivery/reply loss cannot authorize another Start. Reconcile only
+        // the exact original token; a retained refusal is still a refusal.
+        Ok(response) if response.status == ResponseStatus::Unknown => (),
+        Err(runtime_ipc::IpcError::Io) => (),
+        Err(_) => return Err(ClientError::Io),
+        Ok(mut response) => {
+            direct_disclosure_status(&response)?;
+            let job = response.control_job.take().ok_or(ClientError::Context)?;
+            if !job.valid_for(&token)
+                || job.preview_digest != preview_digest
+                || job.state != ControlJobState::Pending
+            {
+                return Err(ClientError::Context);
+            }
+        }
+    }
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(ClientError::Deferred);
+        }
+        let collected = runtime_ipc::call_guarded(
+            socket,
+            TypedRuntimeCommand::ControlCollect { token },
+            || {
+                (std::time::Instant::now() < deadline)
+                    .then_some(())
+                    .ok_or(runtime_ipc::IpcError::Io)
+            },
+        );
+        if std::time::Instant::now() >= deadline {
+            return Err(ClientError::Deferred);
+        }
+        let mut response = match collected {
+            Ok(response) if response.status == ResponseStatus::Unknown => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            Err(runtime_ipc::IpcError::Io) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            Err(_) => return Err(ClientError::Io),
+            Ok(response) => response,
+        };
+        direct_disclosure_status(&response)?;
+        let job = response.control_job.take().ok_or(ClientError::Context)?;
+        if !job.valid_for(&token) || job.preview_digest != preview_digest {
+            return Err(ClientError::Context);
+        }
+        match job.state {
+            ControlJobState::Ready => {
+                let attachment = cec_disclosure::control::Attachment::decode(&job.attachment)
+                    .map_err(|_| ClientError::Invalid)?;
+                if attachment.mode() != request.mode.proof_mode()
+                    || attachment.profile_identity()
+                        != cec_disclosure::control::profile_identity()
+                            .map_err(|_| ClientError::Invalid)?
+                {
+                    return Err(ClientError::Context);
+                }
+                PrivateControlOutput::write(destination, &job.attachment)?;
+                cancel.armed = false;
+                return Ok(());
+            }
+            ControlJobState::Pending => std::thread::sleep(std::time::Duration::from_millis(50)),
+            ControlJobState::Cancelled => return Err(ClientError::RuntimeRefused),
+        }
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub struct PrivateControlOutput;
+#[cfg(feature = "pndr-send-candidate")]
+impl PrivateControlOutput {
+    pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        let attachment =
+            cec_disclosure::control::Attachment::decode(bytes).map_err(|_| ClientError::Invalid)?;
+        let canonical = attachment.encode().map_err(|_| ClientError::Invalid)?;
+        if canonical.as_slice() != bytes {
+            return Err(ClientError::Invalid);
+        }
+        write_private_binary(path, bytes)
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub fn snapshot_preview(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+) -> Result<crate::pndr_snapshot::SnapshotPreview> {
+    let mut response = runtime_ipc::call(socket, TypedRuntimeCommand::SnapshotPreview { request })
+        .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    response.snapshot_preview.take().ok_or(ClientError::Context)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+struct SnapshotCancellation<'a> {
+    socket: &'a Path,
+    token: [u8; 32],
+    armed: bool,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl Drop for SnapshotCancellation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = runtime_ipc::call(
+                self.socket,
+                TypedRuntimeCommand::SnapshotCancel { token: self.token },
+            );
+        }
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
+}
+
+/// Explicitly authorize the previewed mode/challenge/cut, then collect through
+/// finite private calls while the sole-owner actor remains responsive. No path
+/// is sent to the daemon. Failures cancel only this process-local disclosure.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn snapshot_generate(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+) -> Result<()> {
+    let bytes = collect_snapshot(socket, request, preview_digest)?;
+    PrivateSnapshotOutput::write(destination, &bytes)
+}
+
+/// Collect the approved snapshot privately, then encrypt and publish with a
+/// freshly generated disclosure-only key. Paths and key bytes stay client-local.
+/// The two durable private files cannot be published atomically across parents.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn snapshot_generate_encrypted(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+    audit_key_destination: &Path,
+) -> Result<()> {
+    let outputs = PrivateGrantOutputs::preflight(destination, audit_key_destination)?;
+    let bytes = collect_snapshot(socket, request, preview_digest)?;
+    let grant =
+        cec_disclosure::grant::encrypt_snapshot(&bytes).map_err(|_| ClientError::Invalid)?;
+    outputs.publish(&grant.ciphertext, &grant.audit_key)
+}
+
+/// Shared collection owns no publication path and never persists plaintext.
+#[cfg(feature = "pndr-send-candidate")]
+fn collect_snapshot(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+    preview_digest: [u8; 32],
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
+    use rand_core::RngCore;
+    let mut token = [0; 32];
+    rand_core::OsRng
+        .try_fill_bytes(&mut token)
+        .map_err(|_| ClientError::Io)?;
+    if token == [0; 32] {
+        return Err(ClientError::Io);
+    }
+    let mut cancel = SnapshotCancellation {
+        socket,
+        token,
+        armed: true,
+    };
+    let deadline = std::time::Instant::now() + CONTROL_LIFETIME;
+    let mut response = runtime_ipc::call(
+        socket,
+        TypedRuntimeCommand::SnapshotStart {
+            request: request.clone(),
+            preview_digest,
+            token,
+        },
+    )
+    .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    let job = response.snapshot_job.take().ok_or(ClientError::Context)?;
+    if !job.valid_for(&token)
+        || job.preview_digest != preview_digest
+        || job.state != ControlJobState::Pending
+    {
+        return Err(ClientError::Context);
+    }
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(ClientError::Deferred);
+        }
+        let mut response =
+            runtime_ipc::call(socket, TypedRuntimeCommand::SnapshotCollect { token })
+                .map_err(|_| ClientError::Io)?;
+        direct_disclosure_status(&response)?;
+        let mut job = response.snapshot_job.take().ok_or(ClientError::Context)?;
+        if !job.valid_for(&token) || job.preview_digest != preview_digest {
+            return Err(ClientError::Context);
+        }
+        match job.state {
+            ControlJobState::Ready => {
+                let bundle = cec_disclosure::snapshot::Bundle::decode(&job.bundle)
+                    .map_err(|_| ClientError::Invalid)?;
+                let manifest = &bundle.manifest;
+                let m = manifest.digest().map_err(|_| ClientError::Invalid)?;
+                if crate::pndr_snapshot::consent(m, &request) != preview_digest
+                    || manifest.mode != request.mode.mode()
+                    || manifest.cut_height != request.cut_height
+                    || manifest.assets != request.assets
+                    || manifest.creation_start != request.creation_start
+                    || manifest.creation_end != request.creation_end
+                {
+                    return Err(ClientError::Context);
+                }
+                cancel.armed = false;
+                return Ok(zeroize::Zeroizing::new(std::mem::take(&mut job.bundle)));
+            }
+            ControlJobState::Pending => std::thread::sleep(std::time::Duration::from_millis(50)),
+            ControlJobState::Cancelled => return Err(ClientError::RuntimeRefused),
+        }
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+struct PrivateGrantOutputs {
+    grant: PathBuf,
+    key: PathBuf,
+    grant_parent: Metadata,
+    key_parent: Metadata,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl PrivateGrantOutputs {
+    fn preflight(grant: &Path, key: &Path) -> Result<Self> {
+        let grant_parent = new_private_binary_path(grant)?;
+        let key_parent = new_private_binary_path(key)?;
+        // Match the independent audit-key reader's exact private-parent
+        // contract, including refusal of sticky/setgid/setuid permission bits.
+        if grant_parent.mode() & 0o7777 != 0o700 || key_parent.mode() & 0o7777 != 0o700 {
+            return Err(ClientError::PrivatePath);
+        }
+        let grant_directory = grant.parent().ok_or(ClientError::PrivatePath)?;
+        let key_directory = key.parent().ok_or(ClientError::PrivatePath)?;
+        if grant_directory.starts_with(key_directory) || key_directory.starts_with(grant_directory)
+        {
+            return Err(ClientError::PrivatePath);
+        }
+        Ok(Self {
+            grant: grant.to_path_buf(),
+            key: key.to_path_buf(),
+            grant_parent,
+            key_parent,
+        })
+    }
+    fn validate_parents(&self) -> Result<()> {
+        for (path, expected) in [
+            (&self.grant, &self.grant_parent),
+            (&self.key, &self.key_parent),
+        ] {
+            let current = private_directory(path.parent().ok_or(ClientError::PrivatePath)?)?;
+            if current.mode() & 0o7777 != 0o700
+                || current.dev() != expected.dev()
+                || current.ino() != expected.ino()
+            {
+                return Err(ClientError::PrivatePath);
+            }
+        }
+        Ok(())
+    }
+    fn publish(&self, ciphertext: &[u8], key: &[u8]) -> Result<()> {
+        let result = (|| {
+            self.validate_parents()?;
+            let mut grant = OwnedPrivateBinary::write(&self.grant, ciphertext, &self.grant_parent)?;
+            let mut key = OwnedPrivateBinary::write(&self.key, key, &self.key_parent)?;
+            // Retain both descriptors until both destinations are checked and
+            // durable. A failure drops only still-identical owned creations.
+            grant.validate()?;
+            key.validate()?;
+            self.validate_parents()?;
+            grant.keep = true;
+            key.keep = true;
+            Ok(())
+        })();
+        if result.is_err()
+            && (fs::symlink_metadata(&self.grant).is_ok()
+                || fs::symlink_metadata(&self.key).is_ok())
+        {
+            eprintln!(
+                "RUNTIME_CLIENT_EXPORT_FAILED_INSPECT_PRIVATE_PATHS grant={} audit_key={}; no completed export or automatic retry",
+                self.grant.display(),
+                self.key.display()
+            );
+        }
+        result
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub struct PrivateSnapshotOutput;
+#[cfg(feature = "pndr-send-candidate")]
+impl PrivateSnapshotOutput {
+    pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        let bundle =
+            cec_disclosure::snapshot::Bundle::decode(bytes).map_err(|_| ClientError::Invalid)?;
+        let canonical = bundle.encode().map_err(|_| ClientError::Invalid)?;
+        if canonical.as_slice() != bytes {
+            return Err(ClientError::Invalid);
+        }
+        write_private_binary(path, bytes)
+    }
+}
+
+/// Binary counterpart of PrivateOutput. This path never uses rename/replace.
+#[cfg(feature = "pndr-send-candidate")]
+pub struct PrivateBinaryOutput;
+#[cfg(feature = "pndr-send-candidate")]
+impl PrivateBinaryOutput {
+    pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        use cec_disclosure::SelectedOutputDisclosureV1;
+        let record = SelectedOutputDisclosureV1::decode(bytes).map_err(|_| ClientError::Invalid)?;
+        if usize::from(record.output_index) >= cec_nam::note::OUTPUTS {
+            return Err(ClientError::Invalid);
+        }
+        let canonical = record.encode().map_err(|_| ClientError::Invalid)?;
+        if canonical.as_slice() != bytes {
+            return Err(ClientError::Invalid);
+        }
+        write_private_binary(path, bytes)
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn new_private_binary_path(path: &Path) -> Result<Metadata> {
+    let parent = path.parent().ok_or(ClientError::PrivatePath)?;
+    let parent_identity = private_directory(parent)?;
+    let leaf = path.file_name().ok_or(ClientError::PrivatePath)?;
+    if !path.is_absolute() || parent.join(leaf).as_os_str() != path.as_os_str() {
+        return Err(ClientError::PrivatePath);
+    }
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(parent_identity),
+        _ => Err(ClientError::PrivateFile),
+    }
+}
+
+/// A descriptor remains open through validation and any owned-file cleanup.
+#[cfg(feature = "pndr-send-candidate")]
+struct OwnedPrivateBinary {
+    path: PathBuf,
+    parent: Metadata,
+    original: Metadata,
+    file: File,
+    length: u64,
+    keep: bool,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl OwnedPrivateBinary {
+    fn write(path: &Path, bytes: &[u8], parent: &Metadata) -> Result<Self> {
+        let current_parent = private_directory(path.parent().ok_or(ClientError::PrivatePath)?)?;
+        if current_parent.dev() != parent.dev() || current_parent.ino() != parent.ino() {
+            return Err(ClientError::Context);
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| ClientError::PrivateFile)?;
+        let original = file.metadata().map_err(|_| ClientError::Io)?;
+        let mut owned = Self {
+            path: path.to_path_buf(),
+            parent: parent.clone(),
+            original,
+            file,
+            length: bytes.len() as u64,
+            keep: false,
+        };
+        owned
+            .file
+            .set_permissions(Permissions::from_mode(0o600))
+            .map_err(|_| ClientError::Io)?;
+        let current = owned.file.metadata().map_err(|_| ClientError::Io)?;
+        if !current.is_file() || current.uid() != owner() || current.mode() & 0o777 != 0o600 {
+            return Err(ClientError::PrivateFile);
+        }
+        owned
+            .file
+            .write_all(bytes)
+            .and_then(|_| owned.file.sync_all())
+            .map_err(|_| ClientError::Io)?;
+        owned.validate()?;
+        sync_directory(path.parent().ok_or(ClientError::PrivatePath)?)?;
+        Ok(owned)
+    }
+    fn validate(&self) -> Result<()> {
+        let parent = private_directory(self.path.parent().ok_or(ClientError::PrivatePath)?)?;
+        let current = fs::symlink_metadata(&self.path).map_err(|_| ClientError::Io)?;
+        let descriptor = self.file.metadata().map_err(|_| ClientError::Io)?;
+        if parent.dev() != self.parent.dev()
+            || parent.ino() != self.parent.ino()
+            || !current.is_file()
+            || current.uid() != owner()
+            || current.mode() & 0o777 != 0o600
+            || current.dev() != self.original.dev()
+            || current.ino() != self.original.ino()
+            || current.len() != self.length
+            || descriptor.dev() != self.original.dev()
+            || descriptor.ino() != self.original.ino()
+            || descriptor.len() != self.length
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl Drop for OwnedPrivateBinary {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        let Some(parent_path) = self.path.parent() else {
+            return;
+        };
+        // Never unlink an existing/substituted path or a file in a changed
+        // parent. Uncertain private artifacts remain for explicit inspection.
+        if let (Ok(parent), Ok(current)) = (
+            private_directory(parent_path),
+            fs::symlink_metadata(&self.path),
+        ) {
+            if parent.dev() == self.parent.dev()
+                && parent.ino() == self.parent.ino()
+                && current.is_file()
+                && current.uid() == owner()
+                && current.dev() == self.original.dev()
+                && current.ino() == self.original.ino()
+            {
+                let _ = fs::remove_file(&self.path);
+                let _ = sync_directory(parent_path);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn write_private_binary(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = new_private_binary_path(path)?;
+    let mut owned = OwnedPrivateBinary::write(path, bytes, &parent)?;
+    owned.keep = true;
+    Ok(())
+}
+
 fn owner() -> u32 {
     unsafe { libc::geteuid() }
 }
@@ -410,6 +982,32 @@ fn unknown(command_id: Option<&str>) -> RuntimeResponse {
     response
 }
 
+#[cfg(feature = "pndr-local-network-candidate")]
+fn validate_confirmation_observation_response(
+    plan: &str,
+    response: &RuntimeResponse,
+) -> Result<()> {
+    match response.status {
+        ResponseStatus::Unknown | ResponseStatus::Refused | ResponseStatus::Deferred => {
+            return Ok(());
+        }
+        ResponseStatus::Accepted | ResponseStatus::Stopped => return Err(ClientError::Context),
+        ResponseStatus::Observed => (),
+    }
+    let value = response.staking.as_ref().ok_or(ClientError::Context)?;
+    if !crate::dpos_owner::confirmation_observation(value, plan, false) {
+        return Err(ClientError::Context);
+    }
+    let mut expected = RuntimeResponse::new(ResponseStatus::Observed);
+    expected.staking = Some(value.clone());
+    if serde_json::to_vec(response).map_err(|_| ClientError::Context)?
+        != serde_json::to_vec(&expected).map_err(|_| ClientError::Context)?
+    {
+        return Err(ClientError::Context);
+    }
+    Ok(())
+}
+
 impl RuntimeClient {
     /// The daemon is admitted separately. This opens only client-private data.
     pub fn open(socket: &Path, state: &Path) -> Result<Self> {
@@ -530,6 +1128,23 @@ impl RuntimeClient {
     }
 
     pub fn retain(&self, command: TypedRuntimeCommand) -> Result<RetainedCommand> {
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(
+            &command,
+            TypedRuntimeCommand::DisclosurePreview { .. }
+                | TypedRuntimeCommand::DisclosureExport { .. }
+                | TypedRuntimeCommand::ControlPreview { .. }
+                | TypedRuntimeCommand::ControlStart { .. }
+                | TypedRuntimeCommand::ControlCollect { .. }
+                | TypedRuntimeCommand::ControlCancel { .. }
+                | TypedRuntimeCommand::SnapshotPreview { .. }
+                | TypedRuntimeCommand::SnapshotStart { .. }
+                | TypedRuntimeCommand::SnapshotCollect { .. }
+                | TypedRuntimeCommand::SnapshotCancel { .. }
+        ) {
+            // Opening-bearing reads must never enter retained financial replies.
+            return Err(ClientError::Invalid);
+        }
         private_directory(&self.state)?;
         let request = RuntimeRequest {
             schema: runtime_ipc::SCHEMA.into(),
@@ -614,6 +1229,22 @@ impl RuntimeClient {
         let raw = read_private_file(&self.request_path(local_request_id)?, RECORD_BYTES)?;
         let record: RequestRecord =
             serde_json::from_slice(&raw).map_err(|_| ClientError::Invalid)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(
+            &record.request.command,
+            TypedRuntimeCommand::DisclosurePreview { .. }
+                | TypedRuntimeCommand::DisclosureExport { .. }
+                | TypedRuntimeCommand::ControlPreview { .. }
+                | TypedRuntimeCommand::ControlStart { .. }
+                | TypedRuntimeCommand::ControlCollect { .. }
+                | TypedRuntimeCommand::ControlCancel { .. }
+                | TypedRuntimeCommand::SnapshotPreview { .. }
+                | TypedRuntimeCommand::SnapshotStart { .. }
+                | TypedRuntimeCommand::SnapshotCollect { .. }
+                | TypedRuntimeCommand::SnapshotCancel { .. }
+        ) {
+            return Err(ClientError::Invalid);
+        }
         let bytes = encode(&record.request)?;
         if record.schema != REQUEST_SCHEMA
             || record.local_request_id != local_request_id
@@ -693,8 +1324,19 @@ impl RuntimeClient {
             2,
         )?;
         let original = new_file(&receipt_path, &original_bytes)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let confirmation_lookup = match &current.record.request.command {
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan },
+            } => Some(plan.clone()),
+            _ => None,
+        };
         let response = runtime_ipc::call(&self.socket, current.record.request.command)
             .unwrap_or_else(|_| unknown(retained.command_id()));
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(plan) = confirmation_lookup {
+            validate_confirmation_observation_response(&plan, &response)?;
+        }
         if !matches!(response.status, ResponseStatus::Unknown) {
             receipt.phase = ReceiptPhase::ReplyObserved;
         }
@@ -712,6 +1354,21 @@ impl RuntimeClient {
         }
         #[cfg(feature = "pndr-local-network-candidate")]
         if let TypedRuntimeCommand::Staking { operation } = &current.record.request.command {
+            if let crate::dpos_owner::Command::LookupConfirmation { plan } = operation {
+                // Repeat this exact informational read after a lost response.
+                // Never substitute Status or execute private Confirm effects.
+                let response = runtime_ipc::call(
+                    &self.socket,
+                    TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::LookupConfirmation {
+                            plan: plan.clone(),
+                        },
+                    },
+                )
+                .map_err(|_| ClientError::UnknownQueryOriginal)?;
+                validate_confirmation_observation_response(plan, &response)?;
+                return Ok(response);
+            }
             // The encrypted owner's retained plans/candidates answer uncertainty.
             // Query never repeats preparation, proof dispatch or submission.
             return runtime_ipc::call(
@@ -842,16 +1499,38 @@ impl RuntimeClient {
         Ok(original.clone())
     }
 
-    /// Explicitly finish the original Confirm after authenticated history
-    /// advancement. The backend rechecks this exact plan and idempotent private
-    /// effects; no preparation, proof or submission is repeated. Generic queries
-    /// remain read-only and the original attempted receipt is never replaced.
+    /// Observe completion before explicitly continuing the original Confirm.
+    /// Only a validated incomplete observation permits the original private
+    /// effects, after rechecking the caller's unchanged parent and live owner.
+    /// No preparation, proof or submission is repeated; the receipt is immutable.
     #[cfg(feature = "pndr-local-network-candidate")]
     pub fn continue_original_staking_confirmation(
         &self,
         retained: &RetainedCommand,
+        continuation_allowed: impl Fn() -> bool,
     ) -> Result<RuntimeResponse> {
         let plan = self.validate_original_staking_confirmation(retained)?;
+        if !continuation_allowed() {
+            return Err(ClientError::UnknownQueryOriginal);
+        }
+        let observation = runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan: plan.clone() },
+            },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        validate_confirmation_observation_response(&plan, &observation)?;
+        if observation.status != ResponseStatus::Observed
+            || observation.staking.as_ref().unwrap()["completed"] == true
+        {
+            return Ok(observation);
+        }
+        // Lookup may consume the remaining original parent. It grants no new
+        // allowance to dispatch private effects, even when its data is cached.
+        if !continuation_allowed() {
+            return Err(ClientError::UnknownQueryOriginal);
+        }
         let response = runtime_ipc::call(
             &self.socket,
             TypedRuntimeCommand::Staking {
@@ -1114,6 +1793,18 @@ impl RuntimeClient {
     pub fn status(&self) -> Result<RuntimeResponse> {
         runtime_ipc::call(&self.socket, TypedRuntimeCommand::Status)
             .map_err(|_| ClientError::UnknownQueryOriginal)
+    }
+    /// Informational polling has no financial intent to retain. A lost reply
+    /// leaves only this same read unresolved; callers must not infer completion.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn staking_status(&self) -> Result<RuntimeResponse> {
+        runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Status,
+            },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)
     }
     /// A real backend status DTO, never a default "synced" interpretation of
     /// missing fields or an unsigned target. Still data, not wallet authority.
@@ -1430,6 +2121,22 @@ impl RuntimeClient {
         }
     }
 
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn disclosure_preview(
+        &self,
+        selector: crate::pndr_disclosure::DisclosureSelector,
+    ) -> Result<crate::pndr_disclosure::DisclosurePreview> {
+        disclosure_preview(&self.socket, selector)
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn disclosure_export(
+        &self,
+        selector: crate::pndr_disclosure::DisclosureSelector,
+        preview_digest: [u8; 32],
+        destination: &Path,
+    ) -> Result<()> {
+        disclosure_export(&self.socket, selector, preview_digest, destination)
+    }
     pub fn pause(&self) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::Pause)
     }
@@ -1499,6 +2206,228 @@ mod tests {
         TypedRuntimeCommand::CommandStatus {
             command_id: "01".repeat(16),
         }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    fn control_reply_loss(lost_collect: bool, wrong_preview: bool) {
+        use crate::pndr_control::{
+            ControlJobResponse, ControlJobState, ControlMode, ControlRequest,
+        };
+        use crate::pndr_disclosure::DisclosureSelector;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        fn receive(listener: &UnixListener) -> (UnixStream, TypedRuntimeCommand) {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut bytes = vec![0; u32::from_be_bytes(length) as usize];
+            assert!(bytes.len() <= runtime_ipc::MAX_FRAME);
+            stream.read_exact(&mut bytes).unwrap();
+            (stream, runtime_ipc::decode_request(&bytes).unwrap().command)
+        }
+        fn reply(mut stream: UnixStream, response: RuntimeResponse) {
+            let bytes = serde_json::to_vec(&response).unwrap();
+            stream
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&bytes).unwrap();
+        }
+        let fixture = Fixture::new();
+        let socket = fixture.socket();
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, Permissions::from_mode(0o600)).unwrap();
+        let request = ControlRequest {
+            selector: DisclosureSelector::Incoming {
+                transaction_id: [1; 32],
+                output_index: 0,
+                include_change: false,
+            },
+            mode: ControlMode::Nullifier,
+            challenge: [2; 32],
+        };
+        let expected = request.clone();
+        let preview_digest = [3; 32];
+        let actor = std::thread::spawn(move || {
+            let (stream, command) = receive(&listener);
+            let TypedRuntimeCommand::ControlStart {
+                request,
+                preview_digest: preview,
+                token,
+            } = command
+            else {
+                panic!("expected one original Start");
+            };
+            assert!(request == expected);
+            assert_eq!(preview, preview_digest);
+            assert_ne!(token, [0; 32]);
+            if lost_collect {
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.control_job = Some(ControlJobResponse {
+                    token,
+                    preview_digest,
+                    state: ControlJobState::Pending,
+                    attachment: Vec::new(),
+                });
+                reply(stream, response);
+                let (stream, command) = receive(&listener);
+                assert!(
+                    matches!(command, TypedRuntimeCommand::ControlCollect { token: selected } if selected == token)
+                );
+                drop(stream); // The exact Collect reply is lost.
+            } else {
+                drop(stream); // The original Start reply is lost.
+            }
+            let (stream, command) = receive(&listener);
+            assert!(
+                matches!(command, TypedRuntimeCommand::ControlCollect { token: selected } if selected == token)
+            );
+            if wrong_preview {
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.control_job = Some(ControlJobResponse {
+                    token,
+                    preview_digest: [4; 32],
+                    state: ControlJobState::Pending,
+                    attachment: Vec::new(),
+                });
+                reply(stream, response);
+            } else {
+                // No synthetic proof success: an explicit refusal stops this
+                // original approval without ever issuing a second Start.
+                reply(
+                    stream,
+                    RuntimeResponse::refused(ResponseCode::ActorUnavailable),
+                );
+            }
+            let (stream, command) = receive(&listener);
+            assert!(
+                matches!(command, TypedRuntimeCommand::ControlCancel { token: selected } if selected == token)
+            );
+            reply(
+                stream,
+                RuntimeResponse::refused(ResponseCode::ActorUnavailable),
+            );
+        });
+        let destination = fixture.directory.join("control.cecvsp");
+        let result = control_generate(&socket, request, preview_digest, &destination);
+        assert!(if wrong_preview {
+            matches!(result, Err(ClientError::Context))
+        } else {
+            matches!(result, Err(ClientError::RuntimeRefused))
+        });
+        actor.join().unwrap();
+        assert!(!destination.exists());
+        assert_eq!(
+            fs::read_dir(fixture.directory.join("state"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn control_lost_start_reply_collects_only_the_original_token() {
+        control_reply_loss(false, false);
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn control_lost_collect_reply_collects_only_the_original_token() {
+        control_reply_loss(true, false);
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn control_reconciled_reply_requires_the_original_preview() {
+        control_reply_loss(false, true);
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn selected_disclosure_binary_is_exact_private_exclusive_and_canonical() {
+        use cec_disclosure::SelectedOutputDisclosureV1;
+        use cec_nam::{
+            note::{FieldBytes, Opening},
+            operation::Context,
+        };
+        let fixture = Fixture::new();
+        let mut field = [0u8; 32];
+        field[0] = 1;
+        let record = SelectedOutputDisclosureV1 {
+            context: Context {
+                bootstrap: [1; 32],
+                genesis: [2; 32],
+                proof: [3; 32],
+                policy: [4; 32],
+            },
+            transaction: [5; 32],
+            output_index: 0,
+            opening: Opening {
+                asset: [0; 32],
+                amount: 7,
+                owner: FieldBytes::new(field).unwrap(),
+                rho: FieldBytes::new(field).unwrap(),
+            },
+        };
+        let bytes = record.encode().unwrap();
+        let destination = fixture.directory.join("selected.cecvsp");
+        PrivateBinaryOutput::write(&destination, &bytes).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), bytes.as_slice());
+        let metadata = fs::symlink_metadata(&destination).unwrap();
+        assert_eq!(metadata.uid(), owner());
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.len(), 274);
+        assert!(PrivateBinaryOutput::write(&destination, &bytes).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), bytes.as_slice());
+        let symlink = fixture.directory.join("symlink.cecvsp");
+        std::os::unix::fs::symlink(&destination, &symlink).unwrap();
+        assert!(PrivateBinaryOutput::write(&symlink, &bytes).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), bytes.as_slice());
+        for invalid in [
+            bytes[..273].to_vec(),
+            [bytes.to_vec(), vec![0]].concat(),
+            vec![0; 274],
+        ] {
+            let refused = fixture.directory.join("invalid.cecvsp");
+            assert!(PrivateBinaryOutput::write(&refused, &invalid).is_err());
+            assert!(!refused.exists());
+        }
+        let public_parent = fixture.directory.join("public");
+        fs::create_dir(&public_parent).unwrap();
+        fs::set_permissions(&public_parent, Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            PrivateBinaryOutput::write(&public_parent.join("selected.cecvsp"), &bytes).is_err()
+        );
+        let selector = crate::pndr_disclosure::DisclosureSelector::Incoming {
+            transaction_id: [5; 32],
+            output_index: 0,
+            include_change: false,
+        };
+        let client = fixture.client();
+        assert!(
+            client
+                .retain(TypedRuntimeCommand::DisclosurePreview {
+                    selector: selector.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            client
+                .retain(TypedRuntimeCommand::DisclosureExport {
+                    selector,
+                    preview_digest: [6; 32]
+                })
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_dir(fixture.directory.join("state"))
+                .unwrap()
+                .count(),
+            1
+        ); // context only
     }
 
     #[cfg(feature = "pndr-send-candidate")]
@@ -2872,6 +3801,100 @@ mod tests {
 
     #[cfg(feature = "pndr-local-network-candidate")]
     #[test]
+    fn confirmation_lookup_query_repeats_exact_read_and_preserves_original_receipt() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let plan = "a1".repeat(32);
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan: plan.clone() },
+            })
+            .unwrap();
+        assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+        let before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor = std::thread::spawn(move || {
+            let lookup = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(&lookup.command, TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan: requested }
+            } if requested == &plan));
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.staking = Some(
+                serde_json::json!({"schema":"cec-dpos-confirmation-observation-v1",
+                "freshness":"cached", "completed":true, "plan":plan, "transaction":"b2".repeat(32),
+                "height":717, "action":18, "outputs":1, "payout_atoms":0,
+                "payout_nullifier":null, "reserve_result":null}),
+            );
+            lookup.reply.send(response).unwrap();
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        let response = client.query_original(&retained).unwrap();
+        assert!(response.status == ResponseStatus::Observed);
+        assert_eq!(response.staking.unwrap()["completed"], true);
+        actor.join().unwrap();
+        assert_eq!(
+            fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+            before
+        );
+        assert!(matches!(
+            client.continue_original_staking_confirmation(&retained, || true),
+            Err(ClientError::Invalid)
+        ));
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn confirmation_lookup_delivery_refuses_unvalidated_success() {
+        for status in [
+            ResponseStatus::Observed,
+            ResponseStatus::Accepted,
+            ResponseStatus::Stopped,
+        ] {
+            let fixture = Fixture::new();
+            let client = fixture.client();
+            let plan = "a1".repeat(32);
+            let retained = client
+                .retain(TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::LookupConfirmation { plan },
+                })
+                .unwrap();
+            let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+            let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+            let actor = std::thread::spawn(move || {
+                let lookup = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                let mut response = RuntimeResponse::new(status);
+                response.staking = Some(
+                    serde_json::json!({"schema":"cec-dpos-confirmation-observation-v1",
+                    "freshness":"current", "completed":false, "plan":"c3".repeat(32)}),
+                );
+                lookup.reply.send(response).unwrap();
+                assert!(
+                    inbox
+                        .normal
+                        .recv_timeout(Duration::from_millis(100))
+                        .is_err()
+                );
+            });
+            assert!(matches!(
+                client.deliver_once(&retained),
+                Err(ClientError::Context)
+            ));
+            actor.join().unwrap();
+            let receipt: ReceiptRecord =
+                serde_json::from_slice(&fs::read(client.receipt_file(&retained).unwrap()).unwrap())
+                    .unwrap();
+            assert!(receipt.response.status == ResponseStatus::Unknown);
+        }
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
     fn staking_confirmation_continuation_binds_original_attempt_and_preserves_receipt() {
         let fixture = Fixture::new();
         let client = fixture.client();
@@ -2905,13 +3928,13 @@ mod tests {
         let mut changed = client.load(retained.local_request_id()).unwrap();
         changed.record.request_sha256_hex = "ff".repeat(32);
         assert!(matches!(
-            client.continue_original_staking_confirmation(&changed),
+            client.continue_original_staking_confirmation(&changed, || true),
             Err(ClientError::Context)
         ));
         receipt.request_sha256_hex = "ff".repeat(32);
         fs::write(&receipt_path, encode(&receipt).unwrap()).unwrap();
         assert!(matches!(
-            client.continue_original_staking_confirmation(&retained),
+            client.continue_original_staking_confirmation(&retained, || true),
             Err(ClientError::Context)
         ));
         fs::write(&receipt_path, &receipt_before).unwrap();
@@ -2921,13 +3944,23 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(
-            client.continue_original_staking_confirmation(&wrong),
+            client.continue_original_staking_confirmation(&wrong, || true),
             Err(ClientError::Invalid)
         ));
         let (channels, inbox) = runtime_ipc::bounded_actor_channels();
         let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
         let expected = plan.clone();
         let actor = std::thread::spawn(move || {
+            let lookup = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(&lookup.command, TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::LookupConfirmation { plan }
+            } if plan == &expected));
+            let mut incomplete = RuntimeResponse::new(ResponseStatus::Observed);
+            incomplete.staking = Some(serde_json::json!({
+                "schema":"cec-dpos-confirmation-observation-v1", "freshness":"cached",
+                "plan":expected, "completed":false
+            }));
+            lookup.reply.send(incomplete).unwrap();
             let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(matches!(&message.command,TypedRuntimeCommand::Staking {
                 operation:crate::dpos_owner::Command::Confirm {plan}
@@ -2945,7 +3978,7 @@ mod tests {
             );
         });
         let response = client
-            .continue_original_staking_confirmation(&retained)
+            .continue_original_staking_confirmation(&retained, || true)
             .unwrap();
         assert!(response.status == ResponseStatus::Observed);
         actor.join().unwrap();
@@ -2958,6 +3991,100 @@ mod tests {
             request_before
         );
         assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_confirmation_continuation_observes_completion_and_guards_fallback_parent() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        for case in [
+            "completed",
+            "unknown",
+            "refused",
+            "malformed",
+            "expires-during-lookup",
+            "already-expired",
+        ] {
+            let fixture = Fixture::new();
+            let client = fixture.client();
+            let plan = "a1".repeat(32);
+            let retained = client
+                .retain(TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::Confirm { plan: plan.clone() },
+                })
+                .unwrap();
+            assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+            let before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+            let allowed = Arc::new(AtomicBool::new(case != "already-expired"));
+            let owner_allowed = allowed.clone();
+            let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+            let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+            let actor = std::thread::spawn(move || {
+                if case == "already-expired" {
+                    assert!(
+                        inbox
+                            .normal
+                            .recv_timeout(Duration::from_millis(100))
+                            .is_err()
+                    );
+                    return;
+                }
+                let lookup = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(&lookup.command, TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::LookupConfirmation { plan: requested }
+                } if requested == &plan));
+                let response = match case {
+                    "unknown" => RuntimeResponse::new(ResponseStatus::Unknown),
+                    "refused" => RuntimeResponse::refused(ResponseCode::HistoryNotReady),
+                    _ => {
+                        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                        response.staking = Some(serde_json::json!({
+                            "schema":"cec-dpos-confirmation-observation-v1", "freshness":"cached",
+                            "plan":plan, "completed":false
+                        }));
+                        let value = response.staking.as_mut().unwrap();
+                        if case == "completed" {
+                            value["completed"] = serde_json::json!(true);
+                            value.as_object_mut().unwrap().extend(serde_json::json!({
+                                "transaction":"b2".repeat(32), "height":717, "action":18,
+                                "outputs":1, "payout_atoms":0, "payout_nullifier":null, "reserve_result":null
+                            }).as_object().unwrap().clone());
+                        } else if case == "malformed" {
+                            value["authority"] = serde_json::json!(true);
+                        } else {
+                            owner_allowed.store(false, Ordering::SeqCst);
+                        }
+                        response
+                    }
+                };
+                lookup.reply.send(response).unwrap();
+                assert!(
+                    inbox
+                        .normal
+                        .recv_timeout(Duration::from_millis(100))
+                        .is_err(),
+                    "{case} dispatched Confirm"
+                );
+            });
+            let result = client.continue_original_staking_confirmation(&retained, || {
+                allowed.load(Ordering::SeqCst)
+            });
+            match case {
+                "completed" => assert_eq!(result.unwrap().staking.unwrap()["completed"], true),
+                "unknown" => assert!(result.unwrap().status == ResponseStatus::Unknown),
+                "refused" => assert!(result.unwrap().status == ResponseStatus::Refused),
+                "malformed" => assert!(matches!(result, Err(ClientError::Context))),
+                _ => assert!(matches!(result, Err(ClientError::UnknownQueryOriginal))),
+            }
+            actor.join().unwrap();
+            assert_eq!(
+                fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+                before
+            );
+        }
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -2985,7 +4112,7 @@ mod tests {
             message.reply.send(response).unwrap();
         });
         assert!(matches!(
-            client.continue_original_staking_confirmation(&retained),
+            client.continue_original_staking_confirmation(&retained, || true),
             Err(ClientError::Context)
         ));
         actor.join().unwrap();
@@ -3259,6 +4386,80 @@ mod tests {
         assert!(read_private_file(&alias, runtime_ipc::MAX_FRAME).is_err());
     }
 
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn encrypted_snapshot_paths_are_preflighted_before_owner_work() {
+        let fixture = Fixture::new();
+        let grants = fixture.directory.join("grants");
+        let keys = fixture.directory.join("keys");
+        let nested = grants.join("nested");
+        for directory in [&grants, &keys, &nested] {
+            fs::create_dir(directory).unwrap();
+            fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
+        }
+        let grant = grants.join("new.grant");
+        let key = keys.join("new.key");
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_ok());
+        for directory in [&grants, &keys] {
+            fs::set_permissions(directory, Permissions::from_mode(0o1700)).unwrap();
+            assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+            fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(PrivateGrantOutputs::preflight(&grant, &grants.join("same-parent.key")).is_err());
+        assert!(PrivateGrantOutputs::preflight(&grant, &nested.join("nested.key")).is_err());
+        assert!(PrivateGrantOutputs::preflight(&key, &key).is_err());
+        assert!(PrivateGrantOutputs::preflight(Path::new("relative.grant"), &key).is_err());
+        fs::write(&key, b"retained").unwrap();
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+        fs::remove_file(&key).unwrap();
+        let alias = fixture.directory.join("grant-alias");
+        std::os::unix::fs::symlink(&grants, &alias).unwrap();
+        assert!(PrivateGrantOutputs::preflight(&alias.join("aliased.grant"), &key).is_err());
+        std::os::unix::fs::symlink(&key, &grant).unwrap();
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+        fs::remove_file(&grant).unwrap();
+        let c_path = std::ffi::CString::new(grant.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let start = Instant::now();
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        fs::remove_file(&grant).unwrap();
+        fs::set_permissions(&keys, Permissions::from_mode(0o755)).unwrap();
+        assert!(PrivateGrantOutputs::preflight(&grant, &key).is_err());
+        assert!(!grant.exists() && !key.exists());
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn encrypted_snapshot_publication_cleans_only_owned_files() {
+        let fixture = Fixture::new();
+        let grants = fixture.directory.join("grants");
+        let keys = fixture.directory.join("keys");
+        for directory in [&grants, &keys] {
+            fs::create_dir(directory).unwrap();
+            fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
+        }
+        let grant = grants.join("new.grant");
+        let key = keys.join("new.key");
+        let outputs = PrivateGrantOutputs::preflight(&grant, &key).unwrap();
+        fs::set_permissions(&keys, Permissions::from_mode(0o1700)).unwrap();
+        assert!(outputs.publish(b"ciphertext", b"private-key").is_err());
+        assert!(!grant.exists() && !key.exists());
+        fs::set_permissions(&keys, Permissions::from_mode(0o700)).unwrap();
+        // This occupant appeared after the two-path preflight.
+        fs::write(&key, b"unrelated").unwrap();
+        assert!(outputs.publish(b"ciphertext", b"private-key").is_err());
+        assert!(!grant.exists());
+        assert_eq!(fs::read(&key).unwrap(), b"unrelated");
+        let parent = new_private_binary_path(&grant).unwrap();
+        let owned = OwnedPrivateBinary::write(&grant, b"owned", &parent).unwrap();
+        fs::remove_file(&grant).unwrap();
+        fs::write(&grant, b"substituted").unwrap();
+        assert!(owned.validate().is_err());
+        drop(owned);
+        assert_eq!(fs::read(&grant).unwrap(), b"substituted");
+    }
+
     #[test]
     fn failed_operator_publication_retains_original_unknown_receipt() {
         let fixture = Fixture::new();
@@ -3303,6 +4504,91 @@ mod tests {
         });
         assert!(matches!(client.status_details(), Err(ClientError::Invalid)));
         assert!(peer.join().is_ok());
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_status_polls_only_the_same_read_without_retaining_actions() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Submit {
+                    plan: "a1".repeat(32),
+                },
+            })
+            .unwrap();
+        let files = || {
+            fs::read_dir(&client.state)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), fs::read(entry.path()).unwrap())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let original_id = retained.local_request_id().to_owned();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let server = UnixServer::bind(&client.socket, channels).unwrap();
+        let peer = std::thread::spawn(move || {
+            // The original admission loses its reply. All later messages are
+            // reads; busy and another lost poll never repeat that admission.
+            for phase in 0..4 {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                if phase == 0 {
+                    assert!(matches!(message.command, TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::Submit { ref plan },
+                    } if plan == &"a1".repeat(32)));
+                } else {
+                    assert!(matches!(
+                        message.command,
+                        TypedRuntimeCommand::Staking {
+                            operation: crate::dpos_owner::Command::Status,
+                        }
+                    ));
+                }
+                if phase == 0 || phase == 2 {
+                    drop(message.reply);
+                } else {
+                    let mut response = RuntimeResponse::new(if phase == 1 {
+                        ResponseStatus::Deferred
+                    } else {
+                        ResponseStatus::Observed
+                    });
+                    if phase == 1 {
+                        response.error_code = Some(ResponseCode::TransportBusy);
+                    } else {
+                        response = submission_status();
+                    }
+                    assert!(message.reply.try_send(response).is_ok());
+                }
+            }
+            assert!(inbox.normal.try_recv().is_err());
+        });
+        let original = client.deliver_once(&retained).unwrap();
+        assert!(original.status == ResponseStatus::Unknown);
+        let before = files();
+        let busy = client.query_original(&retained).unwrap();
+        assert!(busy.status == ResponseStatus::Deferred && busy.staking.is_none());
+        let unknown = client.staking_status().unwrap();
+        assert!(unknown.status == ResponseStatus::Unknown && unknown.staking.is_none());
+        let observed = client.staking_status().unwrap();
+        assert!(observed.status == ResponseStatus::Observed);
+        assert_eq!(
+            observed.staking.unwrap()["plans"][0]["plan"],
+            "a1".repeat(32)
+        );
+        peer.join().unwrap();
+        drop(server);
+        assert!(matches!(
+            client.staking_status(),
+            Err(ClientError::UnknownQueryOriginal)
+        ));
+        assert_eq!(files(), before);
+        assert_eq!(
+            client.load(&original_id).unwrap().request_sha256_hex(),
+            retained.request_sha256_hex()
+        );
     }
 
     #[test]

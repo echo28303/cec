@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+wallet-accounts-candidate = ["pndr-send-candidate", "dep:cec-wallet-keys", "dep:cec-wallet-catalog"]
 pndr-local-network-candidate = ["pndr-send-candidate", "cec-abci/pndr-local-network-candidate"]
 pndr-send-candidate = ["pndr-note-import-candidate", "pndr-recovery-candidate"]
 pndr-note-import-candidate = ["pndr-ledger-candidate"]
@@ -28,6 +29,7 @@ cec-core = { path = "../cec-core", version = "=0.1.0" }
 cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }
 cec-ledger = { path = "../cec-ledger", version = "=0.1.0" }
 cec-abci = { path = "../cec-abci", version = "=0.1.0" }
+cec-disclosure = { path = "../cec-disclosure", version = "=0.1.0" }
 cec-api = { path = "../cec-api", version = "=0.1.0" }
 rayon = "=1.12.0"
 age = { version = "=0.12.1", default-features = false }
@@ -44,3 +46,7 @@ ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fas
 [dev-dependencies]
 cec-store = { path = "../cec-store", version = "=0.1.0" }
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["ed25519", "peerid", "rand"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cec-wallet-keys = { path = "../cec-wallet-keys", version = "=0.1.0", optional = true }
+cec-wallet-catalog = { path = "../cec-wallet-catalog", version = "=0.1.0", optional = true }

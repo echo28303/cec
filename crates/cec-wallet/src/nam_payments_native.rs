@@ -165,6 +165,28 @@ mod fees;
 mod recovery;
 #[path = "swaps_s04_native.rs"]
 mod swaps_s04;
+#[path = "view_s03_native.rs"]
+mod view_s03;
+#[path = "view_s07_native.rs"]
+mod view_s07;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s03_native.rs"]
+mod wallet_w03_s03;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s04.rs"]
+mod wallet_w03_s04;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s05_native.rs"]
+mod wallet_w03_s05;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s07_native.rs"]
+mod wallet_w03_s07;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s07_adapter.rs"]
+mod wallet_w03_s07_adapter;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_staged.rs"]
+mod wallet_w03_staged;
 const FEE_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
 const FEE_PREFLIGHT_ROOT: &str = cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT;
 const RECOVERY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
@@ -185,6 +207,16 @@ fn selected_root() -> Check<PathBuf> {
             cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
@@ -494,8 +526,17 @@ impl Run {
         self.fee_journey() || self.s06_journey() || self.s04_journey()
     }
     fn public_contacts_selected(&self) -> bool {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if self.w03_s07_journey() {
+            return self.root.join("original-owner-offline.json").exists()
+                || self.root.join("public-contacts/p/receive-bundle").exists();
+        }
         self.restored_bob_selected()
             || self.s06_journey() && self.root.join("operator-offline.json").exists()
+            || cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS
+                .iter()
+                .any(|root| self.root == Path::new(root))
+                && self.root.join("q-financial-offline.json").exists()
     }
     fn restored_bob_selected(&self) -> bool {
         self.recovery_journey()
@@ -580,6 +621,25 @@ impl Run {
             ),
             "CURRENT_GENESIS",
         )?;
+        if cec_core::pndr_dpos_s06_binding::VIEW_ROOTS
+            .iter()
+            .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+            .any(|selected| root == Path::new(selected))
+        {
+            need(
+                genesis
+                    .ledger()
+                    .staking()
+                    .ok_or("VIEW_STAKING_REQUIRED")?
+                    .config()
+                    .epoch_blocks()
+                    == 5,
+                "VIEW_ACTUAL_FIVE_BLOCK_EPOCH",
+            )?;
+        }
         need(
             genesis.ledger().descriptor().members().len() == 4
                 && genesis.ledger().descriptor().roster().quorum() == 3,
@@ -602,11 +662,22 @@ impl Run {
         )
     }
     fn owner(&self, n: usize) -> PathBuf {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if self.w03_s07_restored_selected(n) {
+            return self.root.join("restored").join(NAMES[n]);
+        }
         if self.restored_bob_selected() && n == 1 {
             self.root.join("restored/bob")
         } else {
             self.root.join("w").join(NAMES[n])
         }
+    }
+    fn restored_layout(&self, n: usize) -> bool {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if self.w03_s07_restored_selected(n) {
+            return true;
+        }
+        self.restored_bob_selected() && n == 1
     }
     fn endpoint(&self, n: usize) -> PathBuf {
         self.root.join(NAMES[n])
@@ -636,7 +707,14 @@ impl Run {
             transport: TransportMode::Off,
         }
     }
-    fn create(&self) -> Check {
+    fn w03_journey(&self) -> bool {
+        cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
+            .iter()
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+            .any(|root| self.root == Path::new(root))
+    }
+    fn create_owner(&self, n: usize) -> Check {
         let helper = self.input_helper();
         let history = self.root.join("history");
         let archive = self.role("archive")?;
@@ -651,50 +729,61 @@ impl Run {
                 sha256: hash(&archive.sha256_hex)?,
             },
         };
-        for n in 0..3 {
-            let request = self.request(n);
-            if self
-                .root
-                .join("pre-enrollment-worker-selection.json")
-                .exists()
-                && !self.recovery_journey()
-                && request.directory.join("setup-command").exists()
-                && !request.directory.join("setup-archive-selection").exists()
-            {
-                let original: PinnedFile = ck(
-                    serde_json::from_value(self.input["roles"]["archive"].clone()),
-                    "ORIGINAL_SETUP_ARCHIVE_PIN",
-                )?;
-                let previous = SetupEnvironment {
-                    genesis: self.genesis.clone(),
-                    history_helper: &helper,
-                    engine_genesis: &self.engine,
-                    history_blocks: &history,
-                    original_height: 1,
-                    archive_worker: ArchiveWorkerPin {
-                        path: original.path,
-                        sha256: hash(&original.sha256_hex)?,
-                    },
-                };
-                // A fresh q/r command already written with the corrected pin
-                // continues directly; only the retained original p command
-                // may enter the strict one-time pre-enrollment transition.
-                if setup::query_status(&request, &previous).is_ok() {
-                    ck(
-                        setup::select_pre_enrollment_archive_worker(
-                            &request,
-                            &previous,
-                            &env.archive_worker,
-                        ),
-                        "SELECT_PRE_ENROLLMENT_ARCHIVE_WORKER",
-                    )?;
-                }
-            }
-            let result = ck(setup::create_wallet(&request, &env), "CREATE_WALLET")?;
-            need(
-                result.state == SetupState::AwaitingServiceProtection,
-                "CREATE_REQUIRES_PROTECTION",
+        let request = self.request(n);
+        if self
+            .root
+            .join("pre-enrollment-worker-selection.json")
+            .exists()
+            && !self.recovery_journey()
+            && request.directory.join("setup-command").exists()
+            && !request.directory.join("setup-archive-selection").exists()
+        {
+            let original: PinnedFile = ck(
+                serde_json::from_value(self.input["roles"]["archive"].clone()),
+                "ORIGINAL_SETUP_ARCHIVE_PIN",
             )?;
+            let previous = SetupEnvironment {
+                genesis: self.genesis.clone(),
+                history_helper: &helper,
+                engine_genesis: &self.engine,
+                history_blocks: &history,
+                original_height: 1,
+                archive_worker: ArchiveWorkerPin {
+                    path: original.path,
+                    sha256: hash(&original.sha256_hex)?,
+                },
+            };
+            // A fresh q/r command already written with the corrected pin
+            // continues directly; only the retained original p command
+            // may enter the strict one-time pre-enrollment transition.
+            if setup::query_status(&request, &previous).is_ok() {
+                ck(
+                    setup::select_pre_enrollment_archive_worker(
+                        &request,
+                        &previous,
+                        &env.archive_worker,
+                    ),
+                    "SELECT_PRE_ENROLLMENT_ARCHIVE_WORKER",
+                )?;
+            }
+        }
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        let result = if self.w03_journey() && n < 2 {
+            self.w03_create(n, &request, &env)?
+        } else {
+            ck(setup::create_wallet(&request, &env), "CREATE_WALLET")?
+        };
+        #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+        let result = ck(setup::create_wallet(&request, &env), "CREATE_WALLET")?;
+        need(
+            result.state == SetupState::AwaitingServiceProtection,
+            "CREATE_REQUIRES_PROTECTION",
+        )?;
+        Ok(())
+    }
+    fn create(&self) -> Check {
+        for n in 0..3 {
+            self.create_owner(n)?;
         }
         save(
             &self.root.join("create-result.json"),
@@ -719,6 +808,10 @@ impl Run {
         Ok((hex::encode(&raw[11..43]), raw))
     }
     fn settings_value(&self, n: usize, change: bool, setup_mode: bool) -> Check<Value> {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if self.w03_s07_journey() {
+            return self.w03_s07_settings_value(n, change, setup_mode);
+        }
         let owner = self.owner(n);
         let endpoint = self.endpoint(n);
         let mut recipients = serde_json::Map::new();
@@ -763,7 +856,14 @@ impl Run {
         }
         Ok(settings)
     }
-    fn protect(&self) -> Check {
+    fn recovery_kit_deferred(&self) -> bool {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if self.w03_s07_journey() {
+            return false;
+        }
+        self.recovery_journey() && !self.root.join("recovery-save-kit-authorized.json").exists()
+    }
+    fn protect_owner(&self, n: usize) -> Check {
         need(
             self.recovery_journey() || self.monetary_journey(),
             "RETAINED_S07_S08_NEW_KIT_EXPORT_UNSUPPORTED",
@@ -782,104 +882,115 @@ impl Run {
                 sha256: hash(&archive.sha256_hex)?,
             },
         };
-        for n in 0..3 {
-            let owner = self.owner(n);
-            let source = crate::pndr_owner_restore::OriginalHistorySource {
-                schema: crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA.into(),
-                engine_genesis_sha256_hex: hex::encode(self.genesis.engine_sha256()),
-                address: ck(
-                    self.manifest["validators"][0]["api_address"]
-                        .as_str()
-                        .ok_or("API_ADDRESS")?
-                        .parse(),
-                    "API_ADDRESS",
-                )?,
-            };
-            let history_trust = if self.monetary_journey() {
-                self.owner(n).join("history-trust")
-            } else {
-                self.recovery_history_source_path(n)?
-            };
-            if self.monetary_journey() && !self.healthy_original_pair_journey() {
-                let trust = self.genesis.initialization_trust();
-                save(
-                    &history_trust,
-                    &crate::pndr_owner_restore::CurrentHistorySourceV2 {
-                        schema: crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA.into(),
-                        profile: "nam-s10-local-v1".into(),
-                        source,
-                        genesis_artifact_hex: hex::encode(trust.genesis.artifact),
-                        proof_hex: hex::encode(trust.genesis.proof),
-                        policy_hex: hex::encode(trust.genesis.policy),
-                        descriptor_hex: hex::encode(trust.descriptor),
-                        local_authorization_b64: cec_api::encode(&read(
-                            &self.native.join("pndr-local-authorization.json"),
-                            262144,
-                        )?),
-                    },
-                )?;
-            } else {
-                let mut source = source;
-                source.address = ck(
-                    self.input["history_address"]
-                        .as_str()
-                        .ok_or("RECOVERY_ORIGINAL_HISTORY_ROUTE")?
-                        .parse(),
-                    "RECOVERY_ORIGINAL_HISTORY_ROUTE",
-                )?;
-                self.recovery_history_trust(&history_trust, source)?;
-            }
-            let settings: ServiceSettings = ck(
-                serde_json::from_value(self.settings_value(n, false, true)?),
-                "SETUP_SETTINGS",
-            )?;
-            let protected = ck(
-                setup::protect_wallet(&self.request(n), &env, settings, history_trust).inspect_err(
-                    |error| {
-                        // WalletError is a closed, fieldless enum. Log only its
-                        // typed variant and the fixture owner ordinal.
-                        eprintln!("NAM_SETUP owner={n} stage=PROTECT_WALLET class={error:?}");
-                    },
-                ),
-                "PROTECT_WALLET",
-            )?;
-            let kit_path = owner.join("original-kit");
-            if self.recovery_journey()
-                && !self.root.join("recovery-save-kit-authorized.json").exists()
-            {
-                need(
-                    protected.status().state == SetupState::SaveRecoveryKit,
-                    "RECOVERY_KIT_DEFERRED_UNTIL_ORIGINAL_REPLACEMENT",
-                )?;
-                continue;
-            }
-            match protected.status().state {
-                SetupState::SaveRecoveryKit => {
-                    need(!kit_path.exists(), "ORIGINAL_KIT_EXPORT_ALREADY_EXISTS")?;
-                    ck(
-                        protected.save_recovery_kit(kit_path.clone()),
-                        "SAVE_ORIGINAL_KIT",
-                    )?;
-                }
-                SetupState::CheckSavedKit | SetupState::ReadyToReceive => (),
-                _ => return Err("UNEXPECTED_PROTECTED_SETUP_STAGE".into()),
-            }
-            // Reselect and authenticate the actual retained kit at every stage;
-            // readiness and the live challenge flag are required only afterward.
-            ck(protected.check_saved_kit(kit_path), "CHECK_SAVED_KIT")?;
-            need(
-                protected.status().state == SetupState::ReadyToReceive
-                    && protected.status().service_protection_verified,
-                "ACTUAL_RECEIVING_READINESS",
-            )?;
-            let card = protected.recovery_card();
+        let owner = self.owner(n);
+        let source = crate::pndr_owner_restore::OriginalHistorySource {
+            schema: crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA.into(),
+            engine_genesis_sha256_hex: hex::encode(self.genesis.engine_sha256()),
+            address: ck(
+                self.manifest["validators"][0]["api_address"]
+                    .as_str()
+                    .ok_or("API_ADDRESS")?
+                    .parse(),
+                "API_ADDRESS",
+            )?,
+        };
+        let history_trust = if self.monetary_journey() {
+            self.owner(n).join("history-trust")
+        } else {
+            self.recovery_history_source_path(n)?
+        };
+        if self.monetary_journey() && !self.healthy_original_pair_journey() {
+            let trust = self.genesis.initialization_trust();
             save(
-                &owner.join("recovery-card.json"),
-                &json!({"original":hex::encode(card.original),"receive_root":hex::encode(card.receive_root),"change_root":hex::encode(card.change_root),"required_until":card.required_until,"transport":"off"}),
+                &history_trust,
+                &crate::pndr_owner_restore::CurrentHistorySourceV2 {
+                    schema: crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA.into(),
+                    profile: "nam-s10-local-v1".into(),
+                    source,
+                    genesis_artifact_hex: hex::encode(trust.genesis.artifact),
+                    proof_hex: hex::encode(trust.genesis.proof),
+                    policy_hex: hex::encode(trust.genesis.policy),
+                    descriptor_hex: hex::encode(trust.descriptor),
+                    local_authorization_b64: cec_api::encode(&read(
+                        &self.native.join("pndr-local-authorization.json"),
+                        262144,
+                    )?),
+                },
             )?;
+        } else {
+            let mut source = source;
+            source.address = ck(
+                self.input["history_address"]
+                    .as_str()
+                    .ok_or("RECOVERY_ORIGINAL_HISTORY_ROUTE")?
+                    .parse(),
+                "RECOVERY_ORIGINAL_HISTORY_ROUTE",
+            )?;
+            self.recovery_history_trust(&history_trust, source)?;
         }
-        if self.recovery_journey() && !self.root.join("recovery-save-kit-authorized.json").exists()
-        {
+        let settings: ServiceSettings = ck(
+            serde_json::from_value(self.settings_value(n, false, true)?),
+            "SETUP_SETTINGS",
+        )?;
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        let protected = if self.w03_journey() && n < 2 {
+            self.w03_protect(n, &env, settings, history_trust)?
+        } else {
+            ck(
+                setup::protect_wallet(&self.request(n), &env, settings, history_trust),
+                "PROTECT_WALLET",
+            )?
+        };
+        #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+        let protected = ck(
+            setup::protect_wallet(&self.request(n), &env, settings, history_trust).inspect_err(
+                |error| {
+                    // WalletError is a closed, fieldless enum. Log only its
+                    // typed variant and the fixture owner ordinal.
+                    eprintln!("NAM_SETUP owner={n} stage=PROTECT_WALLET class={error:?}");
+                },
+            ),
+            "PROTECT_WALLET",
+        )?;
+        let kit_path = owner.join("original-kit");
+        if self.recovery_kit_deferred() {
+            need(
+                protected.status().state == SetupState::SaveRecoveryKit,
+                "RECOVERY_KIT_DEFERRED_UNTIL_ORIGINAL_REPLACEMENT",
+            )?;
+            return Ok(());
+        }
+        match protected.status().state {
+            SetupState::SaveRecoveryKit => {
+                need(!kit_path.exists(), "ORIGINAL_KIT_EXPORT_ALREADY_EXISTS")?;
+                ck(
+                    protected.save_recovery_kit(kit_path.clone()),
+                    "SAVE_ORIGINAL_KIT",
+                )?;
+            }
+            SetupState::CheckSavedKit | SetupState::ReadyToReceive => (),
+            _ => return Err("UNEXPECTED_PROTECTED_SETUP_STAGE".into()),
+        }
+        // Reselect and authenticate the actual retained kit at every stage;
+        // readiness and the live challenge flag are required only afterward.
+        ck(protected.check_saved_kit(kit_path), "CHECK_SAVED_KIT")?;
+        need(
+            protected.status().state == SetupState::ReadyToReceive
+                && protected.status().service_protection_verified,
+            "ACTUAL_RECEIVING_READINESS",
+        )?;
+        let card = protected.recovery_card();
+        save(
+            &owner.join("recovery-card.json"),
+            &json!({"original":hex::encode(card.original),"receive_root":hex::encode(card.receive_root),"change_root":hex::encode(card.change_root),"required_until":card.required_until,"transport":"off"}),
+        )?;
+        Ok(())
+    }
+    fn protect(&self) -> Check {
+        for n in 0..3 {
+            self.protect_owner(n)?;
+        }
+        if self.recovery_kit_deferred() {
             save(
                 &self.root.join("recovery-protection-ready.json"),
                 &json!({"status":"PASS","owners":3,"receiving_protection":true,"kit_exported":false}),
@@ -892,6 +1003,14 @@ impl Run {
         }
     }
     pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if self.w03_s07_restored_selected(n) {
+            return self.w03_s07_restored_config(n, target, change);
+        }
+        need(
+            n != 1 || !self.root.join("q-financial-offline.json").exists(),
+            "W03_S05_Q_OFFLINE_NO_FINANCIAL_CONFIG",
+        )?;
         if self.restored_bob_selected() && n == 1 {
             return self.recovery_config(target, change);
         }
@@ -1008,23 +1127,34 @@ impl Run {
     fn published_until(&self, n: usize, config: &Value, parent: Option<Instant>) -> Check<Owner> {
         let services = self.services(config)?;
         let root = self.owner(n);
-        let keyring = if self.restored_bob_selected() && n == 1 {
-            root.join("restored/keyring")
+        let keyring = if self.restored_layout(n) {
+            PathBuf::from(
+                config["keyring_directory"]
+                    .as_str()
+                    .ok_or("RESTORED_KEYRING")?,
+            )
         } else {
             root.join("keyring")
         };
         let identity: Id = read(&keyring.join("llwr-wallet-id"), 32)?
             .try_into()
             .map_err(|_| "WALLET_IDENTITY")?;
-        let indexed = if self.restored_bob_selected() && n == 1 {
-            root.join("restored/data")
+        let indexed = if self.restored_layout(n) {
+            config["restored_indexed_directory"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.join("restored/data"))
         } else {
             root.join("wallet/indexed-objects-v2")
         };
-        let (wallet, view) = ck(
+        let (mut wallet, view) = ck(
             services.reopen_published(&indexed, &keyring, identity, parent),
             "PUBLISHED_HEAD",
         )?;
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if self.w03_s07_restored_selected(n) {
+            self.w03_s07_check_store(n, &mut wallet.store)?;
+        }
         Ok(Owner { wallet, view, root })
     }
     fn actor<T>(
@@ -1095,7 +1225,25 @@ impl Run {
             "ACTOR_CONFIG",
         )?;
         let actor = ck(
-            if let Some(auditor) = self.supplemental_verifier()? {
+            if self.restored_layout(n) && self.w03_journey() {
+                #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+                {
+                    self.w03_s07_start_restored(n, config, deadline, native_ready, native_response)
+                }
+                #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+                {
+                    return Err("W03_ACCOUNT_FEATURE_REQUIRED".into());
+                }
+            } else if self.w03_journey() && n < 2 {
+                #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+                {
+                    self.w03_start(n, config, deadline, native_ready, recovery, native_response)
+                }
+                #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+                {
+                    return Err("W03_ACCOUNT_FEATURE_REQUIRED".into());
+                }
+            } else if let Some(auditor) = self.supplemental_verifier()? {
                 need(
                     native_response.is_none(),
                     "RESPONSE_OBSERVER_REQUIRES_CURRENT_WORKERS",
@@ -1127,7 +1275,7 @@ impl Run {
             .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=START class={error}")),
             "ACTOR_START",
         )?;
-        let clients = if self.restored_bob_selected() && n == 1 {
+        let clients = if self.restored_layout(n) {
             self.owner(n).join("owner/client")
         } else {
             self.owner(n).join("client")
@@ -2022,6 +2170,10 @@ impl Run {
         actor_label: &str,
         snapshot_label: &str,
     ) -> Check {
+        self.observe_actor(n, target, actor_label)?;
+        self.snapshot(n, target, snapshot_label)
+    }
+    fn observe_actor(&self, n: usize, target: u64, actor_label: &str) -> Check {
         // Current S08/S09 history reconciliation can finish multiple durable
         // publications before import. Reuse the prospectively selected phase
         // allowance; the supervisor still enforces its earlier outer deadline.
@@ -2080,9 +2232,10 @@ impl Run {
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
-                // Keep one ordinary duplicate discovery on the first recipient in
-                // this live actor; the fresh-ciphertext aliases are checked separately.
-                if n == 1 {
+                // NAM's own qualification exercises duplicate discovery. S06
+                // needs the authenticated intake above and final exact accounting,
+                // not another NAM dedup campaign at every staking snapshot.
+                if n == 1 && !cec_core::pndr_dpos_s06_binding::is_fixture_root(&self.root) {
                     loop {
                         need(!actor.is_finished(), "DEDUP_DISCOVERY_ACTOR_TERMINATED")?;
                         need(Instant::now() < end, "DEDUP_DISCOVERY_DEADLINE")?;
@@ -2101,11 +2254,13 @@ impl Run {
                 }
                 Ok(())
             },
-        )?;
-        self.snapshot(n, target, snapshot_label)
+        )
     }
     fn snapshot(&self, n: usize, target: u64, label: &str) -> Check {
         let mut owner = self.published(n, &self.config(n, target, false)?)?;
+        self.snapshot_with_owner(n, target, label, &mut owner)
+    }
+    fn snapshot_with_owner(&self, n: usize, target: u64, label: &str, owner: &mut Owner) -> Check {
         need(
             owner.view.height() == target,
             "CURRENT_AUTHENTICATED_HEIGHT",
@@ -4875,6 +5030,47 @@ fn native_ready_maximum_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
     }
 }
 
+// This module is cfg(test). Only the finite S07 loss sandbox can use a
+// kernel-hidden host PID. The inherited socketpair and its nonce/sequence
+// exchange remain the scheduling capability; this is never signing authority.
+fn native_ready_w03_private_pid_scope(
+    root: &Path,
+    offline: bool,
+    launcher: Option<&std::ffi::OsStr>,
+    peer_pid: libc::pid_t,
+    peer_uid: libc::uid_t,
+    own_uid: libc::uid_t,
+    declared: Option<libc::pid_t>,
+) -> bool {
+    cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
+        .iter()
+        .any(|selected| root == Path::new(selected))
+        && offline
+        && launcher == Some(std::ffi::OsStr::new("bwrap-private-pid"))
+        && peer_pid == 0
+        && peer_uid == own_uid
+        && declared.is_some_and(|pid| pid > 1)
+}
+fn native_ready_w03_loss_parent(marker: &Value, now: u128, end: u128, phase: u128) -> bool {
+    let original = &marker["original_deadline"];
+    let Some(start) = original["started_monotonic_ns"].as_u64().map(u128::from) else {
+        return false;
+    };
+    let Some(limit) = original["deadline_monotonic_ns"].as_u64().map(u128::from) else {
+        return false;
+    };
+    marker["schema"] == "cec-wallet-w03-s07-device-loss-v1"
+        && marker["original_owner_processes_stopped"] == true
+        && original["schema"] == "cec-wallet-w03-s07-original-deadline-v1"
+        && limit.checked_sub(start) == Some(10_800_000_000_000)
+        && start <= now
+        && now < end
+        && end <= phase
+        && limit
+            .checked_sub(600_000_000_000)
+            .is_some_and(|admission| phase <= admission)
+}
+
 // Bubblewrap retains one monitor between the socketpair creator and this owner.
 // The authenticated controller attests its actual Popen PID on the same channel;
 // kernel parent/UID metadata must independently match that single S09 hop.
@@ -4892,11 +5088,57 @@ fn native_ready_owned_supervisor(
                 .map_err(|_| "NATIVE_READY_CONTROLLER_PID".to_owned())
         })
         .transpose()?;
+    let launcher = std::env::var_os("CEC_NAM_NATIVE_READY_LAUNCHER");
+    if launcher.as_deref() == Some(std::ffi::OsStr::new("bwrap-private-pid")) {
+        let Some(root) = std::env::var_os("CEC_NAM_PAYMENTS_ROOT").map(PathBuf::from) else {
+            return Ok(false);
+        };
+        let offline = root.join("original-owner-offline.json");
+        if !native_ready_w03_private_pid_scope(
+            &root,
+            offline.is_file(),
+            launcher.as_deref(),
+            peer_pid,
+            peer_uid,
+            unsafe { libc::geteuid() },
+            declared,
+        ) {
+            return Ok(false);
+        }
+        // Read the actual owner-private marker through the checked no-symlink
+        // reader. It supplies only the original experiment bound and loss fact.
+        let marker: Value = ck(
+            serde_json::from_slice(&read(&offline, 262144)?),
+            "NATIVE_READY_W03_LOSS_MARKER",
+        )?;
+        let number = |name: &str| -> Check<u128> {
+            std::env::var(name)
+                .map_err(|_| "NATIVE_READY_W03_PARENT".to_owned())?
+                .parse()
+                .map_err(|_| "NATIVE_READY_W03_PARENT".to_owned())
+        };
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                && clock.tv_sec >= 0
+                && clock.tv_nsec >= 0,
+            "NATIVE_READY_W03_PARENT",
+        )?;
+        let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+        let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
+        let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
+        if std::env::var_os("CEC_W03_S07_CONTINUATION").is_some() {
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            return wallet_w03_s07::retained_readiness_parent(&root, &marker, now, end, phase);
+            #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+            return Ok(false);
+        }
+        return Ok(native_ready_w03_loss_parent(&marker, now, end, phase));
+    }
     if declared.is_some_and(|pid| pid <= 1 || pid != peer_pid) {
         return Ok(false);
     }
     let parent = unsafe { libc::getppid() };
-    let launcher = std::env::var_os("CEC_NAM_NATIVE_READY_LAUNCHER");
     if peer_pid == parent {
         return Ok(launcher.is_none());
     }
@@ -4947,6 +5189,16 @@ fn native_ready_owned_supervisor(
     Ok(actual_parent == Some(peer_pid) && effective_uid == Some(peer_uid))
 }
 
+fn native_ready_nonce(value: &str) -> Check<Id> {
+    need(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "NATIVE_READY_NONCE",
+    )?;
+    hash(value)
+}
 fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
     let fd = std::env::var("CEC_NAM_NATIVE_READY_FD").ok();
     let end = std::env::var("CEC_NAM_NATIVE_READY_DEADLINE_NS").ok();
@@ -5020,14 +5272,7 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
     let nonce = if repeats {
         let value =
             std::env::var("CEC_NAM_NATIVE_READY_NONCE").map_err(|_| "NATIVE_READY_NONCE")?;
-        need(
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "NATIVE_READY_NONCE",
-        )?;
-        Some(hash(&value)?)
+        Some(native_ready_nonce(&value)?)
     } else {
         None
     };
@@ -5297,6 +5542,134 @@ fn native_ready_root_scope_and_prospective_parent() {
     }
     assert_eq!(native_ready_maximum_parent_ns(None), 1_800_000_000_000);
     assert!(!native_ready_bwrap_root(Path::new(ROOT)));
+}
+
+#[test]
+fn native_ready_w03_private_pid_contract() {
+    let root = Path::new(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0]);
+    let launcher = Some(std::ffi::OsStr::new("bwrap-private-pid"));
+    let accepted = |root: &Path, offline, launcher, peer, uid, declared| {
+        native_ready_w03_private_pid_scope(root, offline, launcher, peer, uid, 1234, declared)
+    };
+    assert!(accepted(root, true, launcher, 0, 1234, Some(500)));
+    assert!(!accepted(root, false, launcher, 0, 1234, Some(500)));
+    assert!(!accepted(
+        &root.join("other"),
+        true,
+        launcher,
+        0,
+        1234,
+        Some(500)
+    ));
+    assert!(!accepted(
+        Path::new(RECOVERY_ROOT),
+        true,
+        launcher,
+        0,
+        1234,
+        Some(500)
+    ));
+    for wrong in [
+        None,
+        Some(std::ffi::OsStr::new("bwrap")),
+        Some(std::ffi::OsStr::new("other")),
+    ] {
+        assert!(!accepted(root, true, wrong, 0, 1234, Some(500)));
+    }
+    for peer in [-1, 1, 500] {
+        assert!(!accepted(root, true, launcher, peer, 1234, Some(500)));
+    }
+    assert!(!accepted(root, true, launcher, 0, 4321, Some(500)));
+    for declared in [None, Some(-1), Some(0), Some(1)] {
+        assert!(!accepted(root, true, launcher, 0, 1234, declared));
+    }
+    assert!(native_ready_nonce(&"ab".repeat(32)).is_ok());
+    for nonce in [
+        "".to_owned(),
+        "ab".repeat(31),
+        "AB".repeat(32),
+        "gg".repeat(32),
+    ] {
+        assert!(native_ready_nonce(&nonce).is_err());
+    }
+}
+#[test]
+fn native_ready_w03_original_parent_contract() {
+    let start = 1_000_000_000u128;
+    let marker = json!({"schema":"cec-wallet-w03-s07-device-loss-v1",
+        "original_owner_processes_stopped":true,
+        "original_deadline":{"schema":"cec-wallet-w03-s07-original-deadline-v1",
+            "started_monotonic_ns":start as u64,"deadline_monotonic_ns":(start+10_800_000_000_000) as u64}});
+    assert!(native_ready_w03_loss_parent(
+        &marker,
+        start + 1,
+        start + 100,
+        start + 200
+    ));
+    for (now, end, phase) in [
+        (start - 1, start + 100, start + 200),
+        (start + 100, start + 100, start + 200),
+        (start + 1, start + 201, start + 200),
+        (start + 1, start + 100, start + 10_200_000_000_001),
+    ] {
+        assert!(!native_ready_w03_loss_parent(&marker, now, end, phase));
+    }
+    for pointer in [
+        "/schema",
+        "/original_owner_processes_stopped",
+        "/original_deadline/schema",
+        "/original_deadline/started_monotonic_ns",
+        "/original_deadline/deadline_monotonic_ns",
+    ] {
+        let mut bad = marker.clone();
+        *bad.pointer_mut(pointer).unwrap() = Value::Null;
+        assert!(!native_ready_w03_loss_parent(
+            &bad,
+            start + 1,
+            start + 100,
+            start + 200
+        ));
+    }
+}
+#[test]
+#[ignore = "disposable private-PID bwrap and inherited controller socketpair only; no wallet or services"]
+fn inherited_w03_private_pid_handoff_probe() {
+    let expected = std::env::var("CEC_NAM_NATIVE_READY_EXPECT").expect("probe expectation");
+    let fd: i32 = std::env::var("CEC_NAM_NATIVE_READY_FD")
+        .expect("probe socket")
+        .parse()
+        .unwrap();
+    // Exercise the real kernel peer-credential branch and same exchange, without
+    // Run::load, genesis, root identity, wallet or any service launch.
+    let channel = native_ready_handoff();
+    if let Some(class) = expected.strip_prefix("refused:") {
+        match channel {
+            Err(actual) => assert_eq!(actual, class),
+            Ok(_) => panic!("probe must refuse"),
+        }
+        return;
+    }
+    assert_eq!(
+        std::env::var("CEC_NAM_NATIVE_READY_LAUNCHER").unwrap(),
+        "bwrap-private-pid"
+    );
+    let (_, ready) = channel
+        .expect("valid inherited channel")
+        .expect("required inherited channel");
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(
+        flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+        "no helper inheritance"
+    );
+    if expected == "error" {
+        assert!(ready().is_err());
+        return;
+    }
+    assert_eq!(expected, "go-three");
+    for _ in 0..3 {
+        assert!(ready().is_ok(), "same original parent, nonce and sequence");
+    }
+    assert!(ready().is_err(), "fourth scheduling attempt forbidden");
 }
 
 #[test]

@@ -453,7 +453,20 @@ pub(crate) fn response(
     request: &Id,
     value: Result<(Receipt, Vec<u8>)>,
 ) -> Zeroizing<Vec<u8>> {
-    let mut v = Zeroizing::new(vec![0; 4]);
+    let length = 4
+        + RESPONSE_FIXED
+        + value
+            .as_ref()
+            .map_or(0, |(_, bytes)| RECEIPT_LEN + bytes.len());
+    let mut v = Zeroizing::new(Vec::with_capacity(length));
+    append_response(&mut v, op, request, value);
+    v
+}
+// Append the unchanged scalar frame directly into its final owner. A bounded
+// aggregate therefore needs no temporary object-sized response or second copy.
+fn append_response(v: &mut Vec<u8>, op: u8, request: &Id, value: Result<(Receipt, Vec<u8>)>) {
+    let start = v.len();
+    v.extend_from_slice(&[0; 4]);
     v.extend_from_slice(b"PNDRS09R\x01");
     v.push(op);
     match value {
@@ -468,9 +481,8 @@ pub(crate) fn response(
             v.extend_from_slice(request);
         }
     }
-    let len = (v.len() - 4) as u32;
-    v[..4].copy_from_slice(&len.to_be_bytes());
-    v
+    let len = (v.len() - start - 4) as u32;
+    v[start..start + 4].copy_from_slice(&len.to_be_bytes());
 }
 /// Client validation requires the independently saved service pin and expectation.
 fn verify_response(
@@ -1244,18 +1256,28 @@ mod capacity_tests {
 /// Explicit current-local S28 optimization. Every inner request/response keeps
 /// its original S09 authentication and query/object binding. No legacy opcode
 /// or capacity identity is reinterpreted.
-pub const GET_BATCH_MAX_COUNT: usize = 8;
+pub const GET_BATCH_MAX_COUNT: usize = 64;
 pub const GET_BATCH_FIXED: usize = 9 + 32 + 2;
-pub const GET_BATCH_MAX_RESPONSE: usize = MAX_RESPONSE + 4;
 const GET_BATCH_RESPONSE_FIXED: usize = 4 + 9 + 1 + 2;
+// Current-local aggregate limit; each original scalar object/frame retains its
+// own unchanged bound. Provider and coordinator selection must be coordinated.
+pub const GET_BATCH_MAX_PAYLOAD: usize = 8 * MAX_OBJECT;
+pub const GET_BATCH_MAX_RESPONSE: usize = GET_BATCH_RESPONSE_FIXED
+    + GET_BATCH_MAX_COUNT * (4 + 4 + RESPONSE_FIXED + RECEIPT_LEN)
+    + GET_BATCH_MAX_PAYLOAD;
 
 pub fn get_batch_response_length(lengths: &[u32]) -> Result<usize> {
     if lengths.is_empty() || lengths.len() > GET_BATCH_MAX_COUNT {
         return Err(Error::Invalid);
     }
     let mut total = GET_BATCH_RESPONSE_FIXED;
+    let mut payload = 0usize;
     for &length in lengths {
         if length == 0 || length as usize > MAX_OBJECT {
+            return Err(Error::Invalid);
+        }
+        payload = payload.checked_add(length as usize).ok_or(Error::Invalid)?;
+        if payload > GET_BATCH_MAX_PAYLOAD {
             return Err(Error::Invalid);
         }
         total = total
@@ -1336,7 +1358,21 @@ pub(crate) fn get_batch_response(
     requests: &[Header],
     values: Result<Vec<(Receipt, Vec<u8>)>>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let mut out = Zeroizing::new(vec![0; 4]);
+    let length = match &values {
+        Err(_) => GET_BATCH_RESPONSE_FIXED,
+        Ok(values) => {
+            if values.len() != requests.len() {
+                return Err(Error::IntegrityFailure);
+            }
+            let lengths = values
+                .iter()
+                .map(|(_, bytes)| u32::try_from(bytes.len()).map_err(|_| Error::Invalid))
+                .collect::<Result<Vec<_>>>()?;
+            get_batch_response_length(&lengths)?
+        }
+    };
+    let mut out = Zeroizing::new(Vec::with_capacity(length));
+    out.extend([0; 4]);
     out.extend(b"PNDRS28R\x01");
     match values {
         Err(error) => {
@@ -1344,24 +1380,16 @@ pub(crate) fn get_batch_response(
             out.extend(0u16.to_be_bytes());
         }
         Ok(values) => {
-            if values.len() != requests.len() {
-                return Err(Error::IntegrityFailure);
-            }
-            let lengths: Vec<_> = values
-                .iter()
-                .map(|(_, bytes)| u32::try_from(bytes.len()).map_err(|_| Error::Invalid))
-                .collect::<Result<_>>()?;
-            get_batch_response_length(&lengths)?;
             out.push(0);
             out.extend((values.len() as u16).to_be_bytes());
             for (request, value) in requests.iter().zip(values) {
-                let raw = response(2, &request.request, Ok(value));
-                out.extend((raw.len() as u32).to_be_bytes());
-                out.extend_from_slice(&raw);
+                let inner_length = 4 + RESPONSE_FIXED + RECEIPT_LEN + value.1.len();
+                out.extend((inner_length as u32).to_be_bytes());
+                append_response(&mut out, 2, &request.request, Ok(value));
             }
         }
     }
-    if out.len() > GET_BATCH_MAX_RESPONSE {
+    if out.len() != length || out.len() > GET_BATCH_MAX_RESPONSE {
         return Err(Error::Invalid);
     }
     let length = u32::try_from(out.len() - 4).map_err(|_| Error::Invalid)?;
@@ -1404,6 +1432,7 @@ pub fn verify_get_batch(
     }
     let mut out = Vec::with_capacity(count);
     let mut at = GET_BATCH_RESPONSE_FIXED;
+    let mut payload = 0usize;
     for (query, object) in queries.iter().zip(objects) {
         let end = at.checked_add(4).ok_or(Error::Invalid)?;
         let n = u32::from_be_bytes(
@@ -1415,7 +1444,12 @@ pub fn verify_get_batch(
         at = end;
         let end = at.checked_add(n).ok_or(Error::Invalid)?;
         let inner = raw.get(at..end).ok_or(Error::Invalid)?;
-        out.push(verify_get(inner, query, namespace, object, pin, metrics)?);
+        let value = verify_get(inner, query, namespace, object, pin, metrics)?;
+        payload = payload.checked_add(value.1.len()).ok_or(Error::Invalid)?;
+        if payload > GET_BATCH_MAX_PAYLOAD {
+            return Err(Error::Invalid);
+        }
+        out.push(value);
         at = end;
     }
     if at != raw.len() {

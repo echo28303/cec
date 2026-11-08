@@ -2,6 +2,9 @@
 //! wallet actor; these adapters retain original grants and exact publications.
 use super::*;
 
+#[path = "w03_staged.rs"]
+mod w03_staged;
+
 const TAG: &[u8] = b"PNDRCURRENTD\x01";
 const EXACT_COMPLETION_TAG: &[u8] = b"PNDRCURRENTLATE\x01";
 
@@ -797,6 +800,9 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
     }
+    if l::current_local_root(&driver.sender.work).is_some_and(|root| w03_staged::is_root(&root)) {
+        return w03_staged::recovery_inputs(driver).map(Some);
+    }
     let recovery_root = l::current_local_root(&driver.sender.work)
         .filter(|root| l::is_current_same_pair_recovery_root(root));
     let root = recovery_root
@@ -900,7 +906,7 @@ struct Providers {
     root: PathBuf,
 }
 fn provider_plan_path(root: &Path, domain: u8, request: &[u8]) -> PathBuf {
-    if root == Path::new(l::PRIVATE_NAM_S09) {
+    if w03_staged::is_root(root) || root == Path::new(l::PRIVATE_NAM_S09) {
         // Original enrollment adds standby scopes to a later child request.
         // Keep each exact request immutable without rewriting its predecessor;
         // the provider parser still authenticates the required role/path shape.
@@ -1064,7 +1070,21 @@ fn provider(raw: &[u8]) -> Result<()> {
             && clock == root.join("clock")
             && domain < 2,
     )?;
-    let mut names: Vec<&str> = if l::is_dpos_original_operator_root(&root) {
+    let mut names: Vec<&str> = if w03_staged::is_root(&root) {
+        let mut names = if domain == 0 {
+            vec!["p/sa", "p/ra"]
+        } else {
+            vec!["p/sb", "p/rb"]
+        };
+        if root.join("q/own-receive-enrollment").exists() {
+            names.extend(if domain == 0 {
+                ["q/sa", "q/ra"]
+            } else {
+                ["q/sb", "q/rb"]
+            });
+        }
+        names
+    } else if l::is_dpos_original_operator_root(&root) {
         if domain == 0 {
             vec!["p/sa", "p/ra"]
         } else {
@@ -1493,7 +1513,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 completed.as_ref().and_then(|digests| digests[0].first()),
             )?;
             (receive, change, Some(origin))
-        } else if run == Path::new(l::PRIVATE_NAM_S09) {
+        } else if run == Path::new(l::PRIVATE_NAM_S09) || w03_staged::is_root(&run) {
             let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
             let change = l::read(&owner.join("original-change-key-cipher"), 65536)?.to_vec();
             l::need(driver.route_sender_key == Some(p::hash(&change, &driver.sender.m)))?;
@@ -2370,6 +2390,9 @@ fn protect_third_own_keys(
 }
 
 fn run_at(raw: &[u8]) -> Result<()> {
+    if raw.starts_with(w03_staged::TAG) {
+        return w03_staged::run(raw);
+    }
     if raw.get(TAG.len()) == Some(&3) {
         return startup("HEALTHY_OWNER", || run_healthy_nam_owner(raw));
     }
@@ -2872,7 +2895,13 @@ mod tests {
                     ));
                 }
             }
-            for retired in ["preflight-04", "preflight-05", "run-03"] {
+            for retired in [
+                "preflight-01",
+                "run-01",
+                "preflight-04",
+                "preflight-05",
+                "run-03",
+            ] {
                 assert!(matches!(
                     Plan::parse(&encode(&root.parent().unwrap().join(retired), None)),
                     Err(Error::Invalid)

@@ -88,6 +88,40 @@ fn evidence_at(
     }
     Ok(evidence)
 }
+// Pure reads of one bound immutable root share fresh checks at both edges.
+// This returns DATA only; no authority or cross-request freshness is retained.
+pub(crate) fn protected_state_hashes_at<const N: usize>(
+    lease: &ProtectedReadLease,
+    evidence: &mut PageStore,
+    root: &Root,
+    current_height: u64,
+    genesis_state_hash: Id,
+    heights: [u64; N],
+) -> Result<[Id; N], ReplayError> {
+    lease
+        .check_current()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let result = (|| {
+        let mut hashes = [[0; 32]; N];
+        for (i, height) in heights.into_iter().enumerate() {
+            hashes[i] = if let Some(previous) = heights[..i].iter().position(|h| *h == height) {
+                hashes[previous]
+            } else if height == 0 {
+                genesis_state_hash
+            } else if height > current_height {
+                return Err(ReplayError::Evidence);
+            } else {
+                evidence_at(evidence, root, height)?.state_hash
+            };
+        }
+        Ok(hashes)
+    })();
+    // Also recheck after a failed read; a stale/uncertain lease takes precedence.
+    lease
+        .check_current()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    result
+}
 fn check_context(
     genesis: &ApplicationGenesis,
     data: &joint_head::RetainedReplay,
@@ -444,13 +478,32 @@ impl VerifiedIncremental {
         self.read(|ledger| ledger.accepted_root(root))
     }
     pub fn state_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
+        self.state_hashes_at([height]).map(|hashes| hashes[0])
+    }
+    /// Read hashes from this selected history under one fresh before/after
+    /// check. Duplicate heights share only the immutable read within this call.
+    pub fn state_hashes_at<const N: usize>(
+        &mut self,
+        heights: [u64; N],
+    ) -> Result<[Id; N], ReplayError> {
+        let height = self.height();
+        protected_state_hashes_at(
+            &self.lease,
+            &mut self.evidence,
+            &self.evidence_root,
+            height,
+            self.genesis_state_hash,
+            heights,
+        )
+    }
+    /// Native anchor in this authenticated prefix. The protected selection is
+    /// checked on both sides of the read, as for historical application hashes.
+    pub fn native_block_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
         self.check_current()?;
-        let result = if height == 0 {
-            Ok(self.genesis_state_hash)
-        } else if height > self.height() {
+        let result = if height == 0 || height > self.height() {
             Err(ReplayError::Evidence)
         } else {
-            evidence_at(&mut self.evidence, &self.evidence_root, height).map(|e| e.state_hash)
+            evidence_at(&mut self.evidence, &self.evidence_root, height).map(|e| e.block_hash)
         };
         self.check_current()?;
         result

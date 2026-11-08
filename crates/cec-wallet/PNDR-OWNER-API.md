@@ -27,6 +27,22 @@ internal change and outgoing routes have separate purposes. Payment commands do
 not accept provider configuration or keys. Removed scalar recipient configuration
 and predecessor schemas refuse without conversion.
 
+For a W03 derived account, use
+[`AllocatedAccount::start`](src/wallet_accounts.rs) with the live retained catalog,
+original allocation, independently selected context/backend and setup request.
+The Linux `wallet-accounts-candidate` feature supplies an ephemeral expected leaf
+only to the internal startup check. Under the existing setup lease and actual
+publication-aware financial writer, startup verifies the immutable association,
+exact retained financial seed/owner and saved-kit readiness before starting the
+same backend/actor. The setup lease uses the selected account directory from the
+original request; `owner_root` may be an enclosing service scope, while the
+wallet/keyring/public-pages paths must remain exact children of that account.
+Neither root nor leaf is serialized in `OwnerRuntimeConfig` or
+IPC. Ordinary `start`/`start_file` refuse derived bindings they cannot validate.
+Each selected handle keeps its account/context; another selection cannot redirect
+its pending approval, original operation, inputs, fee or change. See
+[the binding and retry contract](../../docs/wallet-keys/ACCOUNTS.md).
+
 For current S28 NAM protection, each sender and recipient scope retains its own
 authenticated provider pair. Replacement of the sender's pair does not migrate
 the recipient's financial archive or writer. The gate requires both exact copies
@@ -684,3 +700,248 @@ integrated wallet/API/explorer/native-asset exports and selected carrier
 DNS/redirect/egress failures. New external routes, exports, schemas, capabilities
 or transport modes trigger that review earlier. S31 does not qualify future
 NAM/Tauri integrations, production anonymity or public activation.
+
+## Selected payment disclosure
+
+With `pndr-send-candidate`, the existing owner actor supports direct
+`DisclosurePreview { selector }` and
+`DisclosureExport { selector, preview_digest }` private reads. They use the
+same peer-UID, socket, strict typed-frame, queue and finite reply checks as the
+other owner-local operations. They do not use retained financial commands or
+late-observation responses. The CLI never reopens the encrypted wallet beside
+the owner, and the daemon never receives a destination path.
+
+Select exactly one original outgoing workflow output or authenticated imported
+incoming transaction output. Outgoing workflow IDs are 16 bytes; incoming
+transaction IDs are 32 bytes. Output indices are zero based. All IDs below use
+lowercase hex. `--include-change` defaults to `false`; selecting change requires
+explicit `true` and yields a `change` preview role. Recipient selection never
+implicitly exports siblings or change. Native CEC and admitted NAM assets use
+the actual 32-byte asset ID and integer atomic amount. Unsupported origins,
+missing openings or mismatched authenticated associations refuse. Historical
+export does not require the note to remain currently spendable.
+
+```sh
+cec-wallet disclosure-preview --socket /ABS/PRIVATE/owner.sock \
+  --source outgoing --id WORKFLOW_ID_HEX --output-index 0
+cec-wallet disclosure-preview --socket /ABS/PRIVATE/owner.sock \
+  --source incoming --id TRANSACTION_ID_HEX --output-index 0
+cec-wallet disclosure-export --socket /ABS/PRIVATE/owner.sock \
+  --source outgoing --id WORKFLOW_ID_HEX --output-index 0 \
+  --preview-digest PREVIEW_DIGEST_HEX --out /ABS/PRIVATE/selected.cecvsp
+```
+
+Copy `preview_digest` from the matching preview. Export resolves the retained
+record again and compares a domain-separated digest of the exact canonical
+record, source/output/change intent and owner network/configuration context.
+A changed selector, role, opening or relevant context refuses the previous
+digest. An unrelated history advance does not change the immutable selection.
+The preview identifies the transaction/output, asset, exact decimal atomic
+amount, commitment, owner field and context. It contains neither raw rho nor the
+encoded opening. Its fixed disclosure notice includes `asset`, `amount`,
+`owner` and `rho`: **the exported file reveals the complete opening**. There
+is no field-redaction option, and the digest is local selection data rather
+than a viewing credential or proof of ownership.
+
+The client decodes the complete current canonical record and exclusively
+creates exactly one 274-byte binary CECVSP01 file. The absolute destination's
+existing parent must be owned by the current UID with mode 0700. The new file
+has mode 0600; existing files and final-component symlinks refuse without
+replacement. Complete writing, file sync and directory sync must succeed before
+the CLI reports `SELECTED_DISCLOSURE_EXPORTED`. A failed partial creation is
+removed only when it still matches the client's own inode and private parent.
+The ordinary output contains status/path information, never opening bytes.
+Keep the file private and transfer it only to its intended recipient.
+
+Owner export success establishes only that the selected disclosure was
+exported. Independent authenticated verification additionally needs separately
+selected public trust/profile/genesis/helper pins and signed public history;
+see [disclosure usage](../../docs/disclosure/CONTRACT.md) for the standalone
+verifier's actual invocation and claim limits. The file alone is not a succinct
+consensus proof. Neither export nor authenticated receipt verification proves
+sender identity, owner-secret knowledge, current unspent status, balance,
+complete holdings, clean provenance, future freshness or a scoped viewing key.
+
+For CEC-VIEW development, launch Codex from the configured
+`privacy_coin/cec` root and target the retained
+`privacy_coin/cec_subagents/viewing-keys/cec` and sibling `cec-support`
+worktrees. New chain tests select the maintained fast profile with **5 blocks
+per epoch**. Publish only the selected slice's source/support feature commits;
+canonical adoption and activation require separate selection. The
+[current disclosure entry point](../../docs/disclosure/CONTRACT.md#current-usage-and-handoff)
+consolidates supported receipt/control/snapshot modes, independent expectations,
+private audit-key transfer and the S08 candidate boundary.
+
+## Explicit one-note owner-control disclosure (CEC-VIEW S04)
+
+The owner exposes a separate off-chain proof job. It never creates or updates a
+monetary intent, reservation, policy generation, signing record, recovery state,
+financial response or network payment. Its actual NAM secret must match the
+selected opening; a payer's knowledge of its recipient opening is insufficient.
+Historical spent/reserved incoming notes and explicitly selected own change remain
+eligible. This is knowledge at proof generation, not proof of ownership at a past
+height, legal identity, exclusivity or current spendability.
+
+```sh
+cec-wallet control-preview --socket ABS --source incoming --id TRANSACTION_HEX --output-index 0 --mode control-only --challenge CHALLENGE_HEX
+cec-wallet control-generate --socket ABS --source incoming --id TRANSACTION_HEX --output-index 0 --mode control-only --challenge CHALLENGE_HEX --preview-digest PREVIEW_HEX --out NEW_PRIVATE_ATTACHMENT
+```
+
+`--challenge` and `--preview-digest` are exactly 32 lowercase hex bytes. Outgoing
+selection uses a 16-byte workflow ID; incoming uses a 32-byte transaction ID.
+`--include-change true` is required for change. `--mode nullifier` explicitly opts
+in to disclosing the exact selected note nullifier. Preview warns that this can
+link the note to its spend, potentially indefinitely; the historical cut does not
+revoke that capability. A receipt-only or control-only digest cannot authorize
+the nullifier mode. The independently verifying party chooses the challenge and
+manages its reuse; a matching challenge alone is not a freshness clock.
+
+Preview binds the canonical record, owner selection/role, proof identity, mode,
+challenge, actual accepted location and the authenticated F/stateF/R/anchor, with
+R=F+1. The owner obtains engine identity from its loaded ApplicationGenesis and
+freezes the cut. Start and collection recheck the exact selection and authenticated
+prefix; a later unrelated valid head advance does not change the requested cut.
+Missing successor, wrong owner, changed selection/context/prefix and stale consent
+refuse. Preview and job lifetime are 120 seconds; the process holds one pending or
+completed disclosure job. Expiry, cancellation or unreachable replies discard its
+private result. Inflight proof threads finish safely but their cancelled results
+cannot be collected or enter financial/late-observation caches.
+
+The typed private transport uses `control_preview {request}`, `control_start
+{request,preview_digest,token}`, `control_collect {token}` and `control_cancel
+{token}`. `request` contains only selector, mode (`control_only` or `nullifier`) and
+32-byte challenge. The client generates the private random collection token and
+cancels on failure; socket delivery failures also schedule cancellation. Start
+returns only Pending, then bounded collection returns one strict attachment and
+consumes it. Tokens and attachment bytes never appear in ordinary status. These
+commands are rejected by RuntimeClient retain/load financial persistence.
+
+Proving uses the existing bounded actor proof pool with an explicitly separate
+Disclosure ticket scope and process-local state. The worker receives one selected
+record, immutable public binding and a zeroizing owned NAM field secret; it never
+receives a wallet, seed or spending witness. Owned witness and private response
+buffers are cleared on drop. Field temporaries, backend allocations and compiler
+copies cannot be comprehensively erased; this is best-effort memory clearing.
+
+Only the client opens `--out`. It writes the strict separate attachment using
+exclusive no-follow mode0600 creation, full synchronization and an owner-private
+0700 parent; existing files and symlinks refuse. The daemon receives no output
+path. Export the unchanged selected record separately with `disclosure-export`.
+Independent `cec-disclosure verify` combines that exact record and attachment with
+public authenticated history and its independently expected challenge. See
+`docs/disclosure/CONTRACT.md` for proof formats, verifier syntax and spent-at-F
+claim limits. S04 adds no snapshot, balance, continuous viewing or recovery grant.
+
+### Selected snapshot v1 (S05)
+
+`snapshot-preview` freezes one nonempty explicit inventory at historical cut F,
+using authenticated `state_hash_at(F)` and signed `native_block_hash_at(F+1)`.
+It resolves selectors once, sorts actual transaction/output identities and
+refuses aliases/duplicates, missing records, wrong assets or creation heights.
+All selected outputs must be ordinary Transfer outputs. Unrelated later head
+advance keeps the approved F/R unchanged; changed records or prefix refuse.
+
+```text
+cec-wallet snapshot-preview --socket /ABS/owner.sock \
+  --selectors incoming:TX_HEX32:0:false,incoming:TX_HEX32:1:true \
+  --assets ASSET_HEX32[,ASSET_HEX32] --creation-start L --creation-end U \
+  --cut F --mode receipt-only|control-only|nullifier \
+  [--challenge AUDITOR_HEX32] \
+  [--coverage selected-records|owner-asserted-snapshot]
+cec-wallet snapshot-generate (same options) --preview-digest CONSENT_HEX32 \
+  --out /ABS/PRIVATE_DIRECTORY/NEW_SNAPSHOT.bin
+```
+
+Selectors are comma-separated `incoming:TX_HEX32:INDEX:INCLUDE_CHANGE` or
+`outgoing:WORKFLOW_HEX16:INDEX:INCLUDE_CHANGE`; the boolean is exactly `true`
+or `false`. Asset IDs form an exact set (CLI sorts; duplicates refuse). Bounds
+are 1–4 rows, 1–4 assets, 1,625 manifest bytes and 18,473 complete bundle bytes.
+Capacity refusal occurs before the proof job; there is no truncation or paging.
+Require `1 <= L <= U <= F` and available signed successor R=F+1. There is no
+whole-wallet enumeration or zero-holdings statement.
+
+Proof modes require the independently issued base challenge. Receipt-only
+forbids challenge and owner assertion, permits a retained foreign-recipient
+opening, and calls no owner-secret prover. Control/NF modes require the actual
+owner secret for every row. Nullifier mode needs its own explicit consent and
+warns that spending remains linkable indefinitely. All modes disclose the full
+asset/amount/owner/rho opening; control-only checks no spent status.
+
+The preview includes the manifest digest M and a distinct consent digest binding
+M, base challenge, mode and assertion. Pass only the approved consent digest to
+generate; deliver M separately to the verifier as the expected inventory.
+`OwnerAssertedSnapshot` means **owner asserted, completeness not independently
+verified**, and is allowed only in control/NF modes. Role labels remain exporter
+assertions. Selected output totals are not income or complete wallet holdings;
+unspent-at-cut is not available-to-spend.
+
+One process-local 120-second job uses the bounded proof workers and exact
+`Snapshot` ticket/result routing, distinct from one-note `Disclosure` jobs and
+financial tickets. The owner rechecks the entire selection/prefix before start
+and delivery. Cancellation, expiry, unreachable replies or one failed row
+produce no success bundle. Private replies do not enter retained financial or
+late-observation caches. No reservations, policy generation, intent/outbox,
+protection/recovery state or financial sends change. The client validates the
+complete strict binary bundle and creates one exclusive no-follow mode0600
+file in a private directory; existing files and symlinks refuse.
+
+The controlled owner component harness uses the shared production command and
+completion dispatcher, frozen-row equality checks, plans/jobs/worker routing and
+private IPC with controlled record/history data, nonempty synthetic financial
+sentinels and real S04 proofs. This is owner-boundary component evidence; the full
+protected-owner journey remains S07 and is not claimed by this harness.
+
+
+### Encrypted snapshot delivery (S06)
+
+```text
+cec-wallet snapshot-generate-encrypted (same snapshot options) \
+  --preview-digest CONSENT_HEX32 --out /ABS/PRIVATE_EXPORTS/NEW.grant \
+  --audit-key-out /ABS/SEPARATE_PRIVATE_KEYS/NEW.key
+```
+
+Reuse the approved snapshot preview; encryption adds no actor command or proof
+lifecycle. Both new absolute destinations are preflighted before owner work.
+Their existing canonical owned directories must be exact mode0700, different
+and non-nested; existing targets, aliases, symlinks and FIFOs refuse. The client
+collects/validates in zeroizing memory, generates a fresh independent age X25519
+identity, then publishes ciphertext first and key second as exclusive durable
+mode0600 files. No wallet database/key loader or intermediate plaintext file is
+used. Ordinary success identifies only the two paths and completed status.
+
+The grant is `CECVAG01` plus raw age ciphertext; authenticated plaintext repeats
+the tag, then a u32 LE bundle length and exact canonical S05 bytes. Maximums:
+32768 grant bytes,18485 plaintext bytes,18473 bundle bytes and256 key-file bytes.
+The key is exactly one canonical native X25519 identity line plus LF. It opens all
+approved fields; it is independent of spending/delivery/recovery/wrapping keys.
+Two-file publication is not atomic: crash/failure can leave private partial output.
+Only still-identical owned creations are cleaned up; uncertain leftovers are
+reported by path. Never reuse an uncertain output/key. A later attempt requires
+a fresh preview/collection, new paths and a fresh key; no financial rollback,
+reservation release, cached plaintext or automatic reproving is introduced.
+
+Transfer ciphertext/public verification inputs separately from the key, delivered
+through a separately controlled confidential channel. Confirm approved M/mode
+independently; proof modes use the auditor's challenge. Standalone
+`cec-disclosure verify-grant --grant FILE --audit-key-file ABS` uses the same
+independent history/expectation arguments and full verifier as `verify-snapshot`,
+after complete authenticated decryption. It needs no owner credentials or socket.
+The verified report is sensitive plaintext; failed authentication, framing, scope,
+context, proof or history produces no success report or partial totals.
+
+Copied keys/ciphertexts/reports can be retained indefinitely and cannot be revoked.
+The interval/cut is no key expiry, and wallet recovery cannot reconstruct this key.
+Fresh export keys do not erase disclosed nullifier linkage. Public framing, size,
+filenames and transfer metadata remain exposed. Encryption establishes no sender
+authorship, recipient exclusivity, complete holdings or stronger monetary claim.
+See [disclosure contract](../../docs/disclosure/CONTRACT.md#s06-encrypted-fixed-snapshot)
+for complete standalone syntax, all three modes and lifecycle limits. The narrow
+[S07 protected-owner integration](../../docs/disclosure/CONTRACT.md#s07-protected-owner-integration)
+uses the actual snapshot CLI at two authenticated cuts of the same incoming rows,
+before and after a genuine spend. It preserves separate approved M and preview
+consent, frozen R=F+1 owner targets, fresh export keys and per-action financial
+nonmutation. S08 merges the explicitly pinned DPoS safeguards and freshly verifies
+those retained receipts/grants with the final candidate in a separate private
+output scope. Original generation remains S07 evidence. See the current entry
+point for the recheck command and pinned handoff location; neither S08 nor the
+original journey completes wider DPoS qualification or authorizes canonical adoption.

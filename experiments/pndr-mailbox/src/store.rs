@@ -5,7 +5,9 @@ use super::protocol::{
 use super::{
     Error, Metrics, Result, metric, private_read, private_root, private_write, verify_db_files,
 };
-use rocksdb::{BlockBasedOptions, Cache, DB, DBRecoveryMode, Options, WriteBatch, WriteOptions};
+use rocksdb::{
+    BlockBasedOptions, Cache, DB, DBRecoveryMode, Options, ReadOptions, WriteBatch, WriteOptions,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -70,6 +72,23 @@ struct AuditedRows {
     admission: Vec<(Vec<u8>, Vec<u8>)>,
     publication: BTreeSet<Vec<u8>>,
     publication_bytes: usize,
+}
+
+// Only one locked audit owns this work. Fresh I/R checks precede the disjoint
+// O scans, and all workers join before accounting or any response callback.
+const AUDIT_OBJECT_WORKERS: usize = 4;
+const AUDIT_LARGE_OBJECT_WORKERS: usize = 8;
+const AUDIT_LARGE_BYTES: u64 = 512 * 1024 * 1024;
+const AUDIT_PARALLEL_BYTES: u64 = 8 * 1024 * 1024;
+struct ObjectAudit<'a> {
+    indexes: &'a BTreeMap<Id, Receipt>,
+    requested: &'a BTreeSet<Id>,
+    retain_payloads: bool,
+}
+#[derive(Default)]
+struct AuditedObjects {
+    lengths: BTreeMap<Id, usize>,
+    payloads: BTreeMap<Id, Vec<u8>>,
 }
 
 const N: &[u8] = b"N\x01";
@@ -690,6 +709,11 @@ impl Store {
         {
             return Err(Error::IntegrityFailure);
         }
+        self.association_limits(&r, self.seq()?)?;
+        self.metrics.add(metric::READBACK, 1);
+        Ok(r)
+    }
+    fn association_limits(&self, r: &Receipt, sequence: u64) -> Result<()> {
         let grant = self
             .config
             .grants
@@ -700,11 +724,10 @@ impl Store {
                     && g.grant().generation == r.fields().generation
             })
             .ok_or(Error::IntegrityFailure)?;
-        if r.fields().length > grant.grant().max_object || r.fields().sequence > self.seq()? {
+        if r.fields().length > grant.grant().max_object || r.fields().sequence > sequence {
             return Err(Error::IntegrityFailure);
         }
-        self.metrics.add(metric::READBACK, 1);
-        Ok(r)
+        Ok(())
     }
     fn prepare_put(
         &self,
@@ -875,7 +898,8 @@ impl Store {
         // while the scan has seen only part of the requested payloads.
         let overhead =
             super::protocol::get_batch_response_length(&vec![1; requests.len()])? - requests.len();
-        let payload_limit = super::protocol::GET_BATCH_MAX_RESPONSE - overhead;
+        let payload_limit = (super::protocol::GET_BATCH_MAX_RESPONSE - overhead)
+            .min(super::protocol::GET_BATCH_MAX_PAYLOAD);
         self.guarded(self.audit_inner_collect(
             &objects,
             payload_limit,
@@ -935,6 +959,103 @@ impl Store {
             finish(counts, associations, ledger)
         })
     }
+    fn audit_object_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        work: &ObjectAudit<'_>,
+    ) -> Result<AuditedObjects> {
+        let mut out = AuditedObjects::default();
+        let mut options = ReadOptions::default();
+        options.set_iterate_lower_bound(start);
+        options.set_iterate_upper_bound(end);
+        let mut iterator = self.db.raw_iterator_opt(options);
+        iterator.seek(start);
+        while iterator.valid() && iterator.key().is_some_and(|key| key < end) {
+            let k = iterator.key().ok_or(Error::IntegrityFailure)?;
+            if k.len() != 66 || k[..2] != *b"O\x01" || k[2..34] != self.config.namespace {
+                return Err(Error::IntegrityFailure);
+            }
+            let id: Id = k[34..66].try_into().unwrap();
+            let receipt = work.indexes.get(&id).ok_or(Error::IntegrityFailure)?;
+            let bytes = iterator.value().ok_or(Error::IntegrityFailure)?;
+            receipt.verify_bytes(bytes, &self.metrics)?;
+            self.metrics.add(metric::READBACK, 1);
+            out.lengths.insert(id, bytes.len());
+            if work.retain_payloads && work.requested.contains(&id) {
+                out.payloads.insert(id, bytes.to_vec());
+            }
+            iterator.next();
+        }
+        iterator.status().map_err(|_| Error::IntegrityFailure)?;
+        Ok(out)
+    }
+    fn audit_objects(&self, work: &ObjectAudit<'_>, claimed_bytes: u64) -> Result<AuditedObjects> {
+        let maximum = if claimed_bytes >= AUDIT_LARGE_BYTES {
+            AUDIT_LARGE_OBJECT_WORKERS
+        } else {
+            AUDIT_OBJECT_WORKERS
+        };
+        let workers = if claimed_bytes >= AUDIT_PARALLEL_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(maximum)
+                .min(work.indexes.len().max(1))
+        } else {
+            1
+        };
+        // The outside bounds cover ALL O rows, not merely expected IDs. An
+        // orphan, malformed version or foreign namespace cannot fall in a gap.
+        let mut bounds = vec![vec![b'O']];
+        for split in 1..workers {
+            let id = work
+                .indexes
+                .keys()
+                .nth(split * work.indexes.len() / workers)
+                .ok_or(Error::IntegrityFailure)?;
+            bounds.push(key(b'O', &[&self.config.namespace, id]));
+        }
+        bounds.push(vec![b'P']);
+        let ranges = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut spawn_error = false;
+            for range in bounds.windows(2).skip(1) {
+                match std::thread::Builder::new().spawn_scoped(scope, || {
+                    self.audit_object_range(&range[0], &range[1], work)
+                }) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        spawn_error = true;
+                        break;
+                    }
+                }
+            }
+            let first = if spawn_error {
+                Err(Error::StorageUnavailable)
+            } else {
+                self.audit_object_range(&bounds[0], &bounds[1], work)
+            };
+            // Join EVERY worker even after a refusal or failed spawn. Inspect
+            // results in key-range order for deterministic refusal precedence.
+            let mut results = vec![first];
+            results.extend(
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or(Err(Error::StorageUnavailable))),
+            );
+            results.into_iter().collect::<Result<Vec<_>>>()
+        })?;
+        let mut out = AuditedObjects::default();
+        for range in ranges {
+            for (id, length) in range.lengths {
+                if out.lengths.insert(id, length).is_some() {
+                    return Err(Error::IntegrityFailure);
+                }
+            }
+            out.payloads.extend(range.payloads);
+        }
+        Ok(out)
+    }
     /// Read responses may keep only their requested, authenticated bytes from
     /// this scan (at most the caller's existing response payload budget).
     /// Every other object is still checked, and nothing survives the request.
@@ -949,27 +1070,33 @@ impl Store {
             BTreeMap<Id, Vec<u8>>,
         ) -> Result<T>,
     ) -> Result<T> {
-        if payload_limit > MAX_OBJECT || requested.len() > super::protocol::GET_BATCH_MAX_COUNT {
+        if payload_limit > super::protocol::GET_BATCH_MAX_PAYLOAD
+            || requested.len() > super::protocol::GET_BATCH_MAX_COUNT
+        {
             return Err(Error::Invalid);
         }
         if self.required(N, journal::MAX_CONFIG12)? != *self.config.raw {
             return Err(Error::IntegrityFailure);
         }
-        let mut objects = BTreeSet::new();
-        let mut indexes = BTreeSet::new();
+        // Fresh metadata belongs to this locked audit only. The bytewise
+        // iterator visits I before R; O is covered by disjoint scans below.
+        let mut indexes = BTreeMap::new();
         let mut retries = BTreeSet::new();
         let mut associations = AuditedAssociations {
             rows: BTreeMap::new(),
         };
         let mut rows = AuditedRows::default();
-        let mut payloads = BTreeMap::new();
-        let mut payload_bytes = 0usize;
-        let mut payload_overflow = false;
         let row_limit = self.catalog_row_limit()?;
+        let sequence = self.seq()?;
+        let claimed_total = self.counts(T)?;
         let mut seen = 0usize;
         let mut iterator = self.db.raw_iterator();
         iterator.seek_to_first();
         while iterator.valid() {
+            if iterator.key().is_some_and(|key| key.first() == Some(&b'O')) {
+                iterator.seek(b"P");
+                continue;
+            }
             seen += 1;
             if seen > row_limit {
                 return Err(Error::IntegrityFailure);
@@ -980,39 +1107,61 @@ impl Store {
                 return Err(Error::IntegrityFailure);
             }
             match k[0] {
-                b'O' | b'I' => {
+                b'I' => {
                     if k.len() != 66
                         || k[2..34] != self.config.namespace
-                        || v.len() > if k[0] == b'O' { MAX_OBJECT } else { 318 }
+                        || v.len() != super::protocol::RECEIPT_LEN
                     {
                         return Err(Error::IntegrityFailure);
                     }
                     let id: Id = k[34..66].try_into().unwrap();
-                    if k[0] == b'O' {
-                        objects.insert(id);
-                        let receipt = self.association_bytes(&id, v)?;
-                        associations.rows.insert(id, (receipt, v.len()));
-                        if requested.contains(&id) && !payload_overflow {
-                            if v.len() <= payload_limit - payload_bytes {
-                                payload_bytes += v.len();
-                                payloads.insert(id, v.to_vec());
-                            } else {
-                                // Keep auditing all rows before the original
-                                // response-bound refusal. Never allocate an
-                                // oversized aggregate or return a partial one.
-                                payloads.clear();
-                                payload_overflow = true;
-                            }
-                        }
-                    } else {
-                        indexes.insert(id);
+                    let receipt = Receipt::verify(
+                        v,
+                        &self.audit_pin,
+                        &self.config.namespace,
+                        &id,
+                        &self.metrics,
+                    )
+                    .map_err(|_| Error::IntegrityFailure)?;
+                    self.association_limits(&receipt, sequence)?;
+                    // One exact signed receipt must own each retry key. A set
+                    // comparison alone would collapse two objects claiming it.
+                    if !retries.insert(key(
+                        b'R',
+                        &[
+                            &self.config.namespace,
+                            &receipt.fields().put_grant,
+                            &receipt.fields().put_request,
+                        ],
+                    )) {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    indexes.insert(id, receipt);
+                    if indexes.len() > self.config.limits.objects as usize {
+                        return Err(Error::IntegrityFailure);
                     }
                 }
                 b'R' => {
                     if k.len() != 98 || k[2..34] != self.config.namespace || v.len() != 318 {
                         return Err(Error::IntegrityFailure);
                     }
-                    retries.insert(k.to_vec());
+                    if !retries.remove(k) {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    let object: Id = v[170..202].try_into().unwrap();
+                    let receipt = indexes.get(&object).ok_or(Error::IntegrityFailure)?;
+                    if receipt.bytes() != v
+                        || k != key(
+                            b'R',
+                            &[
+                                &self.config.namespace,
+                                &receipt.fields().put_grant,
+                                &receipt.fields().put_request,
+                            ],
+                        )
+                    {
+                        return Err(Error::IntegrityFailure);
+                    }
                 }
                 b'Q' => {
                     if k.len() != 66
@@ -1067,8 +1216,41 @@ impl Store {
             iterator.next();
         }
         iterator.status().map_err(|_| Error::IntegrityFailure)?;
-        if objects != indexes || objects.len() > self.config.limits.objects as usize {
+        if !retries.is_empty() {
             return Err(Error::IntegrityFailure);
+        }
+        // Signed I lengths bound allocation before workers start. Every copied
+        // O must match that exact length/hash first; disjoint ranges and unique
+        // IDs keep the sum within the existing request-wide payload budget.
+        // Oversize requests cache nothing but still complete every fresh check.
+        let retain_payloads = requested
+            .iter()
+            .try_fold(0usize, |used, id| {
+                let length = indexes
+                    .get(id)
+                    .map_or(0, |receipt| receipt.fields().length as usize);
+                used.checked_add(length)
+                    .filter(|next| *next <= payload_limit)
+            })
+            .is_some();
+        let work = ObjectAudit {
+            indexes: &indexes,
+            requested,
+            retain_payloads,
+        };
+        let objects = self.audit_objects(&work, claimed_total.bytes)?;
+        if objects.lengths.keys().ne(indexes.keys())
+            || seen
+                .checked_add(objects.lengths.len())
+                .ok_or(Error::IntegrityFailure)?
+                > row_limit
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        for (id, receipt) in indexes {
+            associations
+                .rows
+                .insert(id, (receipt, objects.lengths[&id]));
         }
         let mut total = Counts::default();
         let mut quotas: BTreeMap<Id, Counts> = self
@@ -1078,7 +1260,6 @@ impl Store {
             .filter(|g| g.grant().right == 1)
             .map(|g| (g.grant().id, Counts::default()))
             .collect();
-        let mut expected_retries = BTreeSet::new();
         let mut sequences = BTreeSet::new();
         for (receipt, length) in associations.rows.values() {
             let f = receipt.fields();
@@ -1090,14 +1271,9 @@ impl Store {
                 .get_mut(&f.put_grant)
                 .ok_or(Error::IntegrityFailure)?;
             *q = q.plus(*length)?;
-            expected_retries.insert(key(
-                b'R',
-                &[&self.config.namespace, &f.put_grant, &f.put_request],
-            ));
         }
-        if retries != expected_retries
-            || self.seq() != Ok(total.objects as u64)
-            || self.counts(T)? != total
+        if sequence != total.objects as u64
+            || claimed_total != total
             || self.counts(&key(b'U', &[&self.config.namespace]))? != total
             || !total.within(self.config.limits.objects, self.config.limits.bytes)
         {
@@ -1118,7 +1294,7 @@ impl Store {
         self.journal_audit()?;
         self.publication_audit(ledger.as_ref(), &associations, &rows)?;
         self.migration_audit()?;
-        finish(total, &associations, ledger.as_ref(), payloads)
+        finish(total, &associations, ledger.as_ref(), objects.payloads)
     }
     #[cfg(test)]
     pub fn test_oracle(&self) -> Result<[u64; 6]> {

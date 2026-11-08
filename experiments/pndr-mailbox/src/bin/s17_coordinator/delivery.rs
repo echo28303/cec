@@ -425,8 +425,10 @@ fn catalog_until(
         Ok((head, verifier))
     })?;
     let capacity = e.read().grant().capacity;
-    let current = matches!(capacity, w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1)
-        && l::is_s28_path(endpoint);
+    let current = matches!(
+        capacity,
+        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1
+    ) && l::is_s28_path(endpoint);
     let mut offset = 0;
     while offset < head.count() {
         l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
@@ -781,37 +783,20 @@ fn original_response_tag(_capacity: w::Capacity) -> &'static [u8] {
 }
 
 fn parse_original_scopes(raw: &[u8]) -> Result<(w::Capacity, Vec<OriginalReadScope>)> {
-    let mut r = l::Cursor::new(raw);
-    r.tag(b"PNDRS17RK\x01")?;
-    let m = Metrics::default();
-    let mut scopes = Vec::with_capacity(2);
-    let mut capacity = None;
-    for _ in 0..2 {
-        let endpoint = r.path()?;
-        let pin = p::Pin::new(r.array()?, r.array()?, &m)?;
-        let namespace = r.array()?;
-        let cat = r.array()?;
-        let config = r.array()?;
-        let account = r.array()?;
-        let policy = r.array()?;
-        let max = u64::from_be_bytes(r.array()?);
-        let generation = u64::from_be_bytes(r.array()?);
-        let discover = c::Discover::parse(r.take(c::CAP_LEN11)?, &pin, &m)?;
-        let read = p::Capability::parse(r.take(p::CAP_LEN)?, &pin, &m)?;
-        let enrollment = c::Enrollment::new(
-            pin, namespace, cat, config, max, account, policy, generation, discover, read, &m,
-        )?;
-        let selected = enrollment.read().grant().capacity;
-        l::need(capacity.is_none_or(|prior| prior == selected))?;
-        capacity = Some(selected);
-        scopes.push(OriginalReadScope {
-            endpoint,
-            enrollment,
-        });
-    }
-    // Validate the entire original kit before contacting either domain.
-    r.end()?;
-    Ok((capacity.ok_or(Error::Denied)?, scopes))
+    let (capacity, scopes) = pndr_mailbox::account_view::decode_original(raw)?;
+    let scopes = scopes
+        .into_iter()
+        .map(|scope| {
+            let endpoint = std::str::from_utf8(&scope.endpoint).map_err(|_| Error::Invalid)?;
+            // Keep the existing maintained-reader root guard after pure decode.
+            l::inside(Path::new(endpoint))?;
+            Ok(OriginalReadScope {
+                endpoint: PathBuf::from(endpoint),
+                enrollment: scope.enrollment,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((capacity, scopes))
 }
 
 fn s12_imported_discovery(kit: &Path) -> Option<(PathBuf, bool)> {
@@ -830,6 +815,26 @@ fn s12_imported_discovery(kit: &Path) -> Option<(PathBuf, bool)> {
             .find(|(name, _)| kit.as_os_str() == inputs.join(name).as_os_str())
             .map(|(_, receive)| (run.join("q"), receive))
     })
+}
+
+fn w03_imported_root(root: &Path) -> bool {
+    pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+        .iter()
+        .any(|expected| root == Path::new(expected))
+}
+fn w03_imported_discovery(kit: &Path) -> Option<(PathBuf, bool)> {
+    pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+        .into_iter()
+        .find_map(|selected| {
+            let run = Path::new(selected);
+            ["p", "q"].into_iter().find_map(|owner| {
+                let inputs = run.join("restored").join(owner).join("original-inputs");
+                [("receive-discovery", true), ("change-discovery", false)]
+                    .into_iter()
+                    .find(|(name, _)| kit.as_os_str() == inputs.join(name).as_os_str())
+                    .map(|(_, receive)| (run.join(owner), receive))
+            })
+        })
 }
 
 fn authenticate_sender_original(root: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
@@ -890,7 +895,11 @@ fn authenticate_s12_imported_scopes(
 ) -> Result<()> {
     let run = l::current_local_root(root).ok_or(Error::Denied)?;
     l::need(
-        l::is_bob_same_pair_recovery_root(&run) && root.as_os_str() == run.join("q").as_os_str(),
+        (l::is_bob_same_pair_recovery_root(&run) && root.as_os_str() == run.join("q").as_os_str())
+            || (w03_imported_root(&run)
+                && ["p", "q"]
+                    .into_iter()
+                    .any(|owner| root.as_os_str() == run.join(owner).as_os_str())),
     )?;
     imported_original_context(original, own, anchored, w::Capacity::DposI5LocalV1)?;
     if receive {
@@ -902,7 +911,9 @@ fn authenticate_s12_imported_scopes(
 }
 
 fn authenticate_current_delivery_original(kit: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
-    if let Some((root, receive)) = s12_imported_discovery(kit) {
+    if let Some((root, receive)) =
+        s12_imported_discovery(kit).or_else(|| w03_imported_discovery(kit))
+    {
         let inputs = kit.parent().ok_or(Error::Denied)?;
         let original = l::read(&inputs.join("original"), 160)?;
         let own = l::read(&inputs.join("enrollment"), 16384)?;
@@ -1029,6 +1040,185 @@ pub(super) fn retrieve_current_original(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod original_scope_tests {
     use super::*;
+    #[test]
+    fn w03_imported_discovery_requires_exact_attempt_owner_and_original_input_leaf() {
+        for selected in pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS {
+            let run = Path::new(selected);
+            for owner in ["p", "q"] {
+                let inputs = run.join("restored").join(owner).join("original-inputs");
+                for (name, receive) in [("receive-discovery", true), ("change-discovery", false)] {
+                    assert_eq!(
+                        w03_imported_discovery(&inputs.join(name)),
+                        Some((run.join(owner), receive))
+                    );
+                    for path in [
+                        run.parent()
+                            .unwrap()
+                            .join("r3/restored")
+                            .join(owner)
+                            .join("original-inputs")
+                            .join(name),
+                        run.join("restored/r/original-inputs").join(name),
+                        run.join("restored/bob/original-inputs").join(name),
+                        run.join("imports").join(owner).join("originals").join(name),
+                        run.join("w").join(owner).join(name),
+                        PathBuf::from(format!("{}/./{name}", inputs.display())),
+                        PathBuf::from(format!("{}/../original-inputs/{name}", inputs.display())),
+                        inputs.join(format!("{name}-other")),
+                    ] {
+                        assert!(w03_imported_discovery(&path).is_none());
+                    }
+                    let mut request = b"PNDRS17D\x01\x03".to_vec();
+                    path_blob(&mut request, &inputs.join(name)).unwrap();
+                    path_blob(&mut request, &run.join("recovery-checks/delivery-objects")).unwrap();
+                    assert!(current_original_request(&request).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only genuine selected W03 restored/service authority; no network or original device"]
+    fn w03_imported_discovery_authenticates_signed_scopes_and_refuses_substitution() -> Result<()> {
+        let run =
+            PathBuf::from(std::env::var_os("CEC_W03_S07_AUTHORITY_ROOT").ok_or(Error::Denied)?);
+        let owner = std::env::var("CEC_W03_S07_AUTHORITY_OWNER").map_err(|_| Error::Denied)?;
+        l::need(w03_imported_root(&run) && matches!(owner.as_str(), "p" | "q"))?;
+        let root = run.join(&owner);
+        let inputs = run.join("restored").join(&owner).join("original-inputs");
+        let mut paths = vec![
+            inputs.join("original"),
+            inputs.join("enrollment"),
+            inputs.join("receive-discovery"),
+            inputs.join("change-discovery"),
+            root.join("enrollment"),
+            root.join("original-recovery-kit"),
+            root.join("original-kit-binding"),
+        ];
+        paths.extend(["sa", "sb", "ra", "rb"].map(|name| root.join(name).join("config")));
+        let snapshot = || -> Result<Vec<p::Id>> {
+            paths
+                .iter()
+                .map(|path| {
+                    Ok(p::hash(
+                        &l::read(path, j::MAX_CONFIG12)?,
+                        &Metrics::default(),
+                    ))
+                })
+                .collect()
+        };
+        let before = snapshot()?;
+        let original = l::read(&inputs.join("original"), 160)?;
+        let own = l::read(&inputs.join("enrollment"), 16384)?;
+        let anchored = l::read(&root.join("enrollment"), 16384)?;
+        let receive_raw = l::read(&inputs.join("receive-discovery"), 4096)?;
+        let (_, receiving) = parse_original_scopes(&receive_raw)?;
+        for (name, receive) in [("receive-discovery", true), ("change-discovery", false)] {
+            let kit = inputs.join(name);
+            let raw = l::read(&kit, 4096)?;
+            let (capacity, scopes) = parse_original_scopes(&raw)?;
+            assert_eq!(capacity, w::Capacity::DposI5LocalV1);
+            authenticate_current_delivery_original(&kit, &scopes)?;
+            let check = |endpoint: &Path,
+                         scopes: &[OriginalReadScope],
+                         original: &[u8],
+                         own: &[u8],
+                         anchored: &[u8],
+                         receiving: Option<&[OriginalReadScope]>| {
+                authenticate_s12_imported_scopes(
+                    endpoint, receive, scopes, original, own, anchored, receiving,
+                )
+            };
+            check(&root, &scopes, &original, &own, &anchored, Some(&receiving))?;
+            let mut wrong_original = original.to_vec();
+            wrong_original[0] ^= 1;
+            assert!(
+                check(
+                    &root,
+                    &scopes,
+                    &wrong_original,
+                    &own,
+                    &anchored,
+                    Some(&receiving)
+                )
+                .is_err()
+            );
+            let mut wrong_own = own.to_vec();
+            wrong_own[0] ^= 1;
+            assert!(
+                check(
+                    &root,
+                    &scopes,
+                    &original,
+                    &wrong_own,
+                    &anchored,
+                    Some(&receiving)
+                )
+                .is_err()
+            );
+            let mut wrong_anchor = anchored.to_vec();
+            wrong_anchor[0] ^= 1;
+            assert!(
+                check(
+                    &root,
+                    &scopes,
+                    &original,
+                    &own,
+                    &wrong_anchor,
+                    Some(&receiving)
+                )
+                .is_err()
+            );
+            let mut swapped = scopes.clone();
+            swapped.swap(0, 1);
+            assert!(
+                check(
+                    &root,
+                    &swapped,
+                    &original,
+                    &own,
+                    &anchored,
+                    Some(&receiving)
+                )
+                .is_err()
+            );
+            let mut crossed = scopes.clone();
+            crossed[0].endpoint = run
+                .join(if owner == "p" { "q" } else { "p" })
+                .join("ra/m.sock");
+            assert!(
+                check(
+                    &root,
+                    &crossed,
+                    &original,
+                    &own,
+                    &anchored,
+                    Some(&receiving)
+                )
+                .is_err()
+            );
+            assert!(
+                check(
+                    &run.join("r"),
+                    &scopes,
+                    &original,
+                    &own,
+                    &anchored,
+                    Some(&receiving)
+                )
+                .is_err()
+            );
+            if !receive {
+                assert!(check(&root, &scopes, &original, &own, &anchored, None).is_err());
+            }
+            let mut wrong_raw = raw.to_vec();
+            *wrong_raw.last_mut().ok_or(Error::Invalid)? ^= 1;
+            assert!(parse_original_scopes(&wrong_raw).is_err());
+        }
+        assert!(snapshot()? == before);
+        Ok(())
+    }
+
     #[test]
     fn s12_current_role3_rejects_other_roles_formats_and_crossed_roots_before_io() -> Result<()> {
         let run = Path::new(l::PRIVATE_NAM_S12_PREFLIGHT);
