@@ -40,6 +40,15 @@ def rpc(node,path):
     with OPENER.open(node['rpc']+path,timeout=5) as response:raw=response.read(4*1024*1024+1)
     need(0<len(raw)<=4*1024*1024,'BOUNDED_RPC');value=json.loads(raw);need('error' not in value and 'result' in value,'RPC_RESULT');return raw,value['result']
 
+def update_key(update):
+    # Pinned Comet ABCI protobuf JSON differs from validator/genesis key JSON.
+    # Decode once and compare key bytes; omitted protobuf power means zero.
+    key=update['pub_key']['Sum']
+    need(key['type']=='tendermint.crypto.PublicKey_Ed25519','UPDATE_KEY_TYPE')
+    raw=base64.b64decode(key['value']['ed25519'],validate=True)
+    need(len(raw)==32,'UPDATE_KEY_LENGTH')
+    return raw
+
 def preflight(args,artifacts):
     need(not ROOT.exists(),'FRESH_ROOT_REQUIRED_NO_AUTOMATIC_RETRY')
     store=artifacts.Store(create=False);build_id,build=store.select(args.artifact_build)
@@ -102,7 +111,7 @@ def execute(args,store,build,before,lab):
             nodes.append({'index':i,'rpc':f'http://127.0.0.1:{ports[1]}','abci':f'127.0.0.1:{ports[0]}','p2p':f'127.0.0.1:{ports[2]}','node_id':node_id,'public_key_hex':base64.b64decode(key['value'],validate=True).hex(),'pub_key':key})
         save(ROOT/'network.json',{'schema':'cec-s07-p3-loopback-v1','nodes':nodes})
         owned.finite('initialize-application',app_args,300,{'CEC_S07_NATIVE_PHASE':'init'})
-        public=read(ROOT/'public.json');powers={p['consensus_hex']:p['power'] for p in public['powers']}
+        public=read(ROOT/'public.json');offender_key=bytes.fromhex(public['offender_consensus_hex']);powers={p['consensus_hex']:p['power'] for p in public['powers']}
         genesis=read(ROOT/'v0/engine/config/genesis.json');genesis.update(chain_id=public['chain_id'],initial_height='1',app_hash=public['app_hash_hex'].upper(),app_state=public['app_state'])
         # Ordinary evidence/maturity clocks stay unchanged. Only epoch length is
         # the maintained five-block local profile selected by the compiled app.
@@ -154,10 +163,10 @@ def execute(args,store,build,before,lab):
                 for kind in ('block','commit','validators','block_results'):
                     raw,result=rpc(n,f'/{kind}?height={height}'+('&per_page=100' if kind=='validators' else ''));put(directory/f'{kind}-{height}.json',raw)
             _,at_h=rpc(n,f'/block_results?height={h}')
-            need(any(u['pub_key']==nkey and int(u['power'])==0 for u in at_h.get('validator_updates',[]) for nkey in [next(p['pub_key'] for p in nodes if p['public_key_hex']==public['offender_consensus_hex'])]),'ACTUAL_ZERO_POWER_UPDATE_AT_H')
+            need(any(update_key(u)==offender_key and int(u.get('power','0'))==0 for u in at_h.get('validator_updates',[])),'ACTUAL_ZERO_POWER_UPDATE_AT_H')
             for height in (h,h+1,h+2,h+3):
-                _,vals=rpc(n,f'/validators?height={height}&per_page=100');keys={base64.b64decode(v['pub_key']['value'],validate=True).hex() for v in vals['validators']}
-                need((public['offender_consensus_hex'] in keys)==(height<h+2),'ACTUAL_H_PLUS_TWO_EXCLUSION')
+                _,vals=rpc(n,f'/validators?height={height}&per_page=100');keys={base64.b64decode(v['pub_key']['value'],validate=True) for v in vals['validators']}
+                need((offender_key in keys)==(height<h+2),'ACTUAL_H_PLUS_TWO_EXCLUSION')
                 if height in (h+2,h+3):
                     _,block=rpc(n,f'/block?height={height}')
                     need(len(block['block']['last_commit']['signatures'])==(4 if height==h+2 else 3),'ACTUAL_LAST_COMMIT_DUTY_H_PLUS_THREE')

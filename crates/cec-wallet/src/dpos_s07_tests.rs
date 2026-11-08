@@ -1274,9 +1274,9 @@ fn genuine_tombstoned_source_owner_continuation_and_archive() {
     assert!(assets(&core, &original.metadata) > Units::ZERO);
     assert!(state.diagnostics_for(source).unwrap().backing > Units::ZERO);
 
-    // A genuine owner authorizes a positive partial move AFTER effective
+    // A genuine owner authorizes a positive full move AFTER effective
     // exclusion. No operator owner secret is used in either continuation.
-    let move_units = Units::new(original.metadata.units.get() / 2).unwrap();
+    let move_units = original.metadata.units;
     let movement = crate::dpos_move::prepare_dpos_move_request(
         state,
         old,
@@ -1288,12 +1288,9 @@ fn genuine_tombstoned_source_owner_continuation_and_archive() {
     )
     .unwrap();
     let moved = commit(&mut core, &mut old_store, &movement); // h9
-    let active = claim(&mut old_store, &moved, 0);
-    let move_reserved = claim(&mut old_store, &moved, 1);
-    assert_eq!(
-        active.metadata.units.get() + move_reserved.metadata.units.get(),
-        original.metadata.units.get()
-    );
+    assert_eq!(moved.public().unwrap().outputs.len(), 1);
+    let move_reserved = claim(&mut old_store, &moved, 0);
+    assert_eq!(move_reserved.metadata.units, original.metadata.units);
     let original_nf = original
         .nullifier(
             initial.staking().unwrap().binding(),
@@ -1307,8 +1304,8 @@ fn genuine_tombstoned_source_owner_continuation_and_archive() {
         crate::dpos_move::prepare_dpos_move_request(
             core.ledger.staking().unwrap(),
             later,
-            active.clone(),
-            active.metadata.units,
+            original.clone(),
+            original.metadata.units,
             destination,
             initial.descriptor().nam_context().identity(),
             core.ledger.root(),
@@ -1359,33 +1356,53 @@ fn genuine_tombstoned_source_owner_continuation_and_archive() {
         "tombstoned destination rejects new owner movement"
     );
 
-    // The same beneficial owner independently exits all remaining source
-    // principal. The completed tombstone and its debt do not trap it.
+    // The independent later owner fully exits its protected entry from the
+    // same tombstoned source. It owes none of the older owner's assessment.
+    let later_principal_value = assets(&core, &later_active.metadata);
+    assert!(later_principal_value.get() >= principal * dpos::Q);
     let exit = continuation(
         &core,
-        old,
-        active.clone(),
+        later,
+        later_active.clone(),
         Action::RequestExit,
-        Some(active.metadata.units.get()),
+        Some(later_active.metadata.units.get()),
     );
-    let exited = commit(&mut core, &mut old_store, &exit); // h14
-    let reserved = claim(&mut old_store, &exited, 0);
+    let exited = commit(&mut core, &mut later_store, &exit); // h14
+    let reserved = claim(&mut later_store, &exited, 0);
     let request = reserved.metadata.reservation;
     while core.ledger.height() < 17 {
         core.apply(None);
     }
-    assert_eq!(
+    let exit_effective_height = core
+        .ledger
+        .staking()
+        .unwrap()
+        .result(request)
+        .unwrap()
+        .effective_height;
+    // Already inactive with no future backing promise: R01/30C.1.
+    assert_eq!(exit_effective_height, 14);
+    let final_exit = realize_exit(&mut core, &mut later_store, later, reserved); // h18
+    assert_eq!(final_exit.metadata.target_lineage, request);
+    assert!(assets(&core, &final_exit.metadata).get() >= principal * dpos::Q);
+    assert!(
         core.ledger
             .staking()
             .unwrap()
-            .result(request)
-            .unwrap()
-            .effective_height,
-        17
+            .claim_spent(exit.statement.nullifiers[0].bytes())
     );
-    let final_exit = realize_exit(&mut core, &mut old_store, old, reserved); // h18
-    assert_eq!(final_exit.metadata.target_lineage, request);
-    assert!(assets(&core, &final_exit.metadata) > Units::ZERO);
+    assert!(
+        !core.ledger.staking().unwrap().claim_spent(
+            final_exit
+                .nullifier(
+                    initial.staking().unwrap().binding(),
+                    dpos::Artifacts::profile(),
+                    later.field(),
+                )
+                .unwrap()
+                .bytes()
+        )
+    );
     core.apply(None); // h19 authenticates prior owner result and new surviving rewards
     core.finish_signed();
     public_positions(&mut old_store, &mut core);
@@ -1396,7 +1413,7 @@ fn genuine_tombstoned_source_owner_continuation_and_archive() {
         &mut core,
         &mut old_store,
         &mut later_store,
-        final_exit
+        destination_claim
             .commitment(
                 initial.staking().unwrap().binding(),
                 dpos::Artifacts::profile(),
@@ -1424,7 +1441,10 @@ fn genuine_tombstoned_source_owner_continuation_and_archive() {
         "evidence_height": 6, "exclusion_height": 8,
         "protected_entry_effective_height": 7,
         "post_exclusion_move_effective_height": 12,
-        "owner_exit_effective_height": 17,
+        "later_owner_exit_effective_height": exit_effective_height,
+        "later_principal_atoms": principal,
+        "later_exit_quanta": assets(&core, &final_exit.metadata).get(),
+        "move_shape": "full",
         "nominal_quanta": assessment.nominal.get(), "collected_quanta": assessment.collected.get(),
         "debt_quanta": state.monetary_assessment(source).unwrap().debt.get(),
         "live_native_runs": 0, "provider_runs": 0, "lost_device_requalification": false,
