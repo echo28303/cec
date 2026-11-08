@@ -3584,7 +3584,38 @@ impl Run {
         // Discovery's actor has stopped and joined. Both fixed-target snapshots
         // now share one published owner; view queries still check the current
         // protected selection and attached publication authority.
-        let mut state = self.published(owner, &self.config(owner, target, false)?)?;
+        let final_reopen = label == "final" && owner == 1;
+        need(
+            !final_reopen || self.restored_bob_selected(),
+            "S06_FINAL_RESTORED_OWNER",
+        )?;
+        let config = self.config(owner, target, false)?;
+        let opened_at = Instant::now();
+        let opened = self.published(owner, &config);
+        if final_reopen {
+            eprintln!(
+                "DPOS_FINAL_SNAPSHOT_COST stage=PUBLISHED_OPEN elapsed_ms={} ok={}",
+                opened_at.elapsed().as_millis(),
+                opened.is_ok(),
+            );
+        }
+        let mut state = opened?;
+        let recovery_reopen = if final_reopen {
+            let checked_at = Instant::now();
+            let checked = self.s06_recovery_checks_with_owner(target, true, &config, &mut state);
+            eprintln!(
+                "DPOS_FINAL_SNAPSHOT_COST stage=RECOVERY_CHECKS elapsed_ms={} ok={}",
+                checked_at.elapsed().as_millis(),
+                checked.is_ok(),
+            );
+            let path = checked?;
+            Some(json!({
+                "path":ck(path.strip_prefix(&self.root), "S06_RECOVERY_WITNESS_PATH")?,
+                "sha256":pin(&path)?.sha256_hex,
+            }))
+        } else {
+            None
+        };
         self.snapshot_with_owner(owner, target, &snapshot_label, &mut state)?;
         let staking = ck(state.view.staking(), "S06_STAKING_HISTORY")?.ok_or("S06_STAKING")?;
         let pools = staking.pool_ids().into_iter().map(|id| {
@@ -3760,7 +3791,7 @@ impl Run {
                 .root
                 .join("results")
                 .join(format!("snapshot-{label}-{owner}.json")),
-            &json!({"height":staking.height(),"seconds":staking.seconds(),"power":power,"pools":pools,
+            &json!({"height":staking.height(),"seconds":staking.seconds(),"power":power,"pools":pools,"recovery_reopen":recovery_reopen,
                 "entries":entries,"moves":moves,"exits":exits,"entitlements":entitlements,"claims":claims,"epoch_funding":epoch_funding,"whole_system":whole_system,"funded_subsidy_atoms":staking.funded_subsidy_atoms().to_string(),
                 "funded_fee_atoms":staking.funded_fee_atoms().to_string(),"latest_reward_atoms":funding.reward_atoms}),
         )

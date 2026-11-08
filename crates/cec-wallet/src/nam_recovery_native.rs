@@ -1836,11 +1836,26 @@ impl Run {
         need(self.s06_journey(), "S06_RECOVERED_CHECK_SCOPE")?;
         let config = self.recovery_config(target, false)?;
         let mut owner = self.published(1, &config)?;
+        self.s06_recovery_checks_with_owner(target, reopened, &config, &mut owner)
+            .map(|_| ())
+    }
+
+    pub(super) fn s06_recovery_checks_with_owner(
+        &self,
+        target: u64,
+        reopened: bool,
+        config: &Value,
+        owner: &mut Owner,
+    ) -> Check<PathBuf> {
+        need(
+            self.s06_journey() && owner.root == self.owner(1),
+            "S06_RECOVERED_CHECK_SCOPE",
+        )?;
         // Direct published-open restores the selected view. Advance the same
         // successor through ordinary authenticated history before inspecting a
         // later captured bound; this is not another recovery or FENCE.
         ck(
-            self.services(&config)?.advance_history(
+            self.services(config)?.advance_history(
                 &mut owner.wallet,
                 &mut owner.view,
                 target,
@@ -1922,6 +1937,7 @@ impl Run {
             "healthy_original_pair":true,"disk_reopened":true,"inventory":inventory,
             "note_associations":associations,"scope":"authenticated-mixed-liquid-funded-entry-move-exit-history",
             "new_financial_approval_or_proof":false}),
-        )
+        )?;
+        Ok(path)
     }
 }

@@ -306,6 +306,23 @@ def fee_component_budget(root, digest, original_deadline, owner_build, provider_
     return value
 
 
+def require_final_reopen(root, snapshot):
+    """The final snapshot's fresh restored owner also owns the recovery checks."""
+    height = snapshot.get('height')
+    reference = snapshot.get('recovery_reopen')
+    need(type(height) is int and height > 0 and isinstance(reference,dict)
+         and set(reference) == {'path','sha256'} and isinstance(reference.get('path'),str)
+         and re.fullmatch(rf'recovery-reopen-s06-at-{height}-[0-9]+\.json',reference['path']) is not None
+         and sha(root/reference['path']) == reference['sha256'], 'S06_FINAL_REOPEN_WITNESS')
+    value = read(root/reference['path'])
+    need(value.get('status') == 'PASS' and value.get('height') == height
+         and all(value.get(key) is True for key in ('original_kit_only','healthy_original_pair','disk_reopened'))
+         and value.get('new_financial_approval_or_proof') is False
+         and value.get('scope') == 'authenticated-mixed-liquid-funded-entry-move-exit-history',
+         'S06_FINAL_REOPEN_CHECKS')
+    return reference
+
+
 def move_confirmation_continuation(root, deadline):
     """Bind the one original failed resident Confirm; never authorize another plan."""
     label = 'restored-realize-move'
@@ -1949,8 +1966,8 @@ class Journey(base.Journey):
                 # The following original Submit has its own fresh dispatch gate.
                 self.settle('restored-realize-pending',1,lambda:self.claim_operation(1,[12],target_pool,'realize_entry'))
             self.refund_entry_residuals(1)
-            self.step('recovery-reopen')
             final = self.snapshot('final')
+            require_final_reopen(root,final)
             destination_claim = next(c for c in final['claims'] if c['claim'] in moved_ids and c['class'] == 3 and c['pool'] == target_pool)
             need(destination_claim['units'] == move_quote['destination_units'],'S06_MOVE_REALIZATION_DOES_NOT_REPRICE')
             need(len(final['power']) == 3 and final['latest_reward_atoms'] == 4000000

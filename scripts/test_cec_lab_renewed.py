@@ -3015,6 +3015,29 @@ class S06ConfirmationContinuationTests(unittest.TestCase):
 class S06SnapshotProducerLineageTests(unittest.TestCase):
     load = S06FastControllerTests.load
 
+    def test_final_snapshot_requires_exact_height_and_authenticated_reopen_witness(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);ns=self.load(root,'require_final_reopen')
+            path=root/'recovery-reopen-s06-at-40-0.json'
+            witness=dict(status='PASS',height=40,original_kit_only=True,healthy_original_pair=True,
+                disk_reopened=True,new_financial_approval_or_proof=False,
+                scope='authenticated-mixed-liquid-funded-entry-move-exit-history')
+            path.write_text(json.dumps(witness))
+            reference=dict(path=path.name,sha256=ns['sha'](path))
+            snapshot=dict(height=40,recovery_reopen=reference)
+            self.assertEqual(ns['require_final_reopen'](root,snapshot),reference)
+            for value in [dict(snapshot,height=41),dict(snapshot,recovery_reopen=None),
+                          dict(snapshot,recovery_reopen=dict(reference,path='../'+path.name)),
+                          dict(snapshot,recovery_reopen=dict(reference,sha256='00'*32))]:
+                with self.assertRaisesRegex(RuntimeError,'^S06_FINAL_REOPEN_WITNESS$'):
+                    ns['require_final_reopen'](root,value)
+            for field,value in [('height',39),('disk_reopened',False),('original_kit_only',False),
+                                ('healthy_original_pair',False),('new_financial_approval_or_proof',True),('status','FAIL')]:
+                path.write_text(json.dumps(dict(witness,**{field:value})))
+                snapshot['recovery_reopen']=dict(reference,sha256=ns['sha'](path))
+                with self.assertRaisesRegex(RuntimeError,'^S06_FINAL_REOPEN_CHECKS$'):
+                    ns['require_final_reopen'](root,snapshot)
+
     def test_multi_output_selection_keeps_exact_producer_and_current_sdk_boundary(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);(root/'results').mkdir();(root/'requests').mkdir()
