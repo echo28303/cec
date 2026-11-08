@@ -303,6 +303,11 @@ finality. Accountable downtime/censorship and general emitted-move/zero-backing
 completion remain separate open S07 requirements; this policy does not activate
 S08 or public admission.
 
+## Retained I5 owner recovery and exit contract
+
+The following applies to the separately authorized I5 journey. It grants no
+recovery or post-terminal signing authority under S07-H01.
+
 A restart reopens the same guarded node, monetary state, original identities,
 scheduled/history state and private signing history. Restoring the offline
 owner uses its original saved recovery material, authenticated PNDR services and

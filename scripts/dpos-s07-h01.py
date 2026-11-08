@@ -112,7 +112,10 @@ def execute(args,store,build,before,lab):
                 except (OSError,ValueError,KeyError):height=0
                 need(height<=MAX_HEIGHT,'NATIVE_HEIGHT_BOUND');answer.append(height)
             return answer
-        while min(heights())<2:
+        # The native evidence pool reads canonical commit 2 from block 3,
+        # not RPC's seen-commit fallback. This authenticates prior evidence
+        # history; the eventual terminal H still needs no H+1.
+        while min(heights())<3:
             need(time.monotonic()<deadline,'NATIVE_STARTUP_BUDGET');time.sleep(.25)
         rejected,admission=rpc(nodes[0],'/broadcast_tx_sync?tx=0x01')
         put(ROOT/'financial-admission-refusal.json',rejected)

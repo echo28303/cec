@@ -57,8 +57,10 @@ records its completed isolated financial, recovery and stopped-replay scope.
 DPoS includes [S07 terminal evidence, historical collection
 and composed H+2 exclusion](docs/dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
 The scoped [S07-H01 continuation](docs/dpos-native-exit.md#s07-h01-terminal-commit-and-halt)
-adds terminal commit-and-halt for empty eligibility. Accountable downtime,
-censorship and general emitted-move/zero-backing completion remain unresolved;
+adds terminal commit-and-halt for empty eligibility. Component checks pass;
+native terminal acceptance remains BLOCKED after the one fixture stopped before
+evidence inclusion. Accountable downtime, censorship and general
+emitted-move/zero-backing completion remain unresolved;
 whole-S07 qualification and public activation stay closed.
 
 The selected NAM development plan is complete through its documentation handoff.

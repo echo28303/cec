@@ -20,6 +20,7 @@ import (
 	sm "github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/store"
 	"github.com/cometbft/cometbft/types"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 )
 
 func terminalResult(g *guard, hash []byte, height int64) (*abci.RequestFinalizeBlock, *abci.ResponseFinalizeBlock) {
@@ -33,6 +34,83 @@ func terminalResult(g *guard, hash []byte, height int64) (*abci.RequestFinalizeB
 		{Key: "context", Value: g.bound.CECConfigHash},
 	}}}
 	return request, response
+}
+
+// Read-only reconciliation of the single consumed H01 fixture that stopped
+// before evidence inclusion. It neither signs nor resumes the native node.
+func TestS07H01StoppedUntriggeredAudit(t *testing.T) {
+	root := os.Getenv("CEC_S07_H01_ROOT")
+	if root == "" {
+		t.Skip("explicit stopped untriggered H01 fixture only")
+	}
+	var stopped struct {
+		Processes []struct {
+			Exit *int `json:"exit_code"`
+		} `json:"processes"`
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "cleanup.json"))
+	if err != nil || json.Unmarshal(raw, &stopped) != nil || len(stopped.Processes) < 8 {
+		t.Fatal("original stopped handles required")
+	}
+	for _, child := range stopped.Processes {
+		if child.Exit == nil {
+			t.Fatal("owned process active")
+		}
+	}
+	rows := []map[string]interface{}{}
+	for index := 0; index < 4; index++ {
+		home, directory := filepath.Join(root, fmt.Sprintf("v%d/engine", index)), filepath.Join(root, fmt.Sprintf("v%d/guard", index))
+		g, err := openGuard(home, directory, false)
+		if err != nil {
+			t.Fatal("original signing history", err)
+		}
+		if g.terminalFence != nil || g.currentState() != nil {
+			t.Fatal("unexpected fence or inconsistent private history")
+		}
+		_, highwater, _, _, err := stateFields(g.expectedState)
+		if err != nil || highwater != 2 {
+			t.Fatal("observed signing highwater")
+		}
+		journal, err := readFile(filepath.Join(directory, "journal.bin"), true, maxJournal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateDB, err := dbm.NewGoLevelDBWithOpts("state", filepath.Join(home, "data"), &opt.Options{ReadOnly: true, ErrorIfMissing: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blockDB, err := dbm.NewGoLevelDBWithOpts("blockstore", filepath.Join(home, "data"), &opt.Options{ReadOnly: true, ErrorIfMissing: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		states, blocks := sm.NewStore(stateDB, sm.StoreOptions{}), store.NewBlockStore(blockDB)
+		state, err := states.Load()
+		if err != nil || state.LastBlockHeight != 2 || blocks.Height() != 2 || blocks.LoadBlock(3) != nil || blocks.LoadBlockCommit(1) == nil || blocks.LoadBlockCommit(2) != nil || blocks.LoadSeenCommit(2) == nil {
+			t.Fatal("canonical prior commit boundary")
+		}
+		rows = append(rows, map[string]interface{}{"node": index, "engine_height": state.LastBlockHeight, "blockstore_height": blocks.Height(), "engine_app_hash_hex": hex.EncodeToString(state.AppHash), "signing_highwater": highwater, "terminal_fence": false, "canonical_commit_1": true, "canonical_commit_2": false, "seen_commit_2": true, "journal_sha256": sha(journal), "native_state_sha256": sha(g.expectedState)})
+		if stateDB.Close() != nil || blockDB.Close() != nil || g.Close() != nil {
+			t.Fatal("read-only audit close")
+		}
+		after, err := readFile(filepath.Join(directory, "journal.bin"), true, maxJournal)
+		if err != nil || !bytes.Equal(after, journal) {
+			t.Fatal("signing history changed")
+		}
+	}
+	encoded, err := json.MarshalIndent(rows, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(root, "stopped-untriggered-guard.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Write(append(encoded, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	if f.Sync() != nil || f.Close() != nil {
+		t.Fatal("audit result persistence")
+	}
 }
 
 func assertTerminalRefusal(t *testing.T, g *guard, height int64) {

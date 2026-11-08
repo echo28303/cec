@@ -81,6 +81,65 @@ fn serve(root: &Path, helper: &Path) {
     .unwrap();
 }
 
+/// Audit the consumed H01 attempt while stopped. Its evidence submission did
+/// not reach a terminal block; this path cannot launch or sign anything.
+fn audit_untriggered(root: &Path, helper: &Path) {
+    let mut common = None;
+    for index in 0..4 {
+        let started = Instant::now();
+        let history = root.join(format!("history/v{index}"));
+        assert!(!history.join("block-3.json").exists());
+        let genesis = load(root, helper, None, &history);
+        let replay = VerifiedReplay::replay_until(
+            &genesis,
+            helper,
+            &root.join("engine-genesis.json"),
+            &history,
+            2,
+            Instant::now() + Duration::from_secs(120),
+        )
+        .unwrap();
+        assert!(replay.terminal_history().is_err());
+        let ledger = replay.ledger();
+        let s = ledger.staking().unwrap();
+        assert!(s.terminal_halt().is_none());
+        assert!(s.serious_events().is_empty() && s.evidence_verdicts().is_empty());
+        assert_eq!(s.locked_treasury().get(), 0);
+        assert_eq!(s.funded_subsidy_atoms(), 8_000_000);
+        assert_eq!(ledger.issued(), genesis.ledger().issued() + 8_000_000);
+        assert_eq!(ledger.collected_fees(), 0);
+        assert_eq!(ledger.spends(), genesis.ledger().spends());
+        let writer = DurableWriter::open_nam_with_limits(
+            config(root, index),
+            genesis.ledger().clone(),
+            limits(),
+        )
+        .unwrap();
+        assert_eq!(writer.snapshot().unwrap().state_hash(), ledger.state_hash());
+        assert_eq!(writer.snapshot().unwrap().height(), 2);
+        assert!(writer.checkpoint_record(2).unwrap().unwrap().committed);
+        assert!(writer.checkpoint_record(3).unwrap().is_none());
+        if let Some(hash) = common {
+            assert_eq!(ledger.state_hash(), hash);
+        } else {
+            common = Some(ledger.state_hash());
+        }
+        save(
+            root.join(format!("untriggered-replay-v{index}.json")),
+            &json!({
+                "status":"PASS_STOPPED_AUDIT_ONLY", "native_terminal_acceptance":"BLOCKED",
+                "terminal_height":null, "last_ordinary_authenticated_height":1,
+                "last_ordinary_state_hash_hex":hex::encode(replay.blocks()[0].state_hash),
+                "signed_tip":2, "signed_tip_block_hash_hex":hex::encode(replay.blocks()[1].block_hash),
+                "derived_tip_state_hash_hex":hex::encode(ledger.state_hash()),
+                "original_writer_height":2, "terminal_halt":false,
+                "assessments":0, "treasury_quanta":"0", "subsidy_atoms":"8000000", "fees_atoms":"0",
+                "new_spends":0, "elapsed_seconds":started.elapsed().as_secs_f64()
+            }),
+        );
+    }
+}
+
 fn replay(root: &Path, helper: &Path) {
     let public = read(root.join("public.json"));
     let selection = read(root.join("cut.json"));
@@ -307,6 +366,7 @@ fn s07_terminal_phase() {
     match phase.as_str() {
         "serve" => serve(&root, &helper),
         "replay" => replay(&root, &helper),
+        "audit-untriggered" => audit_untriggered(&root, &helper),
         _ => panic!("unknown terminal phase"),
     }
 }

@@ -75,6 +75,9 @@ func TestS07H01NativeAllOffenders(t *testing.T) {
 	get("/commit?height=1", &commonSigned)
 	get("/block?height=2", &comparison)
 	get("/commit?height=2", &trusted)
+	if !commonSigned.CanonicalCommit || !trusted.CanonicalCommit {
+		t.Fatal("evidence pool requires canonical prior commits before fixture signing")
+	}
 	for _, pair := range []struct {
 		block  *rpctypes.ResultBlock
 		signed *rpctypes.ResultCommit
@@ -129,12 +132,18 @@ func TestS07H01NativeAllOffenders(t *testing.T) {
 	}
 	request := append([]byte(`{"jsonrpc":"2.0","id":1,"method":"broadcast_evidence","params":{"evidence":`), evidenceRaw...)
 	request = append(request, []byte(`}}`)...)
+	if llwrWrite(filepath.Join(root, "evidence-request.json"), request) != nil {
+		t.Fatal("retain exact original evidence request")
+	}
 	response, err := client.Post(endpoint.String(), "application/json", bytes.NewReader(request))
 	if err != nil {
 		t.Fatal("evidence submit uncertain; preserve marker")
 	}
 	defer response.Body.Close()
 	raw, err = io.ReadAll(io.LimitReader(response.Body, 1024*1024))
+	if llwrWrite(filepath.Join(root, "evidence-response.json"), raw) != nil {
+		t.Fatal("retain original evidence response")
+	}
 	var result rpctypes.ResultBroadcastEvidence
 	if err != nil || response.StatusCode != 200 || decodeResult(raw, &result) != nil || !bytes.Equal(result.Hash, attack.Hash()) {
 		t.Fatal("evidence submit uncertain; preserve marker")
