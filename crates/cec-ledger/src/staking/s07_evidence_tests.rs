@@ -4,13 +4,10 @@ use super::*;
 use crate::evidence_verifier::CheckedEvidenceBatch;
 
 fn shared_fixture(count: usize) -> &'static Fixture {
-    static ONE: OnceLock<Fixture> = OnceLock::new();
-    static THREE: OnceLock<Fixture> = OnceLock::new();
-    match count {
-        1 => ONE.get_or_init(|| build_fixture_count(0, false, 1)),
-        3 => THREE.get_or_init(|| build_fixture_count(0, false, 3)),
-        _ => panic!("unsupported focused fixture size"),
-    }
+    static FOUR: OnceLock<Fixture> = OnceLock::new();
+    assert!(matches!(count, 1 | 3));
+    // P2's solvent current-profile fixture retains the enrolled four identities.
+    FOUR.get_or_init(|| build_fixture_count(0, false, 4))
 }
 fn initial(count: usize) -> State {
     let fixture = shared_fixture(count);
@@ -128,13 +125,18 @@ fn s07_reducer_selection_permutations_duplicates_and_durable_codec() {
     apply(&mut reversed, 2, 0, &[c, b, a], vec![vc, vb, va]).unwrap();
     assert!(first.serious_events == reversed.serious_events);
     assert!(first.evidence_verdicts == reversed.evidence_verdicts);
-    assert!(first.pools == money);
+    assert!(first.pools != money);
+    assert_eq!(first.locked_treasury(), reversed.locked_treasury());
+    assert!(first.locked_treasury() > Units::ZERO);
     assert_eq!(first.serious_events.len(), 3);
     let validator = first.current[0].pool;
     let selected = first.serious_event(validator).unwrap().clone();
     assert_eq!(selected.evidence, [10; 32]);
-    assert_eq!(selected.assessment, SeriousAssessment::AssessmentPending);
-    assert_eq!(first.evidence_status(), EvidenceStatus::Unresolved);
+    assert_eq!(
+        first.serious_assessment(selected.validator),
+        Some(SeriousAssessment::FullyCollected)
+    );
+    assert_eq!(first.evidence_status(), EvidenceStatus::Complete);
     let repeated = observation(10, 3, 3, 0);
     let v = verdict(&first, &repeated, 0);
     apply(&mut first, 3, 0, &[repeated], vec![v]).unwrap();
@@ -162,7 +164,7 @@ fn s07_reducer_cec_nanosecond_cutoff_engine_expiry_and_nonattribution() {
         assert_eq!(state.evidence_assessment(&e).unwrap().timely, timely);
         apply(&mut state, e.finalized_seconds, nanos, &[e], vec![v]).unwrap();
         assert_eq!(state.serious_events.len(), usize::from(timely));
-        assert_eq!(state.evidence_status(), EvidenceStatus::Unresolved);
+        assert_eq!(state.evidence_status(), EvidenceStatus::Complete);
     }
     let mut state = base.clone();
     let e = observation(21, 2, 2, 0);
@@ -180,7 +182,7 @@ fn s07_reducer_cec_nanosecond_cutoff_engine_expiry_and_nonattribution() {
     v.engine_expired = true;
     apply(&mut state, 3, 0, &[e], vec![v]).unwrap();
     assert!(state.serious_events.is_empty());
-    assert_eq!(state.evidence_status(), EvidenceStatus::Unresolved);
+    assert_eq!(state.evidence_status(), EvidenceStatus::Complete);
 }
 #[test]
 fn s07_reducer_withholding_and_later_categories_never_reselect() {
@@ -285,6 +287,26 @@ fn s07_reducer_synthetic_historical_key_alias_keeps_stable_pool() {
     e.offense_nanos = 0;
     let mut v = verdict(&state, &e, 0);
     v.offenders[0].attribution_height = 2;
-    apply(&mut state, 3, 0, &[e], vec![v]).unwrap();
+    let before = state.clone();
+    assert!(matches!(
+        apply(&mut state, 3, 0, &[e.clone()], vec![v.clone()]),
+        Err(Reject::Authorization)
+    ));
+    assert!(state == before);
+    // The owning E01 selector can still be exercised on labelled mapping DATA.
+    // This deliberately lacks authenticated rotation/scheduling authority and
+    // must never be encoded or promoted into a complete monetary transition.
+    let mut selection_data = before.clone();
+    selection_data.height = 3;
+    selection_data.seconds = 3;
+    let mut block = selection_data.blocks[&2].clone();
+    block.block = [3; 32];
+    block.seconds = 3;
+    selection_data.blocks.insert(3, block);
+    selection_data.evidence.push(e.clone());
+    selection_data
+        .ingest_checked_evidence(3, [3; 32], &[e], &[v])
+        .unwrap();
+    assert!(selection_data.serious_events == selected);
     assert!(state.serious_events == selected);
 }

@@ -333,6 +333,10 @@ impl State {
             },
         );
         self.consumed.insert(source);
+        if self.config.local_profile == s07_profile() {
+            let record = self.entries.get(&source).ok_or(Reject::State)?.clone();
+            self.update_economic(|state, book| state.economic_accept_entry(book, source, &record))?;
+        }
         Ok(())
     }
     pub(super) fn settle_entries(
@@ -360,6 +364,14 @@ impl State {
                 block,
                 Some(quote),
             ));
+            if self.config.local_profile == s07_profile() {
+                let result = self.entries[&id]
+                    .result
+                    .as_ref()
+                    .ok_or(Reject::State)?
+                    .clone();
+                self.update_economic(|state, book| state.economic_activate_entry(book, &result))?;
+            }
         }
         Ok(())
     }
@@ -428,6 +440,7 @@ pub(super) fn make_result(
 }
 pub(super) struct Projection {
     pub accounts: BTreeMap<Id, PoolAccount>,
+    pub monetary: Option<monetary::MonetaryBook>,
     pub scheduled: Vec<Id>,
     pub refused: Vec<Id>,
 }
@@ -444,6 +457,7 @@ pub(super) fn projection(
 ) -> Result<Projection> {
     let mut out = Projection {
         accounts: accounts.clone(),
+        monetary: state.monetary.clone(),
         scheduled: vec![],
         refused: vec![],
     };
@@ -467,6 +481,17 @@ pub(super) fn projection(
                 .and_then(|n| n.checked_add(u128::from(p.unbonded.get())))
         })
         .ok_or(Reject::Bounds)?;
+    let stock = stock
+        .checked_add(u128::from(
+            out.monetary
+                .as_ref()
+                .map_or(Units::ZERO, |book| book.treasury)
+                .get(),
+        ))
+        .ok_or(Reject::Bounds)?;
+    if (state.config.local_profile == s07_profile()) != out.monetary.is_some() {
+        return Err(Reject::State);
+    }
     let gross = u128::from(cec_nam::dpos::MAX)
         .checked_sub(stock)
         .ok_or(Reject::Bounds)?
@@ -505,15 +530,23 @@ pub(super) fn projection(
             && !registration.retired
             && !touched.contains(&r.pending.pool)
             && !admitted.contains(&r.pending.pool)
-            && !state.evidence.iter().any(|e| e.finalized_height <= height)
-            && p.pool.backing >= p.pool.supply
+            // New principal has never participated in a signing population.
+            // Unsupported history cannot turn an innocent pending entry into
+            // collateral for an earlier offense or a global funding freeze.
+            && (out.monetary.is_some() || !state.evidence.iter().any(|e| e.finalized_height <= height))
+            && (out.monetary.is_some() || p.pool.backing >= p.pool.supply)
             && (p.pool.supply == Units::ZERO || p.pool.backing != Units::ZERO)
             && u128::from(r.pending.units.get()) >= max_unit_cost;
         if safe {
             // Delegation never relies on prospective self-bond. Self-bond entry
             // may restore eligibility using a conservative already-owned value
             // plus principal less the maximum rounding remainder.
-            let prior_operator = if p.pool.supply == Units::ZERO {
+            let prior_operator = if let Some(book) = out.monetary.as_ref() {
+                u128::from(
+                    book.pool_assets(r.pending.pool, Some(Role::SelfBond))?
+                        .get(),
+                )
+            } else if p.pool.supply == Units::ZERO {
                 0
             } else {
                 u128::from(p.pool.backing.get()) * u128::from(p.operator.get())
@@ -528,8 +561,32 @@ pub(super) fn projection(
             safe = owned >= u128::from(p.minimum) * u128::from(Q);
         }
         if safe {
-            match apply_entry(&mut out.accounts, &r.pending) {
-                Ok(_) => {
+            let mut candidate_accounts = out.accounts.clone();
+            let mut candidate_book = out.monetary.clone();
+            let applied = (|| -> Result<()> {
+                let quote = apply_entry(&mut candidate_accounts, &r.pending)?;
+                if let Some(book) = candidate_book.as_mut() {
+                    let context = state.blocks.get(&height).ok_or(Reject::Context)?;
+                    // Ephemeral projected identity only. No future timestamp,
+                    // accepted owner result or consensus authority is created.
+                    let result = make_result(
+                        *id,
+                        r,
+                        height.checked_add(2).ok_or(Reject::Bounds)?,
+                        context.seconds,
+                        context.nanos,
+                        context.block,
+                        Some(quote),
+                    );
+                    state.economic_activate_entry(book, &result)?;
+                    state.economic_sync(book, &mut candidate_accounts)?;
+                }
+                Ok(())
+            })();
+            match applied {
+                Ok(()) => {
+                    out.accounts = candidate_accounts;
+                    out.monetary = candidate_book;
                     out.scheduled.push(*id);
                     admitted.insert(r.pending.pool);
                 }

@@ -1,0 +1,1017 @@
+//! COMPONENT DATA: authenticated genesis and the maintained State reducer seams.
+//! Synthetic owner appends, evidence tokens and timestamps are not owner-proof
+//! verification, native consensus acceptance or public activation evidence.
+use super::*;
+use crate::evidence_verifier::CheckedEvidenceBatch;
+use cec_nam::dpos::Statement;
+use monetary_state::{EconomicDebit, EconomicDebitKind};
+use scheduler::{Request, RequestMode};
+
+fn monetary_fixture() -> &'static Fixture {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| build_fixture_count(0, false, 4))
+}
+
+fn initial() -> State {
+    let fixture = monetary_fixture();
+    State::initialize(
+        &fixture.state.genesis,
+        &fixture.trust,
+        Config {
+            initial_height: 1,
+            protocol_minimum: 2,
+            trust_seconds: TRUST_SECONDS,
+            evidence_seconds: EVIDENCE_SECONDS,
+            unbonding_seconds: UNBONDING_SECONDS,
+            local_profile: s07_profile(),
+        },
+    )
+    .unwrap()
+}
+
+fn u(value: u64) -> Units {
+    Units::new(value).unwrap()
+}
+
+fn begin(state: &mut State, height: u64, seconds: u64) {
+    state
+        .begin_finalized(height, seconds, 0, [height as u8 | 1; 32], [99; 32], &[])
+        .unwrap();
+}
+
+fn finish(state: &mut State, reward: u64) {
+    state.finish_finalized(reward, 0).unwrap();
+}
+
+fn statement(
+    state: &State,
+    action: Action,
+    tag: u8,
+    inputs: Vec<Metadata>,
+    outputs: Vec<Metadata>,
+) -> Statement {
+    let extra_source = usize::from(!inputs.is_empty());
+    Statement {
+        nam_context: state.genesis.context().identity(),
+        native_root: state.genesis.root(),
+        binding: state.binding,
+        profile: Artifacts::profile(),
+        checkpoint: state.checkpoint(),
+        action,
+        entitlement: [0; 32],
+        commission_selection: None,
+        reserve_selection: None,
+        target_atoms: None,
+        move_destination: None,
+        genesis_owner: scalar(0),
+        root: state.root().unwrap(),
+        nullifiers: inputs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| scalar(tag + i as u8))
+            .collect(),
+        inputs,
+        outputs: outputs
+            .into_iter()
+            .enumerate()
+            .map(|(i, metadata)| {
+                (
+                    scalar(100 + (state.commitments.len() + extra_source + i) as u8),
+                    metadata,
+                )
+            })
+            .collect(),
+        payout_atoms: 0,
+        payout_commitment: None,
+    }
+}
+
+fn reserve_for_statement(state: &mut State, statement: &Statement, operation: u32) {
+    let count = state.economic_reservation_count(statement).unwrap();
+    if count == 0 {
+        return;
+    }
+    let input = &statement.inputs[0];
+    let debit = EconomicDebit {
+        height: state.height,
+        operation_index: operation,
+        statement: digest(
+            b"CEC/DPoS/owner-request/v1",
+            &[&statement.encode().unwrap()],
+        ),
+        nullifier: statement.nullifiers[0].bytes(),
+        second_nullifier: None,
+        pool: input.pool,
+        role: input.role,
+        kind: EconomicDebitKind::ReserveBranches {
+            count: count as u32,
+        },
+        input_units: Units::ZERO,
+        payout_atoms: 0,
+        carry: Units::ZERO,
+    };
+    state.monetary_debits.push(debit.clone());
+    state
+        .update_economic(|current, book| current.economic_apply_debit(book, &debit))
+        .unwrap();
+}
+
+fn apply_claim_data(state: &mut State, before: &State, statement: &Statement) {
+    // Keep distinct source/output appends for the durable count invariant.
+    // These are public COMPONENT DATA, not membership or private authorization.
+    if !statement.inputs.is_empty() {
+        state
+            .commitments
+            .push(scalar(100 + state.commitments.len() as u8));
+    }
+    state
+        .commitments
+        .extend(statement.outputs.iter().map(|(commitment, _)| *commitment));
+    state.spent.extend(
+        statement
+            .nullifiers
+            .iter()
+            .map(|nullifier| nullifier.bytes()),
+    );
+    let freed: u32 = statement.inputs.iter().map(Metadata::reserved_slots).sum();
+    let added: u32 = statement
+        .outputs
+        .iter()
+        .map(|(_, m)| m.reserved_slots())
+        .sum();
+    state.reserved_slots = state.reserved_slots - freed + added;
+    state
+        .apply_completion_transition(before, statement, false)
+        .unwrap();
+    state.validate().unwrap();
+}
+
+fn accept_later_entry(state: &mut State, old: &Metadata) -> Metadata {
+    let source = [61; 32];
+    let pending = state
+        .pending_entry_metadata(old.pool, Role::Delegation, old.units, source)
+        .unwrap();
+    let mut claim = statement(state, Action::Deposit, 60, vec![], vec![pending.clone()]);
+    claim.entitlement = source;
+    let before = state.clone();
+    state
+        .accept_entry(source, [62; 32], pending.clone())
+        .unwrap();
+    apply_claim_data(state, &before, &claim);
+    pending
+}
+
+fn state_before_seventh_block() -> (State, Metadata, Metadata) {
+    let mut state = initial();
+    let old = state
+        .initial_metadata(monetary_fixture().delegator)
+        .unwrap();
+    begin(&mut state, 1, 1);
+    let pending = accept_later_entry(&mut state, &old);
+    finish(&mut state, 0);
+    for height in 2..=6 {
+        begin(&mut state, height, height);
+        finish(&mut state, 0);
+    }
+    (state, old, pending)
+}
+
+fn stage_exit(
+    state: &mut State,
+    input: &Metadata,
+    units: Units,
+    tag: u8,
+    operation: u32,
+) -> Metadata {
+    let id = scalar(tag).bytes();
+    let outputs = state.requested_metadata(input, units, id).unwrap();
+    let pending = outputs.last().unwrap().clone();
+    let claim = statement(
+        state,
+        Action::RequestExit,
+        tag,
+        vec![input.clone()],
+        outputs,
+    );
+    state.check(&claim).unwrap();
+    let before = state.clone();
+    state.requests.insert(
+        id,
+        Request {
+            mode: RequestMode::Fixed,
+            statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
+            pending: pending.clone(),
+            requested_height: state.height,
+            requested_seconds: state.seconds,
+            effective_height: None,
+            result: None,
+            realized: false,
+        },
+    );
+    reserve_for_statement(state, &claim, operation);
+    apply_claim_data(state, &before, &claim);
+    pending
+}
+
+#[test]
+#[cfg(feature = "local-fault-tests")]
+fn s07_component_exit_move_forecast_is_exact_bounded_and_read_only() {
+    let (mut state, old, _) = state_before_seventh_block();
+    begin(&mut state, 7, 7);
+    finish(&mut state, 19);
+    assert_eq!(state.commission_rate(old.pool), Ok(0));
+    let destination = state
+        .pool_ids()
+        .into_iter()
+        .find(|pool| state.commission_rate(*pool).unwrap() > 0)
+        .unwrap();
+    let amount = u(old.units.get() / 3 + 1);
+    let outputs = state
+        .requested_metadata(&old, amount, scalar(41).bytes())
+        .unwrap();
+    let request = statement(
+        &state,
+        Action::RequestExit,
+        41,
+        vec![old.clone()],
+        outputs.clone(),
+    );
+    let original = state.encode().unwrap();
+    let forecast = state
+        .s07_component_exit_move_forecast(&request, 16, 19, destination)
+        .unwrap();
+    assert_eq!(state.encode().unwrap(), original);
+    for end_height in [6, 7, 17] {
+        assert!(
+            state
+                .s07_component_exit_move_forecast(&request, end_height, 19, destination)
+                .is_err()
+        );
+    }
+    let mut wrong = request.clone();
+    wrong.action = Action::RequestMove;
+    assert!(
+        state
+            .s07_component_exit_move_forecast(&wrong, 16, 19, destination)
+            .is_err()
+    );
+    wrong = request.clone();
+    wrong.inputs[0].pool = destination;
+    assert!(
+        state
+            .s07_component_exit_move_forecast(&wrong, 16, 19, old.pool)
+            .is_err()
+    );
+    wrong = request.clone();
+    wrong.binding = [0; 32];
+    assert!(
+        state
+            .s07_component_exit_move_forecast(&wrong, 16, 19, destination)
+            .is_err()
+    );
+    let mut other_profile = state.clone();
+    other_profile.config.local_profile = funded_entry_core_profile();
+    assert!(
+        other_profile
+            .s07_component_exit_move_forecast(&request, 16, 19, destination)
+            .is_err()
+    );
+    assert_eq!(state.encode().unwrap(), original);
+
+    // Independently stage the same public request through the maintained
+    // component reducer seams, with different later block/evidence hashes.
+    begin(&mut state, 8, 8);
+    assert!(
+        state
+            .s07_component_exit_move_forecast(&request, 16, 19, destination)
+            .is_err()
+    );
+    let pending = stage_exit(&mut state, &old, amount, 41, 0);
+    finish(&mut state, 19);
+    for height in 9..=16 {
+        begin(&mut state, height, height);
+        finish(&mut state, 19);
+    }
+    let result = state.result(pending.reservation).unwrap();
+    assert_eq!(result.effective_height, 12);
+    assert_eq!(forecast.0, result.metadata.units);
+    assert_eq!(forecast.1, state.owned_assets(&outputs[0]).unwrap());
+    assert_eq!(forecast.2, state.account(destination).unwrap().pool);
+}
+
+#[test]
+#[cfg(feature = "local-fault-tests")]
+fn s07_state_scheduled_positive_partial_and_full_moves_replay_original_source() {
+    const REWARD: u64 = 1_000_000_000_000;
+    for partial in [false, true] {
+        let (mut state, old, _) = state_before_seventh_block();
+        begin(&mut state, 7, 7);
+        finish(&mut state, REWARD);
+        let destination = state
+            .pool_ids()
+            .into_iter()
+            .find(|pool| state.commission_rate(*pool).unwrap() == 100_000)
+            .unwrap();
+        // Bounded public COMPONENT DATA selects a positive residual before
+        // staging either request. No signer, proof, or retained state is used.
+        let mut selected = None;
+        for offset in 1..=64 {
+            let exit_units = u(old.units.get() / 3 + offset);
+            let outputs = state
+                .requested_metadata(&old, exit_units, scalar(41).bytes())
+                .unwrap();
+            let exit = statement(
+                &state,
+                Action::RequestExit,
+                41,
+                vec![old.clone()],
+                outputs.clone(),
+            );
+            let (_, remaining_assets, pool) = state
+                .s07_component_exit_move_forecast(&exit, 16, REWARD, destination)
+                .unwrap();
+            let active = outputs[0].clone();
+            let move_units = if partial {
+                u(active.units.get() / 2 + 1)
+            } else {
+                active.units
+            };
+            let assets = u(
+                (u128::from(remaining_assets.get()) * u128::from(move_units.get())
+                    / u128::from(active.units.get())) as u64,
+            );
+            let units = u((u128::from(assets.get()) * u128::from(pool.supply.get())
+                / u128::from(pool.backing.get())) as u64);
+            let (_, entry) = pool.deposit_units(units, assets).unwrap();
+            if entry.carry > Units::ZERO {
+                selected = Some((exit_units, active, move_units, assets, entry.carry));
+                break;
+            }
+        }
+        let (exit_units, active, move_units, expected_assets, expected_residual) =
+            selected.expect("positive residual among bounded public inputs");
+        begin(&mut state, 8, 8);
+        stage_exit(&mut state, &old, exit_units, 41, 0);
+        finish(&mut state, REWARD);
+        for height in 9..=12 {
+            begin(&mut state, height, height);
+            finish(&mut state, REWARD);
+        }
+        begin(&mut state, 13, 13);
+        let move_id = scalar(42).bytes();
+        let outputs = state
+            .requested_move_metadata(&active, move_units, destination, move_id)
+            .unwrap();
+        assert_eq!(outputs.len(), if partial { 2 } else { 1 });
+        let pending = outputs.last().unwrap().clone();
+        let mut claim = statement(&state, Action::RequestMove, 42, vec![active], outputs);
+        claim.move_destination = Some(destination);
+        state.check(&claim).unwrap();
+        let before = state.clone();
+        state.requests.insert(
+            move_id,
+            Request {
+                mode: RequestMode::Move(redelegation::MoveRecord {
+                    destination,
+                    projection: None,
+                    result: None,
+                }),
+                statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
+                pending: pending.clone(),
+                requested_height: 13,
+                requested_seconds: 13,
+                effective_height: None,
+                result: None,
+                realized: false,
+            },
+        );
+        reserve_for_statement(&mut state, &claim, 0);
+        apply_claim_data(&mut state, &before, &claim);
+        finish(&mut state, REWARD);
+        for height in 14..=16 {
+            begin(&mut state, height, height);
+            finish(&mut state, REWARD);
+        }
+        assert_eq!(state.requests[&move_id].effective_height, Some(17));
+        let before_book = state.monetary.clone().unwrap();
+        let lower = state.economic_lower_assets(&before_book, &pending).unwrap();
+        begin(&mut state, 17, 17);
+        let result = state.move_result(move_id).unwrap();
+        let quote = result.quote.as_ref().unwrap();
+        assert_eq!(quote.assets, expected_assets);
+        assert_eq!(quote.residual, expected_residual);
+        assert!(quote.residual > Units::ZERO);
+        // A retained final result must not change valuation of the earlier
+        // source book. Current inventory still follows both resulting branches.
+        assert_eq!(
+            state.economic_lower_assets(&before_book, &pending),
+            Ok(lower)
+        );
+        assert_eq!(
+            state.economic_assets(&before_book, &pending),
+            Err(Reject::Context)
+        );
+        assert!(state.owned_assets(&pending).unwrap() > Units::ZERO);
+        finish(&mut state, REWARD);
+        // Encode/decode replays H15's projection and E17's conversion from
+        // original source ownership although self already holds the final lot.
+        reopen(&state);
+    }
+}
+
+fn evidence_at_next_block(state: &mut State, pool: Id, identity: u8) {
+    let height = state.height + 1;
+    let historical = state
+        .authority_at(1)
+        .unwrap()
+        .into_iter()
+        .find(|power| power.pool == pool)
+        .unwrap();
+    let observed = ObservedEvidence {
+        identity: [identity; 32],
+        validator: None,
+        offense_height: 1,
+        offense_seconds: 1,
+        offense_nanos: 0,
+        finalized_height: height,
+        finalized_seconds: height,
+        finalized_nanos: 0,
+        kind: 0,
+    };
+    let verdict = EvidenceVerdict {
+        identity: observed.identity,
+        category: Some(EvidenceCategory::DuplicateVote),
+        disposition: EvidenceDisposition::VerifiedTimely,
+        engine_expired: false,
+        reference_height: 1,
+        reference_seconds: 1,
+        reference_nanos: 0,
+        conflicting_height: None,
+        trusted_height: 1,
+        trusted_header: [92; 32],
+        history_digest: [93; 32],
+        offenders: vec![EvidenceOffender {
+            consensus: historical.consensus,
+            power: historical.power,
+            attribution_height: 1,
+        }],
+    };
+    let block = [height as u8 | 1; 32];
+    let token = CheckedEvidenceBatch::from_test_records(
+        height,
+        height,
+        0,
+        block,
+        [99; 32],
+        &[observed.clone()],
+        vec![verdict],
+    );
+    state
+        .begin_finalized_checked(
+            height,
+            height,
+            0,
+            block,
+            [99; 32],
+            &[observed],
+            Some(&token),
+        )
+        .unwrap();
+    finish(state, 0);
+}
+
+fn realize_exit_data(state: &mut State, pending: &Metadata, tag: u8) -> Metadata {
+    let output = state.realized_metadata(pending).unwrap();
+    let claim = statement(
+        state,
+        Action::RealizeExit,
+        tag,
+        vec![pending.clone()],
+        vec![output.clone()],
+    );
+    let before = state.clone();
+    state
+        .requests
+        .get_mut(&pending.reservation)
+        .unwrap()
+        .realized = true;
+    apply_claim_data(state, &before, &claim);
+    output
+}
+
+fn reopen(state: &State) {
+    let bytes = state.encode().unwrap();
+    let restored = State::decode(
+        &state.genesis,
+        &monetary_fixture().trust,
+        state.config,
+        &bytes,
+    )
+    .unwrap();
+    assert!(restored == *state);
+    assert_eq!(restored.encode().unwrap(), bytes);
+}
+
+#[test]
+fn s07_state_old_later_funding_fractional_reward_commission_and_replay() {
+    let (mut state, old, pending) = state_before_seventh_block();
+    begin(&mut state, 7, 7);
+    finish(&mut state, 0);
+    let later = state.realized_entry_metadata(&pending).unwrap().remove(0);
+    assert_eq!(state.owned_assets(&old), Ok(old.units));
+    assert_eq!(state.owned_assets(&later), Ok(old.units));
+    evidence_at_next_block(&mut state, old.pool, 71);
+    assert_eq!(state.owned_assets(&old), Ok(u(old.units.get() / 20 * 19)));
+    assert_eq!(state.owned_assets(&later), Ok(old.units));
+    let assessed = state.monetary_assessment(old.pool).unwrap();
+    assert_eq!(assessed.collected, assessed.nominal);
+    assert_eq!(assessed.debt, Units::ZERO);
+    assert_eq!(state.locked_treasury(), assessed.nominal);
+    let before = state.diagnostics().backing;
+    begin(&mut state, 9, 9);
+    finish(&mut state, 1_000_000_000_000);
+    assert!(state.diagnostics().backing > before);
+    let record = state.funding_record(9).unwrap();
+    let mut converted = 0;
+    for (pool, allocation) in record.allocations {
+        if allocation.minted != Units::ZERO {
+            let origin = state.commission_origin(pool, 9).unwrap();
+            let book = state.monetary.as_ref().unwrap();
+            assert_eq!(book.branches[&origin].shares, allocation.minted);
+            assert_eq!(book.origins[&origin].accepted_height, 9);
+            assert!(allocation.cost > Units::ZERO);
+            converted += 1;
+        }
+    }
+    assert!(
+        converted > 0,
+        "actual per-block commission conversion was exercised"
+    );
+    let cuts = BTreeSet::from([(old.pool, 1), (old.pool, 7)]);
+    let (_, snapshots) = state.reconstruct_monetary(&cuts).unwrap();
+    assert!(
+        !snapshots[&(old.pool, 1)]
+            .basis
+            .contains_key(&pending.reservation)
+    );
+    assert!(
+        snapshots[&(old.pool, 7)]
+            .basis
+            .contains_key(&pending.reservation)
+    );
+    state.validate().unwrap();
+    reopen(&state);
+}
+
+#[test]
+fn s07_state_private_commission_split_refuses_fractional_origin_units() {
+    let mut state = initial();
+    begin(&mut state, 1, 1);
+    finish(&mut state, 1_000_000_000_000);
+    begin(&mut state, 2, 2);
+    finish(&mut state, 2_000_000_000_000);
+    begin(&mut state, 3, 3);
+    let pool = state
+        .pool_ids()
+        .into_iter()
+        .find(|pool| state.commission_rate(*pool).unwrap() == 100_000)
+        .unwrap();
+    let credit = state
+        .commission_credit(pool, CommissionKind::Shares)
+        .unwrap();
+    // Accepted owner association COMPONENT DATA, without generating a new
+    // private owner proof. Actual accrual rows and prefix mapping are retained.
+    state.materialize_credit(credit.clone()).unwrap();
+    state.consumed.insert(credit.identity);
+    assert_eq!(state.economic_portions(&credit.metadata).unwrap().len(), 2);
+    let outputs = cec_nam::dpos::split_metadata(&credit.metadata, u(1)).unwrap();
+    let split = statement(
+        &state,
+        Action::Split,
+        91,
+        vec![credit.metadata.clone()],
+        outputs,
+    );
+    let before = state.clone();
+    assert_eq!(
+        state.economic_portions(&split.outputs[0].1),
+        Err(Reject::Bounds)
+    );
+    assert_eq!(state.check(&split), Err(Reject::Bounds));
+    assert!(state == before);
+}
+
+#[test]
+fn s07_state_pending_partial_exit_survives_penalty_with_later_owner_intact() {
+    let (mut state, old, pending_entry) = state_before_seventh_block();
+    begin(&mut state, 7, 7);
+    let later = state
+        .realized_entry_metadata(&pending_entry)
+        .unwrap()
+        .remove(0);
+    let requested = u(old.units.get() / 3);
+    let pending = stage_exit(&mut state, &old, requested, 31, 0);
+    finish(&mut state, 0);
+    evidence_at_next_block(&mut state, old.pool, 72);
+    let remaining_old = state.owned_assets(&old).unwrap();
+    assert_eq!(state.owned_assets(&later), Ok(later.units));
+    for height in 9..=12 {
+        begin(&mut state, height, height);
+        finish(&mut state, 0);
+    }
+    let result = state.result(pending.reservation).unwrap().clone();
+    assert_eq!(result.requested_units, requested);
+    assert_eq!(
+        result.metadata.units,
+        u(
+            (u128::from(remaining_old.get()) * u128::from(requested.get())
+                / u128::from(old.units.get())) as u64
+        )
+    );
+    assert_eq!(state.owned_assets(&later), Ok(later.units));
+    assert_eq!(
+        state.owned_assets(&result.metadata),
+        Ok(result.metadata.units)
+    );
+    assert_eq!(
+        result.metadata.maturity_seconds,
+        12 + u128::from(UNBONDING_SECONDS)
+    );
+    state.validate().unwrap();
+    reopen(&state);
+}
+
+#[test]
+fn s07_state_equal_same_origin_exits_keep_distinct_request_domains() {
+    let (mut state, old, _) = state_before_seventh_block();
+    begin(&mut state, 7, 7);
+    let halves = cec_nam::dpos::split_metadata(&old, u(old.units.get() / 2)).unwrap();
+    let split = statement(&state, Action::Split, 30, vec![old.clone()], halves.clone());
+    let before = state.clone();
+    reserve_for_statement(&mut state, &split, 0);
+    apply_claim_data(&mut state, &before, &split);
+    let first = stage_exit(&mut state, &halves[0], halves[0].units, 31, 1);
+    let second = stage_exit(&mut state, &halves[1], halves[1].units, 32, 2);
+    finish(&mut state, 0);
+    for height in 8..=12 {
+        begin(&mut state, height, height);
+        finish(&mut state, 0);
+    }
+    let first_result = state.result(first.reservation).unwrap();
+    let second_result = state.result(second.reservation).unwrap();
+    assert_eq!(first_result.metadata.units, second_result.metadata.units);
+    assert_eq!(
+        first_result.effective_height,
+        second_result.effective_height
+    );
+    assert_ne!(
+        first_result.metadata.target_lineage,
+        second_result.metadata.target_lineage
+    );
+    assert_eq!(
+        state.economic_exit_domain(&first_result.metadata),
+        Ok(first.reservation)
+    );
+    assert_eq!(
+        state.economic_exit_domain(&second_result.metadata),
+        Ok(second.reservation)
+    );
+    let mut changed = first_result.metadata.clone();
+    changed.target_lineage = [222; 32];
+    assert!(state.economic_exit_domain(&changed).is_err());
+    changed = first_result.metadata.clone();
+    changed.exposures[0].history = [223; 32];
+    assert!(state.economic_exit_domain(&changed).is_err());
+    reopen(&state);
+}
+
+#[test]
+fn s07_state_current_redeem_reduces_retained_gross_candidate_and_clearance_is_scoped() {
+    let (mut state, old, _) = state_before_seventh_block();
+    begin(&mut state, 7, 7);
+    let pending = stage_exit(&mut state, &old, old.units, 31, 0);
+    finish(&mut state, 0);
+    for height in 8..=11 {
+        begin(&mut state, height, height);
+        finish(&mut state, 0);
+    }
+    begin(&mut state, 12, 12);
+    let exit = realize_exit_data(&mut state, &pending, 33);
+    finish(&mut state, 0);
+    evidence_at_next_block(&mut state, old.pool, 73);
+    begin(&mut state, 14, 14 + UNBONDING_SECONDS);
+    // Retained gross certificate COMPONENT DATA: this is not a claim that a
+    // timely offense appeared after lawful seven-day settlement inclusion.
+    let mut retained = exit.clone();
+    retained.class = Class::Resolved;
+    retained.units = old.units;
+    let original = retained.clone();
+    let (carry, atoms) = state.redeemed_metadata(&retained).unwrap();
+    assert!(retained == original);
+    assert_eq!(
+        Units::from_atoms(atoms).unwrap().checked_add(carry.units),
+        state.owned_assets(&exit)
+    );
+    assert!(atoms < old.units.atoms_and_carry().0);
+    let mut fresh = statement(
+        &state,
+        Action::Redeem,
+        34,
+        vec![retained.clone()],
+        vec![carry.clone()],
+    );
+    fresh.payout_atoms = atoms;
+    fresh.payout_commitment = Some(scalar(222));
+    state.check(&fresh).unwrap();
+    let mut stale = fresh.clone();
+    stale.payout_atoms = retained.units.atoms_and_carry().0;
+    stale.outputs[0].1.units = retained.units.atoms_and_carry().1;
+    assert!(state.check(&stale).is_err());
+    assert_eq!(state.claim_evidence_clear(&exit, state.height), Ok(true));
+    let other_pool = state
+        .pool_ids()
+        .into_iter()
+        .find(|pool| *pool != old.pool)
+        .unwrap();
+    let mut classified = state.clone();
+    let mut observed = classified.evidence[0].clone();
+    observed.identity = [74; 32];
+    observed.validator = Some(other_pool);
+    observed.finalized_height = state.height;
+    let mut record = classified.evidence_verdicts[0].clone();
+    record.finalized_height = state.height;
+    record.verdict.identity = observed.identity;
+    record.verdict.disposition = EvidenceDisposition::VerifiedLate;
+    classified.evidence.push(observed.clone());
+    classified.evidence_verdicts.push(record.clone());
+    assert_eq!(
+        classified.claim_evidence_clear(&exit, state.height),
+        Ok(true)
+    );
+    classified.evidence.last_mut().unwrap().validator = Some(old.pool);
+    assert_eq!(
+        classified.claim_evidence_clear(&exit, state.height),
+        Ok(true)
+    );
+    classified
+        .evidence_verdicts
+        .last_mut()
+        .unwrap()
+        .verdict
+        .disposition = EvidenceDisposition::UnresolvedUnsupported;
+    assert_eq!(
+        classified.claim_evidence_clear(&exit, state.height),
+        Ok(false)
+    );
+    classified.evidence.last_mut().unwrap().validator = Some(other_pool);
+    assert_eq!(
+        classified.claim_evidence_clear(&exit, state.height),
+        Ok(true)
+    );
+    classified.evidence_verdicts.pop();
+    assert_eq!(
+        classified.claim_evidence_clear(&exit, state.height),
+        Ok(false)
+    );
+    finish(&mut state, 0);
+    reopen(&state);
+}
+
+#[test]
+fn s07_state_actual_byte_guard_exact_reserved_branch_boundary() {
+    let state = initial();
+    let mut candidate = state.monetary.as_ref().unwrap().clone();
+    let maximum = candidate.limits.branches - candidate.branches.len();
+    let mut lower = 0;
+    let mut upper = maximum;
+    while lower < upper {
+        let middle = lower + (upper - lower + 1) / 2;
+        candidate.reserved_branches = middle;
+        if state.check_monetary_capacity(&candidate).is_ok() {
+            lower = middle;
+        } else {
+            upper = middle - 1;
+        }
+    }
+    assert!(lower > 0 && lower < maximum);
+    candidate.reserved_branches = lower;
+    assert_eq!(state.check_monetary_capacity(&candidate), Ok(()));
+    candidate.reserved_branches += 1;
+    candidate.validate().unwrap();
+    assert_eq!(
+        state.check_monetary_capacity(&candidate),
+        Err(Reject::Bounds)
+    );
+}
+
+#[test]
+fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
+    let mut state = initial();
+    let old = state
+        .initial_metadata(monetary_fixture().delegator)
+        .unwrap();
+    let destination = state
+        .pool_ids()
+        .into_iter()
+        .find(|pool| *pool != old.pool)
+        .unwrap();
+    begin(&mut state, 1, 1);
+    let move_id = scalar(41).bytes();
+    let pending = state
+        .requested_move_metadata(&old, old.units, destination, move_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut claim = statement(
+        &state,
+        Action::RequestMove,
+        41,
+        vec![old.clone()],
+        vec![pending.clone()],
+    );
+    claim.move_destination = Some(destination);
+    let before = state.clone();
+    state.requests.insert(
+        move_id,
+        Request {
+            mode: RequestMode::Move(redelegation::MoveRecord {
+                destination,
+                projection: None,
+                result: None,
+            }),
+            statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
+            pending: pending.clone(),
+            requested_height: 1,
+            requested_seconds: 1,
+            effective_height: Some(2),
+            result: None,
+            realized: false,
+        },
+    );
+    reserve_for_statement(&mut state, &claim, 0);
+    apply_claim_data(&mut state, &before, &claim);
+    assert_eq!(state.monetary.as_ref().unwrap().reserved_branches, 2);
+
+    // Pathological arithmetic COMPONENT DATA, deliberately NOT a canonical
+    // offense assessment or sealed misconduct authority: a basis of20 times
+    // this one delegation's available value exhausts that origin only. Its
+    // operator and all other genesis pools remain solvent. Effective heights
+    // below directly exercise reducer callbacks, not a native emitted schedule.
+    let origin = old.exposures[0].history;
+    state
+        .update_economic(|_, book| {
+            book.assess_batch(vec![monetary::AssessmentInput {
+                order: monetary::EventOrder {
+                    finalized_height: 1,
+                    identity: [81; 32],
+                },
+                validator: old.pool,
+                reference_height: 1,
+                basis: BTreeMap::from([(origin, old.units.mul_small(20)?)]),
+                scopes: BTreeMap::from([(origin, BTreeSet::from([origin]))]),
+            }])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(state.owned_assets(&old), Ok(Units::ZERO));
+    assert!(state.pool_for(old.pool).unwrap().backing > Units::ZERO);
+    finish(&mut state, 0);
+
+    begin(&mut state, 2, 2);
+    let request = state.requests[&move_id].clone();
+    let source_before = state.pool_for(old.pool).unwrap();
+    let destination_before = state.pool_for(destination).unwrap();
+    let (source_after, destination_after, no_move) = state
+        .update_economic(|current, book| {
+            current.economic_move(
+                book,
+                move_id,
+                &request,
+                source_before,
+                destination_before,
+                2,
+                2,
+                0,
+                [3; 32],
+            )
+        })
+        .unwrap();
+    assert_eq!(source_after, source_before);
+    assert_eq!(destination_after, destination_before);
+    assert!(no_move.quote.is_none());
+    assert_eq!(state.monetary.as_ref().unwrap().reserved_branches, 0);
+    let RequestMode::Move(record) = &mut state.requests.get_mut(&move_id).unwrap().mode else {
+        unreachable!()
+    };
+    record.result = Some(no_move.clone());
+    let returned = state.realized_move_metadata(&pending).unwrap().remove(0);
+    assert_eq!(returned.move_lineage, no_move.identity().unwrap());
+    state.check_cohort(&returned).unwrap();
+    assert_eq!(state.owned_assets(&returned), Ok(Units::ZERO));
+    let realization = statement(
+        &state,
+        Action::RealizeMove,
+        42,
+        vec![pending],
+        vec![returned.clone()],
+    );
+    let before = state.clone();
+    state.requests.get_mut(&move_id).unwrap().realized = true;
+    apply_claim_data(&mut state, &before, &realization);
+    finish(&mut state, 0);
+
+    begin(&mut state, 3, 3);
+    let exit_pending = stage_exit(&mut state, &returned, returned.units, 43, 0);
+    state
+        .requests
+        .get_mut(&exit_pending.reservation)
+        .unwrap()
+        .effective_height = Some(3);
+    state.settle_request(exit_pending.reservation).unwrap();
+    let exit = realize_exit_data(&mut state, &exit_pending, 44);
+    assert_eq!(exit.target_lineage, exit_pending.reservation);
+    assert_eq!(exit.move_lineage, returned.move_lineage);
+    assert_eq!(exit.effective_height, 3);
+    assert_ne!(exit.effective_height, no_move.source.effective_height);
+    // This was refused when NO_MOVE required an Exit's effective height to
+    // equal the earlier source SHARE's height.
+    state.check_cohort(&exit).unwrap();
+    assert_eq!(state.owned_assets(&exit), Ok(Units::ZERO));
+    assert_eq!(exit.maturity_seconds, 3 + u128::from(UNBONDING_SECONDS));
+    finish(&mut state, 0);
+
+    begin(&mut state, 4, 4 + UNBONDING_SECONDS);
+    let resolved = state.closure_metadata(&exit).unwrap();
+    assert_eq!(resolved.units, Units::ZERO);
+    assert_eq!(resolved.maturity_seconds, exit.maturity_seconds);
+    let settlement = statement(
+        &state,
+        Action::Settle,
+        45,
+        vec![exit],
+        vec![resolved.clone()],
+    );
+    let before = state.clone();
+    apply_claim_data(&mut state, &before, &settlement);
+    let (mature, payout) = state.redeemed_metadata(&resolved).unwrap();
+    assert_eq!(payout, 0);
+    assert_eq!(mature.units, Units::ZERO);
+    assert!(mature.class == Class::Mature);
+    let terminal = statement(
+        &state,
+        Action::Redeem,
+        46,
+        vec![resolved.clone()],
+        vec![mature.clone()],
+    );
+    state.check(&terminal).unwrap();
+    let blocks_before = state.completion_block_reserve().unwrap();
+    let slots_before = state.native_completion_reserve();
+    let debit = EconomicDebit {
+        height: 4,
+        operation_index: 1,
+        statement: digest(b"CEC/DPoS/owner-request/v1", &[&terminal.encode().unwrap()]),
+        nullifier: terminal.nullifiers[0].bytes(),
+        second_nullifier: None,
+        pool: old.pool,
+        role: old.role,
+        kind: EconomicDebitKind::Redeem {
+            domain: exit_pending.reservation,
+        },
+        input_units: Units::ZERO,
+        payout_atoms: 0,
+        carry: Units::ZERO,
+    };
+    state.monetary_debits.push(debit.clone());
+    let before = state.clone();
+    state
+        .update_economic(|current, book| current.economic_apply_debit(book, &debit))
+        .unwrap();
+    apply_claim_data(&mut state, &before, &terminal);
+    // The older generic DATA helper uses the common Metadata slot count.
+    // Apply the maintained S07 terminal-zero rule to this exact callback.
+    state.reserved_slots = before.reserved_slots - state.claim_reserved_slots(&resolved)
+        + state.claim_reserved_slots(&mature);
+    state.validate().unwrap();
+    assert_eq!(state.claim_reserved_slots(&mature), 0);
+    assert_eq!(blocks_before, 1);
+    assert_eq!(state.completion_block_reserve(), Ok(0));
+    assert_eq!(slots_before - state.native_completion_reserve(), 2);
+    assert_eq!(state.monetary.as_ref().unwrap().reserved_branches, 0);
+    assert!(
+        state
+            .monetary
+            .as_ref()
+            .unwrap()
+            .branches
+            .values()
+            .any(|branch| {
+                branch.origin == origin
+                    && branch.domain == exit_pending.reservation
+                    && branch.kind == monetary::BranchKind::Terminal
+            })
+    );
+    finish(&mut state, 0);
+    // No archive equivalence is claimed for the intentionally unverified
+    // pathological basis. The other State tests cover canonical replay.
+}

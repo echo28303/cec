@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_EVIDENCE_OFFENDERS: usize = 32;
 
 pub fn s07_profile() -> Id {
-    digest(b"CEC/DPoS/S07-P1/component/v1", &[b"verified-evidence;first-finalized-reference;assessment-pending;no-debit;no-native-admission"])
+    digest(b"CEC/DPoS/S07-P2/component/v1", &[b"verified-attribution;beginning-of-height;historical-origin-debt;backed-locked-treasury;no-native-admission"])
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -57,6 +57,10 @@ pub struct FinalizedEvidenceVerdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeriousAssessment {
     AssessmentPending,
+    Assessed,
+    PartiallyCollected,
+    FullyCollected,
+    NoMonetaryEligibility,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeriousEventReference {
@@ -65,10 +69,13 @@ pub struct SeriousEventReference {
     pub evidence: Id,
     pub category: EvidenceCategory,
     pub reference_height: u64,
+    /// Sealed offender attribution, not the light client's common reference.
+    /// The economic cut is after scheduled activation at this height and before
+    /// evidence deductions, owner operations, or that height's reward.
+    pub attribution_height: u64,
     pub historical_consensus: Id,
     pub finalized_height: u64,
     pub finalized_block: Id,
-    pub assessment: SeriousAssessment,
 }
 impl State {
     pub fn evidence_verdicts(&self) -> &[FinalizedEvidenceVerdict] {
@@ -79,6 +86,25 @@ impl State {
     }
     pub fn serious_events(&self) -> &BTreeMap<Id, SeriousEventReference> {
         &self.serious_events
+    }
+    pub fn serious_assessment(&self, validator: Id) -> Option<SeriousAssessment> {
+        let selected = self.serious_events.get(&validator)?;
+        let Some(assessment) = self.monetary.as_ref().and_then(|book| {
+            book.events.get(&monetary::EventOrder {
+                finalized_height: selected.finalized_height,
+                identity: selected.identity,
+            })
+        }) else {
+            return Some(SeriousAssessment::AssessmentPending);
+        };
+        Some(match assessment.status().ok()? {
+            monetary::CollectionStatus::NoMonetaryEligibility => {
+                SeriousAssessment::NoMonetaryEligibility
+            }
+            monetary::CollectionStatus::FullyCollected => SeriousAssessment::FullyCollected,
+            monetary::CollectionStatus::PartiallyCollected => SeriousAssessment::PartiallyCollected,
+            monetary::CollectionStatus::Assessed => SeriousAssessment::Assessed,
+        })
     }
     /// Reduce the complete authenticated batch before any same-block owner work.
     pub(super) fn ingest_checked_evidence(
@@ -284,10 +310,10 @@ impl State {
                     evidence: v.identity,
                     category,
                     reference_height: v.reference_height,
+                    attribution_height: offender.attribution_height,
                     historical_consensus: offender.consensus,
                     finalized_height: row.finalized_height,
                     finalized_block: block.block,
-                    assessment: SeriousAssessment::AssessmentPending,
                 };
                 if candidates
                     .get(&validator)

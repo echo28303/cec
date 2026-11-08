@@ -1,0 +1,1080 @@
+//! One closed S07 monetary journey. Signatures/proofs/writers are genuine;
+//! timestamps and native inputs are explicitly scripted COMPONENT DATA.
+use super::super::entry;
+use super::*;
+use cec_ledger::staking::{EvidenceCategory, SeriousAssessment};
+use cec_nam::{
+    dpos::{Class, Metadata},
+    note::{NATIVE, Opening},
+    proof::Prover,
+};
+use fixture::SignedEvidence;
+use std::{
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    time::{Duration, Instant, SystemTime},
+};
+
+fn owner(secret: FieldBytes) -> FieldBytes {
+    FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap())
+}
+fn assets(core: &Core, metadata: &Metadata) -> Units {
+    core.ledger
+        .staking()
+        .unwrap()
+        .owned_assets(metadata)
+        .unwrap()
+}
+struct MovePrediction {
+    exit_assets: Units,
+    units: Units,
+    destination: dpos::Pool,
+    assets: Units,
+    destination_units: Units,
+    cost: Units,
+    residual: Units,
+}
+
+/// Select the partial exit before its proof, using only bounded COMPONENT DATA.
+/// Moving its entire remaining Active claim avoids an unnecessary second split
+/// and its five additional completion promises. Source commission is zero, so
+/// the reducer's known economic origins give an exact forecast despite future
+/// block hashes. Actual signed E12/E17 results remain the sole authority.
+fn partial_exit_for_positive_full_move(
+    core: &Core,
+    secret: FieldBytes,
+    input: &dpos::Claim,
+    destination_pool: Id,
+) -> (Witness, MovePrediction) {
+    let state = core.ledger.staking().unwrap();
+    assert_eq!(core.ledger.height(), 7);
+    assert_eq!(input.metadata.class, Class::Active);
+    assert!(input.metadata.role == Role::Delegation);
+    assert_eq!(input.metadata.exposures.len(), 1);
+    assert_eq!(input.metadata.move_lineage, [0; 32]);
+    assert_eq!(state.commission_rate(input.metadata.pool).unwrap(), 0);
+    const REWARD_ATOMS: u64 = 4_000_000;
+    assert_eq!(state.funding_record(7).unwrap().reward_atoms, REWARD_ATOMS);
+    let total = input.metadata.units.get();
+    assert!(total > 3);
+    for offset in 0..4096_u64 {
+        let selected = (total / 3 + 1).checked_add(offset).unwrap();
+        if selected == 0 || selected >= total {
+            break;
+        }
+        let request = continuation(
+            core,
+            secret,
+            input.clone(),
+            Action::RequestExit,
+            Some(selected),
+        );
+        let (exit_assets, assets, destination) = state
+            .s07_component_exit_move_forecast(
+                &request.statement,
+                16,
+                REWARD_ATOMS,
+                destination_pool,
+            )
+            .unwrap();
+        assert!(assets > Units::ZERO && destination.backing > destination.supply);
+        let destination_units = Units::new(
+            u64::try_from(
+                u128::from(assets.get()) * u128::from(destination.supply.get())
+                    / u128::from(destination.backing.get()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        if destination_units == Units::ZERO {
+            continue;
+        }
+        let (_, entry) = destination
+            .deposit_units(destination_units, assets)
+            .unwrap();
+        if entry.carry == Units::ZERO {
+            continue;
+        }
+        eprintln!(
+            "S07 exit/move-input COMPONENT_DATA candidates={} partial_exit_units={} full_move_units={} exit_assets={} destination_backing={} destination_supply={} exact_move_assets={} exact_destination_units={} exact_cost={} positive_residual={}",
+            offset + 1,
+            selected,
+            total - selected,
+            exit_assets.get(),
+            destination.backing.get(),
+            destination.supply.get(),
+            assets.get(),
+            destination_units.get(),
+            entry.cost.get(),
+            entry.carry.get()
+        );
+        return (
+            request,
+            MovePrediction {
+                exit_assets,
+                units: Units::new(total - selected).unwrap(),
+                destination,
+                assets,
+                destination_units,
+                cost: entry.cost,
+                residual: entry.carry,
+            },
+        );
+    }
+    panic!(
+        "S07 fixture has no positive-residual full move among 4096 DATA-only partial exits; no exit or move proof was made"
+    );
+}
+
+fn current_assets(core: &Core) -> u128 {
+    let state = core.ledger.staking().unwrap();
+    state
+        .pool_ids()
+        .into_iter()
+        .map(|pool| {
+            let d = state.diagnostics_for(pool).unwrap();
+            u128::from(d.backing.get())
+                + u128::from(d.held_reserve.get())
+                + u128::from(d.commission_reserve.get())
+                + u128::from(d.unbonded.get())
+        })
+        .sum()
+}
+fn prepare(core: &mut Core, store: &mut WalletStore, witness: &Witness) -> (PlanData, Candidate) {
+    core.complete_signed_handover();
+    let plan = PlanData::from_witness(witness, core.ledger.root()).unwrap();
+    store.dpos_reserve(&plan).unwrap();
+    let candidate = core.prove(witness);
+    store.dpos_retain_candidate(&plan, &candidate).unwrap();
+    (plan, candidate)
+}
+fn confirm(core: &mut Core, store: &mut WalletStore, plan: &PlanData, candidate: &Candidate) {
+    let tx = candidate.identity().unwrap();
+    let inclusion = core.ledger.applied()[&tx];
+    store
+        .dpos_confirm_rows(plan, tx, inclusion, None, None)
+        .unwrap();
+    let generation = store.generation();
+    store
+        .dpos_confirm_rows(plan, tx, inclusion, None, None)
+        .unwrap();
+    assert_eq!(generation, store.generation());
+    public_positions(store, core);
+}
+fn commit(core: &mut Core, store: &mut WalletStore, witness: &Witness) -> PlanData {
+    let (plan, candidate) = prepare(core, store, witness);
+    core.apply(Some(&candidate));
+    confirm(core, store, &plan, &candidate);
+    assert!(
+        core.ledger
+            .validate_retained_payment(
+                &cec_crypto::NativeCrypto::new(),
+                &candidate.encode().unwrap()
+            )
+            .is_err()
+    );
+    plan
+}
+fn realize_exit(
+    core: &mut Core,
+    store: &mut WalletStore,
+    secret: FieldBytes,
+    reserved: dpos::Claim,
+) -> dpos::Claim {
+    let witness = continuation(core, secret, reserved, Action::RealizeExit, None);
+    let plan = commit(core, store, &witness);
+    claim(store, &plan, 0)
+}
+fn finish_exit(
+    core: &mut Core,
+    store: &mut WalletStore,
+    secret: FieldBytes,
+    input: dpos::Claim,
+) -> (u64, dpos::Claim) {
+    let net = assets(core, &input.metadata);
+    let original_lineage = input.metadata.target_lineage;
+    let original_maturity = input.metadata.maturity_seconds;
+    let settlement = continuation(core, secret, input, Action::Settle, None);
+    assert_eq!(settlement.statement.outputs[0].1.units, net);
+    let plan = commit(core, store, &settlement);
+    let resolved = claim(store, &plan, 0);
+    assert!(resolved.metadata.class == Class::Resolved);
+    assert_eq!(resolved.metadata.units, net);
+    assert_eq!(resolved.metadata.target_lineage, original_lineage);
+    assert_eq!(resolved.metadata.maturity_seconds, original_maturity);
+    let redemption = continuation(core, secret, resolved, Action::Redeem, None);
+    let (atoms, carry) = net.atoms_and_carry();
+    assert_eq!(redemption.statement.payout_atoms, atoms);
+    let before_tree = core.ledger.tree_size();
+    let pool = redemption.statement.inputs[0].pool;
+    let before_held = core
+        .ledger
+        .staking()
+        .unwrap()
+        .diagnostics_for(pool)
+        .unwrap()
+        .held_reserve;
+    let (plan, candidate) = prepare(core, store, &redemption);
+    core.apply(Some(&candidate));
+    let tx = candidate.identity().unwrap();
+    let at = core.ledger.applied()[&tx];
+    let verified = cec_nam::proof::Verifier::new(
+        core.ledger.descriptor().nam_context().clone(),
+        core.ledger.descriptor().nam_artifacts(),
+    )
+    .unwrap()
+    .verify(&candidate.encode().unwrap())
+    .unwrap();
+    let initial = core.initial.clone();
+    let payout = crate::dpos_owner::confirmed_payout_note(
+        core,
+        secret,
+        initial.context().network,
+        initial.genesis_hash(),
+        &redemption,
+        &verified,
+        at,
+    )
+    .unwrap();
+    assert_eq!(
+        payout
+            .as_ref()
+            .map(|(note, _)| note.opening().unwrap().amount)
+            .unwrap_or(0),
+        atoms
+    );
+    store
+        .dpos_confirm_rows(
+            &plan,
+            tx,
+            at,
+            payout
+                .as_ref()
+                .map(|(note, association)| (note, association)),
+            None,
+        )
+        .unwrap();
+    public_positions(store, core);
+    let mature = claim(store, &plan, 0);
+    assert!(mature.metadata.class == Class::Mature);
+    assert_eq!(mature.metadata.units, carry);
+    assert_eq!(core.ledger.tree_size(), before_tree + u64::from(atoms > 0));
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .diagnostics_for(pool)
+            .unwrap()
+            .held_reserve
+            .get(),
+        before_held.get() - atoms * dpos::Q
+    );
+    assert!(
+        core.ledger
+            .validate_retained_payment(
+                &cec_crypto::NativeCrypto::new(),
+                &candidate.encode().unwrap()
+            )
+            .is_err()
+    );
+    (atoms, mature)
+}
+
+/// The same independent archive closure and refusal checks serve the genuine
+/// run and its observation-only continuation. Both wallets must have completed
+/// the current public scan before claiming a complete private inventory.
+fn finish_archives(
+    root: &Path,
+    source_dependency: &Path,
+    core: &mut Core,
+    old_store: &mut WalletStore,
+    later_store: &mut WalletStore,
+    residual_commitment: FieldBytes,
+) {
+    let initial = core.initial.clone();
+    let archive_started = Instant::now();
+    let mut recovered = import(root, "old-final", old_store, core);
+    let mut later_recovered = import(root, "later-final", later_store, core);
+    assert!(recovered.check_native_writable().is_err());
+    assert!(later_recovered.check_native_writable().is_err());
+    let data_root = recovered
+        .engine
+        .joint_head()
+        .unwrap()
+        .objects_directory()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let dependency = data_root.join("component-signed-history/blocks/commit-2.json");
+    let source_bytes = fs::read(&source_dependency).unwrap();
+    let saved = fs::read(&dependency).unwrap();
+    fs::remove_file(&dependency).unwrap();
+    assert!(core.reopen_archived_public(&recovered.engine).is_err());
+    fs::write(&dependency, &saved).unwrap();
+    fs::set_permissions(&dependency, fs::Permissions::from_mode(0o444)).unwrap();
+    let block = data_root.join("component-signed-history/blocks/block-21.json");
+    let saved_block = fs::read(&block).unwrap();
+    fs::set_permissions(&block, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut changed = saved_block.clone();
+    let index = changed.len() / 2;
+    changed[index] ^= 1;
+    fs::write(&block, &changed).unwrap();
+    assert!(core.reopen_archived_public(&recovered.engine).is_err());
+    fs::write(&block, &saved_block).unwrap();
+    fs::set_permissions(&block, fs::Permissions::from_mode(0o444)).unwrap();
+    assert_eq!(fs::read(&source_dependency).unwrap(), source_bytes);
+    assert_eq!(
+        archived_audit(&mut recovered, core, InventoryCompletion::Complete),
+        audit(old_store, core, InventoryCompletion::Complete)
+    );
+    // A private liability descendant cannot disappear even when its exact
+    // signed public history remains present in its own independent archive.
+    let removed = key(b"p/dpos-claim/", &residual_commitment.bytes());
+    let mut damaged = from_engine(
+        old_store
+            .engine
+            .component_changed_snapshot(
+                &root.join("missing-residual"),
+                context(&initial),
+                &[removed],
+                &[],
+                None,
+            )
+            .unwrap(),
+    );
+    let damaged_archive = root.join("missing-residual.archive");
+    let selection = damaged
+        .engine
+        .component_export_with_public_closure(
+            &damaged_archive,
+            &core.pages.descriptor(),
+            &core.archive_public_closure(),
+        )
+        .unwrap();
+    drop(damaged);
+    let mut damaged = from_engine(
+        IndexedStore::component_import(
+            &root.join("missing-residual-import"),
+            &damaged_archive,
+            &selection,
+            context(&initial),
+        )
+        .unwrap(),
+    );
+    let (pages, hashes) = core.reopen_archived_public(&damaged.engine).unwrap();
+    let mut view = ReopenedView { pages, hashes };
+    assert!(
+        audit_commission_inventory(
+            &mut damaged,
+            &mut view,
+            &initial,
+            InventoryCompletion::Complete
+        )
+        .is_err()
+    );
+    eprintln!(
+        "S07 archive_import_audit_reopen_and_refusals_ms={}",
+        archive_started.elapsed().as_millis()
+    );
+    drop(damaged);
+    drop(later_recovered);
+    drop(recovered);
+}
+
+/// Copy only a stopped component wallet into a fresh private directory. The
+/// retained source is never opened by an engine; validator stores are excluded.
+fn copy_observation_wallet(source: &Path, destination: &Path) {
+    assert!(fs::symlink_metadata(source).unwrap().file_type().is_dir());
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(destination)
+        .unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let target = destination.join(entry.file_name());
+        if kind.is_dir() {
+            copy_observation_wallet(&entry.path(), &target);
+        } else {
+            assert!(kind.is_file(), "component wallet must not contain symlinks");
+            fs::copy(entry.path(), &target).unwrap();
+            fs::set_permissions(target, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "S07-P2 retained 33-block archive observation only; no new proofs, signatures or writers"]
+fn retained_s07_archive_observation_only() {
+    use pndr_recovery::DposRecoveryView;
+    let started = Instant::now();
+    let source = std::path::PathBuf::from(
+        std::env::var("CEC_S07_OBSERVE_SOURCE").expect("select completed retained S07 component"),
+    )
+    .canonicalize()
+    .unwrap();
+    let root = source.parent().unwrap().join(format!(
+        "archive-observation-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    eprintln!(
+        "S07 archive observation source={} destination={} new_proofs=0 new_signatures=0 owned_writers=0",
+        source.display(),
+        root.display()
+    );
+    let mut core = Core::observe_s07_retained(&source, &root);
+    assert_eq!(core.ledger.height(), 33);
+    assert_eq!(core.payment_count().unwrap(), 13);
+    assert_eq!(core.proof_count, 0);
+    assert!(core.writers.is_empty());
+    let initial = core.initial.clone();
+
+    // These are accepted public statements from the independently verified
+    // retained closure, not a replay of private plans or new proof execution.
+    let mut statements = std::collections::BTreeMap::new();
+    for index in 0..core.payment_count().unwrap() {
+        let row = core.payment(index).unwrap();
+        let candidate = Candidate::decode(&row.payment).unwrap();
+        assert_eq!(candidate.identity().unwrap(), row.tx);
+        assert!(!candidate.proof.is_empty());
+        let cec_nam::operation::Kind::DposClaim { statement } = candidate.body.kind else {
+            panic!("retained S07 operation is not a claim");
+        };
+        assert!(
+            statements
+                .insert(row.height, dpos::Statement::decode(&statement).unwrap())
+                .is_none()
+        );
+    }
+    let expected = [
+        (2, Action::Adopt),
+        (3, Action::Deposit),
+        (8, Action::RequestExit),
+        (13, Action::RealizeExit),
+        (14, Action::RequestMove),
+        (18, Action::RealizeMove),
+        (22, Action::RealizeEntry),
+        (23, Action::RequestExit),
+        (28, Action::RealizeExit),
+        (29, Action::Settle),
+        (30, Action::Redeem),
+        (31, Action::Settle),
+        (32, Action::Redeem),
+    ];
+    for (height, action) in expected {
+        assert_eq!(statements[&height].action, action);
+    }
+    let residual_commitment = statements[&18].outputs[1].0;
+    assert_eq!(statements[&18].outputs[1].1.class, Class::Exit);
+    assert!(statements[&18].outputs[1].1.units > Units::ZERO);
+
+    copy_observation_wallet(&source.join("old"), &root.join("old"));
+    copy_observation_wallet(&source.join("later"), &root.join("later"));
+    let mut old_store = from_engine(
+        IndexedStore::component_reopen(&root.join("old"), context(&initial), [51; 32]).unwrap(),
+    );
+    let mut later_store = from_engine(
+        IndexedStore::component_reopen(&root.join("later"), context(&initial), [51; 32]).unwrap(),
+    );
+    assert_eq!(old_store.metadata.public_scan_count, 11);
+    assert_eq!(later_store.metadata.public_scan_count, 13);
+    assert!(matches!(
+        audit_commission_inventory(
+            &mut old_store,
+            &mut core,
+            &initial,
+            InventoryCompletion::Complete
+        ),
+        Err(WalletError::History)
+    ));
+    public_positions(&mut old_store, &mut core);
+    public_positions(&mut later_store, &mut core);
+    finish_archives(
+        &root,
+        &source.join("signed-public/blocks/commit-2.json"),
+        &mut core,
+        &mut old_store,
+        &mut later_store,
+        residual_commitment,
+    );
+    core.conservation();
+    assert_eq!(core.pages.state_hash(), core.ledger.state_hash());
+    assert_eq!(core.proof_count, 0);
+    assert!(core.writers.is_empty());
+    let state = core.ledger.staking().unwrap();
+    let assessments = state
+        .serious_events()
+        .keys()
+        .map(|pool| {
+            let assessment = state.monetary_assessment(*pool).unwrap();
+            serde_json::json!({
+                "validator": hex::encode(pool),
+                "basis": assessment.basis.get(),
+                "nominal": assessment.nominal.get(),
+                "collected": assessment.collected.get(),
+                "shortfall": assessment.debt.get()
+            })
+        })
+        .collect::<Vec<_>>();
+    let report = serde_json::json!({
+        "retained_signed_blocks_verified": core.ledger.height(),
+        "retained_claim_proofs_verified": statements.len(),
+        "new_claim_proofs": core.proof_count,
+        "new_signatures": 0,
+        "owned_writers": core.writers.len(),
+        "private_signer_reopen": false,
+        "assessments": assessments,
+        "source": hex::encode(core.own_pool),
+        "destination": hex::encode(core.foreign_pool),
+        "old_exit_gross_quanta": statements[&13].outputs[0].1.units.get(),
+        "old_exit_net_quanta": statements[&29].outputs[0].1.units.get(),
+        "old_payout_atoms": statements[&30].payout_atoms,
+        "old_carry_quanta": statements[&30].outputs[0].1.units.get(),
+        "later_principal_quanta": statements[&3].outputs[0].1.units.get(),
+        "later_exit_net_quanta": statements[&31].outputs[0].1.units.get(),
+        "later_payout_atoms": statements[&32].payout_atoms,
+        "later_carry_quanta": statements[&32].outputs[0].1.units.get(),
+        "positive_move_residual_quanta": statements[&18].outputs[1].1.units.get(),
+        "remaining_account_assets_quanta": current_assets(&core),
+        "locked_treasury_quanta": state.locked_treasury().get(),
+        "final_state_hash": hex::encode(core.ledger.state_hash()),
+        "retained_financial_source": source,
+        "observation_root": root,
+        "live_activation": false,
+        "provider_runs": 0
+    });
+    drop(later_store);
+    drop(old_store);
+    drop(core);
+    assert!(started.elapsed() <= Duration::from_secs(1200));
+    eprintln!(
+        "S07_P2_ARCHIVE_OBSERVATION_PASS elapsed_ms={} {}",
+        started.elapsed().as_millis(),
+        report
+    );
+}
+
+#[test]
+#[ignore = "S07-P2 genuine signed monetary/owner/writer/independent-archive composition; 1200-second component budget"]
+fn genuine_historical_penalty_owner_completion_and_independent_archive() {
+    let started = Instant::now();
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/s07-p2");
+    fs::create_dir_all(&parent).unwrap();
+    let root = parent.canonicalize().unwrap().join(format!(
+        "wallet-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    eprintln!(
+        "S07 retained COMPONENT trace {} budget_seconds=1200",
+        root.display()
+    );
+    let mut old_seed = [0; 32];
+    let mut later_seed = [0; 32];
+    let mut operator_seed = [0; 32];
+    for seed in [&mut old_seed, &mut later_seed, &mut operator_seed] {
+        rand_core::OsRng.fill_bytes(seed);
+    }
+    let old = crate::nam_spending_secret(&old_seed).unwrap();
+    let later = crate::nam_spending_secret(&later_seed).unwrap();
+    let operator = crate::nam_spending_secret(&operator_seed).unwrap();
+    let initialization = Instant::now();
+    let mut core = Core::new_s07(&root, old, later, operator);
+    eprintln!(
+        "S07 genesis_owner_proofs_and_initialization_ms={}",
+        initialization.elapsed().as_millis()
+    );
+    let initial = core.initial.clone();
+    let source = core.own_pool;
+    let destination = core.foreign_pool;
+    let mut old_store = fresh(&root.join("old"), &initial, old_seed);
+    let mut later_store = fresh(&root.join("later"), &initial, later_seed);
+    assert_eq!(initial.staking().unwrap().config().epoch_blocks(), 5);
+    assert_eq!(initial.staking().unwrap().config().trust_seconds, 5 * 86400);
+    assert_eq!(
+        initial.staking().unwrap().config().evidence_seconds,
+        6 * 86400
+    );
+    assert_eq!(
+        initial.staking().unwrap().config().unbonding_seconds,
+        7 * 86400
+    );
+    assert!(!initial.descriptor().network_admission_allowed());
+    core.apply(None); // h1. The BOB2 population includes h1 owned rewards.
+    let source_basis = core
+        .ledger
+        .staking()
+        .unwrap()
+        .diagnostics_for(source)
+        .unwrap()
+        .backing;
+    let entitlement = initial
+        .descriptor()
+        .nam_genesis()
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.pool == source && e.owner == owner(old) && e.role == Role::Delegation)
+        .unwrap()
+        .identity;
+    let state = core.ledger.staking().unwrap();
+    let adoption = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        entitlement,
+        old.field(),
+        state.initial_metadata(entitlement).unwrap(),
+        core.ledger.descriptor().nam_context().identity(),
+        FieldBytes::new(core.ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let adopted = commit(&mut core, &mut old_store, &adoption); // h2
+    let original = claim(&mut old_store, &adopted, 0);
+    assert_eq!(original.metadata.exposures[0].history, entitlement);
+
+    let liquid = entry::append_genesis_note(&mut later_store, &initial, later);
+    let principal = 20_000;
+    let change = Opening::new(
+        NATIVE,
+        liquid.opening().unwrap().amount - principal,
+        owner(later),
+    )
+    .unwrap();
+    let (deposit, deposit_plan, _) = entry::funded_plan(
+        &core,
+        later,
+        &liquid,
+        source,
+        Role::Delegation,
+        principal,
+        0,
+        &change,
+    );
+    later_store.dpos_reserve(&deposit_plan).unwrap();
+    let proving = Instant::now();
+    let funded = Prover::new(initial.descriptor().nam_artifacts())
+        .unwrap()
+        .fund_claim(
+            initial.descriptor().nam_context(),
+            &core.proofs,
+            &deposit,
+            later_store.dpos_funding_witnesses(&deposit_plan).unwrap(),
+            std::slice::from_ref(&change),
+            0,
+        )
+        .unwrap();
+    core.proof_count += 1;
+    eprintln!(
+        "S07 funded_owner_and_native_prove_ms={}",
+        proving.elapsed().as_millis()
+    );
+    later_store
+        .dpos_retain_candidate(&deposit_plan, &funded)
+        .unwrap();
+    core.apply(Some(&funded)); // h3, entry pending until7
+    entry::confirm_funded(
+        &mut core,
+        &mut later_store,
+        later,
+        &deposit_plan,
+        &funded,
+        &change,
+    );
+    assert!(core.ledger.spends().contains_key(&liquid.nullifier));
+    let later_pending = claim(&mut later_store, &deposit_plan, 0);
+    // The pending entry gets its own effective boundary before an owner exit
+    // touches this pool; projection deliberately refuses overlapping entry work.
+    while core.ledger.height() < 7 {
+        core.apply(None);
+    }
+    let entry_result = core
+        .ledger
+        .staking()
+        .unwrap()
+        .entry_result(deposit.statement.entitlement)
+        .unwrap();
+    assert_eq!(entry_result.effective_height, 7);
+    // Preserve the bounded frontier: this funded entry has no extra refund
+    // or carry-Merge branch. Check its actual signed result before exit proofs.
+    assert_eq!(entry_result.quote.as_ref().unwrap().residual, Units::ZERO);
+    let (request, move_prediction) =
+        partial_exit_for_positive_full_move(&core, old, &original, destination);
+    let requested = commit(&mut core, &mut old_store, &request); // h8
+    let active = claim(&mut old_store, &requested, 0);
+    let reserved = claim(&mut old_store, &requested, 1);
+    let exit_request = reserved.metadata.reservation;
+    while core.ledger.height() < 12 {
+        core.apply(None);
+    }
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .result(exit_request)
+            .unwrap()
+            .effective_height,
+        12
+    );
+    let exited = realize_exit(&mut core, &mut old_store, old, reserved); // h13
+    assert_eq!(exited.metadata.target_lineage, exit_request);
+    let old_exit_gross = exited.metadata.units;
+    assert_eq!(old_exit_gross, move_prediction.exit_assets);
+    assert_eq!(active.metadata.units, move_prediction.units);
+    let move_amount = move_prediction.units;
+    let movement = crate::dpos_move::prepare_dpos_move_request(
+        core.ledger.staking().unwrap(),
+        old,
+        active,
+        move_amount,
+        destination,
+        core.ledger.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    assert_eq!(movement.statement.outputs.len(), 1);
+    let moved = commit(&mut core, &mut old_store, &movement); // h14
+    let move_reserved = claim(&mut old_store, &moved, 0);
+    let move_request = move_reserved.metadata.reservation;
+    while core.ledger.height() < 17 {
+        core.apply(None);
+    }
+    let move_result = core
+        .ledger
+        .staking()
+        .unwrap()
+        .move_result(move_request)
+        .unwrap()
+        .clone();
+    assert_eq!(move_result.effective_height, 17);
+    let quote = move_result.quote.as_ref().unwrap();
+    // These equalities authenticate the DATA prediction against the actual
+    // signed effective17 transition, including its positive residual branch.
+    assert_eq!(
+        quote.destination_backing,
+        move_prediction.destination.backing
+    );
+    assert_eq!(quote.destination_supply, move_prediction.destination.supply);
+    assert_eq!(quote.assets, move_prediction.assets);
+    assert_eq!(quote.destination_units, move_prediction.destination_units);
+    assert_eq!(quote.cost, move_prediction.cost);
+    assert_eq!(quote.residual, move_prediction.residual);
+    assert!(quote.residual > Units::ZERO);
+    // BOH18 follows the effective17 move and rewards, before18 owner work.
+    let destination_basis = core
+        .ledger
+        .staking()
+        .unwrap()
+        .diagnostics_for(destination)
+        .unwrap()
+        .backing;
+    let realization = crate::dpos_move::prepare_dpos_move_realization(
+        core.ledger.staking().unwrap(),
+        old,
+        move_reserved,
+        core.ledger.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let realization_plan = commit(&mut core, &mut old_store, &realization); // h18
+    let destination_claim = claim(&mut old_store, &realization_plan, 0);
+    let residual = claim(&mut old_store, &realization_plan, 1);
+    assert_eq!(
+        destination_claim.metadata.move_lineage,
+        residual.metadata.move_lineage
+    );
+    assert_eq!(move_result.source.exposures[0].history, entitlement);
+    let immutable_destination = destination_claim.metadata.encode().unwrap();
+    let immutable_residual = residual.metadata.encode().unwrap();
+    core.apply(None); // h19 gives the LCA its canonical18 certificate.
+
+    let later_metadata = core
+        .ledger
+        .staking()
+        .unwrap()
+        .realized_entry_metadata(&later_pending.metadata)
+        .unwrap()[0]
+        .clone();
+    let later_before = assets(&core, &later_metadata);
+    let old_before = assets(&core, &exited.metadata);
+    let dest_before = assets(&core, &destination_claim.metadata);
+    let residual_before = assets(&core, &residual.metadata);
+    let pre_stock = current_assets(&core);
+    let pre_issued = core.ledger.issued();
+    let source_key = core
+        .ledger
+        .staking()
+        .unwrap()
+        .authority_at(2)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.pool == source)
+        .unwrap()
+        .consensus;
+    core.apply_signed_at(
+        None,
+        119,
+        123,
+        Some(SignedEvidence {
+            case: "duplicate_vote",
+            reference_height: 2,
+            conflicting_height: 2,
+            duplicate_consensus: Some(source_key),
+        }),
+        true,
+    ); // h20
+    let state = core.ledger.staking().unwrap();
+    let first_event = state.serious_event(source).unwrap().clone();
+    assert_eq!(first_event.attribution_height, 2);
+    let assessment = state.monetary_assessment(source).unwrap();
+    assert_eq!(assessment.basis, source_basis);
+    assert_eq!(assessment.nominal.get(), source_basis.get() / 20);
+    assert_eq!(assessment.collected, assessment.nominal);
+    assert_eq!(assessment.debt, Units::ZERO);
+    assert_eq!(
+        state.serious_assessment(source),
+        Some(SeriousAssessment::FullyCollected)
+    );
+    assert_eq!(state.locked_treasury(), assessment.collected);
+    let funding = state.funding_record(20).unwrap();
+    assert_eq!(
+        current_assets(&core) + u128::from(state.locked_treasury().get()),
+        pre_stock + u128::from(funding.reward_atoms) * u128::from(dpos::Q)
+    );
+    assert_eq!(
+        core.ledger.issued() - pre_issued,
+        u128::from(funding.reward_atoms)
+    );
+    assert!(assets(&core, &exited.metadata) < old_before);
+    let source_reward = &funding.allocations[&source];
+    let net_reward = source_reward.allocation_atoms * dpos::Q - source_reward.commission.get();
+    // The positive source deduction rebases economic weights to owned assets.
+    // This source has zero commission so its forecasting origins stay fixed;
+    // destination/other pools still exercise independently priced commission.
+    assert_eq!(source_reward.quote_backing, source_reward.quote_supply);
+    let reward_backing = source_reward.quote_backing.get() + net_reward + source_reward.cost.get();
+    let reward_supply = source_reward.quote_supply.get() + source_reward.minted.get();
+    let later_quota_floor = (u128::from(later_before.get()) * u128::from(reward_backing)
+        / u128::from(reward_supply)) as u64;
+    let later_after = assets(&core, &later_metadata);
+    assert!(
+        (later_quota_floor..=later_quota_floor + 1).contains(&later_after.get()),
+        "later owner pays no source debt and receives its exact quota plus at most one LR quantum"
+    );
+    let fixed_source = (
+        assessment.basis,
+        assessment.nominal,
+        assessment.collected,
+        assessment.debt,
+    );
+    let treasury_before_second = state.locked_treasury();
+    core.apply_signed_at(
+        None,
+        120,
+        123,
+        Some(SignedEvidence {
+            case: "light_client_attack",
+            reference_height: 3,
+            conflicting_height: 18,
+            duplicate_consensus: None,
+        }),
+        false,
+    ); // h21
+    let state = core.ledger.staking().unwrap();
+    assert_eq!(state.serious_event(source).unwrap(), &first_event);
+    let source_after = state.monetary_assessment(source).unwrap();
+    assert_eq!(
+        (
+            source_after.basis,
+            source_after.nominal,
+            source_after.collected,
+            source_after.debt
+        ),
+        fixed_source
+    );
+    let second = state.serious_event(destination).unwrap();
+    assert_ne!(second.identity, first_event.identity);
+    assert_eq!(
+        (second.reference_height, second.attribution_height),
+        (3, 18)
+    );
+    assert!(second.category == EvidenceCategory::AttributableLightClientAttack);
+    let destination_assessment = state.monetary_assessment(destination).unwrap();
+    assert_eq!(destination_assessment.basis, destination_basis);
+    assert_eq!(
+        destination_assessment.nominal.get(),
+        destination_basis.get() / 20
+    );
+    assert_eq!(
+        destination_assessment.collected,
+        destination_assessment.nominal
+    );
+    assert!(state.locked_treasury() > treasury_before_second);
+    let total_collected = state
+        .serious_events()
+        .keys()
+        .map(|pool| state.monetary_assessment(*pool).unwrap().collected.get())
+        .sum::<u64>();
+    assert_eq!(total_collected, state.locked_treasury().get());
+    assert!(assets(&core, &destination_claim.metadata) < dest_before);
+    assert!(assets(&core, &residual.metadata) <= residual_before);
+    assert!(assets(&core, &destination_claim.metadata) > Units::ZERO);
+    assert_eq!(
+        claim(&mut old_store, &realization_plan, 0)
+            .metadata
+            .encode()
+            .unwrap(),
+        immutable_destination
+    );
+    assert_eq!(
+        claim(&mut old_store, &realization_plan, 1)
+            .metadata
+            .encode()
+            .unwrap(),
+        immutable_residual
+    );
+
+    let later_realization =
+        entry::entry_continuation(&core, later, later_pending, Action::RealizeEntry);
+    let later_realized = commit(&mut core, &mut later_store, &later_realization); // h22
+    let later_active = claim(&mut later_store, &later_realized, 0);
+    assert!(assets(&core, &later_active.metadata).get() >= principal * dpos::Q);
+    let later_exit = continuation(
+        &core,
+        later,
+        later_active.clone(),
+        Action::RequestExit,
+        Some(later_active.metadata.units.get()),
+    );
+    let later_request = commit(&mut core, &mut later_store, &later_exit); // h23
+    let later_reserved = claim(&mut later_store, &later_request, 0);
+    let later_exit_request = later_reserved.metadata.reservation;
+    while core.ledger.height() < 27 {
+        core.apply(None);
+    }
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .result(later_reserved.metadata.reservation)
+            .unwrap()
+            .effective_height,
+        27
+    );
+    core.complete_signed_handover();
+    let realization = continuation(&core, later, later_reserved, Action::RealizeExit, None);
+    let (plan, candidate) = prepare(&mut core, &mut later_store, &realization);
+    core.apply_signed_at(Some(&candidate), 9 * 86400, 123, None, false); // h28
+    confirm(&mut core, &mut later_store, &plan, &candidate);
+    let later_exited = claim(&mut later_store, &plan, 0);
+    assert_eq!(later_exited.metadata.target_lineage, later_exit_request);
+    assert!(assets(&core, &later_exited.metadata).get() >= principal * dpos::Q);
+    let reduced = assets(&core, &exited.metadata);
+    assert!(reduced < old_exit_gross);
+    let (old_atoms, old_carry) = finish_exit(&mut core, &mut old_store, old, exited); // h29/30
+    let (later_atoms, later_carry) = finish_exit(&mut core, &mut later_store, later, later_exited); // h31/32
+    assert_eq!(
+        old_atoms * dpos::Q + old_carry.metadata.units.get(),
+        reduced.get()
+    );
+    assert!(later_atoms >= principal);
+    let treasury = core.ledger.staking().unwrap().locked_treasury();
+    core.apply_signed_at(
+        None,
+        9 * 86400 + 5,
+        123,
+        Some(SignedEvidence {
+            case: "duplicate_vote",
+            reference_height: 2,
+            conflicting_height: 2,
+            duplicate_consensus: Some(source_key),
+        }),
+        false,
+    ); // h33
+    assert_eq!(core.ledger.staking().unwrap().locked_treasury(), treasury);
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .serious_event(source)
+            .unwrap(),
+        &first_event
+    );
+    assert_eq!(core.proof_count, 13);
+    assert_eq!(core.ledger.height(), 33);
+    core.finish_signed();
+
+    // Other owners' final operations also belong to each complete public scan.
+    public_positions(&mut old_store, &mut core);
+    public_positions(&mut later_store, &mut core);
+    finish_archives(
+        &root,
+        &root.join("signed-public/blocks/commit-2.json"),
+        &mut core,
+        &mut old_store,
+        &mut later_store,
+        realization_plan.public().unwrap().outputs[1].0,
+    );
+    core.conservation();
+    core.replay_and_reopen();
+    assert!(
+        core.writers
+            .iter()
+            .all(|w| !w.status().unwrap().signing_halted)
+    );
+    let state = core.ledger.staking().unwrap();
+    let source_assessment = state.monetary_assessment(source).unwrap();
+    let destination_assessment = state.monetary_assessment(destination).unwrap();
+    let assessments = state
+        .serious_events()
+        .keys()
+        .map(|pool| {
+            let assessment = state.monetary_assessment(*pool).unwrap();
+            serde_json::json!({
+                "validator": hex::encode(pool),
+                "basis": assessment.basis.get(),
+                "nominal": assessment.nominal.get(),
+                "collected": assessment.collected.get(),
+                "shortfall": assessment.debt.get()
+            })
+        })
+        .collect::<Vec<_>>();
+    let report = serde_json::json!({
+        "signed_blocks": 33,
+        "genuine_claim_proofs": core.proof_count,
+        "assessments": assessments,
+        "source": {"basis": source_assessment.basis.get(), "nominal": source_assessment.nominal.get(), "collected": source_assessment.collected.get(), "shortfall": source_assessment.debt.get()},
+        "destination": {"basis": destination_assessment.basis.get(), "nominal": destination_assessment.nominal.get(), "collected": destination_assessment.collected.get(), "shortfall": destination_assessment.debt.get()},
+        "old_exit_gross_quanta": old_exit_gross.get(),
+        "old_exit_net_quanta": reduced.get(),
+        "old_payout_atoms": old_atoms,
+        "old_carry_quanta": old_carry.metadata.units.get(),
+        "later_principal_atoms": principal,
+        "later_payout_atoms": later_atoms,
+        "later_carry_quanta": later_carry.metadata.units.get(),
+        "remaining_account_assets_quanta": current_assets(&core),
+        "locked_treasury_quanta": treasury.get(),
+        "retained_root": root,
+        "live_activation": false,
+        "provider_runs": 0
+    });
+    drop(later_store);
+    drop(old_store);
+    drop(core);
+    assert!(
+        started.elapsed() <= Duration::from_secs(1200),
+        "component exceeded declared budget after safe owned cleanup"
+    );
+    eprintln!(
+        "S07_P2_COMPONENT_PASS elapsed_ms={} {}",
+        started.elapsed().as_millis(),
+        report
+    );
+}

@@ -113,7 +113,11 @@ impl State {
             return Err(Reject::Authorization);
         }
         self.check_cohort(input)?;
-        let quote = self.account(input.pool)?.pool;
+        let quote = if self.config.local_profile == s07_profile() {
+            self.economic_quote(input)?
+        } else {
+            self.account(input.pool)?.pool
+        };
         let (retained_units, withdrawn_units) =
             select_target_units(quote, input.units, target_atoms)?;
         let selected = TargetSelection {

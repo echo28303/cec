@@ -1,9 +1,10 @@
 use super::*;
+use monetary_state::{EconomicDebit, EconomicDebitKind};
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
 const MAGIC: &[u8; 8] = b"CECSTK\x0a\x00";
-const S07_MAGIC: &[u8; 8] = b"CECSTK\x0b\x00";
+const S07_MAGIC: &[u8; 8] = b"CECSTK\x0c\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims, D accepted deposits and R all exit/move requests. Each
@@ -143,6 +144,40 @@ fn move_result(b: &mut Vec<u8>, r: &MoveResult) {
     u64b(b, r.liability_deadline);
     b.extend(r.maturity_seconds.to_le_bytes());
 }
+fn encode_economic_debit(bytes: &mut Vec<u8>, debit: &EconomicDebit) {
+    bytes.extend(debit.height.to_le_bytes());
+    bytes.extend(debit.operation_index.to_le_bytes());
+    bytes.extend(debit.statement);
+    bytes.extend(debit.nullifier);
+    bytes.push(u8::from(debit.second_nullifier.is_some()));
+    if let Some(nullifier) = debit.second_nullifier {
+        bytes.extend(nullifier);
+    }
+    bytes.extend(debit.pool);
+    bytes.push(match debit.role {
+        Role::SelfBond => 1,
+        Role::Delegation => 2,
+    });
+    match debit.kind {
+        EconomicDebitKind::ReserveBranches { count } => {
+            bytes.push(4);
+            bytes.extend(count.to_le_bytes());
+        }
+        EconomicDebitKind::Redeem { domain } => {
+            bytes.push(1);
+            bytes.extend(domain);
+        }
+        EconomicDebitKind::RefundEntry { source } => {
+            bytes.push(2);
+            bytes.extend(source);
+        }
+        EconomicDebitKind::Merge => bytes.push(3),
+    }
+    bytes.extend(debit.input_units.encode());
+    bytes.extend(debit.payout_atoms.to_le_bytes());
+    bytes.extend(debit.carry.encode());
+}
+
 impl State {
     /// Canonical complete-lifetime encoded bound for the authenticated domain.
     /// A durable writer can reserve native progress independently of local
@@ -159,8 +194,12 @@ impl State {
             self.config.epoch_blocks(),
         )?;
         let extra = if self.config.local_profile == s07_profile() {
-            // 32 derived offenders each, bounded by the unchanged validator cap.
-            8 + MAX_CLAIMS * (8 + 175 + MAX_EVIDENCE_OFFENDERS * 48) + self.pools.len() * 186
+            monetary_capacity::s07_evidence_capacity_bytes(self.pools.len())?
+                .checked_add(
+                    self.monetary_reserved_bytes(self.monetary.as_ref().ok_or(Reject::State)?)?,
+                )
+                .and_then(|n| n.checked_add(4 + MAX_CLAIMS * 167))
+                .ok_or(Reject::Bounds)?
         } else {
             0
         };
@@ -445,6 +484,16 @@ impl State {
             count(&mut b, self.serious_events.len())?;
             for event in self.serious_events.values() {
                 encode_serious_event(&mut b, event);
+            }
+            let remaining = MAX_STATE_BYTES
+                .checked_sub(b.len())
+                .and_then(|n| n.checked_sub(4))
+                .ok_or(Reject::Bounds)?;
+            let monetary = self.monetary.as_ref().ok_or(Reject::State)?;
+            bytes(&mut b, &monetary.encode(remaining)?)?;
+            count(&mut b, self.monetary_debits.len())?;
+            for debit in &self.monetary_debits {
+                encode_economic_debit(&mut b, debit);
             }
         }
         if b.len() > MAX_STATE_BYTES {
@@ -846,6 +895,23 @@ impl State {
                     return Err(Reject::Encoding);
                 }
             }
+            let length = r.count(MAX_STATE_BYTES)?;
+            s.monetary = Some(monetary::MonetaryBook::decode(
+                r.take(length)?,
+                s.monetary_limits()?,
+                MAX_STATE_BYTES,
+            )?);
+            let count = r.count(MAX_CLAIMS.min(s.commitments.len()))?;
+            let mut previous = None;
+            for _ in 0..count {
+                let debit = r.economic_debit()?;
+                let order = (debit.height, debit.operation_index);
+                if previous.is_some_and(|old| old >= order) {
+                    return Err(Reject::Encoding);
+                }
+                previous = Some(order);
+                s.monetary_debits.push(debit);
+            }
         }
         if r.pos != b.len() {
             return Err(Reject::Encoding);
@@ -948,7 +1014,49 @@ impl State {
         Ok(())
     }
     pub(super) fn validate_durable(&self) -> Result<()> {
-        if self.in_progress.is_some()
+        self.replay_durable(&BTreeSet::new(), None).map(|_| ())
+    }
+
+    /// Reconstruct selected beginning-of-height cuts through the same checked
+    /// chronological accountant used by durable validation. No decoded record
+    /// creates evidence authority; the caller retains its sealed selected event.
+    pub(super) fn reconstruct_monetary(
+        &self,
+        requested_cuts: &BTreeSet<(Id, u64)>,
+    ) -> Result<(
+        monetary::MonetaryBook,
+        BTreeMap<(Id, u64), monetary::Snapshot>,
+    )> {
+        if self.config.local_profile != s07_profile() || requested_cuts.is_empty() {
+            return Err(Reject::Context);
+        }
+        let stop = requested_cuts
+            .iter()
+            .map(|(_, height)| *height)
+            .max()
+            .ok_or(Reject::Context)?;
+        if stop < self.config.initial_height || stop > self.height {
+            return Err(Reject::Context);
+        }
+        let (book, snapshots) = self.replay_durable(requested_cuts, Some(stop))?;
+        if requested_cuts
+            .iter()
+            .any(|cut| !snapshots.contains_key(cut))
+        {
+            return Err(Reject::Context);
+        }
+        Ok((book.ok_or(Reject::State)?, snapshots))
+    }
+
+    fn replay_durable(
+        &self,
+        requested_cuts: &BTreeSet<(Id, u64)>,
+        stop_at_bob: Option<u64>,
+    ) -> Result<(
+        Option<monetary::MonetaryBook>,
+        BTreeMap<(Id, u64), monetary::Snapshot>,
+    )> {
+        if (stop_at_bob.is_none() && self.in_progress.is_some())
             || !self.transient_reserve_captures.is_empty()
             || !self.transient_move_flows.is_empty()
             || !self.transient_entry_units.is_empty()
@@ -1023,6 +1131,18 @@ impl State {
                 },
             );
         }
+        let mut monetary = if self.config.local_profile == s07_profile() {
+            Some(self.initial_monetary_book()?)
+        } else {
+            None
+        };
+        let mut wanted_cuts = requested_cuts.clone();
+        for event in self.serious_events.values() {
+            if stop_at_bob.is_none_or(|stop| event.finalized_height < stop) {
+                wanted_cuts.insert((event.validator, event.attribution_height));
+            }
+        }
+        let mut monetary_snapshots = BTreeMap::new();
         // Every accepted request requires its distinct earlier SHARE source
         // append as well as its Reserved/TargetReserved/MoveReserved append. This necessary
         // count invariant also underpins the complete-lifetime byte envelope;
@@ -1179,6 +1299,60 @@ impl State {
                 return Err(Reject::State);
             }
         }
+        if self.config.local_profile == s07_profile() {
+            if self.monetary_debits.len() > self.commitments.len()
+                || self.monetary_debits.len() > MAX_CLAIMS
+            {
+                return Err(Reject::Bounds);
+            }
+            let mut previous = None;
+            let mut statements = BTreeSet::new();
+            let mut nullifiers = BTreeSet::new();
+            let mut paid: BTreeMap<(Id, u64), u128> = BTreeMap::new();
+            for debit in &self.monetary_debits {
+                let order = (debit.height, debit.operation_index);
+                if previous.is_some_and(|old| old >= order)
+                    || !self.blocks.contains_key(&debit.height)
+                    || debit.statement == [0; 32]
+                    || !statements.insert(debit.statement)
+                    || debit.nullifier == [0; 32]
+                    || !self.spent.contains(&debit.nullifier)
+                    || !nullifiers.insert(debit.nullifier)
+                    || !self.pools.contains_key(&debit.pool)
+                    || debit.carry.get() >= cec_nam::dpos::Q
+                    || debit.second_nullifier.is_some()
+                        != matches!(debit.kind, EconomicDebitKind::Merge)
+                {
+                    return Err(Reject::State);
+                }
+                if let Some(second) = debit.second_nullifier {
+                    if second == [0; 32]
+                        || !self.spent.contains(&second)
+                        || !nullifiers.insert(second)
+                    {
+                        return Err(Reject::State);
+                    }
+                }
+                previous = Some(order);
+                if debit.payout_atoms != 0 {
+                    let amount = u128::from(Units::from_atoms(debit.payout_atoms)?.get());
+                    let total = paid.entry((debit.pool, debit.height)).or_default();
+                    *total = total.checked_add(amount).ok_or(Reject::Bounds)?;
+                }
+            }
+            for (pool, account) in &self.pools {
+                for (height, amount) in &account.paid_by_height {
+                    if paid.remove(&(*pool, *height)) != Some(*amount) {
+                        return Err(Reject::State);
+                    }
+                }
+            }
+            if !paid.is_empty() {
+                return Err(Reject::State);
+            }
+        } else if !self.monetary_debits.is_empty() {
+            return Err(Reject::State);
+        }
         if self
             .pools
             .values()
@@ -1240,6 +1414,9 @@ impl State {
                 if r.result.as_ref() != Some(&expected) {
                     return Err(Reject::State);
                 }
+                if let Some(book) = monetary.as_mut() {
+                    self.economic_activate_entry(book, &expected)?;
+                }
             }
             // E occurs before owner operations and rewards, using the emitted request groups.
             if let Some(scheduled) = schedules.remove(h) {
@@ -1250,21 +1427,43 @@ impl State {
                         if m.projection.is_none() {
                             return Err(Reject::State);
                         }
-                        let quote = redelegation::apply_move(
-                            &mut accounts,
-                            &request.pending,
-                            m.destination,
-                        )?;
-                        let expected = redelegation::make_result(
-                            *id,
-                            request,
-                            *h,
-                            b.seconds,
-                            b.nanos,
-                            b.block,
-                            Some(quote),
-                            self.config,
-                        )?;
+                        let expected = if let Some(book) = monetary.as_mut() {
+                            let (source, destination, result) = self.economic_move(
+                                book,
+                                *id,
+                                request,
+                                accounts[&request.pending.pool].pool,
+                                accounts[&m.destination].pool,
+                                *h,
+                                b.seconds,
+                                b.nanos,
+                                b.block,
+                            )?;
+                            accounts
+                                .get_mut(&request.pending.pool)
+                                .ok_or(Reject::State)?
+                                .pool = source;
+                            accounts.get_mut(&m.destination).ok_or(Reject::State)?.pool =
+                                destination;
+                            self.economic_sync(book, &mut accounts)?;
+                            result
+                        } else {
+                            let quote = redelegation::apply_move(
+                                &mut accounts,
+                                &request.pending,
+                                m.destination,
+                            )?;
+                            redelegation::make_result(
+                                *id,
+                                request,
+                                *h,
+                                b.seconds,
+                                b.nanos,
+                                b.block,
+                                Some(quote),
+                                self.config,
+                            )?
+                        };
                         if m.result.as_ref() != Some(&expected) {
                             return Err(Reject::State);
                         }
@@ -1275,28 +1474,57 @@ impl State {
                     if matches!(request.mode, RequestMode::Move(_)) {
                         continue;
                     }
-                    let p = accounts
-                        .get_mut(&request.pending.pool)
-                        .ok_or(Reject::State)?;
-                    let (pool, assets, expected) = scheduler::exit_result(
-                        *id,
-                        request,
-                        p.pool,
-                        *h,
-                        b.seconds,
-                        b.nanos,
-                        b.block,
-                        self.config,
-                    )?;
+                    let quote = accounts[&request.pending.pool].pool;
+                    let (pool, assets, expected) = if let Some(book) = monetary.as_mut() {
+                        self.economic_exit(
+                            book, *id, request, quote, *h, b.seconds, b.nanos, b.block,
+                        )?
+                    } else {
+                        scheduler::exit_result(
+                            *id,
+                            request,
+                            quote,
+                            *h,
+                            b.seconds,
+                            b.nanos,
+                            b.block,
+                            self.config,
+                        )?
+                    };
                     if request.result.as_ref() != Some(&expected) {
                         return Err(Reject::State);
                     }
-                    p.pool = pool;
-                    p.debit_role(request.pending.role, request.pending.units)?;
-                    p.held = p.held.checked_add(assets)?;
+                    if let Some(book) = monetary.as_ref() {
+                        self.economic_sync(book, &mut accounts)?;
+                    } else {
+                        let p = accounts
+                            .get_mut(&request.pending.pool)
+                            .ok_or(Reject::State)?;
+                        p.pool = pool;
+                        p.debit_role(request.pending.role, request.pending.units)?;
+                        p.held = p.held.checked_add(assets)?;
+                    }
                 }
                 current = scheduled.powers;
                 history.insert(*h, current.clone());
+            }
+            if let Some(book) = monetary.as_mut() {
+                for (pool, height) in &wanted_cuts {
+                    if height == h {
+                        monetary_snapshots.insert((*pool, *height), book.snapshot(*pool)?);
+                    }
+                }
+                if stop_at_bob == Some(*h) {
+                    return Ok((monetary, monetary_snapshots));
+                }
+                let events = self
+                    .serious_events
+                    .values()
+                    .filter(|event| event.finalized_height == *h)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.economic_assess(book, &events, &monetary_snapshots)?;
+                self.economic_sync(book, &mut accounts)?;
             }
             if b.authority != self.authority_snapshot(*h)?.identity {
                 return Err(Reject::State);
@@ -1304,10 +1532,34 @@ impl State {
             for (id, p) in &mut accounts {
                 self.replay_commission_phase(*id, p, *h, false)?;
             }
+            if let Some(book) = monetary.as_mut() {
+                for account in self.pools.values() {
+                    for capture in account
+                        .commission
+                        .reserve_results
+                        .values()
+                        .filter(|capture| capture.applied_height == *h)
+                    {
+                        self.economic_capture(book, capture)?;
+                    }
+                    for credit in account.commission.credits.values().filter(|credit| {
+                        credit.applied_height == *h
+                            && !credit.after_reward
+                            && credit.kind == CommissionKind::Reserve
+                    }) {
+                        self.economic_reserve_credit(book, credit)?;
+                    }
+                }
+                self.economic_sync(book, &mut accounts)?;
+            }
             let mut positions = BTreeSet::new();
             for r in self.requests.values().filter(|r| r.requested_height == *h) {
                 if let RequestMode::Move(m) = &r.mode {
-                    let no_evidence = !self.evidence.iter().any(|e| e.finalized_height <= *h);
+                    let no_evidence = if monetary.is_some() {
+                        self.claim_evidence_clear(&r.pending, *h)?
+                    } else {
+                        !self.evidence.iter().any(|e| e.finalized_height <= *h)
+                    };
                     self.check_move_clearance(&r.pending, *h, b.seconds, no_evidence)?;
                     if !no_evidence {
                         return Err(Reject::State);
@@ -1326,8 +1578,32 @@ impl State {
                     if !positions.insert(t.operation_index) {
                         return Err(Reject::State);
                     }
-                    t.validate_quote(accounts.get(&t.original.pool).ok_or(Reject::State)?.pool)?;
+                    let quote = if let Some(book) = monetary.as_ref() {
+                        Pool::new(self.economic_assets(book, &t.original)?, t.original.units)?
+                    } else {
+                        accounts.get(&t.original.pool).ok_or(Reject::State)?.pool
+                    };
+                    t.validate_quote(quote)?;
                     self.check_target_horizon_at(t.height, t.retained_units, t.withdrawn_units)?;
+                }
+            }
+            for debit in self
+                .monetary_debits
+                .iter()
+                .filter(|debit| debit.height == *h)
+            {
+                if !positions.insert(debit.operation_index)
+                    && !(matches!(debit.kind, EconomicDebitKind::ReserveBranches { .. })
+                        && self.requests.get(&debit.nullifier).is_some_and(|request| matches!(&request.mode,
+                            RequestMode::Target(target) if target.operation_index == debit.operation_index)))
+                { return Err(Reject::State); }
+            }
+            if let Some(book) = monetary.as_mut() {
+                for debit in self.monetary_debits.iter().filter(|debit| {
+                    debit.height == *h
+                        && matches!(debit.kind, EconomicDebitKind::ReserveBranches { .. })
+                }) {
+                    self.economic_apply_debit(book, debit)?;
                 }
             }
             let immediate = self
@@ -1348,23 +1624,30 @@ impl State {
                 .collect::<Vec<_>>();
             for id in immediate {
                 let request = &self.requests[&id];
-                let p = accounts
-                    .get_mut(&request.pending.pool)
-                    .ok_or(Reject::State)?;
-                let (pool, assets, expected) = scheduler::exit_result(
-                    id,
-                    request,
-                    p.pool,
-                    *h,
-                    b.seconds,
-                    b.nanos,
-                    b.block,
-                    self.config,
-                )?;
+                let quote = accounts[&request.pending.pool].pool;
+                let (pool, assets, expected) = if let Some(book) = monetary.as_mut() {
+                    self.economic_exit(book, id, request, quote, *h, b.seconds, b.nanos, b.block)?
+                } else {
+                    scheduler::exit_result(
+                        id,
+                        request,
+                        quote,
+                        *h,
+                        b.seconds,
+                        b.nanos,
+                        b.block,
+                        self.config,
+                    )?
+                };
                 if request.result.as_ref() != Some(&expected) {
                     return Err(Reject::State);
                 }
-                if !matches!(request.mode, RequestMode::Reserve { .. }) {
+                if let Some(book) = monetary.as_ref() {
+                    self.economic_sync(book, &mut accounts)?;
+                } else if !matches!(request.mode, RequestMode::Reserve { .. }) {
+                    let p = accounts
+                        .get_mut(&request.pending.pool)
+                        .ok_or(Reject::State)?;
                     p.pool = pool;
                     p.debit_role(request.pending.role, request.pending.units)?;
                     p.held = p.held.checked_add(assets)?;
@@ -1405,6 +1688,24 @@ impl State {
                     return Err(Reject::State);
                 }
             }
+            if let Some(book) = monetary.as_mut() {
+                for debit in self.monetary_debits.iter().filter(|debit| {
+                    debit.height == *h
+                        && !matches!(debit.kind, EconomicDebitKind::ReserveBranches { .. })
+                }) {
+                    self.economic_apply_debit(book, debit)?;
+                }
+                // Newly accepted never-bonded principal commutes with prior
+                // owner debits and is absent from this height's exposure cut.
+                for (source, record) in self
+                    .entries
+                    .iter()
+                    .filter(|(_, record)| record.accepted_height == *h)
+                {
+                    self.economic_accept_entry(book, *source, record)?;
+                }
+                self.economic_sync(book, &mut accounts)?;
+            }
             let gross_atoms = b
                 .reward_atoms
                 .checked_add(b.fee_atoms)
@@ -1427,13 +1728,23 @@ impl State {
                         rate_carry: p.commission.rate_carry,
                     }
                 } else {
-                    rewards::accrue(
-                        p.pool,
-                        p.commission.reserve,
-                        Units::from_atoms(atoms)?,
-                        self.commission_rate(id)?,
-                        p.commission.rate_carry,
-                    )?
+                    if self.config.local_profile == s07_profile() {
+                        rewards::accrue_net(
+                            p.pool,
+                            p.commission.reserve,
+                            Units::from_atoms(atoms)?,
+                            self.commission_rate(id)?,
+                            p.commission.rate_carry,
+                        )?
+                    } else {
+                        rewards::accrue(
+                            p.pool,
+                            p.commission.reserve,
+                            Units::from_atoms(atoms)?,
+                            self.commission_rate(id)?,
+                            p.commission.rate_carry,
+                        )?
+                    }
                 };
                 let expected = PoolAccrual {
                     allocation_atoms: atoms,
@@ -1457,6 +1768,10 @@ impl State {
                     .funded_rewards
                     .checked_add(u128::from(Units::from_atoms(atoms)?.get()))
                     .ok_or(Reject::Bounds)?;
+                if let Some(book) = monetary.as_mut() {
+                    self.economic_reward(book, id, *h, b.block, recorded)?;
+                    self.economic_sync(book, &mut accounts)?;
+                }
             }
             // H's snapshot is immutable and uses post-reward backing projected through exits.
             if self.is_snapshot(*h) {
@@ -1477,7 +1792,23 @@ impl State {
                     .filter(|(id, r)| r.accepted_height <= *h && !entry_assigned.contains_key(*id))
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>();
-                let entries = entry::projection(self, &accounts, &current, &entry_ids, &ids, *h)?;
+                let mut projection_state = self.clone();
+                if monetary.is_some() {
+                    projection_state.monetary = monetary.clone();
+                    projection_state.pools = accounts.clone();
+                    projection_state.current = current.clone();
+                    projection_state.height = *h;
+                    projection_state.history = history.clone();
+                    projection_state.schedules = schedules.clone();
+                }
+                let entries = entry::projection(
+                    &projection_state,
+                    &accounts,
+                    &current,
+                    &entry_ids,
+                    &ids,
+                    *h,
+                )?;
                 for id in &entries.refused {
                     let r = &self.entries[id];
                     let expected =
@@ -1485,13 +1816,26 @@ impl State {
                     if r.result.as_ref() != Some(&expected) {
                         return Err(Reject::State);
                     }
+                    if let Some(book) = monetary.as_mut() {
+                        self.economic_activate_entry(book, &expected)?;
+                        self.economic_sync(book, &mut accounts)?;
+                    }
                     entry_assigned.insert(*id, *h);
                 }
                 for id in &entries.scheduled {
                     entry_assigned.insert(*id, effective);
                 }
-                let projection =
-                    redelegation::projection(self, &entries.accounts, &current, &ids, *h)?;
+                if entries.monetary.is_some() {
+                    projection_state.monetary = entries.monetary.clone();
+                    projection_state.pools = entries.accounts.clone();
+                }
+                let projection = redelegation::projection(
+                    &projection_state,
+                    &entries.accounts,
+                    &current,
+                    &ids,
+                    *h,
+                )?;
                 for id in &projection.no_moves {
                     let request = &self.requests[id];
                     let RequestMode::Move(m) = &request.mode else {
@@ -1511,6 +1855,9 @@ impl State {
                         return Err(Reject::State);
                     }
                     assigned.insert(*id, *h);
+                    if let Some(book) = monetary.as_mut() {
+                        book.release_branches(2)?;
+                    }
                 }
                 for (id, quote) in &projection.moves {
                     let RequestMode::Move(m) = &self.requests[id].mode else {
@@ -1540,6 +1887,18 @@ impl State {
             }
             for (id, p) in &mut accounts {
                 self.replay_commission_phase(*id, p, *h, true)?;
+            }
+            if let Some(book) = monetary.as_mut() {
+                for account in self.pools.values() {
+                    for credit in account.commission.credits.values().filter(|credit| {
+                        credit.applied_height == *h
+                            && credit.after_reward
+                            && credit.kind == CommissionKind::Reserve
+                    }) {
+                        self.economic_reserve_credit(book, credit)?;
+                    }
+                }
+                self.economic_sync(book, &mut accounts)?;
             }
             funded = funded
                 .checked_add(u128::from(Units::from_atoms(gross_atoms)?.get()))
@@ -1619,7 +1978,10 @@ impl State {
             }
         }
         self.validate_serious_evidence()?;
-        Ok(())
+        if monetary.as_ref() != self.monetary.as_ref() {
+            return Err(Reject::State);
+        }
+        Ok((monetary, monetary_snapshots))
     }
 }
 fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit, selected_minted: Units) -> Result<()> {
@@ -1685,10 +2047,10 @@ fn encode_serious_event(b: &mut Vec<u8>, e: &SeriousEventReference) {
     b.extend(e.evidence);
     b.push(e.category as u8);
     u64b(b, e.reference_height);
+    u64b(b, e.attribution_height);
     b.extend(e.historical_consensus);
     u64b(b, e.finalized_height);
     b.extend(e.finalized_block);
-    b.push(1); // ASSESSMENT_PENDING, with no monetary amount.
 }
 struct Reader<'a> {
     b: &'a [u8],
@@ -1756,22 +2118,58 @@ impl<'a> Reader<'a> {
         let evidence = self.id()?;
         let category = self.category()?.ok_or(Reject::Encoding)?;
         let reference_height = self.u64()?;
+        let attribution_height = self.u64()?;
         let historical_consensus = self.id()?;
         let finalized_height = self.u64()?;
         let finalized_block = self.id()?;
-        if self.take(1)? != [1] {
-            return Err(Reject::Encoding);
-        }
         Ok(SeriousEventReference {
             identity,
             validator,
             evidence,
             category,
             reference_height,
+            attribution_height,
             historical_consensus,
             finalized_height,
             finalized_block,
-            assessment: SeriousAssessment::AssessmentPending,
+        })
+    }
+
+    fn economic_debit(&mut self) -> Result<EconomicDebit> {
+        let height = self.u64()?;
+        let operation_index = self.u32()?;
+        let statement = self.id()?;
+        let nullifier = self.id()?;
+        let second_nullifier = if self.boolean()? {
+            Some(self.id()?)
+        } else {
+            None
+        };
+        let pool = self.id()?;
+        let role = match self.take(1)?[0] {
+            1 => Role::SelfBond,
+            2 => Role::Delegation,
+            _ => return Err(Reject::Encoding),
+        };
+        let kind = match self.take(1)?[0] {
+            1 => EconomicDebitKind::Redeem { domain: self.id()? },
+            2 => EconomicDebitKind::RefundEntry { source: self.id()? },
+            3 => EconomicDebitKind::Merge,
+            4 => EconomicDebitKind::ReserveBranches { count: self.u32()? },
+            _ => return Err(Reject::Encoding),
+        };
+        Ok(EconomicDebit {
+            height,
+            operation_index,
+            statement,
+            nullifier,
+            second_nullifier,
+            pool,
+            role,
+            kind,
+            input_units: self.units()?,
+            payout_atoms: self.u64()?,
+            carry: self.units()?,
         })
     }
 

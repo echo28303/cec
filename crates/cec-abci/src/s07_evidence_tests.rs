@@ -17,67 +17,17 @@ use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::Read,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
-struct Driver {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-impl Driver {
-    fn new(binary: &Path, root: &Path) -> Self {
-        let mut child = Command::new(binary)
-            .args([
-                "-test.run",
-                "^TestS07SignedEvidenceFixture$",
-                "-test.v=true",
-                "-test.timeout=180s",
-            ])
-            .env("CEC_S07_SIGNED_ROOT", root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(fs::File::create(root.parent().unwrap().join("fixture-stderr.log")).unwrap())
-            .spawn()
-            .unwrap();
-        Self {
-            input: child.stdin.take().unwrap(),
-            output: BufReader::new(child.stdout.take().unwrap()),
-            child,
-        }
-    }
-    fn call(&mut self, request: Value) -> Value {
-        serde_json::to_writer(&mut self.input, &request).unwrap();
-        self.input.write_all(b"\n").unwrap();
-        self.input.flush().unwrap();
-        loop {
-            let mut line = String::new();
-            assert!(
-                self.output.read_line(&mut line).unwrap() > 0,
-                "fixture stopped"
-            );
-            assert!(line.len() < 128 * 1024);
-            if let Some(raw) = line.strip_prefix("S07:") {
-                return serde_json::from_str(raw).unwrap();
-            }
-        }
-    }
-    fn finish(&mut self) {
-        assert_eq!(self.call(json!({"op":"finish"}))["op"], "finish");
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-impl Drop for Driver {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+#[path = "s07_fixture.rs"]
+mod signed_fixture;
+use signed_fixture::{BlockRequest, Driver};
+
 fn id(v: &Value) -> [u8; 32] {
     hex::decode(v.as_str().unwrap())
         .unwrap()
@@ -203,7 +153,9 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
     let mut frozen_events = None;
     for height in 1..=3 {
         let before = replay.as_ref().map_or(&initial, |r| r.ledger());
-        let answer = driver.call(json!({"op":"block","height":height,"header_app_hash_hex":hex::encode(before.state_hash()),"entries_hex":[],"evidence_case":if height==1 {"none"} else {"both"}}));
+        let mut block = BlockRequest::new(height, before.state_hash(), &[]);
+        block.evidence_case = if height == 1 { "none" } else { "both" };
+        let answer = driver.block(block);
         let verified = if let Some(prior) = &replay {
             prior
                 .qualification_extend_until(
@@ -302,7 +254,8 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
             assert!(
                 s.serious_events()
                     .values()
-                    .all(|e| e.assessment == SeriousAssessment::AssessmentPending
+                    .all(|e| s.serious_assessment(e.validator)
+                        == Some(SeriousAssessment::AssessmentPending)
                         && e.finalized_height == 2)
             );
             assert!(

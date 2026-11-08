@@ -18,47 +18,121 @@ import (
 	"testing"
 	"time"
 
+	abci "github.com/cometbft/cometbft/abci/types"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	engineevidence "github.com/cometbft/cometbft/evidence"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	rpctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
 )
 
-func s07Evidence(f *s03Fixture, kind string) ([]types.Evidence, error) {
-	if kind == "" || kind == "none" {
-		return nil, nil
-	}
-	raw, err := os.ReadFile(filepath.Join(f.root, "blocks/block-1.json"))
+// Power vectors use lexicographic genesis public-key order, as powersFor does.
+// All four original identities stay present. These are scripted COMPONENT inputs,
+// not a live validator-set transition or a new evidence verification boundary.
+type s07BlockRequest struct {
+	Op                 string   `json:"op"`
+	Height             int64    `json:"height"`
+	Header             string   `json:"header_app_hash_hex"`
+	Entries            []string `json:"entries_hex"`
+	Evidence           string   `json:"evidence_case"`
+	Current            []uint64 `json:"current_powers,omitempty"`
+	Next               []uint64 `json:"next_powers,omitempty"`
+	Seconds            *int64   `json:"time_seconds,omitempty"`
+	Nanos              int      `json:"time_nanos,omitempty"`
+	Reference          int64    `json:"reference_height,omitempty"`
+	Conflicting        int64    `json:"conflicting_height,omitempty"`
+	DuplicateConsensus string   `json:"duplicate_consensus_hex,omitempty"`
+}
+
+func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
+	raw, err := os.ReadFile(filepath.Join(f.root, "blocks", fmt.Sprintf("validators-%d.json", height)))
+
 	if err != nil {
 		return nil, err
 	}
-	var original rpctypes.ResultBlock
-	if cmtjson.Unmarshal(raw, &original) != nil {
-		return nil, errors.New("S07_REFERENCE_BLOCK")
+	var result rpctypes.ResultValidators
+	if cmtjson.Unmarshal(raw, &result) != nil || result.BlockHeight != height || result.Count != 4 || result.Total != 4 || len(result.Validators) != 4 {
+		return nil, errors.New("S07_HISTORICAL_ROSTER")
 	}
-	raw, err = os.ReadFile(filepath.Join(f.root, "blocks/commit-1.json"))
+	return types.NewValidatorSet(result.Validators), nil
+}
+
+func s07ReadBlock(f *s03Fixture, height int64) (*rpctypes.ResultBlock, *types.SignedHeader, error) {
+	raw, err := os.ReadFile(filepath.Join(f.root, "blocks", fmt.Sprintf("block-%d.json", height)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var block rpctypes.ResultBlock
+	if cmtjson.Unmarshal(raw, &block) != nil {
+		return nil, nil, errors.New("S07_REFERENCE_BLOCK")
+	}
+	raw, err = os.ReadFile(filepath.Join(f.root, "blocks", fmt.Sprintf("commit-%d.json", height)))
+	if err != nil {
+		return nil, nil, err
 	}
 	var signed rpctypes.ResultCommit
 	if cmtjson.Unmarshal(raw, &signed) != nil {
-		return nil, errors.New("S07_REFERENCE_COMMIT")
+		return nil, nil, errors.New("S07_REFERENCE_COMMIT")
 	}
-	// Change only nondeterministic header data: this is same-round equivocation,
-	// not a claim that all conflicting-header participants are always malicious.
-	header := original.Block.Header
+	return &block, &signed.SignedHeader, nil
+}
+
+func s07Evidence(f *s03Fixture, kind string) ([]types.Evidence, error) {
+	return s07EvidenceAt(f, s07BlockRequest{Evidence: kind, Reference: 1, Conflicting: 1})
+}
+
+func s07EvidenceAt(f *s03Fixture, request s07BlockRequest) ([]types.Evidence, error) {
+	kind := request.Evidence
+	if kind == "" || kind == "none" {
+		return nil, nil
+	}
+	refHeight, conflictHeight := request.Reference, request.Conflicting
+	if refHeight == 0 {
+		refHeight = 1
+	}
+	if conflictHeight == 0 {
+		conflictHeight = refHeight
+	}
+	if refHeight < 1 || conflictHeight < refHeight || conflictHeight >= request.Height && request.Height != 0 {
+		return nil, errors.New("S07_EVIDENCE_HEIGHTS")
+	}
+	original, _, err := s07ReadBlock(f, refHeight)
+	if err != nil {
+		return nil, err
+	}
+	comparison, trusted, err := s07ReadBlock(f, conflictHeight)
+	if err != nil {
+		return nil, err
+	}
+	commonVals, err := s07RosterAt(f, refHeight)
+	if err != nil {
+		return nil, err
+	}
+	conflictVals, err := s07RosterAt(f, conflictHeight)
+	if err != nil {
+		return nil, err
+	}
+	// Equivocation changes nondeterministic data only. The invalid-header
+	// variant changes AppHash and therefore attributes common-height signers.
+	header := comparison.Block.Header
 	header.DataHash = bytes.Repeat([]byte{73}, 32)
+	if kind == "light_client_invalid_header" {
+		if conflictHeight == refHeight {
+			return nil, errors.New("S07_INVALID_HEADER_NEEDS_DISTINCT_COMMON")
+		}
+		header.AppHash = bytes.Repeat([]byte{75}, 32)
+	}
 	id := types.BlockID{Hash: header.Hash(), PartSetHeader: types.PartSetHeader{Total: 1, Hash: bytes.Repeat([]byte{74}, 32)}}
-	commit, err := llwrCommit(f.genesis.ChainID, 1, id, f.roster, f.keys, original.Block.Time.Add(time.Second))
+	commit, err := llwrCommit(f.genesis.ChainID, conflictHeight, id, conflictVals, f.keys, comparison.Block.Time.Add(time.Second))
 	if err != nil {
 		return nil, err
 	}
 	if kind == "amnesia" {
 		commit.Round = 1
-		for i, v := range f.roster.Validators {
-			vote := &types.Vote{Type: cmtproto.PrecommitType, Height: 1, Round: 1, BlockID: id, Timestamp: original.Block.Time.Add(time.Second), ValidatorAddress: v.Address, ValidatorIndex: int32(i)}
+		for i, v := range conflictVals.Validators {
+			vote := &types.Vote{Type: cmtproto.PrecommitType, Height: conflictHeight, Round: 1, BlockID: id, Timestamp: comparison.Block.Time.Add(time.Second), ValidatorAddress: v.Address, ValidatorIndex: int32(i)}
 			vote.Signature, err = f.keys[string(v.Address)].Sign(types.VoteSignBytes(f.genesis.ChainID, vote.ToProto()))
 			if err != nil {
 				return nil, err
@@ -66,12 +140,31 @@ func s07Evidence(f *s03Fixture, kind string) ([]types.Evidence, error) {
 			commit.Signatures[i] = vote.CommitSig()
 		}
 	}
-	attack := &types.LightClientAttackEvidence{ConflictingBlock: &types.LightBlock{SignedHeader: &types.SignedHeader{Header: &header, Commit: commit}, ValidatorSet: f.roster}, CommonHeight: 1, TotalVotingPower: f.roster.TotalVotingPower(), Timestamp: original.Block.Time}
-	attack.ByzantineValidators = attack.GetByzantineValidators(f.roster, &signed.SignedHeader)
-	val := f.roster.Validators[0]
-	a := &types.Vote{Type: cmtproto.PrecommitType, Height: 1, Round: 0, BlockID: original.BlockID, Timestamp: original.Block.Time.Add(time.Second), ValidatorAddress: val.Address, ValidatorIndex: 0}
+	attack := &types.LightClientAttackEvidence{ConflictingBlock: &types.LightBlock{SignedHeader: &types.SignedHeader{Header: &header, Commit: commit}, ValidatorSet: conflictVals}, CommonHeight: refHeight, TotalVotingPower: commonVals.TotalVotingPower(), Timestamp: original.Block.Time}
+	attack.ByzantineValidators = attack.GetByzantineValidators(commonVals, trusted)
+	val := commonVals.Validators[0]
+	if request.DuplicateConsensus != "" {
+		key, err := llwrHash(request.DuplicateConsensus)
+		if err != nil {
+			return nil, errors.New("S07_DUPLICATE_KEY")
+		}
+		val = nil
+		for _, v := range commonVals.Validators {
+			if bytes.Equal(v.PubKey.Bytes(), key) {
+				val = v
+				break
+			}
+		}
+		if val == nil {
+			return nil, errors.New("S07_DUPLICATE_KEY")
+		}
+	}
+	validatorIndex, _ := commonVals.GetByAddress(val.Address)
+	a := &types.Vote{Type: cmtproto.PrecommitType, Height: refHeight, Round: 0, BlockID: original.BlockID, Timestamp: original.Block.Time.Add(time.Second), ValidatorAddress: val.Address, ValidatorIndex: validatorIndex}
 	b := *a
 	b.BlockID = id
+	// Even when a separate conflicting height was selected for an LCA, the
+	// duplicate vote signs the reference height and two different BlockIDs.
 	a.Signature, err = f.keys[string(val.Address)].Sign(types.VoteSignBytes(f.genesis.ChainID, a.ToProto()))
 	if err != nil {
 		return nil, err
@@ -80,14 +173,14 @@ func s07Evidence(f *s03Fixture, kind string) ([]types.Evidence, error) {
 	if err != nil {
 		return nil, err
 	}
-	dv, err := types.NewDuplicateVoteEvidence(a, &b, original.Block.Time, f.roster)
+	dv, err := types.NewDuplicateVoteEvidence(a, &b, original.Block.Time, commonVals)
 	if err != nil {
 		return nil, err
 	}
 	switch kind {
 	case "duplicate_vote":
 		return []types.Evidence{dv}, nil
-	case "light_client_attack", "amnesia":
+	case "light_client_attack", "light_client_invalid_header", "amnesia":
 		return []types.Evidence{attack}, nil
 	case "both":
 		return []types.Evidence{dv, attack}, nil
@@ -96,38 +189,97 @@ func s07Evidence(f *s03Fixture, kind string) ([]types.Evidence, error) {
 	}
 }
 
-func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
-	var request struct {
-		Op       string   `json:"op"`
-		Height   int64    `json:"height"`
-		Header   string   `json:"header_app_hash_hex"`
-		Entries  []string `json:"entries_hex"`
-		Evidence string   `json:"evidence_case"`
+func s07WriteValidators(f *s03Fixture, height int64, vals *types.ValidatorSet) error {
+	raw, err := cmtjson.Marshal(rpctypes.ResultValidators{BlockHeight: height, Validators: vals.Validators, Count: 4, Total: 4})
+	if err != nil {
+		return err
 	}
-	if llwrDecode(raw, &request) != nil {
+	path := filepath.Join(f.root, "blocks", fmt.Sprintf("validators-%d.json", height))
+	if old, err := os.ReadFile(path); err == nil {
+		if !bytes.Equal(old, raw) {
+			return errors.New("S07_CHANGED_PROMISED_ROSTER")
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return llwrWrite(path, raw)
+}
+
+func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
+	var request s07BlockRequest
+	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > 64 || len(request.Entries) > 16 || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Seconds == nil && request.Nanos != 0 {
 		return nil, errors.New("S07_BLOCK_SHAPE")
 	}
-	clean, _ := json.Marshal(s03BlockRequest{request.Op, request.Height, request.Header, request.Entries})
-	if _, err := f.block(clean); err != nil {
-		return nil, err
+	appHash, err := llwrHash(request.Header)
+	if err != nil || f.height == 0 && !bytes.Equal(appHash, f.genesis.AppHash) {
+		return nil, errors.New("S07_HEADER_APP_HASH")
 	}
-	evidence, err := s07Evidence(f, request.Evidence)
+	current := f.roster
+	if request.Current != nil {
+		current, err = setForPowers(f.genesis, request.Current)
+		if err != nil || !bytes.Equal(current.Hash(), f.roster.Hash()) {
+			return nil, errors.New("S07_CURRENT_POWERS")
+		}
+	}
+	next := current
+	if request.Next != nil {
+		next, err = setForPowers(f.genesis, request.Next)
+		if err != nil {
+			return nil, err
+		}
+	}
+	txs := make([]types.Tx, len(request.Entries))
+	results := make([]*abci.ExecTxResult, len(txs))
+	for i, encoded := range request.Entries {
+		txs[i], err = llwrHex(encoded, 512*1024)
+		if err != nil || len(txs[i]) == 0 {
+			return nil, errors.New("S07_ENTRY_SHAPE")
+		}
+		results[i] = &abci.ExecTxResult{}
+	}
+	last := f.previousCommit
+	timestamp := f.genesis.GenesisTime
+	if request.Height > 1 {
+		previous, _, err := s07ReadBlock(f, request.Height-1)
+		if err != nil {
+			return nil, err
+		}
+		previousVals, err := s07RosterAt(f, request.Height-1)
+		if err != nil {
+			return nil, err
+		}
+		if request.Seconds != nil {
+			timestamp = time.Unix(*request.Seconds, int64(request.Nanos)).UTC()
+			if !timestamp.After(previous.Block.Time) {
+				return nil, errors.New("S07_NONMONOTONIC_TIME")
+			}
+			// Scripted signatures bind the selected semantic timestamp in the
+			// canonical successor LastCommit. No engine signer state is used.
+			last, err = llwrCommit(f.genesis.ChainID, request.Height-1, f.previousID, previousVals, f.keys, timestamp)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			timestamp, err = state.MedianTime(last, previousVals)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else if request.Seconds != nil && !timestamp.Equal(time.Unix(*request.Seconds, int64(request.Nanos))) {
+		return nil, errors.New("S07_INITIAL_TIME")
+	}
+	evidence, err := s07EvidenceAt(f, request)
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(f.root, "blocks", fmt.Sprintf("block-%d.json", f.height))
-	encoded, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var result rpctypes.ResultBlock
-	if cmtjson.Unmarshal(encoded, &result) != nil {
-		return nil, errors.New("S07_BLOCK_DECODE")
-	}
-	block := result.Block
-	block.Evidence.Evidence = evidence
-	block.EvidenceHash = block.Evidence.Evidence.Hash()
-	if block.ValidateBasic() != nil {
+	block := types.MakeBlock(request.Height, txs, last, evidence)
+	block.ChainID, block.Version.App = f.genesis.ChainID, f.genesis.ConsensusParams.Version.App
+	block.Time, block.LastBlockID, block.AppHash = timestamp, f.previousID, appHash
+	block.ValidatorsHash, block.NextValidatorsHash = current.Hash(), next.Hash()
+	block.ConsensusHash, block.LastResultsHash = f.genesis.ConsensusParams.Hash(), f.previousResults
+	block.ProposerAddress = current.Validators[0].Address
+	if block.ValidateBasic() != nil || int64(block.Size()) > f.genesis.ConsensusParams.Block.MaxBytes || block.Evidence.ByteSize() > f.genesis.ConsensusParams.Evidence.MaxBytes {
 		return nil, errors.New("S07_BLOCK_BASIC")
 	}
 	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
@@ -135,25 +287,29 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		return nil, err
 	}
 	id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
-	commit, err := llwrCommit(f.genesis.ChainID, f.height, id, f.roster, f.keys, block.Time.Add(time.Second))
+	commit, err := llwrCommit(f.genesis.ChainID, request.Height, id, current, f.keys, timestamp.Add(time.Second))
 	if err != nil {
 		return nil, err
 	}
-	encoded, err = cmtjson.Marshal(rpctypes.ResultBlock{BlockID: id, Block: block})
-	if err != nil {
+	if err := s07WriteValidators(f, request.Height, current); err != nil {
 		return nil, err
 	}
-	if os.WriteFile(path, encoded, 0600) != nil {
-		return nil, errors.New("S07_BLOCK_WRITE")
-	}
-	encoded, err = cmtjson.Marshal(rpctypes.ResultCommit{SignedHeader: types.SignedHeader{Header: &block.Header, Commit: commit}, CanonicalCommit: true})
-	if err != nil {
+	if err := s07WriteValidators(f, request.Height+1, next); err != nil {
 		return nil, err
 	}
-	if os.WriteFile(filepath.Join(f.root, "blocks", fmt.Sprintf("commit-%d.json", f.height)), encoded, 0600) != nil {
-		return nil, errors.New("S07_COMMIT_WRITE")
+	for _, object := range []struct {
+		name  string
+		value interface{}
+	}{
+		{fmt.Sprintf("block-%d.json", request.Height), rpctypes.ResultBlock{BlockID: id, Block: block}},
+		{fmt.Sprintf("commit-%d.json", request.Height), rpctypes.ResultCommit{SignedHeader: types.SignedHeader{Header: &block.Header, Commit: commit}, CanonicalCommit: true}},
+	} {
+		encoded, err := cmtjson.Marshal(object.value)
+		if err != nil || llwrWrite(filepath.Join(f.root, "blocks", object.name), encoded) != nil {
+			return nil, errors.New("S07_BLOCK_WRITE")
+		}
 	}
-	f.previousID, f.previousCommit = id, commit
+	f.height, f.previousID, f.previousCommit, f.previousResults, f.roster = request.Height, id, commit, types.NewResults(results).Hash(), next
 	history := newEvidenceHistory(true)
 	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, false, history); err != nil {
 		return nil, err
@@ -606,5 +762,127 @@ func TestS07ImmutableReuseMatchesUncachedControl(t *testing.T) {
 	_, uncachedErr := evidenceForCheckedReuse(block, h, f.genesis.ConsensusParams.Evidence, false)
 	if cachedErr == nil || uncachedErr == nil || cachedErr.Error() != uncachedErr.Error() {
 		t.Fatal("immutable batch reuse changed refusal", cachedErr, uncachedErr)
+	}
+}
+
+// The driver may advance semantic time without producing empty real-time days.
+// Every jump is still owned by genuine LastCommit signatures and checked by the
+// production history verifier. This remains closed COMPONENT DATA.
+func TestS07P2DynamicPowersTimesAndAttribution(t *testing.T) {
+	for _, kind := range []string{"duplicate_vote", "light_client_attack", "light_client_invalid_header"} {
+		t.Run(kind, func(t *testing.T) {
+			f := s07FreshFixture(t)
+			before := powersFor(f.genesis, f.roster)
+			after := append([]uint64(nil), before...)
+			after[1] += 7
+			call := func(height, seconds int64, current, next []uint64, evidence string) map[string]interface{} {
+				t.Helper()
+				request := s07BlockRequest{Op: "block", Height: height, Header: hex.EncodeToString(bytes.Repeat([]byte{byte(height)}, 32)), Current: current, Next: next, Seconds: &seconds, Nanos: 37, Evidence: evidence, Reference: 1, Conflicting: 3}
+				if evidence == "duplicate_vote" {
+					request.Reference, request.Conflicting = 2, 2
+					request.DuplicateConsensus = hex.EncodeToString(genesisKeys(f.genesis)[1].PubKey.Bytes())
+				}
+				raw, err := json.Marshal(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, err := s07Block(f, raw)
+				if err != nil {
+					t.Fatal(height, err)
+				}
+				return response.(map[string]interface{})
+			}
+			call(2, 200, before, after, "none")
+			call(3, 300, after, after, "none")
+			call(4, 400, after, after, "none")
+			response := call(5, 500, after, after, kind)
+			rows := response["native_evidence"].([]observedEvidence)
+			if len(rows) != 1 || rows[0].Verification.Disposition != "verified_attributable_timely" {
+				t.Fatal("missing genuine attributable verdict", rows)
+			}
+			v := rows[0].Verification
+			wantReference, wantTrusted, wantAttribution := int64(1), int64(3), int64(3)
+			if kind == "duplicate_vote" {
+				wantReference, wantTrusted, wantAttribution = 2, 2, 2
+			} else if kind == "light_client_invalid_header" {
+				wantAttribution = 1
+			}
+			if v.TrustedHeight != wantTrusted || rows[0].OffenseHeight != wantReference || len(v.Offenders) == 0 {
+				t.Fatal("wrong reference/trusted mapping", v)
+			}
+			for _, offender := range v.Offenders {
+				if offender.AttributionHeight != wantAttribution {
+					t.Fatal("wrong sealed monetary attribution", offender)
+				}
+				keys := genesisKeys(f.genesis)
+				for i, key := range keys {
+					if offender.ConsensusKey == hex.EncodeToString(key.PubKey.Bytes()) {
+						powers := before
+						if wantAttribution == 3 {
+							powers = after
+						}
+						if offender.Power != int64(powers[i]) {
+							t.Fatal("attribution used another height's power", offender)
+						}
+					}
+				}
+			}
+			// Mature the component clock after evidence inclusion. It does not
+			// change the event's original timestamp or claim's original clock.
+			call(6, 8*86400, after, after, "none")
+			var imported bytes.Buffer
+			if err := verifyEvidenceClosure(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), 6, &imported, false); err != nil {
+				t.Fatal("complete dynamic history", err)
+			}
+			// A missing exact-height export cannot be repaired from the genesis
+			// powers after the economic change, even with source keys present.
+			if err := os.Remove(filepath.Join(f.root, "blocks/validators-3.json")); err != nil {
+				t.Fatal(err)
+			}
+			if verifyEvidenceClosure(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), 6, io.Discard, false) == nil {
+				t.Fatal("missing changed roster accepted")
+			}
+		})
+	}
+}
+
+func TestS07P2BoundedHistoryAndInputRefusals(t *testing.T) {
+	f := s07FreshFixture(t)
+	powers := powersFor(f.genesis, f.roster)
+	seconds := int64(200)
+	request := s07BlockRequest{Op: "block", Height: 2, Header: hex.EncodeToString(bytes.Repeat([]byte{2}, 32)), Seconds: &seconds, Current: powers, Next: powers}
+	refuse := func(request s07BlockRequest) {
+		t.Helper()
+		raw, _ := json.Marshal(request)
+		if _, err := s07Block(f, raw); err == nil || f.height != 1 {
+			t.Fatal("invalid request altered fixture", err)
+		}
+	}
+	bad := request
+	bad.Current = append([]uint64(nil), powers...)
+	bad.Current[0]++
+	refuse(bad)
+	bad = request
+	bad.Next = []uint64{0, 10, 10, 10}
+	refuse(bad)
+	bad = request
+	before := int64(99)
+	bad.Seconds = &before
+	refuse(bad)
+	bad = request
+	bad.Nanos = 1000000000
+	refuse(bad)
+	for height := int64(2); height <= 64; height++ {
+		request.Height = height
+		seconds = 200 + height
+		raw, _ := json.Marshal(request)
+		if _, err := s07Block(f, raw); err != nil {
+			t.Fatal("bounded short history", height, err)
+		}
+	}
+	request.Height = 65
+	raw, _ := json.Marshal(request)
+	if _, err := s07Block(f, raw); err == nil || f.height != 64 {
+		t.Fatal("fixture horizon escaped", err)
 	}
 }

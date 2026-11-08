@@ -118,11 +118,22 @@ pub struct NativeBlockInput {
     pub evidence: Vec<staking::ObservedEvidence>,
 }
 impl NativeBlockInput {
+    const MAX_ROSTER_MEMBERS: usize = 1024;
+    const MAX_EVIDENCE_RECORD_BYTES: usize = 32 + 1 + 32 + 4 * 8 + 2 * 4 + 4;
+    /// Outer parsing envelope. Canonical emitted bytes have the tighter
+    /// structural bound below; this limit remains unchanged.
     pub const MAX_ENCODED_BYTES: usize = 1024 * 1024;
+    /// Current encoder's complete field maximum, including both largest
+    /// rosters and every evidence row's optional validator identifier.
+    pub const MAX_CANONICAL_ENCODED_BYTES: usize = 7
+        + 2 * (4 + Self::MAX_ROSTER_MEMBERS * (32 + 8))
+        + 32
+        + 4
+        + staking::MAX_CLAIMS * Self::MAX_EVIDENCE_RECORD_BYTES;
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = b"CECNI\x01\x00".to_vec();
         for roster in [&self.current, &self.next] {
-            if roster.is_empty() || roster.len() > 1024 {
+            if roster.is_empty() || roster.len() > Self::MAX_ROSTER_MEMBERS {
                 return Err(LedgerError::PublicStateCorrupt);
             }
             bytes.extend((roster.len() as u32).to_le_bytes());
@@ -175,7 +186,7 @@ impl NativeBlockInput {
             bytes.extend(e.finalized_nanos.to_le_bytes());
             bytes.extend(e.kind.to_le_bytes());
         }
-        if bytes.len() > Self::MAX_ENCODED_BYTES {
+        if bytes.len() > Self::MAX_CANONICAL_ENCODED_BYTES {
             return Err(LedgerError::Capacity);
         }
         Ok(bytes)
@@ -188,7 +199,7 @@ impl NativeBlockInput {
         let mut rosters = Vec::new();
         for _ in 0..2 {
             let count = r.u32()? as usize;
-            if count > 1024 {
+            if count > Self::MAX_ROSTER_MEMBERS {
                 return Err(LedgerError::Capacity);
             }
             let mut powers = Vec::with_capacity(count);
@@ -242,6 +253,89 @@ impl NativeBlockInput {
             b"CEC/DPoS/native-finalized-input/v1",
             &[&self.encode()?],
         ))
+    }
+}
+const _: () =
+    assert!(NativeBlockInput::MAX_CANONICAL_ENCODED_BYTES <= NativeBlockInput::MAX_ENCODED_BYTES);
+
+#[cfg(test)]
+mod native_input_codec_tests {
+    use super::*;
+
+    fn id(value: usize, domain: u8) -> Id {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&(value as u64 + 1).to_le_bytes());
+        id[31] = domain;
+        id
+    }
+
+    #[test]
+    fn native_input_canonical_maximum_roundtrip_and_structural_refusals() {
+        // Codec DATA only: these dimensions do not appoint native authority or
+        // establish a verified misconduct verdict.
+        let roster = (0..NativeBlockInput::MAX_ROSTER_MEMBERS)
+            .map(|i| NativePower {
+                consensus: id(i, 1),
+                power: 1,
+            })
+            .collect::<Vec<_>>();
+        let input = NativeBlockInput {
+            current: roster.clone(),
+            next: roster,
+            evidence_hash: [2; 32],
+            evidence: (0..staking::MAX_CLAIMS)
+                .map(|i| staking::ObservedEvidence {
+                    identity: id(i, 3),
+                    validator: Some([4; 32]),
+                    offense_height: 1,
+                    offense_seconds: 1,
+                    offense_nanos: 999_999_999,
+                    finalized_height: 2,
+                    finalized_seconds: 2,
+                    finalized_nanos: 999_999_999,
+                    kind: u32::MAX,
+                })
+                .collect(),
+        };
+        let raw = input.encode().unwrap();
+        assert_eq!(NativeBlockInput::MAX_CANONICAL_ENCODED_BYTES, 528_435);
+        assert_eq!(NativeBlockInput::MAX_ENCODED_BYTES, 1_048_576);
+        assert_eq!(raw.len(), NativeBlockInput::MAX_CANONICAL_ENCODED_BYTES);
+        assert_eq!(NativeBlockInput::decode(&raw).unwrap(), input);
+
+        let mut bad = input.clone();
+        bad.current.push(NativePower {
+            consensus: id(1024, 1),
+            power: 1,
+        });
+        assert!(bad.encode().is_err());
+        let mut malformed = raw.clone();
+        malformed[7..11].copy_from_slice(&1025_u32.to_le_bytes());
+        assert!(matches!(
+            NativeBlockInput::decode(&malformed),
+            Err(LedgerError::Capacity)
+        ));
+
+        bad = input.clone();
+        let mut extra = bad.evidence[0].clone();
+        extra.identity = id(staking::MAX_CLAIMS, 3);
+        bad.evidence.push(extra);
+        assert!(bad.encode().is_err());
+        let evidence_count = 7 + 2 * (4 + NativeBlockInput::MAX_ROSTER_MEMBERS * 40) + 32;
+        malformed = raw.clone();
+        malformed[evidence_count..evidence_count + 4]
+            .copy_from_slice(&((staking::MAX_CLAIMS + 1) as u32).to_le_bytes());
+        assert!(matches!(
+            NativeBlockInput::decode(&malformed),
+            Err(LedgerError::Capacity)
+        ));
+
+        malformed = raw.clone();
+        malformed.push(0);
+        assert!(NativeBlockInput::decode(&malformed).is_err());
+        malformed = raw;
+        malformed[evidence_count + 4 + 32] = 2;
+        assert!(NativeBlockInput::decode(&malformed).is_err());
     }
 }
 /// Preserve descriptor signer indices while assigning the actual financial powers.

@@ -118,8 +118,28 @@ pub(super) fn accrue(
     rate: u32,
     carry: u32,
 ) -> Result<Accrual> {
+    accrue_inner(pool, reserve, gross, rate, carry, false)
+}
+pub(super) fn accrue_net(
+    pool: Pool,
+    reserve: Units,
+    gross: Units,
+    rate: u32,
+    carry: u32,
+) -> Result<Accrual> {
+    accrue_inner(pool, reserve, gross, rate, carry, true)
+}
+fn accrue_inner(
+    pool: Pool,
+    reserve: Units,
+    gross: Units,
+    rate: u32,
+    carry: u32,
+    net_partition: bool,
+) -> Result<Accrual> {
     if pool.supply == Units::ZERO
-        || pool.backing < pool.supply
+        || pool.backing == Units::ZERO
+        || (!net_partition && pool.backing < pool.supply)
         || rate > COMMISSION_SCALE
         || carry >= COMMISSION_SCALE
     {
@@ -422,6 +442,7 @@ impl State {
         }
     }
     pub(super) fn materialize_credit(&mut self, credit: CommissionCredit) -> Result<()> {
+        let economic_credit = credit.clone();
         let p = self.account_mut(credit.metadata.pool)?;
         match credit.kind {
             CommissionKind::Shares => {
@@ -454,6 +475,13 @@ impl State {
         {
             return Err(Reject::Conflict);
         }
+        if self.config.local_profile == s07_profile()
+            && economic_credit.kind == CommissionKind::Reserve
+        {
+            self.update_economic(|state, book| {
+                state.economic_reserve_credit(book, &economic_credit)
+            })?;
+        }
         Ok(())
     }
     pub(super) fn validate_commission(&self, pool: Id) -> Result<()> {
@@ -461,7 +489,7 @@ impl State {
         if p.commission.rate_carry >= COMMISSION_SCALE
             || p.commission.claimed_units > p.commission.minted
             || p.commission.credits.len() > MAX_CLAIMS
-            || p.pool.backing < p.pool.supply
+            || (self.config.local_profile != s07_profile() && p.pool.backing < p.pool.supply)
         {
             return Err(Reject::State);
         }

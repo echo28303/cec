@@ -382,11 +382,13 @@ claim/state bytes refuse without conversion or reset; retained runs keep their
 original source-bound roles. See the [staking contract](dpos-delegation-exit.md).
 
 The separate DEVELOPMENT-only `cec-network-dpos-s07-core-v1` descriptor selects
-CECSTK v11: existing observations plus bounded canonical verdicts and immutable
-`ASSESSMENT_PENDING` references. It explicitly refuses v10 state instead of
-migrating retained stores. Other profiles retain v10. `CECNI` v1 and the existing
+CECSTK v12: existing observations, bounded canonical verdicts, immutable event
+references with distinct attribution heights, and the canonical net-ownership,
+assessment, collection/shortfall and locked-treasury partition. It refuses v10/v11
+state rather than converting retained stores. Other profiles retain v10. `CECNI` v1 and the existing
 Stage journal remain untrusted input data; S07 preparation and reopen invoke the
 dedicated pinned verifier against the exact retained public history before
-reconstructing v11 state. No new monetary claim format, treasury accounting or
-native/public admission is introduced. See the
-[S07 evidence boundary](dpos-native-exit.md#s07-p1-authenticated-evidence-at-development-scope).
+reconstructing current state. Public claim metadata remains bound by its genuine
+owner proof; the common reducer owns current monetary legality. Native/public
+admission remains disabled. See the
+[S07 evidence and monetary boundary](dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
