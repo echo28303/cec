@@ -603,7 +603,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tendermint-abci",
- "tendermint-proto",
+ "tendermint-proto 0.40.4",
  "thiserror 2.0.17",
 ]
 
@@ -4606,14 +4606,14 @@ dependencies = [
 
 [[package]]
 name = "tendermint-abci"
-version = "0.40.4"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87265abf4063fc70605f33fd0117c0bea375d2b05a269aaf317e3ba9e6b5e6b5"
+checksum = "dbe73ca3edc86199c6f7e518a0adc33033b998113df26cd3ba34bc076fcfd1aa"
 dependencies = [
  "bytes",
  "flex-error",
- "prost 0.13.5",
- "tendermint-proto",
+ "prost 0.14.4",
+ "tendermint-proto 0.41.0",
  "tracing",
 ]
 
@@ -4626,6 +4626,21 @@ dependencies = [
  "bytes",
  "flex-error",
  "prost 0.13.5",
+ "serde",
+ "serde_bytes",
+ "subtle-encoding",
+ "time",
+]
+
+[[package]]
+name = "tendermint-proto"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3552e80c009975e0399b0585b17db7d77009c7286199d596af27160e3abd8f4a"
+dependencies = [
+ "bytes",
+ "flex-error",
+ "prost 0.14.4",
  "serde",
  "serde_bytes",
  "subtle-encoding",
