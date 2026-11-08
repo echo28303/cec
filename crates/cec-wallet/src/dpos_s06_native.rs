@@ -2412,7 +2412,8 @@ impl Run {
             "S06_TRANSFER_SCOPE",
         )?;
         need(
-            sender != 0 || !self.root.join("operator-offline.json").exists(),
+            (sender != 0 || !self.root.join("operator-offline.json").exists())
+                && (sender != 1 || !self.root.join("q-financial-offline.json").exists()),
             "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
         )?;
         let fee = input["fee"].as_u64().ok_or("S06_TRANSFER_FEE")?;
@@ -2420,6 +2421,29 @@ impl Run {
             .as_u64()
             .filter(|a| *a > 0)
             .ok_or("S06_TRANSFER_AMOUNT")?;
+        if cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS
+            .iter()
+            .any(|root| self.root == Path::new(root))
+        {
+            let expected = match label {
+                "incoming1" => (0, 1, 5, true),
+                "incoming2" => (0, 1, 7, true),
+                "later-spend" => (1, 0, 35, false),
+                _ => return Err("W03_S05_THREE_PAYMENT_SCOPE".into()),
+            };
+            need(
+                (
+                    sender,
+                    recipient,
+                    amount,
+                    input.get("additional_asset_hex").is_some(),
+                ) == expected
+                    && fee == 1
+                    && input["required_input"].is_null()
+                    && !prepare_only,
+                "W03_S05_EXACT_PAYMENT_TERMS",
+            )?;
+        }
         let output = self.root.join("results").join(format!("{label}.json"));
         let approval = self
             .root
@@ -2438,6 +2462,8 @@ impl Run {
                 cec_core::pndr_dpos_s06_binding::VIEW_ROOTS
                     .iter()
                     .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
+                    .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS.iter())
+                    .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
                     .any(|root| self.root == Path::new(root)),
                 "VIEW_MULTI_ASSET_SCOPE",
             )?;
@@ -2663,7 +2689,14 @@ impl Run {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
-                let response = ck(client.query_original(&retained), "S06_TRANSFER_QUERY_ORIGINAL")?;
+                let response = match client.query_original(&retained) {
+                    Ok(response) => response,
+                    Err(ClientError::UnknownQueryOriginal | ClientError::Deferred) => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    Err(_) => return Err("S06_TRANSFER_QUERY_ORIGINAL".into()),
+                };
                 if let Some(Response::Operation {operation}) = response.contact_payment {
                     need(operation.command_id.as_deref() == Some(command_id.as_str())
                         && operation.legs == legs && operation.fee == Some(fee), "S06_TRANSFER_WHOLE_ORIGINAL_OPERATION")?;
@@ -2941,7 +2974,7 @@ impl Run {
 
 #[test]
 #[ignore = "exact fresh S06 controller, original services and signed native history required"]
-fn native_s06_phase() {
+pub(super) fn native_s06_phase() {
     let result = (|| -> Check {
         retired_selectors_absent(RETIRED_SELECTORS.map(|name| std::env::var_os(name).is_some()))?;
         let root = PathBuf::from(std::env::var_os("CEC_DPOS_S06_ROOT").ok_or("S06_ROOT")?);
@@ -2973,6 +3006,18 @@ fn native_s06_phase() {
         }
         match phase.as_str() {
             "create" => run.create(),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-profile" => run.w03_profile(),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-s05-export" => run.w03_s05_export(),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-s05-controls" => run.w03_s05_controls(height),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-s05-accounting" => run.w03_s05_accounting(height),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-accounting" => run.w03_accounting(height),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            "w03-reconcile" => run.w03_reconcile(),
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "view-export" => run.view_s03_export(height),
@@ -3018,6 +3063,10 @@ fn native_s06_phase() {
                 need(
                     !owners.contains(&0) || !run.root.join("operator-offline.json").exists(),
                     "S06_RETIRED_OPERATOR_WALLET_UNAVAILABLE",
+                )?;
+                need(
+                    !owners.contains(&1) || !run.root.join("q-financial-offline.json").exists(),
+                    "W03_S05_Q_OFFLINE_NO_INTAKE",
                 )?;
                 for owner in owners {
                     run.s06_snapshot(height, &label, owner)?;

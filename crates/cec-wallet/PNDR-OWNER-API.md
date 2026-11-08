@@ -27,6 +27,22 @@ internal change and outgoing routes have separate purposes. Payment commands do
 not accept provider configuration or keys. Removed scalar recipient configuration
 and predecessor schemas refuse without conversion.
 
+For a W03 derived account, use
+[`AllocatedAccount::start`](src/wallet_accounts.rs) with the live retained catalog,
+original allocation, independently selected context/backend and setup request.
+The Linux `wallet-accounts-candidate` feature supplies an ephemeral expected leaf
+only to the internal startup check. Under the existing setup lease and actual
+publication-aware financial writer, startup verifies the immutable association,
+exact retained financial seed/owner and saved-kit readiness before starting the
+same backend/actor. The setup lease uses the selected account directory from the
+original request; `owner_root` may be an enclosing service scope, while the
+wallet/keyring/public-pages paths must remain exact children of that account.
+Neither root nor leaf is serialized in `OwnerRuntimeConfig` or
+IPC. Ordinary `start`/`start_file` refuse derived bindings they cannot validate.
+Each selected handle keeps its account/context; another selection cannot redirect
+its pending approval, original operation, inputs, fee or change. See
+[the binding and retry contract](../../docs/wallet-keys/ACCOUNTS.md).
+
 For current S28 NAM protection, each sender and recipient scope retains its own
 authenticated provider pair. Replacement of the sender's pair does not migrate
 the recipient's financial archive or writer. The gate requires both exact copies

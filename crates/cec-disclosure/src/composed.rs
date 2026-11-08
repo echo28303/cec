@@ -1,11 +1,14 @@
 //! Composition owns all three trust boundaries: receipt, knowledge and the
 //! complete accepted nullifier index. No decoded report is verification authority.
 use crate::{
-    AuthenticatedReceipt, ReceiptError,
+    AuthenticatedReceipt, ReceiptError, SelectedOutputDisclosureV1,
     control::{self, Attachment, ControlBinding, ControlError, Mode, VerifiedControl},
     verify_receipt,
 };
-use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
+use cec_abci::{
+    genesis::ApplicationGenesis,
+    observer::{BlockEvidence, VerifiedReplay},
+};
 use cec_nam::Id;
 
 /// Descriptive status, usable only as part of an opaque AuthenticatedControl.
@@ -63,6 +66,142 @@ impl AuthenticatedControl {
     }
 }
 
+/// Refusals contain no record, nullifier or other private evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaterObservationError {
+    NullifierRequired,
+    RecordMismatch,
+    HistoryMismatch,
+    Receipt(ReceiptError),
+    Spend(ControlVerificationError),
+}
+impl std::fmt::Display for LaterObservationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LATER_OBSERVATION_{self:?}")
+    }
+}
+impl std::error::Error for LaterObservationError {}
+
+/// Later status for the same selected output, preserving its original proof cut.
+/// Only this composition can construct it; stored reports are not authority.
+pub struct AuthenticatedLaterSpent {
+    original_binding: ControlBinding,
+    receipt: AuthenticatedReceipt,
+    spent: SpentStatus,
+}
+impl AuthenticatedLaterSpent {
+    pub fn original_binding(&self) -> &ControlBinding {
+        &self.original_binding
+    }
+    /// The same exact receipt identity authenticated at the later F/R cut.
+    pub fn receipt(&self) -> &AuthenticatedReceipt {
+        &self.receipt
+    }
+    pub fn spent_status(&self) -> SpentStatus {
+        self.spent
+    }
+}
+
+fn receipt_binding(receipt: &AuthenticatedReceipt) -> ControlBinding {
+    ControlBinding {
+        context: receipt.context(),
+        engine_genesis_sha256: receipt.engine_genesis_sha256(),
+        committed_height: receipt.committed_height(),
+        transaction_index: receipt.transaction_index(),
+        position: receipt.position(),
+        cut_height: receipt.cut_height(),
+        cut_state_hash: receipt.cut_state_hash(),
+        anchor_height: receipt.anchor_height(),
+        anchor_block_hash: receipt.anchor_block_hash(),
+    }
+}
+
+/// Observe later spent status from an original composed Nullifier proof.
+/// `expected_record` and `expected` are independent caller selections. This does
+/// not rebind or reverify an old attachment at a new cut: its opaque original
+/// result remains the sole proof authority. Cache readers must reconstruct that
+/// original result against its retained original prefix first.
+pub fn observe_later_spent(
+    original: &AuthenticatedControl,
+    later: &VerifiedReplay,
+    expected: &ApplicationGenesis,
+    expected_record: &SelectedOutputDisclosureV1,
+) -> Result<AuthenticatedLaterSpent, LaterObservationError> {
+    if original.control.mode() != Mode::Nullifier {
+        return Err(LaterObservationError::NullifierRequired);
+    }
+    let bound = original
+        .control
+        .bound_nullifier()
+        .ok_or(LaterObservationError::NullifierRequired)?;
+    let original_receipt = original.receipt();
+    let binding = receipt_binding(original_receipt);
+    if bound.binding() != &binding {
+        return Err(LaterObservationError::HistoryMismatch);
+    }
+    if original_receipt.disclosure() != expected_record {
+        return Err(LaterObservationError::RecordMismatch);
+    }
+    let bytes = expected_record
+        .encode()
+        .map_err(|error| LaterObservationError::Receipt(ReceiptError::Association(error)))?;
+    let receipt =
+        verify_receipt(&bytes, later, expected).map_err(LaterObservationError::Receipt)?;
+    // Cut/anchor fields deliberately differ. Every underlying selected-output,
+    // owner, context, commitment and inclusion-location field must remain exact.
+    if receipt.disclosure() != original_receipt.disclosure()
+        || receipt.context() != original_receipt.context()
+        || receipt.engine_genesis_sha256() != original_receipt.engine_genesis_sha256()
+        || receipt.commitment() != original_receipt.commitment()
+        || receipt.committed_height() != original_receipt.committed_height()
+        || receipt.transaction_index() != original_receipt.transaction_index()
+        || receipt.position() != original_receipt.position()
+        || receipt.included_block_hash() != original_receipt.included_block_hash()
+        || receipt.anchor_height() < original_receipt.anchor_height()
+    {
+        return Err(LaterObservationError::HistoryMismatch);
+    }
+    // Borrow only evidence retained by genuine VerifiedReplay. Publicly
+    // deserialized BlockEvidence cannot enter this trust boundary.
+    require_original_cut(&binding, later.blocks())?;
+    let spent = resolve_replay_spend(
+        later,
+        receipt.cut_height(),
+        receipt.anchor_height(),
+        bound.nullifier().bytes(),
+    )
+    .map_err(LaterObservationError::Spend)?;
+    Ok(AuthenticatedLaterSpent {
+        original_binding: binding,
+        receipt,
+        spent,
+    })
+}
+
+// Private DATA check. Only observe_later_spent supplies the authenticated rows.
+fn require_original_cut(
+    binding: &ControlBinding,
+    blocks: &[BlockEvidence],
+) -> Result<(), LaterObservationError> {
+    let at_height = |height: u64| {
+        height
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| blocks.get(index))
+            .filter(|block| block.height == height)
+    };
+    let original_cut =
+        at_height(binding.cut_height).ok_or(LaterObservationError::HistoryMismatch)?;
+    let original_anchor =
+        at_height(binding.anchor_height).ok_or(LaterObservationError::HistoryMismatch)?;
+    if original_cut.state_hash != binding.cut_state_hash
+        || original_anchor.block_hash != binding.anchor_block_hash
+    {
+        return Err(LaterObservationError::HistoryMismatch);
+    }
+    Ok(())
+}
+
 /// Recompute the proof statement from the genuine independently selected receipt.
 /// A required missing/invalid proof, wrong mode or wrong challenge always refuses.
 /// `challenge` is an independent verifier expectation, never adopted from evidence.
@@ -76,17 +215,7 @@ pub fn verify_control(
 ) -> Result<AuthenticatedControl, ControlVerificationError> {
     let receipt = verify_receipt(disclosure_bytes, replay, expected)
         .map_err(ControlVerificationError::Receipt)?;
-    let binding = ControlBinding {
-        context: receipt.context(),
-        engine_genesis_sha256: receipt.engine_genesis_sha256(),
-        committed_height: receipt.committed_height(),
-        transaction_index: receipt.transaction_index(),
-        position: receipt.position(),
-        cut_height: receipt.cut_height(),
-        cut_state_hash: receipt.cut_state_hash(),
-        anchor_height: receipt.anchor_height(),
-        anchor_block_hash: receipt.anchor_block_hash(),
-    };
+    let binding = receipt_binding(&receipt);
     let attachment =
         Attachment::decode(attachment_bytes).map_err(ControlVerificationError::Proof)?;
     let control = control::verify(receipt.disclosure(), &binding, mode, challenge, &attachment)
@@ -99,31 +228,12 @@ pub fn verify_control(
             if bound.binding() != &binding {
                 return Err(ControlVerificationError::InconsistentSpend);
             }
-            let ledger = replay.ledger();
-            let nullifier = bound.nullifier().bytes();
-            match ledger.spends().get(&nullifier) {
-                None => SpentStatus::Unspent {
-                    cut_height: binding.cut_height,
-                },
-                Some(transaction) => {
-                    resolve_indexed_spend(
-                        binding.cut_height,
-                        binding.anchor_height,
-                        nullifier,
-                        *transaction,
-                        ledger.applied().get(transaction).copied(),
-                        // All consumers share these checked records; never
-                        // filter by Transfer kind or DPoS effects().
-                        ledger.committed_payments().iter().map(|p| {
-                            (
-                                *p.payment().tx_id(),
-                                (p.height(), p.index()),
-                                p.payment().nullifiers(),
-                            )
-                        }),
-                    )?
-                }
-            }
+            resolve_replay_spend(
+                replay,
+                binding.cut_height,
+                binding.anchor_height,
+                bound.nullifier().bytes(),
+            )?
         }
     };
     Ok(AuthenticatedControl {
@@ -131,6 +241,34 @@ pub fn verify_control(
         control,
         spent,
     })
+}
+
+fn resolve_replay_spend(
+    replay: &VerifiedReplay,
+    cut: u64,
+    anchor: u64,
+    nullifier: Id,
+) -> Result<SpentStatus, ControlVerificationError> {
+    let ledger = replay.ledger();
+    match ledger.spends().get(&nullifier) {
+        None => Ok(SpentStatus::Unspent { cut_height: cut }),
+        Some(transaction) => resolve_indexed_spend(
+            cut,
+            anchor,
+            nullifier,
+            *transaction,
+            ledger.applied().get(transaction).copied(),
+            // All consumers share these checked records; never filter by
+            // Transfer kind or DPoS effects().
+            ledger.committed_payments().iter().map(|p| {
+                (
+                    *p.payment().tx_id(),
+                    (p.height(), p.index()),
+                    p.payment().nullifiers(),
+                )
+            }),
+        ),
+    }
 }
 
 // Private DATA join, called only after receipt+proof authority checks above.
@@ -178,6 +316,51 @@ fn classify_location(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn original_cut_requires_exact_heights_state_and_anchor() {
+        // Synthetic DATA exercises refusal comparisons, never proof authority.
+        let binding = ControlBinding {
+            context: cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            engine_genesis_sha256: [4; 32],
+            committed_height: 1,
+            transaction_index: 0,
+            position: 0,
+            cut_height: 1,
+            cut_state_hash: [5; 32],
+            anchor_height: 2,
+            anchor_block_hash: [6; 32],
+        };
+        let block = |height, state_hash, block_hash| BlockEvidence {
+            height,
+            consensus_time: None,
+            state_hash,
+            block_hash,
+            block_file_sha256: [0; 32],
+            commit_file_sha256: [0; 32],
+            data_hash: [0; 32],
+            validator_hash: [0; 32],
+            result_hash: [0; 32],
+            resource_usage: [0; 7],
+            fee_rates: vec![],
+        };
+        let rows = [block(1, [5; 32], [7; 32]), block(2, [8; 32], [6; 32])];
+        assert!(require_original_cut(&binding, &rows).is_ok());
+        assert!(require_original_cut(&binding, &rows[..1]).is_err());
+        for change in 0..4 {
+            let mut conflicting = rows.clone();
+            match change {
+                0 => conflicting[0].state_hash = [9; 32],
+                1 => conflicting[1].block_hash = [9; 32],
+                2 => conflicting[0].height = 2,
+                _ => conflicting[1].height = 3,
+            }
+            assert!(require_original_cut(&binding, &conflicting).is_err());
+        }
+    }
     #[test]
     fn shared_consumer_join_checks_full_membership_and_accepted_location() {
         // Synthetic common-index DATA, representing a funding/control consumer

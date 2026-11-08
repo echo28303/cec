@@ -55,6 +55,23 @@ impl CheckedReceivingPolicy {
             true,
         )
     }
+    /// Authenticate the immutable originally enrolled bundle without claiming
+    /// that its historical send-validity window is current.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn verify_archival_original(
+        signed_s08_bundle: &[u8],
+        independent_contact_root: Id,
+        expected_context: &Context,
+    ) -> Result<Self> {
+        Self::verify_inner(
+            signed_s08_bundle,
+            independent_contact_root,
+            expected_context,
+            0,
+            true,
+            false,
+        )
+    }
     pub(crate) fn verify_inner(
         signed_s08_bundle: &[u8],
         independent_contact_root: Id,

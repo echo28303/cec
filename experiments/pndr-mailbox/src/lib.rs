@@ -1,4 +1,6 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
+pub mod account_reader;
+pub mod account_view;
 pub mod laboratory;
 #[path = "../../../crates/cec-core/src/local_socket.rs"]
 pub mod local_socket;

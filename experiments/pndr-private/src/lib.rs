@@ -9,3 +9,5 @@ pub mod s28_capacity;
 pub use s28_capacity as pndr_s28_capacity;
 #[path = "../../../crates/cec-core/src/pndr_s28_grant.rs"]
 pub mod s28_grant;
+
+pub mod account_view;

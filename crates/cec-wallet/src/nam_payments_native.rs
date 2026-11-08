@@ -169,6 +169,15 @@ mod swaps_s04;
 mod view_s03;
 #[path = "view_s07_native.rs"]
 mod view_s07;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s03_native.rs"]
+mod wallet_w03_s03;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s04.rs"]
+mod wallet_w03_s04;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s05_native.rs"]
+mod wallet_w03_s05;
 const FEE_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
 const FEE_PREFLIGHT_ROOT: &str = cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT;
 const RECOVERY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
@@ -193,6 +202,10 @@ fn selected_root() -> Check<PathBuf> {
             cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
@@ -504,6 +517,10 @@ impl Run {
     fn public_contacts_selected(&self) -> bool {
         self.restored_bob_selected()
             || self.s06_journey() && self.root.join("operator-offline.json").exists()
+            || cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS
+                .iter()
+                .any(|root| self.root == Path::new(root))
+                && self.root.join("q-financial-offline.json").exists()
     }
     fn restored_bob_selected(&self) -> bool {
         self.recovery_journey()
@@ -591,6 +608,8 @@ impl Run {
         if cec_core::pndr_dpos_s06_binding::VIEW_ROOTS
             .iter()
             .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
             .any(|selected| root == Path::new(selected))
         {
             need(
@@ -660,6 +679,12 @@ impl Run {
             transport: TransportMode::Off,
         }
     }
+    fn w03_journey(&self) -> bool {
+        cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
+            .iter()
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+            .any(|root| self.root == Path::new(root))
+    }
     fn create(&self) -> Check {
         let helper = self.input_helper();
         let history = self.root.join("history");
@@ -714,6 +739,13 @@ impl Run {
                     )?;
                 }
             }
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            let result = if self.w03_journey() && n < 2 {
+                self.w03_create(n, &request, &env)?
+            } else {
+                ck(setup::create_wallet(&request, &env), "CREATE_WALLET")?
+            };
+            #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
             let result = ck(setup::create_wallet(&request, &env), "CREATE_WALLET")?;
             need(
                 result.state == SetupState::AwaitingServiceProtection,
@@ -857,6 +889,16 @@ impl Run {
                 serde_json::from_value(self.settings_value(n, false, true)?),
                 "SETUP_SETTINGS",
             )?;
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            let protected = if self.w03_journey() && n < 2 {
+                self.w03_protect(n, &env, settings, history_trust)?
+            } else {
+                ck(
+                    setup::protect_wallet(&self.request(n), &env, settings, history_trust),
+                    "PROTECT_WALLET",
+                )?
+            };
+            #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
             let protected = ck(
                 setup::protect_wallet(&self.request(n), &env, settings, history_trust).inspect_err(
                     |error| {
@@ -916,6 +958,10 @@ impl Run {
         }
     }
     pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
+        need(
+            n != 1 || !self.root.join("q-financial-offline.json").exists(),
+            "W03_S05_Q_OFFLINE_NO_FINANCIAL_CONFIG",
+        )?;
         if self.restored_bob_selected() && n == 1 {
             return self.recovery_config(target, change);
         }
@@ -1119,7 +1165,16 @@ impl Run {
             "ACTOR_CONFIG",
         )?;
         let actor = ck(
-            if let Some(auditor) = self.supplemental_verifier()? {
+            if self.w03_journey() && n < 2 {
+                #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+                {
+                    self.w03_start(n, config, deadline, native_ready, recovery, native_response)
+                }
+                #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+                {
+                    return Err("W03_ACCOUNT_FEATURE_REQUIRED".into());
+                }
+            } else if let Some(auditor) = self.supplemental_verifier()? {
                 need(
                     native_response.is_none(),
                     "RESPONSE_OBSERVER_REQUIRES_CURRENT_WORKERS",

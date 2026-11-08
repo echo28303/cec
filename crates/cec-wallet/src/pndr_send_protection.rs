@@ -1309,6 +1309,10 @@ fn coordinator_s06_fence_deadline(
             cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
@@ -2904,6 +2908,10 @@ mod evidence_wire_tests {
             cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS);

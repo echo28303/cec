@@ -206,6 +206,7 @@ fn protection_query_deferral(
     };
     if local(command_id).ok() != Some(command)
         || !protection_inflight(phase, native_command, inflight)
+        || !inflight.is_some_and(|(ticket, _)| ticket.scope == TicketScope::Durable)
     {
         return None;
     }
@@ -227,8 +228,10 @@ fn staking_status_deferral(
         TypedRuntimeCommand::Staking {
             operation: crate::dpos_owner::Command::Status
         }
-    ) || !staking.is_some_and(|plan| inflight.is_some_and(|(ticket, _)| ticket.id == plan))
-    {
+    ) || !staking.is_some_and(|plan| {
+        inflight
+            .is_some_and(|(ticket, _)| ticket.scope == TicketScope::Durable && ticket.id == plan)
+    }) {
         return None;
     }
     // This says only that the owner's exact detached job is still in flight.
@@ -927,6 +930,26 @@ mod protection_responsiveness_tests {
                 Phase::ProtectionFlight,
                 Some((
                     JobTicket {
+                        scope: TicketScope::Snapshot,
+                        ..ticket
+                    },
+                    Pool::Network,
+                )),
+            ),
+            (
+                Phase::ProtectionFlight,
+                Some((
+                    JobTicket {
+                        scope: TicketScope::Disclosure,
+                        ..ticket
+                    },
+                    Pool::Network,
+                )),
+            ),
+            (
+                Phase::ProtectionFlight,
+                Some((
+                    JobTicket {
                         id: [19; 32],
                         ..ticket
                     },
@@ -1024,6 +1047,26 @@ mod protection_responsiveness_tests {
             (Some(plan), None),
             (None, Some((ticket, Pool::Proof))),
             (Some([42; 32]), Some((ticket, Pool::Network))),
+            (
+                Some(plan),
+                Some((
+                    JobTicket {
+                        scope: TicketScope::Snapshot,
+                        ..ticket
+                    },
+                    Pool::Network,
+                )),
+            ),
+            (
+                Some(plan),
+                Some((
+                    JobTicket {
+                        scope: TicketScope::Disclosure,
+                        ..ticket
+                    },
+                    Pool::Network,
+                )),
+            ),
         ] {
             assert!(staking_status_deferral(&status, staking, inflight).is_none());
         }

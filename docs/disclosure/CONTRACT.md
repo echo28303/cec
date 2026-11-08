@@ -5,6 +5,18 @@ owner-secret knowledge and optional nullifier-bound spent status through an
 authenticated cut. All use the unchanged S01 record; S04 adds a separate proof
 attachment. Each stronger claim requires its own checks below.
 
+The separate [CEC-W03 S04 account-view contract](../wallet-keys/ACCOUNT-VIEW.md)
+adds reusable original delivery/read authority under `CECAVE01` / `CECAVI01`.
+It does not change this document's fixed `CECVAG01` / `CECVSB01` formats, modes,
+receipt/control semantics or fresh independent audit identity per fixed export.
+Account-view import alone proves neither receipt inclusion nor spent knowledge.
+[W03 S05 observation](../wallet-keys/OBSERVATION.md) adds a separate bounded
+reader/cache and `observe_later_spent` composition. The latter consumes an opaque
+original Nullifier-mode `AuthenticatedControl`, verifies original F/state and
+R/anchor continuity in later genuine history, and reuses the complete spend join.
+It returns a separate later result; direct old-attachment verification at a
+changed cut still refuses. Fixed exports and their fresh audit keys are unchanged.
+
 ## Current usage and handoff
 
 Supported origins are original ordinary Transfer outputs, selected as an outgoing
