@@ -329,6 +329,23 @@ fn certificate(l: &Ledger, r: &Roster, phase: Phase, votes: &[Vote]) -> Certific
     Certificate::collect(&l.context(), r, phase, votes[0].tx, votes).unwrap()
 }
 
+/// Roster keys retain all original descriptor slots. Only positive-power slots
+/// may sign at the selected cut; a retained historical key is not active duty.
+fn active_writer(roster: &Roster, writer: &DurableWriter) -> bool {
+    let key = writer.public_key().unwrap();
+    roster
+        .keys()
+        .enumerate()
+        .any(|(i, member)| member == key && roster.power(i as u32) > 0)
+}
+fn active_writer_count(roster: &Roster) -> usize {
+    roster
+        .keys()
+        .enumerate()
+        .filter(|(i, _)| roster.power(*i as u32) > 0)
+        .count()
+}
+
 impl Core {
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
         Self::new_mode(
@@ -386,6 +403,30 @@ impl Core {
             Some(later),
         )
     }
+    /// P3 uses a genuinely minority source (110m / 410m initial power).
+    /// P2's retained constructor and financial sizing remain unchanged.
+    pub fn new_s07_p3(
+        root: &Path,
+        old: FieldBytes,
+        later: FieldBytes,
+        operator: FieldBytes,
+    ) -> Self {
+        assert!(cfg!(feature = "local-fault-tests"));
+        assert!(old != later && old != operator && later != operator);
+        Self::new_mode_with_s07_principal(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            10_000_000,
+        )
+    }
     fn new_mode(
         root: &Path,
         own: FieldBytes,
@@ -397,6 +438,33 @@ impl Core {
         fee_funding: bool,
         entry: bool,
         s07: Option<FieldBytes>,
+    ) -> Self {
+        Self::new_mode_with_s07_principal(
+            root,
+            own,
+            foreign,
+            delegation,
+            reserve,
+            inactive,
+            move_mode,
+            fee_funding,
+            entry,
+            s07,
+            1_200_000_000,
+        )
+    }
+    fn new_mode_with_s07_principal(
+        root: &Path,
+        own: FieldBytes,
+        foreign: FieldBytes,
+        delegation: bool,
+        reserve: bool,
+        inactive: bool,
+        move_mode: bool,
+        fee_funding: bool,
+        entry: bool,
+        s07: Option<FieldBytes>,
+        s07_principal: u64,
     ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
@@ -441,7 +509,9 @@ impl Core {
         let registry = supply::encode_registry(&native, &[]).unwrap();
         // Ordinary fixtures fully self-bond these allocations. The funded-fee
         // case leaves CEC30 liquid from the same conserved partition.
-        let own_amount = if entry {
+        let own_amount = if s07.is_some() {
+            s07_principal
+        } else if entry {
             1_200_030_000
         } else if fee_funding {
             1_200_000_030
@@ -1214,8 +1284,8 @@ impl Core {
     pub fn apply_empty_at_with_stage_interruption(&mut self, seconds: u64, nanos: u32) {
         self.apply_inner(None, true, Some((seconds, nanos)), vec![])
     }
-    /// Complete only an already emitted financial authority transition among
-    /// the same four original identities before obtaining their next votes.
+    /// Complete the emitted financial transition with every old-member report
+    /// and every target-member install. Retired writers keep their sealed history.
     pub fn complete_signed_handover(&mut self) {
         let old = self
             .signed
@@ -1245,11 +1315,31 @@ impl Core {
         let started = Instant::now();
         let entries = self.certified_entries(candidate);
         let height = self.ledger.height() + 1;
+        // Fixture vectors retain genesis-key order. Zero removes an original
+        // key; it never fabricates a minimum power or permits an unknown key.
+        let mut original = self.initial.staking().unwrap().authority_at(1).unwrap();
+        original.sort_by_key(|v| v.consensus);
+        assert_eq!(original.len(), 4);
         let powers = |at| {
-            let mut values = self.ledger.staking().unwrap().authority_at(at).unwrap();
-            values.sort_by_key(|v| v.consensus);
-            assert_eq!(values.len(), 4, "S07 does not activate a new roster");
-            values.into_iter().map(|v| v.power).collect::<Vec<_>>()
+            let values = self.ledger.staking().unwrap().authority_at(at).unwrap();
+            assert!(
+                !values.is_empty(),
+                "empty authority is not an owner fixture"
+            );
+            assert!(
+                values
+                    .iter()
+                    .all(|v| original.iter().any(|p| p.consensus == v.consensus))
+            );
+            original
+                .iter()
+                .map(|p| {
+                    values
+                        .iter()
+                        .find(|v| v.consensus == p.consensus)
+                        .map_or(0, |v| v.power)
+                })
+                .collect::<Vec<_>>()
         };
         let current = powers(height);
         let next = powers(height + 1);
@@ -1376,14 +1466,18 @@ impl Core {
                 let bytes = c.encode().unwrap();
                 self.ledger.verify_payment(&self.crypto, &bytes).unwrap();
                 let r = self.ledger.cec_roster_at(self.ledger.height() + 1).unwrap();
-                let rv = self
+                let selected = self
                     .writers
+                    .iter()
+                    .filter(|w| active_writer(&r, w))
+                    .collect::<Vec<_>>();
+                assert_eq!(selected.len(), active_writer_count(&r));
+                let rv = selected
                     .iter()
                     .map(|w| vote(w.reserve(&bytes).unwrap()))
                     .collect::<Vec<_>>();
                 let rc = certificate(&self.ledger, &r, Phase::Reserve, &rv);
-                let pv = self
-                    .writers
+                let pv = selected
                     .iter()
                     .map(|w| vote(w.publish(&bytes, &rc.encode().unwrap()).unwrap()))
                     .collect::<Vec<_>>();
@@ -1581,21 +1675,31 @@ impl Core {
         use cec_core::handover::{Completion, Manifest};
         let old = self.ledger.cec_roster_at(old_height).unwrap();
         let new = self.ledger.cec_roster_at(new_height).unwrap();
-        let transition = self.writers[0].handover_transition().unwrap();
-        let reports = self
+        let old_writers = self
             .writers
+            .iter()
+            .filter(|w| active_writer(&old, w))
+            .collect::<Vec<_>>();
+        let new_writers = self
+            .writers
+            .iter()
+            .filter(|w| active_writer(&new, w))
+            .collect::<Vec<_>>();
+        assert_eq!(old_writers.len(), active_writer_count(&old));
+        assert_eq!(new_writers.len(), active_writer_count(&new));
+        let transition = old_writers[0].handover_transition().unwrap();
+        let reports = old_writers
             .iter()
             .map(|w| w.seal_financial(&transition).unwrap())
             .collect();
         let manifest = Manifest::new(reports, &old, &new).unwrap();
-        let acks = self
-            .writers
+        let acks = new_writers
             .iter()
             .map(|w| w.install_financial(&manifest).unwrap())
             .collect();
         let completion = Completion { manifest, acks };
         completion.verify(&old, &new).unwrap();
-        for w in &self.writers {
+        for w in new_writers {
             w.release_financial(&completion).unwrap();
         }
     }

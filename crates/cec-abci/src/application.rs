@@ -421,6 +421,51 @@ impl CecApplication {
         genesis: Arc<ApplicationGenesis>,
         native_source: Option<Arc<FinalizedNativeSource>>,
     ) -> Result<Self, cec_store::StoreError> {
+        Self::configured_inner(writer, genesis, native_source, false)
+    }
+    /// Isolated native evidence integration only. Production callers cannot
+    /// construct this authority, and every financial callback remains closed.
+    #[cfg(test)]
+    pub(crate) fn s07_evidence_only_for_test(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        let endpoint: std::net::SocketAddr = engine_rpc
+            .strip_prefix("http://")
+            .ok_or(cec_store::StoreError::Configuration)?
+            .parse()
+            .map_err(|_| cec_store::StoreError::Configuration)?;
+        if !endpoint.ip().is_loopback()
+            || endpoint.port() == 0
+            || !genesis.ledger().descriptor().dpos_s07_core()
+            || genesis.ledger().descriptor().network_admission_allowed()
+        {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        let helper = genesis
+            .native_executable()
+            .ok_or(cec_store::StoreError::Configuration)?;
+        Self::configured_inner(
+            writer,
+            genesis,
+            Some(Arc::new(FinalizedNativeSource {
+                helper,
+                engine_genesis: engine_genesis.to_path_buf(),
+                rpc: engine_rpc.to_owned(),
+            })),
+            true,
+        )
+    }
+    fn configured_inner(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        native_source: Option<Arc<FinalizedNativeSource>>,
+        s07_evidence_only: bool,
+    ) -> Result<Self, cec_store::StoreError> {
+        let s07_evidence_only =
+            cfg!(test) && s07_evidence_only && genesis.ledger().descriptor().dpos_s07_core();
         if let Some(staking) = genesis.ledger().staking() {
             // Each supported local profile retains its own authorization.
             let profile = staking.config().local_profile;
@@ -436,6 +481,7 @@ impl CecApplication {
                 && profile != cec_core::pndr_s28_capacity::DposP9Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP10Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP11Local::identity())
+                && !s07_evidence_only
                 || native_source.is_none()
             {
                 return Err(cec_store::StoreError::Configuration);
@@ -444,7 +490,7 @@ impl CecApplication {
         // The explicit evaluation genesis factory authorizes offline replay,
         // never a live ABCI application. Refuse before consulting its writer or
         // creating proposal caches and any reachable actionable callbacks.
-        if !genesis.ledger().descriptor().network_admission_allowed() {
+        if !genesis.ledger().descriptor().network_admission_allowed() && !s07_evidence_only {
             return Err(cec_store::StoreError::Configuration);
         }
         let snapshot = writer.snapshot()?;
@@ -543,7 +589,7 @@ impl Application for CecApplication {
                 0
             });
         let snapshot = self.snapshot();
-        if snapshot.descriptor().dpos_reward_only() {
+        if snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core() {
             return ResponseCheckTx {
                 code: 1,
                 ..Default::default()
@@ -587,11 +633,12 @@ impl Application for CecApplication {
         crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();
         let crypto = self.crypto.clone();
-        let mut offered = if snapshot.descriptor().dpos_reward_only() {
-            Vec::new()
-        } else {
-            request.txs
-        };
+        let mut offered =
+            if snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core() {
+                Vec::new()
+            } else {
+                request.txs
+            };
         offered.truncate(limits.max_checkpoint_transactions.saturating_mul(4));
         let raw = offered
             .into_iter()
@@ -787,7 +834,9 @@ impl Application for CecApplication {
     fn process_proposal(&self, request: RequestProcessProposal) -> ResponseProcessProposal {
         let _span = crate::callback_metrics::Span::new(3);
         let snapshot = self.snapshot();
-        if snapshot.descriptor().dpos_reward_only() && !request.txs.is_empty() {
+        if (snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core())
+            && !request.txs.is_empty()
+        {
             return ResponseProcessProposal {
                 status: response_process_proposal::ProposalStatus::Reject as i32,
             };
@@ -854,7 +903,9 @@ impl Application for CecApplication {
         let _span = crate::callback_metrics::Span::new(4);
         let height = require(u64::try_from(request.height));
         let snapshot = self.snapshot();
-        if snapshot.descriptor().dpos_reward_only() && !request.txs.is_empty() {
+        if (snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core())
+            && !request.txs.is_empty()
+        {
             require::<()>(Err("DPOS_P3_CLIENT_ADMISSION_CLOSED"));
         }
         let block_hash: Id = require(

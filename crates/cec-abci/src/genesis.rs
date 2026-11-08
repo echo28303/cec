@@ -951,6 +951,46 @@ impl ApplicationGenesis {
         Ok(genesis)
     }
 
+    /// Test-only live evidence execution with the same checked genesis and
+    /// verifier pin as independent replay. This does not enable client admission.
+    #[cfg(test)]
+    pub(crate) fn load_s07_native_for_test(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+            ObserverProfile::S07,
+        )?;
+        if !genesis.ledger.descriptor().dpos_s07_core()
+            || genesis.ledger.descriptor().network_admission_allowed()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned_rpc(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        Ok(genesis)
+    }
+
     /// Native helper ownership, cancellation and one startup deadline are the
     /// same as the maintained engine contract. NAM artifacts are compiled trusted
     /// material; no old monetary profile/KAT is consulted to authenticate them.
@@ -1215,7 +1255,7 @@ impl ApplicationGenesis {
     pub(crate) fn s06_subset_native(&self) -> bool {
         self.native_executable
             .as_ref()
-            .is_some_and(|e| e.s06_subset())
+            .is_some_and(|e| e.s06_subset() || e.s07_evidence())
     }
     pub fn engine_sha256(&self) -> Id {
         self.engine_sha256

@@ -289,6 +289,7 @@ fn finish_archives(
     old_store: &mut WalletStore,
     later_store: &mut WalletStore,
     residual_commitment: FieldBytes,
+    tamper_height: u64,
 ) {
     let initial = core.initial.clone();
     let archive_started = Instant::now();
@@ -311,7 +312,9 @@ fn finish_archives(
     assert!(core.reopen_archived_public(&recovered.engine).is_err());
     fs::write(&dependency, &saved).unwrap();
     fs::set_permissions(&dependency, fs::Permissions::from_mode(0o444)).unwrap();
-    let block = data_root.join("component-signed-history/blocks/block-21.json");
+    let block = data_root.join(format!(
+        "component-signed-history/blocks/block-{tamper_height}.json"
+    ));
     let saved_block = fs::read(&block).unwrap();
     fs::set_permissions(&block, fs::Permissions::from_mode(0o600)).unwrap();
     let mut changed = saved_block.clone();
@@ -500,6 +503,7 @@ fn retained_s07_archive_observation_only() {
         &mut old_store,
         &mut later_store,
         residual_commitment,
+        21,
     );
     core.conservation();
     assert_eq!(core.pages.state_hash(), core.ledger.state_hash());
@@ -1021,6 +1025,7 @@ fn genuine_historical_penalty_owner_completion_and_independent_archive() {
         &mut old_store,
         &mut later_store,
         realization_plan.public().unwrap().outputs[1].0,
+        21,
     );
     core.conservation();
     core.replay_and_reopen();
@@ -1074,6 +1079,366 @@ fn genuine_historical_penalty_owner_completion_and_independent_archive() {
     );
     eprintln!(
         "S07_P2_COMPONENT_PASS elapsed_ms={} {}",
+        started.elapsed().as_millis(),
+        report
+    );
+}
+
+/// One solvent minority offender, one protected emitted entry, and two owner
+/// continuations. This is a fresh COMPONENT history, not a rerun of P2 or a
+/// claim of native/lost-device/provider qualification.
+#[test]
+#[ignore = "S07-P3 genuine tombstoned-source owner/archive boundary; 1200-second component budget"]
+fn genuine_tombstoned_source_owner_continuation_and_archive() {
+    let started = Instant::now();
+    let parent = std::path::PathBuf::from(
+        std::env::var("CEC_S07_P3_ROOT").expect("select a private fresh P3 component parent"),
+    )
+    .canonicalize()
+    .unwrap();
+    let root = parent.join(format!(
+        "owner-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    eprintln!(
+        "S07_P3 retained COMPONENT root={} budget_seconds=1200",
+        root.display()
+    );
+    let mut old_seed = [0; 32];
+    let mut later_seed = [0; 32];
+    let mut operator_seed = [0; 32];
+    for seed in [&mut old_seed, &mut later_seed, &mut operator_seed] {
+        rand_core::OsRng.fill_bytes(seed);
+    }
+    let old = crate::nam_spending_secret(&old_seed).unwrap();
+    let later = crate::nam_spending_secret(&later_seed).unwrap();
+    let operator = crate::nam_spending_secret(&operator_seed).unwrap();
+    let mut core = Core::new_s07_p3(&root, old, later, operator);
+    let initial = core.initial.clone();
+    let source = core.own_pool;
+    let destination = core.foreign_pool;
+    let mut old_store = fresh(&root.join("old"), &initial, old_seed);
+    let mut later_store = fresh(&root.join("later"), &initial, later_seed);
+    assert_eq!(initial.staking().unwrap().config().epoch_blocks(), 5);
+    assert!(!initial.descriptor().network_admission_allowed());
+    core.apply(None); // h1, canonical misconduct reference
+    let source_basis = core
+        .ledger
+        .staking()
+        .unwrap()
+        .diagnostics_for(source)
+        .unwrap()
+        .backing;
+    let entitlement = initial
+        .descriptor()
+        .nam_genesis()
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.pool == source && e.owner == owner(old) && e.role == Role::Delegation)
+        .unwrap()
+        .identity;
+    let state = core.ledger.staking().unwrap();
+    let adoption = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        entitlement,
+        old.field(),
+        state.initial_metadata(entitlement).unwrap(),
+        initial.descriptor().nam_context().identity(),
+        FieldBytes::new(core.ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let adopted = commit(&mut core, &mut old_store, &adoption); // h2
+    let original = claim(&mut old_store, &adopted, 0);
+
+    let liquid = entry::append_genesis_note(&mut later_store, &initial, later);
+    let principal = 20_000;
+    let change = Opening::new(
+        NATIVE,
+        liquid.opening().unwrap().amount - principal,
+        owner(later),
+    )
+    .unwrap();
+    let (deposit, deposit_plan, _) = entry::funded_plan(
+        &core,
+        later,
+        &liquid,
+        source,
+        Role::Delegation,
+        principal,
+        0,
+        &change,
+    );
+    later_store.dpos_reserve(&deposit_plan).unwrap();
+    let proving = Instant::now();
+    let funded = Prover::new(initial.descriptor().nam_artifacts())
+        .unwrap()
+        .fund_claim(
+            initial.descriptor().nam_context(),
+            &core.proofs,
+            &deposit,
+            later_store.dpos_funding_witnesses(&deposit_plan).unwrap(),
+            std::slice::from_ref(&change),
+            0,
+        )
+        .unwrap();
+    core.proof_count += 1;
+    eprintln!("S07_P3 funded_prove_ms={}", proving.elapsed().as_millis());
+    later_store
+        .dpos_retain_candidate(&deposit_plan, &funded)
+        .unwrap();
+    core.apply(Some(&funded)); // h3, entry accepted before tombstone
+    entry::confirm_funded(
+        &mut core,
+        &mut later_store,
+        later,
+        &deposit_plan,
+        &funded,
+        &change,
+    );
+    assert!(core.ledger.spends().contains_key(&liquid.nullifier));
+    let later_pending = claim(&mut later_store, &deposit_plan, 0);
+    core.apply(None); // h4
+    core.apply(None); // h5 emits accepted entry for h7
+    let promised = core.ledger.staking().unwrap().authority_at(7).unwrap();
+    let initial_powers = core.ledger.staking().unwrap().authority_at(1).unwrap();
+    let offender = initial_powers.iter().find(|p| p.pool == source).unwrap();
+    assert!(
+        u128::from(offender.power) * 3
+            < initial_powers
+                .iter()
+                .map(|p| u128::from(p.power))
+                .sum::<u128>()
+    );
+    let source_key = offender.consensus;
+    core.apply_signed_at(
+        None,
+        105,
+        123,
+        Some(SignedEvidence {
+            case: "duplicate_vote",
+            reference_height: 2,
+            conflicting_height: 2,
+            duplicate_consensus: Some(source_key),
+        }),
+        false,
+    ); // H=6
+    let state = core.ledger.staking().unwrap();
+    assert!(state.is_tombstoned(source));
+    assert!(state.consensus_key_tombstoned(source_key));
+    assert!(
+        state.authority_at(7).unwrap() == promised,
+        "H-1 emitted promise is immutable"
+    );
+    let assessment = state.monetary_assessment(source).unwrap().clone();
+    assert_eq!(assessment.basis, source_basis);
+    assert_eq!(assessment.collected, assessment.nominal);
+    assert_eq!(assessment.debt, Units::ZERO);
+    assert_eq!(state.locked_treasury(), assessment.collected);
+    assert!(
+        state
+            .pending_entry_metadata(
+                source,
+                Role::Delegation,
+                Units::from_atoms(1).unwrap(),
+                [81; 32]
+            )
+            .is_err()
+    );
+    let treasury = state.locked_treasury();
+    core.apply(None); // H+1=7, entry activates under its original emitted promise
+    let protected = core
+        .ledger
+        .staking()
+        .unwrap()
+        .entry_result(deposit.statement.entitlement)
+        .unwrap();
+    assert_eq!(protected.effective_height, 7);
+    assert!(protected.quote.is_some());
+    core.apply(None); // H+2=8, source is inactive
+    let state = core.ledger.staking().unwrap();
+    assert_eq!(state.authority_at(8).unwrap().len(), 3);
+    assert!(
+        !state
+            .authority_at(8)
+            .unwrap()
+            .iter()
+            .any(|p| p.pool == source)
+    );
+    assert!(assets(&core, &original.metadata) > Units::ZERO);
+    assert!(state.diagnostics_for(source).unwrap().backing > Units::ZERO);
+
+    // A genuine owner authorizes a positive partial move AFTER effective
+    // exclusion. No operator owner secret is used in either continuation.
+    let move_units = Units::new(original.metadata.units.get() / 2).unwrap();
+    let movement = crate::dpos_move::prepare_dpos_move_request(
+        state,
+        old,
+        original.clone(),
+        move_units,
+        destination,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let moved = commit(&mut core, &mut old_store, &movement); // h9
+    let active = claim(&mut old_store, &moved, 0);
+    let move_reserved = claim(&mut old_store, &moved, 1);
+    assert_eq!(
+        active.metadata.units.get() + move_reserved.metadata.units.get(),
+        original.metadata.units.get()
+    );
+    let original_nf = original
+        .nullifier(
+            initial.staking().unwrap().binding(),
+            dpos::Artifacts::profile(),
+            old.field(),
+        )
+        .unwrap()
+        .bytes();
+    assert!(core.ledger.staking().unwrap().claim_spent(original_nf));
+    assert!(
+        crate::dpos_move::prepare_dpos_move_request(
+            core.ledger.staking().unwrap(),
+            later,
+            active.clone(),
+            active.metadata.units,
+            destination,
+            initial.descriptor().nam_context().identity(),
+            core.ledger.root(),
+        )
+        .is_err(),
+        "wrong owner cannot manufacture a source move"
+    );
+
+    let later_realization =
+        entry::entry_continuation(&core, later, later_pending, Action::RealizeEntry);
+    let later_realized = commit(&mut core, &mut later_store, &later_realization); // h10
+    let later_active = claim(&mut later_store, &later_realized, 0);
+    assert!(assets(&core, &later_active.metadata).get() >= principal * dpos::Q);
+    while core.ledger.height() < 12 {
+        core.apply(None);
+    }
+    let result = core
+        .ledger
+        .staking()
+        .unwrap()
+        .move_result(move_reserved.metadata.reservation)
+        .unwrap();
+    assert_eq!(result.effective_height, 12);
+    assert!(result.quote.as_ref().unwrap().assets > Units::ZERO);
+    let realization = crate::dpos_move::prepare_dpos_move_realization(
+        core.ledger.staking().unwrap(),
+        old,
+        move_reserved,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let realized_move = commit(&mut core, &mut old_store, &realization); // h13
+    let destination_claim = claim(&mut old_store, &realized_move, 0);
+    assert_eq!(destination_claim.metadata.pool, destination);
+    assert!(assets(&core, &destination_claim.metadata) > Units::ZERO);
+    assert!(
+        crate::dpos_move::prepare_dpos_move_request(
+            core.ledger.staking().unwrap(),
+            old,
+            destination_claim.clone(),
+            destination_claim.metadata.units,
+            source,
+            initial.descriptor().nam_context().identity(),
+            core.ledger.root(),
+        )
+        .is_err(),
+        "tombstoned destination rejects new owner movement"
+    );
+
+    // The same beneficial owner independently exits all remaining source
+    // principal. The completed tombstone and its debt do not trap it.
+    let exit = continuation(
+        &core,
+        old,
+        active.clone(),
+        Action::RequestExit,
+        Some(active.metadata.units.get()),
+    );
+    let exited = commit(&mut core, &mut old_store, &exit); // h14
+    let reserved = claim(&mut old_store, &exited, 0);
+    let request = reserved.metadata.reservation;
+    while core.ledger.height() < 17 {
+        core.apply(None);
+    }
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .result(request)
+            .unwrap()
+            .effective_height,
+        17
+    );
+    let final_exit = realize_exit(&mut core, &mut old_store, old, reserved); // h18
+    assert_eq!(final_exit.metadata.target_lineage, request);
+    assert!(assets(&core, &final_exit.metadata) > Units::ZERO);
+    core.apply(None); // h19 authenticates prior owner result and new surviving rewards
+    core.finish_signed();
+    public_positions(&mut old_store, &mut core);
+    public_positions(&mut later_store, &mut core);
+    finish_archives(
+        &root,
+        &root.join("signed-public/blocks/commit-2.json"),
+        &mut core,
+        &mut old_store,
+        &mut later_store,
+        final_exit
+            .commitment(
+                initial.staking().unwrap().binding(),
+                dpos::Artifacts::profile(),
+            )
+            .unwrap(),
+        6,
+    );
+    core.conservation();
+    core.replay_and_reopen();
+    let state = core.ledger.staking().unwrap();
+    assert!(state.is_tombstoned(source));
+    assert_eq!(state.locked_treasury(), treasury);
+    assert_eq!(state.monetary_assessment(source).unwrap().debt, Units::ZERO);
+    assert!(
+        state
+            .authority_at(19)
+            .unwrap()
+            .iter()
+            .all(|p| p.pool != source)
+    );
+    assert_eq!(core.proof_count, 7);
+    assert_eq!(core.ledger.height(), 19);
+    let report = serde_json::json!({
+        "signed_component_blocks": 19, "genuine_owner_proofs": core.proof_count,
+        "evidence_height": 6, "exclusion_height": 8,
+        "protected_entry_effective_height": 7,
+        "post_exclusion_move_effective_height": 12,
+        "owner_exit_effective_height": 17,
+        "nominal_quanta": assessment.nominal.get(), "collected_quanta": assessment.collected.get(),
+        "debt_quanta": state.monetary_assessment(source).unwrap().debt.get(),
+        "live_native_runs": 0, "provider_runs": 0, "lost_device_requalification": false,
+        "retained_root": root,
+    });
+    drop(later_store);
+    drop(old_store);
+    drop(core);
+    assert!(
+        started.elapsed() <= Duration::from_secs(1200),
+        "component exceeded budget after owned cleanup"
+    );
+    eprintln!(
+        "S07_P3_OWNER_COMPONENT_PASS elapsed_ms={} {}",
         started.elapsed().as_millis(),
         report
     );

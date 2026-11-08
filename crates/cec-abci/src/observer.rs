@@ -736,9 +736,7 @@ pub(crate) fn inspect_finalized_native(
     entries: &[Vec<u8>],
     staking: &cec_ledger::staking::State,
 ) -> Result<NativeBlockInput, ReplayError> {
-    if !supported_native_staking(staking)
-        || staking.config().local_profile == cec_ledger::staking::s07_profile()
-    {
+    if !supported_native_staking(staking) {
         return Err(ReplayError::Evidence);
     }
     let time = context.time.ok_or(ReplayError::Evidence)?;
@@ -852,7 +850,7 @@ pub(crate) fn inspect_finalized_native(
         evidence: inspected
             .native_evidence
             .into_iter()
-            .map(|item| item.checked(context, false))
+            .map(|item| item.checked(context, genesis.ledger().descriptor().dpos_s07_core()))
             .collect::<Result<Vec<_>, _>>()?,
     };
     check_staking_authority(Some(staking), context.height, &input)?;

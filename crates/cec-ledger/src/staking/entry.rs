@@ -121,6 +121,24 @@ impl State {
         principal: Units,
         source: Id,
     ) -> Result<Metadata> {
+        let p = self.account(pool)?;
+        if self.is_tombstoned(pool)
+            || self.consensus_key_tombstoned(p.consensus)
+            || (p.pool.supply != Units::ZERO && p.pool.backing == Units::ZERO)
+        {
+            return Err(Reject::Authorization);
+        }
+        self.canonical_pending_entry(pool, role, principal, source)
+    }
+    /// Canonical retained facts are independent of current admission. Replay
+    /// separately checks the authenticated acceptance-height eligibility.
+    pub(super) fn canonical_pending_entry(
+        &self,
+        pool: Id,
+        role: Role,
+        principal: Units,
+        source: Id,
+    ) -> Result<Metadata> {
         if !self.config.funded_entry()
             || source == [0; 32]
             || principal == Units::ZERO
@@ -128,7 +146,7 @@ impl State {
         {
             return Err(Reject::Authorization);
         }
-        let p = self.account(pool)?;
+        self.account(pool)?;
         let registration = &self
             .genesis
             .partition()
@@ -137,7 +155,7 @@ impl State {
             .find(|p| p.registration.pool == pool)
             .ok_or(Reject::Context)?
             .registration;
-        if registration.retired || (p.pool.supply != Units::ZERO && p.pool.backing == Units::ZERO) {
+        if registration.retired {
             return Err(Reject::Authorization);
         }
         let m = Metadata {
@@ -526,6 +544,8 @@ pub(super) fn projection(
             max_backing / s + u128::from(max_backing % s != 0)
         };
         let mut safe = !(current.len() == 3 && power == 0)
+            && !state.excluded_at(r.pending.pool, height)
+            && !state.key_excluded_at(p.consensus, height)
             && !registration.paused
             && !registration.retired
             && !touched.contains(&r.pending.pool)

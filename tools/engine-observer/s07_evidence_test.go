@@ -53,7 +53,7 @@ func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
 		return nil, err
 	}
 	var result rpctypes.ResultValidators
-	if cmtjson.Unmarshal(raw, &result) != nil || result.BlockHeight != height || result.Count != 4 || result.Total != 4 || len(result.Validators) != 4 {
+	if cmtjson.Unmarshal(raw, &result) != nil || result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != len(result.Validators) || len(result.Validators) < 1 || len(result.Validators) > 4 {
 		return nil, errors.New("S07_HISTORICAL_ROSTER")
 	}
 	return types.NewValidatorSet(result.Validators), nil
@@ -189,8 +189,17 @@ func s07EvidenceAt(f *s03Fixture, request s07BlockRequest) ([]types.Evidence, er
 	}
 }
 
+func s07SetForPowers(genesis *types.GenesisDoc, powers []uint64) (*types.ValidatorSet, error) {
+	for _, power := range powers {
+		if power == 0 {
+			return setForPowersMode(genesis, powers, true)
+		}
+	}
+	return setForPowers(genesis, powers)
+}
+
 func s07WriteValidators(f *s03Fixture, height int64, vals *types.ValidatorSet) error {
-	raw, err := cmtjson.Marshal(rpctypes.ResultValidators{BlockHeight: height, Validators: vals.Validators, Count: 4, Total: 4})
+	raw, err := cmtjson.Marshal(rpctypes.ResultValidators{BlockHeight: height, Validators: vals.Validators, Count: len(vals.Validators), Total: len(vals.Validators)})
 	if err != nil {
 		return err
 	}
@@ -217,14 +226,14 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	}
 	current := f.roster
 	if request.Current != nil {
-		current, err = setForPowers(f.genesis, request.Current)
+		current, err = s07SetForPowers(f.genesis, request.Current)
 		if err != nil || !bytes.Equal(current.Hash(), f.roster.Hash()) {
 			return nil, errors.New("S07_CURRENT_POWERS")
 		}
 	}
 	next := current
 	if request.Next != nil {
-		next, err = setForPowers(f.genesis, request.Next)
+		next, err = s07SetForPowers(f.genesis, request.Next)
 		if err != nil {
 			return nil, err
 		}
@@ -311,10 +320,36 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	}
 	f.height, f.previousID, f.previousCommit, f.previousResults, f.roster = request.Height, id, commit, types.NewResults(results).Hash(), next
 	history := newEvidenceHistory(true)
-	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, false, history); err != nil {
+	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, len(current.Validators) < 4 || len(next.Validators) < 4, history); err != nil {
 		return nil, err
 	}
 	return map[string]interface{}{"op": "block", "height": f.height, "block_hash_hex": hex.EncodeToString(id.Hash), "time_seconds": block.Time.Unix(), "time_nanos": block.Time.Nanosecond(), "evidence_hash_hex": digest(block.EvidenceHash), "native_evidence": history.lastRows}, nil
+}
+
+// Finish uses the same selected original-key subset contract as S07 block
+// generation. The swaps fixture remains fixed-four and is not this replay lane.
+func s07Finish(t *testing.T, f *s03Fixture, raw []byte) (interface{}, error) {
+	var request struct {
+		Op string `json:"op"`
+	}
+	if llwrDecode(raw, &request) != nil || request.Op != "finish" || f.genesis == nil || f.height < 2 {
+		return nil, errors.New("S07_FINISH_SHAPE")
+	}
+	subset := len(f.roster.Validators) < len(f.genesis.Validators) || checkKnownSubsetGenesis(f.genesis) == nil
+	genesis, blocks := filepath.Join(f.root, "engine-genesis.json"), filepath.Join(f.root, "blocks")
+	var full, suffix bytes.Buffer
+	if err := runFromMode(genesis, f.genesisSHA, blocks, f.height, nil, &full, subset); err != nil {
+		return nil, fmt.Errorf("S07_NATIVE_FULL_VERIFICATION height=%d subset=%t: %w", f.height, subset, err)
+	}
+	prefix := llwrSuffixPrefix(t, full.Bytes(), f.height-1)
+	if err := runFromMode(genesis, f.genesisSHA, blocks, f.height, &prefix, &suffix, subset); err != nil {
+		return nil, fmt.Errorf("S07_NATIVE_SUFFIX_VERIFICATION prefix_height=%d height=%d subset=%t: %w", prefix.Height, f.height, subset, err)
+	}
+	last := llwrSuffixPrefix(t, full.Bytes(), f.height)
+	if !reflect.DeepEqual(last, llwrSuffixPrefix(t, suffix.Bytes(), f.height)) {
+		return nil, fmt.Errorf("S07_NATIVE_SUFFIX_MISMATCH prefix_height=%d height=%d subset=%t", prefix.Height, f.height, subset)
+	}
+	return map[string]interface{}{"op": "finish", "prefix": last}, nil
 }
 
 func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer) error {
@@ -355,7 +390,7 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		case "block":
 			response, err = s07Block(&f, raw)
 		case "finish":
-			response, err = f.finish(t, raw)
+			response, err = s07Finish(t, &f, raw)
 		default:
 			err = errors.New("S07_OPERATION")
 		}
@@ -500,10 +535,15 @@ func TestS07GenuineProofsRefusalsAndTime(t *testing.T) {
 	ref := h.entries[1]
 	delete(h.entries, 1)
 	missing, err := evidenceForChecked(block, h, f.genesis.ConsensusParams.Evidence)
-	if err != nil || missing[0].Verification.Disposition != "unresolved" {
-		t.Fatal("missing history cleared", err)
+	if err == nil || missing != nil {
+		t.Fatal("missing history produced a finalized verdict", err)
 	}
 	h.entries[1] = ref
+	for _, unavailable := range []*evidenceHistory{nil, newEvidenceHistory(false)} {
+		if rows, err := evidenceForChecked(block, unavailable, f.genesis.ConsensusParams.Evidence); err == nil || rows != nil {
+			t.Fatal("unavailable history produced a finalized verdict", err)
+		}
+	}
 	for _, delta := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
 		block.Time = ref.header.Time.Add(6*24*time.Hour + delta)
 		got, err := evidenceForChecked(block, h, f.genesis.ConsensusParams.Evidence)
@@ -549,9 +589,14 @@ func TestS07NonAttributionClosureAndSharedHistory(t *testing.T) {
 	}
 	// Exercise the actual live ABCI adapter against the same retained public
 	// bytes, not merely a second call to its core.
+	missingHistory := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/block":
+			if missingHistory && r.URL.Query().Get("height") == "1" {
+				http.Error(w, "missing original history", 404)
+				return
+			}
 			raw, err := os.ReadFile(filepath.Join(f.root, "blocks", "block-"+r.URL.Query().Get("height")+".json"))
 			if err != nil {
 				http.Error(w, "missing", 404)
@@ -579,6 +624,15 @@ func TestS07NonAttributionClosureAndSharedHistory(t *testing.T) {
 	}
 	if err := json.Unmarshal(frame[20:20+length], &result); err != nil || !reflect.DeepEqual(rows, result.Evidence) {
 		t.Fatal("live adapter/replay verdict bytes", err)
+	}
+	missingHistory = true
+	var refused bytes.Buffer
+	if err := inspectFinalizedBlock(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, server.URL, hex.EncodeToString(block.Hash()), block.Height, block.Time.Unix(), block.Time.Nanosecond(), bytes.NewReader(authority), &refused); err == nil || refused.Len() != 0 {
+		t.Fatal("live missing history emitted a finalized verdict", err)
+	}
+	missingHistory = false
+	if err := inspectFinalizedBlock(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, server.URL, hex.EncodeToString(bytes.Repeat([]byte{81}, 32)), block.Height, block.Time.Unix(), block.Time.Nanosecond(), bytes.NewReader(authority), &refused); err == nil || refused.Len() != 0 {
+		t.Fatal("live wrong containing context emitted a finalized verdict", err)
 	}
 	// Exact duplicate retained separately from proof validity and non-attribution.
 	h.committed[string(block.Evidence.Evidence[0].Hash())] = true
@@ -622,13 +676,16 @@ func TestS07NonAttributionClosureAndSharedHistory(t *testing.T) {
 // Test-only unknown category delegates canonical cryptography to a genuine proof.
 type s07UnsupportedEvidence struct{ types.Evidence }
 
-func TestS07UnsupportedRemainsUnresolved(t *testing.T) {
+func TestS07UnsupportedProtocolIsRefused(t *testing.T) {
 	f := s07FreshFixture(t)
 	block, h, _ := s07Checked(t, f, "duplicate_vote")
 	block.Evidence.Evidence[0] = s07UnsupportedEvidence{block.Evidence.Evidence[0]}
 	rows, err := evidenceForChecked(block, h, f.genesis.ConsensusParams.Evidence)
-	if err != nil || rows[0].Verification.Disposition != "unresolved" || rows[0].Verification.UnresolvedReason != "unsupported_evidence_type" {
-		t.Fatal("unknown category cleared", err)
+	if err == nil || rows != nil {
+		t.Fatal("unsupported category produced a finalized verdict", err)
+	}
+	if rows, err := evidenceFor(block); err == nil || rows != nil {
+		t.Fatal("unsupported category admitted as native observation", err)
 	}
 }
 
@@ -884,5 +941,260 @@ func TestS07P2BoundedHistoryAndInputRefusals(t *testing.T) {
 	raw, _ := json.Marshal(request)
 	if _, err := s07Block(f, raw); err == nil || f.height != 64 {
 		t.Fatal("fixture horizon escaped", err)
+	}
+}
+
+// Exercise the actual complete-closure command with fresh signed containing
+// blocks. A halt creates no intermediate headers; its resumed timestamp is not
+// clamped and can cross both the six-day evidence deadline and stored maturity.
+// Application maturity/ordering is checked by the staking integration, not here.
+func TestS07FinalizedClockDeadlineAndHalt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delta time.Duration
+		want  string
+	}{
+		{"before", 6*24*time.Hour - time.Nanosecond, "verified_attributable_timely"},
+		{"inclusive", 6 * 24 * time.Hour, "verified_attributable_timely"},
+		{"after", 6*24*time.Hour + time.Nanosecond, "verified_late"},
+		{"resumed_after_maturity", 7*24*time.Hour + time.Second, "verified_late"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := s07FreshFixture(t)
+			at := f.genesis.GenesisTime.Add(tc.delta)
+			seconds := at.Unix()
+			raw, _ := json.Marshal(s07BlockRequest{Op: "block", Height: 2, Header: hex.EncodeToString(bytes.Repeat([]byte{2}, 32)), Evidence: "duplicate_vote", Seconds: &seconds, Nanos: at.Nanosecond()})
+			if _, err := s07Block(f, raw); err != nil {
+				t.Fatal("signed resumed block", err)
+			}
+			var out bytes.Buffer
+			if err := observerCommand([]string{"--verify-evidence", "--genesis", filepath.Join(f.root, "engine-genesis.json"), "--genesis-sha256", f.genesisSHA, "--blocks", filepath.Join(f.root, "blocks"), "--height", "2"}, bytes.NewReader(nil), &out); err != nil {
+				t.Fatal("complete verifier interface", err)
+			}
+			frame := out.Bytes()
+			// --verify-evidence writes one kind-1 metadata frame: the 16-byte
+			// header owns its JSON length. Kind-2 block frames have a separate
+			// length inside their payload, which is not this command's format.
+			if len(frame) < 16 || !bytes.Equal(frame[:8], replayMagic[:]) || frame[8] != 1 || !bytes.Equal(frame[9:12], []byte{0, 0, 0}) {
+				t.Fatal("invalid complete verifier metadata header")
+			}
+			length := binary.BigEndian.Uint32(frame[12:16])
+			if length == 0 || length > maxReplayMetadata || uint64(length) != uint64(len(frame)-16) {
+				t.Fatal("invalid complete verifier metadata length", length, len(frame))
+			}
+			var result struct {
+				Seconds  int64              `json:"time_seconds"`
+				Nanos    int                `json:"time_nanos"`
+				Evidence []observedEvidence `json:"native_evidence"`
+			}
+			if err := json.Unmarshal(frame[16:], &result); err != nil || result.Seconds != seconds || result.Nanos != at.Nanosecond() || len(result.Evidence) != 1 || result.Evidence[0].Verification == nil || result.Evidence[0].Verification.Disposition != tc.want || result.Evidence[0].Verification.UnresolvedReason != "" {
+				t.Fatal("finalized timestamp was clamped or misclassified", result, err)
+			}
+		})
+	}
+}
+
+// Included commit and nil signatures authenticate different statements; absent
+// slots authenticate none. Historical effective duty is mandatory. This is
+// participation DATA, never independent proof of downtime or a jail trigger.
+func TestS07CanonicalCommitNilAbsentAndHistoricalDuty(t *testing.T) {
+	f := s07FreshFixture(t)
+	block, _, err := s07ReadBlock(f, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := llwrCommit(f.genesis.ChainID, 1, block.BlockID, f.roster, f.keys, block.Block.Time.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := len(commit.Signatures) - 1
+	validator := f.roster.Validators[last]
+	nilVote := &types.Vote{Type: cmtproto.PrecommitType, Height: 1, Round: commit.Round, BlockID: types.BlockID{}, Timestamp: block.Block.Time.Add(time.Second), ValidatorAddress: validator.Address, ValidatorIndex: int32(last)}
+	nilVote.Signature, err = f.keys[string(validator.Address)].Sign(types.VoteSignBytes(f.genesis.ChainID, nilVote.ToProto()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit.Signatures[last] = nilVote.CommitSig()
+	if commit.Signatures[0].BlockIDFlag != types.BlockIDFlagCommit || commit.Signatures[last].BlockIDFlag != types.BlockIDFlagNil {
+		t.Fatal("commit/nil classifications collapsed")
+	}
+	if err := f.roster.VerifyCommit(f.genesis.ChainID, block.BlockID, 1, commit); err != nil {
+		t.Fatal("genuine nil signature with remaining quorum", err)
+	}
+	commit.Signatures[last].Signature[0] ^= 1
+	if f.roster.VerifyCommit(f.genesis.ChainID, block.BlockID, 1, commit) == nil {
+		t.Fatal("invalid nil signature accepted after commit quorum")
+	}
+	commit.Signatures[last].Signature[0] ^= 1
+	commit.Signatures[last] = types.NewCommitSigAbsent()
+	if commit.Signatures[last].BlockIDFlag != types.BlockIDFlagAbsent || f.roster.VerifyCommit(f.genesis.ChainID, block.BlockID, 1, commit) != nil {
+		t.Fatal("absent slot incorrectly became a signed nil vote")
+	}
+	if f.roster.VerifyCommit(f.genesis.ChainID, block.BlockID, 2, commit) == nil {
+		t.Fatal("wrong-height duty accepted")
+	}
+	inactive := f.roster.Copy()
+	inactive.Validators[last] = types.NewValidator(ed25519.GenPrivKey().PubKey(), validator.VotingPower)
+	// The excluded key still supplies a genuine signature, but it is not the
+	// signer assigned to this effective slot. No old key can manufacture duty.
+	commit.Signatures[last] = nilVote.CommitSig()
+	if inactive.VerifyCommit(f.genesis.ChainID, block.BlockID, 1, commit) == nil {
+		t.Fatal("inactive signer counted toward current duty")
+	}
+}
+
+// This Go fixture checks the helper's exact original-four profile gate. It is
+// public COMPONENT DATA; the Rust loader separately authenticates the complete
+// descriptor, genesis and application roots before binding live authority.
+func s07SelectProfile(t *testing.T, f *s03Fixture) {
+	t.Helper()
+	roster := make([]map[string]string, len(f.genesis.Validators))
+	for i, v := range f.genesis.Validators {
+		roster[i] = map[string]string{"comet_public_key_hex": hex.EncodeToString(v.PubKey.Bytes())}
+	}
+	descriptor, err := json.Marshal(map[string]interface{}{"schema_version": "cec-network-dpos-s07-core-v1", "roster": roster, "staking": map[string]string{"local_profile_hex": s07KnownSubsetProfile}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.genesis.AppState, err = json.Marshal(map[string]string{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := cmtjson.Marshal(f.genesis)
+	if err != nil || os.WriteFile(filepath.Join(f.root, "engine-genesis.json"), raw, 0600) != nil {
+		t.Fatal("profile fixture genesis", err)
+	}
+	f.genesisSHA = digest(raw)
+}
+
+func TestS07LiveEvidenceCommandBeforeCurrentCommit(t *testing.T) {
+	f := s07FreshFixture(t)
+	s07SelectProfile(t, f)
+	block, _, want := s07Checked(t, f, "both")
+	// FinalizeBlock's containing block is saved before its application commit.
+	// Neither an exported current certificate nor its commit RPC is available.
+	if err := os.Remove(filepath.Join(f.root, "blocks", "commit-2.json")); err != nil {
+		t.Fatal(err)
+	}
+	missing := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		at := r.URL.Query().Get("height")
+		if missing && at == "1" {
+			http.Error(w, "unavailable original dependency", 404)
+			return
+		}
+		name := ""
+		switch r.URL.Path {
+		case "/block":
+			name = "block-" + at + ".json"
+		case "/validators":
+			name = "validators-" + at + ".json"
+		default:
+			http.Error(w, "current commit is unavailable", 404)
+			return
+		}
+		raw, err := os.ReadFile(filepath.Join(f.root, "blocks", name))
+		if err != nil {
+			http.Error(w, "missing", 404)
+			return
+		}
+		_, _ = w.Write(raw)
+	}))
+	defer server.Close()
+	arguments := []string{"--verify-finalized-evidence", "--genesis", filepath.Join(f.root, "engine-genesis.json"), "--genesis-sha256", f.genesisSHA, "--rpc-url", server.URL, "--expected-block-hash", hex.EncodeToString(block.Hash()), "--height", "2", "--time-seconds", fmt.Sprint(block.Time.Unix()), "--time-nanos", fmt.Sprint(block.Time.Nanosecond())}
+	authority := map[string]interface{}{"current_validators": evidenceSetWire(f.roster), "next_validators": evidenceSetWire(f.roster), "app_hash_hex": hex.EncodeToString(block.AppHash)}
+	call := func() ([]byte, error) {
+		input, err := json.Marshal(authority)
+		if err != nil {
+			return nil, err
+		}
+		var out bytes.Buffer
+		err = observerCommand(arguments, bytes.NewReader(input), &out)
+		return out.Bytes(), err
+	}
+	frame, err := call()
+	if err != nil {
+		t.Fatal("live command without current commit", err)
+	}
+	if len(frame) < 16 || !bytes.Equal(frame[:8], replayMagic[:]) || frame[8] != 1 || uint64(binary.BigEndian.Uint32(frame[12:16])) != uint64(len(frame)-16) {
+		t.Fatal("live evidence frame")
+	}
+	var got struct {
+		Schema   string              `json:"schema"`
+		Evidence []observedEvidence  `json:"native_evidence"`
+		Current  []evidenceValidator `json:"current_validators"`
+		Next     []evidenceValidator `json:"next_validators"`
+		AppHash  string              `json:"header_app_hash_hex"`
+	}
+	if err := json.Unmarshal(frame[16:], &got); err != nil || got.Schema != "cec-s07-evidence-v1" || !reflect.DeepEqual(got.Evidence, want) || !reflect.DeepEqual(got.Current, evidenceSetWire(f.roster)) || !reflect.DeepEqual(got.Next, evidenceSetWire(f.roster)) || got.AppHash != hex.EncodeToString(block.AppHash) {
+		t.Fatal("live/retained checked bindings differ", err)
+	}
+	for _, failure := range []string{"parent", "power", "context", "history"} {
+		t.Run(failure, func(t *testing.T) {
+			oldParent := authority["app_hash_hex"]
+			oldCurrent := authority["current_validators"]
+			oldHash := arguments[8]
+			switch failure {
+			case "parent":
+				authority["app_hash_hex"] = hex.EncodeToString(bytes.Repeat([]byte{86}, 32))
+			case "power":
+				rows := evidenceSetWire(f.roster)
+				rows[0].Power++
+				authority["current_validators"] = rows
+			case "context":
+				arguments[8] = hex.EncodeToString(bytes.Repeat([]byte{87}, 32))
+			case "history":
+				missing = true
+			}
+			frame, err := call()
+			if err == nil || len(frame) != 0 {
+				t.Fatal("unverified live evidence emitted", err)
+			}
+			authority["app_hash_hex"], authority["current_validators"], arguments[8], missing = oldParent, oldCurrent, oldHash, false
+		})
+	}
+}
+
+func TestS07DynamicSubsetFinishPreservesFullAndSuffix(t *testing.T) {
+	f := s07FreshFixture(t)
+	s07SelectProfile(t, f)
+	before := powersFor(f.genesis, f.roster)
+	after := append([]uint64(nil), before...)
+	after[0] = 0
+	for _, request := range []s07BlockRequest{
+		{Op: "block", Height: 2, Header: hex.EncodeToString(bytes.Repeat([]byte{2}, 32)), Current: before, Next: after},
+		{Op: "block", Height: 3, Header: hex.EncodeToString(bytes.Repeat([]byte{3}, 32)), Current: after, Next: after},
+	} {
+		raw, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s07Block(f, raw); err != nil {
+			t.Fatal("signed subset block", request.Height, err)
+		}
+	}
+	response, err := s07Finish(t, f, []byte(`{"op":"finish"}`))
+	if err != nil {
+		t.Fatal("signed four-to-three finish", err)
+	}
+	prefix := response.(map[string]interface{})["prefix"].(nativePrefix)
+	if prefix.Height != 3 || !reflect.DeepEqual(prefix.CurrentPowers, after) || !reflect.DeepEqual(prefix.NextPowers, after) {
+		t.Fatal("finish lost effective removal", prefix)
+	}
+	// Full verification still checks every present native signature; finish
+	// cannot hide a bad tip certificate behind a valid retained prefix.
+	_, signed, err := s07ReadBlock(f, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed.Commit.Signatures[len(signed.Commit.Signatures)-1].Signature[0] ^= 1
+	raw, err := cmtjson.Marshal(rpctypes.ResultCommit{SignedHeader: *signed, CanonicalCommit: true})
+	if err != nil || os.WriteFile(filepath.Join(f.root, "blocks", "commit-3.json"), raw, 0600) != nil {
+		t.Fatal("changed public certificate", err)
+	}
+	if _, err := s07Finish(t, f, []byte(`{"op":"finish"}`)); err == nil {
+		t.Fatal("finish accepted invalid tip signature")
+	} else {
+		t.Logf("expected finish refusal: %v", err)
 	}
 }

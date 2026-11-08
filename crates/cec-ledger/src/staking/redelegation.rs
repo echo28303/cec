@@ -208,8 +208,11 @@ impl State {
             || units > input.units
             || (self.config.local_profile != s07_profile()
                 && self.evidence_status() != EvidenceStatus::Complete)
-            || !self.current.iter().any(|p| p.pool == input.pool)
+            || (!self.current.iter().any(|p| p.pool == input.pool)
+                && !self.is_tombstoned(input.pool))
             || !self.current.iter().any(|p| p.pool == destination)
+            || self.is_tombstoned(destination)
+            || self.consensus_key_tombstoned(self.account(destination)?.consensus)
         {
             return Err(Reject::Authorization);
         }
@@ -448,7 +451,10 @@ pub(super) fn projection(
         let mut safe = state.config.reserve_withdrawal()
             && evidence_clear
             && r.pending.pool != m.destination
-            && current.iter().any(|p| p.pool == r.pending.pool)
+            && (current.iter().any(|p| p.pool == r.pending.pool)
+                || state.excluded_at(r.pending.pool, height))
+            && !state.excluded_at(m.destination, height)
+            && !state.key_excluded_at(destination.consensus, height)
             && dp.is_some()
             && power_sum != 0
             && (monetary.is_some() || source.pool.backing >= source.pool.supply)
@@ -550,6 +556,9 @@ pub(super) fn projection(
                     )?;
                 }
                 for pool_id in [r.pending.pool, m.destination] {
+                    if pool_id == r.pending.pool && state.excluded_at(pool_id, height) {
+                        continue;
+                    }
                     safe &= u128::from(
                         eligibility
                             .pool_assets(pool_id, Some(Role::SelfBond))?
@@ -619,6 +628,8 @@ pub(super) fn projection(
             &state.genesis,
         )?
     };
+    state.exclude_tombstones(&mut out.powers, height);
+    registry::validate(&out.powers)?;
     Ok(out)
 }
 pub(super) fn apply_move(

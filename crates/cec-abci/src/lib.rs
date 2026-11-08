@@ -31,3 +31,6 @@ mod nam_fixtures;
 mod s07_evidence_tests;
 #[cfg(test)]
 mod swaps_native_tests;
+
+#[cfg(test)]
+mod s07_native_tests;

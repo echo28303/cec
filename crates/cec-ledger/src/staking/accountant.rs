@@ -59,12 +59,13 @@ impl State {
                 .keys()
                 .map(|id| Ok((*id, book.pool_assets(*id, Some(Role::SelfBond))?)))
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let prospective = registry::select_all_with_operator_assets(
+            let mut prospective = registry::select_all_with_operator_assets(
                 &accounts,
                 &self.current.iter().map(|p| p.pool).collect(),
                 &self.genesis,
                 &operator,
             )?;
+            self.exclude_tombstones(&mut prospective, self.height);
             self.validate_fixed_members(&prospective)?;
             return Ok(outputs);
         }

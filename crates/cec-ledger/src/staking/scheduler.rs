@@ -266,7 +266,6 @@ impl State {
                 self.evidence_verdicts.iter().any(|record| {
                     record.finalized_height == observed.finalized_height
                         && record.verdict.identity == observed.identity
-                        && record.verdict.disposition != EvidenceDisposition::UnresolvedUnsupported
                 })
             }) {
                 EvidenceStatus::Complete
@@ -552,7 +551,7 @@ impl State {
                     .collect();
                 let (_, snapshots) = next.reconstruct_monetary(&cuts)?;
                 next.update_economic(|state, book| {
-                    state.economic_assess(book, &events, &snapshots)
+                    state.economic_assess(book, &events, &snapshots, &state.current)
                 })?;
             }
         }
@@ -659,6 +658,9 @@ impl State {
         for (id, atoms) in allocations {
             let rate = next.commission_rate(id)?;
             let net_partition = next.config.local_profile == s07_profile();
+            let lag_reward = monetary
+                .as_ref()
+                .map_or(Ok(false), |book| book.has_lag_reward_beneficiaries(id))?;
             let p = next.account_mut(id)?;
             // A zero allocation is a validated source row, never another conversion event.
             let accrual = if atoms == 0 {
@@ -671,7 +673,13 @@ impl State {
                     rate_carry: p.commission.rate_carry,
                 }
             } else {
-                (if net_partition {
+                (if net_partition
+                    && p.pool.backing == Units::ZERO
+                    && p.pool.supply == Units::ZERO
+                    && lag_reward
+                {
+                    rewards::accrue_lag
+                } else if net_partition {
                     rewards::accrue_net
                 } else {
                     rewards::accrue
@@ -825,6 +833,38 @@ impl State {
                         emitted_height: height,
                         powers: powers.clone(),
                         requests: ids,
+                    },
+                )
+                .is_some()
+            {
+                return Err(Reject::Conflict);
+            }
+            validator_update = Some(powers);
+        } else if next
+            .serious_events
+            .values()
+            .any(|event| event.finalized_height == height)
+        {
+            // A correction preserves all previously emitted promises. Starting
+            // from the latest pending vector also preserves H-1's H+1 stake
+            // effects; this security-only update does not reprice that promise.
+            let mut powers = next
+                .schedules
+                .values()
+                .next_back()
+                .map_or_else(|| next.current.clone(), |schedule| schedule.powers.clone());
+            next.exclude_tombstones(&mut powers, height);
+            // Comet cannot accept an empty replacement. This is an explicit
+            // unsupported terminal construction, never last-validator immunity.
+            registry::validate(&powers)?;
+            if next
+                .schedules
+                .insert(
+                    height.checked_add(2).ok_or(Reject::Bounds)?,
+                    Scheduled {
+                        emitted_height: height,
+                        powers: powers.clone(),
+                        requests: Vec::new(),
                     },
                 )
                 .is_some()

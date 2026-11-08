@@ -635,7 +635,7 @@ fn s07_state_pending_partial_exit_survives_penalty_with_later_owner_intact() {
     );
     assert_eq!(
         result.metadata.maturity_seconds,
-        12 + u128::from(UNBONDING_SECONDS)
+        10 + u128::from(UNBONDING_SECONDS)
     );
     state.validate().unwrap();
     reopen(&state);
@@ -753,12 +753,9 @@ fn s07_state_current_redeem_reduces_retained_gross_candidate_and_clearance_is_sc
         classified.claim_evidence_clear(&exit, state.height),
         Ok(true)
     );
-    classified
-        .evidence_verdicts
-        .last_mut()
-        .unwrap()
-        .verdict
-        .disposition = EvidenceDisposition::UnresolvedUnsupported;
+    // Local missing DATA never becomes innocence, even with an unrelated
+    // caller-supplied validator label. No accepted unresolved record exists.
+    classified.evidence_verdicts.pop();
     assert_eq!(
         classified.claim_evidence_clear(&exit, state.height),
         Ok(false)
@@ -766,9 +763,8 @@ fn s07_state_current_redeem_reduces_retained_gross_candidate_and_clearance_is_sc
     classified.evidence.last_mut().unwrap().validator = Some(other_pool);
     assert_eq!(
         classified.claim_evidence_clear(&exit, state.height),
-        Ok(true)
+        Ok(false)
     );
-    classified.evidence_verdicts.pop();
     assert_eq!(
         classified.claim_evidence_clear(&exit, state.height),
         Ok(false)
@@ -1014,4 +1010,75 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
     finish(&mut state, 0);
     // No archive equivalence is claimed for the intentionally unverified
     // pathological basis. The other State tests cover canonical replay.
+}
+
+/// The full remaining-reward bound refuses this tiny move before emission.
+/// This is not a reachable emitted-move extinction counterexample.
+#[test]
+fn s07_tiny_move_refuses_emission_and_retains_completion_after_evidence() {
+    let mut state = initial();
+    let old = state
+        .initial_metadata(monetary_fixture().delegator)
+        .unwrap();
+    let destination = state
+        .pool_ids()
+        .into_iter()
+        .find(|p| *p != old.pool)
+        .unwrap();
+    begin(&mut state, 1, 1);
+    let move_id = scalar(43).bytes();
+    let outputs = state
+        .requested_move_metadata(&old, u(1), destination, move_id)
+        .unwrap();
+    let pending = outputs.last().unwrap().clone();
+    let mut claim = statement(&state, Action::RequestMove, 43, vec![old.clone()], outputs);
+    claim.move_destination = Some(destination);
+    state.check(&claim).unwrap();
+    let before = state.clone();
+    state.requests.insert(
+        move_id,
+        Request {
+            mode: RequestMode::Move(redelegation::MoveRecord {
+                destination,
+                projection: None,
+                result: None,
+            }),
+            statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
+            pending: pending.clone(),
+            requested_height: 1,
+            requested_seconds: 1,
+            effective_height: None,
+            result: None,
+            realized: false,
+        },
+    );
+    reserve_for_statement(&mut state, &claim, 0);
+    apply_claim_data(&mut state, &before, &claim);
+    finish(&mut state, 0);
+    for height in 2..=5 {
+        begin(&mut state, height, height);
+        finish(&mut state, 0);
+    }
+    let RequestMode::Move(record) = &state.requests[&move_id].mode else {
+        unreachable!()
+    };
+    assert!(record.projection.is_none());
+    assert!(record.result.as_ref().unwrap().quote.is_none());
+    assert_eq!(state.requests[&move_id].effective_height, Some(5));
+    reopen(&state);
+    // Test-only checked token, with the actual genesis H1 basis and ordinary
+    // single lifetime 5% event. No injected balance or enlarged basis.
+    evidence_at_next_block(&mut state, old.pool, 89);
+    assert!(state.is_tombstoned(old.pool));
+    assert!(state.pool_for(old.pool).unwrap().backing > Units::ZERO);
+    assert!(state.pool_for(destination).unwrap().backing > Units::ZERO);
+    assert_eq!(state.owned_assets(&pending), Ok(Units::ZERO));
+    reopen(&state);
+    begin(&mut state, 7, 7);
+    finish(&mut state, 0);
+    let returned = state.realized_move_metadata(&pending).unwrap();
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0].pool, old.pool);
+    assert_eq!(returned[0].units, u(1));
+    reopen(&state);
 }

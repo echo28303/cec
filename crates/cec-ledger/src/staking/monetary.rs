@@ -54,6 +54,7 @@ mod tests {
                 kind,
                 shares: u(amount),
                 economic_shares: u(amount),
+                lag_reward_weight: Units::ZERO,
                 assets: u(amount),
             },
         )
@@ -76,6 +77,130 @@ mod tests {
                 .map(|(origin, _)| (id(*origin), [id(*origin + 10)].into_iter().collect()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn zero_net_lag_reward_preserves_origin_weights_debt_priority_and_stock() {
+        let mut b = book();
+        add(&mut b, 1, 11, 2, BranchKind::Bonded(Role::SelfBond));
+        add(&mut b, 2, 12, 3, BranchKind::Bonded(Role::Delegation));
+        add(&mut b, 3, 13, 100, BranchKind::Pending);
+        add(&mut b, 4, 14, 100, BranchKind::Held);
+        // Historical basis exceeds today's estate. The first five are actual
+        // collections; the remaining five are debt, never Treasury assets.
+        assert_eq!(
+            b.assess_batch_with_lag(
+                vec![event(2, 31, 41, &[(1, 80), (2, 120)])],
+                &BTreeSet::from([id(90)]),
+            ),
+            Ok(u(5))
+        );
+        assert_eq!(b.pool_economic_shares(id(90)), Ok(u(0)));
+        assert_eq!(
+            b.lag_beneficiaries(id(90)).unwrap(),
+            BTreeMap::from([(id(11), u(2)), (id(12), u(3))])
+        );
+        assert_eq!(b.stock(), Ok(u(205)));
+        assert_eq!(b.reward(id(90), u(5)), Ok(u(0)));
+        assert_eq!(b.treasury, u(10));
+        assert_eq!(b.pool_assets(id(90), None), Ok(u(0)));
+        assert_eq!(b.pool_economic_shares(id(90)), Ok(u(0)));
+        assert_eq!(b.reward(id(90), u(5)), Ok(u(0)));
+        assert_eq!(b.branches[&id(11)].assets, u(2));
+        assert_eq!(b.branches[&id(12)].assets, u(3));
+        assert_eq!(b.branches[&id(13)].assets, u(100));
+        assert_eq!(b.branches[&id(14)].assets, u(100));
+        assert_eq!(b.pool_economic_shares(id(90)), Ok(u(5)));
+        assert_eq!(b.stock(), Ok(u(215)));
+        let bytes = b.encode(8192).unwrap();
+        assert_eq!(MonetaryBook::decode(&bytes, b.limits, 8192), Ok(b.clone()));
+        b.reward(id(90), u(5)).unwrap(); // normal positive-net pricing resumes
+        assert_eq!(b.branches[&id(11)].assets, u(4));
+        assert_eq!(b.branches[&id(12)].assets, u(6));
+        let mut invalid = b.clone();
+        invalid.lag_reward_pools.clear();
+        assert_eq!(invalid.validate(), Err(Reject::State));
+    }
+
+    #[test]
+    fn zero_net_lag_partial_exit_retains_only_surviving_beneficial_weight() {
+        let mut b = book();
+        add(&mut b, 1, 11, 2, BranchKind::Bonded(Role::SelfBond));
+        add(&mut b, 2, 12, 3, BranchKind::Bonded(Role::Delegation));
+        b.assess_batch_with_lag(
+            vec![event(2, 31, 41, &[(1, 40), (2, 60)])],
+            &BTreeSet::from([id(90)]),
+        )
+        .unwrap();
+        b.reserve_branches(2).unwrap();
+        b.split_branch(
+            id(11),
+            id(15),
+            id(16),
+            u(1),
+            id(90),
+            id(81),
+            BranchKind::Held,
+            true,
+        )
+        .unwrap();
+        assert_eq!(b.branches[&id(15)].lag_reward_weight, u(1));
+        assert_eq!(b.branches[&id(16)].lag_reward_weight, u(1));
+        assert_eq!(
+            sum(b.branches.values().map(|b| b.lag_reward_weight)),
+            Ok(u(5))
+        );
+        assert_eq!(b.reward(id(90), u(4)), Ok(u(0)));
+        assert_eq!(b.branches[&id(15)].assets, u(1));
+        assert_eq!(b.branches[&id(12)].assets, u(3));
+        assert_eq!(b.branches[&id(16)].assets, u(0));
+        assert_eq!(b.pay(id(16)), Ok(u(0)));
+        assert_eq!(b.stock(), Ok(u(9)));
+    }
+
+    #[test]
+    fn zero_net_lag_missing_authority_or_beneficiaries_cannot_invent_rights() {
+        let mut b = book();
+        add(&mut b, 1, 11, 1, BranchKind::Bonded(Role::SelfBond));
+        add(&mut b, 2, 12, 1, BranchKind::Bonded(Role::Delegation));
+        b.assess_batch_with_lag(
+            vec![event(2, 31, 41, &[(1, 20), (2, 20)])],
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(!b.has_lag_reward_beneficiaries(id(90)).unwrap());
+        let before = b.clone();
+        assert_eq!(b.reward(id(90), u(1)), Ok(u(1)));
+        assert_eq!(b, before);
+        let mut entitled = book();
+        add(&mut entitled, 1, 11, 1, BranchKind::Bonded(Role::SelfBond));
+        add(
+            &mut entitled,
+            2,
+            12,
+            1,
+            BranchKind::Bonded(Role::Delegation),
+        );
+        entitled
+            .assess_batch_with_lag(
+                vec![event(2, 31, 41, &[(1, 20), (2, 20)])],
+                &BTreeSet::from([id(90)]),
+            )
+            .unwrap();
+        entitled.reward(id(90), u(1)).unwrap(); // immutable origin ID wins tie
+        assert_eq!(entitled.branches[&id(11)].assets, u(1));
+        assert_eq!(entitled.branches[&id(12)].assets, u(0));
+        // Complete zero-valued exits cannot leave fallback rights to revive.
+        let mut zero = before;
+        zero.lag_reward_pools.insert(id(90));
+        zero.branches.get_mut(&id(11)).unwrap().lag_reward_weight = u(1);
+        zero.branches.get_mut(&id(12)).unwrap().lag_reward_weight = u(1);
+        zero.relocate(id(11), id(90), id(81), BranchKind::Held, u(1))
+            .unwrap();
+        zero.relocate(id(12), id(90), id(82), BranchKind::Held, u(1))
+            .unwrap();
+        assert!(!zero.has_lag_reward_beneficiaries(id(90)).unwrap());
+        assert_eq!(zero.reward(id(90), u(2)), Ok(u(2)));
     }
 
     #[test]
@@ -399,6 +524,7 @@ mod tests {
                     kind: BranchKind::Reserve,
                     shares: u(1),
                     economic_shares: u(1),
+                    lag_reward_weight: Units::ZERO,
                     assets: u(1),
                 }
             ),
@@ -536,7 +662,10 @@ mod tests {
             Err(Reject::Encoding)
         );
         let mut invalid = bytes;
-        let role_offset = invalid.len() - 17;
+        // The empty lag-pool marker set adds its four-byte count after the
+        // retained carry/partition tail in CECMON05.
+        let role_offset = invalid.len() - 21;
+        assert_eq!(invalid[role_offset], 2);
         invalid[role_offset] = 3;
         assert_eq!(
             MonetaryBook::decode(&invalid, b.limits, 4096),
@@ -623,6 +752,7 @@ mod tests {
                 kind: BranchKind::Bonded(Role::SelfBond),
                 shares: u(2),
                 economic_shares: u(2),
+                lag_reward_weight: Units::ZERO,
                 assets: u(3),
             },
         )
@@ -660,6 +790,7 @@ mod tests {
                     kind: BranchKind::Bonded(Role::Delegation),
                     shares: u(public),
                     economic_shares: u(1),
+                    lag_reward_weight: Units::ZERO,
                     assets: u(1000),
                 },
             )
@@ -725,6 +856,7 @@ mod tests {
                 kind: BranchKind::Bonded(Role::Delegation),
                 shares: u(1000),
                 economic_shares: u(1000),
+                lag_reward_weight: Units::ZERO,
                 assets: u(1001),
             },
         )
@@ -801,6 +933,9 @@ pub(super) struct Branch {
     /// Internal finite pricing units, distinct from immutable public rights.
     /// Rebased at an actual bonded penalty or public partial economic split.
     pub economic_shares: Units,
+    /// Frozen pre-deduction allocation weight, never an asset or public claim.
+    /// Only this still-bonded branch in the marked pool may receive a fallback.
+    pub lag_reward_weight: Units,
     /// Sole owned balance, already reduced by actual collections.
     pub assets: Units,
 }
@@ -910,6 +1045,10 @@ pub(super) struct MonetaryBook {
     /// Audit marker: a positive bonded debit rebased this pool's economic
     /// shares at least once. It never selects a different reward algorithm.
     pub partitioned_pools: BTreeSet<Id>,
+    /// Audit marker for pools whose pre-deduction weights were frozen. It
+    /// prevents a later cohort from creating a replacement fallback reference.
+    /// Actual weights live inside their already-authenticated branch records.
+    pub lag_reward_pools: BTreeSet<Id>,
     pub limits: Limits,
     /// Accepted requests reserve their mandatory public completion branches.
     pub reserved_branches: usize,
@@ -967,7 +1106,7 @@ pub(super) fn apportion(
     Ok(rows.into_iter().map(|(id, value, _)| (id, value)).collect())
 }
 
-const MAGIC: &[u8; 8] = b"CECMON\x03\x00";
+const MAGIC: &[u8; 8] = b"CECMON\x05\x00";
 
 fn put_count(bytes: &mut Vec<u8>, count: usize) -> Result<()> {
     bytes.extend(
@@ -1022,22 +1161,22 @@ impl Reader<'_> {
 }
 
 impl MonetaryBook {
-    /// Exact canonical layout: magic8, treasury8, reserved4; then seven u32-
+    /// Exact canonical layout: magic8, treasury8, reserved4; then eight u32-
     /// counted collections: origins, branches, events, penalty outflows,
-    /// released carries, partitioned pools, held penalty outflows.
+    /// released carries, partitioned pools, held penalty outflows, lag pool markers.
     /// Origin = ID32/kind1/height8. Branch = ID32/parent-option1[ID32]/
-    /// domain32/origin32/pool32/kind1/public-shares8/economic-shares8/assets8.
+    /// domain32/origin32/pool32/kind1/public-shares8/economic-shares8/lag-weight8/assets8.
     /// Event = height8/ID32/
     /// validator32/reference8/basis8/nominal8/remainder1/group-count4.
     /// Group = origin32/basis8/assessed8/collected8/root-count4/root-IDs32.
     /// Outflow = pool32/actual-debit8; carry = pool32/role1/value8;
     /// partitioned pool = ID32; held outflow = pool32/actual-debit8. Every map/set is strictly ascending;
     /// caps and external byte budget are authenticated construction, not bytes.
-    /// A root accrual costs origin41 + branch154 =195 bytes; its one-root
-    /// liability costs92 more, for287 bytes before shared map/event framing.
+    /// A root accrual costs origin41 + branch162 =203 bytes; its one-root
+    /// liability costs92 more, for295 bytes before shared map/event framing.
     pub fn encoded_len(&self) -> Result<usize> {
         self.validate()?;
-        let mut length = 8_usize + 8 + 4 + 7 * 4;
+        let mut length = 8_usize + 8 + 4 + 8 * 4;
         let mut add = |amount: usize| -> Result<()> {
             length = length.checked_add(amount).ok_or(Reject::Bounds)?;
             Ok(())
@@ -1050,13 +1189,14 @@ impl MonetaryBook {
             self.released_carries.len(),
             self.partitioned_pools.len(),
             self.held_penalty_outflows.len(),
+            self.lag_reward_pools.len(),
             self.reserved_branches,
         ] {
             u32::try_from(count).map_err(|_| Reject::Bounds)?;
         }
         add(self.origins.len().checked_mul(41).ok_or(Reject::Bounds)?)?;
         for branch in self.branches.values() {
-            add(154 + if branch.parent.is_some() { 32 } else { 0 })?;
+            add(162 + if branch.parent.is_some() { 32 } else { 0 })?;
         }
         for event in self.events.values() {
             u32::try_from(event.groups.len()).map_err(|_| Reject::Bounds)?;
@@ -1093,6 +1233,11 @@ impl MonetaryBook {
             .held_penalty_outflows
             .len()
             .checked_mul(40)
+            .ok_or(Reject::Bounds)?)?;
+        add(self
+            .lag_reward_pools
+            .len()
+            .checked_mul(32)
             .ok_or(Reject::Bounds)?)?;
         Ok(length)
     }
@@ -1137,6 +1282,7 @@ impl MonetaryBook {
             });
             bytes.extend(branch.shares.encode());
             bytes.extend(branch.economic_shares.encode());
+            bytes.extend(branch.lag_reward_weight.encode());
             bytes.extend(branch.assets.encode());
         }
         put_count(&mut bytes, self.events.len())?;
@@ -1179,6 +1325,10 @@ impl MonetaryBook {
         for (pool, debit) in &self.held_penalty_outflows {
             bytes.extend(pool);
             bytes.extend(debit.encode());
+        }
+        put_count(&mut bytes, self.lag_reward_pools.len())?;
+        for pool in &self.lag_reward_pools {
+            bytes.extend(pool);
         }
         if bytes.len() != length {
             return Err(Reject::State);
@@ -1247,6 +1397,7 @@ impl MonetaryBook {
                     kind,
                     shares: reader.units()?,
                     economic_shares: reader.units()?,
+                    lag_reward_weight: reader.units()?,
                     assets: reader.units()?,
                 },
             );
@@ -1332,6 +1483,12 @@ impl MonetaryBook {
             ordered(&mut previous, pool)?;
             book.held_penalty_outflows.insert(pool, reader.units()?);
         }
+        let mut previous = None;
+        for _ in 0..reader.count(limits.pools)? {
+            let pool = reader.fixed()?;
+            ordered(&mut previous, pool)?;
+            book.lag_reward_pools.insert(pool);
+        }
         if reader.position != bytes.len() {
             return Err(Reject::Encoding);
         }
@@ -1354,6 +1511,7 @@ impl MonetaryBook {
             held_penalty_outflows: BTreeMap::new(),
             released_carries: BTreeMap::new(),
             partitioned_pools: BTreeSet::new(),
+            lag_reward_pools: BTreeSet::new(),
             limits,
             reserved_branches: 0,
         }
@@ -1386,6 +1544,7 @@ impl MonetaryBook {
             || self.released_carries.len()
                 > self.limits.pools.checked_mul(2).ok_or(Reject::Bounds)?
             || self.partitioned_pools.len() > self.limits.pools
+            || self.lag_reward_pools.len() > self.limits.pools
         {
             return Err(Reject::Bounds);
         }
@@ -1460,9 +1619,25 @@ impl MonetaryBook {
         }) {
             return Err(Reject::State);
         }
+        if self
+            .lag_reward_pools
+            .iter()
+            .any(|pool| !self.partitioned_pools.contains(pool))
+        {
+            return Err(Reject::State);
+        }
+        for pool in &self.lag_reward_pools {
+            sum(self
+                .branches
+                .values()
+                .filter(|b| b.pool == *pool)
+                .map(|b| b.lag_reward_weight))?;
+        }
         let mut origin_roots = BTreeMap::new();
         for (id, branch) in &self.branches {
             if !self.origins.contains_key(&branch.origin)
+                || (branch.lag_reward_weight != Units::ZERO
+                    && !self.lag_reward_pools.contains(&branch.pool))
                 || (!branch.kind.available()
                     && (branch.assets != Units::ZERO
                         || branch.shares != Units::ZERO
@@ -1659,8 +1834,37 @@ impl MonetaryBook {
 
     /// Assess a complete inclusion batch before owner closures. Retry is exact;
     /// older newly inserted events are refused rather than changing priority.
-    pub fn assess_batch(&mut self, mut inputs: Vec<AssessmentInput>) -> Result<Units> {
+    pub fn assess_batch(&mut self, inputs: Vec<AssessmentInput>) -> Result<Units> {
+        self.assess_batch_with_lag(inputs, &BTreeSet::new())
+    }
+
+    /// The reducer authenticates the effective pool set at this inclusion.
+    /// Capture before the destructive deduction, and retain only zeroed pools.
+    pub fn assess_batch_with_lag(
+        &mut self,
+        mut inputs: Vec<AssessmentInput>,
+        effective: &BTreeSet<Id>,
+    ) -> Result<Units> {
         self.transaction(|book| {
+            let candidates: BTreeMap<_, BTreeMap<_, _>> = effective
+                .iter()
+                .filter_map(|pool| {
+                    if book.lag_reward_pools.contains(pool) {
+                        return None;
+                    }
+                    let weights: BTreeMap<_, _> = book
+                        .branches
+                        .iter()
+                        .filter(|(_, b)| {
+                            b.pool == *pool
+                                && matches!(b.kind, BranchKind::Bonded(_))
+                                && b.economic_shares != Units::ZERO
+                        })
+                        .map(|(id, b)| (*id, b.economic_shares))
+                        .collect();
+                    (!weights.is_empty()).then_some((*pool, weights))
+                })
+                .collect();
             inputs.sort_by_key(|input| input.order);
             if inputs.windows(2).any(|pair| pair[0].order == pair[1].order) {
                 return Err(Reject::Conflict);
@@ -1722,7 +1926,21 @@ impl MonetaryBook {
                 }
                 book.events.insert(input.order, assessment);
             }
-            book.collect_inner()
+            let collected = book.collect_inner()?;
+            for (pool, weights) in candidates {
+                if book.pool_economic_shares(pool)? == Units::ZERO
+                    && book.partitioned_pools.contains(&pool)
+                {
+                    book.lag_reward_pools.insert(pool);
+                    for (branch, weight) in weights {
+                        book.branches
+                            .get_mut(&branch)
+                            .ok_or(Reject::State)?
+                            .lag_reward_weight = weight;
+                    }
+                }
+            }
+            Ok(collected)
         })
     }
 
@@ -1791,13 +2009,59 @@ impl MonetaryBook {
         self.transaction(|book| {
             book.collect_inner()?;
             if book.pool_economic_shares(pool)? == Units::ZERO {
-                return Ok(amount);
+                if amount == Units::ZERO {
+                    return Ok(Units::ZERO);
+                }
+                let weights = book.lag_beneficiaries(pool)?;
+                if weights.is_empty() {
+                    return Ok(amount);
+                }
+                let mut origins = BTreeMap::new();
+                for (id, weight) in &weights {
+                    let origin = book.branches[id].origin;
+                    let total = origins.entry(origin).or_insert(Units::ZERO);
+                    *total = total.checked_add(*weight)?;
+                }
+                for (origin, value) in apportion(amount, &origins)? {
+                    let branches = weights
+                        .iter()
+                        .filter(|(id, _)| book.branches[*id].origin == origin)
+                        .map(|(id, weight)| (*id, *weight))
+                        .collect();
+                    for (id, value) in apportion(value, &branches)? {
+                        let branch = book.branches.get_mut(&id).ok_or(Reject::State)?;
+                        branch.assets = branch.assets.checked_add(value)?;
+                    }
+                }
+                book.collect_inner()?;
+                book.rebase_inner(pool);
+                return Ok(Units::ZERO);
             }
             let post_reward = book.pool_assets(pool, None)?.checked_add(amount)?;
             book.revalue_total(pool, post_reward)?;
             book.collect_inner()?;
             Ok(Units::ZERO)
         })
+    }
+
+    fn lag_beneficiaries(&self, pool: Id) -> Result<BTreeMap<Id, Units>> {
+        if !self.lag_reward_pools.contains(&pool) {
+            return Ok(BTreeMap::new());
+        }
+        Ok(self
+            .branches
+            .iter()
+            .filter(|(_, b)| {
+                b.pool == pool
+                    && matches!(b.kind, BranchKind::Bonded(_))
+                    && b.lag_reward_weight != Units::ZERO
+            })
+            .map(|(id, b)| (*id, b.lag_reward_weight))
+            .collect())
+    }
+
+    pub fn has_lag_reward_beneficiaries(&self, pool: Id) -> Result<bool> {
+        Ok(!self.lag_beneficiaries(pool)?.is_empty())
     }
 
     /// Entry and commission conversion change total backing and economic supply
@@ -1923,6 +2187,7 @@ impl MonetaryBook {
             parent.assets = Units::ZERO;
             parent.shares = Units::ZERO;
             parent.economic_shares = Units::ZERO;
+            parent.lag_reward_weight = Units::ZERO;
             parent.kind = BranchKind::Terminal;
             if reserved {
                 book.reserved_branches = book
@@ -1930,6 +2195,14 @@ impl MonetaryBook {
                     .checked_sub(2)
                     .ok_or(Reject::Bounds)?;
             }
+            let child_weight = Units::new(
+                u64::try_from(
+                    u128::from(original.lag_reward_weight.get()) * u128::from(shares.get())
+                        / u128::from(original.shares.get()),
+                )
+                .map_err(|_| Reject::Bounds)?,
+            )?;
+            let residual_weight = original.lag_reward_weight.checked_sub(child_weight)?;
             book.branches.insert(
                 residual,
                 Branch {
@@ -1944,6 +2217,7 @@ impl MonetaryBook {
                     },
                     shares: remaining_shares,
                     economic_shares: remaining_economic_shares,
+                    lag_reward_weight: residual_weight,
                     assets: remaining_assets,
                 },
             );
@@ -1957,6 +2231,11 @@ impl MonetaryBook {
                     kind,
                     shares,
                     economic_shares,
+                    lag_reward_weight: if pool == original.pool {
+                        child_weight
+                    } else {
+                        Units::ZERO
+                    },
                     assets,
                 },
             );
@@ -1978,6 +2257,12 @@ impl MonetaryBook {
             let branch = book.branches.get_mut(&branch).ok_or(Reject::State)?;
             if !branch.kind.available() || !kind.available() || shares == Units::ZERO {
                 return Err(Reject::State);
+            }
+            if pool != branch.pool
+                || !matches!(branch.kind, BranchKind::Bonded(_))
+                || !matches!(kind, BranchKind::Bonded(_))
+            {
+                branch.lag_reward_weight = Units::ZERO;
             }
             branch.economic_shares = if matches!(kind, BranchKind::Bonded(_)) {
                 if matches!(branch.kind, BranchKind::Bonded(_)) && branch.pool == pool {

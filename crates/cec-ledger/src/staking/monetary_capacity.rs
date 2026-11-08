@@ -4,13 +4,23 @@
 use super::*;
 use monetary::{MonetaryBook, OriginKind};
 
-const ORIGIN_AND_ROOT: usize = 41 + 154;
+const ORIGIN_AND_ROOT: usize = 41 + 162;
 const GROUP_AND_ONE_ROOT: usize = 60 + 32;
 const FUTURE_COMMISSION: usize = ORIGIN_AND_ROOT + GROUP_AND_ONE_ROOT;
-const PARENTED_BRANCH: usize = 154 + 32;
+const PARENTED_BRANCH: usize = 162 + 32;
 
 fn product(left: usize, right: usize) -> Result<usize> {
     left.checked_mul(right).ok_or(Reject::Bounds)
+}
+
+/// Rates come from the immutable authenticated registration population, not
+/// the current selected set: a later eligible pool can still earn commission.
+fn commission_population(rates: impl Iterator<Item = u32>) -> (usize, usize) {
+    let positive = rates.filter(|rate| *rate != 0).count();
+    (
+        positive,
+        positive.min(cec_core::pndr_s28_capacity::DposP3Local::MEMBERS),
+    )
 }
 
 /// Shared exact-fit/one-over arithmetic; callers cannot hide overflow in a
@@ -32,7 +42,14 @@ pub(super) fn s07_evidence_capacity_bytes(pool_count: usize) -> Result<usize> {
     let offenders = pool_count.min(MAX_EVIDENCE_OFFENDERS);
     let verdict = bounded_sum([8, 175, product(offenders, 48)?], usize::MAX)?;
     bounded_sum(
-        [8, product(MAX_CLAIMS, verdict)?, product(pool_count, 186)?],
+        [
+            8,
+            product(MAX_CLAIMS, verdict)?,
+            product(pool_count, 186)?,
+            // At most one expedited removal per identity; every retained
+            // effective set has the existing 32-member native bound.
+            product(pool_count.min(32), 8 + 4 + 72 * 32)?,
+        ],
         MAX_STATE_BYTES,
     )
 }
@@ -118,8 +135,22 @@ impl State {
             .checked_sub(self.blocks.len())
             .and_then(|n| n.checked_add(pending_current))
             .ok_or(Reject::Bounds)?;
-        let selected = cec_core::pndr_s28_capacity::DposP3Local::MEMBERS.min(self.pools.len());
-        let future_commission = product(product(future_rows, selected)?, FUTURE_COMMISSION)?;
+        // No current action changes registration commission rates. A zero-rate
+        // pool begins with zero Reserve/carry and cannot create either, so no
+        // future commission origin or final capture is promised for that pool.
+        // Count all positive-rate registrations, including currently ineligible
+        // candidates, and only then apply the existing concurrent member bound.
+        let (commission_pools, selected_commission) = commission_population(
+            self.genesis
+                .partition()
+                .pools()
+                .iter()
+                .map(|pool| pool.registration.commission),
+        );
+        let future_commission = product(
+            product(future_rows, selected_commission)?,
+            FUTURE_COMMISSION,
+        )?;
 
         // An accepted funded entry may not have its effective origin yet. Its
         // initial node and each possible future event are already mandatory.
@@ -162,10 +193,19 @@ impl State {
             .len()
             .checked_sub(book.held_penalty_outflows.len())
             .ok_or(Reject::Bounds)?;
+        // Each branch's eight-byte lag weight is already included in actual
+        // and the mandatory origin/branch constants. Only pool markers add a
+        // distinct future record; no repeated branch key or secondary map.
+        let lag_markers = self
+            .pools
+            .len()
+            .checked_sub(book.lag_reward_pools.len())
+            .ok_or(Reject::Bounds)?;
         bounded_sum(
             [
                 4,
                 actual,
+                product(lag_markers, 32)?,
                 future_groups,
                 future_commission,
                 entry_bytes,
@@ -175,9 +215,10 @@ impl State {
                 product(missing_held_outflows, 40)?,
                 product(carries, 41)?,
                 product(missing_partitioned, 32)?,
-                // Each pool's unconverted reserve remains an already-owned
-                // final capture right even if all current commissions converted.
-                product(self.pools.len(), FUTURE_COMMISSION)?,
+                // Each commission-capable pool's unconverted Reserve remains
+                // an already-owned final capture right, even when it is empty
+                // now or that candidate is not currently selected.
+                product(commission_pools, FUTURE_COMMISSION)?,
             ],
             MAX_STATE_BYTES,
         )
@@ -214,6 +255,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn s07_immutable_zero_rates_do_not_reserve_impossible_commission_origins() {
+        let rates = [0, 100_000, 1_000_000, 0];
+        let (population, selected) = commission_population(rates.into_iter());
+        assert_eq!((population, selected), (2, 2));
+        let rewards = product(product(MAX_BLOCKS, selected).unwrap(), FUTURE_COMMISSION).unwrap();
+        let captures = product(population, FUTURE_COMMISSION).unwrap();
+        assert_eq!(rewards, 2_416_640);
+        assert_eq!(captures, 590);
+        let impossible_all_four = (MAX_BLOCKS * 4 + 4) * FUTURE_COMMISSION;
+        assert_eq!(impossible_all_four - rewards - captures, 2_417_230);
+        let (zero_population, zero_selected) = commission_population([0, 0, 0, 0].into_iter());
+        assert_eq!((zero_population, zero_selected), (0, 0));
+        let zero_promises = (MAX_BLOCKS * zero_selected + zero_population) * FUTURE_COMMISSION;
+        assert_eq!(zero_promises, 0);
+        assert_eq!(impossible_all_four - zero_promises, 4_834_460);
+        // Eligible candidates can rotate; retain all five final-capture rights
+        // even though at most four can accrue in a single native height.
+        assert_eq!(commission_population([1, 1, 1, 1, 1].into_iter()), (5, 4));
+    }
+
+    #[test]
+    fn s07_lag_weights_share_mandatory_commission_lifetime_envelope() {
+        let pools = cec_core::pndr_s28_capacity::DposP3Local::MEMBERS;
+        let base = codec::capacity_bytes(pools, 8, pools, 5).unwrap();
+        let future_origins = MAX_BLOCKS * pools;
+        let commission_and_lag = future_origins * FUTURE_COMMISSION;
+        let fixed = base + s07_evidence_capacity_bytes(pools).unwrap() + 4 + MAX_CLAIMS * 167;
+        assert!(fixed + commission_and_lag < MAX_STATE_BYTES);
+        // Each root includes the non-asset weight once, within its record.
+        assert_eq!(ORIGIN_AND_ROOT, 41 + 162);
+        assert_eq!(FUTURE_COMMISSION, ORIGIN_AND_ROOT + GROUP_AND_ONE_ROOT);
+    }
+
+    #[test]
     fn s07_monetary_reserved_byte_exact_fit_one_over_and_overflow() {
         let mandatory = FUTURE_COMMISSION * 4 + PARENTED_BRANCH * 2 + GROUP_AND_ONE_ROOT;
         assert_eq!(
@@ -229,6 +304,6 @@ mod tests {
             Err(Reject::Bounds)
         );
         assert_eq!(product(usize::MAX, 2), Err(Reject::Bounds));
-        assert_eq!(FUTURE_COMMISSION, 287);
+        assert_eq!(FUTURE_COMMISSION, 295);
     }
 }

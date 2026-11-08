@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_EVIDENCE_OFFENDERS: usize = 32;
 
 pub fn s07_profile() -> Id {
-    digest(b"CEC/DPoS/S07-P2/component/v1", &[b"verified-attribution;beginning-of-height;historical-origin-debt;backed-locked-treasury;no-native-admission"])
+    digest(b"CEC/DPoS/S07-P3/development/v1", &[b"terminal-supported-evidence;permanent-identity-key-exclusion;composed-H+2;historical-origin-debt;conserved-lag-rewards;closed-financial-admission"])
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -21,7 +21,6 @@ pub enum EvidenceDisposition {
     VerifiedLate = 2,
     VerifiedNonAttributable = 3,
     DuplicateAlreadyRecorded = 4,
-    UnresolvedUnsupported = 5,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +77,29 @@ pub struct SeriousEventReference {
     pub finalized_block: Id,
 }
 impl State {
+    /// E01 is also the permanent security record. Monetary collection, deposits,
+    /// operator actions and a different key cannot erase this stable identity.
+    pub fn is_tombstoned(&self, validator: Id) -> bool {
+        self.excluded_at(validator, self.height)
+    }
+    pub fn consensus_key_tombstoned(&self, consensus: Id) -> bool {
+        self.key_excluded_at(consensus, self.height)
+    }
+    pub(super) fn excluded_at(&self, validator: Id, height: u64) -> bool {
+        self.serious_events
+            .get(&validator)
+            .is_some_and(|event| event.finalized_height <= height)
+    }
+    pub(super) fn key_excluded_at(&self, consensus: Id, height: u64) -> bool {
+        self.serious_events.values().any(|event| {
+            event.historical_consensus == consensus && event.finalized_height <= height
+        })
+    }
+    pub(super) fn exclude_tombstones(&self, powers: &mut Vec<Power>, height: u64) {
+        powers.retain(|power| {
+            !self.excluded_at(power.pool, height) && !self.key_excluded_at(power.consensus, height)
+        });
+    }
     pub fn evidence_verdicts(&self) -> &[FinalizedEvidenceVerdict] {
         &self.evidence_verdicts
     }
@@ -197,13 +219,6 @@ impl State {
                 return Err(Reject::State);
             }
             return Ok(());
-        }
-        if verdict.disposition == UnresolvedUnsupported {
-            return if verdict.category.is_none() && verdict.offenders.is_empty() {
-                Ok(())
-            } else {
-                Err(Reject::Context)
-            };
         }
         let reference = self
             .blocks

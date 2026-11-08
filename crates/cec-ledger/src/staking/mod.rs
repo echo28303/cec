@@ -8,6 +8,7 @@ mod horizon;
 mod monetary;
 mod monetary_capacity;
 mod monetary_state;
+mod participation;
 mod redelegation;
 mod registry;
 mod reserve;
@@ -33,6 +34,7 @@ pub use evidence::{
     s07_profile,
 };
 pub use monetary_state::MonetaryAssessment;
+pub use participation::{ParticipationSlot, ParticipationWindow};
 pub use redelegation::{MoveQuote, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
@@ -702,7 +704,13 @@ impl State {
         let pools = self.genesis.partition().pools();
         if (!self.config.funded_entry()
             && powers.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS)
-            || (self.config.funded_entry() && !(3..=4).contains(&powers.len()))
+            || (self.config.funded_entry()
+                && !(if self.config.local_profile == s07_profile() {
+                    1..=4
+                } else {
+                    3..=4
+                })
+                .contains(&powers.len()))
             || (if self.config.funded_entry() {
                 pools.iter().filter(|p| p.selected).count() != 4
             } else if self.config.reserve_withdrawal() {
@@ -732,8 +740,14 @@ impl State {
         self.reserved_slots as usize + self.reserve_record_slots()
     }
     fn claim_reserved_slots(&self, metadata: &Metadata) -> u32 {
-        if self.config.local_profile == s07_profile() && metadata.class == Class::Mature && metadata.units == Units::ZERO { 0 }
-        else { metadata.reserved_slots() }
+        if self.config.local_profile == s07_profile()
+            && metadata.class == Class::Mature
+            && metadata.units == Units::ZERO
+        {
+            0
+        } else {
+            metadata.reserved_slots()
+        }
     }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
@@ -784,7 +798,7 @@ impl State {
                 self.validate_fixed_members(&scheduled.powers)?;
             }
         }
-        if self.config.funded_entry() {
+        if self.config.funded_entry() && self.config.local_profile != s07_profile() {
             let mut subset = None;
             for powers in self
                 .history
@@ -820,9 +834,15 @@ impl State {
                 .and_then(|v| v.checked_add(transfer_in))
                 .and_then(|v| v.checked_sub(transfer_out))
                 .ok_or(Reject::Bounds)?;
-            let outflow = self.monetary.as_ref().and_then(|book| book.penalty_outflows.get(id)).map_or(0, |value| u128::from(value.get()));
-            if (self.config.local_profile != s07_profile() && p.operator.checked_add(p.delegation)? != p.pool.supply)
-                || assets.checked_add(outflow) != Some(funded) {
+            let outflow = self
+                .monetary
+                .as_ref()
+                .and_then(|book| book.penalty_outflows.get(id))
+                .map_or(0, |value| u128::from(value.get()));
+            if (self.config.local_profile != s07_profile()
+                && p.operator.checked_add(p.delegation)? != p.pool.supply)
+                || assets.checked_add(outflow) != Some(funded)
+            {
                 return Err(Reject::State);
             }
             total = total
@@ -865,14 +885,22 @@ impl State {
             }
         }
         if let Some(book) = &self.monetary {
-            if self.config.local_profile != s07_profile() { return Err(Reject::State); }
+            if self.config.local_profile != s07_profile() {
+                return Err(Reject::State);
+            }
             book.validate()?;
             self.check_monetary_capacity(book)?;
             let mut expected = self.pools.clone();
             self.economic_sync(book, &mut expected)?;
-            if expected != self.pools { return Err(Reject::State); }
-            total = total.checked_add(u128::from(book.treasury.get())).ok_or(Reject::Bounds)?;
-        } else if self.config.local_profile == s07_profile() { return Err(Reject::State); }
+            if expected != self.pools {
+                return Err(Reject::State);
+            }
+            total = total
+                .checked_add(u128::from(book.treasury.get()))
+                .ok_or(Reject::Bounds)?;
+        } else if self.config.local_profile == s07_profile() {
+            return Err(Reject::State);
+        }
         if total > u128::from(cec_nam::dpos::MAX) {
             return Err(Reject::Bounds);
         }

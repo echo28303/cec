@@ -4,7 +4,7 @@ use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
 const MAGIC: &[u8; 8] = b"CECSTK\x0a\x00";
-const S07_MAGIC: &[u8; 8] = b"CECSTK\x0c\x00";
+const S07_MAGIC: &[u8; 8] = b"CECSTK\x0d\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims, D accepted deposits and R all exit/move requests. Each
@@ -845,7 +845,7 @@ impl State {
             }
         }
         s.history.clear();
-        let n = r.count(history_slots(s.config.epoch_blocks()))?;
+        let n = r.count(s.authority_history_slots())?;
         for _ in 0..n {
             let h = r.u64()?;
             let p = r.powers()?;
@@ -1013,6 +1013,15 @@ impl State {
         }
         Ok(())
     }
+    fn authority_history_slots(&self) -> usize {
+        history_slots(self.config.epoch_blocks())
+            + if self.config.local_profile == s07_profile() {
+                // Each selected identity can add only its first E01 correction.
+                self.pools.len().min(MAX_EVIDENCE_OFFENDERS)
+            } else {
+                0
+            }
+    }
     pub(super) fn validate_durable(&self) -> Result<()> {
         self.replay_durable(&BTreeSet::new(), None).map(|_| ())
     }
@@ -1063,7 +1072,7 @@ impl State {
             || self.spent.len() > MAX_CLAIMS
             || self.consumed.len() > MAX_CLAIMS
             || self.schedules.len() > 2
-            || self.history.len() > history_slots(self.config.epoch_blocks())
+            || self.history.len() > self.authority_history_slots()
         {
             return Err(Reject::State);
         }
@@ -1278,13 +1287,15 @@ impl State {
                 || !self.consumed.contains(source)
                 || r.pending.reservation != *source
                 || r.pending
-                    != self.pending_entry_metadata(
+                    != self.canonical_pending_entry(
                         r.pending.pool,
                         r.pending.role,
                         r.pending.units,
                         *source,
                     )?
                 || !self.blocks.contains_key(&r.accepted_height)
+                || self.excluded_at(r.pending.pool, r.accepted_height)
+                || self.key_excluded_at(self.account(r.pending.pool)?.consensus, r.accepted_height)
                 || r.realized_height.is_some_and(|h| {
                     h > self.height || r.result.as_ref().is_none_or(|v| v.effective_height > h)
                 })
@@ -1523,7 +1534,7 @@ impl State {
                     .filter(|event| event.finalized_height == *h)
                     .cloned()
                     .collect::<Vec<_>>();
-                self.economic_assess(book, &events, &monetary_snapshots)?;
+                self.economic_assess(book, &events, &monetary_snapshots, &current)?;
                 self.economic_sync(book, &mut accounts)?;
             }
             if b.authority != self.authority_snapshot(*h)?.identity {
@@ -1566,7 +1577,9 @@ impl State {
                     }
                     for id in [r.pending.pool, m.destination] {
                         let p = accounts.get(&id).ok_or(Reject::State)?;
-                        if !current.iter().any(|p| p.pool == id)
+                        if (!current.iter().any(|p| p.pool == id)
+                            && !(id == r.pending.pool && self.excluded_at(id, *h)))
+                            || (id == m.destination && self.excluded_at(id, *h))
                             || p.pool.backing == Units::ZERO
                             || p.pool.supply == Units::ZERO
                         {
@@ -1729,7 +1742,17 @@ impl State {
                     }
                 } else {
                     if self.config.local_profile == s07_profile() {
-                        rewards::accrue_net(
+                        (if p.pool.backing == Units::ZERO
+                            && p.pool.supply == Units::ZERO
+                            && monetary
+                                .as_ref()
+                                .ok_or(Reject::State)?
+                                .has_lag_reward_beneficiaries(id)?
+                        {
+                            rewards::accrue_lag
+                        } else {
+                            rewards::accrue_net
+                        })(
                             p.pool,
                             p.commission.reserve,
                             Units::from_atoms(atoms)?,
@@ -1878,6 +1901,32 @@ impl State {
                             emitted_height: *h,
                             powers,
                             requests: projection.scheduled,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(Reject::State);
+                }
+            }
+            if !self.is_snapshot(*h)
+                && self
+                    .serious_events
+                    .values()
+                    .any(|event| event.finalized_height == *h)
+            {
+                let mut powers = schedules
+                    .values()
+                    .next_back()
+                    .map_or_else(|| current.clone(), |schedule| schedule.powers.clone());
+                self.exclude_tombstones(&mut powers, *h);
+                registry::validate(&powers)?;
+                if schedules
+                    .insert(
+                        h.checked_add(2).ok_or(Reject::Bounds)?,
+                        Scheduled {
+                            emitted_height: *h,
+                            powers,
+                            requests: Vec::new(),
                         },
                     )
                     .is_some()
@@ -2073,7 +2122,6 @@ impl<'a> Reader<'a> {
             2 => EvidenceDisposition::VerifiedLate,
             3 => EvidenceDisposition::VerifiedNonAttributable,
             4 => EvidenceDisposition::DuplicateAlreadyRecorded,
-            5 => EvidenceDisposition::UnresolvedUnsupported,
             _ => return Err(Reject::Encoding),
         };
         let engine_expired = self.boolean()?;

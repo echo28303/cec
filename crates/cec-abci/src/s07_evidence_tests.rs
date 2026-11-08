@@ -9,10 +9,10 @@ use cec_crypto::NativeCrypto;
 use cec_ledger::{
     Ledger,
     paged_state::PagedLedger,
-    staking::{EvidenceCategory, EvidenceDisposition, EvidenceStatus, SeriousAssessment},
+    staking::{EvidenceCategory, EvidenceStatus, SeriousAssessment},
 };
 use cec_nam::proof::Artifacts;
-use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
+use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +34,15 @@ fn id(v: &Value) -> [u8; 32] {
         .try_into()
         .unwrap()
 }
+// Existing S07/P2 component envelope, selected at every create/reopen. The
+// general writer default remains16GiB; no production capacity is changed.
+fn limits() -> WriterResourceLimits {
+    WriterResourceLimits {
+        max_journal_bytes: 64 * 1024 * 1024 * 1024,
+        ..Default::default()
+    }
+}
+
 fn config(root: &Path) -> WriterConfig {
     WriterConfig {
         database: root.join("db"),
@@ -51,8 +60,12 @@ fn check_money(initial: &Ledger, current: &Ledger) {
     assert_eq!(current.collected_fees(), 0);
     assert_eq!(state.funded_fee_atoms(), 0);
     assert_eq!(
-        now.backing.get() as u128,
-        base.backing.get() as u128 + state.funded_subsidy_atoms() * u128::from(cec_nam::dpos::Q)
+        u128::from(now.backing.get())
+            + u128::from(now.commission_reserve.get())
+            + u128::from(state.locked_treasury().get()),
+        u128::from(base.backing.get())
+            + u128::from(base.commission_reserve.get())
+            + state.funded_subsidy_atoms() * u128::from(cec_nam::dpos::Q)
     );
     assert_eq!(now.held_reserve, base.held_reserve);
     assert_eq!(now.paid_native, base.paid_native);
@@ -68,7 +81,7 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
     let fixture_binary =
         PathBuf::from(std::env::var("CEC_S07_FIXTURE_BIN").expect("test-only fixture"));
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/s07-p1")
+        .join("../../.local/s07-p3")
         .join(format!(
             "signed-{}-{}",
             std::process::id(),
@@ -145,16 +158,58 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
     };
     let genesis = load(&native_root).unwrap();
     let initial = genesis.ledger().clone();
-    let mut writer =
-        Some(DurableWriter::create_nam(config(&root), identity, initial.clone()).unwrap());
+    eprintln!(
+        "S07 writer_capacity staking_max_bytes={} registry_max_bytes={} native_input_max_bytes={} financial_s06={}",
+        initial.staking().unwrap().maximum_encoded_bytes().unwrap(),
+        cec_ledger::MAX_REGISTRY_STATE_BYTES,
+        cec_ledger::NativeBlockInput::MAX_CANONICAL_ENCODED_BYTES,
+        initial.descriptor().dpos_s06_local()
+    );
+    let mut writer = Some(
+        DurableWriter::create_nam_with_limits(config(&root), identity, initial.clone(), limits())
+            .unwrap(),
+    );
+    let budget = writer
+        .as_ref()
+        .unwrap()
+        .financial_handover_status()
+        .unwrap();
+    eprintln!(
+        "S07 writer_capacity reserved_journal_bytes={} max_journal_bytes={}",
+        budget.reserved_journal_bytes, budget.max_journal_bytes
+    );
     let page_root = root.join("pages");
     let mut pages = PagedLedger::import_genesis(&page_root, &initial).unwrap();
     let mut replay: Option<VerifiedReplay> = None;
     let mut frozen_events = None;
-    for height in 1..=3 {
+    let mut genesis_order = powers.clone();
+    genesis_order.sort_by_key(|power| power.consensus);
+    let offender = genesis_order[0];
+    for height in 1..=9 {
         let before = replay.as_ref().map_or(&initial, |r| r.ledger());
         let mut block = BlockRequest::new(height, before.state_hash(), &[]);
-        block.evidence_case = if height == 1 { "none" } else { "both" };
+        let vector = |at| {
+            let current = before.staking().unwrap().authority_at(at).unwrap();
+            genesis_order
+                .iter()
+                .map(|original| {
+                    current
+                        .iter()
+                        .find(|power| power.consensus == original.consensus)
+                        .map_or(0, |power| power.power)
+                })
+                .collect::<Vec<_>>()
+        };
+        let current = vector(height);
+        let next = vector(height + 1);
+        block.current_powers = Some(&current);
+        block.next_powers = Some(&next);
+        block.evidence_case = if height == 6 {
+            "duplicate_vote"
+        } else {
+            "none"
+        };
+        block.duplicate_consensus = Some(offender.consensus);
         let answer = driver.block(block);
         let verified = if let Some(prior) = &replay {
             prior
@@ -186,7 +241,7 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
             .unwrap()
             .finalized_native_input(height)
             .unwrap();
-        if height == 2 {
+        if height == 6 {
             let mut omitted = native.clone();
             omitted.evidence.clear();
             assert!(
@@ -222,14 +277,17 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
             .unwrap()
             .prepare_checkpoint_with_native_context(ctx, &[], ctx.engine_hash.unwrap(), &native)
             .unwrap();
-        if height == 2 {
+        if height == 6 {
             assert!(!staged.committed);
-            assert_eq!(writer.as_ref().unwrap().snapshot().unwrap().height(), 1);
+            assert_eq!(writer.as_ref().unwrap().snapshot().unwrap().height(), 5);
             // Stop after durable Stage, before Activate. Reopen the original
             // identity/journal/database; no private signing history is copied.
             drop(writer.take());
-            writer = Some(DurableWriter::open_nam(config(&root), initial.clone()).unwrap());
-            assert_eq!(writer.as_ref().unwrap().snapshot().unwrap().height(), 1);
+            writer = Some(
+                DurableWriter::open_nam_with_limits(config(&root), initial.clone(), limits())
+                    .unwrap(),
+            );
+            assert_eq!(writer.as_ref().unwrap().snapshot().unwrap().height(), 5);
             let retried = writer
                 .as_ref()
                 .unwrap()
@@ -247,38 +305,41 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
             ledger.state_hash()
         );
         check_money(&initial, ledger);
-        if height >= 2 {
-            let s = ledger.staking().unwrap();
-            assert_eq!(s.evidence_status(), EvidenceStatus::Unresolved);
-            assert_eq!(s.serious_events().len(), 4);
-            assert!(
-                s.serious_events()
-                    .values()
-                    .all(|e| s.serious_assessment(e.validator)
-                        == Some(SeriousAssessment::AssessmentPending)
-                        && e.finalized_height == 2)
+        if height >= 6 {
+            let state = ledger.staking().unwrap();
+            assert_eq!(state.evidence_status(), EvidenceStatus::Complete);
+            assert_eq!(state.serious_events().len(), 1);
+            let event = state.serious_event(offender.pool).unwrap();
+            assert_eq!(event.category, EvidenceCategory::DuplicateVote);
+            assert_eq!(event.finalized_height, 6);
+            assert_eq!(
+                state.serious_assessment(offender.pool),
+                Some(SeriousAssessment::FullyCollected)
             );
-            assert!(
-                s.serious_events()
-                    .values()
-                    .any(|e| e.category == EvidenceCategory::DuplicateVote)
+            assert!(state.is_tombstoned(offender.pool));
+            assert!(state.consensus_key_tombstoned(offender.consensus));
+            assert_eq!(
+                state
+                    .authority_at(height)
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.pool == offender.pool),
+                height <= 7
             );
-            assert!(
-                s.serious_events()
-                    .values()
-                    .any(|e| e.category == EvidenceCategory::AttributableLightClientAttack)
+            assert_eq!(
+                state
+                    .funding_record(height)
+                    .unwrap()
+                    .allocations
+                    .contains_key(&offender.pool),
+                height <= 7
             );
+            let assessment = state.monetary_assessment(offender.pool).unwrap();
+            assert_eq!(assessment.collected, state.locked_treasury());
             if let Some(old) = &frozen_events {
-                assert_eq!(s.serious_events(), old);
-                assert!(
-                    s.evidence_verdicts()
-                        .iter()
-                        .filter(|v| v.finalized_height == 3)
-                        .all(|v| v.verdict.disposition
-                            == EvidenceDisposition::DuplicateAlreadyRecorded)
-                );
+                assert_eq!(state.serious_events(), old);
             } else {
-                frozen_events = Some(s.serious_events().clone());
+                frozen_events = Some(state.serious_events().clone());
             }
         }
         eprintln!(
@@ -293,7 +354,8 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
         PagedLedger::open_from_genesis(&page_root, &initial, &pages.descriptor()).unwrap();
     assert_eq!(reopened.state_hash(), final_ledger.state_hash());
     drop(writer.take());
-    let original = DurableWriter::open_nam(config(&root), initial.clone()).unwrap();
+    let original =
+        DurableWriter::open_nam_with_limits(config(&root), initial.clone(), limits()).unwrap();
     assert_eq!(
         original.snapshot().unwrap().state_hash(),
         final_ledger.state_hash()
@@ -306,7 +368,7 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
         imported.join("engine-genesis.json"),
     )
     .unwrap();
-    for h in 1..=3 {
+    for h in 1..=9 {
         for kind in ["block", "commit"] {
             let name = format!("{kind}-{h}.json");
             fs::copy(
@@ -316,6 +378,14 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
             .unwrap();
         }
     }
+    for h in 1..=10 {
+        let name = format!("validators-{h}.json");
+        fs::copy(
+            native_root.join("blocks").join(&name),
+            imported.join("blocks").join(name),
+        )
+        .unwrap();
+    }
     let independent = load(&imported).unwrap();
     let replay_import = || {
         VerifiedReplay::replay_until(
@@ -323,7 +393,7 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
             &helper,
             &imported.join("engine-genesis.json"),
             &imported.join("blocks"),
-            3,
+            9,
             Instant::now() + Duration::from_secs(120),
         )
     };
@@ -337,17 +407,22 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
             &helper,
             &native_root.join("engine-genesis.json"),
             &imported.join("blocks"),
-            3,
+            9,
             Instant::now() + Duration::from_secs(120)
         )
         .is_err()
     );
+    let duty = imported.join("blocks/validators-8.json");
+    let saved_duty = fs::read(&duty).unwrap();
+    fs::remove_file(&duty).unwrap();
+    assert!(replay_import().is_err());
+    fs::write(&duty, saved_duty).unwrap();
     let dependency = imported.join("blocks/commit-1.json");
     let saved = fs::read(&dependency).unwrap();
     fs::remove_file(&dependency).unwrap();
     assert!(replay_import().is_err());
     fs::write(&dependency, &saved).unwrap();
-    let evidence = imported.join("blocks/block-2.json");
+    let evidence = imported.join("blocks/block-6.json");
     let saved_evidence = fs::read(&evidence).unwrap();
     let mut changed: Value = serde_json::from_slice(&saved_evidence).unwrap();
     changed["block"]["evidence"]["evidence"] = json!([]);
@@ -365,7 +440,7 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
     let native = final_ledger
         .staking()
         .unwrap()
-        .finalized_native_input(3)
+        .finalized_native_input(9)
         .unwrap();
     let mut wrong = native.clone();
     wrong.evidence_hash = [87; 32];
@@ -384,7 +459,7 @@ fn s07_signed_evidence_stage_reopen_and_independent_history() {
         final_ledger.state_hash()
     );
     eprintln!(
-        "S07 signed component PASS elapsed_ms={} heights=3 events=4 owned_fixture_stopped=true",
+        "S07 signed component PASS elapsed_ms={} heights=9 events=1 H=6 H_plus_1=7 removal=8 H_plus_3=9 owned_fixture_stopped=true",
         started.elapsed().as_millis()
     );
 }

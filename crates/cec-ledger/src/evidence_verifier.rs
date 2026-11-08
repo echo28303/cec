@@ -25,8 +25,12 @@ const VERIFY_BUDGET: Duration = Duration::from_secs(120);
 pub struct EvidenceVerifier {
     executable: Arc<NativeExecutable>,
     genesis: PathBuf,
-    history: PathBuf,
+    source: EvidenceSource,
     genesis_sha: Id,
+}
+enum EvidenceSource {
+    History(PathBuf),
+    Rpc(String),
 }
 impl EvidenceVerifier {
     pub fn open(binary: &Path, genesis: &Path, history: &Path, genesis_sha: Id) -> Result<Self> {
@@ -58,9 +62,46 @@ impl EvidenceVerifier {
             genesis: genesis
                 .canonicalize()
                 .map_err(|_| LedgerError::PublicStateIo)?,
-            history: history
+            source: EvidenceSource::History(
+                history
+                    .canonicalize()
+                    .map_err(|_| LedgerError::PublicStateIo)?,
+            ),
+            genesis_sha,
+        })
+    }
+    /// The finalized ABCI hash is the live trust anchor. RPC supplies bytes,
+    /// never a caller-selected verdict or a replacement signing history.
+    pub fn open_live(binary: &Path, genesis: &Path, rpc: &str, genesis_sha: Id) -> Result<Self> {
+        let executable = NativeExecutable::pin_s07_controlled(
+            binary,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + VERIFY_BUDGET,
+        )?;
+        Self::from_pinned_rpc(Arc::new(executable), genesis, rpc, genesis_sha)
+    }
+    pub fn from_pinned_rpc(
+        executable: Arc<NativeExecutable>,
+        genesis: &Path,
+        rpc: &str,
+        genesis_sha: Id,
+    ) -> Result<Self> {
+        if !executable.s07_evidence()
+            || genesis_sha == [0; 32]
+            || !genesis.is_file()
+            || rpc.is_empty()
+            || rpc.len() > 2048
+            || rpc.contains('\0')
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        // The pinned helper requires an exact HTTP loopback address before I/O.
+        Ok(Self {
+            executable,
+            genesis: genesis
                 .canonicalize()
                 .map_err(|_| LedgerError::PublicStateIo)?,
+            source: EvidenceSource::Rpc(rpc.to_owned()),
             genesis_sha,
         })
     }
@@ -68,7 +109,8 @@ impl EvidenceVerifier {
         self.genesis_sha
     }
     pub(crate) fn history_matches(&self, path: &Path) -> bool {
-        path.canonicalize().is_ok_and(|path| path == self.history)
+        matches!(&self.source, EvidenceSource::History(history)
+            if path.canonicalize().is_ok_and(|path| path == *history))
     }
 
     pub(crate) fn verify(
@@ -85,21 +127,58 @@ impl EvidenceVerifier {
         native.encode()?;
         let genesis_sha = hex::encode(native_genesis);
         let height = block.height.to_string();
-        let arguments = [
-            OsStr::new("--verify-evidence"),
+        let time = block.time.ok_or(LedgerError::PublicStateCorrupt)?;
+        let hash = hex::encode(block.engine_hash.ok_or(LedgerError::PublicStateCorrupt)?);
+        let seconds_arg = time.seconds.to_string();
+        let nanos_arg = time.nanos.to_string();
+        let mut arguments = vec![
             OsStr::new("--genesis"),
             self.genesis.as_os_str(),
             OsStr::new("--genesis-sha256"),
             OsStr::new(&genesis_sha),
-            OsStr::new("--blocks"),
-            self.history.as_os_str(),
             OsStr::new("--height"),
             OsStr::new(&height),
         ];
+        let input = match &self.source {
+            EvidenceSource::History(history) => {
+                arguments.extend([
+                    OsStr::new("--verify-evidence"),
+                    OsStr::new("--blocks"),
+                    history.as_os_str(),
+                ]);
+                None
+            }
+            EvidenceSource::Rpc(rpc) => {
+                arguments.extend([
+                    OsStr::new("--verify-finalized-evidence"),
+                    OsStr::new("--rpc-url"),
+                    OsStr::new(rpc),
+                    OsStr::new("--expected-block-hash"),
+                    OsStr::new(&hash),
+                    OsStr::new("--time-seconds"),
+                    OsStr::new(&seconds_arg),
+                    OsStr::new("--time-nanos"),
+                    OsStr::new(&nanos_arg),
+                ]);
+                let wire = |powers: &[NativePower]| {
+                    powers.iter().map(|p| {
+                            serde_json::json!({"consensus_key_hex": hex::encode(p.consensus), "power": p.power})
+                        }).collect::<Vec<_>>()
+                };
+                Some(
+                    serde_json::to_vec(&serde_json::json!({
+                        "current_validators":wire(&native.current),
+                        "next_validators":wire(&native.next),
+                        "app_hash_hex":hex::encode(parent),
+                    }))
+                    .map_err(|_| LedgerError::PublicStateCorrupt)?,
+                )
+            }
+        };
         let mut process = NativeProcess::spawn_pinned(
             &self.executable,
             &arguments,
-            None,
+            input.as_deref(),
             Arc::new(AtomicBool::new(false)),
             Instant::now() + VERIFY_BUDGET,
         )?;
@@ -332,26 +411,19 @@ impl ObservationData {
             "verified_late" => EvidenceDisposition::VerifiedLate,
             "verified_non_attributable" => EvidenceDisposition::VerifiedNonAttributable,
             "duplicate" => EvidenceDisposition::DuplicateAlreadyRecorded,
-            "unresolved" if v.unresolved_reason == "unsupported_evidence_type" => {
-                EvidenceDisposition::UnresolvedUnsupported
-            }
             // A complete retained closure must never silently lose a dependency.
             _ => return Err(LedgerError::PublicStateCorrupt),
         };
-        let unresolved = disposition == EvidenceDisposition::UnresolvedUnsupported;
-        if !unresolved
-            && (!v.unresolved_reason.is_empty()
-                || category.is_none()
-                || v.reference_seconds != observed.offense_seconds
-                || v.reference_nanos != observed.offense_nanos
-                || bytes(&v.reference_header_hex, 4096)?.is_empty()
-                || bytes(&v.trusted_header_hex, 4096)?.is_empty())
+        if !v.unresolved_reason.is_empty()
+            || category.is_none()
+            || v.reference_seconds != observed.offense_seconds
+            || v.reference_nanos != observed.offense_nanos
+            || bytes(&v.reference_header_hex, 4096)?.is_empty()
+            || bytes(&v.trusted_header_hex, 4096)?.is_empty()
         {
             return Err(LedgerError::PublicStateCorrupt);
         }
-        if !unresolved {
-            id(&v.reference_header_hash_hex)?;
-        }
+        id(&v.reference_header_hash_hex)?;
         let offenders = v
             .offenders
             .into_iter()
@@ -379,19 +451,8 @@ impl ObservationData {
             reference_nanos: observed.offense_nanos,
             conflicting_height: (v.conflicting_height != 0).then_some(v.conflicting_height),
             trusted_height: v.trusted_height,
-            trusted_header: if unresolved {
-                [0; 32]
-            } else {
-                id(&v.trusted_header_hash_hex)?
-            },
-            history_digest: if unresolved {
-                cec_nam::digest(
-                    b"CEC/DPoS/unsupported-evidence-context/v1",
-                    &[&evidence, &block, &evidence_hash],
-                )
-            } else {
-                id(&v.history_digest_hex)?
-            },
+            trusted_header: id(&v.trusted_header_hash_hex)?,
+            history_digest: id(&v.history_digest_hex)?,
             offenders,
         })
     }
@@ -420,10 +481,10 @@ fn id(value: &str) -> Result<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Mapping DATA is not verification. This checks the consensus record uses
-    /// canonical context, independent of incidental public export-file hashes.
+    /// Mapping DATA is not verification. Even a pinned helper's decoded output
+    /// cannot admit an unsupported or locally undecidable economic hold.
     #[test]
-    fn unsupported_record_uses_canonical_context_and_refuses_substitution() {
+    fn unsupported_or_missing_history_record_is_refused() {
         let raw = [17u8; 20];
         let block = [19; 32];
         let root = [20; 32];
@@ -457,17 +518,7 @@ mod tests {
                 .unwrap()
                 .checked(&observed, block, evidence_hash)
         };
-        let expected = check(data.clone()).unwrap();
-        let mut incidental = data.clone();
-        incidental["verification"]["history_digest_hex"] = serde_json::json!("aa".repeat(32));
-        assert_eq!(check(incidental).unwrap(), expected);
-        assert_eq!(
-            expected.history_digest,
-            cec_nam::digest(
-                b"CEC/DPoS/unsupported-evidence-context/v1",
-                &[&raw, &block, &evidence_hash]
-            )
-        );
+        assert!(check(data.clone()).is_err());
         let mut missing = data.clone();
         missing["verification"]["unresolved_reason"] =
             serde_json::json!("missing_authenticated_history");

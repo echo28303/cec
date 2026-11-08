@@ -448,20 +448,25 @@ impl NativeProcess {
         if prefix.is_some_and(|bytes| bytes.len() > MAX_NATIVE_PREFIX_BYTES) {
             return Err(NativeError::Limit);
         }
-        if matches!(executable.execution, ObserverExecution::S07Evidence)
-            && (arguments
+        let live_evidence = arguments
+            .iter()
+            .any(|a| *a == std::ffi::OsStr::new("--verify-finalized-evidence"));
+        if live_evidence && !executable.s07_evidence() {
+            return Err(NativeError::Protocol);
+        }
+        if executable.s07_evidence()
+            && !arguments.iter().any(|a| {
+                [
+                    "--verify-evidence",
+                    "--verify-finalized-evidence",
+                    "--inspect-finalized-block",
+                    "--inspect-genesis",
+                    "--inspect-prefix",
+                    "--stream-v2",
+                ]
                 .iter()
-                .any(|a| *a == std::ffi::OsStr::new("--inspect-finalized-block"))
-                || !arguments.iter().any(|a| {
-                    [
-                        "--verify-evidence",
-                        "--inspect-genesis",
-                        "--inspect-prefix",
-                        "--stream-v2",
-                    ]
-                    .iter()
-                    .any(|allowed| *a == std::ffi::OsStr::new(allowed))
-                }))
+                .any(|allowed| *a == std::ffi::OsStr::new(allowed))
+            })
         {
             return Err(NativeError::Protocol);
         }
@@ -473,7 +478,7 @@ impl NativeProcess {
             return Err(NativeError::Protocol);
         }
         let mut selected_arguments = arguments.to_vec();
-        if executable.s06_subset() {
+        if executable.s06_subset() || executable.s07_evidence() {
             selected_arguments.push(std::ffi::OsStr::new("--s06-known-subset"));
         }
         Self::spawn_inspected(

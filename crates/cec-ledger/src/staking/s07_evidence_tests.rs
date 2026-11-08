@@ -93,6 +93,130 @@ fn apply(
     state.finish_finalized(0, 0)?;
     Ok(())
 }
+
+#[test]
+fn s07_tombstone_preserves_emitted_h_plus_one_and_removes_at_h_plus_two() {
+    let mut state = initial(3);
+    for height in 1..=5 {
+        state
+            .begin_finalized(height, height, 0, [height as u8; 32], [99; 32], &[])
+            .unwrap();
+        state.finish_finalized(4, 0).unwrap();
+    }
+    let old = state.current.clone();
+    let promise = state.schedules[&7].clone();
+    let offender = old[0];
+    let mut evidence = observation(71, 6, 6, 0);
+    evidence.offense_nanos = 0;
+    let checked = verdict(&state, &evidence, 0);
+    apply(&mut state, 6, 0, &[evidence], vec![checked]).unwrap();
+    assert!(state.validate_durable().is_ok(), "durable at H");
+    assert!(state.is_tombstoned(offender.pool));
+    assert!(state.consensus_key_tombstoned(offender.consensus));
+    assert!(state.schedules[&7] == promise);
+    assert_eq!(state.current, old);
+    assert_eq!(state.schedules[&8].powers.len(), 3);
+    assert!(
+        !state.schedules[&8]
+            .powers
+            .iter()
+            .any(|p| p.pool == offender.pool)
+    );
+    assert!(
+        state
+            .pending_entry_metadata(
+                offender.pool,
+                Role::SelfBond,
+                Units::from_atoms(1).unwrap(),
+                [72; 32]
+            )
+            .is_err()
+    );
+    let event = state.serious_event(offender.pool).unwrap().clone();
+    let treasury = state.locked_treasury();
+    for height in 7..=10 {
+        state
+            .begin_finalized(height, height, 0, [height as u8; 32], [99; 32], &[])
+            .unwrap();
+        let effects = state.finish_finalized(4, 0).unwrap();
+        assert!(state.validate_durable().is_ok(), "durable at {height}");
+        assert_eq!(
+            effects.effective.iter().any(|p| p.pool == offender.pool),
+            height == 7
+        );
+        assert_eq!(
+            state.blocks[&height]
+                .allocations
+                .contains_key(&offender.pool),
+            height == 7
+        );
+        if let Some(powers) = effects.validator_update {
+            assert!(
+                !powers
+                    .iter()
+                    .any(|p| p.pool == offender.pool || p.consensus == offender.consensus)
+            );
+        }
+    }
+    assert_eq!(state.serious_event(offender.pool), Some(&event));
+    assert_eq!(state.locked_treasury(), treasury);
+    let reopened = State::decode(
+        &state.genesis,
+        &shared_fixture(3).trust,
+        state.config,
+        &state.encode().unwrap(),
+    )
+    .unwrap();
+    assert!(reopened == state);
+    // New-key identity aliases and old-key aliases cannot bypass either filter.
+    let mut aliases = vec![
+        Power {
+            consensus: [73; 32],
+            ..offender
+        },
+        Power {
+            pool: [74; 32],
+            ..offender
+        },
+    ];
+    state.exclude_tombstones(&mut aliases, state.height);
+    assert!(aliases.is_empty());
+}
+
+#[test]
+fn s07_epoch_security_composition_emits_one_vector_without_retroactive_removal() {
+    let mut state = initial(3);
+    for height in 1..=4 {
+        state
+            .begin_finalized(height, height, 0, [height as u8; 32], [99; 32], &[])
+            .unwrap();
+        state.finish_finalized(0, 0).unwrap();
+    }
+    let offender = state.current[0];
+    let mut evidence = observation(75, 5, 5, 0);
+    evidence.offense_nanos = 0;
+    let checked = verdict(&state, &evidence, 0);
+    apply(&mut state, 5, 0, &[evidence], vec![checked]).unwrap();
+    assert_eq!(state.schedules.len(), 1);
+    assert_eq!(state.schedules[&7].emitted_height, 5);
+    assert_eq!(state.schedules[&7].powers.len(), 3);
+    assert!(state.current.iter().any(|p| p.pool == offender.pool));
+    assert!(
+        state
+            .authority_at(1)
+            .unwrap()
+            .iter()
+            .any(|p| p.pool == offender.pool)
+    );
+    let reopened = State::decode(
+        &state.genesis,
+        &shared_fixture(3).trust,
+        state.config,
+        &state.encode().unwrap(),
+    )
+    .unwrap();
+    assert!(reopened == state);
+}
 #[test]
 fn s07_reducer_selection_permutations_duplicates_and_durable_codec() {
     let mut base = initial(3);
@@ -234,7 +358,7 @@ fn s07_reducer_withholding_and_later_categories_never_reselect() {
     assert_eq!(selected.values().next().unwrap().reference_height, 2);
 }
 #[test]
-fn s07_reducer_refuses_unchecked_wrong_history_bounds_and_retains_unsupported() {
+fn s07_reducer_refuses_unchecked_wrong_history_bounds_and_refuses_unsupported() {
     let mut state = initial(1);
     first_block(&mut state);
     let before = state.clone();
@@ -261,11 +385,12 @@ fn s07_reducer_refuses_unchecked_wrong_history_bounds_and_retains_unsupported() 
     assert!(state == before);
     let mut v = verdict(&state, &e, 0);
     v.category = None;
-    v.disposition = EvidenceDisposition::UnresolvedUnsupported;
+    v.disposition = EvidenceDisposition::VerifiedNonAttributable;
     v.offenders.clear();
-    apply(&mut state, 2, 0, &[e], vec![v]).unwrap();
+    assert!(apply(&mut state, 2, 0, &[e], vec![v]).is_err());
+    assert!(state == before);
     assert!(state.serious_events.is_empty());
-    assert_eq!(state.evidence_status(), EvidenceStatus::Unresolved);
+    assert_eq!(state.evidence_status(), EvidenceStatus::Complete);
 }
 #[test]
 fn s07_reducer_synthetic_historical_key_alias_keeps_stable_pool() {

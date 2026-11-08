@@ -129,6 +129,41 @@ pub(super) fn accrue_net(
 ) -> Result<Accrual> {
     accrue_inner(pool, reserve, gross, rate, carry, true)
 }
+/// Only the S07 reducer's authenticated removal-lag path may use this quote.
+/// A zero book has no finite conversion price: preserve the operator-owned
+/// commission in Reserve, and credit only the actual residual reward to rights.
+pub(super) fn accrue_lag(
+    pool: Pool,
+    reserve: Units,
+    gross: Units,
+    rate: u32,
+    carry: u32,
+) -> Result<Accrual> {
+    if pool.backing != Units::ZERO
+        || pool.supply != Units::ZERO
+        || rate > COMMISSION_SCALE
+        || carry >= COMMISSION_SCALE
+    {
+        return Err(Reject::State);
+    }
+    reserve.checked_add(gross)?;
+    let numerator = u128::from(gross.get()) * u128::from(rate) + u128::from(carry);
+    let commission = Units::new(
+        u64::try_from(numerator / u128::from(COMMISSION_SCALE)).map_err(|_| Reject::Bounds)?,
+    )?;
+    Ok(Accrual {
+        pool: Pool::new(
+            gross.checked_sub(commission)?,
+            gross.checked_sub(commission)?,
+        )?,
+        commission,
+        minted: Units::ZERO,
+        cost: Units::ZERO,
+        reserve: reserve.checked_add(commission)?,
+        rate_carry: (numerator % u128::from(COMMISSION_SCALE)) as u32,
+    })
+}
+
 fn accrue_inner(
     pool: Pool,
     reserve: Units,
@@ -583,5 +618,54 @@ impl State {
             return Err(Reject::State);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lag_tests {
+    use super::*;
+
+    #[test]
+    fn zero_net_lag_commission_retains_operator_reserve_and_exact_carry() {
+        let u = |n| Units::new(n).unwrap();
+        let zero = Pool::new(u(0), u(0)).unwrap();
+        assert_eq!(
+            accrue_net(zero, u(3), u(10), COMMISSION_SCALE / 4, 0),
+            Err(Reject::State)
+        );
+        let first = accrue_lag(zero, u(3), u(10), COMMISSION_SCALE / 4, 0).unwrap();
+        assert_eq!(first.commission, u(2));
+        assert_eq!(first.reserve, u(5));
+        assert_eq!(first.rate_carry, COMMISSION_SCALE / 2);
+        assert_eq!(first.minted, u(0));
+        assert_eq!(first.cost, u(0));
+        assert_eq!(first.pool.backing, u(8));
+        assert_eq!(first.pool.supply, u(8));
+        let second = accrue_lag(
+            zero,
+            first.reserve,
+            u(2),
+            COMMISSION_SCALE / 4,
+            first.rate_carry,
+        )
+        .unwrap();
+        assert_eq!(second.commission, u(1));
+        assert_eq!(second.reserve, u(6));
+        assert_eq!(second.rate_carry, 0);
+        assert_eq!(second.pool.backing, u(1));
+        assert_eq!(
+            first
+                .pool
+                .backing
+                .checked_add(second.pool.backing)
+                .unwrap()
+                .checked_add(second.reserve.checked_sub(u(3)).unwrap()),
+            Ok(u(12))
+        );
+        assert_eq!(accrue_lag(first.pool, u(0), u(1), 0, 0), Err(Reject::State));
+        assert_eq!(
+            accrue_lag(zero, u(0), u(1), COMMISSION_SCALE + 1, 0),
+            Err(Reject::State)
+        );
     }
 }

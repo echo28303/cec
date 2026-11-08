@@ -61,8 +61,9 @@ This profile does not qualify general slashing or recovery from a halted chain.
 ## S07: authenticated evidence at DEVELOPMENT scope
 
 The separate `cec-network-dpos-s07-core-v1` profile uses five-block epochs and
-the ordinary five/six/seven-day trust/evidence/unbonding windows. It has no native
-or public admission. The original I5/S06/swaps profiles and frozen observer pins
+the ordinary five/six/seven-day trust/evidence/unbonding windows. Production
+and financial admission remain closed. A test-only S07-P3 application permits
+the explicitly selected fresh evidence-only four-validator native lane. The original I5/S06/swaps profiles and frozen observer pins
 retain their existing contracts. The retained S07-P1 result established immutable
 references without monetary effects. S07-M01 separately approves the P2 closed
 monetary construction described below; it grants no native activation.
@@ -87,10 +88,13 @@ Historical attribution uses the successor block's authenticated `LastCommit`;
 an alternative valid RPC commit certificate cannot change the selected event.
 It invokes the pinned `VerifyDuplicateVote` and `VerifyLightClientAttack`, checks
 basic validity, reference time, native expiry and prior inclusion, and derives
-offenders from cryptographic attribution. The live S07 application remains closed;
-signed fixture histories and the live-adapter component check are not native
-consensus acceptance. Empty attribution remains distinct from unsupported or
-missing history. Missing dependencies in the complete offline closure refuse.
+offenders from cryptographic attribution. The dedicated live finalization verifier
+binds the exact current block and authenticated historical RPC closure before
+application Commit; it cannot require the current block's not-yet-created commit
+export. Retained replay independently verifies the complete signed history.
+Signed component fixtures remain separate from actual native consensus evidence.
+Empty attribution remains distinct from unsupported or missing history: unsupported
+objects and incomplete dependencies refuse without producing an accepted verdict.
 
 For each stable pool/validator identity, eligible attributable evidence first
 included at the earliest finalized height competes by ascending
@@ -107,11 +111,13 @@ audit history without replacing the first reference. No runtime rotation is adde
 
 CEC eligibility is inclusive at `finalized_time <= reference_time + 6 days`,
 including nanoseconds. Native expiry independently requires both block age and
-duration to exceed the pinned thresholds at the prior committed context. Late,
-non-attributable, duplicate and unresolved dispositions remain visible. All
-unsupported observations keep affected payout/evidence guards closed; verification
-alone is not clearance. Withholding evidence before its first finalized inclusion can
-influence the selected reference. Sorting offers no censorship guarantee.
+duration to exceed the pinned thresholds at the prior committed context. Timely,
+late, non-attributable and duplicate dispositions are terminal in the same accepted
+transition. No speculative unresolved hold/administrator-clearance queue exists.
+Locally unavailable history keeps that verifier guarded; it is neither innocence
+nor a global financial hold. Claim clearance still requires complete history and
+M01 obligations. Withholding evidence can influence the selected reference;
+sorting offers no censorship guarantee.
 
 S07 stores bounded verdicts and references in the existing staking state/pages
 and atomic Stage/Activate writer. Original raw proofs remain in the retained
@@ -184,17 +190,68 @@ then its original maturity and carried source obligations. Reduced Settle/Redeem
 does not rewrite an old claim commitment, restart unbonding or release UNKNOWN
 reservations. A zero-value terminal right retains its history. Archive imports
 remain guarded and authenticate their own complete public and private closure.
-An entirely unbacked pool with still-emitted signing power cannot receive an
-unallocated subsidy. That case refuses; P2 does not supply the P3 security
-transition needed to resolve it. The representative monetary fixture retains
-four solvent validator identities.
+P2's original zero-backing refusal and four-solvent-validator evidence retain
+their historical scope. The following S07-S01 choices are separately approved
+for P3 DEVELOPMENT; they are not attributed to P2 or mainnet policy.
 
-General unresolved-evidence finite holds, censorship and clock/halt handling,
-tombstone/key exclusion and expedited H+2 composition remain explicit P3 gates.
-P2 approves no discretionary hold, invented expiry, production indefinite-hold
-policy, treasury payout or public/native admission. General rotation/failover
-remains S08. The P2 report distinguishes construction tests from the completed
-maintained monetary composition; S07 as a whole is not complete at P2.
+### S07-P3 security composition (S07-S01)
+
+The first eligible serious E01 reference also permanently excludes its stable
+identity and offending consensus key from subsequent eligible sets. Collection
+shortfall cannot immunize it; a deposit or new key cannot revive it. The existing
+historical reference owns this fact, avoiding a duplicate tombstone registry.
+There is no admitted dynamic key/registration mutation in this profile.
+
+At finalized H, scheduled beginning-of-height effects run first; E01/M01 then run
+before owner operations and rewards. H/H+1 still use their authentic old authority.
+An expedited H+2 vector filters the latest already-emitted vector, preserving the
+H-1 promise for H+1. At an epoch boundary the routine projection and exclusion
+produce one combined update. Accepted owner rights and historical signatures
+remain valid. New entry into an excluded pool is refused; old accepted entries
+are reconstructed against acceptance-height eligibility and retain their actual
+activation or protected refund. Positive-backed owner redelegation from an
+excluded source is independent of operator consent; destination eligibility and
+all original proof, lineage, maturity, liability and spent checks remain.
+
+If a new penalty exhausts an effective pool, the accountant retains authenticated
+still-bonded origin weights before collection. During the unavoidable authority
+lag it allocates actual reward by the existing commission/carry rules, retains
+unmintable commission as operator Reserve, apportions net reward by immutable
+origin-ID largest remainder, and collects only actual funded debt into Treasury.
+Exited, unrelated and pending entrant origins cannot receive this fallback.
+Usable weights derive only from surviving actual assets. Removal stops new
+allocations to that pool; a missing beneficial population is a refusal, never
+an invented recipient. The finite reference shares existing bounded origin and
+branch storage; mandatory future records are prepaid without reserving unrelated
+optional branches twice.
+
+Consensus timestamps are used unchanged. No finalized block creates no clock,
+subsidy, maturity or missed-block transition. A resumed timestamp may make new
+evidence late and satisfy stored maturity; this is not a censorship-safe grace
+period or expired light-client anchor renewal. Read-only participation observes
+commit, signed nil and absent slots separately over 1000 eligible blocks with a
+950-signature provisional threshold, resets on inactivity/reactivation and never
+jails from omission. Accountable downtime attribution remains a required S07 gate.
+
+Current S07 state is CECSTK v13/CECMON05 with a fresh P3 profile; old formats are
+rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
+Monetary decode limits bind the immutable genesis population, not the smaller
+current set after removal. Block/reward progression does not require an offender
+financial handover. Existing D2 all-old financial availability limits remain;
+a missing old report can close new financial signing without undoing exclusion.
+
+The native empty-set construction remains explicitly BLOCKED: pinned Comet rejects
+removing all validators before application Commit. Empty ABCI updates mean no
+change, not an empty replacement. There is no last-validator immunity, fabricated
+power or new halt/recovery authority. The general emitted-move/zero-value completion boundary remains unqualified:
+if a previously emitted positive move reaches conversion with zero source value
+or an insolvent destination, its NO_MOVE result conflicts with the preserved
+durable projection invariant. A proposed one-quantum construction is refused
+before emission by the full remaining-reward bound; it is not evidence that the
+conflicting state is reachable. No invariant or accepted right is weakened.
+No treasury payout or public activation is enabled. Whole S07 remains incomplete;
+general administration, rotation, failover and financial handover recovery remain
+S08. See the S07-P3 report for actual executed scope and unresolved gates.
 
 A restart reopens the same guarded node, monetary state, original identities,
 scheduled/history state and private signing history. Restoring the offline

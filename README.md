@@ -54,9 +54,10 @@ The DPoS, viewing-key, native-swap and W03 wallet development branches are integ
 DPoS also reuses resident wallet work, paired snapshots and bounded provider reads
 under fresh authority checks. The [S06 development closeout](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S06-P13/SUMMARY.md)
 records its completed isolated financial, recovery and stopped-replay scope.
-The DPoS review branch continues with [S07 verified evidence and historical
-monetary assessment](docs/dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
-S07's remaining P3 security/hold/clock gates and public activation stay separate.
+The DPoS review branch implements [S07 terminal evidence, historical collection
+and composed H+2 exclusion](docs/dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
+Empty-set handling and accountable downtime remain unresolved; whole-S07
+qualification and public activation stay closed.
 
 The selected NAM development plan is complete through its documentation handoff.
 Start with the [NAM contract and source map](docs/nam-contract.md),

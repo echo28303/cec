@@ -238,6 +238,7 @@ impl State {
                 kind: BranchKind::Pending,
                 shares: record.pending.units,
                 economic_shares: Units::ZERO,
+                lag_reward_weight: Units::ZERO,
                 assets: record.pending.units,
             },
         )?;
@@ -294,6 +295,7 @@ impl State {
                     kind: BranchKind::Bonded(result.pending.role),
                     shares: quote.units,
                     economic_shares: quote.units,
+                    lag_reward_weight: Units::ZERO,
                     assets: quote.cost,
                 },
             );
@@ -311,6 +313,7 @@ impl State {
                     kind: BranchKind::Pending,
                     shares: quote.residual,
                     economic_shares: Units::ZERO,
+                    lag_reward_weight: Units::ZERO,
                     assets: quote.residual,
                 },
             );
@@ -562,6 +565,7 @@ impl State {
                     kind: monetary::BranchKind::Bonded(Role::Delegation),
                     shares: units,
                     economic_shares: units,
+                    lag_reward_weight: Units::ZERO,
                     assets: entry.cost,
                 },
             );
@@ -575,6 +579,7 @@ impl State {
                     kind: monetary::BranchKind::Held,
                     shares: entry.carry,
                     economic_shares: Units::ZERO,
+                    lag_reward_weight: Units::ZERO,
                     assets: entry.carry,
                 },
             );
@@ -624,6 +629,7 @@ impl State {
                     kind: monetary::BranchKind::Bonded(Role::SelfBond),
                     shares: allocation.minted,
                     economic_shares: allocation.minted,
+                    lag_reward_weight: Units::ZERO,
                     assets: allocation.cost,
                 },
             )?;
@@ -655,6 +661,7 @@ impl State {
                 kind: monetary::BranchKind::Reserve,
                 shares: result.amount,
                 economic_shares: Units::ZERO,
+                lag_reward_weight: Units::ZERO,
                 assets: result.amount,
             },
         )
@@ -683,6 +690,7 @@ impl State {
                 kind: monetary::BranchKind::Reserve,
                 shares: credit.metadata.units,
                 economic_shares: Units::ZERO,
+                lag_reward_weight: Units::ZERO,
                 assets: credit.metadata.units,
             },
         )
@@ -730,6 +738,7 @@ impl State {
         book: &mut monetary::MonetaryBook,
         events: &[SeriousEventReference],
         snapshots: &BTreeMap<(Id, u64), monetary::Snapshot>,
+        effective: &[Power],
     ) -> Result<()> {
         #[cfg(test)]
         let started = std::time::Instant::now();
@@ -749,7 +758,7 @@ impl State {
                 scopes: snapshot.scopes.clone(),
             });
         }
-        book.assess_batch(inputs)?;
+        book.assess_batch_with_lag(inputs, &effective.iter().map(|p| p.pool).collect())?;
         #[cfg(test)]
         if !events.is_empty() {
             eprintln!(
@@ -897,7 +906,7 @@ impl State {
             .filter(|event| event.finalized_height == height)
             .cloned()
             .collect::<Vec<_>>();
-        self.economic_assess(&mut book, &events, &snapshots)?;
+        self.economic_assess(&mut book, &events, &snapshots, &self.authority_at(height)?)?;
         Ok(book)
     }
 
@@ -940,7 +949,6 @@ impl State {
             return Ok(!self.evidence.iter().any(|e| e.finalized_height <= height));
         }
         self.check_cohort(metadata)?;
-        let mut relevant = BTreeSet::from([metadata.pool]);
         let mut lineage = metadata.move_lineage;
         let mut visited = BTreeSet::new();
         while lineage != [0; 32] {
@@ -948,29 +956,20 @@ impl State {
                 return Err(Reject::Context);
             }
             let lot = self.move_by_identity(lineage)?;
-            relevant.insert(lot.source.pool);
             lineage = lot.source.move_lineage;
         }
-        // Complete verified unrelated, late and nonattributable records are not
-        // holds. Unsupported scope is never converted into a timeout clearance.
+        // Every accepted record has a terminal verified disposition. Missing
+        // authenticated adjudication cannot establish innocence or clear a hold.
         for observed in self
             .evidence
             .iter()
             .filter(|e| e.finalized_height <= height)
         {
-            let Some(record) = self.evidence_verdicts.iter().find(|r| {
+            if !self.evidence_verdicts.iter().any(|r| {
                 r.finalized_height == observed.finalized_height
                     && r.verdict.identity == observed.identity
-            }) else {
+            }) {
                 return Ok(false);
-            };
-            if record.verdict.disposition == EvidenceDisposition::UnresolvedUnsupported {
-                if observed
-                    .validator
-                    .is_none_or(|validator| relevant.contains(&validator))
-                {
-                    return Ok(false);
-                }
             }
         }
         Ok(true)
@@ -1256,9 +1255,16 @@ impl State {
     }
 
     pub(super) fn monetary_limits(&self) -> Result<monetary::Limits> {
-        let accruals = MAX_BLOCKS
-            .checked_mul(self.current.len())
-            .ok_or(Reject::Bounds)?;
+        // A removal must not shrink the retained book's immutable decode limits.
+        // The original selected population bounds every lifetime reward row.
+        let selected = self
+            .genesis
+            .partition()
+            .pools()
+            .iter()
+            .filter(|pool| pool.selected)
+            .count();
+        let accruals = MAX_BLOCKS.checked_mul(selected).ok_or(Reject::Bounds)?;
         let origins = accruals
             .checked_add(MAX_CLAIMS)
             .and_then(|n| n.checked_add(self.genesis.partition().entitlements().len()))
@@ -1266,7 +1272,7 @@ impl State {
         Ok(monetary::Limits {
             pools: self.pools.len(),
             origins,
-            branches: MAX_STATE_BYTES / 154,
+            branches: MAX_STATE_BYTES / 162,
             events: self.pools.len(),
             liabilities: MAX_STATE_BYTES / 92,
         })
@@ -1292,6 +1298,7 @@ impl State {
                     kind: BranchKind::Bonded(entitlement.role),
                     shares: units,
                     economic_shares: units,
+                    lag_reward_weight: Units::ZERO,
                     assets: units,
                 },
             )?;

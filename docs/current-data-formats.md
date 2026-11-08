@@ -382,13 +382,16 @@ claim/state bytes refuse without conversion or reset; retained runs keep their
 original source-bound roles. See the [staking contract](dpos-delegation-exit.md).
 
 The separate DEVELOPMENT-only `cec-network-dpos-s07-core-v1` descriptor selects
-CECSTK v12: existing observations, bounded canonical verdicts, immutable event
-references with distinct attribution heights, and the canonical net-ownership,
-assessment, collection/shortfall and locked-treasury partition. It refuses v10/v11
-state rather than converting retained stores. Other profiles retain v10. `CECNI` v1 and the existing
+CECSTK v13 / CECMON05: terminal supported-evidence verdicts, immutable event
+references with distinct attribution heights and permanent identity/key exclusion,
+composed H+2 schedules, and the canonical net-ownership, assessment,
+collection/shortfall and locked-treasury partition. Branch-local nonasset lag
+weights preserve entitled origins through a zero-net removal lag. The fresh P3
+profile refuses older S07 state rather than converting retained stores. Other profiles retain v10. `CECNI` v1 and the existing
 Stage journal remain untrusted input data; S07 preparation and reopen invoke the
 dedicated pinned verifier against the exact retained public history before
 reconstructing current state. Public claim metadata remains bound by its genuine
-owner proof; the common reducer owns current monetary legality. Native/public
-admission remains disabled. See the
+owner proof; the common reducer owns current monetary legality. Ordinary financial/public
+admission remains disabled; the explicit test-only S07 application admits only
+empty transaction blocks for the bounded evidence/removal qualification. See the
 [S07 evidence and monetary boundary](dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
