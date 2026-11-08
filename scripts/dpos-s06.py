@@ -353,7 +353,7 @@ def move_confirmation_continuation(root, deadline):
 
 def completion_component_budget(root, digest, original_deadline, owner_build, provider_build, stage):
     """Explicit remaining-goal component; older windows never change."""
-    need(root == ROOTS[1] and stage in ('fee-intakes','tail','tail-continuation','tail-read-admission','tail-publication'), 'S06_COMPLETION_STAGE')
+    need(root == ROOTS[1] and stage in ('fee-intakes','tail','tail-continuation','tail-read-admission','tail-publication','tail-sealed-parent'), 'S06_COMPLETION_STAGE')
     path = root/'results'/f'completion-{stage}.json'
     authorization = root/'results'/f'completion-{stage}-authorization.json'
     need(path.is_file() and sha(path) == digest and authorization.is_file(),
@@ -373,7 +373,7 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
                  'results/fee-transfer-batch-continuation-started.json',
                  'results/retain-exact-redemption-fee.json'):
         bindings[name] = sha(root/name)
-    if stage in ('tail','tail-continuation','tail-read-admission','tail-publication'):
+    if stage in ('tail','tail-continuation','tail-read-admission','tail-publication','tail-sealed-parent'):
         for name in ('results/fee-transfer-continuation-complete.json',
                      'results/retain-exact-redemption-fee-inputs.json',
                      'results/snapshot-retain-exact-redemption-fee-received-1.json',
@@ -381,7 +381,7 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
                      's06-retain-exact-redemption-fee-received-owner-1-snapshot.json',
                      's06-retain-exact-redemption-fee-received-owner-2-snapshot.json'):
             bindings[name] = sha(root/name)
-    if stage in ('tail-continuation','tail-read-admission','tail-publication'):
+    if stage in ('tail-continuation','tail-read-admission','tail-publication','tail-sealed-parent'):
         for name in ('results/completion-tail.json','results/completion-tail-authorization.json',
                      'results/completion-tail-started.json','results/restored-redeem-prepare.json',
                      'results/restored-redeem-prove.json','results/restored-redeem-prove-candidate.json',
@@ -401,7 +401,7 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
              and all(bindings.get(name) == digest for name,digest in old.get('bindings',{}).items())
              and read(root/'results/completion-tail-started.json').get('selection_sha256') == sha(root/'results/completion-tail.json'),
              'S06_PAYOUT_PRIOR_TAIL_RETAINED')
-    if stage in ('tail-read-admission','tail-publication'):
+    if stage in ('tail-read-admission','tail-publication','tail-sealed-parent'):
         # The failed write-guard attempt is retained, including its completed
         # handover. This correction grants no replacement approval or proof.
         previous_path = root/'results/completion-tail-continuation.json'
@@ -422,7 +422,7 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
                 if re.fullmatch(r'handover-[0-9]+',p.stem) and read(p).get('gate_label') == prior_gate]
         need(0 < len(cuts) <= 2, 'S06_PAYOUT_READ_PRIOR_CUTS')
         bindings.update({str(p.relative_to(root)):sha(p) for p in cuts})
-    if stage == 'tail-publication':
+    if stage in ('tail-publication','tail-sealed-parent'):
         previous_path = root/'results/completion-tail-read-admission.json'
         previous = read(previous_path)
         need(previous.get('original_global_deadline_ns') == original_deadline
@@ -450,11 +450,41 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
                     if re.fullmatch(r'handover-[0-9]+',p.stem) and read(p).get('gate_label') == gate]
             need(len(cuts) == 1, 'S06_CONFIRMATION_COMPLETED_CUTS')
             bindings.update({str(p.relative_to(root)):sha(p) for p in cuts})
-        continuation = move_confirmation_continuation(root,value.get('deadline_ns'))
+        confirmation_deadline = (value.get('confirmation_deadline_ns')
+            if stage == 'tail-sealed-parent' else value.get('deadline_ns'))
+        continuation = move_confirmation_continuation(root,confirmation_deadline)
         bindings.update(continuation['bindings'])
         need(not os.path.lexists(root/'results/restored-realize-move-confirmation-continuation-started.json')
              and not os.path.lexists(root/'results/restored-realize-move-confirmation-continuation-finished.json'),
              'S06_CONFIRMATION_CONTINUATION_ALREADY_USED')
+    if stage == 'tail-sealed-parent':
+        # Provider startup failed before the one-use Confirm actor started.
+        # Keep that original permit and its deadline, not a replacement permit.
+        previous_path = root/'results/completion-tail-publication.json'
+        previous = read(previous_path)
+        need(previous.get('original_global_deadline_ns') == original_deadline
+             and previous.get('bindings') == bindings
+             and read(root/'results/completion-tail-publication-started.json').get('selection_sha256') == sha(previous_path)
+             and type(confirmation_deadline) is int
+             and confirmation_deadline == previous.get('deadline_ns') == approval.get('confirmation_deadline_ns')
+             and time.monotonic_ns() < confirmation_deadline <= value.get('deadline_ns',0),
+             'S06_CONFIRMATION_UNCHANGED_UNUSED_PARENT')
+        for name in ('results/completion-tail-publication.json',
+                     'results/completion-tail-publication-authorization.json',
+                     'results/completion-tail-publication-started.json'):
+            bindings[name] = sha(root/name)
+        stops = value.get('previous_stops')
+        need(isinstance(stops,dict) and set(stops) == {'native','controller'}
+             and all(isinstance(stops[k],str) and re.fullmatch(pattern,stops[k]) for k,pattern in (
+                 ('native',r'stopped-highwater-[0-9]+\.json'),('controller',r'controller-stop-[0-9]+\.json'))),
+             'S06_PROVIDER_STARTUP_STOP_BINDINGS')
+        native,controller = read(root/stops['native']),read(root/stops['controller'])
+        need(native.get('observed_before_stop') == 3658
+             and native.get('actual_guarded_stop',{}).get('status') == 'STOPPED'
+             and native.get('actual_guarded_stop',{}).get('history_preserved') is True
+             and controller.get('success') is False and controller.get('clock_error') is None,
+             'S06_PROVIDER_STARTUP_STOP_REQUIRED')
+        bindings.update({name:sha(root/name) for name in stops.values()})
     need(value.get('schema') == 'cec-dpos-s06-completion-component-v1'
          and value.get('root') == str(root) and value.get('stage') == stage
          and value.get('bindings') == bindings
@@ -478,7 +508,7 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
              'S06_PAYOUT_EXPLICIT_CORRECTION')
     issued,deadline,seconds = value.get('issued_ns'),value.get('deadline_ns'),approval.get('work_seconds')
     need(type(issued) is int and type(deadline) is int and type(seconds) is int
-         and 0 < seconds <= {'fee-intakes':2400,'tail':14400,'tail-continuation':10000,'tail-read-admission':9000,'tail-publication':5244}[stage]
+         and 0 < seconds <= {'fee-intakes':2400,'tail':14400,'tail-continuation':10000,'tail-read-admission':9000,'tail-publication':5244,'tail-sealed-parent':5172}[stage]
          and prior['deadline_ns'] <= issued <= time.monotonic_ns() < deadline
          and deadline-issued == seconds*10**9 and approval.get('cleanup_seconds') == 60
          and not os.path.lexists(root/'results'/f'completion-{stage}-started.json')
@@ -970,22 +1000,25 @@ class Journey(base.Journey):
     def settle_confirmation_continuation(self,label,owner):
         root = base.ROOT
         need(label == 'restored-realize-move' and owner == 1
-             and self.completion_stage == 'tail-publication', 'S06_CONFIRMATION_CONTINUATION_SCOPE')
-        selection = root/'results/completion-tail-publication.json'
+             and self.completion_stage in ('tail-publication','tail-sealed-parent'), 'S06_CONFIRMATION_CONTINUATION_SCOPE')
+        selection = root/'results'/f'completion-{self.completion_stage}.json'
         value = self.completion_component_budget
         need(value == read(selection)
              and all(sha(root/name) == digest for name,digest in value['bindings'].items()),
              'S06_CONFIRMATION_SELECTION_CHANGED')
         permit = root/'results'/f'{label}-confirmation-continuation.json'
-        continuation = move_confirmation_continuation(root,self.capture.deadline_ns)
+        deadline = value.get('confirmation_deadline_ns',self.capture.deadline_ns)
+        continuation = move_confirmation_continuation(root,deadline)
         finished = root/'results'/f'{label}-confirmation-continuation-finished.json'
         if not finished.exists():
             need(not os.path.lexists(root/'results'/f'{label}-confirmation-continuation-started.json'),
                  'S06_CONFIRMATION_CONTINUATION_ALREADY_USED')
+            need(time.monotonic_ns() < deadline <= self.capture.deadline_ns,
+                 'S06_CONFIRMATION_UNCHANGED_UNUSED_PARENT')
             self.step('owner-session-confirmation',
                 CEC_DPOS_S06_CONFIRMATION_CONTINUATION=str(permit),
                 CEC_DPOS_S06_REQUEST=str(root/'requests'/f'{label}-confirmed.json'),
-                CEC_NAM_PHASE_DEADLINE_NS=str(self.capture.deadline_ns))
+                CEC_NAM_PHASE_DEADLINE_NS=str(deadline))
         witness = read(finished)
         confirmed_path = root/'results'/f'{label}-confirmed.json'
         candidate_path = root/'results'/f'{label}-prove-candidate.json'
@@ -1021,7 +1054,7 @@ class Journey(base.Journey):
 
     def settle(self,label,owner,operation):
         root = base.ROOT
-        if label == 'restored-realize-move' and getattr(self,'completion_stage',None) == 'tail-publication':
+        if label == 'restored-realize-move' and getattr(self,'completion_stage',None) in ('tail-publication','tail-sealed-parent'):
             return self.settle_confirmation_continuation(label,owner)
         if (root/'results'/f'{label}-confirmed.json').exists():
             if (root/'requests'/f'{label}-session.json').exists():
@@ -2043,7 +2076,7 @@ def main():
     parser.add_argument('--controller-build')
     parser.add_argument('--provider-daemon-build',help='explicit server-only supplemental artifact; original enrolled worker pins stay unchanged')
     parser.add_argument('--fee-continuation',action='store_true',help='separately approved bounded original fee transfer and intakes only; stop before Redeem')
-    parser.add_argument('--completion-stage',choices=('fee-intakes','tail','tail-continuation','tail-read-admission','tail-publication'),help='explicitly selected bounded remaining-goal component')
+    parser.add_argument('--completion-stage',choices=('fee-intakes','tail','tail-continuation','tail-read-admission','tail-publication','tail-sealed-parent'),help='explicitly selected bounded remaining-goal component')
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root
