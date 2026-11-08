@@ -80,11 +80,11 @@ it is authorized to borrow; these wrappers are not process isolation. Constructi
 an unrelated root from copied leaf bytes cannot recover its original ancestors
 or siblings. No root fingerprint or cross-network wallet identifier is emitted.
 
-The financial output is the future input to existing
+The financial output is the input, through the S03 adapter, to existing
 [`nam_spending_secret`](../../crates/cec-wallet/src/lib.rs), whose rejection
 sampling and NAM owner/nullifier relation are unchanged. This crate neither calls
 nor duplicates that mapping. S03 owns the actual setup bridge; ordinary account
-actors eventually receive only their leaf, while root custody stays in the
+actors receive only their leaf, while root custody stays in the
 creation/recovery boundary. Retained seeds and the current 224-byte setup identity
 are unchanged. Delivery/contact/recovery/provider/audit/validator credentials
 remain independent, as recorded in the [authority inventory](README.md).
@@ -142,9 +142,14 @@ The fixture covers two roots, two namespaces, indices 0, 1, `0x01020304` and
 `u32::MAX`, plus financial and test-only alternate domains. Compile-fail doctests
 exercise real API exclusions; no imaginary codec or wrong-network refusal exists.
 
-S02 can consume `DerivationPath` and the typed derivation API for a durable wallet/
-account catalog, allocation/nonreuse and recovery coverage. It must preserve the
-exact v1 fields and distinguish later accounts from an older export's coverage.
-Durable storage, discovery, local protection/unlocking (including open W04.01),
-mnemonics/factors, permanent namespaces, viewer/recovery packages and S03's NAM
-setup adapter remain unimplemented. There is no new service or runtime cutover.
+[S02 Catalog](CATALOG.md) consumes these paths for durable allocation/nonreuse and
+metadata coverage; [S03 setup](ACCOUNTS.md) supplies the leaf to the existing NAM
+owner. [S04/S05 viewing](OBSERVATION.md) and [S06/S07 recovery](RESTORE.md) are
+separate implemented consumers with their own authority and coverage boundaries.
+An older capture cannot discover later accounts merely by deriving more leaves.
+
+The [current decision/readiness map](GUI-HANDOFF.md#decision-and-readiness-map)
+keeps development-v1/vector stability separate from an enrollment freeze.
+Permanent namespaces, external cryptographic review, consumer protection/unlock
+(including W04.01), mnemonic/hardware policy and enrollment remain unresolved.
+This pure library supplies none of those policies and performs no runtime cutover.

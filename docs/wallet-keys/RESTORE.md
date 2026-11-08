@@ -69,13 +69,17 @@ No scan of derivations, service hints or public genesis credits authenticates a
 later Catalog. The latest package must be explicitly introduced and independently
 validated before it supplies Q's original factors.
 
-P adoption compares its exact original allocation/path, native owner/context,
-association, original KitTrust and kit/card/material digests, retained restore
-identity/destination and freshly checked actual restored state. Aggregate digest
-and generation may differ. Changed P factors refuse adoption without invalidating
-the prior result. Successful reuse neither calls the restore engine nor takes
-another FENCE. Q has its own guarded restore and reopen. Combined latest coverage
-is ready only when both accounts have actual successful current results.
+`SelectedRecoveryAccount::adopt` compares the exact original allocation/account,
+native owner/context, association, original KitTrust and kit/card/material bytes
+and summaries. It carries forward the prior restore destination/report; it does
+not open the store or refresh authority. Aggregate digest and generation may
+differ. Changed P factors refuse adoption without invalidating the prior result.
+Successful reuse neither calls the restore engine nor takes another FENCE.
+`RestoredAccount::start` performs the fresh current-authority and actual-store
+checks. After process restart, `bind_existing` authenticates imported originals
+and completes an ordinary start/stop before returning the account handle. Q has
+its own guarded restore and reopen. Combined latest coverage is ready only when
+both accounts have actual successful current results.
 
 ## Finite native integration
 
