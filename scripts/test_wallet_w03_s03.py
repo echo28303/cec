@@ -13,10 +13,14 @@ spec.loader.exec_module(controller)
 
 class ControllerContract(unittest.TestCase):
     def test_exact_two_roots_and_sockets(self):
-        for root in controller.ROOTS:
-            self.assertLessEqual(controller.preflight(root)['maximum_socket_bytes'],107)
-        for root in (controller.PARENT,controller.PARENT/'r3',controller.ROOTS[0]/'nested',Path('/tmp/r1')):
-            with self.assertRaises(RuntimeError): controller.preflight(root)
+        parent=controller.EXPECTED_C/'.local/w03-s03'
+        roots=tuple(parent/name for name in ('r1','r2'))
+        # Model the authorized checkout without broadening production scope.
+        with patch.object(controller,'C',controller.EXPECTED_C),patch.object(controller,'ROOTS',roots):
+            for root in roots:
+                self.assertLessEqual(controller.preflight(root)['maximum_socket_bytes'],107)
+            for root in (parent,parent/'r3',roots[0]/'nested',Path('/tmp/r1')):
+                with self.assertRaises(RuntimeError): controller.preflight(root)
 
     def test_retained_deadline_survives_reopen_and_r2(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -88,8 +92,9 @@ class ControllerContract(unittest.TestCase):
 
     def test_initializer_exact_scope(self):
         lab=controller.base.module('w03_scope_test_lab',controller.C/'scripts/cec-lab')
-        for root in controller.ROOTS: self.assertTrue(lab.dpos_s06_run_path(root/'native'))
-        self.assertFalse(lab.dpos_s06_run_path(controller.PARENT/'r3/native'))
-        self.assertFalse(lab.dpos_s06_run_path(controller.ROOTS[0]/'nested/native'))
+        parent=controller.EXPECTED_C/'.local/w03-s03'
+        for name in ('r1','r2'): self.assertTrue(lab.dpos_s06_run_path(parent/name/'native'))
+        self.assertFalse(lab.dpos_s06_run_path(parent/'r3/native'))
+        self.assertFalse(lab.dpos_s06_run_path(parent/'r1/nested/native'))
 
 if __name__ == '__main__': unittest.main()

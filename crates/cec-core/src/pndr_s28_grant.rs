@@ -1073,7 +1073,11 @@ mod tests {
                 "run-03",
                 "run-04",
                 "membership-01",
-                "r3",
+                if SWAPS_S04_ROOTS.contains(&selected) {
+                    "r13"
+                } else {
+                    "r3"
+                },
             ] {
                 assert!(
                     s28_endpoint_root(&run.parent().unwrap().join(sibling).join("p/c.sock"))

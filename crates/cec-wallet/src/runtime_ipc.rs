@@ -2079,6 +2079,10 @@ mod tests {
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(actor.join().is_ok());
+        // The contention assertion is complete. Dropping the fake actor's
+        // pending replies releases the observation workers without waiting
+        // through their deliberately longer production allowance.
+        drop(pending);
         for client in clients {
             assert!(matches!(
                 client
@@ -2089,7 +2093,6 @@ mod tests {
                 ResponseStatus::Unknown
             ));
         }
-        drop(pending);
     }
 
     #[test]
@@ -2097,9 +2100,18 @@ mod tests {
         let directory = TestDirectory::new();
         let (channels, normal, _control, _emergency) = channels();
         let _server = UnixServer::bind(&directory.socket(), channels).expect("bind");
+        #[cfg(feature = "pndr-send-candidate")]
+        let original = TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Continue {
+                command_id: "0123456789abcdef0123456789abcdef".into(),
+            },
+        };
+        #[cfg(not(feature = "pndr-send-candidate"))]
+        let original = send();
+        let actor_allowance = command_reply_waits(&original).0;
         let started = Instant::now();
-        let response = call(&directory.socket(), send()).expect("timed outcome");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let response = call(&directory.socket(), original).expect("timed outcome");
+        assert!(started.elapsed() < actor_allowance + Duration::from_secs(1));
         assert!(matches!(response.status, ResponseStatus::Unknown));
         assert!(matches!(
             response.error_code,

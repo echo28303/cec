@@ -2941,7 +2941,13 @@ mod evidence_wire_tests {
                 ),
                 (endpoint.join(".."), 33, Capacity::DposI5LocalV1),
                 (
-                    Path::new(root).parent().unwrap().join("r3/q/c.sock"),
+                    Path::new(root).parent().unwrap().join(
+                        if cec_core::pndr_swaps_s04_binding::ROOTS.contains(&root) {
+                            "r13/q/c.sock"
+                        } else {
+                            "r3/q/c.sock"
+                        },
+                    ),
                     33,
                     Capacity::DposI5LocalV1,
                 ),
