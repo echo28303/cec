@@ -409,6 +409,104 @@ fn bootstrap_binding_matches(
     binding.command_kind == 3 && binding.parent == [0; 32] && binding.head == head
 }
 
+/// Route only identical imported scope bytes through the original worker's
+/// existing current-local descriptor names. This supplies no new authority.
+fn w03_discovery_descriptor(
+    restored: &Path,
+    endpoint: &Path,
+    imported: (&Path, &[u8]),
+    descriptor: (&Path, &[u8]),
+) -> Result<PathBuf> {
+    let profile = crate::pndr_owner_restore::RecoveryProfile::from_destination(restored)?;
+    if !profile.is_wallet_w03_s07()
+        || endpoint != profile.run_root().join(profile.coordinator_role())
+        || imported.1.is_empty()
+        || imported.1 != descriptor.1
+        || ![
+            ("receive-discovery", "own-receive-original"),
+            ("change-discovery", "sender-original"),
+        ]
+        .into_iter()
+        .any(|(original, public)| {
+            imported.0 == restored.join("original-inputs").join(original)
+                && descriptor.0 == endpoint.join(public)
+        })
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(descriptor.0.to_path_buf())
+}
+
+#[cfg(test)]
+#[test]
+fn w03_discovery_descriptor_keeps_imported_scope_and_exact_owner() {
+    let run = Path::new(cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS[1]);
+    let restored = run.join("restored/p");
+    let endpoint = run.join("p");
+    for (name, public) in [
+        ("receive-discovery", "own-receive-original"),
+        ("change-discovery", "sender-original"),
+    ] {
+        let imported = restored.join("original-inputs").join(name);
+        let descriptor = endpoint.join(public);
+        let original = (imported.as_path(), b"original signed scopes".as_slice());
+        assert_eq!(
+            w03_discovery_descriptor(&restored, &endpoint, original, (&descriptor, original.1))
+                .unwrap(),
+            descriptor
+        );
+        assert!(
+            w03_discovery_descriptor(
+                &restored,
+                &endpoint,
+                original,
+                (&descriptor, b"changed scopes")
+            )
+            .is_err()
+        );
+        assert!(
+            w03_discovery_descriptor(
+                &restored,
+                &run.join("q"),
+                original,
+                (&run.join("q").join(public), original.1)
+            )
+            .is_err()
+        );
+        assert!(
+            w03_discovery_descriptor(
+                &restored,
+                &endpoint,
+                (
+                    &run.join("restored/q/original-inputs").join(name),
+                    original.1
+                ),
+                (&descriptor, original.1)
+            )
+            .is_err()
+        );
+        assert!(
+            w03_discovery_descriptor(
+                &restored,
+                &endpoint,
+                original,
+                (&endpoint.join("unselected-original"), original.1)
+            )
+            .is_err()
+        );
+        let foreign = Path::new(cec_core::pndr_s28_grant::S06_ROOTS[0]);
+        assert!(
+            w03_discovery_descriptor(
+                &foreign.join("restored/bob"),
+                &foreign.join("q"),
+                original,
+                (&descriptor, original.1)
+            )
+            .is_err()
+        );
+    }
+}
+
 fn check_workflow_horizon(
     now: u64,
     required_until: u64,
@@ -5027,7 +5125,44 @@ impl PndrOwnerServices {
         } else {
             request = b"PNDRS17D\x01".to_vec();
             request.push(3);
-            for path in [&self.config.discovery_original, &output] {
+            let mut discovery = self.config.discovery_original.clone();
+            if let Some(restored) = recovery_same_pair_restore_layout(
+                &self.config.original,
+                &self.config.endpoint_root,
+                &self.config.writer_context,
+                &self.config.owner_root,
+            ) {
+                if crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)?
+                    .is_wallet_w03_s07()
+                {
+                    // Preserve the complete original kit/context/enrollment,
+                    // worker, FENCE and current-writer checks before routing.
+                    if !self.current_local_capacity()? {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                    let name = match self
+                        .config
+                        .discovery_original
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                    {
+                        Some("receive-discovery") => "own-receive-original",
+                        Some("change-discovery") => "sender-original",
+                        _ => return Err(WalletError::Network),
+                    };
+                    let descriptor = self.config.endpoint_root.join(name);
+                    discovery = w03_discovery_descriptor(
+                        &restored,
+                        &self.config.endpoint_root,
+                        (
+                            &self.config.discovery_original,
+                            &read(&self.config.discovery_original, 4096)?,
+                        ),
+                        (&descriptor, &read(&descriptor, 4096)?),
+                    )?;
+                }
+            }
+            for path in [&discovery, &output] {
                 blob(
                     &mut request,
                     path.to_str().ok_or(WalletError::Request)?.as_bytes(),

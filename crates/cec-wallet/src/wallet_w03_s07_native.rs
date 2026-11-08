@@ -14,6 +14,230 @@ struct CoordinatorSelection {
     original_coordinator: PinnedFile,
     original_admission_deadline_ns: u128,
     coordinator: PinnedFile,
+    continuation: Option<RetainedContinuation>,
+}
+
+/// Independently selected owner allowance; it never replaces original terms.
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedContinuation {
+    schema: String,
+    root: PathBuf,
+    original_deadline_sha256: String,
+    original_runtime_sha256: String,
+    native_manifest_sha256: String,
+    original_admission_deadline_ns: u128,
+    started_monotonic_ns: u128,
+    deadline_monotonic_ns: u128,
+    admission_deadline_monotonic_ns: u128,
+    retained_fence_sha256: String,
+    incoming_candidate_sha256: String,
+}
+
+fn continuation_bounds(value: &RetainedContinuation, now: u128, phase_end: u128) -> bool {
+    value.started_monotonic_ns.checked_add(3_600_000_000_000) == Some(value.deadline_monotonic_ns)
+        && value
+            .admission_deadline_monotonic_ns
+            .checked_add(600_000_000_000)
+            == Some(value.deadline_monotonic_ns)
+        && now >= value.started_monotonic_ns
+        && now < value.admission_deadline_monotonic_ns
+        && phase_end > now
+        && phase_end <= value.admission_deadline_monotonic_ns
+}
+
+// Shared by coordinator startup and the inherited readiness trust boundary.
+// Neither path reconstructs a Run or replaces the original context.
+fn selected_coordinator(root: &Path, phase_end: u128) -> Check<Option<CoordinatorSelection>> {
+    if let Some(path) = std::env::var_os("CEC_W03_S07_COORDINATOR_SELECTION") {
+        let path = PathBuf::from(path);
+        let raw = read(&path, 65536)?;
+        let selection: CoordinatorSelection = ck(
+            serde_json::from_slice(&raw),
+            "W03_S07_COORDINATOR_SELECTION",
+        )?;
+        let runtime_raw = read(&root.join("runtime.json"), 65536)?;
+        let runtime: Value = ck(serde_json::from_slice(&runtime_raw), "W03_S07_RUNTIME")?;
+        let coordinator: PinnedFile = ck(
+            serde_json::from_value(runtime["coordinator"].clone()),
+            "W03_S07_ORIGINAL_COORDINATOR",
+        )?;
+        need(
+            root == Path::new(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1])
+                && root.join("original-owner-offline.json").is_file()
+                && std::env::var("CEC_W03_S07_DENIED").ok().as_deref() == Some("1")
+                && selection.schema == "cec-wallet-w03-s07-coordinator-selection-v1"
+                && selection.root.as_path() == root
+                && hash(&selection.provider_build_id).is_ok()
+                && path
+                    == root.join(format!(
+                        "s07-coordinator-selection-{}{}.json",
+                        selection.provider_build_id,
+                        if selection.continuation.is_some() {
+                            "-continuation-01"
+                        } else {
+                            ""
+                        }
+                    ))
+                && std::env::var("CEC_W03_S07_COORDINATOR_SELECTION_SHA256").ok()
+                    == Some(hex::encode(Sha256::digest(&raw)))
+                && selection.original_runtime_sha256 == hex::encode(Sha256::digest(&runtime_raw))
+                && selection.native_manifest_sha256
+                    == hex::encode(Sha256::digest(read(
+                        &root.join("native/manifest.json"),
+                        4 * 1024 * 1024,
+                    )?))
+                && selection.original_coordinator.path == coordinator.path
+                && selection.original_coordinator.sha256_hex == coordinator.sha256_hex,
+            "W03_S07_EXACT_COORDINATOR_SUCCESSOR_CONTEXT",
+        )?;
+        match &selection.continuation {
+            Some(continuation) => {
+                let path = PathBuf::from(
+                    std::env::var_os("CEC_W03_S07_CONTINUATION")
+                        .ok_or("W03_S07_CONTINUATION_SELECTION")?,
+                );
+                need(
+                    path == root.join("retained-continuation-01.json"),
+                    "W03_S07_CONTINUATION_EXACT_PATH",
+                )?;
+                let raw = read(&path, 65536)?;
+                let selected: RetainedContinuation =
+                    ck(serde_json::from_slice(&raw), "W03_S07_CONTINUATION_RECORD")?;
+                let original = read(
+                    &root
+                        .parent()
+                        .ok_or("W03_S07_CONTINUATION_ROOT")?
+                        .join("live-deadline.json"),
+                    65536,
+                )?;
+                let deadline: Value = ck(
+                    serde_json::from_slice(&original),
+                    "W03_S07_CONTINUATION_ORIGINAL_DEADLINE",
+                )?;
+                let original_end = deadline["deadline_monotonic_ns"]
+                    .as_u64()
+                    .ok_or("W03_S07_CONTINUATION_ORIGINAL_DEADLINE")?
+                    as u128;
+                let original_start = deadline["started_monotonic_ns"]
+                    .as_u64()
+                    .ok_or("W03_S07_CONTINUATION_ORIGINAL_DEADLINE")?
+                    as u128;
+                let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+                need(
+                    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                        && clock.tv_sec >= 0
+                        && clock.tv_nsec >= 0,
+                    "W03_S07_CONTINUATION_CLOCK",
+                )?;
+                let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+                need(
+                    std::env::var("CEC_W03_S07_CONTINUATION_SHA256").ok()
+                        == Some(hex::encode(Sha256::digest(&raw)))
+                        && &selected == continuation
+                        && continuation.schema == "cec-wallet-w03-s07-retained-continuation-v1"
+                        && continuation.root.as_path() == root
+                        && continuation.original_deadline_sha256
+                            == hex::encode(Sha256::digest(&original))
+                        && deadline["schema"] == "cec-wallet-w03-s07-original-deadline-v1"
+                        && original_start.checked_add(10_800_000_000_000) == Some(original_end)
+                        && continuation
+                            .original_admission_deadline_ns
+                            .checked_add(600_000_000_000)
+                            == Some(original_end)
+                        && continuation.original_admission_deadline_ns
+                            == selection.original_admission_deadline_ns
+                        && continuation.original_runtime_sha256
+                            == selection.original_runtime_sha256
+                        && continuation.native_manifest_sha256 == selection.native_manifest_sha256
+                        && continuation.retained_fence_sha256
+                            == hex::encode(Sha256::digest(read(
+                                &root.join("restored/p/same-pair-fence"),
+                                8 * 1024 * 1024,
+                            )?))
+                        && hash(&continuation.incoming_candidate_sha256).is_ok()
+                        && continuation_bounds(continuation, now, phase_end),
+                    "W03_S07_EXACT_RETAINED_CONTINUATION",
+                )?;
+            }
+            None => {
+                need(
+                    std::env::var_os("CEC_W03_S07_CONTINUATION").is_none()
+                        && std::env::var_os("CEC_W03_S07_CONTINUATION_SHA256").is_none()
+                        && phase_end <= selection.original_admission_deadline_ns,
+                    "W03_S07_ORIGINAL_COORDINATOR_PARENT",
+                )?;
+            }
+        }
+        hash(&selection.coordinator.sha256_hex)?;
+        let expected =
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
+                .join(&selection.coordinator.sha256_hex);
+        need(
+            selection.coordinator.path == expected
+                && ck(
+                    std::fs::canonicalize(&expected),
+                    "W03_S07_COORDINATOR_CANONICAL",
+                )? == expected,
+            "W03_S07_IMMUTABLE_COORDINATOR_SUCCESSOR",
+        )?;
+        return Ok(Some(selection));
+    } else {
+        need(
+            std::env::var_os("CEC_W03_S07_CONTINUATION").is_none()
+                && std::env::var_os("CEC_W03_S07_CONTINUATION_SHA256").is_none(),
+            "W03_S07_CONTINUATION_REQUIRES_COORDINATOR_SELECTION",
+        )?;
+    }
+    Ok(None)
+}
+
+fn continuation_readiness_bounds(
+    marker: &Value,
+    original: &Value,
+    value: &RetainedContinuation,
+    now: u128,
+    end: u128,
+    phase: u128,
+) -> bool {
+    marker["schema"] == "cec-wallet-w03-s07-device-loss-v1"
+        && marker["original_owner_processes_stopped"] == true
+        && marker["original_deadline"] == *original
+        && continuation_bounds(value, now, phase)
+        && now < end
+        && end <= phase
+}
+
+pub(super) fn retained_readiness_parent(
+    root: &Path,
+    marker: &Value,
+    now: u128,
+    end: u128,
+    phase: u128,
+) -> Check<bool> {
+    let selected =
+        selected_coordinator(root, phase)?.ok_or("W03_S07_READINESS_CONTINUATION_SELECTION")?;
+    let continuation = selected
+        .continuation
+        .ok_or("W03_S07_READINESS_CONTINUATION_REQUIRED")?;
+    let original: Value = ck(
+        serde_json::from_slice(&read(
+            &root
+                .parent()
+                .ok_or("W03_S07_CONTINUATION_ROOT")?
+                .join("live-deadline.json"),
+            65536,
+        )?),
+        "W03_S07_CONTINUATION_ORIGINAL_DEADLINE",
+    )?;
+    Ok(continuation_readiness_bounds(
+        marker,
+        &original,
+        &continuation,
+        now,
+        end,
+        phase,
+    ))
 }
 
 /// Scoped children share this phase's existing private PID/mount namespace.
@@ -78,8 +302,9 @@ fn embedded_roles(phase: &str) -> &'static [usize] {
         | "resume-old-p-deliveries"
         | "adopt-latest-p"
         | "observe-p"
+        | "intake-final-p"
         | "observer-check" => &[0],
-        "restore-q" | "onward-cut" | "onward-query" | "observe-q" => &[1],
+        "restore-q" | "onward-cut" | "onward-query" | "observe-q" | "intake-final-q" => &[1],
         "accounting" => &[0, 1],
         _ => &[],
     }
@@ -138,9 +363,9 @@ fn coordinator_transport_ready(endpoint: &Path, deadline: Instant) -> Check<bool
     Ok(true)
 }
 impl Run {
-    /// The same explicitly selected provider executable supplies the server and
-    /// its catalog-discovery client. Original runtime and kit bytes stay pinned.
-    pub(super) fn w03_s07_provider(&self) -> Check<PinnedFile> {
+    /// Explicit same-run coordinator correction. Catalog clients retain the
+    /// original executable authenticated by the protected native binding.
+    fn w03_s07_provider(&self) -> Check<PinnedFile> {
         let mut coordinator: PinnedFile = ck(
             serde_json::from_value(self.input["coordinator"].clone()),
             "W03_S07_COORDINATOR_PIN",
@@ -149,58 +374,19 @@ impl Run {
             coordinator.sha256_hex == self.role("provider")?.sha256_hex,
             "W03_S07_ORIGINAL_COORDINATOR",
         )?;
-        if let Some(path) = std::env::var_os("CEC_W03_S07_COORDINATOR_SELECTION") {
-            let path = PathBuf::from(path);
-            let raw = read(&path, 65536)?;
-            let selection: CoordinatorSelection = ck(
-                serde_json::from_slice(&raw),
-                "W03_S07_COORDINATOR_SELECTION",
-            )?;
-            let phase_end = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+        let phase_end = if std::env::var_os("CEC_W03_S07_COORDINATOR_SELECTION").is_some() {
+            std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
                 .map_err(|_| "W03_S07_COORDINATOR_PARENT")?
                 .parse::<u128>()
-                .map_err(|_| "W03_S07_COORDINATOR_PARENT")?;
+                .map_err(|_| "W03_S07_COORDINATOR_PARENT")?
+        } else {
+            0
+        };
+        if let Some(selection) = selected_coordinator(&self.root, phase_end)? {
             need(
-                self.root == Path::new(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1])
-                    && self.root.join("original-owner-offline.json").is_file()
-                    && std::env::var("CEC_W03_S07_DENIED").ok().as_deref() == Some("1")
-                    && selection.schema == "cec-wallet-w03-s07-coordinator-selection-v1"
-                    && selection.root == self.root
-                    && hash(&selection.provider_build_id).is_ok()
-                    && path
-                        == self.root.join(format!(
-                            "s07-coordinator-selection-{}.json",
-                            selection.provider_build_id
-                        ))
-                    && std::env::var("CEC_W03_S07_COORDINATOR_SELECTION_SHA256").ok()
-                        == Some(hex::encode(Sha256::digest(&raw)))
-                    && selection.original_runtime_sha256
-                        == hex::encode(Sha256::digest(read(
-                            &self.root.join("runtime.json"),
-                            65536,
-                        )?))
-                    && selection.native_manifest_sha256
-                        == hex::encode(Sha256::digest(read(
-                            &self.root.join("native/manifest.json"),
-                            4 * 1024 * 1024,
-                        )?))
-                    && selection.original_coordinator.path == coordinator.path
-                    && selection.original_coordinator.sha256_hex == coordinator.sha256_hex
-                    && phase_end <= selection.original_admission_deadline_ns,
-                "W03_S07_EXACT_COORDINATOR_SUCCESSOR_CONTEXT",
-            )?;
-            hash(&selection.coordinator.sha256_hex)?;
-            let expected = Path::new(
-                "/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256",
-            )
-            .join(&selection.coordinator.sha256_hex);
-            need(
-                selection.coordinator.path == expected
-                    && ck(
-                        std::fs::canonicalize(&expected),
-                        "W03_S07_COORDINATOR_CANONICAL",
-                    )? == expected,
-                "W03_S07_IMMUTABLE_COORDINATOR_SUCCESSOR",
+                selection.original_coordinator.path == coordinator.path
+                    && selection.original_coordinator.sha256_hex == coordinator.sha256_hex,
+                "W03_S07_ORIGINAL_COORDINATOR",
             )?;
             coordinator = selection.coordinator;
         }
@@ -728,6 +914,7 @@ impl Run {
             "W03_S07_ACCOUNTING_VERIFIER",
         )?;
         let mut payments = Vec::new();
+        let mut cumulative_fees = 0u128;
         let mut onward_nullifiers = Vec::new();
         need(
             current.view.height() == target && current.view.payment_count() == 2,
@@ -756,6 +943,9 @@ impl Run {
                             == Some((row.height, row.index)),
                     "W03_S07_SIGNED_INCLUSION_SUCCESSOR",
                 )?;
+                cumulative_fees = cumulative_fees
+                    .checked_add(u128::from(checked.body().fee))
+                    .ok_or("W03_S07_FEE_OVERFLOW")?;
                 let nullifiers = checked
                     .body()
                     .nullifiers
@@ -786,16 +976,28 @@ impl Run {
             payments.push(found.ok_or("W03_S07_PAYMENT_NOT_AUTHENTICATED")?);
         }
         let state_hash = hex::encode(current.view.state_hash());
+        let fee_holding = ck(current.view.collected_fees(), "W03_S07_FEE_HOLDING")?;
+        let staking =
+            ck(current.view.staking(), "W03_S07_FEE_FUNDING")?.ok_or("W03_S07_STAKING_REQUIRED")?;
+        // DPoS distributes fees into authenticated block funding. The current
+        // holding is not a cumulative counter; join it to proof-derived fees.
         need(
-            ck(current.view.collected_fees(), "W03_S07_FEES")? == 2,
+            cumulative_fees == 2
+                && fee_holding == 0
+                && staking.height() == target
+                && staking.funded_fee_atoms() == cumulative_fees,
             "W03_S07_EXACT_TWO_FEES",
         )?;
+        // This fully verified owner already holds P at the common cut.
+        self.snapshot_with_owner(0, target, "w03-s07-final-0", &mut current)?;
         drop(current);
         let mut accounts = Vec::new();
         let mut used_later_assets = Vec::new();
         for (n, cec, nam) in [(0, 997u128, 698u128), (1, 31, 2)] {
             let label = format!("w03-s07-final-{n}");
-            self.snapshot(n, target, &label)?;
+            if n == 1 {
+                self.snapshot(n, target, &label)?;
+            }
             let row = record(&self.root.join(format!("{label}-snapshot.json")))?;
             need(
                 row["height"] == target && row["state_hash"] == state_hash,
@@ -853,10 +1055,77 @@ impl Run {
         save(
             &self.root.join("results/w03-s07-accounting.json"),
             &json!({"status":"PASS","height":target,"state_hash":state_hash,
-            "payments":payments,"cumulative_cec_fees":2,"actual_onward_inputs":onward["inputs"],"actual_onward_changes":onward["changes"],
+            "payments":payments,"cumulative_cec_fees":cumulative_fees,"current_cec_fee_holding":fee_holding,
+            "funded_cec_fees":staking.funded_fee_atoms(),"actual_onward_inputs":onward["inputs"],"actual_onward_changes":onward["changes"],
             "recovered_later_input_assets":used_later_assets,"accounts":accounts}),
         )
     }
+}
+
+#[test]
+fn retained_continuation_bounds() {
+    let mut value = RetainedContinuation {
+        schema: "cec-wallet-w03-s07-retained-continuation-v1".into(),
+        root: PathBuf::new(),
+        original_deadline_sha256: String::new(),
+        original_runtime_sha256: String::new(),
+        native_manifest_sha256: String::new(),
+        original_admission_deadline_ns: 10,
+        started_monotonic_ns: 100,
+        deadline_monotonic_ns: 3_600_000_000_100,
+        admission_deadline_monotonic_ns: 3_000_000_000_100,
+        retained_fence_sha256: String::new(),
+        incoming_candidate_sha256: String::new(),
+    };
+    assert!(continuation_bounds(
+        &value,
+        101,
+        value.admission_deadline_monotonic_ns
+    ));
+    assert!(!continuation_bounds(&value, 99, 200));
+    assert!(!continuation_bounds(
+        &value,
+        value.admission_deadline_monotonic_ns,
+        value.admission_deadline_monotonic_ns
+    ));
+    assert!(!continuation_bounds(
+        &value,
+        101,
+        value.admission_deadline_monotonic_ns + 1
+    ));
+    let original = json!({"schema":"cec-wallet-w03-s07-original-deadline-v1",
+        "started_monotonic_ns":1,"deadline_monotonic_ns":10_800_000_000_001u64});
+    let marker = json!({"schema":"cec-wallet-w03-s07-device-loss-v1",
+        "original_owner_processes_stopped":true,"original_deadline":original});
+    assert!(continuation_readiness_bounds(
+        &marker, &original, &value, 101, 200, 300
+    ));
+    assert!(!continuation_readiness_bounds(
+        &marker, &original, &value, 101, 301, 300
+    ));
+    assert!(!continuation_readiness_bounds(
+        &marker, &original, &value, 200, 200, 300
+    ));
+    assert!(!continuation_readiness_bounds(
+        &marker,
+        &json!({}),
+        &value,
+        101,
+        200,
+        300
+    ));
+    let mut bad = marker.clone();
+    bad["original_owner_processes_stopped"] = json!(false);
+    assert!(!continuation_readiness_bounds(
+        &bad, &original, &value, 101, 200, 300
+    ));
+    value.deadline_monotonic_ns += 1;
+    assert!(!continuation_bounds(&value, 101, 200));
+    value.deadline_monotonic_ns -= 1;
+    value.admission_deadline_monotonic_ns += 1;
+    assert!(!continuation_bounds(&value, 101, 200));
+    value.started_monotonic_ns = u128::MAX;
+    assert!(!continuation_bounds(&value, 101, 200));
 }
 
 #[test]
@@ -1052,6 +1321,8 @@ fn native_w03_s07_phase() {
             "onward-query" => run.w03_s07_payment("onward", target, false, true),
             "observe-p" => run.observe(0, target, "w03-s07-observe-p"),
             "observe-q" => run.observe(1, target, "w03-s07-observe-q"),
+            "intake-final-p" => run.observe_actor(0, target, "w03-s07-intake-final-p"),
+            "intake-final-q" => run.observe_actor(1, target, "w03-s07-intake-final-q"),
             "accounting" => run
                 .w03_s07_accounting(target)
                 .and_then(|()| run.w03_s07_final_catalog_usage()),

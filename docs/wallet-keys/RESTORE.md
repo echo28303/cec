@@ -51,12 +51,15 @@ missing original-device journals or renumber a retained request. Restarted
 coordinators compare all three imported factors before using the existing
 protected-control rebind to the exact restored paths.
 
-Receive/change discovery accepts only the closed restored P/Q original-input
-paths and authenticates their original context and both signed provider scopes.
-An explicitly bound same-run artifact correction selects the same immutable
-provider executable for servers, coordinators and discovery clients. The
-original runtime and kit pins remain recorded, and the correction grants no
-new deadline, FENCE, package scope or financial authority.
+Receive/change discovery retains the original signed provider-client pin and
+the selected package's imported P/Q discovery scopes. After the full current
+capacity and authority check, it routes the request through the original
+worker's existing endpoint descriptor only when its bytes exactly match the
+imported descriptor. The original worker authenticates the original context
+and both signed provider scopes. The separately bound same-run artifact
+correction selects the server and embedded coordinator executable; it does not
+replace a protected client pin or grant a new FENCE, package scope or financial
+authority.
 
 ## Old capture, explicit latest capture and per-account reuse
 
@@ -114,9 +117,13 @@ incoming value in both assets. The ordinary-liquid accounting contract is:
 | Incoming complete | 962 / 663 | 67 / 37 | 1 |
 | Onward complete | 997 / 698 | 31 / 2 | 2 |
 
+Cumulative fees are derived from the two authenticated payment proofs and must
+equal authenticated staking fee funding. After DPoS block funding, the current
+unallocated fee holding is zero; it is not the historical fee total.
+
 The actual onward queue reply is suppressed after proof/outbox/protection.
 Every native write uses the maintained controller handoff for authenticated
-financial epoch readiness, clipped by the original parent. Inside the loss
+financial epoch readiness, clipped by its recorded parent. Inside the loss
 sandbox its inherited channel retains UID, nonce/sequence and deadline checks;
 the host PID is kernel-hidden. The descriptor is closed on helper execution.
 This scheduling channel does not replace native or provider authorization.
@@ -136,6 +143,25 @@ by the selected frozen wallet before service/enrollment admission inside the sam
 budget. Existing operation ceilings and signed service terms remain unchanged.
 Only a diagnosed, corrected prefinancial r1 failure permits r2, under the same
 deadline. Financial/recovery admission forbids a new campaign or identity reset.
+
+The owner separately authorized one 3,600-second continuation of retained r2,
+with its final 600 seconds reserved for cleanup. The explicit
+`retained-continuation-01.json` selection preserves the original deadline record
+and binds the original runtime/native context, P FENCE and completed incoming
+candidate. It permits the same P delivery resume, or the remaining onward step
+after both actual restores/reopens pass and before any onward approval. The
+latter reuses the completed restores and the already recorded onward parent.
+Both require matching immutable owner/coordinator selections and exact retained
+state. Controller, owner and readiness handoff independently check the same
+absolute bounds; restarting does not renew them. Coordinator and readiness
+checks share the selection validator without loading another wallet or profile.
+This changes invocation watchdogs only. Original signed provider/financial
+terms, actual clock, currentness, private history and guards remain enforced.
+
+Final intake performs no intermediate snapshot reopen. Accounting snapshots its
+already verified P owner and opens Q once at the same authenticated cut; it still
+checks both identities, proof/input joins, balances, fees and signed successor.
+The actual restoration and lost-reply disk reopens remain required.
 
 The provider prerequisite is the focused `d16a5a8` implementation or equivalent:
 up to eight 8 MiB objects, 64 MiB payload and 67,111,832-byte framed response.

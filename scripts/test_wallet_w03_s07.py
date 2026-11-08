@@ -17,6 +17,44 @@ spec.loader.exec_module(s07)
 
 
 class S07Bounds(unittest.TestCase):
+    def test_retained_continuation_keeps_exact_window_context_and_cleanup(self):
+        root = s07.ROOTS[1]
+        original = {'started_monotonic_ns': 10**9, 'deadline_monotonic_ns': 10801 * 10**9}
+        start = 12000 * 10**9
+        value = dict(schema=s07.CONTINUATION_SCHEMA, root=str(root),
+                     original_deadline_sha256='11' * 32, original_runtime_sha256='22' * 32,
+                     native_manifest_sha256='33' * 32, original_admission_deadline_ns=10201 * 10**9,
+                     started_monotonic_ns=start, deadline_monotonic_ns=start + 3600 * 10**9,
+                     admission_deadline_monotonic_ns=start + 3000 * 10**9,
+                     retained_fence_sha256='44' * 32, incoming_candidate_sha256='55' * 32)
+        self.assertEqual(s07.continuation_window(value, original, root, start + 1),
+                         value['admission_deadline_monotonic_ns'])
+        for name, replacement in (
+                ('schema', 'other'), ('root', str(s07.ROOTS[0])),
+                ('original_admission_deadline_ns', 10202 * 10**9),
+                ('started_monotonic_ns', start + 1),
+                ('deadline_monotonic_ns', start + 3601 * 10**9),
+                ('admission_deadline_monotonic_ns', start + 3001 * 10**9),
+                ('incoming_candidate_sha256', 'not-a-digest')):
+            with self.subTest(field=name), self.assertRaises(RuntimeError):
+                s07.continuation_window({**value, name: replacement}, original, root, start + 1)
+        for now in (start - 1, value['admission_deadline_monotonic_ns'], value['deadline_monotonic_ns']):
+            with self.subTest(now=now), self.assertRaises(RuntimeError):
+                s07.continuation_window(value, original, root, now)
+        with self.assertRaises(RuntimeError):
+            s07.continuation_window({**value, 'extra': True}, original, root, start + 1)
+
+    def test_expired_original_record_stays_unchanged_and_does_not_self_authorize(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(s07, 'PARENT', Path(directory)):
+            first = s07.original_deadline(create=True, now=10**9, boot='test-boot')
+            path = Path(directory) / 'live-deadline.json'
+            original = path.read_bytes()
+            now = first['deadline_monotonic_ns'] + 10**9
+            self.assertEqual(s07.original_deadline(now=now, boot='test-boot', require_live=False), first)
+            with self.assertRaises(RuntimeError):
+                s07.original_deadline(now=now, boot='test-boot')
+            self.assertEqual(path.read_bytes(), original)
+
     def test_repeated_forecast_keeps_history_and_uses_remaining_original_budget(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

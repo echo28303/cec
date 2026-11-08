@@ -42,11 +42,7 @@ impl Run {
         })
     }
     fn archive_pin(&self, role: &str) -> Check<ArchiveWorkerPin> {
-        let p = if role == "provider" {
-            self.w03_s07_provider()?
-        } else {
-            self.role(role)?
-        };
+        let p = self.role(role)?;
         Ok(ArchiveWorkerPin {
             path: p.path,
             sha256: hash(&p.sha256_hex)?,
@@ -299,6 +295,31 @@ impl Run {
                     "resume-old-p-deliveries" => "engine-0-resume-05".to_owned(),
                     _ => format!("engine-{n}"),
                 });
+                let workspace = if phase == "resume-old-p-deliveries" {
+                    // Checker scratch is disposable DATA; preserve every failed
+                    // directory while resuming the same guarded financial state.
+                    let mut selected = None;
+                    for attempt in 0..256 {
+                        let candidate = if attempt == 0 {
+                            workspace.clone()
+                        } else {
+                            self.root
+                                .join("recovery-checks")
+                                .join(format!("engine-0-resume-05-attempt-{attempt}"))
+                        };
+                        match std::fs::symlink_metadata(&candidate) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                selected = Some(candidate);
+                                break;
+                            }
+                            Ok(_) => (),
+                            Err(_) => return Err("S07_RESUME_CHECK_WORKSPACE".into()),
+                        }
+                    }
+                    selected.ok_or("S07_FINITE_RESUME_CHECK_WORKSPACES")?
+                } else {
+                    workspace
+                };
                 if resume_old_p {
                     need(
                         matches!(std::fs::symlink_metadata(&workspace),
@@ -422,7 +443,7 @@ impl Run {
             "services":{"archive_codec":"dpos_i5_local_v1","current_local_plan":null,"endpoint_root":endpoint,"enrollment":pin(&endpoint.join("enrollment"))?,"receive_enrollment":pin(&material.join("enrollment"))?,
             "writer_context":pin(&root.join("writer-context"))?,"original":pin(&material.join("original"))?,"recovery_backend":pin(&material.join("software-backend"))?,"replacement_bootstrap":null,
             "clock":self.root.join("clock"),"recipients":recipients,"sender_key_cipher":pin(&material.join("change-key-cipher"))?,"discovery_original":pin(&material.join(if change {"change-discovery"}else{"receive-discovery"}))?,
-            "discovery_key_cipher":pin(&material.join(if change{"change-key-cipher"}else{"receive-key-cipher"}))?,"archive_worker":self.role("archive")?,"archive_verifier":self.role("verifier")?,"envelope_worker":self.role("envelope")?,"provider_worker":self.w03_s07_provider()?,"current_discovery_worker":null,"required_until":trust.required_until},
+            "discovery_key_cipher":pin(&material.join(if change{"change-key-cipher"}else{"receive-key-cipher"}))?,"archive_worker":self.role("archive")?,"archive_verifier":self.role("verifier")?,"envelope_worker":self.role("envelope")?,"provider_worker":self.role("provider")?,"current_discovery_worker":null,"required_until":trust.required_until},
             "release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][1]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
             "requests":null,"escrow_worker":null,"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":target}),
         )

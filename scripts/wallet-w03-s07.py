@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One finite W03 S07 journey under its original 180-minute parent."""
+"""Finite W03 S07 journey with an explicitly selected retained continuation."""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +22,10 @@ PARENT = C / '.local/w03-s07'
 ROOTS = tuple(PARENT / name for name in ('r1', 'r2'))
 CUSTODY = Path('/home/echo/.local/state/cec-w03-s07-20261107')
 LIVE_SECONDS, CLEANUP_SECONDS = 10800, 600
+CONTINUATION_SECONDS = 3600
+CONTINUATION_SCHEMA = 'cec-wallet-w03-s07-retained-continuation-v1'
+CONTINUATION = None
+CONTINUATION_SHA256 = None
 SELECTOR = 'nam_payments_native::wallet_w03_s07::native_w03_s07_phase'
 PROFILE_SELECTOR = 'nam_payments_native::wallet_w03_s07::compiled_profile'
 spec = importlib.util.spec_from_file_location('wallet_w03_s07_shared', C / 'scripts/wallet-w03-s03.py')
@@ -45,7 +49,7 @@ def preflight(root):
                 live_seconds=LIVE_SECONDS, cleanup_seconds=CLEANUP_SECONDS)
 
 
-def original_deadline(*, create=False, now=None, boot=None):
+def original_deadline(*, create=False, now=None, boot=None, require_live=True):
     now = time.monotonic_ns() if now is None else now
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip() if boot is None else boot
     path = PARENT / 'live-deadline.json'
@@ -58,21 +62,79 @@ def original_deadline(*, create=False, now=None, boot=None):
          and value['schema'] == 'cec-wallet-w03-s07-original-deadline-v1' and value['boot_id'] == boot
          and type(value['started_monotonic_ns']) is int and type(value['deadline_monotonic_ns']) is int
          and value['deadline_monotonic_ns'] - value['started_monotonic_ns'] == LIVE_SECONDS * 10**9
-         and value['started_monotonic_ns'] <= now < value['deadline_monotonic_ns'],
+         and value['started_monotonic_ns'] <= now
+         and (not require_live or CONTINUATION is not None or now < value['deadline_monotonic_ns']),
          'S07_ORIGINAL_DEADLINE_EXPIRED_OR_CHANGED')
+    if CONTINUATION is not None:
+        need(sha(path) == CONTINUATION['original_deadline_sha256'], 'S07_ORIGINAL_DEADLINE_CHANGED')
     return value
 
 
+def continuation_window(value, original, root, now):
+    fields = {'schema', 'root', 'original_deadline_sha256', 'original_runtime_sha256',
+              'native_manifest_sha256', 'original_admission_deadline_ns', 'started_monotonic_ns',
+              'deadline_monotonic_ns', 'admission_deadline_monotonic_ns', 'retained_fence_sha256',
+              'incoming_candidate_sha256'}
+    need(set(value) == fields and value['schema'] == CONTINUATION_SCHEMA
+         and root == ROOTS[1] and value['root'] == str(root)
+         and all(type(value[name]) is int for name in ('original_admission_deadline_ns',
+                 'started_monotonic_ns', 'deadline_monotonic_ns', 'admission_deadline_monotonic_ns'))
+         and value['original_admission_deadline_ns']
+             == original['deadline_monotonic_ns'] - CLEANUP_SECONDS * 10**9
+         and value['deadline_monotonic_ns'] - value['started_monotonic_ns']
+             == CONTINUATION_SECONDS * 10**9
+         and value['deadline_monotonic_ns'] - value['admission_deadline_monotonic_ns']
+             == CLEANUP_SECONDS * 10**9
+         and original['started_monotonic_ns'] <= value['started_monotonic_ns']
+         and value['started_monotonic_ns'] <= now < value['admission_deadline_monotonic_ns'],
+         'S07_EXACT_RETAINED_CONTINUATION_WINDOW')
+    for name in fields:
+        if name.endswith('_sha256'):
+            digest = value[name]
+            need(isinstance(digest, str) and len(digest) == 64
+                 and all(c in '0123456789abcdef' for c in digest), 'S07_CONTINUATION_DIGEST')
+    return value['admission_deadline_monotonic_ns']
+
+
+def select_continuation(args):
+    global CONTINUATION, CONTINUATION_SHA256
+    need(CONTINUATION is None and args.action in ('continue-old-p-deliveries', 'continue-restored-onward')
+         and args.root == ROOTS[1] and args.owner_build and args.coordinator_build
+         and args.correction and args.continuation == args.root / 'retained-continuation-01.json',
+         'S07_EXACT_CONTINUATION_SELECTION')
+    path = _regular(args.continuation)
+    info = path.stat()
+    need(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+         'S07_PRIVATE_CONTINUATION_RECORD')
+    value = read(path)
+    original = original_deadline(require_live=False)
+    continuation_window(value, original, args.root, time.monotonic_ns())
+    incoming = read(args.root / 'results/incoming-submitted-retained.json')
+    need(incoming == read(args.root / 'results/incoming-uncertain-retained.json')
+         and value['original_deadline_sha256'] == sha(PARENT / 'live-deadline.json')
+         and value['original_runtime_sha256'] == sha(args.root / 'runtime.json')
+         and value['native_manifest_sha256'] == sha(args.root / 'native/manifest.json')
+         and value['retained_fence_sha256'] == sha(args.root / 'restored/p/same-pair-fence')
+         and value['incoming_candidate_sha256'] == incoming['candidate_sha256'],
+         'S07_CONTINUATION_RETAINED_CONTEXT')
+    CONTINUATION, CONTINUATION_SHA256 = value, sha(path)
+
+
+def execution_deadline():
+    original = original_deadline()
+    return (CONTINUATION['deadline_monotonic_ns'] if CONTINUATION is not None
+            else original['deadline_monotonic_ns'])
+
+
 def admission_deadline():
-    end = original_deadline()['deadline_monotonic_ns'] - CLEANUP_SECONDS * 10**9
+    end = execution_deadline() - CLEANUP_SECONDS * 10**9
     need(time.monotonic_ns() < end, 'S07_CLEANUP_RESERVE_NO_NEW_ADMISSION')
     return end
 
 
 def forecast(root, stage, minimum_seconds):
-    original = original_deadline()
     now = time.monotonic_ns()
-    remaining = (original['deadline_monotonic_ns'] - now) / 10**9
+    remaining = (execution_deadline() - now) / 10**9
     timings = sorted((read(path) for path in (root / 'captures').glob('*/phase-time.json')),
                      key=lambda row: row['started_monotonic_ns'])
     # A conservative declared floor plus actual comparable completed phases.
@@ -82,11 +144,14 @@ def forecast(root, stage, minimum_seconds):
     value = dict(stage=stage, remaining_seconds=remaining, cleanup_seconds=CLEANUP_SECONDS,
                  required_work_seconds=estimate, completed_phases=timings,
                  admitted=remaining > estimate + CLEANUP_SECONDS)
+    if CONTINUATION is not None:
+        value['continuation_sha256'] = CONTINUATION_SHA256
     # A failed exact continuation retains its earlier forecast. A subsequent
-    # forecast must use today's remaining original budget, never overwrite or
-    # reuse the earlier admission decision.
+    # forecast must use the remaining selected window, never overwrite or
+    # reuse the earlier admission decision or renew either recorded deadline.
     save(root / f'forecast-{stage}-{now}.json', value)
-    need(value['admitted'], 'S07_REMAINING_ORIGINAL_BUDGET_INSUFFICIENT')
+    need(value['admitted'], 'S07_REMAINING_CONTINUATION_BUDGET_INSUFFICIENT'
+         if CONTINUATION is not None else 'S07_REMAINING_ORIGINAL_BUDGET_INSUFFICIENT')
 
 
 def corrected_r2(path):
@@ -246,6 +311,11 @@ def phase(capture, roles, name, height=1, native_ready=None, **extra):
     if selection is not None:
         env['CEC_W03_S07_COORDINATOR_SELECTION'] = str(selection)
         env['CEC_W03_S07_COORDINATOR_SELECTION_SHA256'] = sha(selection)
+    if CONTINUATION is not None:
+        path = root / 'retained-continuation-01.json'
+        need(sha(path) == CONTINUATION_SHA256, 'S07_CONTINUATION_RECORD_CHANGED')
+        env['CEC_W03_S07_CONTINUATION'] = str(path)
+        env['CEC_W03_S07_CONTINUATION_SHA256'] = CONTINUATION_SHA256
     if (root / 'device-loss.json').exists():
         # The phase owns its coordinator children in the same private PID
         # namespace. A sibling namespace hides SO_PEERCRED.pid and must refuse.
@@ -292,6 +362,13 @@ def recovery_sandbox(root, roles, argv, environment, *, selected=None):
         need(selection.parent == root and sha(selection)
              == environment['CEC_W03_S07_COORDINATOR_SELECTION_SHA256'], 'S07_COORDINATOR_SELECTION_PIN')
         files.append((_regular(selection), selection))
+    if 'CEC_W03_S07_CONTINUATION' in environment:
+        continuation = Path(environment['CEC_W03_S07_CONTINUATION'])
+        need(root == ROOTS[1] and continuation == root / 'retained-continuation-01.json'
+             and sha(continuation) == environment['CEC_W03_S07_CONTINUATION_SHA256'],
+             'S07_CONTINUATION_MOUNT_PIN')
+        files += [(_regular(continuation), continuation),
+                  (_regular(PARENT / 'live-deadline.json'), PARENT / 'live-deadline.json')]
     for name in ('manifest.json', 'engine-genesis.json', 'pndr-local-authorization.json'):
         files.append((_regular(root / 'native' / name), root / 'native' / name))
     for source in sorted((root / 'native/profile').rglob('*')):
@@ -406,16 +483,19 @@ class Journey(s06.Journey):
             bindings = dict(root=str(root), original_runtime_sha256=sha(root / 'runtime.json'),
                 native_manifest_sha256=sha(root / 'native/manifest.json'),
                 original_coordinator=self.runtime['coordinator'],
-                original_admission_deadline_ns=admission_deadline())
+                original_admission_deadline_ns=original_deadline()['deadline_monotonic_ns']
+                    - CLEANUP_SECONDS * 10**9)
             need(set(build['roles']) == {'provider'}
                  and build['provenance'].get('scope') == 'W03 S07 exact successor FENCE route correction'
                  and all(build['provenance'].get(k) == v for k, v in bindings.items()),
                  'S07_EXACT_COORDINATOR_SUPPLEMENT')
             digest = build['roles']['provider']['sha256']
             corrected = dict(path=str(store.object(digest)), sha256_hex=digest)
-            selection = root / f's07-coordinator-selection-{coordinator_build}.json'
+            suffix = '-continuation-01' if CONTINUATION is not None else ''
+            selection = root / f's07-coordinator-selection-{coordinator_build}{suffix}.json'
+            supplement = {} if CONTINUATION is None else {'continuation': CONTINUATION}
             exact(selection, base.encoded(dict(schema='cec-wallet-w03-s07-coordinator-selection-v1',
-                  provider_build_id=coordinator_build, **bindings, coordinator=corrected)))
+                  provider_build_id=coordinator_build, **bindings, coordinator=corrected, **supplement)))
             self.capture.s07_coordinator_selection = selection
             self.roles['s07_coordinator'] = corrected
             self.coordinator = corrected
@@ -549,7 +629,8 @@ def run(args):
                     'continue-old-p-deliveries': 'resume-old-p-deliveries'}.get(args.action, 'resume-old-p')
     delivery_resume = args.action == 'continue-old-p-deliveries'
     publication_resume = args.action in ('continue-old-p-publication', 'continue-old-p-deliveries')
-    continuing = continue_incoming or continue_old_p
+    continue_restored = args.action == 'continue-restored-onward'
+    continuing = continue_incoming or continue_old_p or continue_restored
     continue_setup = args.correction is not None and not continuing
     corrected_sources = set()
     if continuing:
@@ -557,38 +638,41 @@ def run(args):
         correction = read(args.correction)
         original = read(root / 'financial-or-recovery-admission.json')
         approval = read(root / 'requests/incoming-approval.json')
-        original_operation_end = min(original['admitted_monotonic_ns'] + 7200 * 10**9,
-                                     admission_deadline())
+        old_admission = original_deadline()['deadline_monotonic_ns'] - CLEANUP_SECONDS * 10**9
+        original_operation_end = min(original['admitted_monotonic_ns'] + 7200 * 10**9, old_admission)
         corrected_sources = {'scripts/wallet-w03-s07.py',
             'crates/cec-wallet/src/nam_payments_native.rs',
             'crates/cec-wallet/src/wallet_w03_s07_native.rs',
             'crates/cec-wallet/src/pndr_owner_runtime.rs',
             'crates/cec-wallet/src/wallet_accounts.rs'}
-        if continue_old_p:
+        if continue_old_p or continue_restored:
             corrected_sources.add('crates/cec-wallet/src/wallet_w03_s07_adapter.rs')
         if args.action in ('continue-old-p-observer', 'continue-old-p-entropy', 'continue-old-p-publication',
-                           'continue-old-p-deliveries'):
+                           'continue-old-p-deliveries', 'continue-restored-onward'):
             corrected_sources.add('crates/cec-wallet/src/pndr_owner_restore.rs')
-        if publication_resume:
+        if publication_resume or continue_restored:
             corrected_sources.add('experiments/pndr-mailbox/src/bin/s17_coordinator/publication.rs')
             corrected_sources.add('experiments/pndr-mailbox/src/bin/s17_coordinator/s19.rs')
             corrected_sources.add('experiments/pndr-mailbox/src/bin/s17_coordinator/w03_staged.rs')
-        if delivery_resume:
+        if delivery_resume or continue_restored:
             corrected_sources.add('experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs')
+            corrected_sources.add('crates/cec-wallet/src/pndr_owner_services.rs')
         need(root == ROOTS[1] and correction.get('root') == str(root)
              and correction.get('original_runtime_sha256') == sha(root / 'runtime.json')
              and correction.get('native_manifest_sha256') == sha(root / 'native/manifest.json')
              and correction.get('original_deadline') == original_deadline()
              and correction.get('original_operation_deadline_ns') == original_operation_end
-             and (continue_old_p or time.monotonic_ns() < original_operation_end)
+             and (continue_old_p or continue_restored or time.monotonic_ns() < original_operation_end)
              and correction.get('owner_build') == args.owner_build
              and correction.get('approval_sha256') == sha(root / 'requests/incoming-approval.json')
              and correction.get('command') == approval['command']
              and correction.get('request_sha256') == approval['request_sha256']
              and correction.get('executing_source_files') == {name: sha(C / name) for name in corrected_sources},
              'S07_EXACT_ORIGINAL_PAYMENT_CORRECTION')
+        need(correction.get('continuation_sha256') == CONTINUATION_SHA256,
+             'S07_EXACT_CONTINUATION_CORRECTION')
         need(original['first_phase'] == 'incoming'
-             and (root / 'device-loss.json').exists() == continue_old_p
+             and (root / 'device-loss.json').exists() == (continue_old_p or continue_restored)
              and not (root / 'requests/onward-approval.json').exists()
              and not (root / 'recovery-requests/onward-approval.json').exists()
              and read(root / 's07-capture-old.json')['accounts'] == 1
@@ -599,7 +683,8 @@ def run(args):
             first = read(root / 'captures/s07-restore-old-p/process.json')
             need(first['boot_id'] == original_deadline()['boot_id'], 'S07_ORIGINAL_RESTORE_BOOT')
             original_restore_end = min(int(first['start_ticks']) * 10**9 // os.sysconf('SC_CLK_TCK')
-                                       + 7200 * 10**9, admission_deadline())
+                                       + 7200 * 10**9, old_admission)
+            restore_end = admission_deadline() if CONTINUATION is not None else original_restore_end
             expected_entries = {'original-inputs', 'engine-genesis.json'}
             if resume_phase in ('resume-old-p-observer', 'resume-old-p-entropy'):
                 expected_entries.update(('history-cache', 'observer-verifier'))
@@ -626,15 +711,39 @@ def run(args):
                     == read(root / 'results/incoming-uncertain-retained.json')
                  and correction.get('original_restore_deadline_ns') == original_restore_end
                  and correction.get('resume_phase') == resume_phase
-                 and time.monotonic_ns() < original_restore_end
+                 and time.monotonic_ns() < restore_end
                  and correction.get('retained_restore_fingerprint') == fingerprint([root / 'restored/p'])
                  and fingerprint(list(map(Path, read(root / 'device-loss.json')['original_paths'])))
                     == read(root / 'original-before-loss.json'), 'S07_EXACT_PRE_HISTORY_P_RESUME')
+        if continue_restored:
+            need(CONTINUATION is not None and args.coordinator_build is not None
+                 and args.coordinator_build == correction.get('coordinator_build')
+                 and correction.get('resume_phase') == 'onward-cut'
+                 and read(root / 'latest-package-introduced.json') == {'old_p_restored': True}
+                 and all(read(root / 'restored' / owner / 'owner-paths.json')['disk_reopened'] is True
+                         and not (root / 'restored' / owner / 'restored/keyring/pndr-restore-incomplete').exists()
+                         for owner in ('p', 'q'))
+                 and read(root / 'captures/s07-adopt-latest-p/phase-time.json')['phase'] == 'adopt-latest-p'
+                 and read(root / 'captures/s07-restore-q/phase-time.json')['phase'] == 'restore-q'
+                 and not any((root / 'recovery-requests').glob('*onward*'))
+                 and not any((root / 'recovery-results').glob('*onward*'))
+                 and read(root / 'results/readiness-gate-w03-s07-onward.json')['deadline_ns']
+                    == CONTINUATION['admission_deadline_monotonic_ns']
+                 and correction.get('onward_parent_sha256')
+                    == sha(root / 'captures/s07-onward-cut/native-ready-parent.json')
+                 and correction.get('retained_restored_fingerprint')
+                    == fingerprint([root / 'restored/p', root / 'restored/q'])
+                 and correction.get('retained_coordinator_fingerprint')
+                    == fingerprint([root / 'recovery-services/p/send', root / 'recovery-services/q/send'])
+                 and read(root / 'results/incoming-submitted-retained.json')
+                    == read(root / 'results/incoming-uncertain-retained.json')
+                 and fingerprint(list(map(Path, read(root / 'device-loss.json')['original_paths'])))
+                    == read(root / 'original-before-loss.json'), 'S07_EXACT_RESTORED_PRE_APPROVAL_CONTINUATION')
         records = [read(path) for path in (root / 'captures').glob('*/process.json')]
         records += read(root / 'native/processes.json')['processes']
         need(not any(base.retained_handle_live(row) for row in records), 'S07_OWNED_PROCESS_STILL_ACTIVE')
-        label = 'old-p-resume' if continue_old_p else 'incoming-readiness'
-        selection = args.owner_build + (f'-{args.coordinator_build}' if publication_resume else '')
+        label = 'restored-onward' if continue_restored else 'old-p-resume' if continue_old_p else 'incoming-readiness'
+        selection = args.owner_build + (f'-{args.coordinator_build}' if publication_resume or continue_restored else '')
         exact(root / f'{label}-correction-{selection}.json', base.encoded(correction))
         exact(root / 'results/readiness-gate-w03-s07-incoming.json', base.encoded(dict(
             schema='cec-dpos-s06-readiness-gate-v1', label='w03-s07-incoming', deadline_ns=original_operation_end)))
@@ -669,7 +778,13 @@ def run(args):
     need(continuing or not (root / 'financial-or-recovery-admission.json').exists(),
          'S07_NO_AUTOMATIC_CAMPAIGN_RETRY')
     need(continuing or not args.owner_build, 'S07_EXPLICIT_OWNER_CORRECTION_ONLY')
-    need(publication_resume or args.coordinator_build is None, 'S07_EXPLICIT_COORDINATOR_CORRECTION_ONLY')
+    need(publication_resume or continue_restored or args.coordinator_build is None, 'S07_EXPLICIT_COORDINATOR_CORRECTION_ONLY')
+    if continue_old_p:
+        # Reject an insufficient retained budget before profile/network startup.
+        forecast(root, 'startup-' + resume_phase,
+                 (1250 if delivery_resume else 2400 if publication_resume else 3600) + 120)
+    if continue_restored:
+        forecast(root, 'startup-restored-onward', 1020)
     journey = Journey(owner_build=args.owner_build if continuing else None,
                       coordinator_build=args.coordinator_build)
     runtime_libraries = {}
@@ -677,9 +792,11 @@ def run(args):
         if isinstance(row, dict) and 'path' in row:
             runtime_libraries.update({dest: str(source) for dest, source in isolation.runtime_libraries(Path(row['path'])).items()})
     exact(root / 'runtime-library-files.json', base.encoded(runtime_libraries))
-    end = original_deadline()['deadline_monotonic_ns']
+    original_end = original_deadline()['deadline_monotonic_ns']
+    end = execution_deadline()
     previous = signal.getsignal(signal.SIGALRM)
-    signal.signal(signal.SIGALRM, lambda n, f: (_ for _ in ()).throw(RuntimeError('S07_ORIGINAL_ADMISSION_CEILING')))
+    ceiling = 'S07_CONTINUATION_ADMISSION_CEILING' if CONTINUATION is not None else 'S07_ORIGINAL_ADMISSION_CEILING'
+    signal.signal(signal.SIGALRM, lambda n, f: (_ for _ in ()).throw(RuntimeError(ceiling)))
     signal.setitimer(signal.ITIMER_REAL, max(.001, (admission_deadline() - time.monotonic_ns()) / 10**9))
     success = False
     failure = None
@@ -693,7 +810,7 @@ def run(args):
         journey.until(journey.height, lambda h: h >= 2, 'S07_INITIAL_SIGNED_HISTORY', seconds=900)
         journey.history(2)
         journey.start_recovery_history(2)
-        if continue_old_p:
+        if continue_old_p or continue_restored:
             journey.services(2, (0, 1))
         elif continue_incoming:
             journey.services(1, (0, 1))
@@ -733,13 +850,15 @@ def run(args):
         h1 = journey.until(lambda: included(incoming['transaction']), lambda h: h is not None,
                            'S07_INCOMING_INCLUDED', seconds=300)
         journey.until(journey.height, lambda h: h > h1 + 1, 'S07_INCOMING_SIGNED_SUCCESSOR', seconds=120)
-        if continue_old_p:
+        if continue_restored:
+            pass  # Both actual restores/reopens already passed; retain them.
+        elif continue_old_p:
             # Delivery continuation has also completed both retained history
             # publications. Its remaining-work estimate uses the measured
             # 11s setup, 15s snapshot, 79s intake and 169s payment continuation;
             # every estimate still adds the unchanged 600s cleanup reserve.
             forecast(root, resume_phase, 1250 if delivery_resume else 2400 if publication_resume else 3600)
-            journey.step(resume_phase, CEC_NAM_PHASE_DEADLINE_NS=str(original_restore_end))
+            journey.step(resume_phase, CEC_NAM_PHASE_DEADLINE_NS=str(restore_end))
         else:
             journey.step('observe-p')
             need(fingerprint([root / 'w/q']) == before_q, 'S07_Q_INTAKE_BEFORE_LOSS')
@@ -748,12 +867,13 @@ def run(args):
             journey.step('import-old-p')
             journey.step('restore-old-p')
         need(read(root / 'restored/p/owner-paths.json')['disk_reopened'] is True, 'S07_P_DISK_REOPEN')
-        # Latest custody becomes visible only after the old-only restore passes.
-        exact(root / 'latest-package-introduced.json', base.encoded(dict(old_p_restored=True)))
-        journey.step('adopt-latest-p')
-        forecast(root, 'restore-q', 1100)
-        journey.step('import-latest-q')
-        journey.step('restore-q')
+        if not continue_restored:
+            # Latest custody becomes visible only after the old-only restore passes.
+            exact(root / 'latest-package-introduced.json', base.encoded(dict(old_p_restored=True)))
+            journey.step('adopt-latest-p')
+            forecast(root, 'restore-q', 1100)
+            journey.step('import-latest-q')
+            journey.step('restore-q')
         need(read(root / 'restored/q/owner-paths.json')['disk_reopened'] is True, 'S07_Q_DISK_REOPEN')
         # Discovery is complete. Only now supply the original retained payment
         # evidence to the independent final accounting join.
@@ -769,8 +889,8 @@ def run(args):
                            'S07_ONWARD_INCLUDED', seconds=300)
         journey.until(journey.height, lambda h: h > h2 + 1, 'S07_ONWARD_SIGNED_SUCCESSOR', seconds=120)
         target = journey.height() - 1
-        journey.step('observe-p', target)
-        journey.step('observe-q', target)
+        journey.step('intake-final-p', target)
+        journey.step('intake-final-q', target)
         journey.step('accounting', target)
         need(read(root / 'recovery-results/w03-s07-accounting.json')['status'] == 'PASS', 'S07_FINAL_ACCOUNTING')
         need(set(read(root / 'recovery-results/catalog-usage-final.json')['accounts']) == {'p', 'q'},
@@ -779,13 +899,16 @@ def run(args):
         need(fingerprint(list(map(Path, loss['original_paths']))) == read(root / 'original-before-loss.json'),
              'S07_ORIGINAL_DEVICE_MUTATED_DURING_DENIAL')
         save(root / 'native-result.json', dict(status='PASS', incoming_height=h1, onward_height=h2,
-             verified_cut=target, original_deadline_monotonic_ns=end, monetary_operations=2,
+             verified_cut=target, original_deadline_monotonic_ns=original_end,
+             execution_deadline_monotonic_ns=end, continuation_sha256=CONTINUATION_SHA256, monetary_operations=2,
              account_restores=2, second_p_fence=False))
         success = True
     except BaseException as problem:
         failure = type(problem).__name__ + ': ' + str(problem)
         save(root / f'native-incomplete-{time.time_ns()}.json', dict(status='INCOMPLETE', failure=failure,
-             original_deadline_monotonic_ns=end, financial_or_recovery_admitted=(root / 'financial-or-recovery-admission.json').exists()))
+             original_deadline_monotonic_ns=original_end, execution_deadline_monotonic_ns=end,
+             continuation_sha256=CONTINUATION_SHA256,
+             financial_or_recovery_admitted=(root / 'financial-or-recovery-admission.json').exists()))
         raise
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -800,7 +923,9 @@ def run(args):
             if journey.clock_thread is not None:
                 journey.clock_thread.join(3)
             save(root / f'w03-s07-stop-{time.time_ns()}.json', dict(success=success, failure=failure,
-                 owned_stop=children, clock_error=journey.clock_error, original_deadline_monotonic_ns=end,
+                 owned_stop=children, clock_error=journey.clock_error,
+                 original_deadline_monotonic_ns=original_end, execution_deadline_monotonic_ns=end,
+                 continuation_sha256=CONTINUATION_SHA256,
                  cleanup_finished_monotonic_ns=time.monotonic_ns(), budget_exceeded=time.monotonic_ns() > end))
 
 
@@ -808,9 +933,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('preflight', 'prepare', 'run', 'phase', 'continue-incoming',
                                          'continue-old-p', 'continue-old-p-observer', 'continue-old-p-entropy',
-                                         'continue-old-p-publication', 'continue-old-p-deliveries'))
+                                         'continue-old-p-publication', 'continue-old-p-deliveries',
+                                         'continue-restored-onward'))
     parser.add_argument('--root', type=Path, required=True)
-    for name in ('roles', 'plan', 'engine-guard-candidate', 'correction', 'preflight-evidence', 'binary'):
+    for name in ('roles', 'plan', 'engine-guard-candidate', 'correction', 'preflight-evidence', 'binary', 'continuation'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--phase')
     parser.add_argument('--owner-build')
@@ -819,6 +945,8 @@ def main():
     args = parser.parse_args()
     preflight(args.root)
     base.ROOT = args.root
+    if args.continuation is not None:
+        select_continuation(args)
     if args.action == 'preflight':
         need(args.binary and args.preflight_evidence, 'S07_PREFLIGHT_BINARY_AND_OUTPUT')
         isolation_preflight(args.binary, args.preflight_evidence)

@@ -5124,12 +5124,15 @@ fn native_ready_owned_supervisor(
             "NATIVE_READY_W03_PARENT",
         )?;
         let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
-        return Ok(native_ready_w03_loss_parent(
-            &marker,
-            now,
-            number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?,
-            number("CEC_NAM_PHASE_DEADLINE_NS")?,
-        ));
+        let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
+        let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
+        if std::env::var_os("CEC_W03_S07_CONTINUATION").is_some() {
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            return wallet_w03_s07::retained_readiness_parent(&root, &marker, now, end, phase);
+            #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+            return Ok(false);
+        }
+        return Ok(native_ready_w03_loss_parent(&marker, now, end, phase));
     }
     if declared.is_some_and(|pid| pid <= 1 || pid != peer_pid) {
         return Ok(false);
