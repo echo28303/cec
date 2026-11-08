@@ -105,6 +105,19 @@ fn consume_marker(path: &Path, bytes: &[u8]) -> Result<()> {
         .and_then(|parent| parent.sync_all())
         .map_err(|_| WalletError::PersistenceUncertain)
 }
+/// Keep the original IPC object as borrowed JSON bytes: its lossless tagged
+/// decoder intentionally cannot deserialize through serde_json::Value.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginalRequest<'a> {
+    schema: &'a str,
+    local_request_id: &'a str,
+    #[serde(rename = "socket_path_sha256_hex")]
+    _socket_path_sha256_hex: &'a str,
+    request_sha256_hex: &'a str,
+    #[serde(borrow)]
+    request: &'a serde_json::value::RawValue,
+}
 impl Selection {
     fn evidence(&self) -> Result<()> {
         let root = Path::new(cec_core::pndr_swaps_s05_binding::RUN_ROOT);
@@ -168,17 +181,22 @@ impl Selection {
         ] {
             require(pin.path == expected)?;
         }
-        let request = json(&self.original_request)?;
-        let typed: RuntimeRequest = serde_json::from_value(request["request"].clone())
+        let request_bytes = self
+            .original_request
+            .private_bytes(262144)
+            .map_err(|_| WalletError::Artifact)?;
+        let request: OriginalRequest<'_> =
+            serde_json::from_slice(&request_bytes).map_err(|_| WalletError::Artifact)?;
+        let typed = crate::runtime_ipc::decode_request(request.request.get().as_bytes())
             .map_err(|_| WalletError::Artifact)?;
         require(
-            request["schema"] == "cec-wallet-runtime-client-request-v1"
-                && request["local_request_id"] == COMMAND
+            request.schema == "cec-wallet-runtime-client-request-v1"
+                && request.local_request_id == COMMAND
                 && typed.schema == crate::runtime_ipc::SCHEMA
                 && exact_original(&typed.command),
         )?;
         let request_hash = digest(&serde_json::to_vec(&typed).map_err(|_| WalletError::Artifact)?);
-        require(request["request_sha256_hex"] == request_hash)?;
+        require(request.request_sha256_hex == request_hash)?;
         let receipt = json(&self.original_receipt)?;
         require(
             receipt["schema"] == "cec-wallet-runtime-client-receipt-v1"
@@ -446,6 +464,62 @@ impl ClaimContinuation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "explicit retained config-only check; no wallet, services, queue or marker consumption"]
+    fn retained_original_claim_config_loads_without_wallet_or_consumption() {
+        let path = PathBuf::from(
+            std::env::var_os("CEC_SWAPS_S05_CLAIM_CONFIG_TEST")
+                .expect("explicit private config path"),
+        );
+        let root = Path::new(cec_core::pndr_swaps_s05_binding::RUN_ROOT);
+        assert_eq!(path, root.join("s05-native-claim-continue-config.json"));
+        let raw = crate::secret_store::read_private(&path, 262144).expect("private config bytes");
+        let config: OwnerRuntimeConfig =
+            serde_json::from_slice(&raw).expect("original runtime config codec");
+        let marker = root.join("w/q/swap-claim-continuation.used");
+        assert!(std::fs::symlink_metadata(&marker).is_err());
+        let selected = ClaimContinuation::load(&config)
+            .expect("retained exact continuation evidence")
+            .expect("explicit selection");
+        assert_eq!(
+            selected.selected.parent_deadline_monotonic_ns,
+            474342269359297
+        );
+        assert!(selected.deadline() > Instant::now());
+        assert!(!selected.used);
+        assert!(std::fs::symlink_metadata(&marker).is_err());
+        config
+            .swap_claim_continuation
+            .as_ref()
+            .unwrap()
+            .private_bytes(32768)
+            .expect("selection bytes remain immutable");
+    }
+    #[test]
+    fn original_claim_record_uses_lossless_ipc_bytes() {
+        let command = TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::ProtectiveClaim {
+                command_id: COMMAND.into(),
+                trade_id_hex: TRADE.into(),
+                fee: 1,
+            },
+        };
+        let request = RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command,
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let record = serde_json::json!({"schema":"cec-wallet-runtime-client-request-v1", "local_request_id":COMMAND,
+            "socket_path_sha256_hex":"11".repeat(32),"request_sha256_hex":digest(&bytes),"request":request});
+        let record_bytes = serde_json::to_vec(&record).unwrap();
+        let decoded: OriginalRequest<'_> = serde_json::from_slice(&record_bytes).unwrap();
+        let typed = crate::runtime_ipc::decode_request(decoded.request.get().as_bytes()).unwrap();
+        assert!(exact_original(&typed.command));
+        assert_eq!(
+            decoded.request_sha256_hex,
+            digest(&serde_json::to_vec(&typed).unwrap())
+        );
+    }
     #[test]
     fn original_claim_selection_rejects_other_commands_and_expired_parent() {
         let exact = TypedRuntimeCommand::Swap {

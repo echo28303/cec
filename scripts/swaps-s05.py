@@ -163,14 +163,14 @@ class Journey(native.Journey):
 
     def select_continuation(self,store,original_build,owner_build,path,expected,stage):
         """Select a compatible owner correction without changing enrolled roles."""
-        claim_stage = stage in ('query-claim','query-claim-socket-retry','resume-claim')
-        funding_resume = stage in ('resume-funding','query-claim','query-claim-socket-retry','resume-claim')
-        clocks = stage in ('resume-clocks','resume-funding','query-claim','query-claim-socket-retry','resume-claim')
-        need(stage in ('resume','resume-clocks','resume-funding','query-claim','query-claim-socket-retry','resume-claim') and path == ROOT/('continuation-query-claim-socket.json' if stage == 'query-claim-socket-retry' else 'continuation-query-claim.json' if stage == 'query-claim' else 'continuation-claim.json' if stage == 'resume-claim' else 'continuation-funding.json' if funding_resume else 'continuation-clocks.json' if clocks else 'continuation.json')
+        claim_stage = stage in ('query-claim','query-claim-socket-retry','resume-claim','resume-claim-codec')
+        funding_resume = stage in ('resume-funding','query-claim','query-claim-socket-retry','resume-claim','resume-claim-codec')
+        clocks = stage in ('resume-clocks','resume-funding','query-claim','query-claim-socket-retry','resume-claim','resume-claim-codec')
+        need(stage in ('resume','resume-clocks','resume-funding','query-claim','query-claim-socket-retry','resume-claim','resume-claim-codec') and path == ROOT/('continuation-claim-codec.json' if stage == 'resume-claim-codec' else 'continuation-query-claim-socket.json' if stage == 'query-claim-socket-retry' else 'continuation-query-claim.json' if stage == 'query-claim' else 'continuation-claim.json' if stage == 'resume-claim' else 'continuation-funding.json' if funding_resume else 'continuation-clocks.json' if clocks else 'continuation.json')
              and path.is_file() and not path.is_symlink() and sha(path) == expected,
              'S05_EXACT_CONTINUATION_SUPPLEMENT')
         selected = read(path)
-        need(selected.get('schema') == ('cec-swaps-s05-original-query-claim-socket-retry-v1' if stage == 'query-claim-socket-retry' else 'cec-swaps-s05-original-query-claim-v1' if stage == 'query-claim' else 'cec-swaps-s05-original-claim-continuation-v1' if stage == 'resume-claim' else 'cec-swaps-s05-original-funding-continuation-v1' if funding_resume else 'cec-swaps-s05-original-clock-continuation-v1' if clocks else 'cec-swaps-s05-original-continuation-v1')
+        need(selected.get('schema') == ('cec-swaps-s05-original-claim-codec-continuation-v1' if stage == 'resume-claim-codec' else 'cec-swaps-s05-original-query-claim-socket-retry-v1' if stage == 'query-claim-socket-retry' else 'cec-swaps-s05-original-query-claim-v1' if stage == 'query-claim' else 'cec-swaps-s05-original-claim-continuation-v1' if stage == 'resume-claim' else 'cec-swaps-s05-original-funding-continuation-v1' if funding_resume else 'cec-swaps-s05-original-clock-continuation-v1' if clocks else 'cec-swaps-s05-original-continuation-v1')
              and selected.get('root') == str(ROOT)
              and selected.get('owner_build_id') == owner_build,'S05_CONTINUATION_SCHEMA')
         _,owner = base.validated_build_selection(store,owner_build)
@@ -255,12 +255,12 @@ class Journey(native.Journey):
                 ('external-failed-claim-original-funding-prepare','external-failed-claim-sign',
                  'external-failed-claim-submit','external-failed-claim-interruption-query','external-failed-claim-query',
                  'alice-track-original-funding','bob-observe-public-preimage')}
-        if stage in ('query-claim-socket-retry','resume-claim'):
+        if stage in ('query-claim-socket-retry','resume-claim','resume-claim-codec'):
             required |= {'continuation-query-claim.json','continuation-query-claim-started.json',
                 'continuation-query-claim-native-advance.json','cleanup-1794180810555354274.json',
                 's05-native-claim-original-query-config.json','query-socket-quarantine.json'}
             required |= {f'captures/s05-query-original-claim/{name}' for name in ('process.json','stdout','stderr','wait.json')}
-        if stage == 'resume-claim':
+        if stage in ('resume-claim','resume-claim-codec'):
             required |= {'continuation-query-claim-socket.json','continuation-query-claim-socket-started.json',
                 'continuation-query-claim-socket-result.json','results/native-claim-original-query.json',
                 'results/native-claim-original-query-financial.json','s05-native-claim-original-query-attempt-1-actor.json',
@@ -270,6 +270,13 @@ class Journey(native.Journey):
                  and selected['query_cleanup_file'].startswith('cleanup-') and selected['query_cleanup_file'].endswith('.json'),
                  'S05_CLAIM_QUERY_CLEANUP_PATH')
             required.add(selected['query_cleanup_file'])
+        if stage == 'resume-claim-codec':
+            need(selected['query_cleanup_file'] == 'cleanup-1794181542007715829.json','S05_CODEC_ORIGINAL_QUERY_CLEANUP')
+            required |= {'continuation-claim.json','continuation-claim-started.json','continuation-claim-native-advance.json',
+                'cleanup-1794181790806281396.json','requests/native-claim-continue.json',
+                's05-native-claim-continue-config.json','results/native-claim-continue-financial.json',
+                'offline-capability-validation.json'}
+            required |= {f'captures/s05-command-native-claim-02/{name}' for name in ('process.json','stdout','stderr','wait.json')}
         need(type(selected.get('retained_files')) is dict and set(selected['retained_files']) == required,
              'S05_CONTINUATION_RETAINED_FILES')
         for name,digest in selected['retained_files'].items():
@@ -362,7 +369,7 @@ class Journey(native.Journey):
                  and handover['provenance']['native_manifest_sha256'] == sha(ROOT/'native/manifest.json'),
                  'S05_EXACT_HANDOVER_ASSEMBLER_CONTEXT')
             self.handover_assembler = str(store.object(handover['roles']['generator']['sha256']))
-        if stage in ('query-claim-socket-retry','resume-claim'):
+        if stage in ('query-claim-socket-retry','resume-claim','resume-claim-codec'):
             query_parent = read(ROOT/'continuation-query-claim-started.json')
             stopped = read(ROOT/'cleanup-1794180810555354274.json')
             wait = read(ROOT/'captures/s05-query-original-claim/wait.json')
@@ -397,7 +404,7 @@ class Journey(native.Journey):
                 need(not any(os.path.lexists(ROOT/name) for name in ('results/native-claim-original-query.json',
                      'results/native-claim-original-query-financial.json','s05-native-claim-original-query-actor.json',
                      's05-native-claim-original-query-attempt-1-actor.json')),'S05_FIRST_QUERY_FAILED_BEFORE_REPORT')
-        if stage == 'resume-claim':
+        if stage in ('resume-claim','resume-claim-codec'):
             query = read(ROOT/'results/native-claim-original-query.json')
             metrics = read(ROOT/'s05-native-claim-original-query-attempt-1-actor.json')
             query_stop = read(ROOT/selected['query_cleanup_file'])
@@ -419,6 +426,40 @@ class Journey(native.Journey):
                  and query_stop['success'] is True and query_stop['scope'] == 's05-query-claim-socket-retry'
                  and all(r['actual_exit'] == 0 and r['actual_signal'] is None for r in query_stop['owned_children']),
                  'S05_HEALTHY_ORIGINAL_CLAIM_QUERY_REQUIRED')
+        if stage == 'resume-claim-codec':
+            old_marker = read(ROOT/'continuation-claim-started.json')
+            old_config = read(ROOT/'s05-native-claim-continue-config.json')
+            stopped = read(ROOT/'cleanup-1794181790806281396.json')
+            wait = read(ROOT/'captures/s05-command-native-claim-02/wait.json')
+            exceptions = {r['label']:(r.get('actual_exit'),r.get('actual_signal')) for r in stopped['owned_children']
+                          if r.get('actual_exit') != 0 or r.get('actual_signal') is not None}
+            cap_hash = sha(ROOT/'w/q/swap-claim-continuation.json')
+            need(old_marker['supplement_sha256'] == sha(ROOT/'continuation-claim.json')
+                 and old_marker['original_parent_sha256'] == sha(ROOT/'controller-parent.json')
+                 and old_marker['original_claim_deadline_ns'] == read(ROOT/'captures/s05-command-native-claim/native-ready-parent.json')['deadline_monotonic_ns']
+                 and old_marker['deadline_monotonic_ns'] == old_marker['original_claim_deadline_ns']
+                 and old_marker['query_only'] is False
+                 and stopped['scope'] == 's05-resume-claim' and stopped['success'] is False
+                 and exceptions == {'s05-command-native-claim':(101,None)}
+                 and wait['actual_exit'] == 101 and wait['timed_out'] is False
+                 and old_config['swap_claim_continuation'] == dict(path=str(ROOT/'w/q/swap-claim-continuation.json'),sha256_hex=cap_hash),
+                 'S05_EXACT_PRE_ACTOR_CLAIM_CODEC_FAILURE')
+            need(not any(os.path.lexists(ROOT/name) for name in ('w/q/swap-claim-continuation.used',
+                 'results/native-claim-continue.json','s05-native-claim-continue-actor.json',
+                 's05-native-claim-continue-codec-actor.json','s05-native-claim-continue-codec-config.json',
+                 'results/native-claim-continue-codec.json','results/native-claim-continue-codec-financial.json')),
+                 'S05_CODEC_FAILURE_BEFORE_ACTOR_OR_CAP_USE')
+            original = read(ROOT/'results/native-claim-original-query-financial.json')
+            failed = read(ROOT/'results/native-claim-continue-financial.json')
+            for key in ('command_id','native_command','trade_id','branch','fee','transaction',
+                        'candidate_sha256','proof_sha256','frames','inputs'):
+                need(failed[key] == original[key],'S05_CODEC_ORIGINAL_FINANCIAL_'+key.upper())
+            validation = read(ROOT/'offline-capability-validation.json')
+            need(validation.get('schema') == 'cec-swaps-s05-offline-capability-validation-v1'
+                 and validation.get('status') == 'PASS' and validation.get('owner_build_id') == owner_build
+                 and validation.get('wallet_test_sha256') == owner['roles']['wallet_test']['sha256']
+                 and validation.get('failed_config_sha256') == sha(ROOT/'s05-native-claim-continue-config.json')
+                 and validation.get('cap_sha256') == cap_hash,'S05_ACTUAL_OFFLINE_CAPABILITY_LOAD_REQUIRED')
         return dict(value=selected,path=path,sha256=expected,owner_build_id=owner_build,clocks=clocks,funding_resume=funding_resume,claim_stage=stage if claim_stage else None,
                     trade=funding['swap']['trade_id_hex'],funding=funding['swap']['transaction_id_hex'])
 
@@ -503,7 +544,8 @@ class Journey(native.Journey):
         selection = self.continuation
         socket_retry = selection['claim_stage'] == 'query-claim-socket-retry'
         query_only = selection['claim_stage'] in ('query-claim','query-claim-socket-retry')
-        stem = 'continuation-query-claim-socket' if socket_retry else 'continuation-query-claim' if query_only else 'continuation-claim'
+        codec_retry = selection['claim_stage'] == 'resume-claim-codec'
+        stem = 'continuation-claim-codec' if codec_retry else 'continuation-query-claim-socket' if socket_retry else 'continuation-query-claim' if query_only else 'continuation-claim'
         marker = ROOT/f'{stem}-started.json'
         need(not os.path.lexists(marker),'S05_CONTINUATION_ALREADY_CONSUMED')
         original_phase = read(ROOT/'captures/s05-command-native-claim/native-ready-parent.json')['deadline_monotonic_ns']
@@ -560,14 +602,15 @@ class Journey(native.Journey):
                         original_claim_deadline_ns=original_phase,supplement_sha256=selection['sha256']))
                 else:
                     original = read(ROOT/'results/native-claim-original-query-financial.json')
-                    claimed = self.command('native-claim-continue',1,
+                    label = 'native-claim-continue-codec' if codec_retry else 'native-claim-continue'
+                    claimed = self.command(label,1,
                         dict(op='continue',command_id='08f3f999ac683faf46af2490cac9571e'),original_label='native-claim',
                         claim_continuation=ROOT/'w/q/swap-claim-continuation.json')
-                    metrics = read(ROOT/'s05-native-claim-continue-actor.json')
+                    metrics = read(ROOT/f's05-{label}-actor.json')
                     need(metrics['outcome'] == 'stopped' and metrics['terminal_error'] is None
                          and metrics['proof_jobs_started'] == metrics['worker_failures'] == 0,
                          'S05_ORIGINAL_CLAIM_CONTINUATION_ZERO_NEW_PROOFS')
-                    current = read(ROOT/'results/native-claim-continue-financial.json')
+                    current = read(ROOT/'results'/f'{label}-financial.json')
                     for field in ('command_id','native_command','trade_id','branch','fee','transaction',
                                   'candidate_sha256','proof_sha256','frames','inputs'):
                         need(current[field] == original[field],'S05_ORIGINAL_CLAIM_CONTINUATION_'+field.upper())
@@ -578,7 +621,7 @@ class Journey(native.Journey):
                 success = True
         finally:
             self.capture.deadline_ns = self.total_deadline_ns
-            self.shutdown(success,'s05-query-claim-socket-retry' if socket_retry else 's05-query-claim' if query_only else 's05-resume-claim')
+            self.shutdown(success,'s05-query-claim-socket-retry' if socket_retry else 's05-query-claim' if query_only else 's05-resume-claim-codec' if codec_retry else 's05-resume-claim')
         if success and not query_only: self.verify_final()
 
     def fee_assemble(self,request):
@@ -668,7 +711,7 @@ class Journey(native.Journey):
         result = ROOT/'results'/f'{label}.json'
         selected_cap = {}
         if claim_continuation is not None:
-            need(self.continuation is not None and self.continuation['claim_stage'] == 'resume-claim'
+            need(self.continuation is not None and self.continuation['claim_stage'] in ('resume-claim','resume-claim-codec')
                  and claim_continuation == ROOT/'w/q/swap-claim-continuation.json'
                  and sha(claim_continuation) == self.continuation['value']['retained_files']['w/q/swap-claim-continuation.json']
                  and original_label == 'native-claim' and operation['op'] == 'continue',
@@ -897,7 +940,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare','run','phase','resume','resume-clocks','resume-funding','query-claim','query-claim-socket-retry','resume-claim'))
+    parser.add_argument('action',choices=('prepare','run','phase','resume','resume-clocks','resume-funding','query-claim','query-claim-socket-retry','resume-claim','resume-claim-codec'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path); parser.add_argument('--plan',type=Path)
     parser.add_argument('--engine-guard-candidate',type=Path); parser.add_argument('--phase'); parser.add_argument('--height',type=int,default=1)
@@ -907,7 +950,7 @@ def main():
     base.ROOT = ROOT
     if args.action == 'prepare': prepare(args)
     else:
-        stage = args.action if args.action in ('resume','resume-clocks','resume-funding','query-claim','query-claim-socket-retry','resume-claim') else None
+        stage = args.action if args.action in ('resume','resume-clocks','resume-funding','query-claim','query-claim-socket-retry','resume-claim','resume-claim-codec') else None
         journey = Journey(args.owner_build,args.supplement,args.supplement_sha256,stage)
         if stage is not None: journey.continue_original()
         elif args.action == 'phase': phase(journey.capture,journey.roles,args.phase,args.height)
