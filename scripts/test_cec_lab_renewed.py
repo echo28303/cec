@@ -1830,15 +1830,16 @@ class S06FastControllerTests(unittest.TestCase):
 
     def test_controller_correction_admission_is_same_fixture_and_action_bounded(self):
         roots = (Path('/isolated/preflight-01'),Path('/isolated/run-01'))
-        ns = self.load(roots[0],'main'); events = []; constructed = []
+        ns = self.load(roots[0],'main','require_unbound_owner_ipc'); events = []; constructed = []
         ns['ROOTS'] = roots
+        ns['os'] = os
         ns['Journey'] = lambda **kw:(constructed.append(kw) or types.SimpleNamespace(execute_s06=lambda **flags:events.append(flags),
             original_controller_sha256='original',plan=dict(clock={}),runtime=dict(roles={})))
         class Parser:
             def add_argument(self,*a,**kw):pass
             def parse_args(self):return selected
         ns['argparse'] = types.SimpleNamespace(ArgumentParser=lambda **kw:Parser())
-        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None,provider_daemon_build=None)
+        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None,provider_daemon_build=None,fee_continuation=False)
         ns['main'](); self.assertEqual(events,[dict(cold=True)])
         for root,action,error in [(roots[0],'run','S06_CONTROLLER_ACTION'),
                                   (Path('/retired/run-04'),'cold-preflight','S06_EXACT_ROOT')]:
@@ -2047,6 +2048,102 @@ class S06FastControllerTests(unittest.TestCase):
                     ns['transfer_gate'](runner,'retain-exact-redemption-fee')
                 self.assertFalse((root/'results/fee-transfer-continuation-started.json').exists())
 
+    def measured_fee_fixture(self,root):
+        ns,runner,prior,selection = self.fee_continuation_fixture(root)
+        ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+        started = root/'results/fee-transfer-continuation-started.json'
+        now = prior['deadline_ns']+10**9
+        ns['time'] = types.SimpleNamespace(monotonic_ns=lambda:now)
+        value = {**prior,'schema':'cec-dpos-s06-fee-measured-continuation-v1',
+                 'issued_ns':now,'deadline_ns':now+840*10**9,
+                 'previous_selection_sha256':ns['sha'](selection),
+                 'previous_started_sha256':ns['sha'](started)}
+        measured = root/'results/fee-transfer-measured-continuation.json'
+        measured.write_text(json.dumps(value))
+        return ns,runner,value,measured,selection,started
+
+    def test_measured_fee_window_preserves_originals_and_cannot_refill(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            ns,runner,value,selection,prior,started=self.measured_fee_fixture(root)
+            kept={p:p.read_bytes() for p in [prior,started,*(root/name for name in value['bindings'])]}
+            gate=ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+            self.assertEqual(gate,'transfer-retain-exact-redemption-fee-measured-continuation')
+            self.assertEqual(runner.readiness_gate(gate)['deadline_ns'],value['deadline_ns'])
+            self.assertEqual(ns['transfer_gate'](runner,'retain-exact-redemption-fee'),gate)
+            value['deadline_ns']+=10**9;selection.write_text(json.dumps(value))
+            with self.assertRaisesRegex(RuntimeError,'^RETAINED_BYTES_CHANGED$'):
+                ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+            self.assertEqual({p:p.read_bytes() for p in kept},kept)
+            runner.fee_continuation=False
+            self.assertEqual(ns['transfer_gate'](runner,'retain-exact-redemption-fee'),
+                             'transfer-retain-exact-redemption-fee')
+
+    def test_measured_fee_window_refuses_changed_history_and_limits(self):
+        cases=[('prior-hash','S06_MEASURED_FEE_PRIOR_RECORDS'),
+               ('started-hash','S06_MEASURED_FEE_PRIOR_RECORDS'),
+               ('changed-approval','S06_MEASURED_FEE_PRIOR_WINDOW'),
+               ('unexpired-prior','S06_MEASURED_FEE_PRIOR_WINDOW'),
+               ('limit','S06_FEE_CONTINUATION_BOUNDED_WINDOW'),
+               ('expired','S06_FEE_CONTINUATION_BOUNDED_WINDOW'),
+               ('global','S06_MEASURED_FEE_PRIOR_WINDOW')]
+        for kind,error in cases:
+            with self.subTest(kind=kind),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary)
+                ns,runner,value,selection,prior,started=self.measured_fee_fixture(root)
+                if kind=='prior-hash':value['previous_selection_sha256']='00'*32
+                if kind=='started-hash':value['previous_started_sha256']='00'*32
+                if kind=='changed-approval':
+                    name='requests/retain-exact-redemption-fee-approval.json'
+                    (root/name).write_text('{"changed":true}')
+                    value['bindings'][name]=ns['sha'](root/name)
+                if kind=='unexpired-prior':value['issued_ns']=json.loads(prior.read_text())['deadline_ns']-1
+                if kind=='limit':value['deadline_ns']=value['issued_ns']+901*10**9
+                if kind=='expired':value['deadline_ns']=value['issued_ns']
+                if kind=='global':value['original_global_deadline_ns']+=1
+                selection.write_text(json.dumps(value))
+                with self.assertRaisesRegex(RuntimeError,'^'+error+'$'):
+                    ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+                self.assertFalse((root/'results/fee-transfer-measured-continuation-started.json').exists())
+
+    def test_fee_owner_timer_unwinds_existing_cleanup_and_refuses_expiry(self):
+        import signal
+        ns=self.load(Path('/unused'),'execute_fee_continuation');ns['signal']=signal
+        events=[]
+        def execute(**flags):
+            self.assertEqual(flags,dict(cold=False));events.append('started')
+            try:time.sleep(1)
+            finally:events.append('guarded-cleanup')
+        runner=types.SimpleNamespace(capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+30_000_000),execute_s06=execute)
+        previous=signal.getsignal(signal.SIGALRM)
+        with self.assertRaisesRegex(SystemExit,'^S06_FEE_CONTINUATION_WINDOW_EXPIRED$'):
+            ns['execute_fee_continuation'](runner)
+        self.assertEqual(events,['started','guarded-cleanup'])
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.0,0.0))
+        self.assertEqual(signal.getsignal(signal.SIGALRM),previous)
+        with self.assertRaisesRegex(RuntimeError,'^S06_FEE_CONTINUATION_BOUNDED_WINDOW$'):
+            ns['execute_fee_continuation'](runner)
+        self.assertEqual(events,['started','guarded-cleanup'])
+        # Exercise the real finally's first statement: a normal work return
+        # must disarm the owned timer before cleanup crosses its deadline.
+        tree=ast.parse(DRIVER.with_name('dpos-s06.py').read_text())
+        method=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='execute_s06')
+        final=next(n for n in method.body if isinstance(n,ast.Try)).finalbody
+        cancel=compile(ast.Module(body=final[:1],type_ignores=[]),str(DRIVER),'exec')
+        def normal(**flags):
+            try:events.append('normal-return')
+            finally:
+                exec(cancel,dict(self=runner,signal=signal))
+                time.sleep(.06)
+                events.append('cleanup-crossed-work-deadline')
+        runner.execute_s06=normal
+        runner.capture.deadline_ns=time.monotonic_ns()+30_000_000
+        ns['execute_fee_continuation'](runner)
+        self.assertEqual(events[-2:],['normal-return','cleanup-crossed-work-deadline'])
+        self.assertFalse(runner.fee_continuation_timer)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.0,0.0))
+        self.assertEqual(signal.getsignal(signal.SIGALRM),previous)
+
     def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -2171,7 +2268,10 @@ class S06ControllerReuseTests(unittest.TestCase):
         body = matches[0]
         first = next(i for i,n in enumerate(body) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == start for t in n.targets))
         last = next(i for i,n in enumerate(body[first:],first) if (isinstance(n,ast.FunctionDef) and n.name == end) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id == end for t in n.targets)))
-        return compile(ast.Module(body=body[first:last],type_ignores=[]),str(source),'exec')
+        # Keep the controller's real function scope, including early returns.
+        wrapper = ast.parse('def test_tail():\n    pass\nglobals().update(test_tail() or {})\n')
+        wrapper.body[0].body = body[first:last] + ast.parse('return locals()').body
+        return compile(ast.fix_missing_locations(wrapper),str(source),'exec')
 
     def test_reused_cuts_follow_producers_and_keep_original_maturity(self):
         with tempfile.TemporaryDirectory() as temporary:
