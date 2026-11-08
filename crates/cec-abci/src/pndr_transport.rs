@@ -61,10 +61,8 @@ fn remaining(deadline: Instant) -> std::io::Result<Duration> {
 
 fn s28_request_budget(op: u8) -> Duration {
     // Publication and ESCAPE's fresh complete coverage check have the same
-    // finite workload under a history/release scope.
-    // A scope may restrict admission; it must not silently replace this reply
-    // budget with a shorter watchdog. admitted_deadline still requires the
-    // whole operation to fit the original parent before any dispatch.
+    // finite reply allowance. ESCAPE may use a shorter explicit parent;
+    // publication and other operations still require their full allowance.
     // This extends no parent, service lifetime or financial validity.
     Duration::from_secs(if matches!(op, 3 | 17) { 600 } else { 120 })
 }
@@ -83,7 +81,18 @@ fn admitted_deadline(budget: Duration) -> Result<Instant> {
 
 fn admitted_s28_deadline(op: u8) -> Result<Instant> {
     let budget = s28_request_budget(op);
-    admitted_deadline(budget).inspect_err(|_| {
+    let admitted = match (op, current_request_deadline()) {
+        // The allowance is an upper bound, not an ESCAPE validity period.
+        // Keep the exact parent as the whole-exchange deadline when shorter;
+        // a lost reply after dispatch remains an unknown durable decision.
+        (17, Some(parent)) => Instant::now()
+            .checked_add(budget)
+            .map(|deadline| deadline.min(parent))
+            .filter(|deadline| *deadline > Instant::now())
+            .ok_or(Error::Unavailable),
+        _ => admitted_deadline(budget),
+    };
+    admitted.inspect_err(|_| {
         let parent_remaining = current_request_deadline().map_or_else(
             || "none".to_owned(),
             |parent| parent.saturating_duration_since(Instant::now()).as_millis().to_string(),
@@ -421,6 +430,15 @@ fn selected_exchange_bounded(
     diagnose_status: bool,
 ) -> Result<Vec<u8>> {
     let started = Instant::now();
+    // Connection/setup can consume the last of an admitted ESCAPE parent.
+    // This refusal precedes all request bytes; later I/O errors stay UNKNOWN.
+    if op == 17 && started >= deadline {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "PNDR_NATIVE_TRANSPORT_REFUSAL op=17 phase=BEFORE_WRITE error=Unavailable dispatched=false",
+        );
+        return Err(Error::Unavailable);
+    }
     let ambiguous = || {
         if matches!(op, 3 | 17) {
             Error::UnknownDecision
@@ -871,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn s28_full_workload_budgets_require_full_fit_in_original_parent() {
+    fn s28_only_escape_can_use_a_shorter_explicit_parent() {
         assert!(current_request_deadline().is_none());
         for op in 0..=u8::MAX {
             if !matches!(op, 3 | 17) {
@@ -883,27 +901,119 @@ mod tests {
             assert_eq!(budget, Duration::from_secs(600));
             let now = Instant::now();
             {
-                let _short = request_deadline_scope(now + Duration::from_secs(119));
-                assert_eq!(admitted_s28_deadline(op), Err(Error::Unavailable));
+                let short = now + Duration::from_secs(119);
+                let _short = request_deadline_scope(short);
+                assert_eq!(
+                    admitted_s28_deadline(op),
+                    if op == 17 {
+                        Ok(short)
+                    } else {
+                        Err(Error::Unavailable)
+                    }
+                );
+                assert_eq!(admitted_s28_deadline(24), Err(Error::Unavailable));
             }
             {
-                let _parent = request_deadline_scope(now + Duration::from_secs(121));
-                assert_eq!(admitted_s28_deadline(op), Err(Error::Unavailable));
+                let parent = now + Duration::from_secs(121);
+                let _parent = request_deadline_scope(parent);
+                assert_eq!(
+                    admitted_s28_deadline(op),
+                    if op == 17 {
+                        Ok(parent)
+                    } else {
+                        Err(Error::Unavailable)
+                    }
+                );
                 assert!(admitted_s28_deadline(24).is_ok());
             }
             {
                 let parent = now + Duration::from_secs(601);
                 let _parent = request_deadline_scope(parent);
-                assert!(admitted_s28_deadline(op).unwrap() <= parent);
+                let before = Instant::now();
+                let deadline = admitted_s28_deadline(op).unwrap();
+                assert!(deadline >= before + budget && deadline <= Instant::now() + budget);
+                assert!(deadline <= parent);
                 let short = now + Duration::from_secs(119);
                 let _short = request_deadline_scope(short);
                 let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
                 assert_eq!(current_request_deadline(), Some(short));
-                assert_eq!(admitted_s28_deadline(op), Err(Error::Unavailable));
+                assert_eq!(
+                    admitted_s28_deadline(op),
+                    if op == 17 {
+                        Ok(short)
+                    } else {
+                        Err(Error::Unavailable)
+                    }
+                );
             }
             assert!(current_request_deadline().is_none());
             assert_eq!(s28_request_budget(op), budget);
+            let before = Instant::now();
+            let unscoped = admitted_s28_deadline(op).unwrap();
+            assert!(unscoped >= before + budget && unscoped <= Instant::now() + budget);
         }
+    }
+
+    #[test]
+    fn escape_short_parent_completes_exact_transport_reply() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        // Transport DATA only: Authority independently authenticates the
+        // actual signed ESCAPE decision after this framing layer returns.
+        let body = b"exact original ESCAPE intent DATA";
+        let reply = b"ESCAPE decision DATA";
+        let peer = std::thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).unwrap();
+            assert_eq!(
+                request,
+                [REQUEST, &[17], &(body.len() as u64).to_be_bytes(), body].concat()
+            );
+            server.write_all(RESPONSE).unwrap();
+            server.write_all(&[0]).unwrap();
+            server
+                .write_all(&(reply.len() as u64).to_be_bytes())
+                .unwrap();
+            server.write_all(reply).unwrap();
+        });
+        let parent = Instant::now() + Duration::from_secs(2);
+        let _scope = request_deadline_scope(parent);
+        let deadline = admitted_s28_deadline(17).unwrap();
+        assert_eq!(deadline, parent);
+        let result = selected_exchange(client, 17, body, deadline);
+        peer.join().unwrap();
+        assert_eq!(result.unwrap(), reply);
+        assert_eq!(current_request_deadline(), Some(parent));
+    }
+
+    #[test]
+    fn escape_expired_parent_and_prewrite_expiry_send_no_request() {
+        let expired = Instant::now() - Duration::from_millis(1);
+        {
+            let _scope = request_deadline_scope(expired);
+            assert_eq!(admitted_s28_deadline(17), Err(Error::Unavailable));
+        }
+        // Expire a successfully admitted request during connection/setup.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let parent = Instant::now() + Duration::from_millis(10);
+        let _scope = request_deadline_scope(parent);
+        let deadline = admitted_s28_deadline(17).unwrap();
+        assert_eq!(deadline, parent);
+        while Instant::now() < parent {
+            std::thread::sleep(parent.saturating_duration_since(Instant::now()));
+        }
+        assert_eq!(
+            selected_exchange(client, 17, b"must not be dispatched", deadline),
+            Err(Error::Unavailable)
+        );
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).unwrap();
+        assert!(received.is_empty());
     }
     #[test]
     fn request_scope_takes_minimum_restores_and_does_not_cross_threads() {
@@ -959,7 +1069,14 @@ mod tests {
                 }
             });
             let start = Instant::now();
-            let result = selected_exchange(client, op, &[], start + Duration::from_millis(80));
+            let deadline = start + Duration::from_millis(80);
+            let _scope = request_deadline_scope(deadline);
+            let deadline = if op == 17 {
+                admitted_s28_deadline(op).unwrap()
+            } else {
+                deadline
+            };
+            let result = selected_exchange(client, op, &[], deadline);
             assert_eq!(
                 result,
                 Err(if matches!(op, 3 | 17) {

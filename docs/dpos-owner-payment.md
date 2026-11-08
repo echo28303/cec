@@ -249,6 +249,13 @@ timer bounds startup and polling as well as wallet phases, and is disarmed befor
 guarded cleanup. Old gates, decisions and UNKNOWN locks are never overwritten;
 reopening the same selection cannot refill its deadline.
 
+Native ESCAPE treats its 600-second transport allowance as a ceiling when an
+explicit parent has less time remaining. Admission and all I/O use the earlier
+deadline. Expiry before the first write refuses without dispatch; a timeout after
+possible dispatch remains UNKNOWN and requires exact-original reconciliation.
+Publication and other operations retain their existing admission budgets. This
+does not extend a controller, funded service, proof or financial validity period.
+
 Provider integrity audits reuse index/retry metadata only within the same locked
 audit. Large stores check disjoint object ranges with at most eight workers,
 bounded by available parallelism and object count. Every physical object remains
