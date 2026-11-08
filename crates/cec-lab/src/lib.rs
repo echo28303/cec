@@ -57,6 +57,7 @@ pub fn profile_identity() -> Result<Value> {
         "dpos_p9_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP9Local::identity()),
         "dpos_p10_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP10Local::identity()),
         "dpos_p11_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP11Local::identity()),
+        "swaps_s04_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::SwapsS04Local::identity()),
         "dpos_s06_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposS06Local::identity()),
         "nam_s12_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::NamS12Local::identity()),
         "nam_s12_service_capacity_hex": hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
@@ -171,6 +172,11 @@ pub struct Plan {
     pub dpos_s06: Option<DposI5Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpos_s06_binding: Option<Value>,
+    /// Exact fixed-four S04 original services and wallet recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swaps_s04: Option<DposI5Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swaps_s04_binding: Option<Value>,
     /// Measured immutable consensus work policy, required before S10 identities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_policy: Option<MeasuredPolicy>,
@@ -299,6 +305,7 @@ impl Plan {
             self.nam_s10.is_some(),
             self.nam_s12.is_some(),
             self.dpos_s06.is_some(),
+            self.swaps_s04.is_some(),
         ]
         .into_iter()
         .filter(|selected| *selected)
@@ -307,22 +314,39 @@ impl Plan {
         {
             return Err("LAB_DPOS_PROFILE_SELECTION".into());
         }
-        let nam_fee = self.nam_s10.is_some() || self.nam_s12.is_some() || self.dpos_s06.is_some();
+        let nam_fee = self.nam_s10.is_some()
+            || self.nam_s12.is_some()
+            || self.dpos_s06.is_some()
+            || self.swaps_s04.is_some();
         if self.nam_s10.is_some() != self.nam_s10_binding.is_some()
             || self.nam_s12.is_some() != self.nam_s12_binding.is_some()
             || self.dpos_s06.is_some() != self.dpos_s06_binding.is_some()
+            || self.swaps_s04.is_some() != self.swaps_s04_binding.is_some()
             || nam_fee != self.resource_policy.is_some()
             || nam_fee != self.local.optional_selection.is_some()
         {
             return Err("LAB_NAM_S10_BINDING_POLICY_SELECTION".into());
         }
         if let Some(config) = self
-            .dpos_s06
+            .swaps_s04
             .as_ref()
+            .or(self.dpos_s06.as_ref())
             .or(self.nam_s12.as_ref())
             .or(self.nam_s10.as_ref())
         {
-            let binding = if self.dpos_s06.is_some() {
+            let binding = if self.swaps_s04.is_some() {
+                if self.local.checkpoint_interval_ms
+                    != cec_core::pndr_s28_capacity::SwapsS04Local::BLOCK_INTERVAL_MS
+                {
+                    return Err("LAB_SWAPS_S04_BLOCK_INTERVAL".into());
+                }
+                config.validate_profile(cec_core::pndr_s28_capacity::SwapsS04Local::identity())?;
+                cec_core::pndr_swaps_s04_binding::verify(
+                    self.swaps_s04_binding
+                        .as_ref()
+                        .ok_or("LAB_SWAPS_S04_BINDING")?,
+                )?
+            } else if self.dpos_s06.is_some() {
                 if self.local.checkpoint_interval_ms
                     != cec_core::pndr_s28_capacity::DposS06Local::BLOCK_INTERVAL_MS
                 {
@@ -592,7 +616,8 @@ impl Plan {
                             || self.dpos_p11.is_some()
                             || self.nam_s10.is_some()
                             || self.nam_s12.is_some()
-                            || self.dpos_s06.is_some())
+                            || self.dpos_s06.is_some()
+                            || self.swaps_s04.is_some())
                             && name == "dave")
                         && !(self.dpos_p6.is_some()
                             && ["sender", "recipient", "onward"].contains(&name.as_str()))
@@ -762,6 +787,22 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     check_run(run)?;
     request.plan.validate()?;
     let plan = &request.plan;
+    if plan.swaps_s04.is_some() {
+        let binding = cec_core::pndr_swaps_s04_binding::verify(
+            plan.swaps_s04_binding
+                .as_ref()
+                .ok_or("LAB_SWAPS_S04_BINDING")?,
+        )?;
+        let root = run.parent().ok_or("LAB_SWAPS_S04_ROOT")?;
+        if !cec_core::pndr_swaps_s04_binding::is_fixture_root(root)
+            || binding
+                .owners
+                .iter()
+                .any(|owner| !owner.owner_root.starts_with(root))
+        {
+            return Err("LAB_SWAPS_S04_ROOT".into());
+        }
+    }
     if plan.dpos_s06.is_some() {
         let binding = cec_core::pndr_dpos_s06_binding::verify(
             plan.dpos_s06_binding.as_ref().ok_or("LAB_S06_BINDING")?,
@@ -796,10 +837,13 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         || plan.nam_s10.is_some()
         || plan.nam_s12.is_some()
         || plan.dpos_s06.is_some()
+        || plan.swaps_s04.is_some()
     {
         let bundle: DposGenesisBundle = read_json(&run.join("dpos-genesis-output.json"))?;
         if bundle.schema
-            != if plan.dpos_s06.is_some() {
+            != if plan.swaps_s04.is_some() {
+                "cec-swaps-s04-genesis-bundle-v1"
+            } else if plan.dpos_s06.is_some() {
                 "cec-dpos-s06-genesis-bundle-v1"
             } else if plan.nam_s12.is_some() {
                 "cec-nam-s12-genesis-bundle-v1"
@@ -1059,6 +1103,10 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         descriptor_value["schema_version"] = json!("cec-network-dpos-s05-p10-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
+    if let Some(config) = &plan.swaps_s04 {
+        descriptor_value["schema_version"] = json!("cec-network-swaps-s04-local-v1");
+        descriptor_value["staking"] = serde_json::to_value(config)?;
+    }
     if let Some(config) = &plan.dpos_s06 {
         descriptor_value["schema_version"] = json!("cec-network-dpos-s06-local-v3");
         descriptor_value["staking"] = serde_json::to_value(config)?;
@@ -1122,6 +1170,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         .or(plan.nam_s10.as_ref())
         .or(plan.nam_s12.as_ref())
         .or(plan.dpos_s06.as_ref())
+        .or(plan.swaps_s04.as_ref())
     {
         let partition = ledger.descriptor().nam_genesis().partition();
         let pools = partition.pools();
@@ -1141,7 +1190,11 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             .map(|v| id(&v.comet_public_key_hex))
             .collect::<Result<BTreeSet<_>>>()?;
         if !(ledger.descriptor().dpos_reward_only() || ledger.descriptor().dpos_native_financial())
-            || if plan.dpos_p9.is_some() || plan.dpos_p10.is_some() || plan.dpos_s06.is_some() {
+            || if plan.dpos_p9.is_some()
+                || plan.dpos_p10.is_some()
+                || plan.dpos_s06.is_some()
+                || plan.swaps_s04.is_some()
+            {
                 partition.totals().liquid + partition.totals().bonded != 155_000_000_000_000
                     || partition.totals().bonded == 0
                     || pools
@@ -1167,7 +1220,10 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                 .collect::<BTreeSet<_>>()
                 .len()
                 != 4
-            || (!(plan.dpos_p9.is_some() || plan.dpos_p10.is_some() || plan.dpos_s06.is_some())
+            || (!(plan.dpos_p9.is_some()
+                || plan.dpos_p10.is_some()
+                || plan.dpos_s06.is_some()
+                || plan.swaps_s04.is_some())
                 && amounts
                     != if plan.dpos_p5.is_some() {
                         [
@@ -1184,7 +1240,10 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                             1_600_000_000_000,
                         ]
                     })
-            || (!(plan.dpos_p9.is_some() || plan.dpos_p10.is_some() || plan.dpos_s06.is_some())
+            || (!(plan.dpos_p9.is_some()
+                || plan.dpos_p10.is_some()
+                || plan.dpos_s06.is_some()
+                || plan.swaps_s04.is_some())
                 && rates != [0, 250_000, 500_000, 1_000_000])
         {
             return Err("LAB_DPOS_P3_GENESIS_PARTITION".into());
@@ -1228,37 +1287,42 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     }
     .encode()?;
     write_new(&run.join("app-state.json"), &app_state)?;
-    for (validator, identity) in request.validators.iter().zip(identities) {
-        let directory = run.join("validators").join(&validator.operator_id);
-        let writer = DurableWriter::create_nam_with_limits(
-            WriterConfig {
-                database: directory.join("cec-data"),
-                identity: directory.join("identity"),
-            },
-            identity,
-            ledger.clone(),
-            cec_store::WriterResourceLimits {
-                max_journal_bytes: if plan.dpos_p5.is_some()
-                    || plan.dpos_p6.is_some()
-                    || plan.dpos_p7.is_some()
-                    || plan.dpos_p9.is_some()
-                    || plan.dpos_p10.is_some()
-                    || plan.dpos_p11.is_some()
-                    || plan.nam_s10.is_some()
-                    || plan.nam_s12.is_some()
-                    || plan.dpos_s06.is_some()
-                {
-                    64 * 1024 * 1024 * 1024
-                } else {
-                    cec_store::WriterResourceLimits::default().max_journal_bytes
+    // Swap writer initialization binds the canonical native genesis hash. That
+    // hash exists only after the launcher finishes engine-genesis.json.
+    if plan.swaps_s04.is_none() {
+        for (validator, identity) in request.validators.iter().zip(identities) {
+            let directory = run.join("validators").join(&validator.operator_id);
+            let writer = DurableWriter::create_nam_with_limits(
+                WriterConfig {
+                    database: directory.join("cec-data"),
+                    identity: directory.join("identity"),
                 },
-                ..Default::default()
-            },
-        )?;
-        if writer.committed_head()?.state_hash != ledger.state_hash()
-            || writer.status()?.reserve_count != 0
-        {
-            return Err("LAB_INITIAL_DURABLE_STATE".into());
+                identity,
+                ledger.clone(),
+                cec_store::WriterResourceLimits {
+                    max_journal_bytes: if plan.dpos_p5.is_some()
+                        || plan.dpos_p6.is_some()
+                        || plan.dpos_p7.is_some()
+                        || plan.dpos_p9.is_some()
+                        || plan.dpos_p10.is_some()
+                        || plan.dpos_p11.is_some()
+                        || plan.nam_s10.is_some()
+                        || plan.nam_s12.is_some()
+                        || plan.dpos_s06.is_some()
+                        || plan.swaps_s04.is_some()
+                    {
+                        64 * 1024 * 1024 * 1024
+                    } else {
+                        cec_store::WriterResourceLimits::default().max_journal_bytes
+                    },
+                    ..Default::default()
+                },
+            )?;
+            if writer.committed_head()?.state_hash != ledger.state_hash()
+                || writer.status()?.reserve_count != 0
+            {
+                return Err("LAB_INITIAL_DURABLE_STATE".into());
+            }
         }
     }
     for directory in ["wallets", "keyrings", "wallet-configs", "public-history"] {
@@ -1291,6 +1355,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         "capacity":{"initializer_proof_threads_requested":plan.local.initializer_proof_threads, "initializer_proof_threads_actual":initializer_threads, "certificate_max_bytes":cec_core::certificate::Certificate::max_size(ledger.descriptor().roster())?,
             "payment_bytes":cec_nam::operation::MAX_CANDIDATE,"quorum":ledger.descriptor().roster().quorum(),
             "app_state_bytes":app_state.len(),"genesis_allocation_count":allocation_count,"wallet_count":plan.wallets.len(),"max_wallets":MAX_WALLETS,"max_allocations":MAX_ALLOCATIONS}});
+    public["swaps_s04"] = json!(plan.swaps_s04.is_some());
     public["dpos_s06"] = json!(plan.dpos_s06.is_some());
     write_new(
         &run.join("generated-public.json"),
@@ -1321,6 +1386,22 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
                 != Some(sha256(&authorization_path)?.as_str())
         {
             return Err("LAB_PNDR_LOCAL_AUTHORIZATION_PIN".into());
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if generated.get("swaps_s04") == Some(&json!(true)) {
+            return Ok(ApplicationGenesis::load_swaps_s04_local(
+                &run.join("bin/cec-engine-observer"),
+                &run.join("engine-genesis.json"),
+                id(manifest["engine_genesis_sha256"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                id(generated["config_hash_hex"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                profile.artifacts(),
+                profile.trust(),
+                &fs::read(&authorization_path)?,
+            )?);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
         if generated.get("dpos_s06") == Some(&json!(true)) {
@@ -1527,6 +1608,87 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
         profile.artifacts(),
         profile.trust(),
     )?)
+}
+/// S04-only finalization after canonical native genesis, permit and manifest
+/// are complete. Reuse the original pristine identities; never provision keys
+/// or reopen a used/partially initialized writer through this entry point.
+pub fn initialize_swaps_s04_writers(run: &Path) -> Result<Value> {
+    use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
+    check_run(run)?;
+    let root = run.parent().ok_or("LAB_SWAPS_S04_ROOT")?;
+    let plan = Plan::read(&run.join("normalized-plan.json"))?;
+    if !cec_core::pndr_swaps_s04_binding::is_fixture_root(root) || plan.swaps_s04.is_none() {
+        return Err("LAB_SWAPS_S04_WRITER_SCOPE".into());
+    }
+    let genesis = load_genesis(run)?;
+    let ledger = genesis.ledger();
+    if !ledger.descriptor().swaps_s04_local()
+        || ledger.height() != 0
+        || ledger.descriptor().native_genesis_sha() != Some(genesis.engine_sha256())
+    {
+        return Err("LAB_SWAPS_S04_NATIVE_BINDING".into());
+    }
+    let generated: Value = read_json(&run.join("generated-public.json"))?;
+    let validators = generated["validators"].as_array().ok_or("LAB_MANIFEST")?;
+    if validators.len() != 4 || ledger.descriptor().members().len() != 4 {
+        return Err("LAB_SWAPS_S04_WRITER_MEMBERS".into());
+    }
+    let mut names = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut originals = Vec::new();
+    // Check all four are original and pristine before the first durable bind.
+    for validator in validators {
+        let name = validator["operator_id"].as_str().ok_or("LAB_MANIFEST")?;
+        if !identifier(name) || !names.insert(name) {
+            return Err("LAB_SWAPS_S04_WRITER_MEMBERS".into());
+        }
+        let directory = run.join("validators").join(name);
+        let database = directory.join("cec-data");
+        match fs::symlink_metadata(&database) {
+            Ok(_) => return Err("LAB_SWAPS_S04_WRITER_EXISTS".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let original = ProvisionedIdentity::open_unbound(&directory.join("identity"))?;
+        let key = original.public_key();
+        let comet = id(validator["comet_public_key_hex"]
+            .as_str()
+            .ok_or("LAB_MANIFEST")?)?;
+        if id(validator["cec_public_key_hex"]
+            .as_str()
+            .ok_or("LAB_MANIFEST")?)?
+            != key
+            || !keys.insert(key)
+            || !ledger
+                .descriptor()
+                .members()
+                .iter()
+                .any(|member| member.cec_public_key == key && member.comet_public_key == comet)
+        {
+            return Err("LAB_SWAPS_S04_WRITER_IDENTITY".into());
+        }
+        originals.push((database, directory.join("identity"), original));
+    }
+    for (database, identity, original) in originals {
+        let writer = DurableWriter::create_nam_with_limits(
+            WriterConfig { database, identity },
+            original,
+            ledger.clone(),
+            WriterResourceLimits {
+                max_journal_bytes: 64 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+        )?;
+        if writer.committed_head()?.state_hash != ledger.state_hash()
+            || writer.status()?.reserve_count != 0
+        {
+            return Err("LAB_INITIAL_DURABLE_STATE".into());
+        }
+    }
+    Ok(
+        json!({"status":"SWAPS_S04_WRITERS_INITIALIZED", "validators":4,
+        "engine_genesis_sha256":hex::encode(genesis.engine_sha256())}),
+    )
 }
 pub fn validate_run(run: &Path) -> Result<Value> {
     let genesis = load_genesis(run)?;
@@ -2088,6 +2250,61 @@ mod tests {
             value["nam_s12_binding"]["restored_owner_root"] = json!(root.join("restored/bob"));
         }
         serde_json::from_value(value).unwrap()
+    }
+    #[test]
+    fn swaps_s04_plan_requires_distinct_profile_root_clock_and_committee() {
+        let mut value = serde_json::to_value(nam_fee_plan(true)).unwrap();
+        value["swaps_s04"] = value.as_object_mut().unwrap().remove("nam_s12").unwrap();
+        value["swaps_s04"]["local_profile_hex"] = json!(hex::encode(
+            cec_core::pndr_s28_capacity::SwapsS04Local::identity()
+        ));
+        let binding = value
+            .as_object_mut()
+            .unwrap()
+            .remove("nam_s12_binding")
+            .unwrap();
+        let base_binding = binding;
+        for selected in cec_core::pndr_swaps_s04_binding::ROOTS {
+            let mut value = value.clone();
+            let mut binding = base_binding.clone();
+            let root = Path::new(selected);
+            for (i, role) in ["p", "q", "r"].into_iter().enumerate() {
+                binding["owners"][i]["owner_root"] = json!(root.join("w").join(role));
+                binding["owners"][i]["endpoint_root"] = json!(root.join(role));
+            }
+            binding["workers"]["escrow"] = json!({"path":"/immutable/escrow", "sha256_hex":hex::encode([99;32]), "abi":cec_core::pndr_swaps_s04_binding::abi("escrow")});
+            binding["restored_owner_root"] = json!(root.join("restored/bob"));
+            value["swaps_s04_binding"] = binding;
+            value["local"]["checkpoint_interval_ms"] =
+                json!(cec_core::pndr_s28_capacity::SwapsS04Local::BLOCK_INTERVAL_MS);
+            let plan: Plan = serde_json::from_value(value).unwrap();
+            #[cfg(feature = "pndr-local-network-candidate")]
+            assert!(plan.validate().is_ok());
+            for interval in [100, 1_000, 11_999, 12_001, 15_000] {
+                let mut bad = plan.clone();
+                bad.local.checkpoint_interval_ms = interval;
+                assert!(bad.validate().is_err());
+            }
+            let mut bad = plan.clone();
+            bad.swaps_s04.as_mut().unwrap().evidence_seconds += 1;
+            assert!(bad.validate().is_err());
+            let mut bad = plan.clone();
+            bad.swaps_s04.as_mut().unwrap().local_profile_hex =
+                hex::encode(cec_core::pndr_s28_capacity::NamS12Local::identity());
+            assert!(bad.validate().is_err());
+            let mut bad = plan.clone();
+            bad.swaps_s04_binding.as_mut().unwrap()["restored_owner_root"] =
+                json!(cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT);
+            assert!(bad.validate().is_err());
+            for count in [1, 3, 5, 9] {
+                let mut bad = plan.clone();
+                bad.validator_count = count;
+                assert!(bad.validate().is_err());
+            }
+            let mut bad = plan;
+            bad.local.optional_selection = None;
+            assert!(bad.validate().is_err());
+        }
     }
     #[test]
     fn s06_plan_requires_distinct_profile_root_and_prospective_clock() {

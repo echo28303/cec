@@ -311,6 +311,10 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		request.Schema = "cec-nam-" + slice + "-genesis-pop-v1"
 		request.Registration.Metadata = "CEC NAM " + strings.ToUpper(slice) + " isolated development"
 	}
+	if slice == "s04" {
+		request.Schema = "cec-swaps-s04-genesis-pop-v1"
+		request.Registration.Metadata = "CEC SWAPS S04 isolated development"
+	}
 	if slice == "s06" {
 		request.Schema = "cec-dpos-s06-genesis-pop-v1"
 		request.Registration.Metadata = "CEC DPoS S06 isolated development"
@@ -339,6 +343,9 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		"staking": map[string]interface{}{"initial_height": 1, "protocol_minimum": 1000000, "trust_seconds": 300, "evidence_seconds": 360, "unbonding_seconds": 420, "local_profile_hex": profile}}
 	if slice == "s10" || slice == "s12" {
 		descriptor["schema_version"] = "cec-network-nam-" + slice + "-local-v1"
+	}
+	if slice == "s04" {
+		descriptor["schema_version"] = "cec-network-swaps-s04-local-v1"
 	}
 	if slice == "s06" {
 		descriptor["schema_version"] = "cec-network-dpos-s06-local-v3"
@@ -382,8 +389,44 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		staking["evidence_seconds"] = 600
 		setApp()
 	}
+	if slice == "s04" {
+		request.Schema = "cec-dpos-s06-genesis-pop-v1"
+		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+			t.Fatal("S06 possession opened S04")
+		}
+		request.Schema = "cec-swaps-s04-genesis-pop-v1"
+		rawDescriptor, _ := json.Marshal(descriptor)
+		for _, appState := range []json.RawMessage{
+			syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(rawDescriptor), "nam_genesis_hex": 123, "config_hash_hex": config}),
+			syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString([]byte(`{"schema_version":"cec-network-swaps-s04-local-v1",`)), "nam_genesis_hex": "00", "config_hash_hex": config}),
+			syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": "not-hex", "nam_genesis_hex": "00", "config_hash_hex": config}),
+			json.RawMessage(`{}`),
+		} {
+			genesis.AppState = appState
+			if keys, err := dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil || keys != nil {
+				t.Fatal("malformed/missing S04 descriptor entered static fallback")
+			}
+		}
+		setApp()
+		for _, schema := range []string{"cec-network-swaps-s04-local-v0", "cec-network-swaps-s04-local-v2"} {
+			descriptor["schema_version"] = schema
+			setApp()
+			if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
+				t.Fatal("unsupported S04 version entered static fallback", schema)
+			}
+		}
+		descriptor["schema_version"] = "cec-network-swaps-s04-local-v1"
+		staking := descriptor["staking"].(map[string]interface{})
+		staking["local_profile_hex"] = dposS06Profile
+		setApp()
+		if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
+			t.Fatal("crossed S04 descriptor entered static fallback")
+		}
+		staking["local_profile_hex"] = profile
+		setApp()
+	}
 	request.Schema = "cec-dpos-s05-p7-genesis-pop-v1"
-	if slice == "p9" || slice == "p10" || slice == "p11" || slice == "s10" || slice == "s12" || slice == "s06" {
+	if slice == "p9" || slice == "p10" || slice == "p11" || slice == "s10" || slice == "s12" || slice == "s06" || slice == "s04" {
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 			t.Fatal("P7 possession opened later profile")
 		}
@@ -411,6 +454,10 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 	request.Schema = "cec-dpos-s05-" + slice + "-genesis-pop-v1"
 	if slice == "s10" || slice == "s12" {
 		request.Schema = "cec-nam-" + slice + "-genesis-pop-v1"
+	}
+	if slice == "s04" {
+		request.Schema = "cec-swaps-s04-genesis-pop-v1"
+		request.Registration.Metadata = "CEC SWAPS S04 isolated development"
 	}
 	if slice == "s06" {
 		request.Schema = "cec-dpos-s06-genesis-pop-v1"
@@ -530,4 +577,8 @@ func TestDposS06PossessionAndDynamicIndexAreDistinct(t *testing.T) {
 	if _, err := genesisPopMessage(request, request.Registration.Consensus); err == nil {
 		t.Fatal("S06 metadata opened NAM S12 possession")
 	}
+}
+
+func TestSwapsS04FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	testDposLaterFrozenDescriptor(t, "s04", swapsS04Profile)
 }

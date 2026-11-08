@@ -13,6 +13,7 @@ cec-nam = { path = "../cec-nam", version = "=0.1.0" }
 im.workspace = true
 cec-core = { path = "../cec-core", version = "=0.1.0" }
 cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true

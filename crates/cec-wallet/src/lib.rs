@@ -36,6 +36,8 @@ pub mod pndr_control;
 pub mod pndr_disclosure;
 #[cfg(feature = "pndr-note-import-candidate")]
 mod pndr_envelope;
+#[cfg(feature = "pndr-send-candidate")]
+mod pndr_escrow;
 mod pndr_import_history;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_key_metrics;
@@ -78,6 +80,8 @@ pub mod runtime_client;
 mod runtime_history;
 pub mod runtime_ipc;
 mod secret_store;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod swap_owner;
 mod wallet_store;
 mod wallet_v2;
 

@@ -2,6 +2,25 @@
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
 
+#[test]
+fn swaps_s04_partial_publication_routes_only_exact_original_senders() {
+    for root in l::PRIVATE_SWAPS_S04_ROOTS {
+        let root = Path::new(root);
+        for owner in ["p", "q", "r"] {
+            let sender = root.join(owner).join("send");
+            assert!(current_nam_sender(&sender));
+            assert!(!current_nam_sender(&sender.join("nested")));
+            assert!(!current_nam_sender(&sender.join("../send")));
+        }
+        assert!(!current_nam_sender(root));
+        assert!(!current_nam_sender(&root.join("x/send")));
+        assert!(!current_nam_sender(&root.join("restored/bob/send")));
+        assert!(!current_nam_sender(
+            &root.with_file_name("r13").join("q/send")
+        ));
+    }
+}
+
 fn signed_control_receipt(association: &a::Association, sequence: u64) -> Result<p::Receipt> {
     use ed25519_dalek::{Signer, SigningKey};
     let key = SigningKey::from_bytes(&[73; 32]);

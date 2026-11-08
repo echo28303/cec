@@ -1,0 +1,416 @@
+# Current-NAM swap contract and native enforcement handoff
+
+S01 supplies bilateral signed terms and independent trade approval. S03 connects
+protected native escrow proofs to common monetary verification, certificates,
+fees and guarded application. S04 extends the existing wallet owner, encrypted
+store, exact outbox, private delivery and original-kit recovery with typed swap
+state. These are implemented interfaces; S04's native claim, interruption and
+original-kit refund journeys are pending execution, not recorded PASS here.
+
+The cumulative `codex/swaps-s01` lane retains the common ordinary/staking proof
+prefix and reviewed DPoS safeguards. VIEW remains separate; its ordinary-Transfer
+disclosure does not establish swap disclosure. External-chain execution, public
+admission, main promotion, release, deployment and real funds remain unselected.
+
+The [NAM contract](../nam-contract.md) identifies removed pre-NAM formats.
+Historical external component APIs retain their existing callers, but S01 terms
+are not converted into the old CEC-only `Agreement`. Their historical reports
+are not evidence of an end-to-end current-NAM swap.
+
+The new wire grammar and signing domains belong to `nam_terms.rs`. Its native
+identity carries the four complete NAM IDs (bootstrap, genesis, proof, policy),
+plus the distinct core network/config/profile binding and engine-genesis
+identity required by current native verification. Public native verification compares these fields against independently
+authenticated initialization; the shared binding grammar lives in
+`cec_nam::swap::native_bindings`. Parsing, signing and
+an agreed policy digest do not authenticate initialization, admission, token
+behavior, contract code or finality. Do not duplicate
+`cec_nam::operation::Context::identity` in swap-core.
+
+Every nonzero 32-byte native asset ID is distinct; the all-zero ID alone is CEC.
+The exact positive principal is independent of the separately authorized CEC
+funding, claim and refund fee ceilings, even when the principal is CEC. A ceiling
+is permission to select a later exact fee, not an automatic charge. Token
+principal cannot pay CEC fees. External atoms, minimum delivery, fee assets,
+roles, policy and bounded destinations are signed identities; display decimals
+or tickers grant no conversion authority. Only whole-fill SHA-256 HTLC terms
+are selected. Unknown routes or descriptive roadmap placeholders confer no
+support.
+
+## S01 wire and signing contract
+
+The sole terms discriminator is `CEC-NAM-SWAP-TERMS-v1`, with protocol tag
+`whole-sha256-htlc`. Canonical signed terms are the ASCII domain
+`CEC-NAM-SWAP-TERMS-v1` followed by NUL, a four-byte unsigned **big-endian**
+payload length, and compact UTF-8 JSON serialized from the fixed `Terms` struct.
+The struct declarations in `nam_terms.rs` fix every field and nested field order;
+there are no maps, optional/defaulted fields or floating-point values. JSON
+enum tags are the explicit ASCII spellings in that module. Hashes, public keys,
+owner commitments and addresses are fixed-length arrays of unsigned decimal
+bytes in their original order. The only binary integer is the payload length;
+JSON non-economic integers use unsigned decimal text. A binary reader requires
+the exact canonical payload bytes and complete consumption. JSON envelopes may
+use whitespace or reordered fields, then normalize to that same signed frame.
+Duplicate/unknown fields, unknown versions/enums, truncation and trailing data
+refuse. Both frames and exchanged JSON envelopes are bounded to **16 KiB**.
+
+Every principal and fee ceiling uses an unescaped JSON decimal **string** with
+ASCII digits only, no sign, leading-zero alias, exponent, fraction or whitespace.
+Native quantities fit `u64`; external quantities deliberately fit only `u128`.
+Values above those bounds refuse: this is not full ERC-20 `uint256` coverage.
+Bitcoin principal plus all signed external fee ceilings must fit 21 million BTC
+in satoshis. Fee ceiling sums must fit their currency's integer domain; a CEC or
+EVM-native principal plus those separate ceilings must also fit. Token amounts
+are never summed with native fee currency. Zero fees are allowed; zero principal
+is not. External delivered minimum equals exact external principal in v1;
+fee-on-transfer, rebasing and principal fee deductions have no supported policy.
+
+Native destinations are nonzero canonical little-endian Pasta Fp owner
+commitments, matching the current NAM owner field; this range check proves no
+ownership or inclusion. External destinations are exact nonempty raw Bitcoin
+scriptPubKey bytes (at most **512 bytes**) or nonzero 20-byte EVM addresses.
+The Bitcoin scripts are identities, not an assertion of script admission.
+EVM descriptors bind network genesis, chain ID, native coin versus ERC-20,
+token/code and explicit direct/proxy implementation identity, escrow/code and
+template. Contract existence and current proxy/token behavior require later
+independent adapter verification.
+
+Contributor roles determine fee payers: native funding/refund and external
+claim/withdrawal use the native contributor; native claim and external
+funding/refund use the external contributor. These fixed duties do not depend
+on which actor authors the offer. External withdrawal is zero for BTC/ERC-20
+and a positive separate gas ceiling for the retained native-Ether credit model.
+
+Each actor retains `ExpectedTerms` from **independently approved** full terms
+and its own expected role/key. This pins its destinations, context, counterparty,
+price and policy together, without a second field-by-field approval structure.
+Never derive that approval from an unchecked incoming offer. Either contributor
+can author an offer with only its own key. The strict Ed25519 offer message is
+`CEC-NAM-SWAP-OFFER-v1` + NUL + one-byte author role (native = 0, external = 1)
++ the canonical terms frame. The other actor first verifies that signature,
+its retained expectation and the supplied clock, then signs
+`CEC-NAM-SWAP-ACCEPT-v1` + NUL + the **complete offer message** + its original
+64-byte signature. The final envelope tags are `CEC-NAM-SWAP-OFFER-v1` and
+`CEC-NAM-SWAP-AGREEMENT-v1`. All signatures use strict verification; no API
+receives both private keys. A successful historical signature check remains
+valid after quote expiry; approval/signing uses the separate time check.
+
+Timing values and budgets use common seconds. Native/EVM refund thresholds
+use `>=`; BTC timestamp CLTV first permits inclusion when previous-block MTP
+is strictly greater than the signed threshold (therefore threshold + 1).
+Twice the clock-uncertainty bound is subtracted for earliest maturity. Native
+earliest refund must be **strictly later** than external latest refund plus
+external resolution, secret observation, native claim/recovery and safety
+budgets. External latest refund includes the signed external clock lag. The
+exclusive reveal cutoff is external earliest refund minus external claim and
+safety budgets. Last-new-exposure must be strictly before that cutoff; quote
+expiry may equal last-new-exposure. Negotiation rejects at quote expiry or
+last-new-exposure; revealing rejects at the reveal cutoff. All arithmetic is
+checked. Native clock lag and maximum observation age are signed requirements
+for the later observation boundary, not facts established by this arithmetic.
+These synthetic-clock checks neither establish bounded financial liveness nor
+authorize exposing a secret.
+
+## Retained trade approval boundary
+
+[`nam_intent::native_intent`](../../crates/cec-swap-core/src/nam_intent.rs)
+constructs an **unapproved** typed `cec_nam::swap::NativeIntent` from S01 fields.
+`ApprovedNativeIntent::approve` verifies both strict signatures and the retained
+independently approved `ExpectedTerms`, applies new-exposure timing, compares the
+complete independently selected `NativeContext`, reconstructs the native intent
+from the verified terms, and compares the complete supplied structure. In
+particular, it compares actual asset, principal, claim/refund owners, nonce,
+condition, refund threshold and all three fee ceilings; a matching opaque terms
+digest does not prove these fields equal. `terms` is exactly the existing
+`Terms::digest()`, never a new signed-envelope identity.
+
+The adapter's `native_bindings` uses maintained `cec_nam::digest` with domain
+`CEC-SWAPS/native-bindings/v1` and five ordered parts: network, configuration,
+suite as u32 little-endian, profile and engine genesis. `external_bindings` uses
+domain `CEC-SWAPS/external-bindings/v1` and one compact JSON tuple: the S01
+external descriptor, complete Timing, execution policy, finality policy and
+asset-behavior policy, in that order. These reuse S01 struct field order and
+codecs. The maintained digest frames domain and each part with u64 little-endian
+lengths. These references carry agreed policy and external deadlines; they do
+not authenticate external state or an adapter's compliance.
+
+The approval wrapper has private immutable state. `check_new_funding` compares
+the actual selected intent and rechecks current negotiation time for new
+exposure. Protective resolution uses its retained `intent()` after quote expiry,
+without calling `verify_expected` with a fabricated earlier time. Native settlement separately requires admitted backing, unspentness,
+refund eligibility and retained signing authority. `ApprovedNativeIntent::restore`
+checks the original canonical agreement, both signatures, retained independent
+expectations/role/identity, exact native context and reconstructed intent. The
+existing encrypted owner archive authenticates that retained local approval;
+an incoming or restored agreement cannot appoint its own expectations. Restore
+uses no fabricated historical clock. There is no unchecked constructor or old
+Agreement conversion. Negotiation keys and viewing keys provide no NAM note authority.
+
+## Current native proof and wire contract
+
+The implemented producer API is [`cec_nam::swap`](../../crates/cec-nam/src/swap.rs):
+`NativeIntent`, private `EscrowOpening`, `Artifacts::shared` and
+`Prover::{fund,resolve}`. Producers return an ordinary native `Candidate` with
+`Kind::Swap { statement }` (tag9) and one raw proof in `Candidate.proof`.
+`proof::Verifier::with_swap_bindings` plus `verify` creates the sole opaque
+`VerifiedOperation`; `NativeCrypto::verify_nam_swap_operation` checks public
+context, accepted roots and registry through the existing complete path.
+Validators receive no private trade, approval, amount, asset, beneficiary,
+opening, spending secret or viewing key. Agreement authenticity and approved
+price remain off-chain requirements, distinct from native spending authority.
+
+Private `NativeIntent::{encode,decode,decode_checked}` use the fixed 440-byte
+`NAM-swap-intent1` grammar. `EscrowOpening::{encode_private,decode_private}` use
+`NAM-swap-opening1`, the complete canonical intent and original canonical rho
+(489 bytes). Checked decoding requires independently retained expected intent,
+C and N and recomputes their equality; wrong versions/lengths, trailing bytes,
+noncanonical fields or foreign context refuse. Reopen retains rho rather than
+creating a different escrow. These private bytes belong only in encrypted owner
+state or the checked participant handoff. Its circuit fields, in order, are:
+
+```text
+Context::identity lo128, hi128; terms lo128, hi128; nonce lo128, hi128;
+asset lo128, hi128; principal64; claim_owner; refund_owner;
+condition lo128, hi128; refund_after64; funding_cap64; claim_cap64;
+refund_cap64; native_bindings lo128, hi128; external_bindings lo128, hi128
+```
+
+Poseidon hashes these 21 fields prefixed by `0x4e414d20` into I. Protected
+C = Poseidon(`[0x4e414d21,I,rho]`); common consumption
+N = Poseidon(`[0x4e414d22,C]`). Ordinary notes keep their separate `0x4e414d02`
+domain. Fixed funding/claim/refund keys use one maintained monetary relation,
+K15, depth32, three input and seven output slots. Funding selects one ordinary
+principal input, optional principal change and at most two separate CEC fee
+inputs; resolution selects protected input0 and at most two CEC fee inputs.
+The ordinary prefix is23
+fields; the swap instance has34. Staking, mint, burn and contribution modes,
+including private staking blinding, are constrained zero for swaps.
+
+The current statement discriminator is `NAM-swap-stmt2`, followed by context
+identity, compiled swap profile and native-binding ID (32 bytes each), refund
+threshold u64 LE, I, branch byte (1 funding/2 claim/3 refund), root/C/N,
+exact fee u64 LE, slot-ordered nullifier count/list and output count/list
+(u8 counts, 32-byte canonical field elements). Claim alone appends one exact
+32-byte public preimage. The statement is bounded at1024 bytes. Native proof
+and total candidate bounds remain65,536 and67,000 bytes. No nested component
+proof envelope, v1 statement reader, conversion or profile alias remains.
+
+The circuit binds private context/native-binding limbs and refund threshold to
+the public values. The complete verifier hashes the exact canonical preimage
+with SHA-256 and supplies both bounded128-bit limbs, constrained equal to the
+private condition. The selected private branch cap minus public exact fee must
+fit a nonnegative64-bit integer. Principal is positive; owners, terms, nonce
+and condition are nonzero, with full-width ranges. The complete canonical
+`Body::intent()` is the proof's authorization input; proof bytes/final ID are
+not recursive inputs. Public predicate digests alone cannot replace these
+private/public equality constraints.
+
+The projection is exact: native nullifiers are the sorted unique union of
+relation slots. Funding consumes ordinary inputs and excludes N; resolution
+includes N exactly once. Native outputs are nonzero relation outputs in original
+order. C is funding output0; the full designated beneficiary payout is resolution
+output0. The single absent-principal-change placeholder at funding slot1 has no
+tree leaf, locator, output count or resource charge. Missing, extra, duplicate,
+reordered or cross-kind effects refuse.
+
+## Backing, clock and retained authority
+
+The native-only S03 descriptor `cec-network-swaps-s03-core-v1` and the distinct
+S04 owner fixture descriptor `cec-network-swaps-s04-local-v1` select their bounded
+local swap paths. S04 additionally requires its exact signed local permit and
+original owner/worker binding. Both reuse the common tree, root history, nullifier/spend set,
+registry, evaluator, certificates and guarded Stage/Activate writer. Genesis,
+supply and ordinary proofs cannot appoint protected-domain backing. No escrow
+database or parallel exclusion namespace exists. Proof validity alone does not
+appoint an accepted root, actual backing, unspentness or financial authority.
+
+A valid claim has no native expiry. Refund eligibility starts when the **prior
+committed native** validated `(seconds,nanos)` is at least `(refund_after,0)`.
+The supported deadline domain is0..253402300799 seconds. Missing/genesis/legacy,
+noncanonical or inconsistent committed context refuses refund. Proposal time,
+wall clock, RPC height and quote time do not establish maturity. This can defer
+first inclusion by one block. After maturity both branches can be individually
+proof-valid; N and retained Reserve/Publish history determine the sole outcome.
+A deadline never cancels a claim or reservation, unlocks uncertain inputs,
+guarantees refund or authorizes another payment. S01 new-exposure and reveal
+cutoffs remain unchanged.
+
+`ApplicationGenesis` checks the actual pinned native genesis file and installs
+its exact SHA-256 as external runtime verification context. It cannot be stored
+inside the descriptor embedded by that same file. The existing app-state codec
+is shared with `cec_ledger::native_context`; descriptor/configuration/state hashes
+are not redefined. S03 guarded initialization and paged metadata bind the exact
+external pin and refuse a mismatched reopen. Native binding enters immutable
+proof-cache identity; current context is checked outside cache reuse as well.
+
+The common evaluator checks the committed pre-state time against its retained
+staking block hash/time and finalized native-input identity. Locked writer
+rechecks repeat committed input/output and refund eligibility before fresh
+promises/application; immutable proof validity cannot appoint another C. Historical
+certificate learning retains verified exclusions without requiring current fresh
+execution eligibility. Exact applied retries retain their terminal outcome.
+Reserve/Publish dependencies and original bytes survive H+2 handover.
+
+Low-level `NativeBlockInput`/checkpoint APIs accept trusted caller DATA; their
+identity hashes establish retained consistency, not signatures. Production
+`inspect_finalized_native` binds actual finalized hash/height/time/entries and
+native authority. Independent `VerifiedReplay` authenticates signed native
+history and runs the same evaluator. Only those boundaries justify authenticated
+native-clock claims; synthetic store inputs establish component behavior only.
+A signed successor is required to authenticate the final application cut.
+
+## Fees and owner integration
+
+Principal remains whole for CEC and every native asset. Independent owned CEC
+inputs/change fund each branch, within its proved private fee cap. For an
+initially zero-CEC claim payer, an explicitly approved ordinary CEC transfer
+first commits a fee note to that actor's own owner. A later claim can consume
+credit17 as exact fee5 plus change12. The bootstrap pays its own independent
+fee; the contributor retains separate refund-fee funding. Negotiation identity
+is not a native spending key. Newly produced outputs cannot fund their own or
+another same-checkpoint operation under an invented root. Conditional
+sponsorship remains Transfer-only; no faucet, service key or new fee asset exists.
+
+Accepted exact F enters existing engine-block FeeHolding and
+`finish_finalized(S,F)` allocates S+F once; issuance grows only by S. Refusal has
+no partial principal/fee effect, and retry/reopen cannot collect twice. Resources
+count actual canonical bytes, one raw proof, state accesses, real nullifiers and
+nonzero output appends; reserved completion capacity remains intact.
+
+The existing owner actor exposes [`swap_owner::Command`](../../crates/cec-wallet/src/swap_owner.rs)
+through owner-local IPC: Approve, Fund, ImportEscrow, Claim, Refund, Continue and
+Status. [`swap_owner_store`](../../crates/cec-wallet/src/swap_owner_store.rs) retains
+bounded versioned approval/trade, funding association, participant handoff,
+protected-N reservation and monotonic exposure records in the same encrypted
+`WalletStore` and audited recovery archive. Cross-record audit requires the
+original Swap `WorkflowOperation`, its exact retained quote/selected policies and
+matching send request. Exact branch/fee/output plans live in existing send
+requests; workflow/proof-dispatch history, ordinary locks,
+proof/candidate bytes and private frames keep their existing authorities. There
+is no second wallet or financial journal.
+
+Funding reserves one sufficient principal note and at most two separate owned
+CEC fee inputs, even for CEC principal. An unavailable shape refuses with no
+hidden consolidation. Resolution reserves N separately from its ordinary fee
+notes; a zero-fee resolution may have N and zero ordinary inputs. Protected C
+is never a fabricated ordinary note, balance or fee input. Reservations precede
+proof dispatch. Claim possibly-exposed state commits before a worker receives
+the preimage and remains set after failure, timeout, reopen or missing reply.
+Fresh funding's current negotiation/exposure cutoffs are rechecked at actual
+protected release and before each HTTP write; a previously completed proof does
+not renew funding authority. Protective claim/refund remain separate and do not
+inherit a funding-expiry rule. The selected claim API requires `native_only_test: true`; it supplies no external
+funding evidence or authorization for production secret revelation.
+
+The claimant handoff is a typed, domain-separated `ParticipantPackage` encrypted
+and contact-authenticated through the separately pinned S04 escrow signer/opener
+worker (`pndr-s04-escrow-stdio-v1`). Runtime `escrow_worker` is independent of
+`RequestRuntime`/mailbox configuration; the S04 adapter uses `requests: null`.
+Signing authority comes from the existing protected owner bootstrap and current
+writer, without another raw authority file. It contains the
+original intent/rho, C/N, candidate identity, native output index and exact
+participant key association. It contains no sender spend seed, input witness,
+full archive, recovery credential or unrevealed preimage. Independent retained
+approval and the approved contact authenticate its meaning. Pre-release
+protection binds candidate/index/C; only authenticated committed history supplies
+the later height/position. Claim eligibility joins both, rather than accepting
+a locator claimed by the counterparty. Every real native output and required
+key-generation/recovery dependency retains the existing exact two-copy
+publication, membership/readback, finite horizon and current-writer/ESCAPE gates.
+
+Ordinary swap payout/change payloads use their actual nonzero native output
+indexes. With no principal change, funding C is index 0 and fee change is index
+1, even though fee change occupies circuit slot 2. Claim/refund payout is ordinary
+index 0. Import, received-spendability, sender verification and uncertain recovery
+construct complete native verification from the independently selected descriptor,
+including network/config/profile and exact engine genesis. A packet cannot supply
+its own Swap binding. Exact transaction/output, `first_position + index`, tree
+commitment/membership, owner/nullifier, consumption, private generation and current
+public selection remain checked. Ordinary sender changes reconcile through the
+normal retained outbox; typed C stays outside ordinary note import.
+
+[`RuntimeClient`](../../crates/cec-wallet/src/runtime_client.rs) retains financial
+requests under the original command ID before one delivery attempt. Reopen and
+repeated taps query that original operation; they never regenerate a proof,
+change fees/frames or release locks. Explicit `continue_original_swap` validates
+the retained original attempt, then asks the owner to authenticate the original
+outcome before any permitted continuation. Status/query is read-only. See the
+[owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#native-swap-owner-operations)
+and [original-kit contract](../../crates/cec-wallet/PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
+
+## Selected S04 local scope and evidence boundary
+
+S04 selects only these exact roots beneath the retained swaps worktree:
+
+```text
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r2
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r3
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r4
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r5
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r6
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r7
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r8
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r9
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r10
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r11
+/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r12
+```
+
+`r1` through `r8` retain their histories, guarded operations and any committed
+escrows; `p1` is optional focused preflight. The owner authorized conditional
+fresh `r9` through `r12` for the same claim and original-kit refund qualification.
+New fixtures use fresh identities, genesis, wallets and
+original funded services, with prospectively signed 7,200-second refund windows
+and the existing 21,600-second controller limit. Start each backup only after
+correcting or identifying the cause of a failed attempt. The controller does
+not automatically create backups. Never reuse another root's private/signing
+state, renew its signed terms or release its uncertain input locks.
+Alice is `w/p` with endpoint `p`, Bob is `w/q` with endpoint `q`, Carol is `w/r`
+with endpoint `r`; native state is `native`, and only `restored/bob` is a restore
+destination. The maintained [controller](../../scripts/swaps-s04.py) uses four
+fixed validators, loopback APIs and the current 12,000ms cadence, not a staking
+or rotation campaign. Descriptor `cec-network-swaps-s04-local-v1`, history profile
+`swaps-s04-local-v1`, permit `cec-swaps-s04-local-network-authorization-v1` and the
+original signed owner/worker/capacity bindings must agree. The original binding
+requires all eight roles: provider, archive, envelope, seal, contact, verifier,
+current_discovery and the dedicated escrow worker, each with its exact ABI/hash.
+The [S04 fixed-four observer lock](../../artifacts/abci-observer-swaps-s04-lock.json)
+pins its dedicated helper and `cec-swaps-s04-fixed-four-v1` capability; standard
+and S06 observer selections retain their own locks. A path or build alone grants
+no authority. Fresh roots must be absent and nonsymlink; retained roots
+require authenticated same-fixture continuation without replacing identities,
+artifacts, histories or original service horizons.
+
+The fixed committee retains the authenticated 240-block epoch schedule. Epoch
+authority changes still require financial handover. Before release, the S04
+controller uses the existing authenticated seal, manifest, install and completion
+procedure with all four original operators. Live writers check their retained
+signing history and current authority; neither a height check nor a caller's
+readiness declaration replaces those checks. Interrupted handover remains
+guarded when the existing idempotent steps cannot complete. Native admission checks financial readiness
+before new-candidate verification and again before queueing; complete retained
+receipts keep their existing authenticated relay path without new signatures. A prequeue refusal
+does not change an already admitted operation's uncertain outcome.
+Reference and full Publish framing use the same authenticated authority-bound
+certificate limit; certificate verification still selects its own historical
+authority. S04's availability relay does not complete a failed collector's
+receipt. A retained partial publication and collector error stop the S04 journey
+as uncertain, without unlocking inputs or authorizing a resend.
+
+The selected loss case saves Bob's original kit and independently checked trust
+card before any swap, protects an original escrow, then makes his original device
+inaccessible. Restore uses that kit/card, generic pinned artifacts and the
+original funded services/history. Complete private/native closure audits, a
+proper successor writer/FENCE, required delivery import and disk reopen precede
+the original mature refund and exact payout's onward spend. Decryption, provider
+ACK, an available-note count or a returned restore object alone does not establish
+that journey. Maturity/FENCE cannot override retained claim/exposure conflicts.
+
+S04 acceptance remains pending execution. Full network qualification, claimant
+device-loss recovery, provider replacement, viewing-key swap disclosure,
+external-chain execution, bounded crosschain liveness and public qualification
+are separate NOT_RUN scopes. The current financial handover can pause signing
+indefinitely; partial retained reservations can prevent a competing refund.
+Stop before S05; no external adapter or public activation is supplied here.

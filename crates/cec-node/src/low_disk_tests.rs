@@ -30,7 +30,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::{SocketAddr, TcpListener},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
@@ -833,5 +833,184 @@ async fn case(readiness_handoff: bool) -> TestResult {
             "native_network_acceptance":"NOT_RUN","collector_submit_path":"NOT_RUN"
         }),
     )?;
+    Ok(())
+}
+
+/// Two bounded preparation phases for this component only. The intervening
+/// maintained `cec-lab init` provisions its normal fresh n4/q3 genesis/writers;
+/// no native engine or service is started. This is not an owner-wallet journey.
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+#[ignore = "explicit fresh component root; owners -> maintained lab init -> payment; never starts engines"]
+fn prepare_genuine_collector_fixture() -> TestResult {
+    use cec_nam::{
+        note::{NATIVE, Opening},
+        proof::{Prover, SpendWitness, TransferKind},
+    };
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()?;
+    let root = PathBuf::from(
+        std::env::var_os("CEC_NODE_LOW_DISK_PREPARE_ROOT")
+            .ok_or("FRESH_COMPONENT_ROOT_REQUIRED")?,
+    );
+    let parent = repository.join(".local").canonicalize()?;
+    assert!(root.is_absolute() && root.parent() == Some(parent.as_path()));
+    assert!(
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("node-readiness-component-")),
+        "DEDICATED_COMPONENT_ROOT_REQUIRED"
+    );
+    let phase = std::env::var("CEC_NODE_LOW_DISK_PREPARE_STAGE")?;
+    if phase == "owners" {
+        assert!(!root.try_exists()?, "FRESH_COMPONENT_ROOT_MUST_BE_ABSENT");
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let mut owners = serde_json::Map::new();
+        for name in ["alice", "bob", "reserve"] {
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed).map_err(|_| "COMPONENT_ENTROPY")?;
+            let public = cec_wallet::nam_owner_from_seed(&seed)?;
+            let result = component_private_new(&root.join(format!("{name}.seed")), &seed);
+            seed.fill(0);
+            result?;
+            owners.insert(name.into(), json!(hex::encode(public)));
+        }
+        write_new(
+            &root.join("plan.json"),
+            &json!({
+                "schema":"cec-lab-plan-v0", "mode":"cec", "validator_count":4,
+                "wallets":["alice","bob"], "nam_owners":owners, "pndr_local_authorization":true,
+                "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,
+                    "max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":16},
+                "local":{"checkpoint_interval_ms":15000,"proof_workers":1,"initializer_proof_threads":8,
+                    "verification_workers":1,"node_proof_threads":1,"collector_workers":1,
+                    "max_pending":32,"max_per_peer":4,"request_timeout_ms":2000,"engine_workers":1}
+            }),
+        )?;
+        println!(
+            "COMPONENT_OWNERS_PREPARED plan={}",
+            root.join("plan.json").display()
+        );
+        return Ok(());
+    }
+    assert_eq!(phase, "payment", "ONLY_OWNERS_OR_PAYMENT_PHASE");
+    assert!(
+        !root.join("payment.bin").try_exists()?,
+        "ORIGINAL_CANDIDATE_ALREADY_RETAINED_NO_REPROOF"
+    );
+    assert_eq!(root.canonicalize()?, root);
+    let meta = fs::symlink_metadata(&root)?;
+    assert!(meta.is_dir() && !meta.file_type().is_symlink());
+    assert_eq!(meta.mode() & 0o077, 0);
+    assert_eq!(meta.uid(), owner()?);
+    let run = root.join("run");
+    assert_eq!(run.canonicalize()?, run);
+    let manifest = private_json(&run.join("manifest.json"), 4 * 1024 * 1024)?;
+    let sentinel = private_json(&run.join("RUN-SENTINEL.json"), 65536)?;
+    assert_eq!(sentinel["canonical_path"], run.to_str().unwrap());
+    assert_eq!(manifest["run_id"], sentinel["run_id"]);
+    assert_eq!(manifest["validators"].as_array().unwrap().len(), 4);
+    assert!(
+        private_json(&run.join("processes.json"), 65536)?["processes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !run.join("LOCAL-APP-TEST.json").try_exists()?,
+        "UNUSED_COMPONENT_FIXTURE_REQUIRED"
+    );
+    for index in 0..4 {
+        native_zero(&run, index)?;
+    }
+    let profile = NamProfileFiles::load(&run.join("profile"))?;
+    let genesis = ApplicationGenesis::load_nam_local(
+        &run.join("bin/cec-engine-observer"),
+        &run.join("engine-genesis.json"),
+        cec_api::id(manifest["engine_genesis_sha256"].as_str().unwrap())?,
+        cec_api::id(manifest["config_hash_hex"].as_str().unwrap())?,
+        profile.artifacts(),
+        profile.trust(),
+        &fs::read(run.join("pndr-local-authorization.json"))?,
+    )?;
+    assert_eq!(genesis.ledger().descriptor().roster().len(), 4);
+    assert_eq!(genesis.ledger().descriptor().roster().quorum(), 3);
+    let plan = private_json(&root.join("plan.json"), 65536)?;
+    let mut seed = [0; 32];
+    private_file(&root.join("alice.seed"), 32)?.read_exact(&mut seed)?;
+    let result = (|| -> TestResult<Vec<u8>> {
+        let secret = cec_wallet::nam_spending_secret(&seed)?;
+        let alice = cec_wallet::nam_owner_from_seed(&seed)?;
+        assert_eq!(plan["nam_owners"]["alice"], hex::encode(alice));
+        let bob = cec_nam::note::FieldBytes::new(cec_api::id(
+            plan["nam_owners"]["bob"].as_str().unwrap(),
+        )?)?;
+        let ledger = genesis.ledger();
+        let current = ledger.descriptor().nam_genesis();
+        let positions = (0..current.commitments().len())
+            .filter(|i| {
+                current.opening(*i).is_ok_and(|note| {
+                    note.asset == NATIVE && note.owner.bytes() == alice && note.amount == 1000
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(positions.len(), 1, "ONE_ORIGINAL_ALICE_CEC_ALLOCATION");
+        let position = positions[0];
+        let input = current.opening(position)?;
+        let witness = SpendWitness::new(
+            input.clone(),
+            secret.field(),
+            ledger.tree().nam_witness(position as u64)?,
+        )?;
+        let outputs = [
+            Opening::new(NATIVE, 10, bob)?,
+            Opening::new(NATIVE, input.amount - 11, input.owner)?,
+        ];
+        let candidate = Prover::new(profile.artifacts())?.build(
+            current.context(),
+            TransferKind::Payment,
+            vec![witness],
+            &outputs,
+            1,
+        )?;
+        let checked = ledger.verify_payment(&genesis.crypto(), &candidate)?;
+        assert_eq!(checked.nullifiers().len(), 1);
+        assert_eq!(checked.commitments().len(), 2);
+        assert_eq!(checked.fee(), 1);
+        println!(
+            "COMPONENT_GENUINE_CANDIDATE tx={} sha256={} fee=1 inputs=1 outputs=2 scope=synthetic_application_only_no_native_engines",
+            hex::encode(checked.tx_id()),
+            hex::encode(Sha256::digest(&candidate))
+        );
+        Ok(candidate)
+    })();
+    seed.fill(0);
+    let candidate = result?;
+    component_private_new(&root.join("payment.bin"), &candidate)?;
+    // Preparation never opens/signs with validator writers; the consuming case
+    // independently requires pristine height0, no reservations and no outbox.
+    for index in 0..4 {
+        native_zero(&run, index)?;
+    }
+    println!(
+        "COMPONENT_FIXTURE_READY CEC_NODE_LOW_DISK_RUN={} CEC_NODE_LOW_DISK_PAYMENT={}",
+        run.display(),
+        root.join("payment.bin").display()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn component_private_new(path: &Path, bytes: &[u8]) -> TestResult {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(0x20000)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    File::open(path.parent().ok_or("COMPONENT_PARENT")?)?.sync_all()?;
     Ok(())
 }

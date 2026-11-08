@@ -5,6 +5,7 @@ mod nam_tree;
 pub mod pndr_contacts;
 #[cfg(feature = "pndr-private-candidate")]
 pub mod pndr_nd1;
+pub mod pndr_escrow;
 pub mod tree_pages;
 mod verification;
 use orchard::tree::MerkleHashOrchard;
@@ -149,6 +150,7 @@ impl NativeCrypto {
             registry,
             Lane::Consensus,
             false,
+            None,
         )
     }
     pub fn verify_nam_operation_admission<R: RootMembership + ?Sized>(
@@ -167,6 +169,7 @@ impl NativeCrypto {
             registry,
             Lane::Admission,
             false,
+            None,
         )
     }
     /// Immutable contribution funding verification only. The common evaluator
@@ -187,6 +190,7 @@ impl NativeCrypto {
             registry,
             Lane::Consensus,
             true,
+            None,
         )
     }
     pub fn verify_nam_conditional_operation_admission<R: RootMembership + ?Sized>(
@@ -205,6 +209,34 @@ impl NativeCrypto {
             registry,
             Lane::Admission,
             true,
+            None,
+        )
+    }
+    /// Same complete verifier, with the external native genesis/core binding.
+    /// Expected binding participates in cache identity and is checked each call.
+    pub fn verify_nam_swap_operation<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &cec_nam::operation::Context,
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        accepted_roots: &R,
+        registry: &cec_nam::registry::Registry,
+        expected: [u8; 32],
+        admission: bool,
+    ) -> Result<CheckedPayment> {
+        self.verify_nam_operation_lane(
+            bytes,
+            context,
+            artifacts,
+            accepted_roots,
+            registry,
+            if admission {
+                Lane::Admission
+            } else {
+                Lane::Consensus
+            },
+            false,
+            Some(expected),
         )
     }
     fn verify_nam_operation_lane<R: RootMembership + ?Sized>(
@@ -216,6 +248,7 @@ impl NativeCrypto {
         registry: &cec_nam::registry::Registry,
         lane: Lane,
         conditional: bool,
+        swap_bindings: Option<[u8; 32]>,
     ) -> Result<CheckedPayment> {
         use cec_nam::operation::Kind;
         self.verification.request();
@@ -238,7 +271,16 @@ impl NativeCrypto {
                 | Kind::Burn { .. }
                 | Kind::Rotate { .. }
                 | Kind::DposClaim { .. }
+                | Kind::Swap { .. }
         ) {
+            return Err(CryptoError::WrongContext);
+        }
+        if let Kind::Swap { statement } = &candidate.body.kind {
+            let s = cec_nam::swap::Statement::decode(statement).map_err(CryptoError::Nam)?;
+            if swap_bindings != Some(s.native_bindings) {
+                return Err(CryptoError::WrongContext);
+            }
+        } else if swap_bindings.is_some() {
             return Err(CryptoError::WrongContext);
         }
         self.verification.state_recheck();
@@ -248,7 +290,12 @@ impl NativeCrypto {
             if !accepted_roots.contains_root(&anchor) {
                 return Err(CryptoError::UnknownAnchor);
             }
-            let artifact_id = if matches!(candidate.body.kind, Kind::DposClaim { .. }) {
+            let artifact_id = if let Some(expected) = swap_bindings {
+                cec_nam::digest(
+                    b"CEC/checked-swap-artifact-binding/v2",
+                    &[&artifacts.identity(), &expected],
+                )
+            } else if matches!(candidate.body.kind, Kind::DposClaim { .. }) {
                 cec_nam::digest(
                     b"CEC/checked-DPoS-artifact-binding/v1",
                     &[&artifacts.identity(), &cec_nam::dpos::Artifacts::profile()],
@@ -256,8 +303,11 @@ impl NativeCrypto {
             } else {
                 artifacts.identity()
             };
-            let verifier = cec_nam::proof::Verifier::new(context.clone(), artifacts)
+            let mut verifier = cec_nam::proof::Verifier::new(context.clone(), artifacts)
                 .map_err(CryptoError::Nam)?;
+            if let Some(expected) = swap_bindings {
+                verifier = verifier.with_swap_bindings(expected);
+            }
             Some(
                 self.verification
                     .verify_nam(bytes, context, artifact_id, lane, |bytes| {

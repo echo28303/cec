@@ -83,7 +83,7 @@ The main planned work includes:
 
 - **Custom delegated proof of stake (DPoS) on CometBFT.** Complete the remaining participation/accountability rules and native qualification. The existing pool accountant already consumes NAM fees with subsidy; this does not complete the wider DPoS program. See the [native authority boundary](docs/dpos-native-authority.md).
 - **Tauri wallet applications.** Build the user-facing light wallet and desktop node wallet, including payment requests, QR codes, activity, contacts, backups, and guided node operation.
-- **Wallet-integrated swaps.** A future NAM-compatible design must establish its funding, settlement and recovery contract before implementation. The superseded pre-NAM escrow/runtime is removed.
+- **Wallet-integrated swaps.** The isolated S03 path implements local NAM native settlement. Wallet/PNDR recovery, external integration and bounded financial liveness remain required before user-facing execution. See the [current contract](docs/swaps/nam-swap-contract.md). The superseded pre-NAM runtime is removed.
 - **Public testnet services.** Prepare validator operations, network deployment, a faucet, an explorer, a website, and clear documentation for users, operators, developers, and agent integrations.
 - **Further hardening and measurement.** Continue privacy review, recovery and failure testing, and realistic network performance measurements as these features are integrated.
 

@@ -902,7 +902,17 @@ impl Coordinator {
         body: &[u8],
     ) -> Result<Vec<u8>> {
         let request = v::request_for_capacity(op, cap, q, body, self.pair.capacity)?;
-        let response = l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?;
+        let response =
+            if l::current_local_root(&self.work).is_some_and(|root| l::is_swaps_s04_root(&root)) {
+                l::exchange_s04_publication(
+                    &self.work,
+                    self.pair.capacity,
+                    &self.services[i].endpoint,
+                    &request,
+                )?
+            } else {
+                l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?
+            };
         Ok(v::response_body_for_capacity(&response, op, &q, self.pair.capacity)?.to_vec())
     }
     fn get(&self, i: usize, id: p::Id) -> Result<v::Transaction> {
@@ -1072,6 +1082,11 @@ impl Coordinator {
         abort_peer: Option<&w::Record>,
     ) -> Result<v::Transaction> {
         l::need(abort || abort_peer.is_none())?;
+        // Every provider phase shares this original control deadline; a GET,
+        // PREPARE or exact retained re-entry cannot renew an inherited parent.
+        let _s04_scope = l::current_local_root(&self.work)
+            .is_some_and(|root| l::is_swaps_s04_root(&root))
+            .then(|| l::s23_request_scope(Instant::now() + Duration::from_secs(120)));
         let id = checked(s.identity())?;
         let cap = |i: usize| -> Result<&j::Capability12> {
             if s.kind == w::FENCE {

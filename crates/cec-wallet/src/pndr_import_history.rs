@@ -13,7 +13,6 @@ use cec_abci::{
     joint_head::{Context, OpenedJointHead},
 };
 use cec_core::Id;
-use cec_nam::proof::Verifier;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -790,8 +789,7 @@ fn stage_public_effect_rows(
     check_completed_metadata(store, genesis, &completed)?;
     let start = store.metadata()?.public_scan_count;
     let descriptor = completed.network_descriptor().clone();
-    let verifier = Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
-        .map_err(|_| WalletError::Artifact)?;
+    let verifier = crate::wallet_v2::native_verifier(&descriptor)?;
     for index in start..completed.payment_count() {
         let row = completed.payment(index).map_err(|_| WalletError::History)?;
         // CompletedReplay already authenticated the operation's authority at
@@ -1073,4 +1071,134 @@ fn history_recovery_keeps_supplied_absolute_deadline() {
         history_recovery_deadline(Some(expired)),
         Err(WalletError::History)
     ));
+}
+
+/// Retained signed PUBLIC data only. The scratch identity owns no original
+/// allocations and supplies no signing, spending, service or replay authority.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+#[ignore = "retained R6 public history; fresh verification-only store; no financial run"]
+fn retained_r6_swap_fund_recipient_history_uses_independent_native_binding() {
+    use rand_core::RngCore;
+    use std::path::PathBuf;
+
+    let fixture = PathBuf::from(
+        std::env::var_os("CEC_SWAPS_S04_PUBLIC_HISTORY_ROOT")
+            .expect("explicit retained R6 PUBLIC history fixture"),
+    );
+    assert_eq!(
+        fixture,
+        Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r6"
+        )
+    );
+    assert_eq!(fixture.canonicalize().unwrap(), fixture);
+    let native = fixture.join("native");
+    let input: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.join("runtime.json")).unwrap()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(native.join("manifest.json")).unwrap()).unwrap();
+    let helper: crate::pndr_owner_runtime::PinnedFile =
+        serde_json::from_value(input["roles"]["helper"].clone()).unwrap();
+    let helper = helper.worker().unwrap();
+    let profile = cec_abci::cli::NamProfileFiles::load(&native.join("profile")).unwrap();
+    let engine = native.join("engine-genesis.json");
+    let deadline = Instant::now() + std::time::Duration::from_secs(600);
+    let genesis = ApplicationGenesis::load_swaps_s04_local_with_cancel(
+        &helper.path,
+        &engine,
+        cec_api::id(manifest["engine_genesis_sha256"].as_str().unwrap()).unwrap(),
+        cec_api::id(manifest["config_hash_hex"].as_str().unwrap()).unwrap(),
+        profile.artifacts(),
+        profile.trust(),
+        &fs::read(native.join("pndr-local-authorization.json")).unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        deadline,
+    )
+    .unwrap();
+
+    let mut nonce = [0; 16];
+    rand_core::OsRng.try_fill_bytes(&mut nonce).unwrap();
+    let scratch = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("cec-r6-public-history-{}", hex::encode(nonce)));
+    fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+    // Keep a failed scratch store for diagnosis; remove only this test's fresh
+    // successful allocation. Original wallets, keys and pages are never opened.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+    }
+    let scratch = Scratch(scratch);
+    let pages = scratch.0.join("public-pages");
+    fs::DirBuilder::new().mode(0o700).create(&pages).unwrap();
+    let blocks = fixture.join("history");
+    let paths = HistoryPaths {
+        helper: &helper.path,
+        engine_genesis: &engine,
+        blocks: &blocks,
+        pages: &pages,
+    };
+    let (mut wallet, mut view) = create_fresh_inner_with_control(
+        &scratch.0.join("wallet"),
+        &scratch.0.join("keyring"),
+        Zeroizing::new([93; 32]),
+        &genesis,
+        &paths,
+        126,
+        Some((Arc::new(AtomicBool::new(false)), deadline)),
+    )
+    .unwrap();
+    assert_eq!(view.height(), 126);
+    assert_eq!(wallet.store.metadata().unwrap().public_scan_count, 2);
+    assert!(wallet.store.nam_notes(None, 1).unwrap().is_empty());
+    let earlier = [view.payment(0).unwrap().tx, view.payment(1).unwrap().tx];
+    let fund =
+        cec_api::id("800a59270dd14da9c6fb9374330406c034788a21c1c27c9ccaa48059081587a4").unwrap();
+    assert_eq!(view.applied(&fund).unwrap(), None);
+
+    // This traverses real signed suffix replay AND the actual recipient
+    // stage_public_effect_rows path that previously refused the Swap proof.
+    let mut view = advance_until(&mut wallet, &genesis, &paths, 247, deadline).unwrap();
+    assert_eq!(view.height(), 247);
+    assert_eq!(wallet.store.metadata().unwrap().public_scan_count, 3);
+    assert_eq!(view.payment(0).unwrap().tx, earlier[0]);
+    assert_eq!(view.payment(1).unwrap().tx, earlier[1]);
+    let row = view.payment(2).unwrap();
+    assert_eq!(row.tx, fund);
+    assert_eq!(view.applied(&fund).unwrap(), Some((247, row.index)));
+    let locator = wallet.store.payment_position(&fund).unwrap().unwrap();
+    assert_eq!(locator.global_index, 2);
+    assert_eq!(locator.height, 247);
+    assert_eq!(locator.index, row.index);
+    assert_eq!(locator.first_position, row.first_position);
+    assert!(wallet.store.nam_notes(None, 1).unwrap().is_empty());
+
+    // The same genuine public proof must refuse an independently selected
+    // foreign native-genesis expectation, without editing its candidate bytes.
+    let descriptor = view.network_descriptor();
+    let mut foreign_genesis = descriptor.native_genesis_sha().unwrap();
+    foreign_genesis[0] ^= 1;
+    let foreign_binding = cec_nam::swap::native_bindings(
+        descriptor.network_id(),
+        descriptor.configuration_id(),
+        1,
+        descriptor.profile_id(),
+        foreign_genesis,
+    );
+    let foreign =
+        cec_nam::proof::Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
+            .unwrap()
+            .with_swap_bindings(foreign_binding);
+    assert!(matches!(
+        foreign.verify(&row.payment),
+        Err(cec_nam::Reject::Context)
+    ));
+    drop(view);
+    drop(wallet);
 }

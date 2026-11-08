@@ -54,6 +54,7 @@ impl Artifacts {
                 include_bytes!("lib.rs"),
                 include_bytes!("supply.rs"),
                 include_bytes!("proof.rs"),
+                include_bytes!("swap.rs"),
                 include_bytes!("../Cargo.toml"),
                 include_bytes!("../../../Cargo.lock"),
                 LAYOUT,
@@ -166,9 +167,9 @@ impl NoteTree {
 /// Private owned spending witness. No Debug/serialization; no ledger capability.
 /// As with upstream circuit field temporaries, compiler copies are not erased.
 pub struct SpendWitness {
-    opening: Opening,
-    secret: Fp,
-    membership: Membership,
+    pub(crate) opening: Opening,
+    pub(crate) secret: Fp,
+    pub(crate) membership: Membership,
 }
 impl SpendWitness {
     pub fn new(opening: Opening, secret: Fp, membership: Membership) -> Result<Self> {
@@ -475,6 +476,7 @@ fn prepare_monetary(
             let principal = claim.principal_atoms().map_err(|_| Reject::Encoding)?;
             balances.entry(note::NATIVE).or_default().1 += u128::from(principal);
         }
+        Kind::Swap { .. } => return Err(Reject::Shape),
         Kind::Transfer
         | Kind::FeeContribution { .. }
         | Kind::Register { .. }
@@ -553,7 +555,7 @@ fn prepare_monetary(
     payment.refresh_effects();
     Ok((body, payment))
 }
-fn circuit_note(opening: &Opening) -> Note {
+pub(crate) fn circuit_note(opening: &Opening) -> Note {
     Note {
         active: Fp::ONE,
         asset: note::asset_limbs(opening.asset),
@@ -562,7 +564,7 @@ fn circuit_note(opening: &Opening) -> Note {
         rho: opening.rho.field(),
     }
 }
-fn empty() -> Payment {
+pub(crate) fn empty() -> Payment {
     Payment {
         inputs: std::array::from_fn(|_| Spend {
             note: Note::default(),
@@ -632,6 +634,7 @@ pub fn decode_claim_proofs(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
 fn statement(body: &Body) -> Result<Vec<Fp>> {
     body.validate()?;
     let (contribution, mint, burn, asset, delta) = match body.kind {
+        Kind::Swap { .. } => return Err(Reject::Shape),
         Kind::Transfer => (0, 0, 0, note::NATIVE, 0),
         Kind::FeeContribution { .. }
         | Kind::Register { .. }
@@ -724,7 +727,7 @@ impl VerifiedOperation {
                 outputs: &self.0.body.outputs,
                 fee: self.0.body.fee,
             },
-            Kind::Transfer => Effects::Payment {
+            Kind::Transfer | Kind::Swap { .. } => Effects::Payment {
                 nullifiers: &self.0.body.nullifiers,
                 outputs: &self.0.body.outputs,
                 fee: self.0.body.fee,
@@ -809,6 +812,7 @@ pub enum Effects<'a> {
 /// state service. S05 can place this call in its existing bounded executor and
 /// cache exact bytes + trusted context + artifact identity, rechecking state.
 pub struct Verifier {
+    swap_bindings: Option<Id>,
     context: Context,
     artifacts: Arc<Artifacts>,
 }
@@ -817,7 +821,17 @@ impl Verifier {
         if context.proof != artifacts.identity() {
             return Err(Reject::Artifact);
         }
-        Ok(Self { context, artifacts })
+        Ok(Self {
+            context,
+            artifacts,
+            swap_bindings: None,
+        })
+    }
+    /// Trusted public native context supplied by the authenticated descriptor
+    /// and exact native-genesis loader. No private trade data is accepted.
+    pub fn with_swap_bindings(mut self, bindings: Id) -> Self {
+        self.swap_bindings = Some(bindings);
+        self
     }
     fn verify_joined(&self, body: &Body, proof: &[u8]) -> Result<()> {
         let public = statement(body)?;
@@ -866,6 +880,17 @@ impl Verifier {
                     .verify_bound(&evidence, candidate.body.intent()?)
                     .map_err(|_| Reject::Proof)?,
             )
+        } else if matches!(candidate.body.kind, Kind::Swap { .. }) {
+            let Kind::Swap { statement } = &candidate.body.kind else {
+                unreachable!()
+            };
+            if Some(crate::swap::Statement::decode(statement)?.native_bindings)
+                != self.swap_bindings
+            {
+                return Err(Reject::Context);
+            }
+            crate::swap::verify_native(&candidate.body, &candidate.proof, self.artifacts.clone())?;
+            None
         } else {
             self.verify_joined(&candidate.body, &candidate.proof)?;
             None

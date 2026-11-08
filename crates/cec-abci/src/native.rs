@@ -69,6 +69,22 @@ impl S06SubsetLock {
     }
 }
 
+#[derive(Deserialize)]
+struct SwapsS04FixedFourLock {
+    #[serde(flatten)]
+    build: BuildLock,
+    capability: String,
+}
+impl SwapsS04FixedFourLock {
+    fn validate(&self) -> Result<(), NativeError> {
+        self.build.validate()?;
+        if self.capability != "cec-swaps-s04-fixed-four-v1" {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(())
+    }
+}
+
 impl BuildLock {
     fn validate(&self) -> Result<(), NativeError> {
         if self.schema != "cec-native-observer-build-v1"
@@ -243,6 +259,7 @@ const _: () = assert!(2 * 1024 * 21 + 4096 <= MAX_NATIVE_PREFIX_BYTES);
 enum ObserverExecution {
     Original,
     S06KnownSubset,
+    SwapsS04FixedFour,
 }
 pub(crate) struct NativeExecutable {
     file: File,
@@ -291,6 +308,29 @@ impl NativeExecutable {
         Ok(Self {
             file,
             execution: ObserverExecution::S06KnownSubset,
+        })
+    }
+    pub(crate) fn pin_swaps_s04_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        check_control(&cancel, deadline)?;
+        let lock: SwapsS04FixedFourLock = serde_json::from_slice(include_bytes!(
+            "../../../artifacts/abci-observer-swaps-s04-lock.json"
+        ))?;
+        lock.validate()?;
+        let mut work = VerifierPinWork::default();
+        let file = inspect_executable_controlled(
+            binary,
+            &lock.build.binary_sha256,
+            &mut work,
+            &cancel,
+            deadline,
+        )?;
+        Ok(Self {
+            file,
+            execution: ObserverExecution::SwapsS04FixedFour,
         })
     }
     pub(crate) fn s06_subset(&self) -> bool {
@@ -373,6 +413,13 @@ impl NativeProcess {
         check_control(&cancel, deadline)?;
         if prefix.is_some_and(|bytes| bytes.len() > MAX_NATIVE_PREFIX_BYTES) {
             return Err(NativeError::Limit);
+        }
+        if matches!(executable.execution, ObserverExecution::SwapsS04FixedFour)
+            && arguments
+                .iter()
+                .any(|argument| *argument == std::ffi::OsStr::new("--s06-known-subset"))
+        {
+            return Err(NativeError::Protocol);
         }
         let mut selected_arguments = arguments.to_vec();
         if executable.s06_subset() {
@@ -676,6 +723,37 @@ impl Drop for NativeProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swaps_s04_observer_lock_refuses_wrong_mode_and_keeps_fixed_four() {
+        let raw = include_bytes!("../../../artifacts/abci-observer-swaps-s04-lock.json");
+        let lock: SwapsS04FixedFourLock = serde_json::from_slice(raw).unwrap();
+        lock.validate().unwrap();
+        for change in 0..4 {
+            let mut wrong: SwapsS04FixedFourLock = serde_json::from_slice(raw).unwrap();
+            match change {
+                0 => wrong.build.replay_protocol = "unknown".into(),
+                1 => wrong.capability = "cec-dpos-s06-known-subset-v1".into(),
+                2 => wrong.build.engine_lock_sha256 = "00".repeat(32),
+                _ => wrong.build.status = "UNVERIFIED".into(),
+            }
+            assert!(wrong.validate().is_err());
+        }
+        let selected = NativeExecutable {
+            file: File::open("/dev/null").unwrap(),
+            execution: ObserverExecution::SwapsS04FixedFour,
+        };
+        assert!(!selected.s06_subset());
+        assert!(matches!(
+            NativeProcess::spawn_pinned(
+                &selected,
+                &[std::ffi::OsStr::new("--s06-known-subset")],
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(1),
+            ),
+            Err(NativeError::Protocol)
+        ));
+    }
     #[test]
     fn s06_subset_lock_requires_reviewed_mode_and_engine_binding() {
         let raw = include_bytes!("../../../artifacts/abci-observer-s06-subset-lock.json");

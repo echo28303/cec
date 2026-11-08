@@ -116,7 +116,8 @@ fn local_api_endpoint(
         } else if matches!(
             manifest["schema_version"].as_str(),
             Some(
-                "cec-dpos-s06-local-network-authorization-v3"
+                "cec-swaps-s04-local-network-authorization-v1"
+                    | "cec-dpos-s06-local-network-authorization-v3"
                     | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
@@ -177,7 +178,17 @@ impl CheckedLocalSelection {
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
-        let expected_schema = if descriptor.dpos_enabled() {
+        let expected_schema = if descriptor.swaps_s04_local() {
+            if !descriptor.dpos_enabled()
+                || !descriptor.nam_genesis().partition().is_dpos()
+                || !descriptor.network_admission_allowed()
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_swaps_s04_binding::verify(&permit.manifest()["pndr_binding"])
+                .map_err(|_| Error::Configuration)?;
+            "cec-swaps-s04-local-network-authorization-v1"
+        } else if descriptor.dpos_enabled() {
             if !descriptor.nam_genesis().partition().is_dpos()
                 || !descriptor.network_admission_allowed()
             {
@@ -283,8 +294,19 @@ impl CheckedLocalSelection {
         request: &cec_api::Request,
         maximum: usize,
         timeout: Duration,
-        mut guard: F,
+        guard: F,
     ) -> cec_api::Result<cec_api::Response> {
+        self.post_guarded_accounted(request, maximum, timeout, guard)
+            .map(|(response, _)| response)
+    }
+
+    pub(crate) fn post_guarded_accounted<F: FnMut() -> cec_api::Result<()>>(
+        &self,
+        request: &cec_api::Request,
+        maximum: usize,
+        timeout: Duration,
+        mut guard: F,
+    ) -> cec_api::Result<(cec_api::Response, Duration)> {
         if !matches!(
             request,
             cec_api::Request::SubmitPayment { .. }
@@ -313,39 +335,17 @@ impl CheckedLocalSelection {
             }
             guard()
         };
-        let response = match (deadline, &self.native_ready) {
-            (Some(deadline), Some(ready)) => {
-                cec_api::http::post_blocking_guarded_local_until_ready(
-                    self.address,
-                    request,
-                    maximum,
-                    timeout,
-                    deadline,
-                    checked_guard,
-                    || ready(),
-                )
-            }
-            (Some(deadline), None) => cec_api::http::post_blocking_guarded_local_until(
-                self.address,
-                request,
-                maximum,
-                timeout,
-                deadline,
-                checked_guard,
-            ),
-            // Preserve the original finite behavior when no caller supplied an
-            // absolute parent. Never invent a fresh long-lived allowance.
-            (None, None) => cec_api::http::post_blocking_guarded(
-                self.address,
-                request,
-                maximum,
-                timeout,
-                checked_guard,
-            ),
-            (None, Some(_)) => Err(cec_api::Code::Unavailable),
-        }?;
+        let (response, remaining) = cec_api::http::post_blocking_guarded_local_accounted(
+            self.address,
+            request,
+            maximum,
+            timeout,
+            deadline,
+            checked_guard,
+            self.native_ready.as_ref().map(|ready| move || ready()),
+        )?;
         self.observe_native_response(request, &response, deadline)?;
-        Ok(response)
+        Ok((response, remaining))
     }
 
     fn observe_native_response(
@@ -378,6 +378,15 @@ impl CheckedLocalSelection {
         let candidate = cec_nam::operation::Candidate::decode(&payment)
             .map_err(|_| cec_api::Code::Malformed)?;
         let id = candidate.identity().map_err(|_| cec_api::Code::Malformed)?;
+        // Only this decoded prequeue refusal can reach the sender's existing
+        // bounded retry policy. It has no successful reply to observe or lose.
+        if matches!(request, cec_api::Request::SubmitPayment { .. })
+            && !response.ok
+            && response.code == Some(cec_api::Code::NotReady)
+            && response.data.is_none()
+        {
+            return check_deadline();
+        }
         let data = response.clone().into_result()?;
         let expected = match request {
             cec_api::Request::SubmitPayment { .. } => serde_json::json!({
@@ -577,6 +586,8 @@ pub struct OwnerRuntimeConfig {
     pub public_pages: PathBuf,
     pub contact_history_worker: PinnedFile,
     pub seal_worker: PinnedFile,
+    /// Exact S04 participant-envelope worker; selected before original enrollment.
+    pub escrow_worker: Option<PinnedFile>,
     pub services: ServiceSettings,
     pub release: ReleaseSettings,
     pub requests: Option<RequestSettings>,
@@ -596,6 +607,9 @@ pub(crate) fn check_selected_runtime_workers(
     config: &OwnerRuntimeConfig,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
+    if !descriptor.swaps_s04_local() && config.escrow_worker.is_some() {
+        return Err(Error::Configuration);
+    }
     let value: serde_json::Value =
         serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
     if let Some(restored) = crate::pndr_owner_services::nam_restore_layout(
@@ -657,11 +671,12 @@ pub(crate) fn check_selected_runtime_workers(
     let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
     let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
     let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
+    let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
     let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
     let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
     let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-    let recovery = p10 || p11 || s12 || s06;
+    let recovery = p10 || p11 || s12 || s06 || swaps_s04;
     if !s10
         && !p7
         && !p9
@@ -673,7 +688,9 @@ pub(crate) fn check_selected_runtime_workers(
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = if s06 {
+    let binding = if swaps_s04 {
+        cec_core::pndr_swaps_s04_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if s06 {
         cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
     } else if s12 {
         cec_core::pndr_nam_s12_binding::verify(&permit.manifest()["pndr_binding"])
@@ -691,6 +708,13 @@ pub(crate) fn check_selected_runtime_workers(
         cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
     }
     .map_err(|_| Error::Configuration)?;
+    if swaps_s04 {
+        let selected = config.escrow_worker.as_ref().ok_or(Error::Configuration)?;
+        let expected = binding.workers.get("escrow").ok_or(Error::Configuration)?;
+        if selected.path != expected.path || selected.sha256_hex != hex::encode(expected.sha256) {
+            return Err(Error::ArtifactPin);
+        }
+    }
     if !matches!(
         config.services.archive_codec,
         ArchiveCodecSettings::DposI5LocalV1
@@ -1061,6 +1085,10 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 let load = if manifest["schema_version"]
+                    == "cec-swaps-s04-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_swaps_s04_local_with_cancel
+                } else if manifest["schema_version"]
                     == "cec-dpos-s06-local-network-authorization-v3"
                 {
                     ApplicationGenesis::load_dpos_s06_local_with_cancel
@@ -1146,6 +1174,22 @@ impl OwnerRuntimeHandle {
         let contact_pin = config.contact_history_worker.worker()?;
         #[cfg(feature = "pndr-local-network-candidate")]
         check_selected_runtime_workers(&genesis, &config)?;
+        if !genesis.ledger().descriptor().swaps_s04_local() && config.escrow_worker.is_some() {
+            return Err(Error::Configuration);
+        }
+        let escrow_worker = config
+            .escrow_worker
+            .as_ref()
+            .map(|selected| {
+                let pin = selected.worker()?;
+                PinnedRequestWorker::pin(&pin.path, pin.sha256)
+                    .map(Arc::new)
+                    .map_err(|_| Error::ArtifactPin)
+            })
+            .transpose()?;
+        if genesis.ledger().descriptor().swaps_s04_local() && escrow_worker.is_none() {
+            return Err(Error::Configuration);
+        }
         let seal_pin = config.seal_worker.worker()?;
         let own_root = id(&config.own_contact_root_hex)?;
         let change_root = id(&config.own_change_root_hex)?;
@@ -1398,6 +1442,7 @@ impl OwnerRuntimeHandle {
                 history_target: config.history_target,
                 observation_deadline: parent,
                 requests,
+                escrow_worker,
             },
         )
         .map_err(|_| Error::Wallet)?;
@@ -1836,6 +1881,22 @@ mod archive_codec_settings_tests {
         assert!(observed[ready + 1..reply].contains(&"guard"));
         assert_eq!(observed.last(), Some(&"response"));
         events.lock().unwrap().clear();
+        let not_ready = cec_api::Response::error(cec_api::Code::NotReady);
+        assert_eq!(
+            selected.observe_native_response(&request, &not_ready, selected.deadline),
+            Ok(())
+        );
+        assert!(events.lock().unwrap().is_empty());
+        let mut malformed_not_ready = not_ready.clone();
+        malformed_not_ready.data = Some(serde_json::json!({}));
+        assert_eq!(
+            selected.observe_native_response(&request, &malformed_not_ready, selected.deadline),
+            Err(cec_api::Code::Malformed)
+        );
+        assert_eq!(
+            selected.observe_native_response(&request, &not_ready, Some(Instant::now())),
+            Err(cec_api::Code::Unavailable)
+        );
         let mut wrong = response.clone();
         wrong.data.as_mut().unwrap()["tx_id_hex"] = serde_json::json!("00".repeat(32));
         assert_eq!(

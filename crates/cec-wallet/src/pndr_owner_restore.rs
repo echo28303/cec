@@ -327,9 +327,44 @@ pub(crate) enum RecoveryProfile {
     NamS12Preflight,
     DposS06,
     DposS06Preflight,
+    SwapsS04,
+    SwapsS04Preflight,
+    SwapsS04R2,
+    SwapsS04R3,
+    SwapsS04R4,
+    SwapsS04R5,
+    SwapsS04R6,
+    SwapsS04R7,
+    SwapsS04R8,
+    SwapsS04R9,
+    SwapsS04R10,
+    SwapsS04R11,
+    SwapsS04R12,
 }
 impl RecoveryProfile {
+    pub(crate) const SWAPS_S04_PROFILES: [Self; 13] = [
+        Self::SwapsS04,
+        Self::SwapsS04Preflight,
+        Self::SwapsS04R2,
+        Self::SwapsS04R3,
+        Self::SwapsS04R4,
+        Self::SwapsS04R5,
+        Self::SwapsS04R6,
+        Self::SwapsS04R7,
+        Self::SwapsS04R8,
+        Self::SwapsS04R9,
+        Self::SwapsS04R10,
+        Self::SwapsS04R11,
+        Self::SwapsS04R12,
+    ];
     pub(crate) fn from_destination(destination: &Path) -> Result<Self> {
+        if destination.components().collect::<PathBuf>().as_os_str() != destination.as_os_str()
+            || destination
+                .components()
+                .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+        {
+            return Err(WalletError::Network);
+        }
         if destination.as_os_str()
             == Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT).as_os_str()
         {
@@ -347,8 +382,30 @@ impl RecoveryProfile {
         } else if destination == Self::DposS06Preflight.restored_root() {
             Ok(Self::DposS06Preflight)
         } else {
-            Err(WalletError::Network)
+            Self::SWAPS_S04_PROFILES
+                .into_iter()
+                .find(|profile| destination.as_os_str() == profile.restored_root().as_os_str())
+                .ok_or(WalletError::Network)
         }
+    }
+
+    pub(crate) fn is_swaps_s04(self) -> bool {
+        matches!(
+            self,
+            Self::SwapsS04
+                | Self::SwapsS04Preflight
+                | Self::SwapsS04R2
+                | Self::SwapsS04R3
+                | Self::SwapsS04R4
+                | Self::SwapsS04R5
+                | Self::SwapsS04R6
+                | Self::SwapsS04R7
+                | Self::SwapsS04R8
+                | Self::SwapsS04R9
+                | Self::SwapsS04R10
+                | Self::SwapsS04R11
+                | Self::SwapsS04R12
+        )
     }
     pub(crate) fn is_nam_s12(self) -> bool {
         matches!(self, Self::NamS12 | Self::NamS12Preflight)
@@ -357,7 +414,7 @@ impl RecoveryProfile {
         matches!(self, Self::DposS06 | Self::DposS06Preflight)
     }
     pub(crate) fn full_discovery(self) -> bool {
-        self.is_nam_s12() || self.is_dpos_s06()
+        self.is_nam_s12() || self.is_dpos_s06() || self.is_swaps_s04()
     }
     pub(crate) fn coordinator_role(self) -> &'static str {
         if self.full_discovery() { "q" } else { "p" }
@@ -377,6 +434,19 @@ impl RecoveryProfile {
             Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
             Self::DposS06 => cec_core::pndr_dpos_s06_binding::RUN_ROOT,
             Self::DposS06Preflight => cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+            Self::SwapsS04 => cec_core::pndr_swaps_s04_binding::RUN_ROOT,
+            Self::SwapsS04R2 => cec_core::pndr_swaps_s04_binding::RUN_R2_ROOT,
+            Self::SwapsS04R3 => cec_core::pndr_swaps_s04_binding::RUN_R3_ROOT,
+            Self::SwapsS04R4 => cec_core::pndr_swaps_s04_binding::RUN_R4_ROOT,
+            Self::SwapsS04R5 => cec_core::pndr_swaps_s04_binding::RUN_R5_ROOT,
+            Self::SwapsS04R6 => cec_core::pndr_swaps_s04_binding::RUN_R6_ROOT,
+            Self::SwapsS04R7 => cec_core::pndr_swaps_s04_binding::RUN_R7_ROOT,
+            Self::SwapsS04R8 => cec_core::pndr_swaps_s04_binding::RUN_R8_ROOT,
+            Self::SwapsS04R9 => cec_core::pndr_swaps_s04_binding::RUN_R9_ROOT,
+            Self::SwapsS04R10 => cec_core::pndr_swaps_s04_binding::RUN_R10_ROOT,
+            Self::SwapsS04R11 => cec_core::pndr_swaps_s04_binding::RUN_R11_ROOT,
+            Self::SwapsS04R12 => cec_core::pndr_swaps_s04_binding::RUN_R12_ROOT,
+            Self::SwapsS04Preflight => cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         })
     }
     pub(crate) fn restored_root(self) -> &'static Path {
@@ -385,6 +455,21 @@ impl RecoveryProfile {
             Self::ShareP11 => cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT,
             Self::NamS12 => cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT,
             Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
+            Self::SwapsS04 => cec_core::pndr_swaps_s04_binding::RESTORED_OWNER_ROOT,
+            Self::SwapsS04R2 => cec_core::pndr_swaps_s04_binding::RUN_R2_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R3 => cec_core::pndr_swaps_s04_binding::RUN_R3_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R4 => cec_core::pndr_swaps_s04_binding::RUN_R4_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R5 => cec_core::pndr_swaps_s04_binding::RUN_R5_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R6 => cec_core::pndr_swaps_s04_binding::RUN_R6_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R7 => cec_core::pndr_swaps_s04_binding::RUN_R7_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R8 => cec_core::pndr_swaps_s04_binding::RUN_R8_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R9 => cec_core::pndr_swaps_s04_binding::RUN_R9_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R10 => cec_core::pndr_swaps_s04_binding::RUN_R10_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R11 => cec_core::pndr_swaps_s04_binding::RUN_R11_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R12 => cec_core::pndr_swaps_s04_binding::RUN_R12_RESTORED_OWNER_ROOT,
+            Self::SwapsS04Preflight => {
+                cec_core::pndr_swaps_s04_binding::PREFLIGHT_RESTORED_OWNER_ROOT
+            }
             Self::DposS06 => cec_core::pndr_dpos_s06_binding::RESTORED_OWNER_ROOT,
             Self::DposS06Preflight => {
                 cec_core::pndr_dpos_s06_binding::PREFLIGHT_RESTORED_OWNER_ROOT
@@ -396,6 +481,19 @@ impl RecoveryProfile {
         value: &serde_json::Value,
     ) -> Result<cec_core::pndr_p6_binding::Binding> {
         match self {
+            Self::SwapsS04
+            | Self::SwapsS04Preflight
+            | Self::SwapsS04R2
+            | Self::SwapsS04R3
+            | Self::SwapsS04R4
+            | Self::SwapsS04R5
+            | Self::SwapsS04R6
+            | Self::SwapsS04R7
+            | Self::SwapsS04R8
+            | Self::SwapsS04R9
+            | Self::SwapsS04R10
+            | Self::SwapsS04R11
+            | Self::SwapsS04R12 => cec_core::pndr_swaps_s04_binding::verify(value),
             Self::ReserveP10 => cec_core::pndr_p10_binding::verify(value),
             Self::ShareP11 => cec_core::pndr_p11_binding::verify(value),
             Self::NamS12 | Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::verify(value),
@@ -407,6 +505,19 @@ impl RecoveryProfile {
     }
     fn stale_schema(self) -> &'static str {
         match self {
+            Self::SwapsS04
+            | Self::SwapsS04Preflight
+            | Self::SwapsS04R2
+            | Self::SwapsS04R3
+            | Self::SwapsS04R4
+            | Self::SwapsS04R5
+            | Self::SwapsS04R6
+            | Self::SwapsS04R7
+            | Self::SwapsS04R8
+            | Self::SwapsS04R9
+            | Self::SwapsS04R10
+            | Self::SwapsS04R11
+            | Self::SwapsS04R12 => SWAPS_S04_STALE_WRITER_SCHEMA,
             Self::ReserveP10 => P10_STALE_WRITER_SCHEMA,
             Self::ShareP11 => "cec-pndr-p11-stale-writer-request-v1",
             Self::NamS12 | Self::NamS12Preflight => NAM_STALE_WRITER_SCHEMA,
@@ -416,8 +527,26 @@ impl RecoveryProfile {
     pub(crate) fn history(self, raw: &[u8], original: &[u8; 160]) -> Result<P10HistorySourceV1> {
         match self {
             Self::ReserveP10 => P10HistorySourceV1::decode(raw, original),
-            Self::NamS12 | Self::NamS12Preflight | Self::DposS06 | Self::DposS06Preflight => {
-                let value = if self.is_dpos_s06() {
+            Self::NamS12
+            | Self::NamS12Preflight
+            | Self::DposS06
+            | Self::DposS06Preflight
+            | Self::SwapsS04
+            | Self::SwapsS04Preflight
+            | Self::SwapsS04R2
+            | Self::SwapsS04R3
+            | Self::SwapsS04R4
+            | Self::SwapsS04R5
+            | Self::SwapsS04R6
+            | Self::SwapsS04R7
+            | Self::SwapsS04R8
+            | Self::SwapsS04R9
+            | Self::SwapsS04R10
+            | Self::SwapsS04R11
+            | Self::SwapsS04R12 => {
+                let value = if self.is_swaps_s04() {
+                    SwapsS04HistorySourceV1::decode(raw, original)?.into()
+                } else if self.is_dpos_s06() {
                     DposS06HistorySourceV3::decode(raw, original)?.into()
                 } else {
                     NamS12HistorySourceV1::decode(raw, original)?
@@ -1238,6 +1367,7 @@ fn save_stale_writer_request_at(path: &Path, endpoint: &Path, schema: &str) -> R
     Ok(Sha256::digest(bytes).into())
 }
 const NAM_STALE_WRITER_SCHEMA: &str = "cec-pndr-nam-stale-writer-request-v1";
+const SWAPS_S04_STALE_WRITER_SCHEMA: &str = "cec-pndr-swaps-s04-stale-writer-request-v1";
 const DPOS_S06_STALE_WRITER_SCHEMA: &str = "cec-pndr-dpos-s06-stale-writer-request-v1";
 fn nam_stale_writer_path(path: &Path) -> Result<&'static Path> {
     let root = [
@@ -1248,6 +1378,7 @@ fn nam_stale_writer_path(path: &Path) -> Result<&'static Path> {
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
     ]
     .into_iter()
+    .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
     .map(Path::new)
     .find(|root| {
         path.as_os_str()
@@ -1282,7 +1413,10 @@ pub(crate) fn nam_save_stale_writer_request(path: &Path, history_trust: &Path) -
     }
     let raw = read(history_trust, MAX_HISTORY_SOURCE_BYTES)?;
     let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
-    if s06 {
+    let swaps_s04 = cec_core::pndr_swaps_s04_binding::is_fixture_root(root);
+    if swaps_s04 {
+        SwapsS04HistorySourceV1::decode(&raw, &original)?;
+    } else if s06 {
         DposS06HistorySourceV3::decode(&raw, &original)?;
     } else if cec_core::pndr_nam_s12_binding::is_fixture_root(root) {
         NamS12HistorySourceV1::decode(&raw, &original)?;
@@ -1292,7 +1426,9 @@ pub(crate) fn nam_save_stale_writer_request(path: &Path, history_trust: &Path) -
     save_stale_writer_request_at(
         path,
         &root.join("q"),
-        if s06 {
+        if swaps_s04 {
+            SWAPS_S04_STALE_WRITER_SCHEMA
+        } else if s06 {
             DPOS_S06_STALE_WRITER_SCHEMA
         } else {
             NAM_STALE_WRITER_SCHEMA
@@ -1305,11 +1441,15 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     let root = restore_stage("STALE_WRITER_PATH", nam_stale_writer_path(path))?;
     let s12 = cec_core::pndr_nam_s12_binding::is_fixture_root(root);
     let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
-    let original_pair = s12 || s06;
+    let swaps_s04 = cec_core::pndr_swaps_s04_binding::is_fixture_root(root);
+    let original_pair = s12 || s06 || swaps_s04;
     let restored = restore_stage(
         "STALE_WRITER_PROFILE",
         (|| {
-            Ok(if s06 {
+            Ok(if swaps_s04 {
+                cec_core::pndr_swaps_s04_binding::restored_owner_root(root)
+                    .ok_or(WalletError::Network)?
+            } else if s06 {
                 cec_core::pndr_dpos_s06_binding::restored_owner_root(root)
                     .ok_or(WalletError::Network)?
             } else if s12 {
@@ -1356,7 +1496,9 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     let source_binding = restore_stage(
         "STALE_WRITER_HISTORY_BINDING",
         (|| {
-            Ok(if s06 {
+            Ok(if swaps_s04 {
+                SwapsS04HistorySourceV1::decode(&raw_history, &original)?.binding
+            } else if s06 {
                 DposS06HistorySourceV3::decode(&raw_history, &original)?.binding
             } else if s12 {
                 NamS12HistorySourceV1::decode(&raw_history, &original)?.binding
@@ -1482,7 +1624,9 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     // authenticated two-provider challenge at this observation boundary.
     let binding = restore_stage(
         "STALE_WRITER_ROLE_BINDING",
-        (if s06 {
+        (if swaps_s04 {
+            cec_core::pndr_swaps_s04_binding::verify(&source_binding)
+        } else if s06 {
             cec_core::pndr_dpos_s06_binding::verify(&source_binding)
         } else if s12 {
             cec_core::pndr_nam_s12_binding::verify(&source_binding)
@@ -1529,7 +1673,9 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
             let artifact: P10StaleWriterRequest =
                 serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
             if artifact.schema
-                != if s06 {
+                != if swaps_s04 {
+                    SWAPS_S04_STALE_WRITER_SCHEMA
+                } else if s06 {
                     DPOS_S06_STALE_WRITER_SCHEMA
                 } else {
                     NAM_STALE_WRITER_SCHEMA
@@ -2353,7 +2499,9 @@ fn restore_mode(
     let nam = current_history.profile == "nam-local-v1";
     let s12 = current_history.profile == "nam-s12-local-v1";
     let s06 = current_history.profile == "dpos-s06-local-v3";
-    if s12 != recovery_destination.is_some_and(|p| p.is_nam_s12())
+    let swaps_s04 = current_history.profile == "swaps-s04-local-v1";
+    if swaps_s04 != recovery_destination.is_some_and(|p| p.is_swaps_s04())
+        || s12 != recovery_destination.is_some_and(|p| p.is_nam_s12())
         || s06 != recovery_destination.is_some_and(|p| p.is_dpos_s06())
         || nam != nam_destination
         || !matches!(
@@ -2393,13 +2541,13 @@ fn restore_mode(
             }
         }
     }
-    let recovery_profile = if s12 || s06 {
+    let recovery_profile = if s12 || s06 || swaps_s04 {
         recovery_destination
     } else {
         RecoveryProfile::from_history(&current_history.profile)
     };
     let recovery = recovery_profile.is_some();
-    let staking_recovery = recovery && !s12 && !s06;
+    let staking_recovery = recovery && !s12 && !s06 && !swaps_s04;
     let p11 = recovery_profile == Some(RecoveryProfile::ShareP11);
     if (stop_after_fence && !recovery && !nam) || recovery_profile != recovery_destination {
         return Err(WalletError::Network);
@@ -2474,7 +2622,9 @@ fn restore_mode(
         return restore_stage("ORIGINAL_PROOF_IDENTITY", Err(WalletError::Network));
     }
     let authorization = restore_stage("ORIGINAL_AUTHORIZATION", current_history.authorization())?;
-    let load = if s06 {
+    let load = if swaps_s04 {
+        ApplicationGenesis::load_swaps_s04_local_with_cancel
+    } else if s06 {
         ApplicationGenesis::load_dpos_s06_local_with_cancel
     } else if s12 {
         ApplicationGenesis::load_nam_s12_local_with_cancel
@@ -2834,7 +2984,7 @@ fn restore_mode(
         if retained_generation != generation || retained_session != session {
             return Err(WalletError::JournalRollback);
         }
-        if nam || s12 || s06 {
+        if nam || s12 || s06 || swaps_s04 {
             let saved = committed(
                 &read(
                     &request.destination.join("same-pair-fence"),
@@ -3197,7 +3347,7 @@ fn restore_mode(
             return Err(WalletError::Network);
         }
     }
-    if s12 || s06 {
+    if s12 || s06 || swaps_s04 {
         let profile = recovery_profile.ok_or(WalletError::Network)?;
         let source = profile.history(
             &read(&inputs.join("history-trust"), MAX_HISTORY_SOURCE_BYTES)?,
@@ -3310,7 +3460,7 @@ fn restore_mode(
     };
     restore_stage(
         "ADVANCE_HISTORY",
-        if s12 || s06 {
+        if s12 || s06 || swaps_s04 {
             services.advance_downloaded_history(&mut wallet, &mut view, tip, deadline)
         } else {
             services.advance_history(&mut wallet, &mut view, tip, deadline)
@@ -3432,6 +3582,14 @@ fn restore_mode(
                 &mut reopened_view,
                 &genesis,
             ),
+        )?;
+    }
+    if genesis.ledger().descriptor().swaps_enabled() {
+        let actual =
+            crate::swap_owner::native_context_for_descriptor(genesis.ledger().descriptor())?;
+        restore_stage(
+            "DISK_SWAP_NATIVE_CONTEXT",
+            reopened.store.audit_swap_native_context(&actual),
         )?;
     }
     restore_stage("DISK_WRITABLE", reopened.store.check_native_writable())?;
@@ -4759,6 +4917,52 @@ impl DposS06HistorySourceV3 {
         })
     }
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapsS04HistorySourceV1 {
+    pub schema: String,
+    pub history: CurrentHistorySourceV2,
+    pub history_helper_path: PathBuf,
+    pub history_helper_sha256_hex: String,
+    pub binding: serde_json::Value,
+}
+pub const SWAPS_S04_HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-swaps-s04-history-source-v1";
+impl From<SwapsS04HistorySourceV1> for NamS12HistorySourceV1 {
+    fn from(value: SwapsS04HistorySourceV1) -> Self {
+        Self {
+            schema: value.schema,
+            history: value.history,
+            history_helper_path: value.history_helper_path,
+            history_helper_sha256_hex: value.history_helper_sha256_hex,
+            binding: value.binding,
+        }
+    }
+}
+impl SwapsS04HistorySourceV1 {
+    pub fn decode(raw: &[u8], original: &[u8; 160]) -> Result<Self> {
+        if raw.len() > MAX_HISTORY_SOURCE_BYTES {
+            return Err(WalletError::Limit);
+        }
+        // Validate the common carrier once; profile/schema and binding verifier
+        // remain explicit so no historical source gains S04 authority.
+        let shared: NamS12HistorySourceV1 =
+            serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        validate_original_pair_history(
+            &shared,
+            original,
+            SWAPS_S04_HISTORY_SOURCE_SCHEMA,
+            "swaps-s04-local-v1",
+            cec_core::pndr_swaps_s04_binding::verify,
+        )?;
+        Ok(Self {
+            schema: shared.schema,
+            history: shared.history,
+            history_helper_path: shared.history_helper_path,
+            history_helper_sha256_hex: shared.history_helper_sha256_hex,
+            binding: shared.binding,
+        })
+    }
+}
 fn validate_original_pair_history(
     value: &NamS12HistorySourceV1,
     original: &[u8; 160],
@@ -4887,6 +5091,9 @@ impl CurrentHistorySourceV2 {
         }
         let schema: serde_json::Value =
             serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        if schema["schema"] == SWAPS_S04_HISTORY_SOURCE_SCHEMA {
+            return Ok(SwapsS04HistorySourceV1::decode(raw, original)?.history);
+        }
         if schema["schema"] == DPOS_S06_HISTORY_SOURCE_SCHEMA {
             return Ok(DposS06HistorySourceV3::decode(raw, original)?.history);
         }
@@ -4905,7 +5112,7 @@ impl CurrentHistorySourceV2 {
         let value: Self = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
         if matches!(
             value.profile.as_str(),
-            "nam-local-v1" | "nam-s12-local-v1" | "dpos-s06-local-v3"
+            "nam-local-v1" | "nam-s12-local-v1" | "dpos-s06-local-v3" | "swaps-s04-local-v1"
         ) {
             return Err(WalletError::Network);
         }
@@ -4945,6 +5152,7 @@ impl CurrentHistorySourceV2 {
                     | "dpos-p10-local-v1"
                     | "dpos-p11-local-v1"
                     | "dpos-s06-local-v3"
+                    | "swaps-s04-local-v1"
             )
             || self.source.schema != HISTORY_SOURCE_SCHEMA
             || !self.source.address.ip().is_loopback()
@@ -4964,12 +5172,15 @@ impl CurrentHistorySourceV2 {
         let s10 = self.profile == "nam-s10-local-v1";
         let s12 = self.profile == "nam-s12-local-v1";
         let s06 = self.profile == "dpos-s06-local-v3";
+        let swaps_s04 = self.profile == "swaps-s04-local-v1";
         let p6 = self.profile == "dpos-p6-local-v1";
         let p7 = self.profile == "dpos-p7-local-v1";
         let p9 = self.profile == "dpos-p9-local-v1";
         let p10 = self.profile == "dpos-p10-local-v1";
         let p11 = self.profile == "dpos-p11-local-v1";
-        let expected_schema = if s06 {
+        let expected_schema = if swaps_s04 {
+            "cec-swaps-s04-local-network-authorization-v1"
+        } else if s06 {
             "cec-dpos-s06-local-network-authorization-v3"
         } else if nam {
             "cec-nam-local-network-authorization-v1"
@@ -4993,7 +5204,7 @@ impl CurrentHistorySourceV2 {
         if permit["schema_version"] != expected_schema
             || permit["nodes"].as_array().is_none_or(|nodes| {
                 nodes.len()
-                    != if nam || s10 || s12 || s06 || p6 || p7 || p9 || p10 || p11 {
+                    != if nam || s10 || s12 || s06 || swaps_s04 || p6 || p7 || p9 || p10 || p11 {
                         4
                     } else {
                         1
@@ -5002,7 +5213,10 @@ impl CurrentHistorySourceV2 {
         {
             return Err(WalletError::Network);
         }
-        if s06 {
+        if swaps_s04 {
+            cec_core::pndr_swaps_s04_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+        } else if s06 {
             cec_core::pndr_dpos_s06_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
         } else if s12 {
@@ -5144,6 +5358,103 @@ mod original_i5_history_tests {
         );
         let old = serde_json::to_vec(&source.history.source).unwrap();
         assert!(CurrentHistorySourceV2::decode(&old, &original).is_err());
+    }
+
+    #[test]
+    fn swaps_s04_original_history_binds_exact_pair_roles_permit_and_destination() {
+        use cec_core::pndr_swaps_s04_binding::{ROLES, ROOTS, abi};
+        for root in ROOTS {
+            let (mut history, original) = fixture();
+            history.profile = "swaps-s04-local-v1".into();
+            let binding = serde_json::json!({
+                "capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
+                "restored_owner_root":format!("{root}/restored/bob"),
+                "owners":([("alice","p"),("bob","q"),("carol","r")]).into_iter().enumerate().map(|(i,(owner,role))|
+                    serde_json::json!({"owner":owner,"owner_key_hex":hex::encode([i as u8+20;32]),"owner_root":format!("{root}/w/{role}"),"endpoint_root":format!("{root}/{role}")})).collect::<Vec<_>>(),
+                "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),serde_json::json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()
+            });
+            let mut permit: serde_json::Value =
+                serde_json::from_slice(&history.authorization().unwrap()).unwrap();
+            permit["schema_version"] = "cec-swaps-s04-local-network-authorization-v1".into();
+            permit["nodes"] = serde_json::json!([{}, {}, {}, {}]);
+            permit["pndr_binding"] = binding.clone();
+            history.local_authorization_b64 =
+                cec_api::encode(&cec_core::cj::encode(&permit).unwrap());
+            let source = SwapsS04HistorySourceV1 {
+                schema: SWAPS_S04_HISTORY_SOURCE_SCHEMA.into(),
+                history,
+                history_helper_path: "/immutable/native-observer".into(),
+                history_helper_sha256_hex: hex::encode([35; 32]),
+                binding,
+            };
+            let raw = serde_json::to_vec(&source).unwrap();
+            assert!(SwapsS04HistorySourceV1::decode(&raw, &original).is_ok());
+            assert!(CurrentHistorySourceV2::decode(&raw, &original).is_ok());
+            assert!(
+                CurrentHistorySourceV2::decode(
+                    &serde_json::to_vec(&source.history).unwrap(),
+                    &original
+                )
+                .is_err()
+            );
+            assert!(NamHistorySourceV1::decode(&raw, &original).is_err());
+            let profile =
+                RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+            assert!(profile.is_swaps_s04());
+            assert!(profile.full_discovery());
+            assert_eq!(profile.coordinator_role(), "q");
+            assert!(!profile.is_dpos_s06());
+            for refused in [
+                "restored/alice",
+                "restored/carol",
+                "w/q",
+                "restored/../restored/bob",
+            ] {
+                assert!(RecoveryProfile::from_destination(&Path::new(root).join(refused)).is_err());
+            }
+            assert!(profile.history(&raw, &original).is_ok());
+            for other in ROOTS.into_iter().filter(|other| *other != root) {
+                let other =
+                    RecoveryProfile::from_destination(&Path::new(other).join("restored/bob"))
+                        .unwrap();
+                assert!(other.history(&raw, &original).is_err());
+            }
+            let value = serde_json::to_value(&source).unwrap();
+            for (pointer, replacement) in [
+                ("/history/profile", serde_json::json!("dpos-p11-local-v1")),
+                (
+                    "/binding/capacity_id_hex",
+                    serde_json::json!(hex::encode(
+                        cec_core::pndr_publication::Capacity::S28LocalV1.identity()
+                    )),
+                ),
+                (
+                    "/binding/restored_owner_root",
+                    serde_json::json!(format!("{root}/w/q")),
+                ),
+                (
+                    "/binding/workers/seal/sha256_hex",
+                    serde_json::json!(hex::encode([93; 32])),
+                ),
+                (
+                    "/history_helper_path",
+                    serde_json::json!("/immutable/./native-observer"),
+                ),
+            ] {
+                let mut bad = value.clone();
+                *bad.pointer_mut(pointer).unwrap() = replacement;
+                assert!(
+                    SwapsS04HistorySourceV1::decode(&serde_json::to_vec(&bad).unwrap(), &original)
+                        .is_err(),
+                    "{pointer}"
+                );
+            }
+            for part in 0..4 {
+                let mut changed = original;
+                changed[32 * part] ^= 1;
+                assert!(SwapsS04HistorySourceV1::decode(&raw, &changed).is_err());
+            }
+        }
     }
 
     #[test]

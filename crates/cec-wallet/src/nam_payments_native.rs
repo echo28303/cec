@@ -163,6 +163,8 @@ mod dpos_s06;
 mod fees;
 #[path = "nam_recovery_native.rs"]
 mod recovery;
+#[path = "swaps_s04_native.rs"]
+mod swaps_s04;
 #[path = "view_s03_native.rs"]
 mod view_s03;
 #[path = "view_s07_native.rs"]
@@ -193,6 +195,7 @@ fn selected_root() -> Check<PathBuf> {
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
         ]
         .into_iter()
+        .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
         "EXPLICIT_CANONICAL_NAM_ROOT_REQUIRED",
     )?;
@@ -489,11 +492,14 @@ pub(super) struct Run {
     engine: PathBuf,
 }
 impl Run {
+    pub(super) fn s04_journey(&self) -> bool {
+        cec_core::pndr_swaps_s04_binding::is_fixture_root(&self.root)
+    }
     pub(super) fn s06_journey(&self) -> bool {
         cec_core::pndr_dpos_s06_binding::is_fixture_root(&self.root)
     }
     fn monetary_journey(&self) -> bool {
-        self.fee_journey() || self.s06_journey()
+        self.fee_journey() || self.s06_journey() || self.s04_journey()
     }
     fn public_contacts_selected(&self) -> bool {
         self.restored_bob_selected()
@@ -501,7 +507,7 @@ impl Run {
     }
     fn restored_bob_selected(&self) -> bool {
         self.recovery_journey()
-            && if self.s06_journey() {
+            && if self.s06_journey() || self.s04_journey() {
                 self.root.join("original-owner-offline.json").exists()
             } else {
                 self.root.join("saved-recovery/bob-original-kit").exists()
@@ -551,7 +557,9 @@ impl Run {
             "CURRENT_PROFILE",
         )?;
         let engine = native.join("engine-genesis.json");
-        let load = if cec_core::pndr_dpos_s06_binding::is_fixture_root(&root) {
+        let load = if cec_core::pndr_swaps_s04_binding::is_fixture_root(&root) {
+            ApplicationGenesis::load_swaps_s04_local
+        } else if cec_core::pndr_dpos_s06_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_dpos_s06_local
         } else if cec_core::pndr_nam_s12_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_nam_s12_local
@@ -739,7 +747,7 @@ impl Run {
         let endpoint = self.endpoint(n);
         let mut recipients = serde_json::Map::new();
         for recipient in 0..3 {
-            if recipient == n {
+            if recipient == n && !self.s04_journey() {
                 continue;
             }
             let key_root = if self.public_contacts_selected() {
@@ -932,7 +940,7 @@ impl Run {
             "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][if self.s06_journey() {1} else {n}]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
+            "requests":null,"escrow_worker":if self.s04_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
         )
     }
     pub(super) fn services(&self, config: &Value) -> Check<PndrOwnerServices> {
@@ -4875,6 +4883,12 @@ fn native_ready_bwrap_root(root: &Path) -> bool {
     root == Path::new(RECOVERY_ROOT)
         || cec_core::pndr_nam_s12_binding::is_fixture_root(root)
         || cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
+        || cec_core::pndr_swaps_s04_binding::is_fixture_root(root)
+}
+
+fn native_ready_repeats(root: &Path) -> bool {
+    cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
+        || cec_core::pndr_swaps_s04_binding::is_fixture_root(root)
 }
 
 fn native_ready_maximum_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
@@ -5028,12 +5042,12 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         native_ready_owned_supervisor(peer.pid, peer.uid, &mut stream, deadline)?,
         "NATIVE_READY_OWNED_SUPERVISOR",
     )?;
-    // S06 repeats only after an explicit native NOT_READY response. Bind every
+    // S06/S04 repeat only after an explicit native NOT_READY response. Bind every
     // scheduling message to this inherited channel and original parent; no
     // reply can authorize another invocation or extend the deadline.
-    let s06 = std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
-        .is_some_and(|root| cec_core::pndr_dpos_s06_binding::is_fixture_root(Path::new(&root)));
-    let nonce = if s06 {
+    let repeats = std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
+        .is_some_and(|root| native_ready_repeats(Path::new(&root)));
+    let nonce = if repeats {
         let value =
             std::env::var("CEC_NAM_NATIVE_READY_NONCE").map_err(|_| "NATIVE_READY_NONCE")?;
         need(
@@ -5051,7 +5065,7 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
     let ready: NativeReadyHook = Arc::new(move || {
         let mut state = channel.lock().map_err(|_| cec_api::Code::Unavailable)?;
         let (stream, sequence) = &mut *state;
-        if *sequence >= if s06 { 3 } else { 1 } {
+        if *sequence >= if repeats { 3 } else { 1 } {
             return Err(cec_api::Code::Unavailable);
         }
         *sequence += 1;
@@ -5268,10 +5282,30 @@ fn identities() -> Check {
 #[test]
 fn native_ready_root_scope_and_prospective_parent() {
     for root in [
+        cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+        cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
+    ]
+    .into_iter()
+    .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
+    {
+        assert!(native_ready_repeats(Path::new(root)));
+        assert!(!native_ready_repeats(Path::new(&format!("{root}/other"))));
+    }
+    for root in [
+        RECOVERY_ROOT,
+        cec_core::pndr_nam_s12_binding::RUN_ROOT,
+        ROOT,
+    ] {
+        assert!(!native_ready_repeats(Path::new(root)));
+    }
+    for root in [
         RECOVERY_ROOT,
         cec_core::pndr_nam_s12_binding::RUN_ROOT,
         cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
-    ] {
+    ]
+    .into_iter()
+    .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
+    {
         assert!(native_ready_bwrap_root(Path::new(root)));
         assert_eq!(
             native_ready_maximum_parent_ns(Some(std::ffi::OsStr::new(root))),

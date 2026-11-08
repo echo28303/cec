@@ -31,6 +31,10 @@ const ACTOR_WAIT: Duration = Duration::from_millis(800);
 const RESPONSE_WAIT: Duration = Duration::from_millis(200);
 
 fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
+    #[cfg(feature = "pndr-send-candidate")]
+    if matches!(command, TypedRuntimeCommand::Swap { .. }) {
+        return (Duration::from_secs(180), Duration::from_secs(362));
+    }
     #[cfg(feature = "pndr-local-network-candidate")]
     if matches!(command, TypedRuntimeCommand::Staking { .. }) {
         // Staking preparation and confirmation protect private state
@@ -39,7 +43,10 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
         // The caller's original operation deadline and service horizon apply.
         return (Duration::from_secs(180), Duration::from_secs(362));
     }
-    let extended = matches!(command, TypedRuntimeCommand::Status);
+    let extended = matches!(
+        command,
+        TypedRuntimeCommand::Status | TypedRuntimeCommand::CommandStatus { .. }
+    );
     #[cfg(feature = "pndr-send-candidate")]
     let extended = extended
         || matches!(
@@ -142,6 +149,10 @@ pub enum TypedRuntimeCommand {
     DisclosureExport {
         selector: crate::pndr_disclosure::DisclosureSelector,
         preview_digest: [u8; 32],
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    Swap {
+        operation: crate::swap_owner::Command,
     },
     CommandStatus {
         command_id: String,
@@ -307,6 +318,7 @@ fn disclosure_response_valid(response: &RuntimeResponse, command: &TypedRuntimeC
         || response.received_spendability.is_some()
         || response.contact_payment.is_some()
         || response.staking.is_some()
+        || response.swap.is_some()
     {
         return false;
     }
@@ -356,6 +368,7 @@ fn control_response_valid(response: &RuntimeResponse, command: &TypedRuntimeComm
         || response.received_spendability.is_some()
         || response.contact_payment.is_some()
         || response.staking.is_some()
+        || response.swap.is_some()
         || response.disclosure_preview.is_some()
         || response.disclosure_export.is_some()
     {
@@ -423,6 +436,7 @@ fn snapshot_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCom
         || response.received_spendability.is_some()
         || response.contact_payment.is_some()
         || response.staking.is_some()
+        || response.swap.is_some()
         || response.control_preview.is_some()
         || response.control_job.is_some()
         || response.disclosure_preview.is_some()
@@ -512,6 +526,9 @@ pub struct RuntimeResponse {
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(skip)]
     pub(crate) private_control_delivery: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub swap: Option<serde_json::Value>,
 }
 
 impl RuntimeResponse {
@@ -541,6 +558,8 @@ impl RuntimeResponse {
             snapshot_job: None,
             #[cfg(feature = "pndr-send-candidate")]
             private_control_delivery: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            swap: None,
         }
     }
     pub fn refused(code: ResponseCode) -> Self {
@@ -660,6 +679,14 @@ impl TypedRuntimeCommand {
         match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.command_id(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::Swap { operation } => match operation {
+                crate::swap_owner::Command::Fund { command_id, .. }
+                | crate::swap_owner::Command::Claim { command_id, .. }
+                | crate::swap_owner::Command::Refund { command_id, .. }
+                | crate::swap_owner::Command::Continue { command_id } => Some(command_id),
+                _ => None,
+            },
             Self::CommandStatus { command_id } => Some(command_id),
             _ => None,
         }
@@ -668,6 +695,8 @@ impl TypedRuntimeCommand {
         let valid = match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::Swap { operation } => operation.valid(),
             #[cfg(feature = "pndr-local-network-candidate")]
             Self::Staking { operation } => operation.valid(),
             #[cfg(feature = "pndr-send-candidate")]
@@ -1319,10 +1348,15 @@ pub fn call_guarded(
     #[cfg(feature = "pndr-send-candidate")]
     let contact_operation = match &command {
         TypedRuntimeCommand::ContactPayment { operation } => Some(operation.clone()),
+        TypedRuntimeCommand::CommandStatus { command_id } => {
+            Some(crate::pndr_api::Command::Query {
+                command_id: command_id.clone(),
+            })
+        }
         _ => None,
     };
     #[cfg(feature = "pndr-send-candidate")]
-    let command_query = matches!(&command, TypedRuntimeCommand::CommandStatus { .. });
+    let swap_query = matches!(&command, TypedRuntimeCommand::Swap { .. });
     #[cfg(feature = "pndr-local-network-candidate")]
     let staking_query = matches!(&command, TypedRuntimeCommand::Staking { .. });
     #[cfg(not(feature = "pndr-local-network-candidate"))]
@@ -1352,15 +1386,16 @@ pub fn call_guarded(
     #[cfg(feature = "pndr-send-candidate")]
     let contact_valid = response.as_ref().is_ok_and(|r| {
         disclosure_response_valid(r, &disclosure_context)
+            && r.swap
+                .as_ref()
+                .is_none_or(|data| swap_query && data.is_object())
             && r.staking
                 .as_ref()
                 .is_none_or(|data| staking_query && data.is_object())
             && r.contact_payment.as_ref().is_none_or(|p| {
                 contact_operation
                     .as_ref()
-                    .map_or(command_query && p.valid(), |operation| {
-                        p.valid_for(operation)
-                    })
+                    .is_some_and(|operation| p.valid_for(operation))
             })
     });
     #[cfg(not(feature = "pndr-send-candidate"))]
@@ -1495,8 +1530,11 @@ mod tests {
             command_reply_waits(&TypedRuntimeCommand::Status),
             (Duration::from_secs(30), Duration::from_secs(62))
         );
+        assert_eq!(
+            command_reply_waits(&send()),
+            (Duration::from_secs(30), Duration::from_secs(62))
+        );
         for command in [
-            send(),
             TypedRuntimeCommand::Stop,
             TypedRuntimeCommand::Sync,
             TypedRuntimeCommand::Pause,
@@ -1612,7 +1650,7 @@ mod tests {
         use crate::pndr_api::{self as api, Command, Response};
         let original = "01".repeat(16);
         let foreign = "02".repeat(16);
-        for evidence in [false, true] {
+        for (evidence, command_status) in [(false, false), (true, false), (false, true)] {
             let directory = TestDirectory::new();
             let (channels, normal, _control, _emergency) = channels();
             let _server = UnixServer::bind(&directory.socket(), channels).unwrap();
@@ -1681,7 +1719,11 @@ mod tests {
                 let actor = scope.spawn(move || {
                     for (index, payload) in [Some(payload), Some(wrong), None].into_iter().enumerate() {
                         let message = normal.recv_timeout(Duration::from_secs(3)).unwrap();
-                        assert!(matches!(&message.command, TypedRuntimeCommand::ContactPayment { operation: selected } if selected == &expected_operation));
+                        if command_status {
+                            assert!(matches!(&message.command, TypedRuntimeCommand::CommandStatus { command_id } if command_id == &expected_id));
+                        } else {
+                            assert!(matches!(&message.command, TypedRuntimeCommand::ContactPayment { operation: selected } if selected == &expected_operation));
+                        }
                         if index == 0 {
                             // Exceeds both former 800ms server and 1800ms client
                             // waits on the actual framed Unix IPC path.
@@ -1697,8 +1739,16 @@ mod tests {
                         // same original ID; it never creates another command.
                     }
                 });
-                let command = || TypedRuntimeCommand::ContactPayment {
-                    operation: operation.clone(),
+                let command = || {
+                    if command_status {
+                        TypedRuntimeCommand::CommandStatus {
+                            command_id: original.clone(),
+                        }
+                    } else {
+                        TypedRuntimeCommand::ContactPayment {
+                            operation: operation.clone(),
+                        }
+                    }
                 };
                 let response = call(&directory.socket(), command()).unwrap();
                 assert!(matches!(response.status, ResponseStatus::Observed));
@@ -2295,6 +2345,10 @@ enum TypedRuntimeCommandWire {
         selector: crate::pndr_disclosure::DisclosureSelector,
         preview_digest: [u8; 32],
     },
+    #[cfg(feature = "pndr-send-candidate")]
+    Swap {
+        operation: crate::swap_owner::Command,
+    },
     CommandStatus {
         command_id: String,
     },
@@ -2367,6 +2421,8 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
                 selector,
                 preview_digest,
             },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::Swap { operation } => Self::Swap { operation },
             TypedRuntimeCommandWire::CommandStatus { command_id } => {
                 Self::CommandStatus { command_id }
             }
@@ -2523,6 +2579,9 @@ mod selected_disclosure_ipc_tests {
         let mut response = RuntimeResponse::new(ResponseStatus::Observed);
         response.disclosure_preview = Some(preview());
         assert!(disclosure_response_valid(&response, &command));
+        response.swap = Some(serde_json::json!({"status":"observed"}));
+        assert!(!disclosure_response_valid(&response, &command));
+        response.swap = None;
         assert!(!disclosure_response_valid(
             &response,
             &TypedRuntimeCommand::Status

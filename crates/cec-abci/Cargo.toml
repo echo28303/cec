@@ -31,3 +31,7 @@ path = "src/bin/probe.rs"
 [[bin]]
 name = "cec-abci-node"
 path = "src/bin/node.rs"
+
+[dev-dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid", "ed25519", "rand"] }

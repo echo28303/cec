@@ -167,12 +167,13 @@ pub(crate) fn verify_for_capacity(
     fields(&value["workers"], &ROLES)?;
     let mut workers = BTreeMap::new();
     for role in ROLES {
-        let value = &value["workers"][role];
-        fields(value, &["path", "sha256_hex", "abi"])?;
-        let path = path(&value["path"])?;
-        let sha256 = id(&value["sha256_hex"])?;
-        need(value["abi"].as_str() == abi(role))?;
-        workers.insert(role.into(), Worker { path, sha256 });
+        workers.insert(
+            role.into(),
+            verify_worker(
+                &value["workers"][role],
+                abi(role).ok_or(Error::InvalidAuthorization)?,
+            )?,
+        );
     }
     // Separate ND1 seal/open grammars cannot be configured as one role binary.
     need(workers["seal"].sha256 != workers["envelope"].sha256)?;
@@ -181,6 +182,16 @@ pub(crate) fn verify_for_capacity(
         owners,
         workers,
     })
+}
+
+/// Canonical pin grammar shared by the separate closed S04 worker selection.
+/// Callers supply a source-selected ABI, never one taken from the input record.
+pub(crate) fn verify_worker(value: &Value, expected_abi: &str) -> Result<Worker> {
+    fields(value, &["path", "sha256_hex", "abi"])?;
+    let path = path(&value["path"])?;
+    let sha256 = id(&value["sha256_hex"])?;
+    need(value["abi"].as_str() == Some(expected_abi))?;
+    Ok(Worker { path, sha256 })
 }
 
 #[cfg(test)]

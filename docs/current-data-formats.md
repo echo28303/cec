@@ -182,7 +182,7 @@ receiving bundle grammar 2 binds a canonical 32-byte NAM owner and separate
 X-Wing delivery/recovery keys. Signed payment-request grammar 2 includes the
 full asset ID.
 
-Every real output has one final fixed-length NAM payload inside a 2048-byte
+Every ordinary output has one final fixed-length NAM payload inside a 2048-byte
 `PNDRNAME` HPKE envelope. Payloads bind exact context, completed transaction,
 ordered `u16` output index, opening and recipient/key-purpose/generation
 associations. The opening reconstructs the authenticated commitment; input
@@ -217,6 +217,56 @@ separate. Guarded import retains every current NAM opening, supply intent,
 authority reservation, outbox/frame and signing marker and joins them to the
 exact native replay. An imported archive grants no writer. An incomplete restore
 retains its authentic FENCE and guard until the same destination finishes.
+
+## Current native swap private formats
+
+S04 retains typed records in the existing `cec-private-wallet-nam-v4` encrypted
+store and audited recovery archive, under the same owner and financial history.
+Approval/trade schemas `cec-swap-owner-approval-v1` and `cec-swap-owner-trade-v1`
+retain canonical bilateral terms, independent expectations/role/signing identity,
+selected native context, exact intent/opening and C/N. Exact branch/fee/output
+plans use `cec-swap-owner-plan-v1` within ordinary retained send requests.
+Protected-N reservations/locks, monotonic exposure, funding and participant
+handoff associations extend that store; existing intents, workflow proof jobs,
+ordinary locks, outboxes and frames remain authoritative by reference. Closure
+audits require the original Swap `WorkflowOperation`, exact retained quote and
+selected policies, reject orphan/missing dependencies and compare independently
+selected native context; encrypted bytes alone do not establish approval or
+recovery completeness.
+
+`NAM-swap-intent1` remains 440 bytes. Private `NAM-swap-opening1` is the 17-byte
+domain, exact canonical intent and original 32-byte rho (489 bytes). Checked
+private decoding rejects wrong versions/lengths, trailing bytes, noncanonical
+fields or mismatched expected intent/C/N. Reopen uses the original randomness.
+The native public `Kind::Swap`/`NAM-swap-stmt2` candidate grammar and proof profile
+are unchanged by private persistence. See the [native swap contract](swaps/nam-swap-contract.md).
+
+Protected funding C uses typed `CEC-SWAP-PARTICIPANT` version 1 private DATA
+inside the distinct fixed 2048-byte `PNDRS04E` encrypted/contact-authenticated
+frame. The dedicated original worker pin has ABI `pndr-s04-escrow-stdio-v1`;
+runtime `escrow_worker` is separate from `RequestRuntime`/mailbox input, with
+`requests: null` in the S04 adapter. Signing uses protected owner-bootstrap/
+current-writer authority rather than another raw authority file. It binds
+original intent/rho/C/N, candidate, native output index and
+participant association; it contains no sender spend seed, input witness, full
+archive, recovery credential or unrevealed preimage. It is never an ordinary
+`Payload` or memo. Native indexes enumerate nonzero outputs: funding C is 0,
+fee change is 1 when principal change is absent, and resolution payout is 0.
+Later authenticated receipt/position joins establish actual funding or ordinary
+note eligibility. A zero-fee resolution may reserve N without ordinary inputs.
+
+The S04 owner-only local route has descriptor `cec-network-swaps-s04-local-v1`,
+permit `cec-swaps-s04-local-network-authorization-v1`, history profile
+`swaps-s04-local-v1` and original-kit wrapper
+`cec-pndr-original-swaps-s04-history-source-v1`. Its exact original roots, workers,
+capacity, all eight worker-role pins and `restored/bob` destination are
+independently bound. Its fixed-four observer has a
+[dedicated lock](../artifacts/abci-observer-swaps-s04-lock.json); standard/S06
+observer selections remain separate. Neither S03's
+native-only descriptor nor a retained DPoS/NAM kit acquires S04 permission.
+See [setup and restore](../crates/cec-wallet/PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
+S04 journey acceptance is pending execution; VIEW swap disclosure remains a
+separate future interface.
 
 ## Unsupported inputs and coordinated cutover
 
@@ -304,12 +354,14 @@ core-only admission. Historical reports and retained native stores remain intact
 ## S11 current-only removal
 
 The pre-NAM Ironwood payment builder/verifier, profile/KAT artifacts, old
-recovery-seal/Resolve protocol and native swap runtime are removed with their
-last callers. Ordinary API requests for those retired operations are unsupported.
+recovery-seal/Resolve protocol and pre-NAM native swap runtime are removed with
+their last callers. Ordinary API requests for those retired operations are unsupported.
 Current original-kit key derivation, contacts, ND1 delivery, NAM uncertainty,
 conditional exclusion, protected replay, signing history and provider FENCE
 remain distinct enforced mechanisms. Standalone external-chain adapters retain
-their own contracts and do not provide native NAM swap settlement.
+their own contracts and do not provide current native Swap approval or
+external funding evidence. Current native settlement uses the separate NAM
+contract above.
 
 Current private wallet state uses `cec-private-wallet-nam-v4`; H01 carries
 `CEC-HANDOVER-SAFETY-v3`, and fixed-four DPoS writers use

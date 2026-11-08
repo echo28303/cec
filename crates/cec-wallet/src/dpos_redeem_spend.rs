@@ -247,6 +247,7 @@ fn run_shared(
     let sender_key = vec![23; 1216];
     let sender_recovery = vec![24; 1216];
     let request = SendRequestData {
+        swap: None,
         command,
         local_command: [61; 16],
         legs: vec![SendLegData {

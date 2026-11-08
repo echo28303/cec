@@ -180,8 +180,11 @@ pub(super) fn selected_preprotection_workers(
 impl Run {
     pub(super) fn recovery_history_source_path(&self, n: usize) -> Check<PathBuf> {
         let selection = self.root.join("pre-enrollment-worker-selection.json");
-        if self.s06_journey() {
-            need(!selection.exists(), "S06_NO_RETAINED_WORKER_RESELECTION")?;
+        if self.s06_journey() || self.s04_journey() {
+            need(
+                !selection.exists(),
+                "ORIGINAL_NO_RETAINED_WORKER_RESELECTION",
+            )?;
             return Ok(self.owner(n).join("history-trust"));
         }
         if selection.exists() {
@@ -201,7 +204,7 @@ impl Run {
         self.root == Path::new(RECOVERY_ROOT) || self.healthy_original_pair_journey()
     }
     pub(super) fn healthy_original_pair_journey(&self) -> bool {
-        self.s12_journey() || self.s06_journey()
+        self.s12_journey() || self.s06_journey() || self.s04_journey()
     }
     fn recovery_record(&self, name: &str) -> Check<Value> {
         ck(
@@ -217,14 +220,19 @@ impl Run {
         let trust = self.genesis.initialization_trust();
         let helper = self.role("helper")?;
         let owners = self.recovery_record("owners.json")?;
-        let workers = cec_core::pndr_nam_binding::ROLES
-            .into_iter()
+        let worker_roles = if self.s04_journey() {
+            &cec_core::pndr_swaps_s04_binding::ROLES[..]
+        } else {
+            &cec_core::pndr_nam_binding::ROLES[..]
+        };
+        let workers = worker_roles
+            .iter().copied()
             .map(|role| {
                 let pin = self.role(role)?;
                 Ok((
                     role.to_owned(),
                     json!({"path":pin.path,"sha256_hex":pin.sha256_hex,
-                "abi":cec_core::pndr_nam_binding::abi(role)}),
+                "abi":if self.s04_journey(){cec_core::pndr_swaps_s04_binding::abi(role)}else{cec_core::pndr_nam_binding::abi(role)}}),
                 ))
             })
             .collect::<Check<serde_json::Map<_, _>>>()?;
@@ -240,7 +248,9 @@ impl Run {
         let binding = json!({"capacity_id_hex":hex::encode(if self.healthy_original_pair_journey() { cec_core::pndr_publication::Capacity::DposI5LocalV1.identity() } else { cec_core::pndr_publication::S28Local::identity() }),
             "owners":owner_bindings,"workers":workers,"restored_owner_root":self.root.join("restored/bob")});
         ck(
-            if self.s06_journey() {
+            if self.s04_journey() {
+                cec_core::pndr_swaps_s04_binding::verify(&binding)
+            } else if self.s06_journey() {
                 cec_core::pndr_dpos_s06_binding::verify(&binding)
             } else if self.s12_journey() {
                 cec_core::pndr_nam_s12_binding::verify(&binding)
@@ -251,8 +261,8 @@ impl Run {
         )?;
         save(
             path,
-            &json!({"schema":if self.s06_journey() { crate::pndr_owner_restore::DPOS_S06_HISTORY_SOURCE_SCHEMA } else if self.s12_journey() { "cec-pndr-original-nam-s12-history-source-v1" } else { "cec-pndr-original-nam-history-source-v1" },
-            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.s06_journey() { "dpos-s06-local-v3" } else if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
+            &json!({"schema":if self.s04_journey() { crate::pndr_owner_restore::SWAPS_S04_HISTORY_SOURCE_SCHEMA } else if self.s06_journey() { crate::pndr_owner_restore::DPOS_S06_HISTORY_SOURCE_SCHEMA } else if self.s12_journey() { "cec-pndr-original-nam-s12-history-source-v1" } else { "cec-pndr-original-nam-history-source-v1" },
+            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.s04_journey() { "swaps-s04-local-v1" } else if self.s06_journey() { "dpos-s06-local-v3" } else if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
                 "source":source,"genesis_artifact_hex":hex::encode(trust.genesis.artifact),
                 "proof_hex":hex::encode(trust.genesis.proof),"policy_hex":hex::encode(trust.genesis.policy),
                 "descriptor_hex":hex::encode(trust.descriptor),
@@ -292,7 +302,7 @@ impl Run {
                 .is_file(),
             "RECOVERY_PRELOSS_STALE_HEADER_REQUIRED",
         )?;
-        if !self.s06_journey() {
+        if !self.s06_journey() && !self.s04_journey() {
             self.initial()?;
         }
         let saved = self.root.join("saved-recovery");
@@ -355,8 +365,8 @@ impl Run {
             &self.root.join("recovery-kit-check.json"),
             &json!({"status":"PASS",
             "kit":pin(&saved.join("bob-original-kit"))?,"card":pin(&saved.join("bob-original-card.json"))?,
-            "original_files":checked.original_files,"bob_zero_before_incoming":!self.s06_journey(),
-            "replacement_authorized_before_kit":!self.healthy_original_pair_journey(),"healthy_original_pair_selected_before_kit":self.healthy_original_pair_journey(),"original_wallet_use_ends_here":!self.s06_journey()}),
+            "original_files":checked.original_files,"bob_zero_before_incoming":!self.s06_journey() && !self.s04_journey(),
+            "replacement_authorized_before_kit":!self.healthy_original_pair_journey(),"healthy_original_pair_selected_before_kit":self.healthy_original_pair_journey(),"original_wallet_use_ends_here":!self.s06_journey() && !self.s04_journey()}),
         )
     }
     fn recovery_restore(&self, resume: bool, fence: bool) -> Check {
@@ -477,17 +487,23 @@ impl Run {
         let mut recipients = serde_json::Map::new();
         let recipient_indices = if guarded {
             Vec::new()
+        } else if self.s04_journey() {
+            vec![0, 1, 2]
         } else if self.s06_journey() {
             vec![0, 2]
         } else {
             vec![0]
         };
         for n in recipient_indices {
-            let key = self
-                .root
-                .join("public-contacts")
-                .join(NAMES[n])
-                .join("receive-key.cipher");
+            let key = if self.s04_journey() && n == 1 {
+                // Original-kit role-1 bytes, not the lost device's owner path.
+                material.join("receive-key-cipher")
+            } else {
+                self.root
+                    .join("public-contacts")
+                    .join(NAMES[n])
+                    .join("receive-key.cipher")
+            };
             let locator = pin(&key)?.sha256_hex;
             // S30's single original-authorized outgoing namespace is carried
             // by the endpoint enrollment; its per-key route stores recv/ only.
@@ -515,7 +531,7 @@ impl Run {
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,
             "history_blocks":paths["history_cache"],"public_pages":paths["public_pages"],"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,"services":services,
             "release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][1]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":target}),
+            "requests":null,"escrow_worker":if self.s04_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":target}),
         )
     }
     fn recovery_request(
@@ -1392,9 +1408,34 @@ impl Run {
     }
     pub(super) fn recovery_phase(&self, phase: &str, target: u64) -> Check {
         need(self.recovery_journey(), "RECOVERY_CANONICAL_PHASE")?;
+        if self.s04_journey() {
+            need(
+                matches!(
+                    phase,
+                    "recovery-preflight"
+                        | "recovery-authority-preflight"
+                        | "recovery-save-kit"
+                        | "recovery-save-stale-header"
+                        | "recovery-stale-writer-check"
+                        | "recovery-kit-check"
+                        | "recovery-inputs"
+                        | "recovery-restore"
+                        | "recovery-restore-to-fence"
+                        | "recovery-resume"
+                        | "recovery-resume-to-fence"
+                        | "recovery-guard-refusal"
+                ),
+                "S04_RECOVERY_LIFECYCLE_ONLY",
+            )?;
+        }
         match phase {
             "recovery-preflight" => {
-                let capacity = if self.s06_journey() {
+                let capacity = if self.s04_journey() {
+                    json!({"native_capacity_id_hex":hex::encode(cec_core::pndr_s28_capacity::SwapsS04Local::identity()),
+                        "native_height_capacity":cec_core::pndr_s28_capacity::SwapsS04Local::MAX_NATIVE_HEIGHT,
+                        "delivery_capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
+                        "healthy_original_pair":true})
+                } else if self.s06_journey() {
                     json!({"native_capacity_id_hex":hex::encode(cec_core::pndr_s28_capacity::DposS06Local::identity()),
                         "native_height_capacity":cec_core::pndr_s28_capacity::DposS06Local::MAX_NATIVE_HEIGHT,
                         "delivery_capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
@@ -1416,6 +1457,9 @@ impl Run {
                     "history",
                 ] {
                     ck(self.role(role)?.worker(), "RECOVERY_FROZEN_WORKER_IDENTITY")?;
+                }
+                if self.s04_journey() {
+                    ck(self.role("escrow")?.worker(), "S04_ORIGINAL_ESCROW_WORKER")?;
                 }
                 let frozen = self.recovery_frozen_preflight()?;
                 save(

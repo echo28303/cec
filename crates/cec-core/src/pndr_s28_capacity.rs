@@ -341,6 +341,23 @@ impl DposS06Local {
     }
 }
 
+/// Exact fixed-committee S04 wallet/native development identity. Services keep
+/// their original finite I5 capacity; this identity grants no startup authority.
+pub struct SwapsS04Local;
+impl SwapsS04Local {
+    pub const MEMBERS: usize = 4;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
+    pub const BLOCK_INTERVAL_MS: u64 = 12_000;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-SWAPS-S04-LOCAL-FIXED4-12S-ORIGINAL-RECOVERY-v1\0");
+        hash.update(NamS12Local::identity());
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        hash.update(Self::BLOCK_INTERVAL_MS.to_be_bytes());
+        hash.finalize().into()
+    }
+}
+
 /// Prospective accelerated local clock. Choosing a value does not authorize
 /// enrollment; it must be selected after preflight and frozen in genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,6 +397,21 @@ pub const CONTROL_SEALED: usize = S28Local::CONTROL_SEALED_BYTES;
 #[cfg(test)]
 mod native_identity_tests {
     use super::*;
+    #[test]
+    fn swaps_s04_identity_matches_native_guard_and_stays_separate() {
+        assert_eq!(
+            SwapsS04Local::identity(),
+            [
+                0x96, 0x8a, 0x4e, 0x68, 0x73, 0x8f, 0x47, 0x7c, 0x14, 0xda, 0xef, 0xef, 0xb0, 0xb3,
+                0xdd, 0xdc, 0x33, 0x8f, 0xb4, 0xbe, 0x1d, 0x32, 0xc2, 0x0e, 0x9c, 0x81, 0xbc, 0x20,
+                0x91, 0xc8, 0x9d, 0x55,
+            ]
+        );
+        assert_ne!(SwapsS04Local::identity(), DposS06Local::identity());
+        assert_ne!(SwapsS04Local::identity(), NamS12Local::identity());
+        assert_eq!(SwapsS04Local::MEMBERS, 4);
+        assert_eq!(SwapsS04Local::BLOCK_INTERVAL_MS, 12_000);
+    }
     #[test]
     fn s06_identity_and_prospective_clock_are_distinct() {
         assert_eq!(

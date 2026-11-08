@@ -23,3 +23,9 @@ pub use probe::{ProbeApplication, ProbeCrash, ProbeStore, verify_snapshot};
 // targets without requiring another version of the ABCI wire dependencies.
 pub use tendermint_abci::Application as NativeApplication;
 pub use tendermint_proto::v0_38::abci as native_messages;
+
+// Reuse the maintained genuine genesis/certificate/store fixture machinery.
+#[cfg(test)]
+mod nam_fixtures;
+#[cfg(test)]
+mod swaps_native_tests;

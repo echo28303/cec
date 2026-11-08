@@ -42,6 +42,9 @@ pub trait StateView {
     fn block_context(&self) -> crate::BlockContext {
         crate::BlockContext::legacy(self.summary().height)
     }
+    fn native_context_identity(&self) -> Option<Id> {
+        None
+    }
     fn summary(&self) -> StateSummary;
     fn fee_holding(&mut self, _block: &Id) -> Result<Option<crate::FeeHolding>> {
         Err(LedgerError::PublicStateCorrupt)
@@ -52,6 +55,52 @@ pub trait StateView {
     fn spend(&mut self, nf: &Id) -> Result<Option<Id>>;
     fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>>;
     fn accepted_root(&mut self, root: &Id) -> Result<bool>;
+}
+/// Mutable native swap eligibility. Provenance comes from production native
+/// finalization/signed replay and guarded activation, retained in this pre-state;
+/// a proposal time or raw BlockContext alone cannot establish maturity.
+pub fn check_swap_eligibility<V: StateView>(
+    view: &V,
+    descriptor: &NetworkDescriptor,
+    payment: &VerifiedPayment,
+) -> Result<()> {
+    let Some(candidate) = payment.nam_candidate() else {
+        return Err(LedgerError::UnsupportedKind);
+    };
+    let cec_nam::operation::Kind::Swap { statement } = &candidate.body.kind else {
+        return Ok(());
+    };
+    descriptor.check_payment_kind(candidate)?;
+    let s = cec_nam::swap::Statement::decode(statement).map_err(LedgerError::Nam)?;
+    if s.branch != cec_nam::swap::Branch::Refund {
+        return Ok(());
+    }
+    let height = view.summary().height;
+    let prior = view.block_context();
+    let staking = view.staking().ok_or(LedgerError::Height)?;
+    let time = prior.time.ok_or(LedgerError::Height)?.validate()?;
+    if height == 0
+        || prior.height != height
+        || staking.height() != height
+        || prior.engine_hash.is_none_or(|b| b == [0; 32])
+        || prior
+            != staking
+                .committed_native_context(height)
+                .map_err(LedgerError::Staking)?
+        || view.native_context_identity()
+            != Some(
+                staking
+                    .finalized_native_input(height)
+                    .map_err(LedgerError::Staking)?
+                    .identity()?,
+            )
+    {
+        return Err(LedgerError::Height);
+    }
+    if (time.seconds as u64, time.nanos) < (s.refund_after, 0) {
+        return Err(LedgerError::Core(cec_core::Error::InvalidState));
+    }
+    Ok(())
 }
 pub(crate) struct MemoryView<'a> {
     pub ledger: &'a Ledger,
@@ -69,6 +118,9 @@ impl StateView for MemoryView<'_> {
     }
     fn block_context(&self) -> crate::BlockContext {
         self.ledger.block_context()
+    }
+    fn native_context_identity(&self) -> Option<Id> {
+        self.ledger.state.native_context
     }
     fn summary(&self) -> StateSummary {
         let l = self.ledger;
@@ -243,6 +295,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 | cec_nam::operation::Kind::Burn { .. }
                 | cec_nam::operation::Kind::Rotate { .. }
                 | cec_nam::operation::Kind::DposClaim { .. }
+                | cec_nam::operation::Kind::Swap { .. }
         ) {
             return Err(LedgerError::UnsupportedKind);
         }
@@ -256,6 +309,17 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let root = candidate.body.root.bytes();
         let present = self.view.accepted_root(&root)?;
         let registry = self.view.registry()?;
+        if matches!(candidate.body.kind, cec_nam::operation::Kind::Swap { .. }) {
+            return Ok(crypto.verify_nam_swap_operation(
+                raw,
+                self.descriptor.nam_context(),
+                self.descriptor.nam_artifacts(),
+                &PreloadedRoot { root, present },
+                &registry,
+                self.descriptor.swap_native_bindings()?,
+                false,
+            )?);
+        }
         let verify = if matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::FeeContribution { .. }
@@ -324,6 +388,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .check(claim.statement())
                 .map_err(LedgerError::Staking)?;
         }
+        check_swap_eligibility(self.view, self.descriptor, &payment)?;
         if !self.unspent(&payment)? {
             return Err(LedgerError::Spent);
         }
@@ -519,6 +584,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             let checked = check(self, i, entry)?;
             // Immutable checked evidence never substitutes for mutable eligibility.
             for (component_index, p) in checked.payments().iter().enumerate() {
+                check_swap_eligibility(self.view, self.descriptor, p)?;
                 let candidate = p.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
                 let control = !candidate.body.needs_proof();
                 let claim = p.nam().and_then(|p| p.dpos_claim());

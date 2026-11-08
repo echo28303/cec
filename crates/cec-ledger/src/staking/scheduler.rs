@@ -139,6 +139,20 @@ pub struct BlockEffects {
     pub fee_atoms: u64,
 }
 impl State {
+    pub fn committed_native_context(&self, height: u64) -> Result<crate::BlockContext> {
+        if self.in_progress.is_some() && height == self.height {
+            return Err(Reject::Context);
+        }
+        let b = self.blocks.get(&height).ok_or(Reject::Context)?;
+        Ok(crate::BlockContext {
+            height,
+            engine_hash: Some(b.block),
+            time: Some(crate::ConsensusTime {
+                seconds: i64::try_from(b.seconds).map_err(|_| Reject::Bounds)?,
+                nanos: b.nanos,
+            }),
+        })
+    }
     pub fn funding_record(&self, height: u64) -> Result<BlockFunding> {
         if self.in_progress.is_some() && height == self.height {
             return Err(Reject::Context);

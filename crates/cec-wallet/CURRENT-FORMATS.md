@@ -194,3 +194,12 @@ An unenrolled local head cannot obtain an export capacity from a fallback.
 Source/worker identities and strict serialized layouts changed. Existing retained
 kits/stores remain paired with their original software; a coordinated fresh
 current-format cutover needs its own authorization. S11 does not restart them.
+
+## Native swaps S03 owner boundary
+
+The source-bound S03 native candidate has one `Kind::Swap` v2 statement and raw
+proof. It is not a wallet command or a PNDR/disclosure origin. The
+[current swap contract](../../docs/swaps/nam-swap-contract.md) defines receipts,
+ordered nonzero output positions and the private approval/escrow/fee-note data
+that S04 must join to the existing owner machinery. No standalone S02 envelope
+reader, wallet-state conversion or replacement owner journal is supported.

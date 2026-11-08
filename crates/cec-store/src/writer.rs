@@ -746,7 +746,18 @@ fn assert_record_equivalence(records: &[Record], reference: &[Record], seq: u64,
     );
 }
 fn initialization(genesis: &Ledger, signer: u32, nonce: Id) -> Result<Vec<u8>, StoreError> {
-    let mut b = vec![4];
+    let mut b = if genesis.descriptor().swaps_enabled() {
+        let mut b = vec![5];
+        b.extend(
+            genesis
+                .descriptor()
+                .native_genesis_sha()
+                .ok_or(StoreError::Configuration)?,
+        );
+        b
+    } else {
+        vec![4]
+    };
     b.extend(signer.to_le_bytes());
     b.extend(nonce);
     b.extend(genesis.genesis_hash());

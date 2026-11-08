@@ -38,6 +38,10 @@ impl Context {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Kind {
     Transfer,
+    /// Current public protected swap statement; one raw proof in Candidate.proof.
+    Swap {
+        statement: Vec<u8>,
+    },
     /// Canonical maintained claim statement; proof bytes live in Candidate.proof.
     DposClaim {
         statement: Vec<u8>,
@@ -77,6 +81,7 @@ impl Kind {
     pub fn tag(&self) -> u8 {
         match self {
             Self::Transfer => 1,
+            Self::Swap { .. } => 9,
             Self::FeeContribution { .. } => 2,
             Self::Register { .. } => 3,
             Self::Mint { .. } => 4,
@@ -134,6 +139,10 @@ impl Body {
             return Err(Reject::Shape);
         }
         match &self.kind {
+            Kind::Swap { statement } => {
+                let s = crate::swap::Statement::decode(statement)?;
+                s.check_body(self)?;
+            }
             Kind::DposClaim { statement } => {
                 let claim =
                     crate::dpos::Statement::decode(statement).map_err(|_| Reject::Encoding)?;
@@ -296,7 +305,9 @@ impl Body {
         out.extend(self.fee.to_le_bytes());
         match &self.kind {
             Kind::Transfer => {}
-            Kind::DposClaim { statement } => put_bytes(&mut out, statement)?,
+            Kind::DposClaim { statement } | Kind::Swap { statement } => {
+                put_bytes(&mut out, statement)?
+            }
             Kind::FeeContribution { target, exclusion } => {
                 out.extend(target);
                 out.extend(exclusion);
@@ -356,7 +367,7 @@ impl Body {
             return Err(Reject::Encoding);
         }
         let tag = r.byte()?;
-        if !(1..=8).contains(&tag) {
+        if !(1..=9).contains(&tag) {
             return Err(Reject::Encoding);
         }
         let context = Context::read(r)?;
@@ -412,6 +423,9 @@ impl Body {
             },
             8 => Kind::DposClaim {
                 statement: r.bytes(crate::dpos::MAX_STATEMENT_BYTES)?,
+            },
+            9 => Kind::Swap {
+                statement: r.bytes(crate::swap::MAX_STATEMENT)?,
             },
             _ => unreachable!(),
         };

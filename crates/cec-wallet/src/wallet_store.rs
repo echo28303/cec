@@ -7,6 +7,9 @@ pub(crate) mod dpos_owner_store;
 #[cfg(feature = "pndr-recovery-candidate")]
 #[path = "pndr_recovery.rs"]
 pub(crate) mod pndr_recovery;
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "swap_owner_store.rs"]
+pub(crate) mod swap_owner_store;
 use crate::{
     Result, WalletError,
     indexed_store::{self, CurrentIndexKey, Cursor, IndexedStore, Work},
@@ -637,6 +640,8 @@ impl WalletStore {
         }
         #[cfg(feature = "pndr-send-candidate")]
         store.audit_dpos_owner()?;
+        #[cfg(feature = "pndr-send-candidate")]
+        store.audit_swap_owner()?;
         Ok(store.engine)
     }
     pub(crate) fn set_native_publication_budget(
@@ -941,7 +946,8 @@ impl WalletStore {
             let inputless = if record.owned_real_inputs.is_empty() {
                 let mut bytes = Zeroizing::new(Vec::new());
                 self.stream_blob(&record.bytes, &mut *bytes)?;
-                nam_inputless_bytes(&bytes, *tx) && record.candidate_scope.is_empty()
+                (nam_inputless_bytes(&bytes, *tx) && record.candidate_scope.is_empty())
+                    || nam_protected_only_bytes(&bytes, *tx, &record.candidate_scope)
             } else {
                 false
             };
@@ -1014,8 +1020,9 @@ impl WalletStore {
         extra: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
     ) -> Result<bool> {
         let candidate_scope = candidate_scope.as_ref().to_vec();
-        let inputless =
-            owned.is_empty() && candidate_scope.is_empty() && nam_inputless_bytes(bytes, tx);
+        let inputless = owned.is_empty()
+            && ((candidate_scope.is_empty() && nam_inputless_bytes(bytes, tx))
+                || nam_protected_only_bytes(bytes, tx, &candidate_scope));
         self.metadata()?;
         if self.metadata.seed_only_guard || self.metadata.contradiction_guard {
             return Err(WalletError::RecoveryGuarded);
@@ -1551,6 +1558,15 @@ impl WalletStore {
         batch.current(current_key(b"active-intent/", &intent.id)?, &intent.id)?;
         batch.event(EventData::Intent { intent: intent.id })?;
         batch.metadata.intent_count = intent.sequence;
+        #[cfg(feature = "pndr-send-candidate")]
+        if let Some((row_key, raw)) = &extra {
+            if *row_key == key(b"p/nam-send-request/", &intent.id) {
+                let request: pndr_send_store::SendRequestData = decode(raw)?;
+                if let Some(plan) = &request.swap {
+                    self.reserve_swap_plan(&mut batch, &intent, plan)?;
+                }
+            }
+        }
         if let Some((key, raw)) = extra {
             batch.retained.push((key, raw));
         }
@@ -2557,20 +2573,20 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
                         .ok_or(WalletError::Artifact)?;
                     let (actual, sequence, blob) = if kind == 0 {
                         let op: OperationRecord = decode(&record)?;
-                        let inputless =
-                            if op.owned_real_inputs.is_empty() && op.candidate_scope.is_empty() {
-                                let mut bytes = Zeroizing::new(Vec::new());
-                                for index in 0..op.bytes.chunks {
-                                    bytes.extend_from_slice(
-                                        &engine
-                                            .read(&chunk_key(&op.bytes.id, index))?
-                                            .ok_or(WalletError::Artifact)?,
-                                    );
-                                }
-                                nam_inputless_bytes(&bytes, op.tx)
-                            } else {
-                                false
-                            };
+                        let inputless = if op.owned_real_inputs.is_empty() {
+                            let mut bytes = Zeroizing::new(Vec::new());
+                            for index in 0..op.bytes.chunks {
+                                bytes.extend_from_slice(
+                                    &engine
+                                        .read(&chunk_key(&op.bytes.id, index))?
+                                        .ok_or(WalletError::Artifact)?,
+                                );
+                            }
+                            (op.candidate_scope.is_empty() && nam_inputless_bytes(&bytes, op.tx))
+                                || nam_protected_only_bytes(&bytes, op.tx, &op.candidate_scope)
+                        } else {
+                            false
+                        };
                         if (op.owned_real_inputs.is_empty() && !inputless)
                             || op.owned_real_inputs.len() > cec_nam::note::INPUTS
                             || op.bytes.length > cec_nam::operation::MAX_CANDIDATE as u64
@@ -2699,6 +2715,26 @@ fn nam_inputless_bytes(bytes: &[u8], tx: Id) -> bool {
                     | cec_nam::operation::Kind::Mint { .. }
                     | cec_nam::operation::Kind::Rotate { .. }
             )
+    })
+}
+// Structural storage shape only. The owner verifies the proof and the typed
+// retained escrow/N reservation before this ordinary operation is installed.
+// N remains in the candidate scope, never in owned ordinary note inputs.
+fn nam_protected_only_bytes(bytes: &[u8], tx: Id, scope: &[Id]) -> bool {
+    cec_nam::operation::Candidate::decode(bytes).is_ok_and(|c| {
+        let cec_nam::operation::Kind::Swap { ref statement } = c.body.kind else {
+            return false;
+        };
+        let Ok(s) = cec_nam::swap::Statement::decode(statement) else {
+            return false;
+        };
+        c.identity().ok() == Some(tx)
+            && c.body.fee == 0
+            && s.branch != cec_nam::swap::Branch::Funding
+            && scope == [s.consumption.bytes()]
+            && c.body.nullifiers == s.nullifiers
+            && c.body.nullifiers.len() == 1
+            && c.body.nullifiers[0] == s.consumption
     })
 }
 fn valid_scope(scope: &[Id]) -> bool {

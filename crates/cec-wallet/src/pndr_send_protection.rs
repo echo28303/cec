@@ -26,6 +26,8 @@ pub enum Scope {
 #[repr(u8)]
 pub enum Role {
     Note = 0,
+    /// Protected C and its typed participant package; never an ordinary note.
+    Escrow = 6,
     RecoveryKey = 2,
     FinancialArchive = 3,
     OwnerCapsule = 4,
@@ -95,12 +97,19 @@ impl Obligation {
                         .nodes
                         .iter()
                         .filter(|n| {
-                            n.role == Role::Note && n.scope == o.scope && n.digest == o.digest
+                            matches!(n.role, Role::Note | Role::Escrow)
+                                && n.scope == o.scope
+                                && n.digest == o.digest
                         })
                         .count()
                         != 1
             })
-            || self.nodes.iter().filter(|n| n.role == Role::Note).count() != self.outputs.len()
+            || self
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.role, Role::Note | Role::Escrow))
+                .count()
+                != self.outputs.len()
             || self
                 .outputs
                 .iter()
@@ -135,6 +144,7 @@ impl Obligation {
                 || n.length == 0
                 || n.length as usize > capacity.max_object()
                 || n.generation == 0
+                || (n.role == Role::Escrow && n.scope == Scope::Sender)
                 || n.ancestors.len() > capacity.max_members()
                 || n.ancestors.windows(2).any(|p| p[0] >= p[1])
                 || n.ancestors
@@ -143,7 +153,7 @@ impl Obligation {
             {
                 return Err(Error::Incomplete);
             }
-            if n.role == Role::Note
+            if matches!(n.role, Role::Note | Role::Escrow)
                 && !n.ancestors.iter().any(|a| {
                     self.nodes[*a].role == Role::RecoveryKey
                         && self.nodes[*a].generation == n.generation
@@ -182,10 +192,12 @@ impl Obligation {
             return Err(Error::Incomplete);
         }
         for route in recipients {
-            for role in [Role::Note, Role::RecoveryKey] {
-                if !roles.contains(&(Scope::Recipient(route), role)) {
-                    return Err(Error::Incomplete);
-                }
+            if !roles.contains(&(Scope::Recipient(route), Role::RecoveryKey))
+                || ![Role::Note, Role::Escrow]
+                    .iter()
+                    .any(|role| roles.contains(&(Scope::Recipient(route), *role)))
+            {
+                return Err(Error::Incomplete);
             }
         }
         if !roles.contains(&(Scope::Sender, Role::RecoveryKey)) {
@@ -1298,7 +1310,8 @@ fn coordinator_s06_fence_deadline(
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
         ]
-        .iter()
+        .into_iter()
+        .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .any(|root| endpoint.as_os_str() == std::path::Path::new(root).join("q/c.sock").as_os_str())
     {
         return None;
@@ -2077,6 +2090,75 @@ mod evidence_wire_tests {
     }
 
     #[test]
+    fn s04_escrow_complete_graph_requires_exact_output_and_recovery_ancestor() {
+        let route = Scope::Recipient([1; 32]);
+        let mut nodes = Vec::new();
+        for (scope, role, ancestors) in [
+            (Scope::Sender, Role::RecoveryKey, vec![]),
+            (route, Role::RecoveryKey, vec![]),
+            (route, Role::Escrow, vec![1]),
+            (Scope::Sender, Role::Note, vec![0]),
+            (Scope::Sender, Role::FinancialArchive, vec![]),
+            (Scope::Sender, Role::OwnerCapsule, vec![]),
+        ] {
+            nodes.push(Dependency {
+                scope,
+                role,
+                ancestors,
+                digest: [nodes.len() as u8 + 10; 32],
+                length: 2048,
+                generation: 1,
+            });
+        }
+        let original = Obligation {
+            command: [8; 32],
+            candidate: [9; 32],
+            local_state: [7; 32],
+            outputs: vec![
+                OutputBinding {
+                    index: 0,
+                    scope: route,
+                    digest: nodes[2].digest,
+                },
+                OutputBinding {
+                    index: 1,
+                    scope: Scope::Sender,
+                    digest: nodes[3].digest,
+                },
+            ],
+            nodes,
+        };
+        let identity = original.identity().unwrap();
+        let mut changed = original.clone();
+        changed.nodes[2].ancestors.clear();
+        assert!(changed.identity().is_err());
+        changed = original.clone();
+        changed.nodes[2].ancestors = vec![0];
+        assert!(changed.identity().is_err());
+        changed = original.clone();
+        changed.nodes[2].generation += 1;
+        assert!(changed.identity().is_err());
+        changed = original.clone();
+        changed.outputs.remove(0);
+        assert!(changed.identity().is_err());
+        changed = original.clone();
+        changed.nodes.push(changed.nodes[2].clone());
+        assert!(changed.identity().is_err());
+        changed = original.clone();
+        changed.nodes[2].role = Role::Note;
+        assert_ne!(identity, changed.identity().unwrap());
+        changed = original.clone();
+        changed.outputs[1].index = 2;
+        assert_ne!(identity, changed.identity().unwrap());
+        changed = original.clone();
+        changed.candidate = [99; 32];
+        assert_ne!(identity, changed.identity().unwrap());
+        changed = original.clone();
+        changed.nodes.pop();
+        assert!(changed.identity().is_err());
+    }
+
+    #[test]
     fn all_recipient_scope_identities_bind_obligation_and_key_dependencies() {
         let recipient_a = Scope::Recipient([1; 32]);
         let recipient_b = Scope::Recipient([2; 32]);
@@ -2530,6 +2612,14 @@ mod evidence_wire_tests {
         for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
             let (scope, obligation) = fixture(capacity);
             assert!(verify_scope(&scope, &obligation, 120, 160, capacity).is_ok());
+            let mut escrow = obligation.clone();
+            escrow.nodes[1].role = Role::Escrow;
+            assert!(verify_scope(&scope, &escrow, 120, 160, capacity).is_ok());
+            let (mut missing_escrow, _) = fixture(capacity);
+            missing_escrow
+                .objects
+                .retain(|(_, bytes)| bytes.as_slice() != b"note");
+            assert!(verify_scope(&missing_escrow, &escrow, 120, 160, capacity).is_err());
             // Scope verification checks the shared numerical envelope. The
             // complete pair packet below owns the signed capacity identity.
             for case in 0..7 {
@@ -2814,7 +2904,9 @@ mod evidence_wire_tests {
             cec_core::pndr_dpos_s06_binding::VIEW_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS[1],
-        ];
+        ]
+        .into_iter()
+        .chain(cec_core::pndr_swaps_s04_binding::ROOTS);
         for root in roots {
             let endpoint = Path::new(root).join("q/c.sock");
             assert_eq!(

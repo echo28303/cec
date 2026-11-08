@@ -357,6 +357,7 @@ impl PinnedArchiveWorker {
             cec_core::pndr_dpos_s06_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
         ]
         .into_iter()
+        .chain(cec_core::pndr_swaps_s04_binding::RESTORED_ROOTS)
         .map(Path::new)
         .find(|root| {
             private_root == root.join("archive-work") && quarantine == root.join("restored")
@@ -373,7 +374,20 @@ impl PinnedArchiveWorker {
                     crate::pndr_owner_restore::RecoveryProfile::NamS12
                     | crate::pndr_owner_restore::RecoveryProfile::NamS12Preflight
                     | crate::pndr_owner_restore::RecoveryProfile::DposS06
-                    | crate::pndr_owner_restore::RecoveryProfile::DposS06Preflight => {
+                    | crate::pndr_owner_restore::RecoveryProfile::DposS06Preflight
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04Preflight
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R2
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R3
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R4
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R5
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R6
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R7
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R8
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R9
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R10
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R11
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS04R12 => {
                         crate::pndr_owner_restore::recovery_imported_guarded_resume(recovery)?
                     }
                 }

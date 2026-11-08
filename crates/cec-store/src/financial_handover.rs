@@ -1821,7 +1821,9 @@ impl DurableWriter {
                 None,
             )?;
         }
-        if g.state.ledger.descriptor().dpos_s06_local() {
+        if g.state.ledger.descriptor().dpos_s06_local()
+            || g.state.ledger.descriptor().swaps_enabled()
+        {
             // Append new typed knowledge events instead of changing the bytes
             // produced by replay of historical FinancialInstall events. An
             // interrupted install resumes these exact imports before its ACK.
@@ -1835,6 +1837,7 @@ impl DurableWriter {
                             .kind,
                         cec_nam::operation::Kind::Transfer
                             | cec_nam::operation::Kind::DposClaim { .. }
+                            | cec_nam::operation::Kind::Swap { .. }
                     ) {
                         continue; // Other controls keep their existing H01 handling.
                     }

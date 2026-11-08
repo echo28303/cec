@@ -595,7 +595,9 @@ dependencies = [
  "cec-ledger",
  "cec-nam",
  "cec-store",
+ "ed25519-dalek",
  "hex",
+ "libp2p-identity",
  "prost 0.13.5",
  "serde",
  "serde_json",
@@ -707,6 +709,7 @@ dependencies = [
  "hex",
  "im",
  "libp2p-identity",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.17",
@@ -816,6 +819,7 @@ name = "cec-swap-core"
 version = "0.1.0"
 dependencies = [
  "age",
+ "cec-nam",
  "ed25519-dalek",
  "hex",
  "libc",

@@ -93,6 +93,8 @@ pub fn candidate_resources(candidate: &Candidate) -> Result<ResourceUsage> {
     let auth_signatures = u64::from(candidate.signature.is_some());
     let kind_queries = match &candidate.body.kind {
         Kind::Transfer => 0,
+        // Prior committed head, retained native input and staking block/time.
+        Kind::Swap { .. } => 3,
         Kind::FeeContribution { .. } => 3,
         // Live staking checkpoint, entitlement/claim membership and immutable
         // cohort are checked in addition to the common monetary lookups.

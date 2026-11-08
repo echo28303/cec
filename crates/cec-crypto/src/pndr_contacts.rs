@@ -79,6 +79,14 @@ impl ContactPublicKey {
         }
         self.verify(3, &request.body.encode()?, &request.signature)
     }
+    /// S04 participant handoff authentication, independent of funding/release.
+    pub fn verify_escrow_package(
+        &self,
+        package: &crate::pndr_escrow::ParticipantPackage,
+        signature: &[u8; 64],
+    ) -> Result<()> {
+        self.verify(4, &package.encode().map_err(|_| Error::Bounds)?, signature)
+    }
     fn verify(&self, kind: u8, body: &[u8], signature: &[u8; 64]) -> Result<()> {
         let msg = message(kind, body)?;
         let vk = VerificationKey::<SpendAuth>::try_from(self.0).map_err(|_| Error::Key)?;
@@ -173,6 +181,13 @@ impl ContactIssuer {
         let signature = self.sign(3, &body.encode()?)?;
         Ok(SignedPaymentRequest { body, signature })
     }
+    /// Signs only the bounded typed S04 escrow package; never a native signer.
+    pub fn sign_escrow_package(
+        &self,
+        package: &crate::pndr_escrow::ParticipantPackage,
+    ) -> Result<[u8; 64]> {
+        self.sign(4, &package.encode().map_err(|_| Error::Bounds)?)
+    }
     fn sign(&self, kind: u8, body: &[u8]) -> Result<[u8; 64]> {
         let msg = message(kind, body)?;
         COUNTS.lock().expect("CONTACT_COUNTER").signs += 1;
@@ -189,6 +204,7 @@ fn message(kind: u8, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         1 => (BUNDLE_BODY_LEN, b"PNDRS08B\x02"),
         2 => (NOTICE_BODY_LEN, b"PNDRS08N\x01"),
         3 => (PAYMENT_REQUEST_BODY_LEN, b"PNDRS25R\x02"),
+        4 => (crate::pndr_escrow::PACKAGE_LEN, b"CEC-SWAP-PARTICIPANT\x01"),
         _ => return Err(Error::Kind),
     };
     if body.len() != len || body.len() + 64 > OBJECT_CAP {
@@ -197,10 +213,10 @@ fn message(kind: u8, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     if !body.starts_with(tag) {
         return Err(Error::Kind);
     }
-    let mut out = Zeroizing::new(if kind == 3 {
-        b"CEC-PNDR-S25-REQUEST-AUTH\x02".to_vec()
-    } else {
-        b"CEC-PNDR-S08-AUTH\x02".to_vec()
+    let mut out = Zeroizing::new(match kind {
+        3 => b"CEC-PNDR-S25-REQUEST-AUTH\x02".to_vec(),
+        4 => b"CEC-PNDR-S04-ESCROW-AUTH\x01".to_vec(),
+        _ => b"CEC-PNDR-S08-AUTH\x02".to_vec(),
     });
     out.push(kind);
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());

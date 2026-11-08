@@ -4,7 +4,7 @@ use crate::{Result, id, load_genesis, write_new};
 use cec_abci::observer::VerifiedReplay;
 use cec_core::{
     certificate::{Certificate, Receipt, ReceiptProfile, Vote},
-    handover::{Capacity, Completion, InstallAck, Manifest, Report},
+    handover::{Capacity, Completion, InstallAck, Manifest, Report, Transition},
     wire::Phase,
 };
 use serde_json::{Value, json};
@@ -20,6 +20,26 @@ fn raw(value: &Value) -> Result<Vec<u8>> {
 }
 fn rows(value: &Value) -> Result<&Vec<Value>> {
     Ok(value.as_array().ok_or("P5_ROWS")?)
+}
+
+fn swaps_s04_members(transition: &Transition, original: &[cec_core::Id]) -> Result<()> {
+    if original.len() != 4
+        || transition
+            .old
+            .members
+            .iter()
+            .map(|(key, _)| key)
+            .ne(original.iter())
+        || transition
+            .target
+            .members
+            .iter()
+            .map(|(key, _)| key)
+            .ne(original.iter())
+    {
+        return Err("S04_HANDOVER_ORIGINAL_MEMBERS".into());
+    }
+    Ok(())
 }
 
 pub fn assemble(
@@ -41,6 +61,7 @@ pub fn assemble(
     let s10 = cec_core::pndr_nam_s10_binding::is_fixture_root(root);
     let s12 = cec_core::pndr_nam_s12_binding::is_fixture_root(root);
     let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
+    let s04 = cec_core::pndr_swaps_s04_binding::is_fixture_root(root);
     if (!p6
         && !p7
         && !p9
@@ -49,6 +70,7 @@ pub fn assemble(
         && !s10
         && !s12
         && !s06
+        && !s04
         && root
             != Path::new(
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01",
@@ -56,6 +78,7 @@ pub fn assemble(
         || !input.starts_with(root)
         || !output.starts_with(root)
         || !blocks.starts_with(root)
+        || (s04 && run != root.join("native"))
     {
         return Err("P5_PRIVATE_SCOPE".into());
     }
@@ -63,6 +86,11 @@ pub fn assemble(
     // Neither root matching nor report/context/request bytes can widen it.
     let genesis = load_genesis(run)?;
     let descriptor = genesis.ledger().descriptor();
+    let original_keys = descriptor
+        .members()
+        .iter()
+        .map(|member| member.cec_public_key)
+        .collect::<Vec<_>>();
     let capacity = if descriptor.dpos_s06_local() {
         Capacity::DposS06Local
     } else {
@@ -81,9 +109,11 @@ pub fn assemble(
         .as_str()
         .ok_or("P5_ASSEMBLY_OPERATION")?;
     // P6 and P7 relay handover data only. Its payments use normal owner submission.
-    if p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 {
+    if p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 {
         if !matches!(operation, "manifest" | "completion") || {
-            !(if s06 {
+            !(if s04 {
+                descriptor.swaps_s04_local()
+            } else if s06 {
                 genesis.ledger().descriptor().dpos_s06_local()
             } else if s12 {
                 genesis.ledger().descriptor().nam_s12_local()
@@ -113,6 +143,9 @@ pub fn assemble(
                     if report.transition.context != genesis.ledger().context() {
                         return Err("P5_HANDOVER_CONTEXT".into());
                     }
+                    if s04 {
+                        swaps_s04_members(&report.transition, &original_keys)?;
+                    }
                     Ok(report)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -131,6 +164,9 @@ pub fn assemble(
             let manifest = Manifest::decode_with_capacity(&raw(&request["manifest_hex"])?, capacity)?;
             if manifest.transition()?.context != genesis.ledger().context() {
                 return Err("P5_HANDOVER_CONTEXT".into());
+            }
+            if s04 {
+                swaps_s04_members(manifest.transition()?, &original_keys)?;
             }
             let mut acks = rows(&request["acks_hex"])?
                 .iter()
@@ -207,6 +243,54 @@ pub fn assemble(
     }
     write_new(output, &encoded)?;
     Ok(
-        json!({"status":if s06 { "S06_HANDOVER_DATA_ASSEMBLED" } else if s12 { "S12_HANDOVER_DATA_ASSEMBLED" } else if s10 { "S10_HANDOVER_DATA_ASSEMBLED" } else if p9 { "P9_HANDOVER_DATA_ASSEMBLED" } else if p7 { "P7_HANDOVER_DATA_ASSEMBLED" } else if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
+        json!({"status":if s04 { "S04_HANDOVER_DATA_ASSEMBLED" } else if s06 { "S06_HANDOVER_DATA_ASSEMBLED" } else if s12 { "S12_HANDOVER_DATA_ASSEMBLED" } else if s10 { "S10_HANDOVER_DATA_ASSEMBLED" } else if p9 { "P9_HANDOVER_DATA_ASSEMBLED" } else if p7 { "P7_HANDOVER_DATA_ASSEMBLED" } else if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swaps_s04_handover_keeps_original_slots_without_freezing_reward_powers() {
+        let keys = (1..=4).map(|n| [n; 32]).collect::<Vec<_>>();
+        // Only the member-key boundary is tested here. Assembly independently
+        // decodes complete signed reports, and live writers validate authority.
+        let mut transition = Transition {
+            context: cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            old: cec_core::handover::Snapshot {
+                tag: cec_core::certificate::AuthorityTag {
+                    effective_height: 1,
+                    identity: [4; 32],
+                },
+                members: keys.iter().map(|key| (*key, 10)).collect(),
+            },
+            target: cec_core::handover::Snapshot {
+                tag: cec_core::certificate::AuthorityTag {
+                    effective_height: 241,
+                    identity: [5; 32],
+                },
+                members: keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| (*key, 11 + i as u64))
+                    .collect(),
+            },
+            reference: [6; 32],
+        };
+        assert!(swaps_s04_members(&transition, &keys).is_ok());
+        assert!(swaps_s04_members(&transition, &keys[..3]).is_err());
+        transition.target.members.swap(0, 1);
+        assert!(swaps_s04_members(&transition, &keys).is_err());
+        transition.target.members.swap(0, 1);
+        transition.old.members[0].0 = [7; 32];
+        assert!(swaps_s04_members(&transition, &keys).is_err());
+        transition.old.members[0].0 = keys[0];
+        transition.target.members[3].0 = [8; 32];
+        assert!(swaps_s04_members(&transition, &keys).is_err());
+    }
 }

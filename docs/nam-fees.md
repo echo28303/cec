@@ -42,6 +42,7 @@ refuse without conversion, reset, a second reader or a legacy profile.
 | Mint | Fee0 preserves genuine inputless token issuance. A positive offer adds independently owned CEC inputs/change in the same joined proof. CEC cannot be minted; token value cannot fund a fee. |
 | Burn | Current issuer nonce/signature plus real issuer-held/returned token spend and named retirement; positive fees require separate CEC funding. A full fee0 burn may have no output. |
 | Supported DPoS user action | A genuine claim proof and, for a positive offer, a joined liquid CEC funding proof both bind the same complete body intent. Claim nullifiers/payout and fee nullifiers/change have distinct positions in the bounded union. Pool backing, projected payouts and claim units are not arbitrary fee funding. |
+| Local S03 swap funding/claim/refund | One raw joined proof preserves full principal and separately owned CEC fee inputs/change. A prior committed ordinary transfer can pre-fund a zero-CEC claim payer. No same-checkpoint self-funding; swaps are not conditional-sponsorship targets. |
 | Automatic native economics | No user fee payer. Its work consumes reserved checkpoint capacity. |
 
 Issuer/admission authority and monetary ownership remain separate checks. Supply
@@ -55,7 +56,7 @@ issuer powers. A standalone claim proof is not a NAM candidate.
 Anyone may manually offer their OWN CEC against an ordinary Transfer with a
 real input. No target-payer relationship, target-owner co-signature or stable
 wallet identifier is required. Knowing a public target never authorizes its
-funds or changes its effects. Register/Mint/Burn/Rotate/native issuance/another
+funds or changes its effects. Register/Mint/Burn/Rotate/native issuance/swaps/another
 contribution cannot be targets.
 
 The target candidate, final ID, proof, approvals, recipient amounts and private

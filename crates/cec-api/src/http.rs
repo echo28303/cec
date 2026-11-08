@@ -325,6 +325,7 @@ pub async fn post_guarded<F: FnMut() -> Result<()>>(
         None::<fn() -> Result<()>>,
     )
     .await
+    .map(|(response, _)| response)
 }
 
 /// Explicit guarded local HTTP: one cumulative I/O allowance excluding only
@@ -348,6 +349,7 @@ pub async fn post_guarded_local_until<F: FnMut() -> Result<()>>(
         None::<fn() -> Result<()>>,
     )
     .await
+    .map(|(response, _)| response)
 }
 
 async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<()>>(
@@ -358,7 +360,10 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
     deadline: Option<Instant>,
     mut guard: F,
     ready: Option<R>,
-) -> Result<Response> {
+) -> Result<(Response, Duration)> {
+    if ready.is_some() && deadline.is_none() {
+        return Err(Code::Unavailable);
+    }
     let diagnostic = LocalGuardedDiagnostic::new();
     let budget = deadline
         .map(guarded_budget::Budget::new)
@@ -472,7 +477,13 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
                 _ = drive => unreachable!(),
             }
         };
-        guarded_budget::run(&budget, task).await
+        let response = guarded_budget::run(&budget, task).await?;
+        let remaining = budget
+            .deadline()?
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(Code::Unavailable)?;
+        Ok((response, remaining.min(timeout)))
     }
     .await;
     if let Err(code) = result {
@@ -670,6 +681,32 @@ pub fn post_blocking_guarded_local_until_ready<F: FnMut() -> Result<()>, R: Fn()
     guard: F,
     ready: R,
 ) -> Result<Response> {
+    post_blocking_guarded_local_accounted(
+        address,
+        request,
+        max_response,
+        timeout,
+        Some(deadline),
+        guard,
+        Some(ready),
+    )
+    .map(|(response, _)| response)
+}
+
+/// Return unspent I/O from the same checked exchange budget after decoding.
+/// A caller may carry this remainder into a separately authorized attempt;
+/// this function grants no retry, fresh parent, or additional I/O allowance.
+/// Initial authorization and readiness precede I/O accounting; actual-write
+/// authorization is excluded by the existing budget without extending parent.
+pub fn post_blocking_guarded_local_accounted<F: FnMut() -> Result<()>, R: Fn() -> Result<()>>(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    guard: F,
+    ready: Option<R>,
+) -> Result<(Response, Duration)> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -679,9 +716,9 @@ pub fn post_blocking_guarded_local_until_ready<F: FnMut() -> Result<()>, R: Fn()
             request,
             max_response,
             timeout,
-            Some(deadline),
+            deadline,
             guard,
-            Some(ready),
+            ready,
         ))
 }
 
@@ -2624,6 +2661,55 @@ mod tests {
     }
 
     #[test]
+    fn guarded_local_accounted_delayed_headers_use_full_io_allowance() {
+        // Real TCP/HTTP scheduling fixture only. Guards and readiness run on
+        // this caller, independently of the server's actual header response.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime
+            .block_on(serve_guarded_local(
+                "127.0.0.1:0".parse().unwrap(),
+                1024,
+                1,
+                |_, _| async {
+                    // This exceeds the obsolete one-third (300ms) allocation.
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    ServerResponse::Json(Response::success(serde_json::json!({"delayed":true})))
+                },
+            ))
+            .unwrap();
+        let checks = Cell::new(0);
+        let result = post_blocking_guarded_local_accounted(
+            server.address,
+            &Request::GetHealth,
+            1024,
+            Duration::from_millis(900),
+            Some(Instant::now() + Duration::from_secs(5)),
+            || {
+                checks.set(checks.get() + 1);
+                std::thread::sleep(Duration::from_millis(500));
+                Ok(())
+            },
+            Some(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok(())
+            }),
+        );
+        runtime.block_on(server.shutdown());
+        let (response, remaining) = result.unwrap();
+        assert_eq!(response.into_result().unwrap()["delayed"], true);
+        assert!(checks.get() >= 2);
+        assert!(remaining <= Duration::from_millis(450));
+        assert!(
+            remaining > Duration::from_millis(200),
+            "authorization/readiness excluded"
+        );
+    }
+
+    #[test]
     fn guarded_local_ready_refusal_or_parent_budget_never_connects() {
         // Failed initial authorization skips the hook. Failed readiness,
         // expired parent, and insufficient unchanged reply allowance all
@@ -2678,6 +2764,36 @@ mod tests {
                 io::ErrorKind::WouldBlock
             );
         }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let result = post_blocking_guarded_local_accounted(
+            listener.local_addr().unwrap(),
+            &Request::GetHealth,
+            1024,
+            Duration::from_millis(100),
+            Some(Instant::now()),
+            || panic!("expired parent cannot authorize"),
+            Some(|| panic!("expired parent cannot schedule readiness")),
+        );
+        assert_eq!(result.unwrap_err(), Code::Unavailable);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let result = post_blocking_guarded_local_accounted(
+            listener.local_addr().unwrap(),
+            &Request::GetHealth,
+            1024,
+            Duration::from_millis(100),
+            None,
+            || panic!("readiness without a parent cannot authorize"),
+            Some(|| panic!("readiness requires its original parent")),
+        );
+        assert_eq!(result.unwrap_err(), Code::Unavailable);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

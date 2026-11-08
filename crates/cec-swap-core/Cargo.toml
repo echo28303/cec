@@ -8,6 +8,7 @@ license.workspace = true
 local-fault-tests = []
 
 [dependencies]
+cec-nam = { path = "../cec-nam" }
 age = { version = "=0.12.1", default-features = false }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 sha2.workspace = true

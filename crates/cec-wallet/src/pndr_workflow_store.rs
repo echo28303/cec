@@ -69,6 +69,7 @@ pub(crate) enum WorkflowIntent {
     ReservedPayment(Quote),
     Supply(SupplyApproval),
     Contribution(ContributionApproval),
+    Swap(crate::swap_owner::SwapApproval),
 }
 impl WorkflowOperation {
     pub(crate) fn delivery(&self) -> &Quote {
@@ -76,6 +77,7 @@ impl WorkflowOperation {
             WorkflowIntent::Payment(q) | WorkflowIntent::ReservedPayment(q) => q,
             WorkflowIntent::Supply(s) => &s.delivery,
             WorkflowIntent::Contribution(s) => &s.delivery,
+            WorkflowIntent::Swap(s) => &s.delivery,
         }
     }
     pub(crate) fn payment_quote(&self) -> Result<&Quote> {
@@ -99,11 +101,18 @@ impl WorkflowOperation {
             _ => None,
         }
     }
+    pub(crate) fn swap(&self) -> Option<&crate::swap_owner::SwapApproval> {
+        match &self.intent {
+            WorkflowIntent::Swap(s) => Some(s),
+            _ => None,
+        }
+    }
     pub(crate) fn valid(&self) -> bool {
         match &self.intent {
             WorkflowIntent::Payment(q) | WorkflowIntent::ReservedPayment(q) => q.valid(),
             WorkflowIntent::Supply(s) => s.valid(),
             WorkflowIntent::Contribution(s) => s.valid(),
+            WorkflowIntent::Swap(s) => s.valid(),
         }
     }
 }
@@ -1123,6 +1132,44 @@ impl WalletStore {
         self.commit(batch)?;
         Ok((value, true))
     }
+    pub(crate) fn pndr_workflow_confirm_swap(
+        &mut self,
+        command: [u8; 16],
+        approval: &crate::swap_owner::SwapApproval,
+        native_command: Id,
+    ) -> Result<(WorkflowOperation, bool)> {
+        self.ensure_committed()?;
+        let value = WorkflowOperation {
+            command,
+            native_command,
+            intent: WorkflowIntent::Swap(approval.clone()),
+        };
+        self.check_workflow_operation(&value)?;
+        self.swap_trade(&approval.trade)?;
+        if let Some(old) = self.pndr_workflow_operation(&command)? {
+            return if old == value {
+                Ok((old, false))
+            } else {
+                Err(WalletError::Request)
+            };
+        }
+        if self
+            .engine
+            .read(command_key(CREATION, &command)?.as_bytes())?
+            .is_some()
+            || self
+                .engine
+                .read(current_key(NATIVE, &native_command)?.as_bytes())?
+                .is_some()
+        {
+            return Err(WalletError::Request);
+        }
+        let mut batch = self.batch();
+        put(&mut batch, command_key(OPERATION, &command)?, &value)?;
+        put(&mut batch, current_key(NATIVE, &native_command)?, &command)?;
+        self.commit(batch)?;
+        Ok((value, true))
+    }
     fn workflow_request_identity(&mut self, identity: &Id) -> Result<Option<WorkflowRequest>> {
         let value: Option<WorkflowRequest> =
             self.optional(current_key(REQUEST, identity)?.as_bytes())?;
@@ -1559,7 +1606,7 @@ impl WalletStore {
         if obligation
             .nodes
             .iter()
-            .filter(|n| n.role == Role::Note)
+            .filter(|n| matches!(n.role, Role::Note | Role::Escrow))
             .count()
             != frames.len()
         {
@@ -1573,7 +1620,7 @@ impl WalletStore {
         }
         for (frame, output) in frames.iter().zip(&outbox.outputs) {
             let (scope, raw_context) = match output.role {
-                1 => {
+                1 | 3 => {
                     let recipient = &output
                         .leg
                         .and_then(|index| request.legs.get(index))
@@ -1595,7 +1642,12 @@ impl WalletStore {
                 .iter()
                 .filter(|n| {
                     n.scope == scope
-                        && n.role == Role::Note
+                        && n.role
+                            == if output.role == 3 {
+                                Role::Escrow
+                            } else {
+                                Role::Note
+                            }
                         && n.digest == digest
                         && n.length as usize == frame.note.len()
                         && n.generation == context.generation()
@@ -2216,6 +2268,7 @@ pub(crate) mod tests {
             recovery_locator: [8; 32],
         };
         let mut request = SendRequestData {
+            swap: None,
             command: native,
             local_command: command,
             legs: vec![SendLegData {

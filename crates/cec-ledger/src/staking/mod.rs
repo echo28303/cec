@@ -69,6 +69,7 @@ impl Config {
     }
     pub fn financial_handover(self) -> bool {
         self.local_profile == financial_handover_core_profile()
+            || self.local_profile == crate::native_context::swap_core_profile()
             || self.reserve_capture()
             || self.native_financial()
     }
@@ -79,7 +80,8 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
     }
     pub fn native_financial(self) -> bool {
-        self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
+        self.local_profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
@@ -106,6 +108,7 @@ impl Config {
         self.funded_entry()
             || self.local_profile == commission_core_profile()
             || self.local_profile == financial_handover_core_profile()
+            || self.local_profile == crate::native_context::swap_core_profile()
             || self.local_profile == reserve_core_profile()
     }
     fn commission_enabled(self) -> bool {

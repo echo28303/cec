@@ -176,6 +176,21 @@ fn lock(root: &Path) -> Result<File> {
     }
     Ok(f)
 }
+#[cfg(feature = "pndr-local-network-candidate")]
+fn setup_identity_owner(root: &Path) -> Result<Id> {
+    let secrets = read(&root.join("setup-secrets"), 224)?;
+    if secrets.len() != 224 {
+        return Err(WalletError::Artifact);
+    }
+    let seed = secrets[..32]
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
+    let secret = crate::nam_spending_secret(seed)?;
+    Ok(cec_nam::note::FieldBytes::from_field(
+        cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Crypto)?,
+    )
+    .bytes())
+}
 fn request_bytes(request: &CreateWallet, env: &SetupEnvironment<'_>) -> Result<Vec<u8>> {
     request_bytes_with_archive(request, env, &env.archive_worker)
 }
@@ -186,6 +201,30 @@ fn request_bytes_with_archive(
 ) -> Result<Vec<u8>> {
     if request.command_id == [0; 16] || env.original_height == 0 {
         return Err(WalletError::Request);
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if env.genesis.ledger().descriptor().swaps_s04_local() {
+        let permit = env
+            .genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = cec_core::pndr_swaps_s04_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        let owner = binding
+            .owners
+            .iter()
+            .find(|owner| owner.owner_root == request.directory)
+            .ok_or(WalletError::Network)?;
+        let expected = &binding.workers["archive"];
+        if archive.path != expected.path
+            || archive.sha256 != expected.sha256
+            || request.transport != TransportMode::Off
+            || setup_identity_owner(&request.directory)? != owner.owner_key
+        {
+            return Err(WalletError::Network);
+        }
     }
     let c = env.genesis.ledger().context();
     let mut out = b"CEC-PNDR-SETUP\x01".to_vec();

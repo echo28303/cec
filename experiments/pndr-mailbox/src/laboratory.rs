@@ -22,6 +22,10 @@ pub const PRIVATE_NAM_S10: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CE
 pub const PRIVATE_NAM_S12_PREFLIGHT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
 pub const PRIVATE_NAM_S12: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
+pub use crate::pndr_s28_grant::SWAPS_S04_ROOTS as PRIVATE_SWAPS_S04_ROOTS;
+pub const PRIVATE_SWAPS_S04: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[0];
+pub const PRIVATE_SWAPS_S04_PREFLIGHT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[1];
+pub const PRIVATE_SWAPS_S04_R2: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[2];
 pub const PRIVATE_DPOS_S06_PREFLIGHT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
 pub const PRIVATE_DPOS_S06: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 pub const PRIVATE_DPOS_I5: &str =
@@ -81,8 +85,13 @@ pub fn is_dpos_s06_root(path: &Path) -> bool {
         .chain(crate::pndr_s28_grant::VIEW_S07_ROOTS)
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
+pub fn is_swaps_s04_root(path: &Path) -> bool {
+    crate::pndr_s28_grant::SWAPS_S04_ROOTS
+        .into_iter()
+        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+}
 pub fn is_bob_same_pair_recovery_root(path: &Path) -> bool {
-    is_nam_s12_root(path) || is_dpos_s06_root(path)
+    is_nam_s12_root(path) || is_dpos_s06_root(path) || is_swaps_s04_root(path)
 }
 pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
     is_bob_same_pair_recovery_root(path) || is_dpos_same_pair_recovery_root(path)
@@ -116,6 +125,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
     is_nam_s10_root(path)
         || is_nam_s12_root(path)
         || is_dpos_s06_root(path)
+        || is_swaps_s04_root(path)
         || is_dpos_i5_root(path)
         || is_dpos_p6_root(path)
         || is_dpos_original_operator_root(path)
@@ -161,6 +171,12 @@ fn is_dpos_p9_path(path: &Path) -> bool {
     })
 }
 fn is_dpos_recovery_path(path: &Path, root: &Path) -> bool {
+    if is_swaps_s04_root(root)
+        && path.starts_with(root.join("restored"))
+        && !path.starts_with(root.join("restored/bob"))
+    {
+        return false;
+    }
     path.to_str()
         .zip(root.to_str())
         .is_some_and(|(text, root)| {
@@ -252,6 +268,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02"),
         PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
     ])
+    .chain(PRIVATE_SWAPS_S04_ROOTS.into_iter().map(PathBuf::from))
     .find(|root| {
         path.starts_with(root)
             && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
@@ -298,16 +315,17 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             ),
             PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
         ]
-        .iter()
+        .into_iter()
+        .chain(PRIVATE_SWAPS_S04_ROOTS.into_iter().map(PathBuf::from))
         .any(|root| {
-            path.starts_with(root)
-                && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
-                && (!is_bob_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
-                && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
-                && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
-                && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
-                && (!is_dpos_p9_root(root) || is_dpos_p9_path(path))
-                && (!is_dpos_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
+            path.starts_with(&root)
+                && (!is_nam_s10_root(&root) || is_dpos_recovery_path(path, &root))
+                && (!is_bob_same_pair_recovery_root(&root) || is_dpos_recovery_path(path, &root))
+                && (!is_dpos_i5_root(&root) || is_dpos_i5_path(path))
+                && (!is_dpos_p6_root(&root) || is_dpos_p6_path(path))
+                && (!is_dpos_p7_root(&root) || is_dpos_p7_path(path))
+                && (!is_dpos_p9_root(&root) || is_dpos_p9_path(path))
+                && (!is_dpos_same_pair_recovery_root(&root) || is_dpos_recovery_path(path, &root))
         })
         && path.components().all(|part| {
             matches!(
@@ -879,6 +897,51 @@ fn provision_domain(
 pub fn exchange(endpoint: &Path, request: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>> {
     exchange_with_response_deadline(endpoint, request, max, None)
 }
+/// Selected S04 control publication only. The absolute allowance starts before
+/// dispatch and cannot extend an inherited request parent. A missing reply is
+/// still uncertain; this performs exactly one exchange.
+pub fn exchange_s04_publication(
+    work: &Path,
+    capacity: v::wire::Capacity,
+    endpoint: &Path,
+    request: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let deadline = s04_publication_deadline(work, capacity, request)?;
+    let _scope = s23_request_scope(deadline);
+    exchange_with_response_deadline(
+        endpoint,
+        request,
+        v::MAX_WIRE,
+        Some(Duration::from_secs(120)),
+    )
+}
+pub(crate) fn s04_publication_deadline(
+    work: &Path,
+    capacity: v::wire::Capacity,
+    request: &[u8],
+) -> Result<Instant> {
+    need(
+        current_local_root(work).is_some_and(|root| is_swaps_s04_root(&root))
+            && capacity == v::wire::Capacity::DposI5LocalV1
+            && request.len() >= 4 + v::HEADER
+            && request.len() <= v::MAX_WIRE
+            && request.get(4..13) == Some(b"PNDRPUBQ\x01")
+            && (v::PREPARE..=v::CURRENT_WRITER_AUTHORITY).contains(&request[13])
+            && u32::from_be_bytes(request[..4].try_into().map_err(|_| Error::Invalid)?) as usize
+                == request.len() - 4
+            && u32::from_be_bytes(
+                request[v::HEADER..4 + v::HEADER]
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            ) as usize
+                == request.len() - 4 - v::HEADER
+            && request.len() - 4 - v::HEADER <= capacity.max_body(),
+    )?;
+    let now = Instant::now();
+    let deadline = s23_scoped_deadline(now + Duration::from_secs(120));
+    need(deadline > now)?;
+    Ok(deadline)
+}
 /// Current provider startup readiness only: a complete authenticated catalog
 /// HEAD request, bounded by the existing common startup deadline.
 pub fn exchange_catalog_head_until(
@@ -992,7 +1055,7 @@ fn exchange_with_response_deadline(
     address.check_current().map_err(|error| {
         exchange_failure("PIN_AFTER_CONNECT", Error::StorageUnavailable, Some(&error))
     })?;
-    let mut stream = connected
+    let stream = connected
         .map_err(|error| exchange_failure("CONNECT", Error::StorageUnavailable, Some(&error)))?;
     let current = std::fs::symlink_metadata(endpoint).map_err(|error| {
         exchange_failure(
@@ -1017,6 +1080,16 @@ fn exchange_with_response_deadline(
         } == 0
             && peer.uid == unsafe { libc::geteuid() },
     )?;
+    exchange_connected(stream, request, max, response_budget)
+}
+// The validated socket and disposable genuine-provider tests share the exact
+// request/response implementation; socket path and peer checks stay above.
+pub(crate) fn exchange_connected(
+    mut stream: UnixStream,
+    request: &[u8],
+    max: usize,
+    response_budget: Option<Duration>,
+) -> Result<Zeroizing<Vec<u8>>> {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|error| {
@@ -1441,6 +1514,68 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn swaps_s04_routes_only_exact_fresh_roots_with_original_pair_capacity() {
+        for selected in crate::pndr_s28_grant::SWAPS_S04_ROOTS {
+            let root = Path::new(selected);
+            assert!(is_swaps_s04_root(root));
+            assert!(is_current_local_owner_root(root) && uses_dpos_local_capacity(root));
+            assert!(is_bob_same_pair_recovery_root(root));
+            assert!(is_current_same_pair_recovery_root(root));
+            assert!(!is_current_nam_root(root) && !is_dpos_original_operator_root(root));
+            for suffix in [
+                "w/q/original",
+                "q/send",
+                "p/sa",
+                "restored/bob/original-inputs",
+            ] {
+                let path = root.join(suffix);
+                assert_eq!(current_local_root(&path).as_deref(), Some(root));
+                assert!(is_s28_capacity_path(&path));
+            }
+            assert!(current_local_root(&root.join("restored/alice/original-inputs")).is_none());
+            assert!(!is_s28_capacity_path(
+                &root.join("restored/alice/original-inputs")
+            ));
+            for text in [
+                format!("{selected}-other/q/send"),
+                format!("{selected}/q/../p/send"),
+                format!("{selected}/q/./send"),
+                format!("{selected}//q/send"),
+            ] {
+                assert!(current_local_root(Path::new(&text)).is_none());
+                assert!(!is_s28_capacity_path(Path::new(&text)));
+            }
+        }
+        for selected in [PRIVATE_NAM_S12, PRIVATE_DPOS_P11, PRIVATE_DPOS_S06] {
+            assert!(!is_swaps_s04_root(Path::new(selected)));
+        }
+        let parent = Path::new(PRIVATE_SWAPS_S04).parent().unwrap();
+        for name in [
+            "r13",
+            "run-00",
+            "run-02",
+            "run-03",
+            "run-04",
+            "preflight-02",
+            "preflight-03",
+            "preflight-04",
+            "preflight-05",
+            "preflight-06",
+        ] {
+            let other = parent.join(name);
+            assert!(!is_swaps_s04_root(&other));
+            assert!(current_local_root(&other.join("q/send")).is_none());
+        }
+        let retained = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FINISH/v1",
+        );
+        for name in ["preflight-06", "run-04"] {
+            let other = retained.join(name);
+            assert!(!is_swaps_s04_root(&other));
+            assert!(current_local_root(&other.join("q/send")).is_none());
+        }
+    }
     #[test]
     fn dpos_s06_routes_only_exact_fresh_roots_with_original_pair_capacity() {
         for selected in [PRIVATE_DPOS_S06_PREFLIGHT, PRIVATE_DPOS_S06]

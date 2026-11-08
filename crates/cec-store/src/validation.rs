@@ -166,6 +166,7 @@ impl Validated {
             Event::Publish { payment, rc } | Event::LearnReservation { payment, rc } => {
                 if matches!(event, Event::LearnReservation { .. })
                     && !ledger.descriptor().dpos_s06_local()
+                    && !ledger.descriptor().swaps_enabled()
                 {
                     return Err(StoreError::Configuration);
                 }
@@ -176,6 +177,7 @@ impl Validated {
                             c.body.kind,
                             cec_nam::operation::Kind::Transfer
                                 | cec_nam::operation::Kind::DposClaim { .. }
+                                | cec_nam::operation::Kind::Swap { .. }
                         )
                     })
                 {
@@ -307,6 +309,8 @@ impl Validated {
                 .applied()
                 .contains_key(self.payment.as_ref().unwrap().tx_id())
             {
+                ledger
+                    .check_swap_eligibility(self.payment.as_ref().ok_or(StoreError::Integrity)?)?;
                 ledger
                     .registry()
                     .check(candidate)

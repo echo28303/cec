@@ -23,6 +23,8 @@ struct Gate {
     resume_rounds: bool,
     lose_retention: bool,
     pause_anchor: bool,
+    submit_validation: bool,
+    financial_pause: std::sync::atomic::AtomicBool,
     nfs: Vec<Id>,
     observed: Mutex<Observed>,
 }
@@ -51,6 +53,7 @@ fn install(
     resume_rounds: bool,
     lose_retention: bool,
     pause_anchor: bool,
+    submit_validation: bool,
 ) -> (Installed, Arc<Gate>) {
     let key = (node as *const Node as usize, tx);
     let gate = Arc::new(Gate {
@@ -59,6 +62,8 @@ fn install(
         resume_rounds,
         lose_retention,
         pause_anchor,
+        submit_validation,
+        financial_pause: std::sync::atomic::AtomicBool::new(false),
         nfs,
         observed: Mutex::new(Observed::default()),
     });
@@ -71,6 +76,15 @@ fn install(
             .is_none()
     );
     (Installed(key), gate)
+}
+pub(crate) fn financial_pause(node: &Node, tx: Id) -> bool {
+    selected(node, tx).is_some_and(|gate| gate.financial_pause.load(Ordering::Acquire))
+}
+pub(crate) async fn after_submit_validation(node: &Node, tx: Id) {
+    if let Some(gate) = selected(node, tx).filter(|gate| gate.submit_validation) {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
 }
 pub(crate) async fn after_retained(node: &Node, tx: Id) {
     if let Some(gate) = selected(node, tx) {
@@ -172,6 +186,22 @@ pub(crate) fn before_retention(node: &Node, tx: Id, receipt: &[u8]) {
         observed.receipts.push(receipt.to_vec());
         if observed.receipts.len() == 1 {
             observed.signing = Some(signing(node, tx, &gate.nfs).expect("SIGNING_HISTORY_READ"));
+            if gate.financial_pause.load(Ordering::Acquire)
+                && node
+                    .writer
+                    .artifacts(ArtifactKind::Receipt, tx, 1)
+                    .unwrap()
+                    .is_empty()
+            {
+                // The original RC and all genuine votes now exist, but this
+                // first complete receipt has not yet been retained. RC-only
+                // knowledge cannot pass the financial-pause admission gate.
+                let payment = node.decode_receipt(receipt).unwrap().payment;
+                assert_eq!(
+                    node.require_submission_ready(payment, tx),
+                    Err(Code::NotReady)
+                );
+            }
             if gate.lose_retention {
                 if gate.pause_anchor {
                     drop(
@@ -393,7 +423,71 @@ pub(super) async fn run_case(
     let node = &nodes[0];
     let result = std::panic::AssertUnwindSafe(async {
         let pristine = durable_view(&node.writer, identity, tx, nfs)?;
-        let (installed, gate) = install(node, tx, nfs.to_vec(), false, false, false);
+        // Readiness loss before admission refuses without proof work, DATA,
+        // reservations or a collector job. The valid original remains reusable.
+        node.ready.store(false, Ordering::Release);
+        assert_eq!(
+            node.submit_payment(cec_api::encode(payment)).await,
+            Err(Code::NotReady)
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(node.collecting.lock().unwrap().is_empty());
+        assert!(durable_view(&node.writer, identity, tx, nfs)? == pristine);
+        counters(node, 0, 0, 0);
+        node.ready.store(true, Ordering::Release);
+
+        // Schedule only the financial readiness condition; keep consensus up
+        // and use the genuine payment and unmodified guarded writer. With no
+        // complete retained receipt, the real API must refuse before queueing.
+        let (installed, gate) = install(node, tx, nfs.to_vec(), false, false, false, false);
+        gate.financial_pause.store(true, Ordering::Release);
+        assert_eq!(
+            node.submit_payment(cec_api::encode(payment)).await,
+            Err(Code::NotReady)
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(node.collecting.lock().unwrap().is_empty());
+        assert!(durable_view(&node.writer, identity, tx, nfs)? == pristine);
+        counters(node, 0, 0, 0);
+        drop(installed);
+
+        // Exercise a genuine successful verification followed by readiness loss
+        // at the final queue boundary. This must still be a prequeue refusal.
+        let (installed, gate) = install(node, tx, nfs.to_vec(), false, false, false, true);
+        let submit_node = node.clone();
+        let encoded = cec_api::encode(payment);
+        let mut submission = tokio::spawn(async move { submit_node.submit_payment(encoded).await });
+        if let Err(timeout) =
+            tokio::time::timeout(Duration::from_secs(15), gate.reached.notified()).await
+        {
+            submission.abort();
+            let _ = submission.await;
+            return Err(timeout.into());
+        }
+        node.ready.store(false, Ordering::Release);
+        gate.release.notify_one();
+        let submitted = tokio::time::timeout(Duration::from_secs(5), &mut submission).await;
+        if submitted.is_err() {
+            submission.abort();
+        }
+        assert_eq!(submitted??, Err(Code::NotReady));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(node.collecting.lock().unwrap().is_empty());
+        assert!(durable_view(&node.writer, identity, tx, nfs)? == pristine);
+        counters(node, 0, 0, 0);
+        drop(installed);
+        node.ready.store(true, Ordering::Release);
+
+        let (installed, gate) = install(node, tx, nfs.to_vec(), false, false, false, false);
         let packet = submitted_packet(node, &mut receiver, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
         // Duplicate admission while this packet remains pending never creates
@@ -448,10 +542,11 @@ pub(super) async fn run_case(
         // An explicit same-packet submission after terminal cleanup owns one
         // new job. This patch adds no automatic requeue or client attempts.
         node.ready.store(true, Ordering::Release);
-        let (installed, gate) = install(node, tx, nfs.to_vec(), true, true, false);
+        let (installed, gate) = install(node, tx, nfs.to_vec(), true, true, false, false);
         let packet = submitted_packet(node, &mut receiver, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
         node.ready.store(false, Ordering::Release);
+        gate.financial_pause.store(true, Ordering::Release);
         gate.release.notify_one();
         let outcome = active.finish(Duration::from_secs(15)).await?;
         assert_eq!(outcome, Ok(()));
@@ -489,14 +584,25 @@ pub(super) async fn run_case(
             node.collecting.lock().unwrap().is_empty() && node.failures.lock().unwrap().is_empty()
         );
 
-        // Legitimate retained complete receipt: anchor pause, then generation-
+        // Explicit genuine API submission of the retained complete receipt
+        // while financial readiness is paused. Then anchor pause and generation-
         // guarded test-local resume. No Reserve or Publish phase is needed.
         let signed_before = signing(node, tx, nfs)?;
         assert!(
             signed_before.iter().all(Option::is_some),
             "ORIGINAL_LOCAL_VOTES_AND_OWNERS_EXIST"
         );
-        let (installed, gate) = install(node, tx, nfs.to_vec(), true, true, true);
+        let (installed, gate) = install(node, tx, nfs.to_vec(), true, true, true, false);
+        gate.financial_pause.store(true, Ordering::Release);
+        assert!(node.complete_receipt_matches(&receipt, payment, tx));
+        let mut invalid = receipt.clone();
+        invalid[0] ^= 1;
+        assert!(!node.complete_receipt_matches(&invalid, payment, tx));
+        let mut invalid_signature = receipt.clone();
+        *invalid_signature.last_mut().unwrap() ^= 1;
+        assert!(!node.complete_receipt_matches(&invalid_signature, payment, tx));
+        assert!(!node.complete_receipt_matches(&receipt, payment, [0; 32]));
+        assert!(!node.complete_receipt_matches(&receipt, b"different payment", tx));
         let packet = submitted_packet(node, &mut receiver, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
         gate.release.notify_one();
