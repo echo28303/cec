@@ -352,11 +352,13 @@ pub(crate) fn initialize_independent(root: &Path) -> Check<()> {
         independent_root(root) && !root.join("owners.json").exists(),
         "W03_S08_INITIALIZATION_ONLY",
     )?;
-    with_selected(root, 0, true, |_, _| Ok(()))?;
     let marker = root.join("independent-preparation.json");
     if marker.exists() {
+        // Exact retained retry authenticates the original Catalogs and markers.
+        // It must not rewrite a checkpoint or allocate/generate new identities.
         return with_prepared(root, None, |_, _, _| Ok(()));
     }
+    with_selected(root, 0, true, |_, _| Ok(()))?;
     need(
         !input_path(root, 1)?.exists() && !catalog_path(root, 1)?.exists(),
         "W03_S08_NO_PREPARATION_RESET",
@@ -403,6 +405,8 @@ pub(crate) fn initialize_independent(root: &Path) -> Check<()> {
         ),
         "W03_S08_PROVENANCE_DURABLE",
     )?;
+    // Release Q's sole writer lease before validating through its normal reopen.
+    drop(prepared);
     with_prepared(root, None, |_, _, _| Ok(()))
 }
 
