@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -15,7 +16,7 @@ import sys
 import time
 
 CHECKOUT=Path(__file__).resolve().parents[1]
-ROOT=CHECKOUT/'.local/CEC-DPoS/S07-P3/h01-run-01'
+ROOT=None  # Explicit fresh selection; never resume or overwrite a retained run.
 _spec=importlib.util.spec_from_file_location('s07_p3_reuse',CHECKOUT/'scripts/dpos-s07-p3.py')
 base=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(base)
 need,read,save,put,digest,encoded,rpc=base.need,base.read,base.save,base.put,base.digest,base.encoded,base.rpc
@@ -55,7 +56,7 @@ def terminal_event(result):
 
 def execute(args,store,build,before,lab):
     review=read(args.review)
-    need(all(review.get(k)==before[k] for k in ('artifact_build','source_revision','controller_sha256','qualification_scope')) and review.get('focused_checks')==review.get('independent_review')=='PASS','REVIEWED_EXACT_BUILD_REQUIRED')
+    need(all(review.get(k)==before[k] for k in ('artifact_build','source_revision','controller_sha256','qualification_scope','root')) and review.get('focused_checks')==review.get('independent_review')=='PASS','REVIEWED_EXACT_BUILD_REQUIRED')
     ROOT.mkdir(mode=0o700,parents=True);(ROOT/'bin').mkdir(mode=0o700)
     save(ROOT/'preflight.json',before)
     binaries={role:store.materialize(row['sha256'],ROOT/'bin'/role,row['bytes']) for role,row in build['roles'].items()}
@@ -137,14 +138,28 @@ def execute(args,store,build,before,lab):
         common_cut=None
         for node in nodes:
             index=node['index'];directory=ROOT/f'history/v{index}';directory.mkdir(mode=0o700)
-            for height in range(1,h+1):
-                for kind in ('block','commit','validators','block_results'):
-                    raw,_=rpc(node,f'/{kind}?height={height}'+('&per_page=100' if kind=='validators' else ''));put(directory/f'{kind}-{height}.json',raw)
-            _,block=rpc(node,f'/block?height={h}')
-            _,result=rpc(node,f'/block_results?height={h}')
+            # Pinned Comet advances its round state only after app Commit and
+            # engine Save. Blockstore /status height alone precedes both.
+            while True:
+                owned.healthy();need(time.monotonic()<deadline,'TERMINAL_PERSISTENCE_BUDGET')
+                _,consensus=rpc(node,'/consensus_state')
+                round_height=int(consensus['round_state']['height/round/step'].split('/',1)[0])
+                need(round_height<=h+1,'NO_POST_H_CONSENSUS_PROGRESS')
+                if round_height==h+1:break
+                time.sleep(.1)
+            raw,block=rpc(node,f'/block?height={h}');put(directory/f'block-{h}.json',raw)
+            raw,_=rpc(node,f'/commit?height={h}');put(directory/f'commit-{h}.json',raw)
+            raw,result=rpc(node,f'/block_results?height={h}');put(directory/f'block_results-{h}.json',raw)
             event=terminal_event(result)
             need(not result.get('validator_updates'),'NO_INVALID_DELETE_ALL_UPDATE')
             need(event['reason']=='HALTED_NO_ELIGIBLE_VALIDATORS' and int(event['height'])==h and event['block_hash']==block['block_id']['hash'].lower() and event['context']==public['config_hash_hex'],'EXACT_TERMINAL_EVENT_CONTEXT')
+            raw,query=rpc(node,'/abci_query?path=%22/cec/state%22')
+            response=query['response'];need(int(response.get('code',0))==0,'COMMITTED_STATE_QUERY')
+            state=json.loads(base64.b64decode(response['value'],validate=True))
+            need(int(response['height'])==state['height']==h and state['state_hash']==event['app_hash'] and state['config_hash']==event['context'] and state['terminal']=={'height':h,'block_hash':event['block_hash'],'reason':event['reason']},'COMMITTED_TERMINAL_APPLICATION')
+            put(ROOT/f'committed-observation-v{index}.json',raw)
+            # Export prior signed history once, from stopped native databases.
+            # These live observations guide collection; replay owns authority.
             cut={'H':h,'block_hash':event['block_hash'],'app_hash':event['app_hash'],'context':event['context']}
             if common_cut is None:common_cut=cut
             else:need(cut==common_cut,'ALL_TERMINAL_EVENTS_AGREE')
@@ -171,7 +186,10 @@ def execute(args,store,build,before,lab):
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=['preflight','run']);parser.add_argument('--artifact-build',required=True);parser.add_argument('--review',type=Path);args=parser.parse_args()
+    global ROOT
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=['preflight','run']);parser.add_argument('--artifact-build',required=True);parser.add_argument('--review',type=Path);parser.add_argument('--run-name',required=True,help='explicit fresh h01-run-NN directory');args=parser.parse_args()
+    need(re.fullmatch(r'h01-run-[0-9]{2}',args.run_name) is not None,'BOUNDED_FRESH_RUN_NAME')
+    ROOT=CHECKOUT/'.local/CEC-DPoS/S07-P3'/args.run_name
     os.umask(0o077);os.environ['CEC_LAB_REPOSITORY']=str(CHECKOUT)
     def interrupted(signum,frame):raise InterruptedError('OWNED_TERMINAL_CONTROLLER_INTERRUPTED')
     signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)

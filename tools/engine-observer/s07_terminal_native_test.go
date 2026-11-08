@@ -166,11 +166,18 @@ func TestS07H01NativeStoppedExport(t *testing.T) {
 	t.Setenv("CEC_S07_NATIVE_ROOT", root)
 	TestS07NativeStoppedExport(t) // Same signed block/commit/validator exporter.
 	var cut struct {
-		H int64 `json:"H"`
+		H         int64  `json:"H"`
+		BlockHash string `json:"block_hash"`
+		AppHash   string `json:"app_hash"`
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "cut.json"))
 	if err != nil || json.Unmarshal(raw, &cut) != nil || cut.H < 3 || cut.H >= 64 {
 		t.Fatal("terminal selection")
+	}
+	blockHash, blockErr := hex.DecodeString(cut.BlockHash)
+	appHash, appErr := hex.DecodeString(cut.AppHash)
+	if blockErr != nil || appErr != nil || len(blockHash) != 32 || len(appHash) != 32 {
+		t.Fatal("terminal hash selection")
 	}
 	rows := make([]map[string]interface{}, 0, 4)
 	for index := 0; index < 4; index++ {
@@ -191,6 +198,9 @@ func TestS07H01NativeStoppedExport(t *testing.T) {
 			t.Fatal("committed terminal engine metadata; no post-H block")
 		}
 		block := blocks.LoadBlock(cut.H)
+		if block == nil || !bytes.Equal(block.Hash(), blockHash) || !bytes.Equal(engine.LastBlockID.Hash, blockHash) || !bytes.Equal(engine.AppHash, appHash) {
+			t.Fatal("stopped engine and signed terminal cut differ")
+		}
 		rows = append(rows, map[string]interface{}{"node": index, "blockstore_height": blocks.Height(), "engine_persisted_height": engine.LastBlockHeight, "terminal_block_hash_hex": hex.EncodeToString(block.Hash()), "engine_app_hash_hex": hex.EncodeToString(engine.AppHash), "frozen_current_metadata": len(engine.Validators.Validators), "frozen_next_metadata": len(engine.NextValidators.Validators), "post_H_block_present": false})
 		if stateDB.Close() != nil || blockDB.Close() != nil {
 			t.Fatal("stopped database close")
