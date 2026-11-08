@@ -902,7 +902,11 @@ impl Coordinator {
         body: &[u8],
     ) -> Result<Vec<u8>> {
         let request = v::request_for_capacity(op, cap, q, body, self.pair.capacity)?;
-        let response = l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?;
+        let response = if op == v::PREPARE {
+            l::exchange_publication_prepare(&self.services[i].endpoint, &request)?
+        } else {
+            l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?
+        };
         Ok(v::response_body_for_capacity(&response, op, &q, self.pair.capacity)?.to_vec())
     }
     fn get(&self, i: usize, id: p::Id) -> Result<v::Transaction> {
