@@ -352,7 +352,7 @@ def fee_component_budget(root, digest, original_deadline, owner_build, provider_
 
 def completion_component_budget(root, digest, original_deadline, owner_build, provider_build, stage):
     """Explicit remaining-goal component; older windows never change."""
-    need(root == ROOTS[1] and stage in ('fee-intakes','tail','tail-continuation'), 'S06_COMPLETION_STAGE')
+    need(root == ROOTS[1] and stage in ('fee-intakes','tail','tail-continuation','tail-read-admission'), 'S06_COMPLETION_STAGE')
     path = root/'results'/f'completion-{stage}.json'
     authorization = root/'results'/f'completion-{stage}-authorization.json'
     need(path.is_file() and sha(path) == digest and authorization.is_file(),
@@ -372,7 +372,7 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
                  'results/fee-transfer-batch-continuation-started.json',
                  'results/retain-exact-redemption-fee.json'):
         bindings[name] = sha(root/name)
-    if stage in ('tail','tail-continuation'):
+    if stage in ('tail','tail-continuation','tail-read-admission'):
         for name in ('results/fee-transfer-continuation-complete.json',
                      'results/retain-exact-redemption-fee-inputs.json',
                      'results/snapshot-retain-exact-redemption-fee-received-1.json',
@@ -380,7 +380,7 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
                      's06-retain-exact-redemption-fee-received-owner-1-snapshot.json',
                      's06-retain-exact-redemption-fee-received-owner-2-snapshot.json'):
             bindings[name] = sha(root/name)
-    if stage == 'tail-continuation':
+    if stage in ('tail-continuation','tail-read-admission'):
         for name in ('results/completion-tail.json','results/completion-tail-authorization.json',
                      'results/completion-tail-started.json','results/restored-redeem-prepare.json',
                      'results/restored-redeem-prove.json','results/restored-redeem-prove-candidate.json',
@@ -400,6 +400,27 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
              and all(bindings.get(name) == digest for name,digest in old.get('bindings',{}).items())
              and read(root/'results/completion-tail-started.json').get('selection_sha256') == sha(root/'results/completion-tail.json'),
              'S06_PAYOUT_PRIOR_TAIL_RETAINED')
+    if stage == 'tail-read-admission':
+        # The failed write-guard attempt is retained, including its completed
+        # handover. This correction grants no replacement approval or proof.
+        previous_path = root/'results/completion-tail-continuation.json'
+        previous = read(previous_path)
+        need(previous.get('original_global_deadline_ns') == original_deadline
+             and previous.get('bindings') == bindings
+             and read(root/'results/completion-tail-continuation-started.json').get('selection_sha256') == sha(previous_path),
+             'S06_PAYOUT_READ_PRIOR_ATTEMPT')
+        for name in ('results/completion-tail-continuation.json',
+                     'results/completion-tail-continuation-authorization.json',
+                     'results/completion-tail-continuation-started.json',
+                     'results/payout-tail-continuation-started.json',
+                     'results/readiness-gate-transfer-exact-redeemed-note-onward-tail-continuation.json',
+                     's06-exact-redeemed-note-onward-attempt-1-actor.json'):
+            bindings[name] = sha(root/name)
+        prior_gate = 'transfer-exact-redeemed-note-onward-tail-continuation'
+        cuts = [p for p in (root/'results').glob('handover-*.json')
+                if re.fullmatch(r'handover-[0-9]+',p.stem) and read(p).get('gate_label') == prior_gate]
+        need(0 < len(cuts) <= 2, 'S06_PAYOUT_READ_PRIOR_CUTS')
+        bindings.update({str(p.relative_to(root)):sha(p) for p in cuts})
     need(value.get('schema') == 'cec-dpos-s06-completion-component-v1'
          and value.get('root') == str(root) and value.get('stage') == stage
          and value.get('bindings') == bindings
@@ -415,15 +436,15 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
          and owner_build is not None and provider_build is not None
          and value.get('authorization_sha256') == sha(authorization),
          'S06_COMPLETION_BOUND_AUTHORIZATION')
-    if stage == 'tail-continuation':
+    if stage in ('tail-continuation','tail-read-admission'):
         need(approval.get('handover_assembler_build_id') == value.get('handover_assembler_build_id')
              and re.fullmatch('[0-9a-f]{64}',value.get('handover_assembler_build_id','')) is not None
-             and approval.get('payout_continuation_seconds') == 1200
+             and approval.get('payout_continuation_seconds') == (1400 if stage == 'tail-read-admission' else 1200)
              and approval.get('maximum_new_payout_cuts') == 2,
              'S06_PAYOUT_EXPLICIT_CORRECTION')
     issued,deadline,seconds = value.get('issued_ns'),value.get('deadline_ns'),approval.get('work_seconds')
     need(type(issued) is int and type(deadline) is int and type(seconds) is int
-         and 0 < seconds <= {'fee-intakes':2400,'tail':14400,'tail-continuation':10000}[stage]
+         and 0 < seconds <= {'fee-intakes':2400,'tail':14400,'tail-continuation':10000,'tail-read-admission':9000}[stage]
          and prior['deadline_ns'] <= issued <= time.monotonic_ns() < deadline
          and deadline-issued == seconds*10**9 and approval.get('cleanup_seconds') == 60
          and not os.path.lexists(root/'results'/f'completion-{stage}-started.json')
@@ -508,7 +529,7 @@ class Journey(base.Journey):
                     need(not fee_continuation, 'S06_COMPLETION_SEPARATE_FROM_FEE_ATTEMPT')
                     self.completion_component_budget = completion_component_budget(root,completion,prior['deadline_ns'],
                         owner_build,provider_daemon_build,completion_stage)
-                    if completion_stage == 'tail-continuation':
+                    if completion_stage in ('tail-continuation','tail-read-admission'):
                         need(assembler == self.completion_component_budget['handover_assembler_build_id'],
                              'S06_PAYOUT_SELECTED_ASSEMBLER')
                     retained_deadline = self.completion_component_budget['deadline_ns']
@@ -1303,19 +1324,21 @@ class Journey(base.Journey):
     def transfer_gate(self,label):
         root = base.ROOT
         original = 'transfer-'+label
-        if label == 'exact-redeemed-note-onward' and getattr(self,'completion_stage',None) == 'tail-continuation':
+        if label == 'exact-redeemed-note-onward' and getattr(self,'completion_stage',None) in ('tail-continuation','tail-read-admission'):
             value = self.completion_component_budget
-            selection = root/'results/completion-tail-continuation.json'
+            stage = self.completion_stage
+            selection = root/'results'/f'completion-{stage}.json'
             need(value == read(selection)
                  and all(sha(root/name) == digest for name,digest in value['bindings'].items()),
                  'S06_PAYOUT_ORIGINAL_BINDINGS')
             # The consumed original two-cut gate remains immutable. This is one
             # explicitly selected continuation of that approval and outbox;
             # the owner must query it before scheduling ContinueOriginal.
-            gate = original+'-tail-continuation'
-            deadline = min(self.capture.deadline_ns,value['issued_ns']+1200*10**9)
+            gate = original+'-'+stage
+            seconds = 1400 if stage == 'tail-read-admission' else 1200
+            deadline = min(self.capture.deadline_ns,value['issued_ns']+seconds*10**9)
             need(time.monotonic_ns() < deadline,'S06_PAYOUT_CONTINUATION_EXPIRED')
-            marker = root/'results/payout-tail-continuation-started.json'
+            marker = root/'results'/f'payout-{stage}-started.json'
             need(not os.path.lexists(marker),'S06_PAYOUT_CONTINUATION_ALREADY_USED')
             exact(root/'results'/f'readiness-gate-{gate}.json',base.encoded(dict(
                 schema='cec-dpos-s06-readiness-gate-v1',label=gate,deadline_ns=deadline)))
@@ -1934,7 +1957,7 @@ def main():
     parser.add_argument('--controller-build')
     parser.add_argument('--provider-daemon-build',help='explicit server-only supplemental artifact; original enrolled worker pins stay unchanged')
     parser.add_argument('--fee-continuation',action='store_true',help='separately approved bounded original fee transfer and intakes only; stop before Redeem')
-    parser.add_argument('--completion-stage',choices=('fee-intakes','tail','tail-continuation'),help='explicitly selected bounded remaining-goal component')
+    parser.add_argument('--completion-stage',choices=('fee-intakes','tail','tail-continuation','tail-read-admission'),help='explicitly selected bounded remaining-goal component')
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root

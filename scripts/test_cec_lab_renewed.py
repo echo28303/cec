@@ -1994,26 +1994,28 @@ class S06FastControllerTests(unittest.TestCase):
             self.assertIsNone(runner.handover_pair)
 
     def test_payout_continuation_preserves_old_gate_and_is_one_use(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary); (root/'results').mkdir(); (root/'requests').mkdir()
-            ns=self.load(root,'transfer_gate'); now=time.monotonic_ns()
-            old=root/'results/readiness-gate-transfer-exact-redeemed-note-onward.json'
-            old.write_text(json.dumps(dict(deadline_ns=now-1)))
-            approval=root/'requests/exact-redeemed-note-onward-approval.json'; approval.write_text('{"original":true}')
-            value=dict(issued_ns=now,bindings={str(p.relative_to(root)):ns['sha'](p) for p in (old,approval)})
-            selection=root/'results/completion-tail-continuation.json'; selection.write_text(json.dumps(value))
-            original=old.read_bytes()
-            runner=types.SimpleNamespace(completion_stage='tail-continuation',completion_component_budget=value,
-                capture=types.SimpleNamespace(deadline_ns=now+10000*10**9))
-            gate=ns['transfer_gate'](runner,'exact-redeemed-note-onward')
-            self.assertEqual(gate,'transfer-exact-redeemed-note-onward-tail-continuation')
-            self.assertEqual(json.loads((root/'results'/f'readiness-gate-{gate}.json').read_text())['deadline_ns'],now+1200*10**9)
-            self.assertEqual(old.read_bytes(),original)
-            with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_CONTINUATION_ALREADY_USED$'):
-                ns['transfer_gate'](runner,'exact-redeemed-note-onward')
-            approval.write_text('{"changed":true}')
-            with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_ORIGINAL_BINDINGS$'):
-                ns['transfer_gate'](runner,'exact-redeemed-note-onward')
+        for stage,seconds in [('tail-continuation',1200),('tail-read-admission',1400)]:
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary); (root/'results').mkdir(); (root/'requests').mkdir()
+                ns=self.load(root,'transfer_gate'); now=time.monotonic_ns()
+                old=root/'results/readiness-gate-transfer-exact-redeemed-note-onward.json'
+                old.write_text(json.dumps(dict(deadline_ns=now-1)))
+                approval=root/'requests/exact-redeemed-note-onward-approval.json'; approval.write_text('{"original":true}')
+                value=dict(issued_ns=now,bindings={str(p.relative_to(root)):ns['sha'](p) for p in (old,approval)})
+                selection=root/'results'/f'completion-{stage}.json'; selection.write_text(json.dumps(value))
+                original=old.read_bytes()
+                runner=types.SimpleNamespace(completion_stage=stage,completion_component_budget=value,
+                    capture=types.SimpleNamespace(deadline_ns=now+10000*10**9))
+                gate=ns['transfer_gate'](runner,'exact-redeemed-note-onward')
+                self.assertEqual(gate,'transfer-exact-redeemed-note-onward-'+stage)
+                self.assertEqual(json.loads((root/'results'/f'readiness-gate-{gate}.json').read_text())['deadline_ns'],now+seconds*10**9)
+                self.assertEqual(old.read_bytes(),original)
+                with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_CONTINUATION_ALREADY_USED$'):
+                    ns['transfer_gate'](runner,'exact-redeemed-note-onward')
+                approval.write_text('{"changed":true}')
+                with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_ORIGINAL_BINDINGS$'):
+                    ns['transfer_gate'](runner,'exact-redeemed-note-onward')
+
 
     def test_completed_subset_witness_is_historical_and_refuses_changed_original(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2386,6 +2388,39 @@ class S06FastControllerTests(unittest.TestCase):
                 path.write_bytes(kept)
             (root/'results/completion-tail-continuation-started.json').write_text('{}')
             with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_BOUNDED_UNUSED_WINDOW$'):validate()
+
+            # A compatible correction must bind the consumed failed attempt,
+            # its original payout gate and its real additional handover.
+            (root/'results/completion-tail-continuation-started.json').write_text(json.dumps(dict(selection_sha256=ns['sha'](selection))))
+            extra=['results/completion-tail-continuation.json','results/completion-tail-continuation-authorization.json',
+                'results/completion-tail-continuation-started.json','results/payout-tail-continuation-started.json',
+                'results/readiness-gate-transfer-exact-redeemed-note-onward-tail-continuation.json',
+                's06-exact-redeemed-note-onward-attempt-1-actor.json']
+            for name in extra[3:]:(root/name).write_text('{}')
+            cut=root/'results/handover-659.json'
+            cut.write_text(json.dumps(dict(gate_label='transfer-exact-redeemed-note-onward-tail-continuation')))
+            kept_cut=cut.read_bytes(); extra.append(str(cut.relative_to(root)))
+            previous_selection=selection
+            approval.update(stage='tail-read-admission',payout_continuation_seconds=1400,work_seconds=9000)
+            authorization=root/'results/completion-tail-read-admission-authorization.json'
+            authorization.write_text(json.dumps(approval))
+            value=dict(value,stage='tail-read-admission',bindings=dict(bindings,**{name:ns['sha'](root/name) for name in extra}),
+                deadline_ns=now+9000*10**9,authorization_sha256=ns['sha'](authorization))
+            selection=root/'results/completion-tail-read-admission.json'; selection.write_text(json.dumps(value))
+            def validate_read():return scope['completion_component_budget'](root,ns['sha'](selection),runner.original_global_deadline_ns,
+                runner.owner_build,approval['provider_daemon_build_id'],'tail-read-admission')
+            self.assertEqual(validate_read(),value)
+            cut.write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_READ_PRIOR_CUTS$'):validate_read()
+            cut.write_bytes(kept_cut)
+            actor=root/extra[-2]; kept_actor=actor.read_bytes(); actor.write_text('{"changed":true}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_RETAINED_BINDINGS$'):validate_read()
+            actor.write_bytes(kept_actor)
+            kept=previous_selection.read_bytes(); previous_selection.write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_READ_PRIOR_ATTEMPT$'):validate_read()
+            previous_selection.write_bytes(kept)
+            (root/'results/completion-tail-read-admission-started.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_BOUNDED_UNUSED_WINDOW$'):validate_read()
 
     def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
