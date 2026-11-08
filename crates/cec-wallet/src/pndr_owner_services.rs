@@ -1721,6 +1721,8 @@ impl PndrOwnerServices {
             self.config.required_until,
             self.config.required_until,
         )?;
+        #[cfg(test)]
+        let capacity_stage_started = Instant::now();
         let inventory = guarded(protection::coordinator_request_for_capacity(
             &self.config.endpoint_root.join("c.sock"),
             24,
@@ -1742,6 +1744,11 @@ impl PndrOwnerServices {
             inventory.blob(pair.capacity.max_object())?;
         }
         inventory.end()?;
+        #[cfg(test)]
+        eprintln!(
+            "DPOS_COMPLETION_COST stage=INVENTORY elapsed_ms={}",
+            capacity_stage_started.elapsed().as_millis()
+        );
         let planned = observed
             .checked_add(PUBLICATIONS)
             .ok_or(WalletError::Limit)?;
@@ -1758,6 +1765,8 @@ impl PndrOwnerServices {
         request.extend(self.config.required_until.to_be_bytes());
         request.extend(32768u64.to_be_bytes());
         request.extend([0, 0]);
+        #[cfg(test)]
+        let capacity_stage_started = Instant::now();
         let response = guarded(protection::coordinator_route_request(
             &self.config.endpoint_root.join("c.sock"),
             [0; 32],
@@ -1809,6 +1818,13 @@ impl PndrOwnerServices {
             }
         }
         parsed.end()?;
+        #[cfg(test)]
+        eprintln!(
+            "DPOS_COMPLETION_COST stage=CAPACITY elapsed_ms={}",
+            capacity_stage_started.elapsed().as_millis()
+        );
+        #[cfg(test)]
+        let capacity_stage_started = Instant::now();
         let head = wallet.store.joint_head()?;
         let selected = head.selection_hash().map_err(|_| WalletError::History)?;
         let authority = head
@@ -1843,6 +1859,11 @@ impl PndrOwnerServices {
         authority
             .check_current(selected)
             .map_err(|_| WalletError::RecoveryGuarded)?;
+        #[cfg(test)]
+        eprintln!(
+            "DPOS_COMPLETION_COST stage=RESERVE_AND_CURRENT elapsed_ms={}",
+            capacity_stage_started.elapsed().as_millis()
+        );
         let mut hash = Sha256::new();
         if self.genesis.ledger().descriptor().dpos_s06_local() {
             hash.update(b"CEC-DPOS-S06-ORIGINAL-COMPLETION-v1\0");

@@ -2163,9 +2163,10 @@ impl Run {
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
-                // Keep one ordinary duplicate discovery on the first recipient in
-                // this live actor; the fresh-ciphertext aliases are checked separately.
-                if n == 1 {
+                // NAM's own qualification exercises duplicate discovery. S06
+                // needs the authenticated intake above and final exact accounting,
+                // not another NAM dedup campaign at every staking snapshot.
+                if n == 1 && !cec_core::pndr_dpos_s06_binding::is_fixture_root(&self.root) {
                     loop {
                         need(!actor.is_finished(), "DEDUP_DISCOVERY_ACTOR_TERMINATED")?;
                         need(Instant::now() < end, "DEDUP_DISCOVERY_DEADLINE")?;

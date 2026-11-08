@@ -3655,50 +3655,88 @@ mod historical_audit_tests {
             .iter()
             .find(|cap| cap.grant().right == 2)
             .ok_or(Error::Invalid)?;
+        let members = ac
+            .last()
+            .ok_or(Error::Invalid)?
+            .members
+            .iter()
+            .take(12)
+            .map(|raw| Association::from_wire(raw))
+            .collect::<Result<Vec<_>>>()?;
         for round in 0..3 {
-            let before = metrics.snapshot();
-            let read_before = rchar();
-            let started = std::time::Instant::now();
-            for (raw, payload) in ac
-                .last()
-                .ok_or(Error::Invalid)?
-                .members
-                .iter()
-                .zip(&payloads)
-                .take(12)
-            {
-                let member = Association::from_wire(raw)?;
-                let (receipt, bytes) = a.get(read, member.object)?;
-                assert!(Association::from_receipt(&receipt) == member);
-                assert_eq!(&bytes, payload);
+            // Same immutable fixture and exact objects; alternate order to
+            // avoid attributing a warm-cache advantage to either read path.
+            for width in if round % 2 == 0 { [1, 8] } else { [8, 1] } {
+                let before = metrics.snapshot();
+                let read_before = rchar();
+                let started = std::time::Instant::now();
+                for (group, chunk) in members.chunks(width).enumerate() {
+                    let requests = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(index, member)| p::Header {
+                            op: 2,
+                            capability: read.clone(),
+                            request: [100 + (group * width + index) as u8; 32],
+                            object: member.object,
+                            length: 0,
+                        })
+                        .collect::<Vec<_>>();
+                    let values = if width == 1 {
+                        let request = &requests[0];
+                        let raw = p::response(2, &request.request, a.get(read, request.object));
+                        vec![p::verify_get(
+                            &raw,
+                            &request.request,
+                            &ae.namespace,
+                            &request.object,
+                            &ae.pin,
+                            &metrics,
+                        )?]
+                    } else {
+                        let raw = p::get_batch_response(&requests, a.get_batch(&requests))?;
+                        p::verify_get_batch(
+                            &raw,
+                            &requests.iter().map(|r| r.request).collect::<Vec<_>>(),
+                            &ae.namespace,
+                            &requests.iter().map(|r| r.object).collect::<Vec<_>>(),
+                            &ae.pin,
+                            &metrics,
+                        )?
+                    };
+                    for (index, (receipt, bytes)) in values.iter().enumerate() {
+                        assert!(Association::from_receipt(receipt) == chunk[index]);
+                        assert_eq!(bytes, &payloads[group * width + index]);
+                    }
+                }
+                let observation = a.publication_observe(
+                    &credentials.read,
+                    [80 + round; 32],
+                    0,
+                    checked(pair.identity())?,
+                )?;
+                checked(wire::Snapshot::verify(
+                    &observation.snapshot,
+                    &pair,
+                    [80 + round; 32],
+                    0,
+                ))?;
+                let elapsed = started.elapsed();
+                let read_bytes = rchar() - read_before;
+                let after = metrics.snapshot();
+                eprintln!(
+                    "PROVIDER_READ_COST round={round} width={width} objects={} ciphertext_bytes={} gets={} elapsed_ms={} rchar={} readbacks={} hashes={} verifies={} lookups={}",
+                    payloads.len(),
+                    payloads.iter().map(Vec::len).sum::<usize>(),
+                    payloads.len().min(12),
+                    elapsed.as_millis(),
+                    read_bytes,
+                    after[metric::READBACK] - before[metric::READBACK],
+                    after[metric::HASH] - before[metric::HASH],
+                    after[metric::VERIFY] - before[metric::VERIFY],
+                    after[metric::LOOKUP] - before[metric::LOOKUP],
+                );
             }
-            let observation = a.publication_observe(
-                &credentials.read,
-                [80 + round; 32],
-                0,
-                checked(pair.identity())?,
-            )?;
-            checked(wire::Snapshot::verify(
-                &observation.snapshot,
-                &pair,
-                [80 + round; 32],
-                0,
-            ))?;
-            let elapsed = started.elapsed();
-            let read_bytes = rchar() - read_before;
-            let after = metrics.snapshot();
-            eprintln!(
-                "PROVIDER_READ_COST round={round} objects={} ciphertext_bytes={} gets={} elapsed_ms={} rchar={} readbacks={} hashes={} verifies={} lookups={}",
-                payloads.len(),
-                payloads.iter().map(Vec::len).sum::<usize>(),
-                payloads.len().min(12),
-                elapsed.as_millis(),
-                read_bytes,
-                after[metric::READBACK] - before[metric::READBACK],
-                after[metric::HASH] - before[metric::HASH],
-                after[metric::VERIFY] - before[metric::VERIFY],
-                after[metric::LOOKUP] - before[metric::LOOKUP],
-            );
         }
         Ok(())
     }
