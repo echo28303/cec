@@ -261,7 +261,11 @@ class LocalChain:
                    '--accounts', '0',
                    '--timestamp', str(self.config['genesis_timestamp']), '--state', str(self.directory / 'anvil-state.json'),
                    '--state-interval', '1', '--preserve-historical-states', '--silent']
-        if self.block_time_seconds:
+        if restoring and self.block_time_seconds:
+            # Pinned Anvil restores headers/state but --timestamp initializes
+            # its mining clock at genesis. Hold interval mining until checked.
+            command.append('--no-mining')
+        elif self.block_time_seconds:
             command.extend(['--block-time', str(self.block_time_seconds)])
         self.log = (self.directory / f'anvil-{time.time_ns()}.log').open('w')
         try:
@@ -281,6 +285,34 @@ class LocalChain:
                 raise LocalError('ORIGINAL_GENESIS_CHANGED')
             self.config['genesis_hash'] = genesis_hash
             private_json(config_path, self.config)
+            if restoring and self.block_time_seconds:
+                retained = latest(self.rpc)
+                self.restored_head = retained
+                pool = self.rpc.call('txpool_status')
+                if any(int(pool[name], 16) for name in ('pending', 'queued')):
+                    raise LocalError('EMPTY_POOL_REQUIRED_FOR_CLOCK_ALIGNMENT')
+                # Only advance to actual wall time. Never clamp an intentionally
+                # future head backwards or manufacture future time. Interval-zero
+                # component fixtures do not enter this restore path at all.
+                deadline = time.monotonic() + 2
+                while int(time.time()) <= int(retained['timestamp'], 16) and time.monotonic() < deadline:
+                    time.sleep(.05)
+                wall = int(time.time())
+                if wall <= int(retained['timestamp'], 16):
+                    raise LocalError('RESTORED_HEAD_NOT_BEFORE_WALL')
+                self.rpc.call('evm_setNextBlockTimestamp', [wall])
+                self.rpc.call('evm_mine')
+                aligned = latest(self.rpc)
+                if (int(aligned['number'], 16) != int(retained['number'], 16) + 1
+                        or aligned['parentHash'] != retained['hash']
+                        or int(aligned['timestamp'], 16) != wall or aligned['transactions']):
+                    raise LocalError('EMPTY_WALL_CLOCK_ALIGNMENT_FAILED')
+                self.clock_alignment = dict(previous_number=int(retained['number'], 16),
+                    previous_hash=retained['hash'], previous_timestamp=int(retained['timestamp'], 16),
+                    aligned_number=int(aligned['number'], 16), aligned_hash=aligned['hash'],
+                    actual_wall_timestamp=wall, block_time_seconds=self.block_time_seconds)
+                private_json(self.directory / f'clock-alignment-{time.time_ns()}.json', self.clock_alignment)
+                self.rpc.call('evm_setIntervalMining', [self.block_time_seconds])
             for actor in self.config['accounts']:
                 if not restoring:
                     self.rpc.call('anvil_setBalance', [actor, hex(100 * 10**18)])

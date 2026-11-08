@@ -62,6 +62,13 @@ persisted and must match on restart. Keep the context alive for the selected run
 exiting stops and reaps Anvil. Resume requires the original private state file,
 original timestamp and matching actual genesis. It never remints or replenishes
 balances. A missing chain dump cannot be reconstructed from wallet journals.
+For periodic mining, pinned Anvil resets its internal clock on reload even while
+restoring old headers. The helper starts restored periodic chains with mining
+disabled, validates genesis and an empty transaction pool, and appends one empty
+block at actual current wall time before resuming the retained interval. Old
+blocks, including failed clock history, stay unchanged; signed terms and deadlines
+are never renewed. It refuses to move a future head backwards. Interval-zero
+component fixtures retain their deliberate time warps without this alignment.
 
 The selftest uses a named public zero preimage to check an exact claim, early
 refund refusal, mature refund, zero residual allowance/liabilities and graceful

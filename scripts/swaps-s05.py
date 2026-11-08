@@ -161,11 +161,12 @@ class Journey(native.Journey):
 
     def select_continuation(self,store,original_build,owner_build,path,expected,stage):
         """Select a compatible owner correction without changing enrolled roles."""
-        need(stage == 'resume' and path == ROOT/'continuation.json'
+        clocks = stage == 'resume-clocks'
+        need(stage in ('resume','resume-clocks') and path == ROOT/('continuation-clocks.json' if clocks else 'continuation.json')
              and path.is_file() and not path.is_symlink() and sha(path) == expected,
              'S05_EXACT_CONTINUATION_SUPPLEMENT')
         selected = read(path)
-        need(selected.get('schema') == 'cec-swaps-s05-original-continuation-v1'
+        need(selected.get('schema') == ('cec-swaps-s05-original-clock-continuation-v1' if clocks else 'cec-swaps-s05-original-continuation-v1')
              and selected.get('root') == str(ROOT)
              and selected.get('owner_build_id') == owner_build,'S05_CONTINUATION_SCHEMA')
         _,owner = base.validated_build_selection(store,owner_build)
@@ -176,6 +177,7 @@ class Journey(native.Journey):
         delta = selected['source_delta']
         allowed = {'scripts/swaps-s05.py','crates/cec-wallet/src/pndr_owner_backend.rs',
                    'crates/cec-wallet/PNDR-OWNER-API.md'}
+        if clocks: allowed |= {'scripts/cec-swap-base-local.py','contracts/base-usdc-swap/README.md'}
         need(type(delta) is dict and {'scripts/swaps-s05.py','crates/cec-wallet/src/pndr_owner_backend.rs'} <= set(delta) <= allowed
              and owner['provenance'].get('source_delta') == delta,'S05_CONTINUATION_SOURCE_SCOPE')
         original = original_build['provenance']
@@ -200,6 +202,13 @@ class Journey(native.Journey):
             'captures/s05-command-abort-native-only/process.json','captures/s05-command-abort-native-only/stdout',
             'captures/s05-command-abort-native-only/stderr','captures/s05-command-abort-native-only/wait.json',
             'cleanup-1794174749390417616.json'}
+        if clocks:
+            required |= {'continuation.json','continuation-started.json','requests/abort-native-only-refreshed.json',
+                'results/abort-native-only-refreshed.json','s05-abort-native-only-refreshed-actor.json',
+                'captures/s05-command-abort-native-only-refreshed/process.json',
+                'captures/s05-command-abort-native-only-refreshed/stdout',
+                'captures/s05-command-abort-native-only-refreshed/stderr',
+                'captures/s05-command-abort-native-only-refreshed/wait.json','cleanup-1794175613280121819.json'}
         need(type(selected.get('retained_files')) is dict and set(selected['retained_files']) == required,
              'S05_CONTINUATION_RETAINED_FILES')
         for name,digest in selected['retained_files'].items():
@@ -216,14 +225,30 @@ class Journey(native.Journey):
              and funding['swap']['trade_id_hex'] == imported['swap']['trade_id_hex']
              and funding['swap']['transaction_id_hex'] == imported['swap']['transaction_id_hex'],
              'S05_ORIGINAL_FUNDED_IMPORTED_TRADE')
-        return dict(value=selected,path=path,sha256=expected,owner_build_id=owner_build,
+        if clocks:
+            prior = read(ROOT/'continuation-started.json')
+            original_parent = read(ROOT/'controller-parent.json')
+            need(prior['schema'] == 'cec-swaps-s05-continuation-started-v1'
+                 and prior['supplement_sha256'] == sha(ROOT/'continuation.json')
+                 and prior['original_parent_sha256'] == sha(ROOT/'controller-parent.json')
+                 and prior['deadline_monotonic_ns'] == original_parent['deadline_monotonic_ns']
+                 and prior['original_trade'] == funding['swap']['trade_id_hex']
+                 and prior['original_funding'] == funding['swap']['transaction_id_hex'],
+                 'S05_CLOCK_CORRECTION_ORIGINAL_CONTINUATION')
+            second = read(ROOT/'results/abort-native-only-refreshed.json')
+            stopped = read(ROOT/'cleanup-1794175613280121819.json')
+            need(second['response']['status'] == 'refused' and second['response']['error_code'] == 'AUTHORITY_GUARDED'
+                 and stopped['success'] is False and stopped['scope'] == 's05-continuation'
+                 and all(r['actual_exit'] == 0 and r['actual_signal'] is None for r in stopped['owned_children']),
+                 'S05_CLOCK_CORRECTION_RETAINED_REFUSAL_AND_STOP')
+        return dict(value=selected,path=path,sha256=expected,owner_build_id=owner_build,clocks=clocks,
                     trade=funding['swap']['trade_id_hex'],funding=funding['swap']['transaction_id_hex'])
 
     def continue_original(self):
         """Finish the retained funded trade after a corrected read-only first gate."""
         selection = self.continuation
         need(selection is not None,'S05_CONTINUATION_SELECTED')
-        marker = ROOT/'continuation-started.json'
+        marker = ROOT/('continuation-clocks-started.json' if selection['clocks'] else 'continuation-started.json')
         need(not os.path.lexists(marker),'S05_CONTINUATION_ALREADY_CONSUMED')
         need(time.monotonic_ns() < self.capture.deadline_ns,'S05_CONTINUATION_PARENT_EXPIRED')
         timing = read(ROOT/'trade.json')['terms']['timing']
@@ -256,13 +281,15 @@ class Journey(native.Journey):
                              for tag in ('latest','pending')),'S05_ORIGINAL_EXTERNAL_NONCE_ZERO')
                 self.clock()
                 self.lifecycle('s05-continued-native-start','start',deadline_ns=self.capture.deadline_ns)
-                self.until(self.height,lambda h:h>=2,'S05_CONTINUED_NATIVE_HISTORY',seconds=900)
+                before,after = self.fresh_restart_height()
+                save(ROOT/('continuation-clocks-native-advance.json' if selection['clocks'] else 'continuation-native-advance.json'),
+                     dict(height_after_start=before,height_after_fresh_blocks=after,required_advance=3))
                 cut = max(2,self.height()-1)
                 self.history(cut); self.start_recovery_history(cut)
                 self.start_providers()
                 # Terminal refusal is retained. This distinct read-only request
                 # observes the same trade after the corrected authenticated refresh.
-                label = 'abort-native-only-refreshed'
+                label = 'abort-native-only-fresh-clocks' if selection['clocks'] else 'abort-native-only-refreshed'
                 abort = self.external(label,1,selection['trade'],dict(operation='abort'))['abort_observation']
                 actor = read(ROOT/f's05-{label}-actor.json')
                 need(actor['outcome'] == 'stopped' and actor['terminal_error'] is None
@@ -275,7 +302,7 @@ class Journey(native.Journey):
                      and abort['external']['state'] == 'Absent'
                      and abort['external']['locally_known_exposure'] is False,
                      'S05_CORRECTED_ORIGINAL_NATIVE_ONLY_ABORT')
-                save(ROOT/'continuation-observation.json',dict(status='PASS',owner_build_id=selection['owner_build_id'],
+                save(ROOT/('continuation-clocks-observation.json' if selection['clocks'] else 'continuation-observation.json'),dict(status='PASS',owner_build_id=selection['owner_build_id'],
                     trade_id_hex=selection['trade'],native_funding_transaction_id_hex=selection['funding'],
                     result_sha256=sha(ROOT/'results'/f'{label}.json'),actor_sha256=sha(ROOT/f's05-{label}-actor.json'),
                     native_observation=abort,
@@ -284,8 +311,17 @@ class Journey(native.Journey):
                 success = True
         finally:
             self.capture.deadline_ns = self.total_deadline_ns
-            self.shutdown(success,'s05-continuation')
+            self.shutdown(success,'s05-continuation-clocks' if selection['clocks'] else 's05-continuation')
         if success: self.verify_final()
+
+    def fresh_restart_height(self):
+        # Stored API height is already readable during native restart. Require
+        # three new blocks from every original validator before selecting DATA.
+        before = self.height()
+        need(type(before) is int and 0 <= before <= 4092,'S05_FRESH_RESTART_HEIGHT_CAPACITY')
+        after = self.until(self.height,lambda height:type(height) is int and height >= before+3,
+                           'S05_FRESH_RESTART_NATIVE_ADVANCE',seconds=240)
+        return before,after
 
     def step(self,name,height=None,release=False,completed_without_ready=False,**extra):
         target = max(1,self.height()-1) if height is None else height
@@ -538,7 +574,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare','run','phase','resume'))
+    parser.add_argument('action',choices=('prepare','run','phase','resume','resume-clocks'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path); parser.add_argument('--plan',type=Path)
     parser.add_argument('--engine-guard-candidate',type=Path); parser.add_argument('--phase'); parser.add_argument('--height',type=int,default=1)
@@ -548,7 +584,7 @@ def main():
     base.ROOT = ROOT
     if args.action == 'prepare': prepare(args)
     else:
-        stage = 'resume' if args.action == 'resume' else None
+        stage = args.action if args.action in ('resume','resume-clocks') else None
         journey = Journey(args.owner_build,args.supplement,args.supplement_sha256,stage)
         if stage is not None: journey.continue_original()
         elif args.action == 'phase': phase(journey.capture,journey.roles,args.phase,args.height)
