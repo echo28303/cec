@@ -32,6 +32,77 @@ ROLES = ('alice','bob','carol')
 DEVICE_NAMES = ('p','q','r')
 
 
+class HandoverAssembler:
+    """One preloaded public manifest/completion pair, within its original parent."""
+    def __init__(self, journey):
+        self.capture = journey.capture
+        self.deadline_ns = min(self.capture.deadline_ns,time.monotonic_ns()+7200*10**9)
+        self.bound = 4096
+        self.requests = 0
+        self.socket,child = socket.socketpair()
+        self.process = None
+        began = time.monotonic()
+        try:
+            timeout_ms = (self.deadline_ns-time.monotonic_ns())//10**6
+            need(timeout_ms > 0,'S06_ASSEMBLER_PARENT_EXPIRED')
+            self.process,self.folder = self.capture.spawn('s06-handover-assembler',[
+                journey.handover_assembler_path,'__s06_handover_assemble',journey.native_directory,
+                child.fileno(),timeout_ms],{**os.environ,'RAYON_NUM_THREADS':'4'},pass_fds=(child.fileno(),))
+            child.close()
+            ready = self.receive()
+            need(ready.get('status') == 'S06_HANDOVER_ASSEMBLER_READY'
+                 and type(ready.get('frame_bound')) is int and 0 < ready['frame_bound'] <= 128*1024*1024,
+                 'S06_ASSEMBLER_READY')
+            self.bound = ready['frame_bound']
+            self.preload_seconds = time.monotonic()-began
+        except BaseException:
+            self.close()
+            raise
+        finally:child.close()
+
+    def remaining(self):
+        seconds = (self.deadline_ns-time.monotonic_ns())/10**9
+        need(seconds > 0,'S06_ASSEMBLER_PARENT_EXPIRED')
+        return seconds
+
+    def receive(self):
+        def take(length):
+            chunks = bytearray()
+            while len(chunks) < length:
+                self.socket.settimeout(self.remaining())
+                chunk = self.socket.recv(length-len(chunks))
+                need(chunk,'S06_ASSEMBLER_EOF')
+                chunks.extend(chunk)
+            return bytes(chunks)
+        length = int.from_bytes(take(4),'little')
+        need(0 < length <= self.bound,'S06_ASSEMBLER_FRAME_BOUND')
+        return json.loads(take(length))
+
+    def assemble(self, request):
+        expected = ('manifest','completion')
+        need(self.requests < 2 and request.get('operation') == expected[self.requests],
+             'S06_ASSEMBLER_PAIR_ORDER')
+        raw = base.encoded(request)
+        need(len(raw) <= self.bound,'S06_ASSEMBLER_FRAME_BOUND')
+        self.socket.settimeout(self.remaining())
+        self.socket.sendall(len(raw).to_bytes(4,'little')+raw)
+        self.requests += 1
+        if self.requests == 2:self.socket.shutdown(socket.SHUT_WR)
+        result = self.receive()
+        if self.requests == 2:
+            need(self.process.wait(timeout=self.remaining()) == 0,'S06_ASSEMBLER_FAILED')
+        return result
+
+    def close(self):
+        self.socket.close()
+        if self.process is not None:
+            try:self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:self.capture.stop_one(self.process)
+            save(self.folder/'wait.json',dict(actual_exit=self.process.returncode,
+                requests=self.requests,preload_seconds=getattr(self,'preload_seconds',None)))
+            self.process = None
+
+
 def policy(path):
     value = read(path)
     need(value.get('schema') == 'cec-dpos-s06-reviewed-plan-v2', 'S06_REVIEWED_PLAN')
@@ -237,7 +308,7 @@ def fee_component_budget(root, digest, original_deadline, owner_build, provider_
 
 def completion_component_budget(root, digest, original_deadline, owner_build, provider_build, stage):
     """Explicit remaining-goal component; older windows never change."""
-    need(root == ROOTS[1] and stage in ('fee-intakes','tail'), 'S06_COMPLETION_STAGE')
+    need(root == ROOTS[1] and stage in ('fee-intakes','tail','tail-continuation'), 'S06_COMPLETION_STAGE')
     path = root/'results'/f'completion-{stage}.json'
     authorization = root/'results'/f'completion-{stage}-authorization.json'
     need(path.is_file() and sha(path) == digest and authorization.is_file(),
@@ -257,7 +328,7 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
                  'results/fee-transfer-batch-continuation-started.json',
                  'results/retain-exact-redemption-fee.json'):
         bindings[name] = sha(root/name)
-    if stage == 'tail':
+    if stage in ('tail','tail-continuation'):
         for name in ('results/fee-transfer-continuation-complete.json',
                      'results/retain-exact-redemption-fee-inputs.json',
                      'results/snapshot-retain-exact-redemption-fee-received-1.json',
@@ -265,6 +336,26 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
                      's06-retain-exact-redemption-fee-received-owner-1-snapshot.json',
                      's06-retain-exact-redemption-fee-received-owner-2-snapshot.json'):
             bindings[name] = sha(root/name)
+    if stage == 'tail-continuation':
+        for name in ('results/completion-tail.json','results/completion-tail-authorization.json',
+                     'results/completion-tail-started.json','results/restored-redeem-prepare.json',
+                     'results/restored-redeem-prove.json','results/restored-redeem-prove-candidate.json',
+                     'results/restored-redeem-submit.json','results/restored-redeem-confirmed.json',
+                     'results/restored-redeem-session.json','results/restored-redeem-session-finished.json',
+                     'requests/exact-redeemed-note-onward.json','requests/exact-redeemed-note-onward-approval.json',
+                     'results/readiness-gate-transfer-exact-redeemed-note-onward.json',
+                     's06-exact-redeemed-note-onward-actor.json'):
+            bindings[name] = sha(root/name)
+        original_gate = 'transfer-exact-redeemed-note-onward'
+        cuts = [p for p in (root/'results').glob('handover-*.json')
+                if re.fullmatch(r'handover-[0-9]+',p.stem) and read(p).get('gate_label') == original_gate]
+        need(len(cuts) == 2,'S06_PAYOUT_ORIGINAL_CUTS_RETAINED')
+        bindings.update({str(p.relative_to(root)):sha(p) for p in cuts})
+        old = read(root/'results/completion-tail.json')
+        need(old.get('original_global_deadline_ns') == original_deadline
+             and all(bindings.get(name) == digest for name,digest in old.get('bindings',{}).items())
+             and read(root/'results/completion-tail-started.json').get('selection_sha256') == sha(root/'results/completion-tail.json'),
+             'S06_PAYOUT_PRIOR_TAIL_RETAINED')
     need(value.get('schema') == 'cec-dpos-s06-completion-component-v1'
          and value.get('root') == str(root) and value.get('stage') == stage
          and value.get('bindings') == bindings
@@ -280,9 +371,15 @@ def completion_component_budget(root, digest, original_deadline, owner_build, pr
          and owner_build is not None and provider_build is not None
          and value.get('authorization_sha256') == sha(authorization),
          'S06_COMPLETION_BOUND_AUTHORIZATION')
+    if stage == 'tail-continuation':
+        need(approval.get('handover_assembler_build_id') == value.get('handover_assembler_build_id')
+             and re.fullmatch('[0-9a-f]{64}',value.get('handover_assembler_build_id','')) is not None
+             and approval.get('payout_continuation_seconds') == 1200
+             and approval.get('maximum_new_payout_cuts') == 2,
+             'S06_PAYOUT_EXPLICIT_CORRECTION')
     issued,deadline,seconds = value.get('issued_ns'),value.get('deadline_ns'),approval.get('work_seconds')
     need(type(issued) is int and type(deadline) is int and type(seconds) is int
-         and 0 < seconds <= (2400 if stage == 'fee-intakes' else 14400)
+         and 0 < seconds <= {'fee-intakes':2400,'tail':14400,'tail-continuation':10000}[stage]
          and prior['deadline_ns'] <= issued <= time.monotonic_ns() < deadline
          and deadline-issued == seconds*10**9 and approval.get('cleanup_seconds') == 60
          and not os.path.lexists(root/'results'/f'completion-{stage}-started.json')
@@ -313,6 +410,8 @@ class Journey(base.Journey):
         self.completion_component_budget = None
         retained_deadline = None
         self.owner_build = owner_build
+        self.handover_assembler_path = None
+        self.handover_pair = None
         if controller_build is None:
             need(build['provenance']['controller_sha256'] == sha(Path(__file__)),'S06_EXECUTING_SOURCE')
         else:
@@ -324,6 +423,16 @@ class Journey(base.Journey):
             need(set(supplement['roles']) == {'s06_controller'}
                  and all(supplement['provenance'].get(key) == value for key,value in expected.items())
                  and supplement['roles']['s06_controller']['sha256'] == sha(Path(__file__)), 'S06_EXACT_CONTROLLER_BUILD')
+            assembler = supplement['provenance'].get('handover_assembler_build_id')
+            if assembler is not None:
+                _,helper = base.validated_build_selection(store,assembler)
+                need(set(helper['roles']) == {'s06_handover_assembler'}
+                     and helper['provenance'].get('scope') == 'S06 bounded public handover assembly'
+                     and helper['provenance'].get('root') == str(root)
+                     and helper['provenance'].get('runtime_sha256') == sha(root/'runtime.json')
+                     and helper['provenance'].get('native_manifest_sha256') == sha(root/'native/manifest.json'),
+                     'S06_EXACT_HANDOVER_ASSEMBLER_BUILD')
+                self.handover_assembler_path = store.object(helper['roles']['s06_handover_assembler']['sha256'])
             prior = supplement['provenance'].get('retained_controller')
             need(root != ROOTS[1] or prior is not None,'S06_PRIMARY_REQUIRES_ORIGINAL_CONTROLLER_DEADLINE')
             if prior is not None:
@@ -355,6 +464,9 @@ class Journey(base.Journey):
                     need(not fee_continuation, 'S06_COMPLETION_SEPARATE_FROM_FEE_ATTEMPT')
                     self.completion_component_budget = completion_component_budget(root,completion,prior['deadline_ns'],
                         owner_build,provider_daemon_build,completion_stage)
+                    if completion_stage == 'tail-continuation':
+                        need(assembler == self.completion_component_budget['handover_assembler_build_id'],
+                             'S06_PAYOUT_SELECTED_ASSEMBLER')
                     retained_deadline = self.completion_component_budget['deadline_ns']
             self.controller_correction = dict(schema='cec-dpos-s06-controller-selection-v1',
                 build_id=controller_build,build=supplement,controller_sha256=sha(Path(__file__)),
@@ -939,13 +1051,19 @@ class Journey(base.Journey):
                 authorities = {row['effective_authority_hex'] for row in known}
                 ready = bool(known) and len(authorities) == 1 and all(
                     row['financial_ready'] and row['financial_authority_hex'] == row['effective_authority_hex'] for row in known)
+                window = deadline is None or self.dispatch_window(states)
+                if ready and not pins and not local and window:return
+                # Preload before a new cut, then resample live state. After a
+                # completed cut, return immediately without another preload.
+                if getattr(self,'handover_assembler_path',None) is not None and self.handover_pair is None:
+                    self.handover_pair = HandoverAssembler(self)
+                    continue
                 # Scheduling only, never a lease or replacement for the SDK's
                 # fresh post-hook authorization and every live writer check.
                 # Finish a pending cut unchanged before waiting for a window.
-                if deadline is not None and not pins and not local and not self.dispatch_window(states):
+                if deadline is not None and not pins and not local and not window:
                     time.sleep(.1)
                     continue
-                if ready and not pins and not local:return
                 need(len(gate['completed']) < 2,'S06_READINESS_TWO_CUTS_EXHAUSTED')
                 if pins:
                     encoded,identifier = next(iter(pins))
@@ -965,13 +1083,18 @@ class Journey(base.Journey):
                 need(all(self.nodes.index(n) in self.active_indices for n in old+target),'S06_NEVER_RESTART_RETIRED_OPERATOR')
                 # Freeze the exact selection durably before the first seal.
                 exact(base.ROOT/'results'/f"handover-pending-{pin['target_epoch']}.json",base.encoded(pin))
-                record = {**self.complete_handover(pin,old,target),'gate_label':gate_label}
+                try:record = {**self.complete_handover(pin,old,target),'gate_label':gate_label}
+                finally:
+                    if getattr(self,'handover_pair',None) is not None:
+                        self.handover_pair.close(); self.handover_pair = None
                 result = base.ROOT/'results'/f"handover-{pin['target_epoch']}.json"
                 exact(result,base.encoded(record))
                 self.financial_members = {n['cec_public_key_hex'] for n in target}
                 # Release success is distinct from readiness at a newer target.
                 # Reconcile an overtaken cut unchanged, then select catch-up.
         finally:
+            if getattr(self,'handover_pair',None) is not None:
+                self.handover_pair.close(); self.handover_pair = None
             self.capture.deadline_ns = controller_parent
 
     def dispatch_window(self,states):
@@ -984,9 +1107,34 @@ class Journey(base.Journey):
         heights = [self.api(self.nodes.index(node),'get_health')['height'] for node,_ in states]
         need(heights and all(type(h) is int and 0 < h <= 4096 for h in heights),
              'S06_DISPATCH_NATIVE_HEIGHT')
-        # Financial authority is selected for the next native height. Enter
-        # near E-1/E, using the actual signers rather than a lagging observer.
-        return max(heights) <= effective
+        # Financial authority is selected for the next native height. With the
+        # preloaded helper, observe a fresh E-1 transition rather than entering
+        # near that block's end. These local samples schedule work only; they
+        # never certify readiness or replace any live authorization check.
+        height = max(heights)
+        if getattr(self,'handover_assembler_path',None) is None:return height <= effective
+        now = time.monotonic_ns()
+        previous = getattr(self,'dispatch_height_observation',None)
+        self.dispatch_height_observation = (height,now)
+        if previous is not None and previous[0]+1 == height and 0 <= now-previous[1] <= 10**9:
+            self.dispatch_window_observation = (height,now+10**9)
+        opened = getattr(self,'dispatch_window_observation',None)
+        return height == effective-1 and opened is not None and opened[0] == height and now <= opened[1]
+
+    def fee_assemble(self,request):
+        pair = getattr(self,'handover_pair',None)
+        if pair is None:return super().fee_assemble(request)
+        serial = 0
+        while (base.ROOT/f'fee-assemble-{serial}-input.json').exists():serial += 1
+        source = base.ROOT/f'fee-assemble-{serial}-input.json'
+        target = base.ROOT/f'fee-assemble-{serial}-output.json'
+        save(source,request)
+        began = time.monotonic()
+        result = pair.assemble(request)
+        save(target,result)
+        save(pair.folder/f"{request['operation']}-timing.json",dict(seconds=time.monotonic()-began,
+            input=source.name,output=target.name))
+        return result
 
     def complete_handover(self,pin,old,target):
         exercise_subset = len(old) == 4 and len(target) == 3
@@ -1002,6 +1150,10 @@ class Journey(base.Journey):
         # Keep canonical capture in normal owner/snapshot steps and final audit.
         manifest_path = stage.with_name(stage.name+'-manifest.json')
         if manifest_path.exists():
+            # Reconcile a retained partial cut through its original one-shot
+            # path. Never replace its already signed manifest to fill a pair.
+            if getattr(self,'handover_pair',None) is not None:
+                self.handover_pair.close(); self.handover_pair = None
             saved = read(manifest_path); manifest,before = saved['manifest'],saved['before']
         else:
             reports = [self.fee_control(node,'seal_transition',transition_b64=pin['transition_b64'])['report_b64'] for node in old[:-1]]
@@ -1105,6 +1257,26 @@ class Journey(base.Journey):
     def transfer_gate(self,label):
         root = base.ROOT
         original = 'transfer-'+label
+        if label == 'exact-redeemed-note-onward' and getattr(self,'completion_stage',None) == 'tail-continuation':
+            value = self.completion_component_budget
+            selection = root/'results/completion-tail-continuation.json'
+            need(value == read(selection)
+                 and all(sha(root/name) == digest for name,digest in value['bindings'].items()),
+                 'S06_PAYOUT_ORIGINAL_BINDINGS')
+            # The consumed original two-cut gate remains immutable. This is one
+            # explicitly selected continuation of that approval and outbox;
+            # the owner must query it before scheduling ContinueOriginal.
+            gate = original+'-tail-continuation'
+            deadline = min(self.capture.deadline_ns,value['issued_ns']+1200*10**9)
+            need(time.monotonic_ns() < deadline,'S06_PAYOUT_CONTINUATION_EXPIRED')
+            marker = root/'results/payout-tail-continuation-started.json'
+            need(not os.path.lexists(marker),'S06_PAYOUT_CONTINUATION_ALREADY_USED')
+            exact(root/'results'/f'readiness-gate-{gate}.json',base.encoded(dict(
+                schema='cec-dpos-s06-readiness-gate-v1',label=gate,deadline_ns=deadline)))
+            save(marker,dict(schema='cec-dpos-s06-payout-continuation-started-v1',
+                selection_sha256=sha(selection),gate_label=gate,deadline_ns=deadline,
+                original_gate_sha256=sha(root/'results'/f'readiness-gate-{original}.json')))
+            return gate
         if label == 'retain-exact-redemption-fee' and getattr(self,'fee_continuation',False):
             # A separately approved prospective window never edits the expired
             # original gate or the retained approval. It covers startup as well
@@ -1716,7 +1888,7 @@ def main():
     parser.add_argument('--controller-build')
     parser.add_argument('--provider-daemon-build',help='explicit server-only supplemental artifact; original enrolled worker pins stay unchanged')
     parser.add_argument('--fee-continuation',action='store_true',help='separately approved bounded original fee transfer and intakes only; stop before Redeem')
-    parser.add_argument('--completion-stage',choices=('fee-intakes','tail'),help='explicitly selected bounded remaining-goal component')
+    parser.add_argument('--completion-stage',choices=('fee-intakes','tail','tail-continuation'),help='explicitly selected bounded remaining-goal component')
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root

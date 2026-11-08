@@ -1574,6 +1574,7 @@ class S06FastControllerTests(unittest.TestCase):
         tree = ast.parse(source.read_text())
         journey = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name == 'Journey')
         nodes = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        nodes += [n for n in tree.body if isinstance(n,ast.ClassDef) and n.name in names]
         nodes += [n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name in names]
         def need(ok,code):
             if not ok:raise RuntimeError(code)
@@ -1585,7 +1586,8 @@ class S06FastControllerTests(unittest.TestCase):
         namespace = dict(base=types.SimpleNamespace(ROOT=root,hashlib=hashlib,
             encoded=lambda value:json.dumps(value,sort_keys=True).encode()),need=need,read=lambda p:json.loads(p.read_text()),
             save=save,exact=exact,sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest(),
-            base64=__import__('base64'),re=re,time=time,EPOCH_BLOCKS=5,Path=Path,json=json)
+            base64=__import__('base64'),re=re,time=time,EPOCH_BLOCKS=5,Path=Path,json=json,
+            socket=__import__('socket'),subprocess=subprocess,os=os)
         exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),namespace)
         return namespace
 
@@ -1917,6 +1919,14 @@ class S06FastControllerTests(unittest.TestCase):
             return dict(height=heights[index])
         runner = types.SimpleNamespace(nodes=nodes,api=api)
         self.assertTrue(ns['dispatch_window'](runner,states))
+        runner.handover_assembler_path = '/explicitly-checked-helper'
+        self.assertFalse(ns['dispatch_window'](runner,states))
+        heights[1:] = [10,10,10]
+        self.assertFalse(ns['dispatch_window'](runner,states))
+        heights[1:] = [11,11,11]
+        self.assertTrue(ns['dispatch_window'](runner,states))
+        runner.dispatch_window_observation = (11,time.monotonic_ns()-1)
+        self.assertFalse(ns['dispatch_window'](runner,states))
         heights[2] = 13
         self.assertFalse(ns['dispatch_window'](runner,states))
         heights[2] = 12
@@ -1946,6 +1956,58 @@ class S06FastControllerTests(unittest.TestCase):
             deadline=runner.readiness_gate('dispatch')['deadline_ns']/1e9
             ns['handover'](runner,'dispatch',deadline)
             self.assertEqual(events,['wait','cut']); self.assertEqual(len(runner.readiness_gate('dispatch')['completed']),1)
+
+    def test_preloaded_handover_returns_without_loading_another_genesis(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'results').mkdir()
+            ns=self.load(root,'readiness_gate','pinned_transition','handover')
+            nodes=[dict(cec_public_key_hex=f'{i+1:064x}',operator_id=str(i)) for i in range(4)]
+            pin=self.pin(nodes,1,7); state=dict(early=False,ready=False); events=[]
+            def preload(runner):
+                events.append('preload')
+                return types.SimpleNamespace(close=lambda:events.append('close'))
+            ns['HandoverAssembler']=preload
+            def sleep(unused):events.append('wait'); state['early']=True
+            ns['time']=types.SimpleNamespace(monotonic_ns=time.monotonic_ns,sleep=sleep)
+            def control(node,kind):
+                if kind=='transition':return pin
+                return dict(financial_ready=state['ready'],effective_authority_hex=pin['target_authority_hex'],
+                    financial_authority_hex=pin['target_authority_hex'] if state['ready'] else pin['old_authority_hex'])
+            def complete(selected,old,target):
+                self.assertTrue(state['early']); events.append('cut'); state['ready']=True
+                return dict(pin=selected,manifest=dict(target_members=[dict(cec_key_hex=n['cec_public_key_hex'],power=1) for n in target]))
+            runner=types.SimpleNamespace(nodes=nodes,active_indices=[0,1,2,3],
+                financial_members={n['cec_public_key_hex'] for n in nodes},fee_control=control,
+                dispatch_window=lambda rows:state['early'],complete_handover=complete,
+                handover_assembler_path='/checked-helper',handover_pair=None,
+                capture=types.SimpleNamespace(deadline_ns=time.monotonic_ns()+100*10**9))
+            for name in ['readiness_gate','pinned_transition']:setattr(runner,name,types.MethodType(ns[name],runner))
+            deadline=runner.readiness_gate('dispatch')['deadline_ns']/1e9
+            ns['handover'](runner,'dispatch',deadline)
+            self.assertEqual(events,['preload','wait','cut','close'])
+            self.assertIsNone(runner.handover_pair)
+
+    def test_payout_continuation_preserves_old_gate_and_is_one_use(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'results').mkdir(); (root/'requests').mkdir()
+            ns=self.load(root,'transfer_gate'); now=time.monotonic_ns()
+            old=root/'results/readiness-gate-transfer-exact-redeemed-note-onward.json'
+            old.write_text(json.dumps(dict(deadline_ns=now-1)))
+            approval=root/'requests/exact-redeemed-note-onward-approval.json'; approval.write_text('{"original":true}')
+            value=dict(issued_ns=now,bindings={str(p.relative_to(root)):ns['sha'](p) for p in (old,approval)})
+            selection=root/'results/completion-tail-continuation.json'; selection.write_text(json.dumps(value))
+            original=old.read_bytes()
+            runner=types.SimpleNamespace(completion_stage='tail-continuation',completion_component_budget=value,
+                capture=types.SimpleNamespace(deadline_ns=now+10000*10**9))
+            gate=ns['transfer_gate'](runner,'exact-redeemed-note-onward')
+            self.assertEqual(gate,'transfer-exact-redeemed-note-onward-tail-continuation')
+            self.assertEqual(json.loads((root/'results'/f'readiness-gate-{gate}.json').read_text())['deadline_ns'],now+1200*10**9)
+            self.assertEqual(old.read_bytes(),original)
+            with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_CONTINUATION_ALREADY_USED$'):
+                ns['transfer_gate'](runner,'exact-redeemed-note-onward')
+            approval.write_text('{"changed":true}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_PAYOUT_ORIGINAL_BINDINGS$'):
+                ns['transfer_gate'](runner,'exact-redeemed-note-onward')
 
     def test_completed_subset_witness_is_historical_and_refuses_changed_original(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2267,6 +2329,56 @@ class S06FastControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_RETAINED_BINDINGS$'):validate()
             kept.write_bytes(original)
             (root/'results/completion-fee-intakes-started.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_BOUNDED_UNUSED_WINDOW$'):validate()
+
+    def test_tail_continuation_requires_redeem_original_attempt_and_consumed_cuts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); ns,runner,prior,_,_,_=self.fee_component_fixture(root)
+            scope=self.load(root,'completion_component_budget'); now=prior['deadline_ns']+10**9
+            scope.update(ROOTS=(Path('/unused'),root),os=os,__file__=str(DRIVER.with_name('dpos-s06.py')),
+                time=types.SimpleNamespace(monotonic_ns=lambda:now))
+            names=['results/fee-transfer-batch-controller-started.json','results/fee-transfer-batch-continuation-started.json',
+                'results/retain-exact-redemption-fee.json','results/fee-transfer-continuation-complete.json',
+                'results/retain-exact-redemption-fee-inputs.json','results/snapshot-retain-exact-redemption-fee-received-1.json',
+                'results/snapshot-retain-exact-redemption-fee-received-2.json','s06-retain-exact-redemption-fee-received-owner-1-snapshot.json',
+                's06-retain-exact-redemption-fee-received-owner-2-snapshot.json','results/completion-tail-authorization.json',
+                'results/restored-redeem-prepare.json','results/restored-redeem-prove.json','results/restored-redeem-prove-candidate.json',
+                'results/restored-redeem-submit.json','results/restored-redeem-confirmed.json','results/restored-redeem-session.json',
+                'results/restored-redeem-session-finished.json','requests/exact-redeemed-note-onward.json',
+                'requests/exact-redeemed-note-onward-approval.json','results/readiness-gate-transfer-exact-redeemed-note-onward.json',
+                's06-exact-redeemed-note-onward-actor.json']
+            for name in names:(root/name).write_text('{}')
+            tail=root/'results/completion-tail.json'
+            tail.write_text(json.dumps(dict(original_global_deadline_ns=runner.original_global_deadline_ns,bindings=prior['bindings'])))
+            (root/'results/completion-tail-started.json').write_text(json.dumps(dict(selection_sha256=ns['sha'](tail))))
+            for epoch in (620,621):
+                (root/'results'/f'handover-{epoch}.json').write_text(json.dumps(dict(
+                    gate_label='transfer-exact-redeemed-note-onward',pin=dict(transition_id_hex=str(epoch)))))
+            names += ['results/fee-transfer-batch-continuation.json','results/fee-transfer-batch-authorization.json',
+                'results/completion-tail.json','results/completion-tail-started.json','results/handover-620.json','results/handover-621.json']
+            bindings=dict(prior['bindings'],**prior['previous_records'],**prior['completed'])
+            bindings.update({name:ns['sha'](root/name) for name in names})
+            authorization=root/'results/completion-tail-continuation-authorization.json'
+            approval=dict(schema='cec-dpos-s06-completion-authorization-v1',root=str(root),stage='tail-continuation',
+                owner_authorization='I approve for you to continue until this goal is complete.',
+                controller_sha256=ns['sha'](Path(scope['__file__'])),owner_build_id=runner.owner_build,
+                provider_daemon_build_id=runner.controller_correction['provider_daemon_build_id'],
+                handover_assembler_build_id='ab'*32,payout_continuation_seconds=1200,maximum_new_payout_cuts=2,
+                work_seconds=10000,cleanup_seconds=60)
+            authorization.write_text(json.dumps(approval))
+            value=dict(schema='cec-dpos-s06-completion-component-v1',root=str(root),stage='tail-continuation',bindings=bindings,
+                owner_build_id=approval['owner_build_id'],provider_daemon_build_id=approval['provider_daemon_build_id'],
+                handover_assembler_build_id='ab'*32,issued_ns=now,deadline_ns=now+10000*10**9,
+                original_global_deadline_ns=runner.original_global_deadline_ns,authorization_sha256=ns['sha'](authorization))
+            selection=root/'results/completion-tail-continuation.json'; selection.write_text(json.dumps(value))
+            def validate():return scope['completion_component_budget'](root,ns['sha'](selection),runner.original_global_deadline_ns,
+                runner.owner_build,approval['provider_daemon_build_id'],'tail-continuation')
+            self.assertEqual(validate(),value)
+            for name in ('requests/exact-redeemed-note-onward-approval.json','results/restored-redeem-confirmed.json','results/handover-621.json'):
+                path=root/name; kept=path.read_bytes(); path.write_text('{"changed":true}')
+                with self.assertRaises(RuntimeError):validate()
+                path.write_bytes(kept)
+            (root/'results/completion-tail-continuation-started.json').write_text('{}')
             with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_BOUNDED_UNUSED_WINDOW$'):validate()
 
     def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
@@ -2777,7 +2889,8 @@ class S06SnapshotProducerLineageTests(unittest.TestCase):
 class S06RetainedControllerDeadlineTests(unittest.TestCase):
     def test_supplement_preserves_birth_bound_and_refuses_duplicate_or_renewed_controller(self):
         source=DRIVER.with_name('dpos-s06.py');tree=ast.parse(source.read_text())
-        ctor=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='__init__')
+        journey=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='Journey')
+        ctor=next(n for n in journey.body if isinstance(n,ast.FunctionDef) and n.name=='__init__')
         block=None
         for node in ast.walk(ctor):
             for _,items in ast.iter_fields(node):

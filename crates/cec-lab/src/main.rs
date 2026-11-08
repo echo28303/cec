@@ -22,6 +22,12 @@ fn internal(args: &[String]) -> Result<serde_json::Value> {
             Path::new(&args[4]),
             Path::new(&args[5]),
         ),
+        #[cfg(feature = "pndr-local-network-candidate")]
+        Some("__s06_handover_assemble") if args.len() == 4 => cec_lab::dpos_p5::assemble_s06_pair(
+            Path::new(&args[1]),
+            args[2].parse()?,
+            args[3].parse()?,
+        ),
         Some("__generate") if args.len() == 2 => {
             cec_lab::generate(cec_lab::read_json(Path::new(&args[1]))?)
         }
