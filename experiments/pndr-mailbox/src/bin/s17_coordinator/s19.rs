@@ -469,7 +469,7 @@ impl StartupPendingNative {
     }
     fn is_i5_sealed_private(&self, work: &Path, capacity: w::Capacity) -> bool {
         capacity == w::Capacity::DposI5LocalV1
-            && work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+            && sealed_private_restart_work(work)
             && self.serial > 1
             && self.serial <= w::S28Local::MAX_PUBLICATIONS as u64
             && !self.unsealed
@@ -829,6 +829,17 @@ fn pending_parent_matches(
     statement.capacity == w::Capacity::S28LocalV1
         && private_pending_parent_matches(statement, binding, parent, pair)
 }
+fn sealed_private_restart_work(work: &Path) -> bool {
+    // Scope DATA only. The signed parent/FENCE, original successor writers and
+    // exact retained publication material still authenticate every restart.
+    [
+        Path::new(l::PRIVATE_DPOS_I5).join("r/send"),
+        Path::new(l::PRIVATE_DPOS_S06_PREFLIGHT).join("q/send"),
+        Path::new(l::PRIVATE_DPOS_S06).join("q/send"),
+    ]
+    .iter()
+    .any(|selected| work.as_os_str() == selected.as_os_str())
+}
 fn i5_sealed_pending_parent_matches(
     work: &Path,
     statement: &w::Statement,
@@ -837,7 +848,7 @@ fn i5_sealed_pending_parent_matches(
     pair: p::Id,
 ) -> bool {
     statement.capacity == w::Capacity::DposI5LocalV1
-        && work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+        && sealed_private_restart_work(work)
         && private_pending_parent_matches(statement, binding, parent, pair)
 }
 fn private_pending_parent_matches(
@@ -3694,6 +3705,22 @@ mod startup_pending_tests {
 
     #[test]
     fn i5_signed_inventory_keeps_bare_and_sealed_pending_fence_successor() -> Result<()> {
+        check_signed_inventory_with_sealed_pending_successor(
+            &Path::new(l::PRIVATE_DPOS_I5).join("r/send"),
+        )
+    }
+
+    #[test]
+    fn s06_sealed_private_pending_reuses_signed_inventory_and_original_successor() -> Result<()> {
+        // These paths are scope DATA only. The shared fixture uses in-memory
+        // signed records and objects; it never opens retained run directories.
+        for root in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
+            check_signed_inventory_with_sealed_pending_successor(&Path::new(root).join("q/send"))?;
+        }
+        Ok(())
+    }
+
+    fn check_signed_inventory_with_sealed_pending_successor(sealed_work: &Path) -> Result<()> {
         let (pair, template) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, false)?;
         let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
         let mut maps: [std::collections::BTreeMap<[u8; 140], Vec<u8>>; 2] = Default::default();
@@ -3833,6 +3860,7 @@ mod startup_pending_tests {
         // Reuse the signed complete history above. A later sealed kind1
         // candidate must restore this same FENCE successor before its retained
         // writer/material can be checked; it supplies no completed inventory.
+        let work = sealed_work.to_path_buf();
         transactions.push(current);
         let mut published = fence.clone();
         published.kind = w::PUBLISH;
@@ -3897,6 +3925,8 @@ mod startup_pending_tests {
                       history: &[v::Transaction]| {
             i5_sealed_pending_prefix(work, &pair, pending, &parent, selected, history, &maps)
         };
+        assert!(pending.is_i5_sealed_private(&work, pair.capacity));
+        pending.check_uncommitted_parent(&work, &pair, &parent)?;
         let response = prefix(&work, &pending, &parent, &transactions)?;
         let saved_fence = &transactions[14];
         let proof = check_i5_published_writer_context(
@@ -3916,16 +3946,26 @@ mod startup_pending_tests {
         let foreign_selected = signed_statement(&pair, sealed, 100, false)?;
         assert!(prefix(&work, &pending, &foreign_selected, &transactions).is_err());
         assert!(prefix(&work, &pending, &parent, &transactions[1..]).is_err());
-        assert!(
-            prefix(
-                &Path::new(l::PRIVATE_DPOS_I5).join("q/send"),
-                &pending,
-                &parent,
-                &transactions
-            )
-            .is_err()
-        );
-        for change in 0..3 {
+        let mut foreign_work = vec![Path::new(l::PRIVATE_DPOS_I5).join("q/send")];
+        for root in [l::PRIVATE_DPOS_S06_PREFLIGHT, l::PRIVATE_DPOS_S06] {
+            foreign_work.extend([
+                Path::new(root).join("p/send"),
+                Path::new(root).join("r/send"),
+                Path::new(root).join("q/recv"),
+                Path::new(root).join("q/routes/foreign/send"),
+                PathBuf::from(format!("{root}/q/./send")),
+                Path::new(root)
+                    .parent()
+                    .unwrap()
+                    .join("run-unadmitted/q/send"),
+            ]);
+        }
+        for foreign in foreign_work {
+            assert!(!sealed_private_restart_work(&foreign));
+            assert!(!pending.is_i5_sealed_private(&foreign, pair.capacity));
+            assert!(prefix(&foreign, &pending, &parent, &transactions).is_err());
+        }
+        for change in 0..9 {
             let mut wrong = pending.clone();
             match change {
                 0 => {
@@ -3933,7 +3973,19 @@ mod startup_pending_tests {
                         w::Capacity::S28LocalV1
                 }
                 1 => wrong.binding.parent[0] ^= 1,
-                _ => wrong.binding.archive_digest[0] ^= 1,
+                2 => wrong.binding.archive_digest[0] ^= 1,
+                3 => wrong.statement.as_mut().ok_or(Error::Invalid)?.session[0] ^= 1,
+                4 => wrong.statement.as_mut().ok_or(Error::Invalid)?.generation += 1,
+                _ => {
+                    let statement = wrong.statement.as_mut().ok_or(Error::Invalid)?;
+                    match change {
+                        5 => statement.native.public_record[0] ^= 1,
+                        6 => statement.native.head = statement.native.parent,
+                        7 => statement.native.command_kind = 2,
+                        _ => statement.native.parent[0] ^= 1,
+                    }
+                    wrong.binding = statement.native.clone();
+                }
             }
             assert!(prefix(&work, &wrong, &parent, &transactions).is_err());
         }
@@ -7422,8 +7474,7 @@ fn discover_at(
             pending.statement.as_ref().is_some_and(|statement| {
                 statement.capacity == w::Capacity::DposI5LocalV1
                     && statement.native.command_kind == 1
-                    && d.sender.work.as_os_str()
-                        == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+                    && sealed_private_restart_work(&d.sender.work)
             })
         })
         .map(|pending| pending.control);
