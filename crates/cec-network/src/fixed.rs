@@ -1010,7 +1010,10 @@ mod tests {
         }
         assert!(encode(&context, 13, [4; 16], &[], 100).is_ok());
         assert!(encode(&context, 14, [4; 16], &[], 100).is_ok());
-        assert!(encode(&context, 15, [4; 16], &[], 100).is_err());
+        assert!(encode(&context, 15, [4; 16], &[], 100).is_ok());
+        assert!(encode(&context, 16, [4; 16], &[], 100).is_ok());
+        assert!(encode(&context, 17, [4; 16], &[], 100).is_err());
+        assert!(encode(&context, 0, [4; 16], &[], 100).is_err());
     }
     #[test]
     fn admission_budget_high_water_survives_release_and_refusal() {
