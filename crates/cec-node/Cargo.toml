@@ -15,7 +15,7 @@ cec-network = { path = "../cec-network", version = "=0.1.0" }
 cec-abci = { path = "../cec-abci", version = "=0.1.0" }
 libp2p = { version = "=0.57.0", default-features = false, features = ["ed25519"] }
 tokio = { version = "=1.53.1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
-futures = "=0.3.32"
+futures = "=0.3.34"
 getrandom = "=0.4.3"
 rayon = "=1.12.0"
 rustix = { version = "=1.1.4", features = ["fs", "time", "process"] }
