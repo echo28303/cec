@@ -38,10 +38,11 @@ const DPOS_P11_ROOT: &str =
 // Offline original-factor checking only; no enrollment, sealing or archives.
 const WALLET_W03_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
-const ROOTS: [&str; 27] = [
+const ROOTS: [&str; 28] = [
     WALLET_W03_S06_ROOT,
     pndr_private::s28_grant::WALLET_W03_S07_ROOTS[0],
     pndr_private::s28_grant::WALLET_W03_S07_ROOTS[1],
+    pndr_private::s28_grant::WALLET_W03_S08_ROOTS[0],
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -344,6 +345,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                     .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::WALLET_W03_S08_ROOTS.iter())
                     .any(|root| original_path.starts_with(root))
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
@@ -703,6 +705,7 @@ mod tests {
             .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS)
             .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS)
             .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S08_ROOTS)
         {
             let root = Path::new(selected);
             let third = root.parent().unwrap().join("r3/q/enrollment");
@@ -961,6 +964,7 @@ mod tests {
             .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS)
             .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS)
             .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S08_ROOTS)
         {
             frozen_archive_namespaces(Path::new(root), &worker, &expected);
         }

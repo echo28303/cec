@@ -12,6 +12,7 @@ pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin
 pub const WALLET_W03_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S03_ROOTS;
 pub const WALLET_W03_S05_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S05_ROOTS;
 pub const WALLET_W03_S07_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S07_ROOTS;
+pub const WALLET_W03_S08_ROOTS: [&str; 1] = crate::pndr_s28_grant::WALLET_W03_S08_ROOTS;
 pub const VIEW_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S03_ROOTS;
 pub const VIEW_CONTROL_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S04_ROOTS;
 pub const VIEW_SNAPSHOT_ROOTS: [&str; 2] = [
@@ -33,6 +34,7 @@ pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
         .chain(VIEW_INTEGRATED_ROOTS)
         .chain(WALLET_W03_ROOTS)
         .chain(WALLET_W03_S05_ROOTS)
+        .chain(WALLET_W03_S08_ROOTS)
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     fixture_roots()
@@ -125,6 +127,27 @@ mod tests {
             "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()})
     }
     #[test]
+    fn wallet_w03_s08_binds_only_authorized_independent_case() {
+        let root = WALLET_W03_S08_ROOTS[0];
+        assert!(is_fixture_root(std::path::Path::new(root)));
+        assert!(verify(&binding(root)).is_ok());
+        let other = std::path::Path::new(root).parent().unwrap().join("r2");
+        assert!(!is_fixture_root(&other));
+        assert!(verify(&binding(other.to_str().unwrap())).is_err());
+        let mut wrong = binding(root);
+        wrong["capacity_id_hex"] = json!(hex::encode(
+            crate::pndr_publication::Capacity::S28LocalV1.identity()
+        ));
+        assert!(verify(&wrong).is_err());
+        wrong = binding(root);
+        wrong["owners"][1]["owner_root"] = json!(format!("{root}/w/p"));
+        assert!(verify(&wrong).is_err());
+        wrong = binding(root);
+        wrong["restored_owner_root"] = json!(format!("{}/restored/bob", WALLET_W03_S07_ROOTS[0]));
+        assert!(verify(&wrong).is_err());
+        assert!(wallet_w03_s07_restored_root(std::path::Path::new(root), "q").is_none());
+    }
+    #[test]
     fn wallet_w03_s07_binds_both_selected_owners_without_crossing_attempts() {
         for root in WALLET_W03_S07_ROOTS {
             let mut value = binding(root);
@@ -190,7 +213,11 @@ mod tests {
     }
     #[test]
     fn wallet_w03_scope_is_exact_and_cannot_cross_attempts() {
-        for root in WALLET_W03_ROOTS.into_iter().chain(WALLET_W03_S05_ROOTS) {
+        for root in WALLET_W03_ROOTS
+            .into_iter()
+            .chain(WALLET_W03_S05_ROOTS)
+            .chain(WALLET_W03_S08_ROOTS)
+        {
             assert!(is_fixture_root(std::path::Path::new(root)));
             assert!(verify(&binding(root)).is_ok());
             for other in fixture_roots().filter(|other| *other != root) {

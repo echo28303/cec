@@ -48,6 +48,12 @@ protected-package selection into the original guarded engine, account-bound
 restored startup and explicit per-account reuse across old/latest captures.
 Execution evidence and limits are recorded separately in the S07 support report.
 
+S08 adds [scoped exposure response](REPLACEMENT.md): declared scope, independent
+or protected-parent account preparation, checked saved recovery factors and
+separately approved exact ordinary payments. Old authority, remaining assets and
+unassessed responsibilities remain visible; selected receipt verification never
+claims whole-wallet or root completion.
+
 ## Current authority inventory
 
 “Independent” means independent of the financial seed, not a second factor.
@@ -55,6 +61,7 @@ Private filenames below describe source contracts; S00 did not read their conten
 
 | Material | Origin and concrete holder/caller | Authority | Export/recovery dependency and replacement limit |
 | --- | --- | --- | --- |
+| Scoped replacement preparation (S08) | [`wallet_replacement`](../../crates/cec-wallet/src/wallet_replacement.rs) authenticates source scope, generates independent development root/Catalog custody where required, and joins setup plus checked saved recovery factors to the replacement. | Preparation can allocate and prepare receiving authority. Only separate exact ordinary approval enters the existing account actor. Retained preparation and command associations do not become monetary journals. | Old keys/destinations, copied viewing material, remaining funds and unassessed obligations persist. No imported allocator, automatic sweep/archive, universal revocation or whole-root completion claim. See [replacement contract](REPLACEMENT.md). |
 | S06 protected recovery package and independent opening identity | Trusted root/catalog custody and original selected kit/card files enter [`wallet_recovery_package`](../../crates/cec-wallet/src/wallet_recovery_package.rs); a separately retained caller-controlled age X25519 identity opens the entire encrypted aggregate. | Spending-equivalent root and original owner recovery factors. Selected manifest rows limit factor coverage, never root authority. Import is immutable and inactive, with no financial writer, restore or FENCE. | Independent intended Scope/allocation/owner/native/card trust plus approved content/recipient are required. Actual saved-file authentication and current source recheck precede checked factor coverage. Remote archive/providers/history/software remain external; audit/viewer factors are explicitly omitted. W04/W05 consumer protection remains open. |
 | W03 development root and financial leaf (S01/S03) | Trusted in-process 32-byte root input to [`RootSecret`](../../crates/cec-wallet-keys/src/lib.rs); secret-only HKDF-SHA-256 network/account/purpose stages return `NamAccountSeed`. The S03 `AllocatedAccount` authenticates a live catalog allocation and transiently borrows the root to derive only that leaf; it retains no common root. | Root reaches every descendant; private ephemeral network/account branches never become public handles. Only the financial leaf exposes an explicit `borrow_for_nam` borrow. Nonsecret `DerivationPath` binds version, stable namespace, account index and financial purpose. | Trusted creation/recovery retains root custody; S03 setup and the ordinary actor receive only the selected leaf, with exact setup/native seed checks. First-use RootRef is a trusted caller association, not a root fingerprint. Root loss/compromise and later account coverage require separate handling. No existing operational credential becomes derivable and no seed-only recovery claim follows. |
 | W03 catalog metadata and developer storage key (S02) | Trusted caller supplies independent `StorageKey` and opaque wallet/root `Scope` to [`Catalog`](../../crates/cec-wallet-catalog/src/store.rs); the separate crate retains encrypted metadata under a stable local lease. No financial root/leaf or actual credential is accepted. | Metadata mutation and checked allocation receipts only. All rows remain Unenrolled with Pending material and Unknown custody. Declared references/backend bindings grant no authority to fetch material, enroll an owner or spend. | Caller retains the independent key separately; it is not generated or saved beside ciphertext. Checked metadata covers known paths/declarations, not independent secrets/history or complete recovery. Old imports are read-only with UNKNOWN later accounts/count; no writable promotion. W04 consumer protection remains open. |
@@ -259,10 +266,11 @@ current authority and S07 restore. Later accounts are unknown to an old-only imp
 
 `cec-wallet-keys` is implemented in S01 and `cec-wallet-catalog` in S02.
 The S03 setup/runtime adapter, S04 portable package, S05 observer and S06 protected
-recovery composition are implemented. S07 adds the selected-account restoration
-and ordinary startup adapters. Its bounded native acceptance remains incomplete:
-P is retained under its original restore guard; Q recovery and onward spending
-were not reached. The S07 support report records the exact endpoint and limits.
+recovery composition are implemented. S07's owner-authorized retained continuation
+completed both restores, ordinary reopens, onward lost-reply reconciliation and
+authenticated accounting. Its original incomplete run remains preserved in the
+S07 support report. S08 adds the scoped replacement composition and exact-payment
+boundary; its separate report records actual native evidence and limits.
 Current paths are inspection references, not blanket edit permission.
 
 | Boundary | New location / merge-sensitive adapters | Actual consumers and invariant | Coordinate when |
@@ -308,11 +316,12 @@ all-origin completeness, privacy-service defaults, genesis distribution/enrollme
 and GUI design. S00/S01/S02 choose none of these through hidden defaults;
 the S02 supplied-key adapter is a development boundary only.
 
-**Successor boundary: S08 — Scoped exposure response and ordinary-account replacement.**
-The [S07 restore contract](RESTORE.md) exposes captured selection, guarded
-per-account readiness and exact original-operation handling. No S08 action or
-writable Catalog recovery is authorized by S07. S03-S06 retained contexts,
-deadlines and uncertain operations remain separate historical evidence.
+**Successor boundary: S09 — Selected integration and GUI backend handoff.**
+The [S08 replacement contract](REPLACEMENT.md) preserves scoped preparation,
+exact financial approval, original-operation handling and partial progress.
+It grants no S09/GUI, writable Catalog recovery or consumer custody authority.
+S03–S07 retained contexts, deadlines and uncertain operations remain separate
+historical evidence.
 
 Simplification: reuse the existing terminal NAM relation, actor, catalog/receipt
 verifiers and restore engine. Add only missing derivation, reader and package

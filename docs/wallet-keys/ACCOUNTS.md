@@ -6,6 +6,12 @@ to the existing [owner setup](../../crates/cec-wallet/PNDR-OWNER-SETUP.md) and
 [sole financial actor](../../crates/cec-wallet/PNDR-OWNER-API.md).
 It supplies no root vault, consumer unlock policy, second ledger or actor.
 
+[S08 scoped replacement](REPLACEMENT.md) reuses this authenticated allocation,
+setup and runtime boundary. Physical fixture roles and derivation account indices
+are distinct: independent P/Q Catalogs can each allocate account zero. Preparing
+the destination creates no financial approval; movement requires a separately
+approved exact ordinary quote. Imported recovery snapshots remain read-only.
+
 ## Trusted selection
 
 [`AllocatedAccount::authenticate`](../../crates/cec-wallet/src/wallet_accounts.rs)

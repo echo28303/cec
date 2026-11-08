@@ -94,6 +94,8 @@ pub use current_wallet::CurrentWallet;
 pub mod wallet_accounts;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod wallet_recovery_package;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod wallet_replacement;
 
 /// Distinct private signing purposes; neither grants note spending authority.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

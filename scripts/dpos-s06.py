@@ -164,7 +164,7 @@ def prepare(args):
     root = args.root
     plan = policy(args.plan)
     wallet_w03 = bool(getattr(args, 'wallet_w03', False))
-    w03_slice = 's07' if getattr(args, 'wallet_w03_s07', False) else 's05' if getattr(args, 'wallet_w03_s05', False) else 's03'
+    w03_slice = 's08' if getattr(args, 'wallet_w03_s08', False) else 's07' if getattr(args, 'wallet_w03_s07', False) else 's05' if getattr(args, 'wallet_w03_s05', False) else 's03'
     if wallet_w03:
         need(plan['controller_seconds'] == (10800 if w03_slice == 's07' else 7200), 'W03_ORIGINAL_CONTROLLER_PLAN')
         plan = {**plan, 'history_address': args.w03_endpoints[-1]}
@@ -201,7 +201,7 @@ def prepare(args):
             names += ('crates/cec-wallet/src/wallet_w03_s05_native.rs', 'scripts/wallet-w03-s03.py',
                       'scripts/wallet-w03-s05-observer.py', 'scripts/wallet-w03-observer-sandbox.py')
             provenance['observer_boundary'] = args.w03_observer_boundary
-        if w03_slice == 's07':
+        if w03_slice in ('s07', 's08'):
             names += ('crates/cec-wallet/src/wallet_w03_s07_native.rs',
                       'crates/cec-wallet/src/wallet_w03_s07_adapter.rs',
                       'crates/cec-wallet/src/wallet_w03_staged.rs',
@@ -223,6 +223,11 @@ def prepare(args):
                       'experiments/pndr-mailbox/src/protocol.rs',
                       'experiments/pndr-mailbox/src/publication.rs',
                       'experiments/pndr-mailbox/src/store.rs')
+        if w03_slice == 's08':
+            names += ('crates/cec-wallet/src/wallet_replacement.rs',
+                      'crates/cec-wallet/src/wallet_w03_s08_native.rs',
+                      'crates/cec-wallet/src/runtime_client.rs',
+                      'scripts/wallet-w03-s03.py')
         provenance['current_source_files'].update({name: dict(sha256=sha(C/name), bytes=(C/name).stat().st_size) for name in names})
         need(metadata[f'wallet_w03_{w03_slice}_driver_sha256'] == sha(C/f'scripts/wallet-w03-{w03_slice}.py'), 'W03_SOURCE_BOUND_DRIVER')
     runtime_id = store.publish_build({name:paths[name] for name in RUNTIME},provenance)
@@ -242,7 +247,7 @@ def prepare(args):
     if wallet_w03:
         raw = args.fixture_input.read_bytes()
         need(len(raw) == 160, 'W03_PRIVATE_FIXTURE_INPUT_LENGTH')
-        exact(root/'fixture-input',raw)
+        exact(root/('fixture-input-p' if w03_slice == 's08' else 'fixture-input'),raw)
         del raw
         save(root/'endpoint-selection.json',dict(schema=f'cec-wallet-w03-{w03_slice}-endpoints-v1',native=args.w03_endpoints[:20],history=args.w03_endpoints[-1]))
     bindings = dict(runtime=runtime,workers=workers,provenance=provenance)

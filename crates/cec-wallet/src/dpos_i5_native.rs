@@ -53,6 +53,7 @@ fn open_with_services_selected(
     ]
     .into_iter()
     .chain(cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS)
+    .chain(cec_core::pndr_s28_grant::WALLET_W03_S08_ROOTS)
     .find(|root| {
         config.owner_root == Path::new(root)
             || cec_core::pndr_dpos_s06_binding::restored_owner_root(Path::new(root)).as_ref()

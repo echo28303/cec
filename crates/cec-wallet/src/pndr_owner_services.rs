@@ -2154,6 +2154,7 @@ impl PndrOwnerServices {
         .concat();
         let expected_plan = if cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS
             .iter()
+            .chain(cec_core::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
             .any(|root| Path::new(run_root) == Path::new(root))
         {
             let role = selected

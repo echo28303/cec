@@ -185,6 +185,9 @@ mod wallet_w03_s07;
 #[path = "wallet_w03_s07_adapter.rs"]
 mod wallet_w03_s07_adapter;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "wallet_w03_s08_native.rs"]
+mod wallet_w03_s08;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 #[path = "wallet_w03_staged.rs"]
 mod wallet_w03_staged;
 const FEE_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
@@ -217,6 +220,7 @@ fn selected_root() -> Check<PathBuf> {
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS[0],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
@@ -627,6 +631,7 @@ impl Run {
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS.iter())
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
             .any(|selected| root == Path::new(selected))
         {
             need(
@@ -712,6 +717,7 @@ impl Run {
             .iter()
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
             .any(|root| self.root == Path::new(root))
     }
     fn create_owner(&self, n: usize) -> Check {
@@ -809,7 +815,7 @@ impl Run {
     }
     fn settings_value(&self, n: usize, change: bool, setup_mode: bool) -> Check<Value> {
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
-        if self.w03_s07_journey() {
+        if self.w03_s07_journey() || self.w03_s08_journey() {
             return self.w03_s07_settings_value(n, change, setup_mode);
         }
         let owner = self.owner(n);
@@ -858,7 +864,7 @@ impl Run {
     }
     fn recovery_kit_deferred(&self) -> bool {
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
-        if self.w03_s07_journey() {
+        if self.w03_s07_journey() || self.w03_s08_journey() {
             return false;
         }
         self.recovery_journey() && !self.root.join("recovery-save-kit-authorized.json").exists()

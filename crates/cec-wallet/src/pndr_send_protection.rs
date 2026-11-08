@@ -1315,12 +1315,14 @@ fn coordinator_s06_fence_deadline(
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS[0],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .any(|root| {
             endpoint.as_os_str() == std::path::Path::new(root).join("q/c.sock").as_os_str()
-                || cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.contains(&root)
+                || (cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.contains(&root)
+                    || cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.contains(&root))
                     && endpoint.as_os_str()
                         == std::path::Path::new(root).join("p/c.sock").as_os_str()
         })
@@ -2921,6 +2923,7 @@ mod evidence_wire_tests {
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS[0],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS);

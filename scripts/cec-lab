@@ -2852,7 +2852,9 @@ def dpos_s06_run_path(path):
     wallet_w03 = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03")
     wallet_w03_s05 = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s05")
     wallet_w03_s07 = wallet_w03.parent / "w03-s07"
-    return Path(path) in (wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
+    wallet_w03_s08 = wallet_w03.parent / "w03-s08"
+    return Path(path) in (wallet_w03_s08 / "r1/native",
+                          wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",
                           wallet_w03 / "r1/native", wallet_w03 / "r2/native",
                           base / "preflight-02/native", base / "run-02/native",
@@ -3145,10 +3147,11 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
     w03_roots = tuple(Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03") / attempt for attempt in ("r1", "r2"))
     w03_s05_roots = tuple(Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s05") / attempt for attempt in ("r1", "r2"))
     w03_s07_roots = tuple(w03_roots[0].parent.parent / "w03-s07" / attempt for attempt in ("r1", "r2"))
-    if run.parent in w03_roots + w03_s05_roots + w03_s07_roots:
+    w03_s08_roots = (w03_roots[0].parent.parent / "w03-s08/r1",)
+    if run.parent in w03_roots + w03_s05_roots + w03_s07_roots + w03_s08_roots:
         endpoints = read_json(run.parent / "endpoint-selection.json", 4096)
         require(set(endpoints) == {"schema", "native", "history"}
-                and endpoints["schema"] == ("cec-wallet-w03-s07-endpoints-v1" if run.parent in w03_s07_roots else "cec-wallet-w03-s05-endpoints-v1" if run.parent in w03_s05_roots else "cec-wallet-w03-s03-endpoints-v1")
+                and endpoints["schema"] == ("cec-wallet-w03-s08-endpoints-v1" if run.parent in w03_s08_roots else "cec-wallet-w03-s07-endpoints-v1" if run.parent in w03_s07_roots else "cec-wallet-w03-s05-endpoints-v1" if run.parent in w03_s05_roots else "cec-wallet-w03-s03-endpoints-v1")
                 and len(endpoints["native"]) == 20 and not proxy_enabled, "W03_PINNED_ENDPOINTS")
         addresses = endpoints["native"] + [endpoints["history"]]
         require(len(set(addresses)) == 21, "W03_DISTINCT_ENDPOINTS")

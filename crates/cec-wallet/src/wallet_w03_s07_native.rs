@@ -547,6 +547,13 @@ fn exact_terms(label: &str) -> Check<(usize, usize, u64)> {
         _ => Err("W03_S07_PAYMENT_SCOPE".into()),
     }
 }
+fn selected_mixed_terms(label: &str) -> Check<(usize, usize, u64)> {
+    if label == "replacement" {
+        Ok((0, 1, 37))
+    } else {
+        exact_terms(label)
+    }
+}
 impl Run {
     pub(super) fn w03_s07_journey(&self) -> bool {
         cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
@@ -590,8 +597,8 @@ impl Run {
             "capacity_profile":hex::encode(cec_core::pndr_s28_capacity::DposS06Local::identity())}),
         )
     }
-    fn w03_s07_legs(&self, label: &str) -> Check<Vec<api::PaymentLeg>> {
-        let (_, recipient, amount) = exact_terms(label)?;
+    fn selected_mixed_legs(&self, label: &str) -> Check<Vec<api::PaymentLeg>> {
+        let (_, recipient, amount) = selected_mixed_terms(label)?;
         let root = self.card(recipient, false)?.0;
         Ok([[0; 32], [1; 32]]
             .into_iter()
@@ -604,8 +611,8 @@ impl Run {
     }
     /// Keep immutable candidate/proof/input evidence separate from evolving
     /// finality and completion. A stopped actor owns no database here.
-    fn w03_s07_capture(&self, label: &str, target: u64, suffix: &str) -> Check {
-        let (sender, _, _) = exact_terms(label)?;
+    fn capture_selected_mixed(&self, label: &str, target: u64, suffix: &str) -> Check {
+        let (sender, _, _) = selected_mixed_terms(label)?;
         let approval = record(&self.root.join(format!("requests/{label}-approval.json")))?;
         let command = command_id(&approval)?;
         let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
@@ -677,7 +684,7 @@ impl Run {
         let baseline = self
             .root
             .join(format!("results/{label}-uncertain-retained.json"));
-        if suffix != "uncertain" && (label == "onward" || baseline.exists()) {
+        if suffix != "uncertain" && (label != "incoming" || baseline.exists()) {
             need(
                 data == record(&baseline)?,
                 "W03_S07_EXACT_PROOF_CANDIDATE_INPUTS_REOPEN",
@@ -692,7 +699,7 @@ impl Run {
     }
     fn w03_s07_payment(&self, label: &str, target: u64, cut: bool, query_first: bool) -> Check {
         self.w03_s07_scope()?;
-        let (sender, _, amount) = exact_terms(label)?;
+        let (sender, _, _) = exact_terms(label)?;
         need(
             (label == "incoming" && !cut && !self.w03_s07_restored_selected(sender))
                 || (label == "onward"
@@ -700,7 +707,29 @@ impl Run {
                     && (cut != query_first)),
             "W03_S07_PAYMENT_STAGE",
         )?;
-        let legs = self.w03_s07_legs(label)?;
+        self.selected_mixed_payment(label, target, cut, query_first)
+    }
+    /// Shared native mechanics. Each caller retains its closed root/terms gate;
+    /// this adapter never turns a new label into financial authority.
+    pub(super) fn selected_mixed_payment(
+        &self,
+        label: &str,
+        target: u64,
+        cut: bool,
+        query_first: bool,
+    ) -> Check {
+        if label == "replacement" {
+            self.w03_s08_scope()?;
+            need(cut != query_first, "W03_S08_ONE_CUT_THEN_QUERY")?;
+        } else {
+            self.w03_s07_scope()?;
+            need(
+                matches!(label, "incoming" | "onward"),
+                "W03_S07_PAYMENT_SCOPE",
+            )?;
+        }
+        let (sender, _, amount) = selected_mixed_terms(label)?;
+        let legs = self.selected_mixed_legs(label)?;
         let approval = self.root.join(format!("requests/{label}-approval.json"));
         need(
             approval.exists() == query_first,
@@ -726,11 +755,11 @@ impl Run {
             // Preserve the actual protected candidate before the actor can
             // query or continue it. Opening cannot create a replacement proof.
             if label == "incoming" {
-                self.w03_s07_capture(label, target, "uncertain")?;
+                self.capture_selected_mixed(label, target, "uncertain")?;
             } else {
                 need(
                     self.root
-                        .join("results/onward-uncertain-retained.json")
+                        .join(format!("results/{label}-uncertain-retained.json"))
                         .is_file(),
                     "W03_S07_ORIGINAL_CUT_BASELINE_REQUIRED",
                 )?;
@@ -738,7 +767,9 @@ impl Run {
         }
         let cut_seen = Arc::new(AtomicBool::new(false));
         let response: Option<NativeResponseHook> = if cut {
-            let marker = self.root.join("results/onward-actual-response-cut.json");
+            let marker = self
+                .root
+                .join(format!("results/{label}-actual-response-cut.json"));
             let seen = cut_seen.clone();
             Some(Arc::new(move |reply| {
                 if seen.swap(true, Ordering::SeqCst) {
@@ -753,7 +784,12 @@ impl Run {
             None
         };
         let actor_label = self.unused_label(&format!(
-            "w03-s07-{label}-{}",
+            "{}-{label}-{}",
+            if label == "replacement" {
+                "w03-s08"
+            } else {
+                "w03-s07"
+            },
             if query_first {
                 "query"
             } else if cut {
@@ -764,16 +800,22 @@ impl Run {
         ))?;
         let mut continuation = false;
         self.actor_until_with_recovery(sender,target,true,&actor_label,Some(deadline),Some(ready),None,response,|client,actor| {
+            let mut replacement = None;
             let retained=if query_first {
                 let saved=record(&approval)?;
                 let original=ck(client.load(saved["local_request_id"].as_str().ok_or("W03_S07_LOCAL_REQUEST")?),"W03_S07_LOAD_ORIGINAL")?;
                 need(original.command_id()==saved["command"].as_str() && Some(original.request_sha256_hex())==saved["request_sha256"].as_str(),"W03_S07_EXACT_RETAINED_APPROVAL")?;
+                if label == "replacement" {
+                    let selected=self.w03_s08_load(client,original.local_request_id())?;
+                    need(selected.original().request_sha256_hex()==original.request_sha256_hex(),"W03_S08_EXACT_ORIGINAL_BINDING")?;
+                    replacement=Some(selected);
+                }
                 original
             }else{
                 // Establish selected public receiving policies through ordinary
                 // contact verification. No private original-device input is
                 // needed by a restored sender.
-                let recipient=exact_terms(label)?.1;
+                let recipient=selected_mixed_terms(label)?.1;
                 for (who,change) in [(sender,false),(sender,true),(recipient,false)] {
                     let (root_hex,raw)=self.card(who,change)?;
                     let verify=Command::VerifyContact{root_hex:root_hex.clone(),label:"W03 S07 selected receiving policy".into(),history_b64:vec![cec_api::encode(&raw)]};
@@ -799,10 +841,16 @@ impl Run {
                 let Response::Quote{quote}=reply else{return Err("W03_S07_QUOTE_RESPONSE".into())};
                 need(quote.payments()==legs && quote.fee==1,"W03_S07_QUOTE_TERMS")?;
                 let command=ck(client.new_contact_command_id(),"W03_S07_COMMAND")?;
-                let original=ck(client.retain_contact_confirmation(command.clone(),quote),"W03_S07_RETAIN")?;
+                let original=if label == "replacement" {
+                    let selected=self.w03_s08_retain(client,command.clone(),quote)?;
+                    let original=ck(client.load(selected.original().local_request_id()),"W03_S08_RETAINED_APPROVAL_READBACK")?;
+                    replacement=Some(selected);
+                    original
+                } else {ck(client.retain_contact_confirmation(command.clone(),quote),"W03_S07_RETAIN")?};
                 save(&approval,&json!({"command":command,"local_request_id":original.local_request_id(),
                     "request_sha256":original.request_sha256_hex(),"legs":legs,"fee":1}))?;
-                match client.deliver_once(&original) {
+                let delivery=if let Some(selected)=replacement.as_ref() {selected.deliver_or_query(client)} else {client.deliver_once(&original)};
+                match delivery {
                     Ok(reply)=>need(matches!(reply.status,ResponseStatus::Accepted|ResponseStatus::Observed|ResponseStatus::Unknown|ResponseStatus::Deferred),"W03_S07_ADMISSION")?,
                     Err(ClientError::UnknownQueryOriginal|ClientError::Deferred)=>(),
                     Err(_)=>return Err("W03_S07_DELIVERY".into()),
@@ -812,12 +860,25 @@ impl Run {
             loop {
                 if cut_seen.load(Ordering::SeqCst) {return Ok(())}
                 need(!actor.is_finished() && Instant::now()<deadline,"W03_S07_QUERY_PARENT")?;
-                let reply=match client.query_original(&retained) {
+                let queried=if let Some(selected)=replacement.as_ref() {selected.query_original(client)} else {client.query_original(&retained)};
+                let reply=match queried {
                     Ok(reply)=>reply,
                     Err(ClientError::UnknownQueryOriginal|ClientError::Deferred)=>{std::thread::sleep(Duration::from_millis(100));continue},
                     Err(_)=>return Err("W03_S07_ORIGINAL_QUERY".into()),
                 };
-                if let Some(Response::Operation{operation})=reply.contact_payment {
+                if query_first {
+                    if let Some(selected)=replacement.as_ref() {
+                        // An unknown/refused/guarded display never identifies
+                        // an accepted replacement, even if a node hint exists.
+                        if reply.status!=ResponseStatus::Observed || reply.error_code.is_some() {
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        let original=Command::Confirm {command_id:retained.local_request_id().into(),quote:selected.approved_quote().clone()};
+                        need(reply.contact_payment.as_ref().is_some_and(|r|r.valid_for(&original)),"W03_S08_EXACT_ACCEPTED_ORIGINAL_QUERY")?;
+                    }
+                }
+                if let Some(Response::Operation{operation})=&reply.contact_payment {
                     need(operation.valid() && operation.command_id.as_deref()==retained.command_id()
                         && operation.legs==legs && operation.fee==Some(1),"W03_S07_WHOLE_ORIGINAL_OPERATION")?;
                     if query_first && !self.root.join(format!("results/{label}-first-query.json")).exists() {
@@ -843,7 +904,8 @@ impl Run {
                         && operation.initial_protection==api::InitialProtection::Established
                         && operation.financial==api::FinancialState::OutcomeUncertain {
                         continuation=true;
-                        match client.continue_original_contact_payment(&retained) {
+                        let resumed=if let Some(selected)=replacement.as_ref() {selected.continue_original_after(client,&reply)} else {client.continue_original_contact_payment(&retained)};
+                        match resumed {
                             Ok(_) | Err(ClientError::UnknownQueryOriginal|ClientError::Deferred)=>(),
                             Err(_)=>return Err("W03_S07_CONTINUE_EXACT_ORIGINAL".into()),
                         }
@@ -865,12 +927,12 @@ impl Run {
                 "W03_S07_REOPEN_NO_SECOND_PROOF",
             )?;
         }
-        self.w03_s07_capture(
+        self.capture_selected_mixed(
             label,
             target,
             if cut {
                 "uncertain"
-            } else if query_first && label == "onward" {
+            } else if query_first && label != "incoming" {
                 "reopened"
             } else {
                 "submitted"
@@ -1240,7 +1302,13 @@ fn embedded_coordinator_peer_probe() {
 fn closed_payment_terms() {
     assert_eq!(exact_terms("incoming").unwrap(), (0, 1, 37));
     assert_eq!(exact_terms("onward").unwrap(), (1, 0, 35));
-    for label in ["incoming2", "later-spend", "onward-retry", ""] {
+    for label in [
+        "incoming2",
+        "later-spend",
+        "onward-retry",
+        "replacement",
+        "",
+    ] {
         assert!(exact_terms(label).is_err());
     }
 }

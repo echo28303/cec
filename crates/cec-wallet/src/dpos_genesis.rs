@@ -532,6 +532,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             .iter()
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
             .any(|root| input.starts_with(root) || output.starts_with(root)),
         "W03_ACCOUNT_FEATURE_REQUIRED",
     )?;
@@ -572,6 +573,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS[0],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
@@ -735,6 +737,7 @@ mod p3 {
                         .iter()
                         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
                         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+                        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
                         .any(|allowed| root == Path::new(allowed))
                     {
                         "w/reserve/setup-secrets"
@@ -784,6 +787,10 @@ mod p3 {
             "DPOS_P3_IDENTITY_SCOPE",
         )?;
         directory(&root.join("w"))?;
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if super::w03_fixture::independent_root(root) {
+            super::w03_fixture::initialize_independent(root)?;
+        }
         let mut owners = BTreeMap::new();
         for (name, label) in OWNERS.into_iter().chain([("reserve", "reserve")]) {
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -807,6 +814,7 @@ mod p3 {
                 .iter()
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
                 .any(|allowed| root == Path::new(allowed))
                 && matches!(name, "p" | "q")
             {
@@ -815,7 +823,7 @@ mod p3 {
                     hex::encode(super::w03_fixture::selected_owner(
                         root,
                         usize::from(name == "q"),
-                        true,
+                        !super::w03_fixture::independent_root(root),
                     )?),
                 );
                 continue;
@@ -1667,6 +1675,7 @@ mod p3 {
                 .iter()
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
                 .any(|allowed| root == Path::new(allowed))
                 && matches!(owner, "p" | "q");
             #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
@@ -1777,6 +1786,7 @@ mod p3 {
         let root = PathBuf::from(
             if let Some(root) = cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
                 .into_iter()
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS)
                 .find(|root| input.starts_with(root) || output.starts_with(root))
             {
                 root
@@ -2027,6 +2037,7 @@ mod p3 {
                 .into_iter()
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS)
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS)
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS)
             {
                 let selected = Path::new(selected);
                 assert_eq!(

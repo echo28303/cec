@@ -9,6 +9,13 @@ financial wallet, contact providers, FENCE, determine spendability or start an
 actor. The separately invoked [S07 selected-account adapter](RESTORE.md) composes
 this inactive package with the existing guarded engine and ordinary runtime.
 
+[S08 replacement preparation](REPLACEMENT.md) captures the new destination's
+actual independent root/Catalog and selected factors, checks the saved encrypted
+export with its separately retained opening identity, then combines that factor
+coverage with normal setup/protection readiness. The physical Q role may be
+derivation account zero in its own Catalog. A saved-factor check does not run
+restoration/FENCE or promise future provider availability.
+
 The root retains authority over every supported descendant, including accounts
 absent from the selected manifest. Selecting fewer factors does not attenuate
 root authority. A package and its opening factor are spending-equivalent secrets;

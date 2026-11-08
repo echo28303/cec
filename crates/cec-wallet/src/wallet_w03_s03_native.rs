@@ -7,7 +7,7 @@ use crate::{
 use cec_wallet_catalog::{BackendReference, KnownCoverage, MetadataFreshness};
 
 impl Run {
-    fn w03_binding(&self, n: usize) -> AccountBinding {
+    pub(super) fn w03_binding(&self, n: usize) -> AccountBinding {
         let c = self.genesis.ledger().context();
         AccountBinding {
             context: AccountContext {
@@ -39,7 +39,10 @@ impl Run {
         } else {
             None
         };
-        w03_fixture::with_selected(&self.root, n, false, |catalog, account| {
+        let create = |catalog: &mut cec_wallet_catalog::Catalog,
+                      account: &crate::wallet_accounts::AllocatedAccount,
+                      prepared: Option<&crate::wallet_replacement::PreparedReplacement>|
+         -> Check<setup::SetupStatus> {
             let owners: Value = ck(
                 serde_json::from_slice(&read(&self.root.join("owners.json"), 16384)?),
                 "W03_GENESIS_OWNERS",
@@ -70,7 +73,11 @@ impl Run {
                 )?;
             }
             let result = ck(
-                account.create(catalog, &binding, request, env, settings.as_ref()),
+                if let Some(prepared) = prepared {
+                    prepared.create(catalog, &binding, request, env, settings.as_ref())
+                } else {
+                    account.create(catalog, &binding, request, env, settings.as_ref())
+                },
                 "W03_DERIVED_CREATE",
             )?;
             // Exercise the public derived identity-ready reentry boundary using
@@ -80,7 +87,7 @@ impl Run {
                 "W03_RETAINED_IDENTITY",
             )?;
             let private = ck(
-                setup::read(&self.root.join("fixture-input"), 160),
+                setup::read(&w03_fixture::input_path(&self.root, n)?, 160),
                 "W03_PRIVATE_INPUT",
             )?;
             let mut wrong_bytes = zeroize::Zeroizing::new(
@@ -89,7 +96,7 @@ impl Run {
             wrong_bytes[0] ^= 1;
             let wrong_root = cec_wallet_keys::RootSecret::from_bytes(*wrong_bytes);
             let original = ck(
-                catalog.lookup_request([0x61 + n as u8; 32]),
+                catalog.lookup_request(w03_fixture::allocation_request(&self.root, n)?),
                 "W03_RETAINED_ALLOCATION",
             )?
             .ok_or("W03_RETAINED_ALLOCATION")?
@@ -123,7 +130,18 @@ impl Run {
                 &json!({"status":"PASS","wrong_context_backend_refused_before_identity":true,"identity_ready_wrong_root_refused":true,"all_224_identity_bytes_unchanged":true}),
             )?;
             Ok(result)
-        })
+        };
+        if w03_fixture::independent_root(&self.root) && n == 1 {
+            w03_fixture::with_prepared(
+                &self.root,
+                Some(self.w03_binding(n).context),
+                |catalog, prepared, _| create(catalog, prepared.account(), Some(prepared)),
+            )
+        } else {
+            w03_fixture::with_selected(&self.root, n, false, |catalog, account| {
+                create(catalog, account, None)
+            })
+        }
     }
     pub(super) fn w03_protect(
         &self,
@@ -132,6 +150,25 @@ impl Run {
         settings: ServiceSettings,
         history: PathBuf,
     ) -> Check<setup::ProtectedEnrollment> {
+        if w03_fixture::independent_root(&self.root) && n == 1 {
+            return w03_fixture::with_prepared(
+                &self.root,
+                Some(self.w03_binding(n).context),
+                |catalog, prepared, _| {
+                    ck(
+                        prepared.protect(
+                            catalog,
+                            &self.w03_binding(n),
+                            &self.request(n),
+                            env,
+                            settings,
+                            history,
+                        ),
+                        "W03_S08_PREPARED_PROTECT",
+                    )
+                },
+            );
+        }
         w03_fixture::with_selected(&self.root, n, false, |catalog, account| {
             ck(
                 account.protect(
