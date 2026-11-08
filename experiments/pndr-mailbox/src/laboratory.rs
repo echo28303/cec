@@ -941,7 +941,7 @@ pub(crate) fn s04_publication_deadline(
             && request.len() >= 4 + v::HEADER
             && request.len() <= v::MAX_WIRE
             && request.get(4..13) == Some(b"PNDRPUBQ\x01")
-            && (v::PREPARE..=v::CURRENT_WRITER_AUTHORITY).contains(&request[13])
+            && (v::PREPARE..=v::GET_BATCH).contains(&request[13])
             && u32::from_be_bytes(request[..4].try_into().map_err(|_| Error::Invalid)?) as usize
                 == request.len() - 4
             && u32::from_be_bytes(
@@ -1253,6 +1253,75 @@ pub fn observation_exchange(
 #[cfg(test)]
 mod observation_error_tests {
     use super::*;
+    #[test]
+    fn s04_publication_batch_request_keeps_signed_framing_and_parent_deadline() -> Result<()> {
+        let metrics = Arc::new(Metrics::default());
+        let signer = p::ServiceSigner::from_seed(&[1; 32], [2; 32], metrics.clone())?;
+        let capacity = v::wire::Capacity::DposI5LocalV1;
+        let read = signer.journal_capability(j::CapabilityFields {
+            namespace: [3; 32],
+            account: [4; 32],
+            policy: [5; 32],
+            lane: [6; 32],
+            config: capacity.config_binding([3; 32], [4; 32], [5; 32], [6; 32]),
+            grant: [7; 32],
+            session: [0; 32],
+            generation: 0,
+            right: j::READ,
+        })?;
+        // Use the same body/request builders as Coordinator::get_many, then
+        // cross the S04 transport gate and the real signed provider parser.
+        let body = v::get_batch_body(&[[8; 32], [9; 32]])?;
+        let request = v::request_for_capacity(v::GET_BATCH, &read, [10; 32], &body, capacity)?;
+        let work = Path::new(PRIVATE_SWAPS_S04_ROOTS[13]).join("p/send");
+        {
+            let parent = Instant::now() + Duration::from_secs(30);
+            let _scope = s23_request_scope(parent);
+            assert_eq!(s04_publication_deadline(&work, capacity, &request)?, parent);
+            let header = v::Header::parse_for_capacity(
+                request.len() - 4,
+                &request[4..4 + v::HEADER],
+                &signer.pin,
+                &metrics,
+                capacity,
+            )?;
+            assert_eq!(header.op, v::GET_BATCH);
+            assert!(header.capability.bytes() == read.bytes());
+            assert_eq!(header.query, [10; 32]);
+            assert_eq!(header.length, body.len());
+        }
+        for (selected, selected_capacity) in [
+            (Path::new(PRIVATE_DPOS_S06).join("p/send"), capacity),
+            (work.clone(), v::wire::Capacity::S28LocalV1),
+            (
+                PathBuf::from(format!("{}-other/p/send", PRIVATE_SWAPS_S04_ROOTS[13])),
+                capacity,
+            ),
+        ] {
+            assert!(matches!(
+                s04_publication_deadline(&selected, selected_capacity, &request),
+                Err(Error::Invalid)
+            ));
+        }
+        for op in [v::GET_BATCH + 1, 255] {
+            let mut unsupported = request.to_vec();
+            unsupported[13] = op;
+            assert!(matches!(
+                s04_publication_deadline(&work, capacity, &unsupported),
+                Err(Error::Invalid)
+            ));
+        }
+        assert!(matches!(
+            s04_publication_deadline(&work, capacity, &request[..request.len() - 1]),
+            Err(Error::Invalid)
+        ));
+        let _expired = s23_request_scope(Instant::now() - Duration::from_millis(1));
+        assert!(matches!(
+            s04_publication_deadline(&work, capacity, &request),
+            Err(Error::Invalid)
+        ));
+        Ok(())
+    }
     fn prepare_transport_request() -> Vec<u8> {
         // Framing only; authentic capability/statement checks remain at the
         // provider and are covered by the genuine publication tests.

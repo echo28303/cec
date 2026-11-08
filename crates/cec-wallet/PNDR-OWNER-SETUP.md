@@ -103,7 +103,7 @@ refund payout becomes ordinary only through actual native association/import,
 then the normal owner may spend that exact original payout.
 
 These are implemented recovery contracts. S04's original-kit mature-refund and
-onward-spend acceptance journey is pending execution. Claimant device-loss,
+onward-spend acceptance journey remains incomplete. Claimant device-loss,
 provider replacement, external-chain execution and viewing-key swap disclosure
 remain outside the selected journey. See the [swap contract](../../docs/swaps/nam-swap-contract.md)
 and [owner commands](PNDR-OWNER-API.md#native-swap-owner-operations).
