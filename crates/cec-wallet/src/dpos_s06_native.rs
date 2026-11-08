@@ -21,6 +21,220 @@ struct OwnerSession {
     prepare_request_sha256: String,
 }
 
+const CONFIRMATION_LABEL: &str = "restored-realize-move";
+const CONFIRMATION_ACTOR: &str = "s06-restored-realize-move-confirmed";
+const CONFIRMATION_BINDINGS: [&str; 12] = [
+    "requests/restored-realize-move-session.json",
+    "results/restored-realize-move-session.json",
+    "s06-restored-realize-move-session-actor.json",
+    "results/restored-realize-move-session-finished.json",
+    "requests/restored-realize-move-prepare.json",
+    "results/restored-realize-move-prepare.json",
+    "requests/restored-realize-move-prove.json",
+    "results/restored-realize-move-prove.json",
+    "requests/restored-realize-move-submit.json",
+    "results/restored-realize-move-submit.json",
+    "requests/restored-realize-move-confirmed.json",
+    "requests/restored-realize-move-confirmed.retained",
+];
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmationContinuation {
+    schema: String,
+    root: String,
+    label: String,
+    owner: usize,
+    plan: String,
+    transaction: String,
+    candidate_sha256: String,
+    deadline_ns: u64,
+    original_deadline_ns: u64,
+    actor_label: String,
+    bindings: std::collections::BTreeMap<String, String>,
+}
+
+struct ConfirmationOriginal {
+    session: OwnerSession,
+    admission: Value,
+    prepared: Value,
+}
+
+fn confirmation_original(
+    permit: &ConfirmationContinuation,
+    root: &Path,
+    deadline_ns: u64,
+    records: &[Vec<u8>],
+) -> Check<ConfirmationOriginal> {
+    need(
+        permit.schema == "cec-dpos-s06-confirmation-continuation-v1"
+            && Some(permit.root.as_str()) == root.to_str()
+            && permit.label == CONFIRMATION_LABEL
+            && permit.owner == 1
+            && permit.actor_label == CONFIRMATION_ACTOR
+            && permit.deadline_ns == deadline_ns
+            && deadline_ns > 0
+            && permit.original_deadline_ns > 0
+            && permit.bindings.len() == CONFIRMATION_BINDINGS.len()
+            && records.len() == CONFIRMATION_BINDINGS.len(),
+        "S06_CONFIRMATION_CONTINUATION_SCOPE",
+    )?;
+    for value in [&permit.plan, &permit.transaction, &permit.candidate_sha256] {
+        need(hex::encode(hash(value)?) == *value, "S06_CONFIRMATION_ID")?;
+    }
+    for (name, raw) in CONFIRMATION_BINDINGS.iter().zip(records) {
+        need(
+            permit.bindings.get(*name) == Some(&hex::encode(Sha256::digest(raw))),
+            "S06_CONFIRMATION_ORIGINAL_BYTES",
+        )?;
+    }
+    let value = |index: usize| -> Check<Value> {
+        ck(
+            serde_json::from_slice(&records[index]),
+            "S06_CONFIRMATION_RECORD",
+        )
+    };
+    let session: OwnerSession = ck(serde_json::from_slice(&records[0]), "S06_SESSION_INPUT")?;
+    need(
+        session.schema == "cec-dpos-s06-owner-session-v1"
+            && session.label == permit.label
+            && session.owner == permit.owner
+            && Some(&session.prepare_request_sha256)
+                == permit.bindings.get(CONFIRMATION_BINDINGS[4]),
+        "S06_CONFIRMATION_ORIGINAL_SESSION",
+    )?;
+    let admission = value(1)?;
+    let identity = &admission["identity"];
+    let old_report = root.join(CONFIRMATION_BINDINGS[2]);
+    need(
+        identity["schema"] == "cec-dpos-s06-owner-session-admission-v1"
+            && identity["root"] == json!(root)
+            && identity["label"] == permit.label
+            && identity["owner"] == permit.owner
+            && identity["session_input_sha256"] == permit.bindings[CONFIRMATION_BINDINGS[0]]
+            && identity["original_deadline_monotonic_ns"]
+                == permit.original_deadline_ns.to_string()
+            && admission["actor_report"] == json!(old_report)
+            && admission["owner_pid"]
+                .as_u64()
+                .is_some_and(|pid| pid > 1 && u32::try_from(pid).is_ok())
+            && admission["owner_start"].as_str().is_some_and(|start| {
+                !start.is_empty() && start.bytes().all(|b| b.is_ascii_digit())
+            }),
+        "S06_CONFIRMATION_ORIGINAL_ADMISSION",
+    )?;
+    for field in [
+        "executable_sha256",
+        "runtime_sha256",
+        "native_manifest_sha256",
+        "network",
+        "config",
+        "genesis",
+    ] {
+        hash(
+            identity[field]
+                .as_str()
+                .ok_or("S06_CONFIRMATION_ORIGINAL_ADMISSION")?,
+        )?;
+    }
+    let failed = value(2)?;
+    need(
+        failed["schema"] == "cec-pndr-owner-runtime-v3"
+            && failed["outcome"] == "failed"
+            && failed["terminal_error"] == "backend"
+            && failed["terminal_stage"] == "execute_after_refresh"
+            && failed["terminal_wallet_error"] == "history"
+            && failed["worker_failures"] == 0,
+        "S06_CONFIRMATION_ORIGINAL_FAILURE",
+    )?;
+    let finished = value(3)?;
+    need(
+        finished["schema"] == "cec-dpos-s06-owner-session-finished-v1"
+            && finished["label"] == permit.label
+            && finished["owner"] == permit.owner
+            && finished["actor_report"] == json!(old_report)
+            && finished["healthy"] == false
+            && finished["candidate_exported"] == false
+            && finished["operation_complete"] == false,
+        "S06_CONFIRMATION_ORIGINAL_FAILURE",
+    )?;
+    for (index, suffix) in [
+        (4, "prepare"),
+        (6, "prove"),
+        (8, "submit"),
+        (10, "confirmed"),
+    ] {
+        let request: Request = ck(
+            serde_json::from_slice(&records[index]),
+            "S06_CONFIRMATION_REQUEST",
+        )?;
+        need(
+            request.schema == "cec-dpos-s06-command-v1"
+                && request.label == format!("{}-{suffix}", permit.label),
+            "S06_CONFIRMATION_REQUEST",
+        )?;
+        session_command_kind(&session, &request, Some(&permit.plan))?;
+        let exact = match (suffix, &request.operation) {
+            ("prepare", Staking::RealizeMove { .. }) => true,
+            ("prove", Staking::Prove { plan })
+            | ("submit", Staking::Submit { plan })
+            | ("confirmed", Staking::Confirm { plan }) => plan == &permit.plan,
+            _ => false,
+        };
+        need(exact, "S06_CONFIRMATION_ONLY_ORIGINAL_CONFIRM")?;
+    }
+    need(
+        records[11].len() == 32
+            && records[11]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)),
+        "S06_CONFIRMATION_ORIGINAL_RETAINED_ID",
+    )?;
+    let prepared = value(5)?;
+    let proved = value(7)?;
+    let submitted = value(9)?;
+    let prepare = session_staking_response(&prepared, true)?;
+    let proof = session_plan_row(&proved["status"], &permit.plan)?;
+    let submit = session_plan_row(&submitted["status"], &permit.plan)?;
+    need(
+        prepare["plan"] == permit.plan
+            && proof["tx"] == permit.transaction
+            && submit["tx"] == permit.transaction
+            && proof["proof_started"] == true
+            && submit["proof_started"] == true
+            && submission_ready(submit, &permit.plan)?
+            && submit["submission_reply"]["candidate_sha256"] == permit.candidate_sha256
+            && proof["action"] == json!(cec_nam::dpos::Action::RealizeMove as u8)
+            && submit["action"] == proof["action"]
+            && prepare["action"] == proof["action"]
+            && prepare["outputs"] == proof["outputs"]
+            && submit["outputs"] == proof["outputs"],
+        "S06_CONFIRMATION_ORIGINAL_CANDIDATE",
+    )?;
+    for record in [&proved, &submitted] {
+        session_reply_binds_plan(record, &permit.plan, &permit.transaction)?;
+    }
+    Ok(ConfirmationOriginal {
+        session,
+        admission,
+        prepared,
+    })
+}
+
+fn confirmation_healthy_report(report: &Value) -> Check {
+    need(
+        report["schema"] == "cec-pndr-owner-runtime-v3"
+            && report["outcome"] == "stopped"
+            && ["terminal_error", "terminal_stage", "terminal_wallet_error"]
+                .iter()
+                .all(|key| report.get(*key) == Some(&Value::Null))
+            && report["proof_jobs_started"] == 0
+            && report["network_jobs_started"] == 0
+            && report["worker_failures"] == 0,
+        "S06_CONFIRMATION_HEALTHY_STOP_REQUIRED",
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TransferPhase {
     Prepare,
@@ -517,6 +731,185 @@ mod confirmed_public_export_tests {
             ResponseStatus::Observed,
         );
         [prepared, proved, submitted, confirmed]
+    }
+    fn confirmation_fixture() -> (ConfirmationContinuation, PathBuf, Vec<Vec<u8>>) {
+        // Closed record/decoder DATA only; no actor, wallet or native proof.
+        let root = PathBuf::from("/disposable-s06-confirmation-data");
+        let plan = "21".repeat(32);
+        let mut stages = records(&wire());
+        stages[0]["response"]["staking"]["action"] = json!(Action::RealizeMove as u8);
+        for index in [1, 2] {
+            stages[index]["status"]["plans"][0]["action"] = json!(Action::RealizeMove as u8);
+        }
+        let transaction = stages[1]["status"]["plans"][0]["tx"].clone();
+        let candidate =
+            stages[2]["status"]["plans"][0]["submission_reply"]["candidate_sha256"].clone();
+        let mut raw = vec![Vec::new(); 12];
+        for (index, suffix, operation) in [
+            (
+                4,
+                "prepare",
+                Staking::RealizeMove {
+                    fee: 1,
+                    claim: "31".repeat(32),
+                },
+            ),
+            (6, "prove", Staking::Prove { plan: plan.clone() }),
+            (8, "submit", Staking::Submit { plan: plan.clone() }),
+            (10, "confirmed", Staking::Confirm { plan: plan.clone() }),
+        ] {
+            raw[index] = serde_json::to_vec(&json!({"schema":"cec-dpos-s06-command-v1",
+                "label":format!("{CONFIRMATION_LABEL}-{suffix}"),"owner":1,"operation":operation}))
+            .unwrap();
+        }
+        raw[0] = serde_json::to_vec(&json!({"schema":"cec-dpos-s06-owner-session-v1",
+            "label":CONFIRMATION_LABEL,"owner":1,"prepare_request_sha256":hex::encode(Sha256::digest(&raw[4]))})).unwrap();
+        let report = root.join(CONFIRMATION_BINDINGS[2]);
+        raw[1] = serde_json::to_vec(&json!({"identity":{
+            "schema":"cec-dpos-s06-owner-session-admission-v1","root":root,
+            "label":CONFIRMATION_LABEL,"owner":1,"session_input_sha256":hex::encode(Sha256::digest(&raw[0])),
+            "original_deadline_monotonic_ns":"100","executable_sha256":"41".repeat(32),
+            "runtime_sha256":"42".repeat(32),"native_manifest_sha256":"43".repeat(32),
+            "network":"44".repeat(32),"config":"45".repeat(32),"genesis":"46".repeat(32)},
+            "actor_report":report,"owner_pid":42,"owner_start":"73"})).unwrap();
+        raw[2] = serde_json::to_vec(
+            &json!({"schema":"cec-pndr-owner-runtime-v3","outcome":"failed",
+            "terminal_error":"backend","terminal_stage":"execute_after_refresh",
+            "terminal_wallet_error":"history","worker_failures":0}),
+        )
+        .unwrap();
+        raw[3] = serde_json::to_vec(&json!({"schema":"cec-dpos-s06-owner-session-finished-v1",
+            "label":CONFIRMATION_LABEL,"owner":1,"actor_report":report,
+            "healthy":false,"candidate_exported":false,"operation_complete":false}))
+        .unwrap();
+        for (index, value) in [(5, &stages[0]), (7, &stages[1]), (9, &stages[2])] {
+            raw[index] = serde_json::to_vec(value).unwrap();
+        }
+        raw[11] = "51".repeat(16).into_bytes();
+        let bindings: std::collections::BTreeMap<_, _> = CONFIRMATION_BINDINGS
+            .iter()
+            .zip(&raw)
+            .map(|(name, bytes)| (name.to_string(), hex::encode(Sha256::digest(bytes))))
+            .collect();
+        let permit = serde_json::from_value(json!({
+            "schema":"cec-dpos-s06-confirmation-continuation-v1","root":root,
+            "label":CONFIRMATION_LABEL,"owner":1,"plan":plan,"transaction":transaction,
+            "candidate_sha256":candidate,"deadline_ns":200,"original_deadline_ns":100,
+            "actor_label":CONFIRMATION_ACTOR,"bindings":bindings
+        }))
+        .unwrap();
+        (permit, root, raw)
+    }
+
+    #[test]
+    fn confirmation_continuation_binds_every_original_file_and_fixed_scope() {
+        let (permit, root, raw) = confirmation_fixture();
+        assert!(confirmation_original(&permit, &root, 200, &raw).is_ok());
+        for index in 0..raw.len() {
+            let mut changed = raw.clone();
+            changed[index].push(b' ');
+            assert!(
+                confirmation_original(&permit, &root, 200, &changed).is_err(),
+                "unbound file {index}"
+            );
+        }
+        for (field, value) in [
+            ("schema", json!("other")),
+            ("root", json!("/other")),
+            ("label", json!("other")),
+            ("owner", json!(0)),
+            ("plan", json!("61".repeat(32))),
+            ("transaction", json!("62".repeat(32))),
+            ("candidate_sha256", json!("63".repeat(32))),
+            ("deadline_ns", json!(201)),
+            ("original_deadline_ns", json!(99)),
+            ("actor_label", json!("another-actor")),
+        ] {
+            let mut changed = serde_json::to_value(&permit).unwrap();
+            changed[field] = value;
+            let changed = serde_json::from_value(changed).unwrap();
+            assert!(
+                confirmation_original(&changed, &root, 200, &raw).is_err(),
+                "crossed {field}"
+            );
+        }
+        let mut changed = serde_json::to_value(&permit).unwrap();
+        changed["bindings"]["extra"] = json!("71".repeat(32));
+        assert!(
+            confirmation_original(&serde_json::from_value(changed).unwrap(), &root, 200, &raw)
+                .is_err()
+        );
+        let mut changed = serde_json::to_value(&permit).unwrap();
+        changed["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<ConfirmationContinuation>(changed).is_err());
+    }
+
+    #[test]
+    fn confirmation_continuation_refuses_crossed_command_candidate_and_failure_records() {
+        for (index, pointer, value) in [
+            (10, "/operation/op", json!("submit")),
+            (10, "/operation/plan", json!("81".repeat(32))),
+            (10, "/owner", json!(0)),
+            (
+                9,
+                "/status/plans/0/submission_reply/candidate_sha256",
+                json!("82".repeat(32)),
+            ),
+            (
+                9,
+                "/status/plans/0/submission_reply/transaction",
+                json!("83".repeat(32)),
+            ),
+            (7, "/status/plans/0/tx", json!("84".repeat(32))),
+            (1, "/identity/original_deadline_monotonic_ns", json!("101")),
+            (1, "/actor_report", json!("/another-report")),
+            (2, "/outcome", json!("stopped")),
+            (2, "/terminal_stage", json!("another_failure")),
+            (3, "/healthy", json!(true)),
+            (3, "/operation_complete", json!(true)),
+        ] {
+            let (mut permit, root, mut raw) = confirmation_fixture();
+            let mut record: Value = serde_json::from_slice(&raw[index]).unwrap();
+            *record.pointer_mut(pointer).unwrap() = value;
+            raw[index] = serde_json::to_vec(&record).unwrap();
+            permit.bindings.insert(
+                CONFIRMATION_BINDINGS[index].into(),
+                hex::encode(Sha256::digest(&raw[index])),
+            );
+            assert!(
+                confirmation_original(&permit, &root, 200, &raw).is_err(),
+                "crossed {index}:{pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn confirmation_continuation_requires_healthy_stopped_owner_without_jobs() {
+        let report = json!({"schema":"cec-pndr-owner-runtime-v3","outcome":"stopped",
+            "terminal_error":null,"terminal_stage":null,"terminal_wallet_error":null,
+            "proof_jobs_started":0,"network_jobs_started":0,"worker_failures":0});
+        assert!(confirmation_healthy_report(&report).is_ok());
+        for (field, value) in [
+            ("outcome", json!("failed")),
+            ("terminal_error", json!("backend")),
+            ("terminal_stage", json!("execute_after_refresh")),
+            ("terminal_wallet_error", json!("history")),
+            ("proof_jobs_started", json!(1)),
+            ("network_jobs_started", json!(1)),
+            ("worker_failures", json!(1)),
+        ] {
+            let mut changed = report.clone();
+            changed[field] = value;
+            assert!(
+                confirmation_healthy_report(&changed).is_err(),
+                "unhealthy {field}"
+            );
+            changed.as_object_mut().unwrap().remove(field);
+            assert!(
+                confirmation_healthy_report(&changed).is_err(),
+                "missing {field}"
+            );
+        }
     }
     #[test]
     fn completed_transfer_exports_only_the_exact_public_input_set() {
@@ -1828,6 +2221,226 @@ impl Run {
         need(
             matches!(response.status, ResponseStatus::Stopped),
             "S06_SESSION_STOP_UNCERTAIN",
+        )
+    }
+
+    fn s06_owner_session_confirmation(&self, target: u64) -> Check {
+        let permit_path = self
+            .root
+            .join("results/restored-realize-move-confirmation-continuation.json");
+        need(
+            std::env::var_os("CEC_DPOS_S06_CONFIRMATION_CONTINUATION")
+                .is_some_and(|path| PathBuf::from(path) == permit_path)
+                && std::env::var_os("CEC_DPOS_S06_SESSION").is_none()
+                && std::env::var_os("CEC_NAM_NATIVE_READY_FD").is_none()
+                && std::env::var_os("CEC_NAM_NATIVE_READY_DEADLINE_NS").is_none()
+                && self.restored_bob_selected()
+                && read(&self.root.join("restored/bob/restore-complete"), 64)?
+                    == b"CEC-S26-RESTORED-REOPENED\n",
+            "S06_CONFIRMATION_CONTINUATION_SCOPE",
+        )?;
+        let raw = read(&permit_path, 16384)?;
+        let permit: ConfirmationContinuation =
+            ck(serde_json::from_slice(&raw), "S06_CONFIRMATION_PERMIT")?;
+        let deadline_ns: u64 = ck(
+            ck(
+                std::env::var("CEC_NAM_PHASE_DEADLINE_NS"),
+                "S06_CONFIRMATION_PARENT",
+            )?
+            .parse(),
+            "S06_CONFIRMATION_PARENT",
+        )?;
+        let deadline = fees::phase_deadline()?;
+        let records = CONFIRMATION_BINDINGS
+            .iter()
+            .map(|name| read(&self.root.join(name), 65536))
+            .collect::<Check<Vec<_>>>()?;
+        let original = confirmation_original(&permit, &self.root, deadline_ns, &records)?;
+        let identity = &original.admission["identity"];
+        need(
+            identity["runtime_sha256"] == pin(&self.root.join("runtime.json"))?.sha256_hex
+                && identity["native_manifest_sha256"]
+                    == pin(&self.native.join("manifest.json"))?.sha256_hex
+                && identity["network"] == hex::encode(self.genesis.ledger().context().network)
+                && identity["config"] == hex::encode(self.genesis.ledger().context().config)
+                && identity["genesis"] == hex::encode(self.genesis.ledger().genesis_hash()),
+            "S06_CONFIRMATION_ORIGINAL_CONTEXT",
+        )?;
+        let pid = original.admission["owner_pid"]
+            .as_u64()
+            .ok_or("S06_CONFIRMATION_OLD_OWNER")? as u32;
+        if ck(
+            Path::new(&format!("/proc/{pid}/stat")).try_exists(),
+            "S06_CONFIRMATION_OLD_OWNER",
+        )? {
+            need(
+                original.admission["owner_start"] != session_process_start(pid)?,
+                "S06_CONFIRMATION_OLD_OWNER_LIVE",
+            )?;
+        }
+        let request = self.root.join(CONFIRMATION_BINDINGS[10]);
+        need(
+            std::env::var_os("CEC_DPOS_S06_REQUEST")
+                .is_none_or(|selected| PathBuf::from(selected) == request),
+            "S06_CONFIRMATION_ONLY_ORIGINAL_CONFIRM",
+        )?;
+        let confirmed_path = self
+            .root
+            .join("results/restored-realize-move-confirmed.json");
+        let candidate_path = self
+            .root
+            .join("results/restored-realize-move-prove-candidate.json");
+        let finished_path = self
+            .root
+            .join("results/restored-realize-move-confirmation-continuation-finished.json");
+        let actor_report = format!("{CONFIRMATION_ACTOR}-actor.json");
+        need(
+            self.unused_label(CONFIRMATION_ACTOR)? == CONFIRMATION_ACTOR
+                && !confirmed_path.exists()
+                && !candidate_path.exists()
+                && !finished_path.exists(),
+            "S06_CONFIRMATION_FRESH_CONTINUATION_ONLY",
+        )?;
+        // Client DATA only. Bind the retained ID to the exact typed Confirm
+        // before s06_command can reach its existing continuation branch.
+        let socket = self.root.join("owner-1.sock");
+        let clients = self.owner(1).join("owner/client");
+        need(
+            read(&clients.join("context.json"), 4096)?
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clients),
+                    "S06_CONFIRMATION_CLIENT_CONTEXT",
+                )?,
+            "S06_CONFIRMATION_CLIENT_CONTEXT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &clients),
+            "S06_CONFIRMATION_CLIENT",
+        )?;
+        let local = ck(
+            std::str::from_utf8(&records[11]),
+            "S06_CONFIRMATION_ORIGINAL_RETAINED_ID",
+        )?;
+        let retained = ck(client.load(local), "S06_CONFIRMATION_ORIGINAL_RETAINED_ID")?;
+        let exact = crate::runtime_ipc::RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command: TypedRuntimeCommand::Staking {
+                operation: Staking::Confirm {
+                    plan: permit.plan.clone(),
+                },
+            },
+        };
+        need(
+            retained.request_sha256_hex()
+                == hex::encode(Sha256::digest(ck(
+                    serde_json::to_vec(&exact),
+                    "S06_CONFIRMATION_REQUEST",
+                )?)),
+            "S06_CONFIRMATION_ONLY_ORIGINAL_CONFIRM",
+        )?;
+        let sdk_paths = [
+            ck(
+                client.request_file(&retained),
+                "S06_CONFIRMATION_ORIGINAL_REQUEST",
+            )?,
+            ck(
+                client.receipt_file(&retained),
+                "S06_CONFIRMATION_ORIGINAL_RECEIPT",
+            )?,
+        ];
+        let sdk_bytes = sdk_paths
+            .iter()
+            .map(|path| read(path, 65536))
+            .collect::<Check<Vec<_>>>()?;
+        drop(client);
+        let continuation_sha256 = hex::encode(Sha256::digest(&raw));
+        need(Instant::now() < deadline, "S06_CONFIRMATION_PARENT")?;
+        ck(
+            setup::write_new(
+                &self
+                    .root
+                    .join("results/restored-realize-move-confirmation-continuation-started.json"),
+                &ck(
+                    serde_json::to_vec(&json!({
+                        "schema":"cec-dpos-s06-confirmation-continuation-started-v1",
+                        "label":permit.label,"owner":permit.owner,"plan":permit.plan,
+                        "transaction":permit.transaction,"continuation_sha256":continuation_sha256,
+                        "actor_label":CONFIRMATION_ACTOR,"deadline_ns":deadline_ns
+                    })),
+                    "S06_CONFIRMATION_START",
+                )?,
+            ),
+            "S06_CONFIRMATION_ALREADY_ATTEMPTED",
+        )?;
+        let _request = TestEnvironment::set("CEC_DPOS_S06_REQUEST", &request);
+        let action = self.s06_command(target);
+        // Preserve the failed session and original SDK receipt even if this
+        // attempt is uncertain. Only the separate new witness can report success.
+        need(
+            read(&permit_path, 16384)? == raw,
+            "S06_CONFIRMATION_PERMIT_CHANGED",
+        )?;
+        for (name, before) in CONFIRMATION_BINDINGS.iter().zip(&records) {
+            need(
+                read(&self.root.join(name), 65536)? == *before,
+                "S06_CONFIRMATION_ORIGINAL_BYTES",
+            )?;
+        }
+        for (path, before) in sdk_paths.iter().zip(&sdk_bytes) {
+            need(
+                read(path, 65536)? == *before,
+                "S06_CONFIRMATION_ORIGINAL_RECEIPT",
+            )?;
+        }
+        action?;
+        need(Instant::now() < deadline, "S06_CONFIRMATION_PARENT")?;
+        let report_raw = read(&self.root.join(&actor_report), 65536)?;
+        let report: Value = ck(
+            serde_json::from_slice(&report_raw),
+            "S06_CONFIRMATION_REPORT",
+        )?;
+        confirmation_healthy_report(&report)?;
+        let confirmed_raw = read(&confirmed_path, 65536)?;
+        let confirmed: Value = ck(
+            serde_json::from_slice(&confirmed_raw),
+            "S06_CONFIRMATION_RESULT",
+        )?;
+        let expected = confirmed_candidate_lineage(
+            &original.prepared,
+            &ck(
+                serde_json::from_slice(&records[7]),
+                "S06_CONFIRMATION_PROOF",
+            )?,
+            &ck(
+                serde_json::from_slice(&records[9]),
+                "S06_CONFIRMATION_SUBMISSION",
+            )?,
+            &confirmed,
+        )?;
+        need(
+            expected.transaction == hash(&permit.transaction)?
+                && expected.candidate_sha256 == hash(&permit.candidate_sha256)?,
+            "S06_CONFIRMATION_ORIGINAL_CANDIDATE",
+        )?;
+        self.s06_export_confirmed_public_candidate(
+            &original.session,
+            &original.prepared,
+            &self.root.join(CONFIRMATION_BINDINGS[7]),
+            &confirmed_path,
+            deadline,
+        )?;
+        need(Instant::now() < deadline, "S06_CONFIRMATION_PARENT")?;
+        save(
+            &finished_path,
+            &json!({
+                "schema":"cec-dpos-s06-confirmation-continuation-finished-v1",
+                "label":permit.label,"owner":permit.owner,"plan":permit.plan,
+                "transaction":permit.transaction,"height":confirmed["response"]["staking"]["height"],
+                "continuation_sha256":continuation_sha256,"actor_report":actor_report,
+                "actor_report_sha256":hex::encode(Sha256::digest(&report_raw)),
+                "confirmed_sha256":hex::encode(Sha256::digest(&confirmed_raw)),
+                "candidate_export_sha256":pin(&candidate_path)?.sha256_hex,"operation_complete":true
+            }),
         )
     }
 
@@ -3223,6 +3836,11 @@ pub(super) fn native_s06_phase() {
         let _selected = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", &root);
         let phase = std::env::var("CEC_DPOS_S06_PHASE").map_err(|_| "S06_PHASE")?;
         need(
+            std::env::var_os("CEC_DPOS_S06_CONFIRMATION_CONTINUATION").is_none()
+                || phase == "owner-session-confirmation",
+            "S06_CONFIRMATION_CONTINUATION_PHASE",
+        )?;
+        need(
             std::env::var_os("CEC_DPOS_S06_SESSION").is_none()
                 || matches!(
                     phase.as_str(),
@@ -3267,6 +3885,7 @@ pub(super) fn native_s06_phase() {
             "owner-session" => run.s06_owner_session(height),
             "owner-session-stop" => run.s06_owner_session_stop(),
             "owner-session-export" => run.s06_owner_session_export(),
+            "owner-session-confirmation" => run.s06_owner_session_confirmation(height),
             "fee-advice-readonly" => run.s06_fee_advice_readonly(height),
             "transfer" => run.s06_transfer(height, TransferPhase::Complete),
             "transfer-prepare" => run.s06_transfer(height, TransferPhase::Prepare),
