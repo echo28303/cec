@@ -1776,13 +1776,36 @@ impl WalletV2 {
         protection: &crate::pndr_send_protection::CheckedProtection,
         authority: &mut dyn crate::pndr_send_protection::EscapeAuthority,
     ) -> Result<()> {
-        self.store.check_native_writable()?;
+        // Closed stages only: no candidate, wallet, endpoint or error payload.
+        // Keep every fresh check at its original boundary and in its order.
+        macro_rules! recheck_stage {
+            ($stage:literal, $check:expr) => {{
+                use std::io::Write as _;
+                let began = std::time::Instant::now();
+                let result = $check;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    concat!(
+                        "PNDR_RELEASE_RECHECK stage=",
+                        $stage,
+                        " elapsed_ms={} ok={}"
+                    ),
+                    began.elapsed().as_millis(),
+                    result.is_ok(),
+                );
+                result
+            }};
+        }
+        recheck_stage!("WRITABLE", self.store.check_native_writable())?;
         if self.store.generation() != released.native_generation
             || view.selection_hash() != released.native_head
         {
             return Err(WalletError::JournalRollback);
         }
-        self.store.check_joint_selection(released.native_head)?;
+        recheck_stage!(
+            "CURRENT_SELECTION",
+            self.store.check_joint_selection(released.native_head)
+        )?;
         if released.escape.native_head != released.native_head {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1792,9 +1815,12 @@ impl WalletV2 {
         // expiry before returning an existing record; its idempotent readback
         // does not debit another ESCAPE transaction. A status precheck alone is
         // deliberately not substituted for this genuine authority operation.
-        let decision = authority
-            .commit_escape(protection, &released.escape)
-            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let decision = recheck_stage!(
+            "ESCAPE",
+            authority
+                .commit_escape(protection, &released.escape)
+                .map_err(|_| WalletError::RecoveryGuarded)
+        )?;
         if decision.intent() != &released.escape
             || decision.bytes() != released.decision.as_slice()
             || decision.recorded_at() < released.checked_at
@@ -1806,7 +1832,10 @@ impl WalletV2 {
         if self.store.generation() != released.native_generation {
             return Err(WalletError::JournalRollback);
         }
-        self.store.check_joint_selection(released.native_head)
+        recheck_stage!(
+            "FINAL_SELECTION",
+            self.store.check_joint_selection(released.native_head)
+        )
     }
 
     fn pndr_prepare_release(
