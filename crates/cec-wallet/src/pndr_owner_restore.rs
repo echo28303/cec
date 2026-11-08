@@ -1986,31 +1986,14 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
         })(),
     )?;
     let old = publication.statement();
-    let f = fence.statement();
-    if s06 {
-        restore_stage(
-            "STALE_WRITER_ORIGINAL_ANCESTRY",
-            check_s06_stale_writer_ancestry(&pair, &publication, &fence, &discovered.history),
-        )?;
-    } else {
-        restore_stage(
-            "STALE_WRITER_LEGACY_FENCE",
-            (|| {
-                let mut fenced_native = old.native.clone();
-                fenced_native.parent = fenced_native.head;
-                if old.kind != cec_core::pndr_publication::PUBLISH
-                    || f.generation != old.generation
-                    || f.session != old.session
-                    || f.next_session != session
-                    || f.native != fenced_native
-                    || old.session == session
-                {
-                    return Err(WalletError::RecoveryGuarded);
-                }
-                Ok(())
-            })(),
-        )?;
-    }
+    check_nam_stale_writer_fence(
+        root,
+        &pair,
+        &publication,
+        &fence,
+        &discovered.history,
+        session,
+    )?;
     let survivors = restore_stage(
         "STALE_WRITER_SURVIVING_SERVICES",
         (|| {
@@ -2149,7 +2132,45 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     Ok(Sha256::digest(bytes.as_slice()).into())
 }
 
-/// A saved S06 WRITER may predate later original-device publications. Prove
+fn check_nam_stale_writer_fence(
+    root: &Path,
+    pair: &Pair,
+    saved: &Committed,
+    fence: &Committed,
+    history: &[Committed],
+    session: [u8; 32],
+) -> Result<()> {
+    if cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
+        || cec_core::pndr_swaps_s04_binding::is_fixture_root(root)
+    {
+        restore_stage(
+            "STALE_WRITER_ORIGINAL_ANCESTRY",
+            check_s06_stale_writer_ancestry(pair, saved, fence, history),
+        )
+    } else {
+        restore_stage(
+            "STALE_WRITER_LEGACY_FENCE",
+            (|| {
+                let old = saved.statement();
+                let f = fence.statement();
+                let mut fenced_native = old.native.clone();
+                fenced_native.parent = fenced_native.head;
+                if old.kind != cec_core::pndr_publication::PUBLISH
+                    || f.generation != old.generation
+                    || f.session != old.session
+                    || f.next_session != session
+                    || f.native != fenced_native
+                    || old.session == session
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                Ok(())
+            })(),
+        )
+    }
+}
+
+/// A saved S04/S06 WRITER may predate later original-device publications. Prove
 /// its complete authenticated same-epoch ancestry up to the exact FENCE
 /// predecessor; only that predecessor must have the FENCE's same native head.
 /// The caller already verified each Committed certificate and both complete
@@ -4478,7 +4499,7 @@ mod tests {
     }
 
     #[test]
-    fn s06_stale_writer_ancestry_accepts_earlier_original_and_refuses_missing_or_crossed_steps()
+    fn s04_s06_stale_writer_ancestry_accepts_earlier_original_and_refuses_missing_or_crossed_steps()
     -> Result<()> {
         use cec_core::pndr_publication as w;
         let (pair, raw, _) = signed_discovery(w::Capacity::DposI5LocalV1, 3)?;
@@ -4492,40 +4513,43 @@ mod tests {
         statement.next_grants = [[83; 32], [84; 32]];
         let fence = sign_test_statement(&pair, statement, predecessor)?;
         history.push(fence);
-        check_s06_stale_writer_ancestry(&pair, &history[0], &history[3], &history)?;
-        check_s06_stale_writer_ancestry(&pair, &history[2], &history[3], &history)?;
-        assert!(
-            check_s06_stale_writer_ancestry(&pair, &history[0], &history[3], &history[1..])
-                .is_err()
+        assert_ne!(
+            history[0].statement().native.head,
+            history[3].statement().native.head
         );
-        assert!(
-            check_s06_stale_writer_ancestry(&pair, &history[0], &history[3], &history[..3])
-                .is_err()
-        );
-        let missing_middle = vec![history.remove(1)];
-        assert!(
-            check_s06_stale_writer_ancestry(&pair, &history[0], &history[2], &history).is_err()
-        );
-        history.insert(1, missing_middle.into_iter().next().unwrap());
-        for mutate in 0..3 {
-            let mut changed = history[1].statement().clone();
-            match mutate {
-                0 => changed.session = [85; 32],
-                1 => changed.generation += 1,
-                _ => changed.native.parent = [86; 32],
+        for root in [
+            cec_core::pndr_dpos_s06_binding::RUN_ROOT,
+            cec_core::pndr_swaps_s04_binding::ROOTS[0],
+        ] {
+            let check = |pair: &Pair,
+                         saved: &Committed,
+                         fence: &Committed,
+                         history: &[Committed]| {
+                check_nam_stale_writer_fence(Path::new(root), pair, saved, fence, history, [82; 32])
+            };
+            check(&pair, &history[0], &history[3], &history)?;
+            check(&pair, &history[2], &history[3], &history)?;
+            assert!(check(&pair, &history[0], &history[3], &history[1..]).is_err());
+            assert!(check(&pair, &history[0], &history[3], &history[..3]).is_err());
+            let missing_middle = history.remove(1);
+            assert!(check(&pair, &history[0], &history[2], &history).is_err());
+            history.insert(1, missing_middle);
+            for mutate in 0..3 {
+                let mut changed = history[1].statement().clone();
+                match mutate {
+                    0 => changed.session = [85; 32],
+                    1 => changed.generation += 1,
+                    _ => changed.native.parent = [86; 32],
+                }
+                let changed = sign_test_statement(&pair, changed, &history[0])?;
+                let original = std::mem::replace(&mut history[1], changed);
+                assert!(check(&pair, &history[0], &history[3], &history).is_err());
+                history[1] = original;
             }
-            let changed = sign_test_statement(&pair, changed, &history[0])?;
-            let original = std::mem::replace(&mut history[1], changed);
-            assert!(
-                check_s06_stale_writer_ancestry(&pair, &history[0], &history[3], &history).is_err()
-            );
-            history[1] = original;
+            let mut foreign = pair.clone();
+            foreign.original[0] ^= 1;
+            assert!(check(&foreign, &history[0], &history[3], &history).is_err());
         }
-        let mut foreign = pair.clone();
-        foreign.original[0] ^= 1;
-        assert!(
-            check_s06_stale_writer_ancestry(&foreign, &history[0], &history[3], &history).is_err()
-        );
         Ok(())
     }
 

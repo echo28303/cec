@@ -232,7 +232,17 @@ An incomplete destination retains `pndr-restore-incomplete` inside the `OwnerRes
 
 The retained S09 replacement coordinator at `recovery/q` uses exact service authority material derived from the authenticated original kit and bootstrap. S12 uses the healthy original coordinator at `q`, with its distinct original `own-receive-enrollment`; its imported receiving scope also verifies the original signed `q/ra/config` and `q/rb/config` namespace, funding and READ grants. These seed-free service configurations are declared restore inputs, without provider databases, signing/master keys or the lost wallet/local unlock key. Restore retrieves catalogs and ciphertext through authenticated service calls. The selected endpoints and their retained grants/data must survive independently of the lost device.
 
-The current NAM stale-writer check, shared by retained S09 replacement and S12 same-pair recovery, sends the saved original signed WRITER capability in a fresh, zero-body authority-only request to the surviving original service and requires its exact anonymous denial. Fresh authenticated current-state checks before and after bind the probe to the retained FENCE and unchanged head. Historical completed-publication retries remain supported; their header acceptance is not evidence of current writer authority. This service check does not revoke a copied spending key at consensus.
+The current NAM stale-writer check, shared by retained S09 replacement and
+S12/S04/S06 original-pair recovery, sends the saved original signed WRITER
+capability in a fresh, zero-body authority-only request to the surviving original
+service and requires its exact anonymous denial. For S04/S06, the saved capability
+may precede later original-device publications: the check authenticates the full
+signed same-epoch chain through the FENCE's immediate predecessor, including
+both provider record chains and native ancestry. Fresh authenticated current-state
+checks before and after bind the probe to the retained FENCE and unchanged head.
+Historical completed-publication retries remain supported; their header acceptance
+is not evidence of current writer authority. This service check does not revoke a
+copied spending key at consensus.
 
 Login authenticates an account or service; local unlock accesses current-device authority; kit decryption recovers covered original secrets; spending further requires verified native eligibility, complete financial state and a conforming current writer. Neither successful login nor kit read-back grants a live spending permit. The kit's recovery route and local unlock route are alternatives, not two-factor security. A provider fence cannot revoke a copied spending key at consensus.
 

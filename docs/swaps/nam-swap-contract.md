@@ -4,11 +4,13 @@ S01 supplies bilateral signed terms and independent trade approval. S03 connects
 protected native escrow proofs to common monetary verification, certificates,
 fees and guarded application. S04 extends the existing wallet owner, encrypted
 store, exact outbox, private delivery and original-kit recovery with typed swap
-state. R13 demonstrated the native Claim, real lost acknowledgement, exact
+state. R14 demonstrated the native Claim, real lost acknowledgement, exact
 Continue, original payout onward and same-FENCE original-kit restoration with
-disk reopen. Provider restart then exposed a missing batched-read operation in
-S04's bounded transport; that omission is corrected. The same-run mature Refund
-tail and full S04 acceptance remain incomplete.
+disk reopen and provider restart. Its stale-writer check stopped before the
+service probe because it compared a pre-swap publication directly with the later
+FENCE predecessor. S04 now authenticates the intervening signed publication chain
+through the existing ancestry verifier. The actual stale-writer refusal,
+same-run mature Refund tail and full S04 acceptance remain incomplete.
 
 The cumulative `codex/swaps-s01` lane retains the common ordinary/staking proof
 prefix and reviewed DPoS safeguards. VIEW remains separate; its ordinary-Transfer

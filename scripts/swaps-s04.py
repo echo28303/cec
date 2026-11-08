@@ -679,7 +679,7 @@ class Journey(base.Journey):
             fund_tx, refund_trade = self.fund('refund',approved)
             self.snapshot('before-loss')
             self.restore()
-            self.snapshot('restored-original')
+            self.snapshot('restored-original',(1,))
             terms = read(root/'trade-refund.json')
             # Wall time only schedules observation. Native admission alone checks
             # authenticated prior committed time; no clock is changed to mature.
