@@ -2749,3 +2749,6 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
     assert_eq!(reopened.encode().unwrap(), bytes);
     assert!(State::decode(&state.genesis, &f.trust, f.state.config, &bytes).is_err());
 }
+
+#[path = "s07_evidence_tests.rs"]
+mod s07_evidence_tests;

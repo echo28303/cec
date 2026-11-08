@@ -3,6 +3,7 @@ use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
 const MAGIC: &[u8; 8] = b"CECSTK\x0a\x00";
+const S07_MAGIC: &[u8; 8] = b"CECSTK\x0b\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims, D accepted deposits and R all exit/move requests. Each
@@ -147,7 +148,7 @@ impl State {
     /// A durable writer can reserve native progress independently of local
     /// financial handover availability without duplicating this codec's sizes.
     pub fn maximum_encoded_bytes(&self) -> Result<usize> {
-        capacity_bytes(
+        let base = capacity_bytes(
             self.pools.len(),
             self.genesis.partition().entitlements().len(),
             if self.config.reserve_withdrawal() {
@@ -156,12 +157,26 @@ impl State {
                 self.pools.len().min(32)
             },
             self.config.epoch_blocks(),
-        )
+        )?;
+        let extra = if self.config.local_profile == s07_profile() {
+            // 32 derived offenders each, bounded by the unchanged validator cap.
+            8 + MAX_CLAIMS * (8 + 175 + MAX_EVIDENCE_OFFENDERS * 48) + self.pools.len() * 186
+        } else {
+            0
+        };
+        base.checked_add(extra)
+            .filter(|n| *n <= MAX_STATE_BYTES)
+            .ok_or(Reject::Bounds)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.validate_durable()?;
-        let mut b = MAGIC.to_vec();
+        let mut b = if self.config.local_profile == s07_profile() {
+            S07_MAGIC
+        } else {
+            MAGIC
+        }
+        .to_vec();
         b.extend(self.genesis.artifact_identity());
         b.extend(self.genesis.partition().state_digest());
         b.extend(config_bytes(self.config));
@@ -421,6 +436,17 @@ impl State {
             b.extend(assessed.deadline_nanos.to_le_bytes());
             b.push(u8::from(assessed.timely));
         }
+        if self.config.local_profile == s07_profile() {
+            count(&mut b, self.evidence_verdicts.len())?;
+            for row in &self.evidence_verdicts {
+                u64b(&mut b, row.finalized_height);
+                encode_verdict(&mut b, &row.verdict)?;
+            }
+            count(&mut b, self.serious_events.len())?;
+            for event in self.serious_events.values() {
+                encode_serious_event(&mut b, event);
+            }
+        }
         if b.len() > MAX_STATE_BYTES {
             return Err(Reject::Bounds);
         }
@@ -435,7 +461,13 @@ impl State {
             return Err(Reject::Bounds);
         }
         let mut r = Reader { b, pos: 0 };
-        if r.take(8)? != MAGIC {
+        if r.take(8)?
+            != if config.local_profile == s07_profile() {
+                S07_MAGIC
+            } else {
+                MAGIC
+            }
+        {
             return Err(Reject::Encoding);
         }
         let mut s = Self::initialize(genesis, trust, config)?;
@@ -798,6 +830,22 @@ impl State {
                 return Err(Reject::State);
             }
             s.evidence.push(observed);
+        }
+        if config.local_profile == s07_profile() {
+            let n = r.count(MAX_CLAIMS)?;
+            for _ in 0..n {
+                s.evidence_verdicts.push(FinalizedEvidenceVerdict {
+                    finalized_height: r.u64()?,
+                    verdict: r.verdict()?,
+                });
+            }
+            let n = r.count(s.pools.len())?;
+            for _ in 0..n {
+                let event = r.serious_event()?;
+                if s.serious_events.insert(event.validator, event).is_some() {
+                    return Err(Reject::Encoding);
+                }
+            }
         }
         if r.pos != b.len() {
             return Err(Reject::Encoding);
@@ -1551,7 +1599,14 @@ impl State {
         for e in &self.evidence {
             let b = self.blocks.get(&e.finalized_height).ok_or(Reject::State)?;
             if e.identity == [0; 32]
-                || !seen.insert(e.identity)
+                || !seen.insert((
+                    e.identity,
+                    if self.config.local_profile == s07_profile() {
+                        e.finalized_height
+                    } else {
+                        0
+                    },
+                ))
                 || e.finalized_seconds != b.seconds
                 || e.finalized_nanos != b.nanos
                 || e.offense_nanos >= 1_000_000_000
@@ -1563,6 +1618,7 @@ impl State {
                 return Err(Reject::State);
             }
         }
+        self.validate_serious_evidence()?;
         Ok(())
     }
 }
@@ -1600,11 +1656,125 @@ fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit, selected_minted: Uni
     Ok(())
 }
 
+fn encode_verdict(b: &mut Vec<u8>, v: &EvidenceVerdict) -> Result<()> {
+    b.extend(v.identity);
+    b.push(v.category.map(|c| c as u8).unwrap_or(0));
+    b.push(v.disposition as u8);
+    b.push(u8::from(v.engine_expired));
+    u64b(b, v.reference_height);
+    u64b(b, v.reference_seconds);
+    b.extend(v.reference_nanos.to_le_bytes());
+    b.push(u8::from(v.conflicting_height.is_some()));
+    if let Some(h) = v.conflicting_height {
+        u64b(b, h);
+    }
+    u64b(b, v.trusted_height);
+    b.extend(v.trusted_header);
+    b.extend(v.history_digest);
+    count(b, v.offenders.len())?;
+    for offender in &v.offenders {
+        b.extend(offender.consensus);
+        u64b(b, offender.power);
+        u64b(b, offender.attribution_height);
+    }
+    Ok(())
+}
+fn encode_serious_event(b: &mut Vec<u8>, e: &SeriousEventReference) {
+    b.extend(e.identity);
+    b.extend(e.validator);
+    b.extend(e.evidence);
+    b.push(e.category as u8);
+    u64b(b, e.reference_height);
+    b.extend(e.historical_consensus);
+    u64b(b, e.finalized_height);
+    b.extend(e.finalized_block);
+    b.push(1); // ASSESSMENT_PENDING, with no monetary amount.
+}
 struct Reader<'a> {
     b: &'a [u8],
     pos: usize,
 }
 impl<'a> Reader<'a> {
+    fn category(&mut self) -> Result<Option<EvidenceCategory>> {
+        match self.take(1)?[0] {
+            0 => Ok(None),
+            1 => Ok(Some(EvidenceCategory::DuplicateVote)),
+            2 => Ok(Some(EvidenceCategory::AttributableLightClientAttack)),
+            _ => Err(Reject::Encoding),
+        }
+    }
+    fn verdict(&mut self) -> Result<EvidenceVerdict> {
+        let identity = self.id()?;
+        let category = self.category()?;
+        let disposition = match self.take(1)?[0] {
+            1 => EvidenceDisposition::VerifiedTimely,
+            2 => EvidenceDisposition::VerifiedLate,
+            3 => EvidenceDisposition::VerifiedNonAttributable,
+            4 => EvidenceDisposition::DuplicateAlreadyRecorded,
+            5 => EvidenceDisposition::UnresolvedUnsupported,
+            _ => return Err(Reject::Encoding),
+        };
+        let engine_expired = self.boolean()?;
+        let reference_height = self.u64()?;
+        let reference_seconds = self.u64()?;
+        let reference_nanos = self.u32()?;
+        let conflicting_height = if self.boolean()? {
+            Some(self.u64()?)
+        } else {
+            None
+        };
+        let trusted_height = self.u64()?;
+        let trusted_header = self.id()?;
+        let history_digest = self.id()?;
+        let n = self.count(MAX_EVIDENCE_OFFENDERS)?;
+        let mut offenders = Vec::with_capacity(n);
+        for _ in 0..n {
+            offenders.push(EvidenceOffender {
+                consensus: self.id()?,
+                power: self.u64()?,
+                attribution_height: self.u64()?,
+            });
+        }
+        Ok(EvidenceVerdict {
+            identity,
+            category,
+            disposition,
+            engine_expired,
+            reference_height,
+            reference_seconds,
+            reference_nanos,
+            conflicting_height,
+            trusted_height,
+            trusted_header,
+            history_digest,
+            offenders,
+        })
+    }
+    fn serious_event(&mut self) -> Result<SeriousEventReference> {
+        let identity = self.id()?;
+        let validator = self.id()?;
+        let evidence = self.id()?;
+        let category = self.category()?.ok_or(Reject::Encoding)?;
+        let reference_height = self.u64()?;
+        let historical_consensus = self.id()?;
+        let finalized_height = self.u64()?;
+        let finalized_block = self.id()?;
+        if self.take(1)? != [1] {
+            return Err(Reject::Encoding);
+        }
+        Ok(SeriousEventReference {
+            identity,
+            validator,
+            evidence,
+            category,
+            reference_height,
+            historical_consensus,
+            finalized_height,
+            finalized_block,
+            assessment: SeriousAssessment::AssessmentPending,
+        })
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).ok_or(Reject::Encoding)?;
         let v = self.b.get(self.pos..end).ok_or(Reject::Encoding)?;

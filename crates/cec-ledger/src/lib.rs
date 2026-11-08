@@ -1,8 +1,11 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
 //! No network, database, clock, local reservations, worker cache or peer fetch.
 pub mod descriptor;
+pub mod evidence_verifier;
 pub mod fee_market;
 pub mod native_context;
+#[doc(hidden)]
+pub mod native_verifier;
 /// Canonical registry bound for callers reserving durable checkpoint capacity.
 pub const MAX_REGISTRY_STATE_BYTES: usize = cec_nam::registry::MAX_STATE_BYTES;
 mod checked_entry;
@@ -64,6 +67,8 @@ use std::{collections::BTreeSet, ops::Index, sync::Arc};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
+    #[error("EVIDENCE_VERIFIER: {0}")]
+    NativeEvidence(#[from] native_verifier::NativeError),
     #[error("NAM_REJECT: {0:?}")]
     Nam(cec_nam::Reject),
     #[error("STAKING_REJECT: {0:?}")]
@@ -567,6 +572,8 @@ pub struct Ledger {
     context: Context,
     genesis_hash: Id,
     genesis_artifacts: Arc<GenesisArtifacts>,
+    // Process-local authority, never decoded from state or public exports.
+    evidence_verifier: Option<Arc<evidence_verifier::EvidenceVerifier>>,
     state: State,
 }
 
@@ -874,7 +881,53 @@ impl PreparedCheckpoint {
     }
 }
 
+fn check_evidence_verifier_binding(
+    descriptor: &NetworkDescriptor,
+    verifier: &evidence_verifier::EvidenceVerifier,
+) -> Result<()> {
+    if !descriptor.dpos_s07_core() {
+        return Err(LedgerError::Profile);
+    }
+    if descriptor.native_genesis_sha() != Some(verifier.genesis_sha()) {
+        return Err(LedgerError::Genesis);
+    }
+    Ok(())
+}
+
+fn verify_native_evidence(
+    descriptor: &NetworkDescriptor,
+    verifier: Option<&evidence_verifier::EvidenceVerifier>,
+    context: Context,
+    parent_hash: Id,
+    block: BlockContext,
+    native: &NativeBlockInput,
+) -> Result<Option<evidence_verifier::CheckedEvidenceBatch>> {
+    // An empty caller list cannot suppress evidence in the signed block.
+    if !descriptor.dpos_s07_core() {
+        return Ok(None);
+    }
+    let verifier = verifier.ok_or(LedgerError::PublicStateCorrupt)?;
+    check_evidence_verifier_binding(descriptor, verifier)?;
+    verifier
+        .verify(
+            context,
+            descriptor
+                .native_genesis_sha()
+                .ok_or(LedgerError::Genesis)?,
+            parent_hash,
+            block,
+            native,
+        )
+        .map(Some)
+}
+
 impl Ledger {
+    /// Independent retained replay cannot borrow another history root as fallback.
+    pub fn evidence_history_matches(&self, path: &std::path::Path) -> bool {
+        self.evidence_verifier
+            .as_ref()
+            .is_some_and(|v| v.history_matches(path))
+    }
     pub fn initialize_nam(
         _crypto: &NativeCrypto,
         artifacts: Arc<cec_nam::proof::Artifacts>,
@@ -966,8 +1019,18 @@ impl Ledger {
                 metadata: vec![],
                 bundles: genesis_bytes.to_vec(),
             }),
+            evidence_verifier: None,
             state,
         })
+    }
+    /// Bind the pinned evidence verifier to this exact component genesis.
+    pub fn bind_evidence_verifier(
+        &mut self,
+        verifier: Arc<evidence_verifier::EvidenceVerifier>,
+    ) -> Result<()> {
+        check_evidence_verifier_binding(self.descriptor(), &verifier)?;
+        self.evidence_verifier = Some(verifier);
+        Ok(())
     }
     pub fn descriptor(&self) -> &NetworkDescriptor {
         &self.descriptor
@@ -1365,10 +1428,19 @@ impl Ledger {
         entries: &[Vec<u8>],
         native: &NativeBlockInput,
     ) -> Result<PreparedCheckpoint> {
+        let checked = verify_native_evidence(
+            self.descriptor(),
+            self.evidence_verifier.as_deref(),
+            self.context(),
+            self.state_hash(),
+            block,
+            native,
+        )?;
         let mut view = state_view::MemoryView { ledger: self };
         let evaluation = state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
             .with_block_context(block)
             .with_native_context(native)
+            .with_checked_evidence(checked)
             .evaluate(crypto, block.height, entries)?;
         self.materialize_checkpoint(entries.to_vec(), evaluation)
     }

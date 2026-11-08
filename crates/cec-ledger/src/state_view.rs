@@ -219,6 +219,7 @@ pub struct Evaluator<'a, V: StateView> {
     context: Context,
     pub(crate) block_context: crate::BlockContext,
     native: Option<crate::NativeBlockInput>,
+    checked_evidence: Option<crate::evidence_verifier::CheckedEvidenceBatch>,
 }
 impl<'a, V: StateView> Evaluator<'a, V> {
     pub fn new(view: &'a mut V, descriptor: &'a NetworkDescriptor, context: Context) -> Self {
@@ -228,6 +229,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             context,
             block_context: crate::BlockContext::legacy(0),
             native: None,
+            checked_evidence: None,
         }
     }
     pub fn with_block_context(mut self, block: crate::BlockContext) -> Self {
@@ -236,6 +238,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     }
     pub fn with_native_context(mut self, native: &crate::NativeBlockInput) -> Self {
         self.native = Some(native.clone());
+        self
+    }
+    pub(crate) fn with_checked_evidence(
+        mut self,
+        checked: Option<crate::evidence_verifier::CheckedEvidenceBatch>,
+    ) -> Self {
+        self.checked_evidence = checked;
         self
     }
     pub(crate) fn context_for_fees(&self) -> Context {
@@ -541,13 +550,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .ok_or(LedgerError::Height)?
                 .validate()?;
             staking
-                .begin_finalized(
+                .begin_finalized_checked(
                     height,
                     time.seconds as u64,
                     time.nanos,
                     self.block_context.engine_hash.ok_or(LedgerError::Height)?,
                     native.evidence_hash,
                     &native.evidence,
+                    self.checked_evidence.as_ref(),
                 )
                 .map_err(LedgerError::Staking)?;
         }

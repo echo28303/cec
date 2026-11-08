@@ -3,6 +3,7 @@
 mod accountant;
 mod codec;
 mod entry;
+mod evidence;
 mod horizon;
 mod redelegation;
 mod registry;
@@ -23,6 +24,11 @@ use cec_nam::{
 };
 pub use codec::MAX_STATE_BYTES;
 pub use entry::{EntryQuote, EntryRecord, EntryResult, funded_entry_core_profile};
+pub use evidence::{
+    EvidenceCategory, EvidenceDisposition, EvidenceOffender, EvidenceVerdict,
+    FinalizedEvidenceVerdict, MAX_EVIDENCE_OFFENDERS, SeriousAssessment, SeriousEventReference,
+    s07_profile,
+};
 pub use redelegation::{MoveQuote, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
@@ -57,7 +63,9 @@ impl Config {
     /// Epoch cadence is authenticated by the selected local profile identity.
     /// Other profiles retain their established 240-block schedule.
     pub fn epoch_blocks(self) -> u64 {
-        if self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity() {
+        if self.local_profile == s07_profile() {
+            5
+        } else if self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity() {
             cec_core::pndr_s28_capacity::DposS06Local::EPOCH_BLOCKS
         } else {
             EPOCH
@@ -112,7 +120,9 @@ impl Config {
             || self.local_profile == reserve_core_profile()
     }
     fn commission_enabled(self) -> bool {
-        self.local_profile == commission_core_profile() || self.financial_handover()
+        self.local_profile == s07_profile()
+            || self.local_profile == commission_core_profile()
+            || self.financial_handover()
     }
     pub fn reward_only(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
@@ -126,6 +136,7 @@ impl Config {
             || self.protocol_minimum == 0
             || (self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && self.local_profile != commission_core_profile()
+                && self.local_profile != s07_profile()
                 && !self.financial_handover()
                 && self.local_profile != cec_core::pndr_s28_capacity::DposP3Local::identity())
             || (self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
@@ -135,6 +146,10 @@ impl Config {
                     self.unbonding_seconds,
                 )
                 .is_none())
+            || (self.local_profile == s07_profile()
+                && (self.trust_seconds != TRUST_SECONDS
+                    || self.evidence_seconds != EVIDENCE_SECONDS
+                    || self.unbonding_seconds != UNBONDING_SECONDS))
             || self.trust_seconds == 0
             || u128::from(self.trust_seconds) * 6 != u128::from(self.evidence_seconds) * 5
             || u128::from(self.trust_seconds) * 7 != u128::from(self.unbonding_seconds) * 5
@@ -170,6 +185,8 @@ pub struct State {
     schedules: BTreeMap<u64, scheduler::Scheduled>,
     history: BTreeMap<u64, Vec<Power>>,
     evidence: Vec<ObservedEvidence>,
+    evidence_verdicts: Vec<FinalizedEvidenceVerdict>,
+    serious_events: BTreeMap<Id, SeriousEventReference>,
     in_progress: Option<BlockEffects>,
     // Proposal-only source fold; never encoded or interpreted as finalized results.
     transient_reserve_captures: BTreeMap<Id, (Id, u64, Units)>,
@@ -385,6 +402,8 @@ impl State {
             schedules: BTreeMap::new(),
             history,
             evidence: vec![],
+            evidence_verdicts: vec![],
+            serious_events: BTreeMap::new(),
             in_progress: None,
             transient_reserve_captures: BTreeMap::new(),
             transient_move_flows: BTreeMap::new(),

@@ -380,3 +380,13 @@ completed intent and the same private owner (a fresh blinded binding for
 delegation). Funding remains the ordinary native note path. Unsupported earlier
 claim/state bytes refuse without conversion or reset; retained runs keep their
 original source-bound roles. See the [staking contract](dpos-delegation-exit.md).
+
+The separate DEVELOPMENT-only `cec-network-dpos-s07-core-v1` descriptor selects
+CECSTK v11: existing observations plus bounded canonical verdicts and immutable
+`ASSESSMENT_PENDING` references. It explicitly refuses v10 state instead of
+migrating retained stores. Other profiles retain v10. `CECNI` v1 and the existing
+Stage journal remain untrusted input data; S07 preparation and reopen invoke the
+dedicated pinned verifier against the exact retained public history before
+reconstructing v11 state. No new monetary claim format, treasury accounting or
+native/public admission is introduced. See the
+[S07 evidence boundary](dpos-native-exit.md#s07-p1-authenticated-evidence-at-development-scope).

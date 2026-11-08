@@ -58,6 +58,74 @@ and time limits to expire; the local 4096-block retention does not extend CEC's
 configured finalization deadline. Observed unsupported evidence retains a hold.
 This profile does not qualify general slashing or recovery from a halted chain.
 
+## S07-P1: authenticated evidence at DEVELOPMENT scope
+
+The separate `cec-network-dpos-s07-core-v1` profile uses five-block epochs and
+the ordinary five/six/seven-day trust/evidence/unbonding windows. It has no native
+or public admission. The original I5/S06/swaps profiles and frozen observer pins
+retain their existing contracts. S07-P1 neither debits a penalty nor creates
+treasury credit, payout clearance, tombstones or signing-key recovery.
+
+`ApplicationGenesis::load_s07_component` selects the dedicated
+`abci-observer-s07-evidence-lock.json` executable, built from pinned CometBFT
+v0.38.26 (`94d77f9f51a72e2b7d832798859f6222f08028f8`). The existing bounded
+process runner now lives in `cec-ledger::native_verifier`, shared with ABCI.
+Every S07 ledger preparation, including an empty supplied evidence list, verifies
+the exact retained signed history. Only that completed process can create the
+nonserializable checked batch. `NativeBlockInput`, streamed verdict JSON and
+decoded public state remain DATA. The Rust boundary joins genesis, chain,
+parent application hash, containing block/time, full current/next powers,
+evidence-root digest and every original observation. Reopen and journal replay
+repeat this verification against the independently selected retained directory;
+another directory cannot silently supply missing dependencies.
+
+The Go boundary shares one proof checker between public replay and live-block
+inspection, with complete canonical historical headers, effective validator sets,
+commit signatures, original evidence bytes and native EvidenceHash inclusion.
+Historical attribution uses the successor block's authenticated `LastCommit`;
+an alternative valid RPC commit certificate cannot change the selected event.
+It invokes the pinned `VerifyDuplicateVote` and `VerifyLightClientAttack`, checks
+basic validity, reference time, native expiry and prior inclusion, and derives
+offenders from cryptographic attribution. The live S07 application remains closed;
+signed fixture histories and the live-adapter component check are not native
+consensus acceptance. Empty attribution remains distinct from unsupported or
+missing history. Missing dependencies in the complete offline closure refuse.
+
+For each stable pool/validator identity, eligible attributable evidence first
+included at the earliest finalized height competes by ascending
+`(reference_height, category_code, SHA256(canonical_evidence_bytes),
+historical_consensus_key_bytes)`. Codes are 1 for DuplicateVote and 2 for
+attributable LightClientAttack; fixed byte strings use unsigned lexicographic
+order. Historical consensus key and exact power join to the historical stable
+identity. The immutable reference binds genesis/configuration/rule, original
+evidence and historical context, and containing block/height/root. It records
+`ASSESSMENT_PENDING`. Later proofs, key aliases and repeated categories retain
+audit history without replacing the first reference. No runtime rotation is added.
+
+CEC eligibility is inclusive at `finalized_time <= reference_time + 6 days`,
+including nanoseconds. Native expiry independently requires both block age and
+duration to exceed the pinned thresholds at the prior committed context. Late,
+non-attributable, duplicate and unresolved dispositions remain visible. All
+observations still keep existing payout/evidence guards closed; verification is
+not clearance. Withholding evidence before its first finalized inclusion can
+influence the selected reference. Sorting offers no censorship guarantee.
+
+S07 stores bounded verdicts and references in the existing staking state/pages
+and atomic Stage/Activate writer. Original raw proofs remain in the retained
+public block closure rather than being copied into every verdict. Immutable
+historical headers/sets are reused within one authenticated batch, never across
+requests as mutable authority. The component complete-closure request retains
+the existing 2048-block and 64 MiB bounds and 128 KiB response metadata bound;
+oversized or incomplete inputs refuse. This is not a new native stopping rule.
+
+P2 must explicitly decide the historical monetary exposure height for each attack
+shape, penalty basis and post-offense growth, rounding/carries and split/merge
+invariance, later-entrant exclusion, overlapping source/destination liabilities,
+shortfall/insolvency behavior, conserved debit-to-locked-treasury collection,
+claim-specific clearance and finite hold resolution. Payouts remain disabled.
+Tombstone/key exclusion and liveness/H+2 enforcement belong to P3; general
+rotation/failover remains S08. None is authorized by the P1 reference decision.
+
 A restart reopens the same guarded node, monetary state, original identities,
 scheduled/history state and private signing history. Restoring the offline
 owner uses its original saved recovery material, authenticated PNDR services and

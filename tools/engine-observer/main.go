@@ -14,6 +14,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
+	engineevidence "github.com/cometbft/cometbft/evidence"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	rpctypes "github.com/cometbft/cometbft/rpc/core/types"
 	"github.com/cometbft/cometbft/state"
@@ -378,6 +380,9 @@ func loadNextValidators(directory string, height int64, genesis *types.GenesisDo
 	return loadNextValidatorsMode(directory, height, genesis, hash, false)
 }
 func loadNextValidatorsMode(directory string, height int64, genesis *types.GenesisDoc, hash []byte, subset bool) (*types.ValidatorSet, uint64, error) {
+	return loadNextValidatorsModeRecorded(directory, height, genesis, hash, subset, nil)
+}
+func loadNextValidatorsModeRecorded(directory string, height int64, genesis *types.GenesisDoc, hash []byte, subset bool, record func([]byte) error) (*types.ValidatorSet, uint64, error) {
 	raw, err := readBounded(filepath.Join(directory, fmt.Sprintf("validators-%d.json", height)))
 	if err != nil {
 		return nil, 0, err
@@ -420,19 +425,262 @@ func loadNextValidatorsMode(directory string, height int64, genesis *types.Genes
 	if !bytes.Equal(set.Hash(), hash) {
 		return nil, 0, errors.New("native validator export does not match signed header")
 	}
+	if record != nil {
+		if err := record(raw); err != nil {
+			return nil, 0, err
+		}
+	}
 	return set, uint64(len(raw)), nil
 }
 
 type observedEvidence struct {
-	Identity         string  `json:"identity_hex"`
-	Validator        *string `json:"validator_hex"`
-	OffenseHeight    int64   `json:"offense_height"`
-	OffenseSeconds   int64   `json:"offense_seconds"`
-	OffenseNanos     uint32  `json:"offense_nanos"`
-	FinalizedHeight  int64   `json:"finalized_height"`
-	FinalizedSeconds int64   `json:"finalized_seconds"`
-	FinalizedNanos   uint32  `json:"finalized_nanos"`
-	Kind             uint32  `json:"kind"`
+	Identity         string                `json:"identity_hex"`
+	Validator        *string               `json:"validator_hex"`
+	OffenseHeight    int64                 `json:"offense_height"`
+	OffenseSeconds   int64                 `json:"offense_seconds"`
+	OffenseNanos     uint32                `json:"offense_nanos"`
+	FinalizedHeight  int64                 `json:"finalized_height"`
+	FinalizedSeconds int64                 `json:"finalized_seconds"`
+	FinalizedNanos   uint32                `json:"finalized_nanos"`
+	Kind             uint32                `json:"kind"`
+	Verification     *evidenceVerification `json:"verification,omitempty"`
+}
+
+// No JSON constructor grants this result authority: only this pinned executable,
+// its authenticated block anchor and the complete owning history boundary do.
+// Legacy fields deliberately remain opaque so old consumers cannot treat a new
+// policy verdict as a completed penalty.
+type evidenceVerification struct {
+	Schema              string             `json:"schema"`
+	Category            uint32             `json:"category"`
+	Disposition         string             `json:"disposition"`
+	RawEvidence         string             `json:"raw_evidence_hex"`
+	InclusionHash       string             `json:"inclusion_block_hash_hex"`
+	EvidenceRoot        string             `json:"native_evidence_root_hex"`
+	HistoryDigest       string             `json:"history_digest_hex"`
+	ReferenceHeader     string             `json:"reference_header_hex"`
+	TrustedHeader       string             `json:"trusted_header_hex"`
+	ReferenceHeaderHash string             `json:"reference_header_hash_hex"`
+	TrustedHeaderHash   string             `json:"trusted_header_hash_hex"`
+	ReferenceSeconds    int64              `json:"reference_seconds"`
+	ReferenceNanos      int                `json:"reference_nanos"`
+	TrustedHeight       int64              `json:"trusted_height"`
+	UnresolvedReason    string             `json:"unresolved_reason"`
+	ConflictingHeight   int64              `json:"conflicting_height"`
+	EngineExpired       bool               `json:"engine_expired"`
+	Offenders           []evidenceOffender `json:"offenders"`
+}
+type evidenceOffender struct {
+	ConsensusKey      string `json:"consensus_key_hex"`
+	Power             int64  `json:"power"`
+	AttributionHeight int64  `json:"attribution_height"`
+}
+type evidenceHistoryEntry struct {
+	header     *types.SignedHeader
+	validators *types.ValidatorSet
+}
+type evidenceHistory struct {
+	entries   map[int64]evidenceHistoryEntry
+	committed map[string]bool
+	// Complete from genesis, rather than an arbitrary truncated lookup cache.
+	complete       bool
+	closure        hash.Hash
+	lastBlock      *types.Block
+	lastCurrent    *types.ValidatorSet
+	lastNext       *types.ValidatorSet
+	lastRows       []observedEvidence
+	boundedClosure bool
+	closureBytes   int64
+}
+
+func newEvidenceHistory(complete bool) *evidenceHistory {
+	return &evidenceHistory{entries: make(map[int64]evidenceHistoryEntry), committed: make(map[string]bool), complete: complete, closure: sha256.New()}
+}
+
+func appendClosure(h hash.Hash, raw []byte) {
+	var length [8]byte
+	binary.BigEndian.PutUint64(length[:], uint64(len(raw)))
+	h.Write(length[:])
+	h.Write(raw)
+}
+
+func (history *evidenceHistory) accountClosureBytes(size int64) error {
+	if history.boundedClosure {
+		if size < 0 || size > maxFileBytes-history.closureBytes {
+			return errors.New("evidence public closure exceeds byte bound")
+		}
+		history.closureBytes += size
+	}
+	return nil
+}
+
+// The caller already authenticated the canonical block anchor. Each dependency
+// must be a signed header on its contiguous history, never a free-standing signed
+// fork. Both replay and ABCI inspection use this same proof-owning core.
+func evidenceForChecked(block *types.Block, history *evidenceHistory, params types.EvidenceParams) ([]observedEvidence, error) {
+	return evidenceForCheckedReuse(block, history, params, true)
+}
+
+// The private uncached control changes only repeated immutable signature work;
+// it cannot bypass any validation and is never selected by process input.
+func evidenceForCheckedReuse(block *types.Block, history *evidenceHistory, params types.EvidenceParams, reuse bool) ([]observedEvidence, error) {
+	rows, err := evidenceFor(block)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(block.EvidenceHash, block.Evidence.Evidence.Hash()) {
+		return nil, errors.New("native evidence-root mismatch")
+	}
+	checkedHeaders := make(map[int64]bool)
+	authenticate := func(entry evidenceHistoryEntry) error {
+		if entry.header == nil || entry.header.Header == nil || entry.header.Commit == nil || entry.validators == nil {
+			return errors.New("incomplete authenticated evidence dependency")
+		}
+		if reuse && checkedHeaders[entry.header.Height] {
+			return nil
+		}
+		if entry.header.ValidateBasic(block.ChainID) != nil || !bytes.Equal(entry.header.ValidatorsHash, entry.validators.Hash()) || entry.validators.VerifyCommit(block.ChainID, entry.header.Commit.BlockID, entry.header.Height, entry.header.Commit) != nil {
+			return errors.New("invalid authenticated evidence header")
+		}
+		checkedHeaders[entry.header.Height] = true
+		return nil
+	}
+	seenEvidence := make(map[string]bool)
+	for i, e := range block.Evidence.Evidence {
+		if err := e.ValidateBasic(); err != nil {
+			return nil, fmt.Errorf("invalid evidence: %w", err)
+		}
+		v := &evidenceVerification{Schema: "cec-native-evidence-verdict-v1", Disposition: "unresolved", RawEvidence: hex.EncodeToString(e.Bytes()), InclusionHash: hex.EncodeToString(block.Hash()), EvidenceRoot: hex.EncodeToString(block.EvidenceHash), Offenders: []evidenceOffender{}}
+		rows[i].Verification = v
+		v.UnresolvedReason = "missing_authenticated_history"
+		if history == nil {
+			continue
+		}
+		prior, priorOK := history.entries[block.Height-1]
+		if !priorOK {
+			continue
+		}
+		ref, ok := history.entries[e.Height()]
+		if !ok {
+			continue
+		}
+		if ref.header == nil || ref.validators == nil || ref.header.Header == nil || ref.header.Commit == nil {
+			return nil, errors.New("incomplete authenticated evidence dependency")
+		}
+		if !e.Time().Equal(ref.header.Time) {
+			return nil, errors.New("evidence canonical time mismatch")
+		}
+		if err := authenticate(ref); err != nil {
+			return nil, err
+		}
+		trusted := ref
+		attributionHeight := e.Height()
+		var offenders []*types.Validator
+		switch ev := e.(type) {
+		case *types.DuplicateVoteEvidence:
+			v.Category = 1
+			if err := engineevidence.VerifyDuplicateVote(ev, block.ChainID, ref.validators); err != nil {
+				return nil, err
+			}
+			_, offender := ref.validators.GetByAddress(ev.VoteA.ValidatorAddress)
+			offenders = []*types.Validator{offender}
+		case *types.LightClientAttackEvidence:
+			v.Category = 2
+			v.ConflictingHeight = ev.ConflictingBlock.Height
+			if ev.ConflictingBlock.ChainID != block.ChainID {
+				return nil, errors.New("conflicting evidence chain mismatch")
+			}
+			if ev.ConflictingBlock.Height != e.Height() {
+				var exists bool
+				trusted, exists = history.entries[ev.ConflictingBlock.Height]
+				if !exists {
+					// Forward attacks compare the latest *prior committed* header,
+					// as the pinned pool does, not the block currently including it.
+					trusted, exists = history.entries[block.Height-1]
+					if !exists || trusted.header.Time.Before(ev.ConflictingBlock.Time) {
+						continue
+					}
+				}
+			}
+			if err := authenticate(trusted); err != nil {
+				return nil, err
+			}
+			if err := engineevidence.VerifyLightClientAttack(ev, ref.header, trusted.header, ref.validators, block.Time, params.MaxAgeDuration); err != nil {
+				return nil, err
+			}
+			offenders = ev.GetByzantineValidators(ref.validators, trusted.header)
+			if !ev.ConflictingHeaderIsInvalid(trusted.header.Header) {
+				attributionHeight = trusted.header.Height
+			}
+		default:
+			v.UnresolvedReason = "unsupported_evidence_type"
+			continue
+		}
+		refBytes, err := ref.header.Header.ToProto().Marshal()
+		if err != nil {
+			return nil, err
+		}
+		trustedBytes, err := trusted.header.Header.ToProto().Marshal()
+		if err != nil {
+			return nil, err
+		}
+		v.ReferenceHeader, v.TrustedHeader = hex.EncodeToString(refBytes), hex.EncodeToString(trustedBytes)
+		v.ReferenceHeaderHash, v.TrustedHeaderHash = hex.EncodeToString(ref.header.Hash()), hex.EncodeToString(trusted.header.Hash())
+		v.ReferenceSeconds, v.ReferenceNanos, v.TrustedHeight = ref.header.Time.Unix(), ref.header.Time.Nanosecond(), trusted.header.Height
+		closure := sha256.New()
+		for _, dependency := range []evidenceHistoryEntry{ref, trusted} {
+			h, err := dependency.header.Header.ToProto().Marshal()
+			if err != nil {
+				return nil, err
+			}
+			c, err := dependency.header.Commit.ToProto().Marshal()
+			if err != nil {
+				return nil, err
+			}
+			vp, err := dependency.validators.ToProto()
+			if err != nil {
+				return nil, err
+			}
+			vb, err := vp.Marshal()
+			if err != nil {
+				return nil, err
+			}
+			for _, raw := range [][]byte{h, c, vb} {
+				var length [8]byte
+				binary.BigEndian.PutUint64(length[:], uint64(len(raw)))
+				closure.Write(length[:])
+				closure.Write(raw)
+			}
+		}
+		v.HistoryDigest = hex.EncodeToString(closure.Sum(nil))
+		for _, offender := range offenders {
+			if offender == nil || offender.PubKey == nil || offender.PubKey.Type() != "ed25519" || len(offender.PubKey.Bytes()) != 32 || !bytes.Equal(offender.Address, offender.PubKey.Address()) {
+				return nil, errors.New("invalid derived evidence offender")
+			}
+			v.Offenders = append(v.Offenders, evidenceOffender{hex.EncodeToString(offender.PubKey.Bytes()), offender.VotingPower, attributionHeight})
+		}
+		sort.Slice(v.Offenders, func(a, b int) bool { return v.Offenders[a].ConsensusKey < v.Offenders[b].ConsensusKey })
+		v.EngineExpired = engineevidence.IsEvidenceExpired(block.Height-1, prior.header.Time, e.Height(), ref.header.Time, params)
+		switch {
+		case history.committed[string(e.Hash())] || seenEvidence[string(e.Hash())]:
+			v.Disposition = "duplicate"
+		case v.EngineExpired:
+			v.Disposition = "verified_late"
+		case len(offenders) == 0:
+			v.Disposition = "verified_non_attributable"
+		case block.Time.After(ref.header.Time.Add(6 * 24 * time.Hour)):
+			v.Disposition = "verified_late"
+		case !history.complete:
+			v.Disposition = "unresolved"
+		default:
+			v.Disposition = "verified_attributable_timely"
+		}
+		if v.Disposition != "unresolved" {
+			v.UnresolvedReason = ""
+		}
+		seenEvidence[string(e.Hash())] = true
+	}
+	return rows, nil
 }
 
 func evidenceFor(block *types.Block) ([]observedEvidence, error) {
@@ -456,6 +704,9 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 	return runFromMode(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, prefix, out, false)
 }
 func runFromMode(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer, subset bool) error {
+	return runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, prefix, out, subset, newEvidenceHistory(prefix == nil))
+}
+func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer, subset bool, history *evidenceHistory) error {
 	startHeight := int64(0)
 	if prefix != nil {
 		startHeight = prefix.Height
@@ -473,6 +724,10 @@ func runFromMode(genesisFile, expectedGenesisSHA, blockDirectory string, endHeig
 	}
 	genesis, validators, err := loadGenesis(rawGenesis)
 	if err != nil {
+		return err
+	}
+	appendClosure(history.closure, rawGenesis)
+	if err := history.accountClosureBytes(int64(len(rawGenesis))); err != nil {
 		return err
 	}
 	if subset {
@@ -520,6 +775,9 @@ func runFromMode(genesisFile, expectedGenesisSHA, blockDirectory string, endHeig
 		if err != nil {
 			return err
 		}
+		if err := history.accountClosureBytes(int64(len(blockBytes) + len(commitBytes))); err != nil {
+			return err
+		}
 		var result rpctypes.ResultBlock
 		var signed rpctypes.ResultCommit
 		if err := decodeResult(blockBytes, &result); err != nil {
@@ -544,7 +802,13 @@ func runFromMode(genesisFile, expectedGenesisSHA, blockDirectory string, endHeig
 		validators = nextValidators
 		var validatorBytes uint64
 		if !bytes.Equal(block.NextValidatorsHash, validators.Hash()) {
-			nextValidators, validatorBytes, err = loadNextValidatorsMode(blockDirectory, height+1, genesis, block.NextValidatorsHash, subset)
+			nextValidators, validatorBytes, err = loadNextValidatorsModeRecorded(blockDirectory, height+1, genesis, block.NextValidatorsHash, subset, func(raw []byte) error {
+				if err := history.accountClosureBytes(int64(len(raw))); err != nil {
+					return err
+				}
+				appendClosure(history.closure, raw)
+				return nil
+			})
 			if err != nil {
 				return err
 			}
@@ -592,9 +856,40 @@ func runFromMode(genesisFile, expectedGenesisSHA, blockDirectory string, endHeig
 			results[i] = &abci.ExecTxResult{} // CEC FinalizeBlock emits exactly this.
 		}
 		previousResults = types.NewResults(results).Hash()
-		evidence, err := evidenceFor(block)
+		// commit-N.json proves the selected tip, but is not the canonical
+		// certificate used for historical attribution: another valid round or
+		// signer subset can certify the same header. The successor commits its
+		// exact LastCommit bytes, matching the live backwards-history adapter.
+		if prior, exists := history.entries[height-1]; exists {
+			prior.header.Commit = block.LastCommit
+		}
+		evidence, err := evidenceForChecked(block, history, genesis.ConsensusParams.Evidence)
 		if err != nil {
 			return err
+		}
+		if history.boundedClosure {
+			for _, row := range evidence {
+				if row.Verification == nil || row.Verification.UnresolvedReason == "missing_authenticated_history" {
+					return errors.New("evidence closure lacks canonical successor dependency")
+				}
+			}
+		}
+		vp, err := validators.ToProto()
+		if err != nil {
+			return err
+		}
+		vb, err := vp.Marshal()
+		if err != nil {
+			return err
+		}
+		for _, raw := range [][]byte{blockBytes, commitBytes, vb} {
+			appendClosure(history.closure, raw)
+		}
+		history.entries[height] = evidenceHistoryEntry{&types.SignedHeader{Header: &block.Header}, validators}
+		history.lastBlock, history.lastRows = block, evidence
+		history.lastCurrent, history.lastNext = validators, nextValidators
+		for _, item := range block.Evidence.Evidence {
+			history.committed[string(item.Hash())] = true
 		}
 		verified := verifiedBlock{
 			Schema: "cec-native-observer-block-v2", Height: height,
@@ -627,6 +922,99 @@ func runFromMode(genesisFile, expectedGenesisSHA, blockDirectory string, endHeig
 		}
 	}
 	return writeMetadataFrame(out, 3, map[string]interface{}{"schema": "cec-native-observer-complete-v2", "verified_height": endHeight})
+}
+
+// A sealed component ledger re-executes this command from its own retained public
+// closure. It cannot recreate proof authority by deserializing a prior verdict.
+func verifyEvidenceClosure(genesisFile, sha, directory string, height int64, out io.Writer, subset bool) error {
+	history := newEvidenceHistory(true)
+	history.boundedClosure = true
+	if err := runFromModeHistory(genesisFile, sha, directory, height, nil, io.Discard, subset, history); err != nil {
+		return err
+	}
+	block := history.lastBlock
+	return writeMetadataFrame(out, 1, struct {
+		Schema       string              `json:"schema"`
+		GenesisSHA   string              `json:"genesis_sha256"`
+		ChainID      string              `json:"chain_id"`
+		Height       int64               `json:"height"`
+		BlockHash    string              `json:"block_hash_hex"`
+		Seconds      int64               `json:"time_seconds"`
+		Nanos        int                 `json:"time_nanos"`
+		EvidenceHash string              `json:"native_evidence_hash_hex"`
+		Closure      string              `json:"closure_digest_hex"`
+		Evidence     []observedEvidence  `json:"native_evidence"`
+		AppHash      string              `json:"header_app_hash_hex"`
+		Current      []evidenceValidator `json:"current_validators"`
+		Next         []evidenceValidator `json:"next_validators"`
+	}{"cec-s07-evidence-v1", sha, block.ChainID, height, hex.EncodeToString(block.Hash()), block.Time.Unix(), block.Time.Nanosecond(), digest(block.EvidenceHash), hex.EncodeToString(history.closure.Sum(nil)), history.lastRows, hex.EncodeToString(block.AppHash), evidenceSetWire(history.lastCurrent), evidenceSetWire(history.lastNext)})
+}
+
+type evidenceValidator struct {
+	ConsensusKey string `json:"consensus_key_hex"`
+	Power        int64  `json:"power"`
+}
+
+func evidenceSetWire(set *types.ValidatorSet) []evidenceValidator {
+	result := make([]evidenceValidator, 0, len(set.Validators))
+	for _, v := range set.Validators {
+		result = append(result, evidenceValidator{ConsensusKey: hex.EncodeToString(v.PubKey.Bytes()), Power: v.VotingPower})
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].ConsensusKey < result[j].ConsensusKey })
+	return result
+}
+
+// Build a bounded immutable snapshot by walking backwards from the ABCI-pinned
+// containing block. Hash links authenticate canonical ancestry; each fresh set
+// export must match that header and verify every prior commit signature. A
+// truncated snapshot is never treated as complete committed-evidence history.
+func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fetch func(int64) (*rpctypes.ResultBlock, error), fetchVals func(int64) (*types.ValidatorSet, error)) (*evidenceHistory, error) {
+	if len(block.Evidence.Evidence) == 0 || block.Height > maxReplayBatch {
+		return nil, nil
+	}
+	history := newEvidenceHistory(true)
+	next := block
+	for height := block.Height - 1; height >= 1; height-- {
+		result, err := fetch(height)
+		if err != nil {
+			return nil, err
+		}
+		prior := result.Block
+		if prior == nil || prior.ValidateBasic() != nil || prior.Height != height || prior.ChainID != genesis.ChainID || !result.BlockID.Equals(next.LastBlockID) || !bytes.Equal(prior.Hash(), next.LastBlockID.Hash) || !bytes.Equal(prior.NextValidatorsHash, next.ValidatorsHash) || !bytes.Equal(prior.ConsensusHash, genesis.ConsensusParams.Hash()) {
+			return nil, errors.New("evidence historical ancestry mismatch")
+		}
+		parts, err := prior.MakePartSet(types.BlockPartSizeBytes)
+		if err != nil || !parts.Header().Equals(next.LastBlockID.PartSetHeader) {
+			return nil, errors.New("evidence historical parts mismatch")
+		}
+		vals, err := fetchVals(height)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(vals.Hash(), prior.ValidatorsHash) || vals.VerifyCommit(genesis.ChainID, next.LastBlockID, height, next.LastCommit) != nil {
+			return nil, errors.New("evidence historical authority mismatch")
+		}
+		median, err := state.MedianTime(next.LastCommit, vals)
+		if err != nil || !median.Equal(next.Time) || !next.Time.After(prior.Time) {
+			return nil, errors.New("evidence historical median time mismatch")
+		}
+		if height == 1 {
+			initialVals := make([]*types.Validator, len(genesis.Validators))
+			for i, v := range genesis.Validators {
+				initialVals[i] = types.NewValidator(v.PubKey, v.Power)
+			}
+			initial := types.NewValidatorSet(initialVals)
+			if !bytes.Equal(initial.Hash(), vals.Hash()) || !prior.Time.Equal(genesis.GenesisTime) || !prior.LastBlockID.IsZero() {
+				return nil, errors.New("evidence historical genesis mismatch")
+			}
+		}
+		history.entries[height] = evidenceHistoryEntry{&types.SignedHeader{Header: &prior.Header, Commit: next.LastCommit}, vals}
+		for _, e := range prior.Evidence.Evidence {
+			history.committed[string(e.Hash())] = true
+		}
+		next = prior
+	}
+	return history, nil
 }
 
 const maxReplayMetadata = 128 * 1024
@@ -821,7 +1209,9 @@ func inspectFinalizedBlockMode(genesisFile, sha, rpc, expectedHash string, heigh
 	endpoint.Path = "/block"
 	endpoint.RawQuery = "height=" + strconv.FormatInt(height, 10)
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return errors.New("RPC redirect refused") }}
+	var historyReadBytes int64
 	fetch := func(at int64) (*rpctypes.ResultBlock, error) {
+		endpoint.Path = "/block"
 		endpoint.RawQuery = "height=" + strconv.FormatInt(at, 10)
 		response, err := client.Get(endpoint.String())
 		if err != nil {
@@ -834,6 +1224,10 @@ func inspectFinalizedBlockMode(genesisFile, sha, rpc, expectedHash string, heigh
 		body, err := io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
 		if err != nil || int64(len(body)) > maxFileBytes {
 			return nil, errors.New("native block response exceeds bound")
+		}
+		historyReadBytes += int64(len(body))
+		if historyReadBytes > maxFileBytes {
+			return nil, errors.New("native evidence history byte bound")
 		}
 		var result rpctypes.ResultBlock
 		if err = decodeResult(body, &result); err != nil {
@@ -890,7 +1284,46 @@ func inspectFinalizedBlockMode(genesisFile, sha, rpc, expectedHash string, heigh
 			return errors.New("invalid finalized median timestamp")
 		}
 	}
-	evidence, err := evidenceFor(block)
+	fetchVals := func(at int64) (*types.ValidatorSet, error) {
+		var validators []*types.Validator
+		for page := 1; page <= 1+maxValidators/100; page++ {
+			endpoint.Path = "/validators"
+			endpoint.RawQuery = "height=" + strconv.FormatInt(at, 10) + "&per_page=100&page=" + strconv.Itoa(page)
+			response, err := client.Get(endpoint.String())
+			if err != nil {
+				return nil, err
+			}
+			body, readErr := io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
+			response.Body.Close()
+			historyReadBytes += int64(len(body))
+			if readErr != nil || response.StatusCode != http.StatusOK || historyReadBytes > maxFileBytes {
+				return nil, errors.New("bounded evidence validator response")
+			}
+			var result rpctypes.ResultValidators
+			if decodeResult(body, &result) != nil || result.BlockHeight != at || result.Count != len(result.Validators) || result.Count < 1 || result.Total < 1 || result.Total > maxValidators || len(validators)+result.Count > result.Total {
+				return nil, errors.New("invalid evidence validator page")
+			}
+			validators = append(validators, result.Validators...)
+			if len(validators) == result.Total {
+				seen := map[string]bool{}
+				var total int64
+				for _, v := range validators {
+					if v == nil || v.PubKey == nil || v.PubKey.Type() != "ed25519" || len(v.PubKey.Bytes()) != 32 || !bytes.Equal(v.Address, v.PubKey.Address()) || v.VotingPower <= 0 || v.VotingPower > types.MaxTotalVotingPower-total || seen[string(v.Address)] {
+						return nil, errors.New("invalid evidence historical validator")
+					}
+					total += v.VotingPower
+					seen[string(v.Address)] = true
+				}
+				return types.NewValidatorSet(validators), nil
+			}
+		}
+		return nil, errors.New("incomplete evidence validator pagination")
+	}
+	history, err := finalizedEvidenceHistory(block, genesis, fetch, fetchVals)
+	if err != nil {
+		return err
+	}
+	evidence, err := evidenceForChecked(block, history, genesis.ConsensusParams.Evidence)
 	if err != nil {
 		return err
 	}
@@ -923,8 +1356,15 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	nanos := flags.Int("time-nanos", 0, "ABCI finalized nanos")
 	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
 	subset := flags.Bool("s06-known-subset", false, "reviewed S06 original-key subset verifier capability")
+	verifyEvidence := flags.Bool("verify-evidence", false, "verify complete retained signed public evidence closure from genesis")
 	if flags.Parse(arguments) != nil || flags.NArg() != 0 {
 		return errors.New("invalid observer arguments")
+	}
+	if *verifyEvidence {
+		if *inspect || *inspectPrefixOnly || *finalized || *suffix || *streamV2 || *rpc != "" || *blockHash != "" || *seconds != 0 || *nanos != 0 {
+			return errors.New("invalid evidence closure mode")
+		}
+		return verifyEvidenceClosure(*genesis, *genesisSHA, *blocks, *height, output, *subset)
 	}
 	if *subset {
 		raw, err := readBounded(*genesis)

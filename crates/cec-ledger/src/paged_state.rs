@@ -535,6 +535,7 @@ pub struct PagedLedger {
     descriptor: Arc<NetworkDescriptor>,
     head: PagedStateDescriptor,
     staking: Option<crate::staking::State>,
+    evidence_verifier: Option<Arc<crate::evidence_verifier::EvidenceVerifier>>,
     stores: Vec<PageStore>,
     work: PagedLedgerWork,
     tree: PagedCommitmentTree,
@@ -545,6 +546,15 @@ pub struct PagedLedger {
     publication_budget: Option<page_store::PublicationBudget>,
 }
 impl PagedLedger {
+    /// Process-local verifier binding; persisted records carry no trust token.
+    pub fn bind_evidence_verifier(
+        &mut self,
+        verifier: Arc<crate::evidence_verifier::EvidenceVerifier>,
+    ) -> Result<()> {
+        crate::check_evidence_verifier_binding(&self.descriptor, &verifier)?;
+        self.evidence_verifier = Some(verifier);
+        Ok(())
+    }
     pub fn set_publication_budget(&mut self, budget: Option<page_store::PublicationBudget>) {
         for store in &mut self.stores {
             store.set_publication_budget(budget.clone());
@@ -784,7 +794,9 @@ impl PagedLedger {
         measure(&mut observation, Stage::DescriptorSummaryValidation, |_| {
             let head = PagedStateDescriptor {
                 block_context: ledger.block_context(),
-                native_genesis_sha: if ledger.descriptor().swaps_enabled() {
+                native_genesis_sha: if ledger.descriptor().swaps_enabled()
+                    || ledger.descriptor().dpos_s07_core()
+                {
                     ledger.descriptor().native_genesis_sha()
                 } else {
                     None
@@ -810,6 +822,7 @@ impl PagedLedger {
                 descriptor: Arc::new(ledger.descriptor().clone()),
                 head,
                 staking: ledger.staking().cloned(),
+                evidence_verifier: ledger.evidence_verifier.clone(),
                 stores,
                 work: PagedLedgerWork::default(),
                 tree,
@@ -850,12 +863,14 @@ impl PagedLedger {
         if genesis.height() != 0 {
             return Err(LedgerError::Genesis);
         }
-        Self::open_selected(
+        let mut opened = Self::open_selected(
             directory,
             genesis.descriptor().clone(),
             head,
             page_store::ReadAccess::SharedReadOnly,
-        )
+        )?;
+        opened.evidence_verifier = genesis.evidence_verifier.clone();
+        Ok(opened)
     }
     fn open_selected(
         directory: &Path,
@@ -864,9 +879,10 @@ impl PagedLedger {
         access: page_store::ReadAccess,
     ) -> Result<Self> {
         head.check_shape()?;
-        if (descriptor.swaps_enabled() && descriptor.native_genesis_sha().is_none())
+        let native_bound = descriptor.swaps_enabled() || descriptor.dpos_s07_core();
+        if (native_bound && descriptor.native_genesis_sha().is_none())
             || head.native_genesis_sha
-                != if descriptor.swaps_enabled() {
+                != if native_bound {
                     descriptor.native_genesis_sha()
                 } else {
                     None
@@ -976,6 +992,7 @@ impl PagedLedger {
             descriptor: Arc::new(descriptor),
             head: head.clone(),
             staking,
+            evidence_verifier: None,
             stores,
             work: PagedLedgerWork::default(),
             tree,
@@ -1138,9 +1155,18 @@ impl PagedLedger {
         self.last_candidate_tree_work = Some(TreePageWork::default());
         let descriptor = self.descriptor.clone();
         let context = self.context();
+        let checked = crate::verify_native_evidence(
+            &descriptor,
+            self.evidence_verifier.as_deref(),
+            context,
+            self.state_hash(),
+            block,
+            native,
+        )?;
         let evaluation = Evaluator::new(self, &descriptor, context)
             .with_block_context(block)
             .with_native_context(native)
+            .with_checked_evidence(checked)
             .evaluate(crypto, block.height, entries)?;
         self.materialize(evaluation, entries)
     }

@@ -431,6 +431,11 @@ func TestFinalizedBlockInspectionAuthenticatesCompleteEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/validators" && r.URL.Query().Get("height") == "1" {
+			raw, _ := cmtjson.Marshal(rpctypes.ResultValidators{BlockHeight: 1, Validators: old.Validators, Count: len(old.Validators), Total: len(old.Validators)})
+			w.Write(raw)
+			return
+		}
 		if r.URL.Path != "/block" {
 			t.Error("wrong exact RPC path")
 		}

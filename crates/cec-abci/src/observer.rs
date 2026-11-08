@@ -520,9 +520,17 @@ struct NativeEvidence {
     finalized_seconds: u64,
     finalized_nanos: u32,
     kind: u32,
+    // DATA only. Preparation obtains its own sealed verdict from the exact
+    // retained closure; neither a full-stream nor suffix JSON verdict is trusted.
+    #[serde(default)]
+    verification: Option<serde_json::Value>,
 }
 impl NativeEvidence {
-    fn checked(self, context: BlockContext) -> Result<ObservedEvidence, ReplayError> {
+    fn checked(
+        self,
+        context: BlockContext,
+        s07_component: bool,
+    ) -> Result<ObservedEvidence, ReplayError> {
         let seconds = u64::try_from(context.time.ok_or(ReplayError::Evidence)?.seconds)
             .map_err(|_| ReplayError::Evidence)?;
         if self.finalized_height != context.height
@@ -534,6 +542,9 @@ impl NativeEvidence {
             || (self.offense_seconds, self.offense_nanos) > (seconds, self.finalized_nanos)
             || self.kind != 0
             || self.validator_hex.is_some()
+            || self.verification.as_ref().is_some_and(|value| {
+                !s07_component || value["schema"] != "cec-native-evidence-verdict-v1"
+            })
         {
             return Err(ReplayError::Evidence);
         }
@@ -630,7 +641,8 @@ fn full_width_powers(
 // otherwise correctly signed RPC-supplied voting-power vector.
 fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
     let profile = staking.config().local_profile;
-    profile == cec_ledger::native_context::swap_core_profile()
+    profile == cec_ledger::staking::s07_profile()
+        || profile == cec_ledger::native_context::swap_core_profile()
         || profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
         || profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
@@ -724,7 +736,9 @@ pub(crate) fn inspect_finalized_native(
     entries: &[Vec<u8>],
     staking: &cec_ledger::staking::State,
 ) -> Result<NativeBlockInput, ReplayError> {
-    if !supported_native_staking(staking) {
+    if !supported_native_staking(staking)
+        || staking.config().local_profile == cec_ledger::staking::s07_profile()
+    {
         return Err(ReplayError::Evidence);
     }
     let time = context.time.ok_or(ReplayError::Evidence)?;
@@ -838,7 +852,7 @@ pub(crate) fn inspect_finalized_native(
         evidence: inspected
             .native_evidence
             .into_iter()
-            .map(|item| item.checked(context))
+            .map(|item| item.checked(context, false))
             .collect::<Result<Vec<_>, _>>()?,
     };
     check_staking_authority(Some(staking), context.height, &input)?;
@@ -874,6 +888,10 @@ pub(crate) fn replay_batch_controlled(
 ) -> Result<CompletedBatch, ReplayError> {
     let mut work = ReplayWork::default();
     let result = (|| {
+        let s07_component = genesis.ledger().descriptor().dpos_s07_core();
+        if s07_component && !genesis.ledger().evidence_history_matches(blocks_directory) {
+            return Err(ReplayError::Evidence);
+        }
         if genesis
             .ledger()
             .staking()
@@ -982,6 +1000,11 @@ pub(crate) fn replay_batch_controlled(
                 || block.prefix.validators_hash_hex != prefix.next_validators_hash_hex
                 || block.validator_bytes > 64 * 1024 * 1024
                 || block.native_evidence.len() > cec_ledger::staking::MAX_CLAIMS
+                || (!s07_component
+                    && block
+                        .native_evidence
+                        .iter()
+                        .any(|item| item.verification.is_some()))
                 || (genesis.ledger().staking().is_none()
                     && (block
                         .prefix
@@ -1042,7 +1065,7 @@ pub(crate) fn replay_batch_controlled(
                     block
                         .native_evidence
                         .into_iter()
-                        .map(|item| item.checked(context))
+                        .map(|item| item.checked(context, s07_component))
                         .collect::<Result<Vec<_>, _>>()?
                 } else {
                     Vec::new()
@@ -1526,8 +1549,41 @@ mod dpos_native_input_tests {
             finalized_seconds: 100,
             finalized_nanos: 1,
             kind: 0,
+            verification: None,
         }
     }
+    #[test]
+    fn s07_stream_verdict_data_never_changes_opaque_observations() {
+        let context = BlockContext {
+            height: 3,
+            engine_hash: Some([2; 32]),
+            time: Some(ConsensusTime {
+                seconds: 100,
+                nanos: 1,
+            }),
+        };
+        let expected = opaque().checked(context, false).unwrap();
+        // Suffix verification can lack earlier history. Its disposition is DATA
+        // and cannot change the input sent to the ledger's complete verifier.
+        for disposition in ["verified-attributable", "unresolved"] {
+            let mut row = opaque();
+            row.verification = Some(serde_json::json!({
+                "schema": "cec-native-evidence-verdict-v1",
+                "disposition": disposition,
+            }));
+            assert_eq!(row.checked(context, true).unwrap(), expected);
+            let mut legacy = opaque();
+            legacy.verification = Some(serde_json::json!({
+                "schema": "cec-native-evidence-verdict-v1",
+                "disposition": disposition,
+            }));
+            assert!(legacy.checked(context, false).is_err());
+        }
+        let mut unknown = opaque();
+        unknown.verification = Some(serde_json::json!({"schema": "future-evidence"}));
+        assert!(unknown.checked(context, true).is_err());
+    }
+
     #[test]
     fn opaque_native_evidence_preserves_hold_and_refuses_substituted_finality() {
         let context = BlockContext {
@@ -1538,7 +1594,7 @@ mod dpos_native_input_tests {
                 nanos: 1,
             }),
         };
-        let checked = opaque().checked(context).unwrap();
+        let checked = opaque().checked(context, false).unwrap();
         assert_eq!(checked.identity, [1; 32]);
         assert_eq!(checked.validator, None);
         assert_eq!((checked.offense_height, checked.finalized_height), (2, 3));
@@ -1550,14 +1606,17 @@ mod dpos_native_input_tests {
                 2 => evidence.offense_height = 4,
                 _ => evidence.validator_hex = Some(hex::encode([3; 32])),
             }
-            assert!(evidence.checked(context).is_err());
+            assert!(evidence.checked(context, false).is_err());
         }
         assert!(
             opaque()
-                .checked(BlockContext {
-                    time: None,
-                    ..context
-                })
+                .checked(
+                    BlockContext {
+                        time: None,
+                        ..context
+                    },
+                    false
+                )
                 .is_err()
         );
     }

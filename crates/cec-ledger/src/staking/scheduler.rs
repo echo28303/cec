@@ -363,6 +363,7 @@ impl State {
     /// ONLY the common ledger's authenticated finalized/replay path calls this.
     /// Ingest the complete native evidence set before E and any owner closure.
     /// The common ledger keeps this prepared clone private until finish and activation.
+    #[cfg(test)]
     pub(crate) fn begin_finalized(
         &mut self,
         height: u64,
@@ -372,6 +373,28 @@ impl State {
         evidence_hash: Id,
         evidence: &[ObservedEvidence],
     ) -> Result<BlockEffects> {
+        self.begin_finalized_checked(height, seconds, nanos, block, evidence_hash, evidence, None)
+    }
+    pub(crate) fn begin_finalized_checked(
+        &mut self,
+        height: u64,
+        seconds: u64,
+        nanos: u32,
+        block: Id,
+        evidence_hash: Id,
+        evidence: &[ObservedEvidence],
+        checked: Option<&crate::evidence_verifier::CheckedEvidenceBatch>,
+    ) -> Result<BlockEffects> {
+        if checked.is_some_and(|batch| {
+            !batch.matches_block(height, seconds, nanos, block, evidence_hash, evidence)
+        }) {
+            return Err(Reject::Context);
+        }
+        if (self.config.local_profile == s07_profile() && !evidence.is_empty() && checked.is_none())
+            || (self.config.local_profile != s07_profile() && checked.is_some())
+        {
+            return Err(Reject::Authorization);
+        }
         if (self.config.reward_only() && !evidence.is_empty())
             || self.in_progress.is_some()
             || height != self.height.checked_add(1).ok_or(Reject::Bounds)?
@@ -394,7 +417,11 @@ impl State {
                 || e.offense_height < next.config.initial_height
                 || e.offense_height > height
                 || e.offense_seconds > seconds
-                || next.evidence.iter().any(|old| old.identity == e.identity)
+                || next.evidence.iter().any(|old| {
+                    old.identity == e.identity
+                        && (next.config.local_profile != s07_profile()
+                            || old.finalized_height == height)
+                })
                 || next.evidence.len() >= MAX_CLAIMS
             {
                 return Err(Reject::Context);
@@ -418,6 +445,9 @@ impl State {
                 allocations: BTreeMap::new(),
             },
         );
+        if let Some(checked) = checked {
+            next.ingest_checked_evidence(height, block, evidence, checked.records())?;
+        }
         next.settle_entries(height, seconds, nanos, block)?;
         let mut exits = Vec::new();
         if let Some(scheduled) = next.schedules.remove(&height) {

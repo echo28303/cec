@@ -1,0 +1,479 @@
+//! Pinned serious-evidence verification. Retained files and decoded verdicts are
+//! DATA; only a completed invocation over the exact authenticated closure creates
+//! the private batch consumed by the reducer. No mutable authority is cached.
+use crate::{
+    BlockContext, Id, LedgerError, NativeBlockInput, NativePower, Result,
+    native_verifier::{NativeExecutable, NativeProcess},
+    staking::{
+        EvidenceCategory, EvidenceDisposition, EvidenceOffender, EvidenceVerdict, ObservedEvidence,
+    },
+};
+use cec_core::wire::Context;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+const VERIFY_BUDGET: Duration = Duration::from_secs(120);
+
+/// One inspected executable inode and independently selected public-history root.
+/// Opening this object does not verify history; every request does that afresh.
+pub struct EvidenceVerifier {
+    executable: Arc<NativeExecutable>,
+    genesis: PathBuf,
+    history: PathBuf,
+    genesis_sha: Id,
+}
+impl EvidenceVerifier {
+    pub fn open(binary: &Path, genesis: &Path, history: &Path, genesis_sha: Id) -> Result<Self> {
+        if genesis_sha == [0; 32] || !genesis.is_file() || !history.is_dir() {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        let executable = NativeExecutable::pin_s07_controlled(
+            binary,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + VERIFY_BUDGET,
+        )?;
+        Self::from_pinned(Arc::new(executable), genesis, history, genesis_sha)
+    }
+    pub fn from_pinned(
+        executable: Arc<NativeExecutable>,
+        genesis: &Path,
+        history: &Path,
+        genesis_sha: Id,
+    ) -> Result<Self> {
+        if !executable.s07_evidence()
+            || genesis_sha == [0; 32]
+            || !genesis.is_file()
+            || !history.is_dir()
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        Ok(Self {
+            executable,
+            genesis: genesis
+                .canonicalize()
+                .map_err(|_| LedgerError::PublicStateIo)?,
+            history: history
+                .canonicalize()
+                .map_err(|_| LedgerError::PublicStateIo)?,
+            genesis_sha,
+        })
+    }
+    pub fn genesis_sha(&self) -> Id {
+        self.genesis_sha
+    }
+    pub(crate) fn history_matches(&self, path: &Path) -> bool {
+        path.canonicalize().is_ok_and(|path| path == self.history)
+    }
+
+    pub(crate) fn verify(
+        &self,
+        context: Context,
+        native_genesis: Id,
+        parent: Id,
+        block: BlockContext,
+        native: &NativeBlockInput,
+    ) -> Result<CheckedEvidenceBatch> {
+        if native_genesis != self.genesis_sha || parent == [0; 32] {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        native.encode()?;
+        let genesis_sha = hex::encode(native_genesis);
+        let height = block.height.to_string();
+        let arguments = [
+            OsStr::new("--verify-evidence"),
+            OsStr::new("--genesis"),
+            self.genesis.as_os_str(),
+            OsStr::new("--genesis-sha256"),
+            OsStr::new(&genesis_sha),
+            OsStr::new("--blocks"),
+            self.history.as_os_str(),
+            OsStr::new("--height"),
+            OsStr::new(&height),
+        ];
+        let mut process = NativeProcess::spawn_pinned(
+            &self.executable,
+            &arguments,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + VERIFY_BUDGET,
+        )?;
+        let data: BatchData = process.frame_json(1)?;
+        process.finish()?;
+        let time = block.time.ok_or(LedgerError::PublicStateCorrupt)?;
+        let seconds = u64::try_from(time.seconds).map_err(|_| LedgerError::PublicStateCorrupt)?;
+        if data.schema != "cec-s07-evidence-v1"
+            || id(&data.genesis_sha256)? != native_genesis
+            || data.chain_id != format!("cec0-{}", &hex::encode(context.config)[..40])
+            || data.height != block.height
+            || Some(id(&data.block_hash_hex)?) != block.engine_hash
+            || id(&data.header_app_hash_hex)? != parent
+            || data.time_seconds != seconds
+            || data.time_nanos != time.nanos
+            || id(&data.native_evidence_hash_hex)? != native.evidence_hash
+            || data.native_evidence.len() != native.evidence.len()
+            || powers(data.current_validators)? != sorted_powers(&native.current)
+            || powers(data.next_validators)? != sorted_powers(&native.next)
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        // Exact export-byte provenance is DATA, not consensus state: another
+        // valid RPC certificate/JSON representation must not change a verdict.
+        id(&data.closure_digest_hex)?;
+        let mut records = Vec::with_capacity(data.native_evidence.len());
+        for (row, observed) in data.native_evidence.into_iter().zip(&native.evidence) {
+            records.push(row.checked(
+                observed,
+                block.engine_hash.unwrap(),
+                native.evidence_hash,
+            )?);
+        }
+        Ok(CheckedEvidenceBatch {
+            block,
+            evidence_hash: native.evidence_hash,
+            evidence: native.evidence.clone(),
+            records,
+        })
+    }
+}
+
+/// No public constructor, no Deserialize, no decoded or caller validity flag.
+/// ```compile_fail
+/// use cec_ledger::evidence_verifier::CheckedEvidenceBatch;
+/// fn forge() { let _ = CheckedEvidenceBatch { records: vec![] }; }
+/// ```
+pub struct CheckedEvidenceBatch {
+    block: BlockContext,
+    evidence_hash: Id,
+    evidence: Vec<ObservedEvidence>,
+    records: Vec<EvidenceVerdict>,
+}
+impl CheckedEvidenceBatch {
+    pub(crate) fn records(&self) -> &[EvidenceVerdict] {
+        &self.records
+    }
+    pub(crate) fn matches_block(
+        &self,
+        height: u64,
+        seconds: u64,
+        nanos: u32,
+        block: Id,
+        evidence_hash: Id,
+        evidence: &[ObservedEvidence],
+    ) -> bool {
+        self.block.height == height
+            && self.block.engine_hash == Some(block)
+            && self
+                .block
+                .time
+                .is_some_and(|t| u64::try_from(t.seconds).ok() == Some(seconds) && t.nanos == nanos)
+            && self.evidence_hash == evidence_hash
+            && self.evidence == evidence
+    }
+    #[cfg(test)]
+    pub(crate) fn from_test_records(
+        height: u64,
+        seconds: u64,
+        nanos: u32,
+        block: Id,
+        hash: Id,
+        evidence: &[ObservedEvidence],
+        records: Vec<EvidenceVerdict>,
+    ) -> Self {
+        Self {
+            block: BlockContext {
+                height,
+                engine_hash: Some(block),
+                time: Some(crate::ConsensusTime {
+                    seconds: seconds.try_into().unwrap(),
+                    nanos,
+                }),
+            },
+            evidence_hash: hash,
+            evidence: evidence.to_vec(),
+            records,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchData {
+    schema: String,
+    genesis_sha256: String,
+    chain_id: String,
+    height: u64,
+    block_hash_hex: String,
+    header_app_hash_hex: String,
+    time_seconds: u64,
+    time_nanos: u32,
+    native_evidence_hash_hex: String,
+    closure_digest_hex: String,
+    current_validators: Vec<PowerData>,
+    next_validators: Vec<PowerData>,
+    native_evidence: Vec<ObservationData>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PowerData {
+    consensus_key_hex: String,
+    power: u64,
+}
+fn sorted_powers(raw: &[NativePower]) -> Vec<(Id, u64)> {
+    let mut powers = raw
+        .iter()
+        .map(|p| (p.consensus, p.power))
+        .collect::<Vec<_>>();
+    powers.sort();
+    powers
+}
+fn powers(raw: Vec<PowerData>) -> Result<Vec<(Id, u64)>> {
+    if raw.is_empty() || raw.len() > 1024 {
+        return Err(LedgerError::PublicStateCorrupt);
+    }
+    let mut powers = raw
+        .into_iter()
+        .map(|p| Ok((id(&p.consensus_key_hex)?, p.power)))
+        .collect::<Result<Vec<_>>>()?;
+    powers.sort();
+    if powers.iter().any(|p| p.1 == 0) || powers.windows(2).any(|p| p[0].0 == p[1].0) {
+        return Err(LedgerError::PublicStateCorrupt);
+    }
+    Ok(powers)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservationData {
+    identity_hex: String,
+    validator_hex: Option<String>,
+    kind: u32,
+    offense_height: u64,
+    offense_seconds: u64,
+    offense_nanos: u32,
+    finalized_height: u64,
+    finalized_seconds: u64,
+    finalized_nanos: u32,
+    verification: VerdictData,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerdictData {
+    schema: String,
+    category: u32,
+    disposition: String,
+    raw_evidence_hex: String,
+    inclusion_block_hash_hex: String,
+    native_evidence_root_hex: String,
+    history_digest_hex: String,
+    reference_header_hex: String,
+    trusted_header_hex: String,
+    reference_header_hash_hex: String,
+    trusted_header_hash_hex: String,
+    reference_seconds: u64,
+    reference_nanos: u32,
+    trusted_height: u64,
+    unresolved_reason: String,
+    conflicting_height: u64,
+    engine_expired: bool,
+    offenders: Vec<OffenderData>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OffenderData {
+    consensus_key_hex: String,
+    power: u64,
+    attribution_height: u64,
+}
+impl ObservationData {
+    fn checked(
+        self,
+        observed: &ObservedEvidence,
+        block: Id,
+        evidence_hash: Id,
+    ) -> Result<EvidenceVerdict> {
+        let actual = ObservedEvidence {
+            identity: id(&self.identity_hex)?,
+            validator: None,
+            offense_height: self.offense_height,
+            offense_seconds: self.offense_seconds,
+            offense_nanos: self.offense_nanos,
+            finalized_height: self.finalized_height,
+            finalized_seconds: self.finalized_seconds,
+            finalized_nanos: self.finalized_nanos,
+            kind: 0,
+        };
+        let v = self.verification;
+        let evidence = bytes(&v.raw_evidence_hex, 64 * 1024)?;
+        if self.kind != 0
+            || self.validator_hex.is_some()
+            || actual != *observed
+            || v.schema != "cec-native-evidence-verdict-v1"
+            || evidence.is_empty()
+            || <Id>::from(Sha256::digest(&evidence)) != observed.identity
+            || id(&v.inclusion_block_hash_hex)? != block
+            || <Id>::from(Sha256::digest(id(&v.native_evidence_root_hex)?)) != evidence_hash
+            || v.offenders.len() > crate::staking::MAX_EVIDENCE_OFFENDERS
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        let category = match v.category {
+            0 => None,
+            1 => Some(EvidenceCategory::DuplicateVote),
+            2 => Some(EvidenceCategory::AttributableLightClientAttack),
+            _ => return Err(LedgerError::PublicStateCorrupt),
+        };
+        let disposition = match v.disposition.as_str() {
+            "verified_attributable_timely" => EvidenceDisposition::VerifiedTimely,
+            "verified_late" => EvidenceDisposition::VerifiedLate,
+            "verified_non_attributable" => EvidenceDisposition::VerifiedNonAttributable,
+            "duplicate" => EvidenceDisposition::DuplicateAlreadyRecorded,
+            "unresolved" if v.unresolved_reason == "unsupported_evidence_type" => {
+                EvidenceDisposition::UnresolvedUnsupported
+            }
+            // A complete retained closure must never silently lose a dependency.
+            _ => return Err(LedgerError::PublicStateCorrupt),
+        };
+        let unresolved = disposition == EvidenceDisposition::UnresolvedUnsupported;
+        if !unresolved
+            && (!v.unresolved_reason.is_empty()
+                || category.is_none()
+                || v.reference_seconds != observed.offense_seconds
+                || v.reference_nanos != observed.offense_nanos
+                || bytes(&v.reference_header_hex, 4096)?.is_empty()
+                || bytes(&v.trusted_header_hex, 4096)?.is_empty())
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        if !unresolved {
+            id(&v.reference_header_hash_hex)?;
+        }
+        let offenders = v
+            .offenders
+            .into_iter()
+            .map(|o| {
+                Ok(EvidenceOffender {
+                    consensus: id(&o.consensus_key_hex)?,
+                    power: o.power,
+                    attribution_height: o.attribution_height,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if offenders
+            .windows(2)
+            .any(|w| w[0].consensus >= w[1].consensus)
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        Ok(EvidenceVerdict {
+            identity: observed.identity,
+            category,
+            disposition,
+            engine_expired: v.engine_expired,
+            reference_height: observed.offense_height,
+            reference_seconds: observed.offense_seconds,
+            reference_nanos: observed.offense_nanos,
+            conflicting_height: (v.conflicting_height != 0).then_some(v.conflicting_height),
+            trusted_height: v.trusted_height,
+            trusted_header: if unresolved {
+                [0; 32]
+            } else {
+                id(&v.trusted_header_hash_hex)?
+            },
+            history_digest: if unresolved {
+                cec_nam::digest(
+                    b"CEC/DPoS/unsupported-evidence-context/v1",
+                    &[&evidence, &block, &evidence_hash],
+                )
+            } else {
+                id(&v.history_digest_hex)?
+            },
+            offenders,
+        })
+    }
+}
+fn bytes(value: &str, maximum: usize) -> Result<Vec<u8>> {
+    if value.len() > maximum * 2
+        || !value.len().is_multiple_of(2)
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(LedgerError::PublicStateCorrupt);
+    }
+    hex::decode(value).map_err(|_| LedgerError::PublicStateCorrupt)
+}
+fn id(value: &str) -> Result<Id> {
+    let id: Id = bytes(value, 32)?
+        .try_into()
+        .map_err(|_| LedgerError::PublicStateCorrupt)?;
+    if id == [0; 32] {
+        return Err(LedgerError::PublicStateCorrupt);
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Mapping DATA is not verification. This checks the consensus record uses
+    /// canonical context, independent of incidental public export-file hashes.
+    #[test]
+    fn unsupported_record_uses_canonical_context_and_refuses_substitution() {
+        let raw = [17u8; 20];
+        let block = [19; 32];
+        let root = [20; 32];
+        let evidence_hash = Sha256::digest(root).into();
+        let observed = ObservedEvidence {
+            identity: Sha256::digest(raw).into(),
+            validator: None,
+            kind: 0,
+            offense_height: 1,
+            offense_seconds: 1,
+            offense_nanos: 0,
+            finalized_height: 2,
+            finalized_seconds: 2,
+            finalized_nanos: 0,
+        };
+        let data = serde_json::json!({
+            "identity_hex": hex::encode(observed.identity), "validator_hex": null, "kind": 0,
+            "offense_height":1,"offense_seconds":1,"offense_nanos":0,
+            "finalized_height":2,"finalized_seconds":2,"finalized_nanos":0,
+            "verification": {"schema":"cec-native-evidence-verdict-v1","category":0,
+                "disposition":"unresolved", "raw_evidence_hex":hex::encode(raw),
+                "inclusion_block_hash_hex":hex::encode(block),"native_evidence_root_hex":hex::encode(root),
+                "history_digest_hex":"", "reference_header_hex":"", "trusted_header_hex":"",
+                "reference_header_hash_hex":"", "trusted_header_hash_hex":"",
+                "reference_seconds":0,"reference_nanos":0,"trusted_height":0,
+                "unresolved_reason":"unsupported_evidence_type","conflicting_height":0,
+                "engine_expired":false,"offenders":[]}
+        });
+        let check = |data: serde_json::Value| {
+            serde_json::from_value::<ObservationData>(data)
+                .unwrap()
+                .checked(&observed, block, evidence_hash)
+        };
+        let expected = check(data.clone()).unwrap();
+        let mut incidental = data.clone();
+        incidental["verification"]["history_digest_hex"] = serde_json::json!("aa".repeat(32));
+        assert_eq!(check(incidental).unwrap(), expected);
+        assert_eq!(
+            expected.history_digest,
+            cec_nam::digest(
+                b"CEC/DPoS/unsupported-evidence-context/v1",
+                &[&raw, &block, &evidence_hash]
+            )
+        );
+        let mut missing = data.clone();
+        missing["verification"]["unresolved_reason"] =
+            serde_json::json!("missing_authenticated_history");
+        assert!(check(missing).is_err());
+        let mut wrong = data;
+        wrong["verification"]["raw_evidence_hex"] = serde_json::json!("00");
+        assert!(check(wrong).is_err());
+    }
+}
