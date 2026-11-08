@@ -2336,7 +2336,7 @@ class S06FastControllerTests(unittest.TestCase):
     def test_tail_continuation_requires_redeem_original_attempt_and_consumed_cuts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary); ns,runner,prior,_,_,_=self.fee_component_fixture(root)
-            scope=self.load(root,'completion_component_budget'); now=prior['deadline_ns']+10**9
+            scope=self.load(root,'completion_component_budget','move_confirmation_continuation'); now=prior['deadline_ns']+10**9
             scope.update(ROOTS=(Path('/unused'),root),os=os,__file__=str(DRIVER.with_name('dpos-s06.py')),
                 time=types.SimpleNamespace(monotonic_ns=lambda:now))
             names=['results/fee-transfer-batch-controller-started.json','results/fee-transfer-batch-continuation-started.json',
@@ -2415,6 +2415,45 @@ class S06FastControllerTests(unittest.TestCase):
             previous_selection.write_bytes(kept)
             (root/'results/completion-tail-read-admission-started.json').write_text('{}')
             with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_BOUNDED_UNUSED_WINDOW$'):validate_read()
+
+            # The publication correction retains completed payout evidence and
+            # the failed resident request; it cannot renew a payout gate.
+            (root/'results/completion-tail-read-admission-started.json').write_text(json.dumps(dict(selection_sha256=ns['sha'](selection))))
+            extra=['results/completion-fee-intakes.json','results/completion-fee-intakes-authorization.json',
+                'results/completion-fee-intakes-started.json','results/completion-tail-read-admission.json',
+                'results/completion-tail-read-admission-authorization.json','results/completion-tail-read-admission-started.json',
+                'results/payout-tail-read-admission-started.json',
+                'results/readiness-gate-transfer-exact-redeemed-note-onward-tail-read-admission.json',
+                's06-exact-redeemed-note-onward-attempt-2-actor.json',
+                'results/exact-redeemed-note-onward.json','results/exact-redeemed-note-onward-inputs.json',
+                'results/snapshot-exact-redeemed-note-onward-received-1.json',
+                'results/snapshot-exact-redeemed-note-onward-received-2.json',
+                's06-exact-redeemed-note-onward-received-owner-1-snapshot.json',
+                's06-exact-redeemed-note-onward-received-owner-2-snapshot.json',
+                'results/readiness-gate-restored-realize-move-submit.json']
+            for name in extra:
+                if not (root/name).exists():(root/name).write_text('{}')
+            for epoch,gate in [(674,'transfer-exact-redeemed-note-onward-tail-read-admission'),(716,'restored-realize-move-submit')]:
+                path=root/'results'/f'handover-{epoch}.json'
+                path.write_text(json.dumps(dict(gate_label=gate)));extra.append(str(path.relative_to(root)))
+            permit=S06ConfirmationContinuationTests.permit_fixture(root,now+5200*10**9)
+            extra.append('results/restored-realize-move-confirmation-continuation.json')
+            bindings=dict(value['bindings'],**{name:ns['sha'](root/name) for name in extra},**permit['bindings'])
+            approval.update(stage='tail-publication',work_seconds=5200)
+            approval.pop('payout_continuation_seconds');approval.pop('maximum_new_payout_cuts')
+            authorization=root/'results/completion-tail-publication-authorization.json'
+            authorization.write_text(json.dumps(approval))
+            value=dict(value,stage='tail-publication',bindings=bindings,deadline_ns=now+5200*10**9,
+                authorization_sha256=ns['sha'](authorization))
+            selection=root/'results/completion-tail-publication.json';selection.write_text(json.dumps(value))
+            def validate_publication():return scope['completion_component_budget'](root,ns['sha'](selection),runner.original_global_deadline_ns,
+                runner.owner_build,approval['provider_daemon_build_id'],'tail-publication')
+            self.assertEqual(validate_publication(),value)
+            payout=root/'results/exact-redeemed-note-onward.json';kept=payout.read_bytes();payout.write_text('{"changed":true}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_RETAINED_BINDINGS$'):validate_publication()
+            payout.write_bytes(kept)
+            (root/'results/restored-realize-move-confirmation-continuation-started.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_CONFIRMATION_CONTINUATION_ALREADY_USED$'):validate_publication()
 
     def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2886,6 +2925,91 @@ class S06ResidentControllerTests(unittest.TestCase):
                 self.assertTrue(all(p.read_bytes()==raw for p,raw in retained.items()))
 
 
+
+
+class S06ConfirmationContinuationTests(unittest.TestCase):
+    load = S06FastControllerTests.load
+
+    @staticmethod
+    def permit_fixture(root,deadline):
+        label='restored-realize-move';plan='11'*32;tx='22'*32
+        for directory in ('requests','results'):(root/directory).mkdir(exist_ok=True)
+        names=[f'{directory}/{label}-{suffix}.json' for suffix in ('session','prepare','prove','submit')
+               for directory in ('requests','results')]
+        names += [f's06-{label}-session-actor.json',f'results/{label}-session-finished.json',
+                  f'requests/{label}-confirmed.json',f'requests/{label}-confirmed.retained']
+        for name in names:(root/name).write_text('{}')
+        (root/'results'/f'{label}-prepare.json').write_text(json.dumps(dict(response=dict(staking=dict(plan=plan)))))
+        (root/'results'/f'{label}-session.json').write_text(json.dumps(dict(identity=dict(original_deadline_monotonic_ns='1'))))
+        (root/'requests'/f'{label}-confirmed.json').write_text(json.dumps(dict(schema='cec-dpos-s06-command-v1',
+            label=label+'-confirmed',owner=1,operation=dict(op='confirm',plan=plan))))
+        permit=dict(schema='cec-dpos-s06-confirmation-continuation-v1',root=str(root),label=label,owner=1,
+            plan=plan,transaction=tx,candidate_sha256=hashlib.sha256(b'candidate').hexdigest(),deadline_ns=deadline,
+            original_deadline_ns=1,actor_label=f's06-{label}-confirmed',
+            bindings={name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in names})
+        (root/'results'/f'{label}-confirmation-continuation.json').write_text(json.dumps(permit))
+        return permit
+
+    def test_continuation_joins_original_request_and_refuses_changed_or_renewed_bindings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);permit=self.permit_fixture(root,100)
+            ns=self.load(root,'move_confirmation_continuation')
+            self.assertEqual(ns['move_confirmation_continuation'](root,100),permit)
+            with self.assertRaisesRegex(RuntimeError,'^S06_CONFIRMATION_CONTINUATION_BINDINGS$'):
+                ns['move_confirmation_continuation'](root,101)
+            original=root/'requests/restored-realize-move-confirmed.retained';original.write_text('replacement')
+            with self.assertRaisesRegex(RuntimeError,'^S06_CONFIRMATION_CONTINUATION_BINDINGS$'):
+                ns['move_confirmation_continuation'](root,100)
+
+    def test_selected_original_confirm_requires_healthy_stop_and_exact_export_witness(self):
+        for fault in (None,'ordinary-confirm','failed-actor','new-proof','different-export','incomplete','lost-result'):
+            with self.subTest(fault=fault),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);permit=self.permit_fixture(root,100)
+                ns=self.load(root,'move_confirmation_continuation','settle_confirmation_continuation','settle')
+                selected=dict(bindings=permit['bindings']);selection=root/'results/completion-tail-publication.json'
+                selection.write_text(json.dumps(selected));calls=[]
+                preserved={root/name:(root/name).read_bytes() for name in permit['bindings']}
+                runner=types.SimpleNamespace(completion_stage='tail-publication',completion_component_budget=selected,
+                    capture=types.SimpleNamespace(deadline_ns=100))
+                runner.settle_confirmation_continuation=types.MethodType(ns['settle_confirmation_continuation'],runner)
+                def step(name,**env):
+                    self.assertEqual(name,'owner-session-confirmation');calls.append(name)
+                    self.assertEqual(env['CEC_DPOS_S06_REQUEST'],str(root/'requests/restored-realize-move-confirmed.json'))
+                    self.assertEqual(env['CEC_NAM_PHASE_DEADLINE_NS'],'100');self.assertNotIn('CEC_DPOS_S06_SESSION',env)
+                    (root/'results/restored-realize-move-confirmation-continuation-started.json').write_text('{}')
+                    if fault=='lost-result':raise RuntimeError('UNKNOWN_ORIGINAL_ONLY')
+                    label=permit['label'];actor=f's06-{label}-confirmed-actor.json'
+                    (root/actor).write_text(json.dumps(dict(outcome='failed' if fault=='failed-actor' else 'stopped',
+                        terminal_error=None,terminal_stage=None,terminal_wallet_error=None,
+                        proof_jobs_started=1 if fault=='new-proof' else 0,network_jobs_started=0,worker_failures=0)))
+                    confirmation=dict(schema='cec-dpos-confirmation-observation-v1',plan=permit['plan'],transaction=permit['transaction'],
+                        action=17,height=9,outputs=1,payout_atoms=0,payout_nullifier=None,reserve_result=None,
+                        completed=fault!='incomplete',freshness='current')
+                    if fault=='ordinary-confirm':
+                        for key in ('schema','completed','freshness'):confirmation.pop(key)
+                    confirmed=root/'results'/f'{label}-confirmed.json';confirmed.write_text(json.dumps(dict(
+                        response=dict(status='observed',error_code=None,staking=confirmation))))
+                    candidate=root/'results'/f'{label}-prove-candidate.json'
+                    candidate.write_text(json.dumps(dict(transaction=permit['transaction'],candidate_sha256=permit['candidate_sha256'],
+                        candidate_b64=__import__('base64').b64encode(b'foreign' if fault=='different-export' else b'candidate').decode())))
+                    witness=dict(schema='cec-dpos-s06-confirmation-continuation-finished-v1',label=label,owner=1,
+                        plan=permit['plan'],transaction=permit['transaction'],height=9,operation_complete=True,
+                        continuation_sha256=ns['sha'](root/'results'/f'{label}-confirmation-continuation.json'),
+                        actor_report=actor,actor_report_sha256=ns['sha'](root/actor),confirmed_sha256=ns['sha'](confirmed),
+                        candidate_export_sha256=ns['sha'](candidate))
+                    (root/'results'/f'{label}-confirmation-continuation-finished.json').write_text(json.dumps(witness))
+                runner.step=step
+                def forbidden():self.fail('continuation evaluated replacement operation')
+                if fault in (None,'ordinary-confirm'):
+                    self.assertEqual(ns['settle'](runner,permit['label'],1,forbidden)['transaction'],permit['transaction'])
+                    self.assertEqual(ns['settle'](runner,permit['label'],1,forbidden)['height'],9)
+                else:
+                    with self.assertRaises(RuntimeError):ns['settle'](runner,permit['label'],1,forbidden)
+                    if fault=='lost-result':
+                        with self.assertRaisesRegex(RuntimeError,'^S06_CONFIRMATION_CONTINUATION_ALREADY_USED$'):
+                            ns['settle'](runner,permit['label'],1,forbidden)
+                self.assertEqual(calls,['owner-session-confirmation'])
+                self.assertTrue(all(path.read_bytes()==raw for path,raw in preserved.items()))
 
 
 class S06SnapshotProducerLineageTests(unittest.TestCase):
