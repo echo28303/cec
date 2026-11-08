@@ -1839,7 +1839,7 @@ class S06FastControllerTests(unittest.TestCase):
             def add_argument(self,*a,**kw):pass
             def parse_args(self):return selected
         ns['argparse'] = types.SimpleNamespace(ArgumentParser=lambda **kw:Parser())
-        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None,provider_daemon_build=None,fee_continuation=False)
+        selected = types.SimpleNamespace(root=roots[0],action='cold-preflight',controller_build='pinned',owner_build=None,provider_daemon_build=None,fee_continuation=False,completion_stage=None)
         ns['main'](); self.assertEqual(events,[dict(cold=True)])
         for root,action,error in [(roots[0],'run','S06_CONTROLLER_ACTION'),
                                   (Path('/retired/run-04'),'cold-preflight','S06_EXACT_ROOT')]:
@@ -2227,6 +2227,48 @@ class S06FastControllerTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'^'+error+'$'):validate()
                 self.assertFalse((root/'results/fee-transfer-batch-controller-started.json').exists())
 
+    def test_completion_component_preserves_prior_results_roles_and_one_use(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            ns,runner,prior,_,_,_=self.fee_component_fixture(root)
+            scope=self.load(root,'completion_component_budget')
+            now=prior['deadline_ns']+10**9
+            scope.update(ROOTS=(Path('/unused'),root),os=os,__file__=str(DRIVER.with_name('dpos-s06.py')),
+                time=types.SimpleNamespace(monotonic_ns=lambda:now))
+            bindings=dict(prior['bindings'],**prior['previous_records'],**prior['completed'])
+            for name in ('results/fee-transfer-batch-controller-started.json',
+                         'results/fee-transfer-batch-continuation-started.json',
+                         'results/retain-exact-redemption-fee.json'):(root/name).write_text('{}')
+            for name in ('results/fee-transfer-batch-continuation.json','results/fee-transfer-batch-authorization.json',
+                         'results/fee-transfer-batch-controller-started.json','results/fee-transfer-batch-continuation-started.json',
+                         'results/retain-exact-redemption-fee.json'):bindings[name]=ns['sha'](root/name)
+            authorization=root/'results/completion-fee-intakes-authorization.json'
+            approval=dict(schema='cec-dpos-s06-completion-authorization-v1',root=str(root),stage='fee-intakes',
+                owner_authorization='I approve for you to continue until this goal is complete.',
+                controller_sha256=ns['sha'](Path(scope['__file__'])),owner_build_id=runner.owner_build,
+                provider_daemon_build_id=runner.controller_correction['provider_daemon_build_id'],
+                work_seconds=2400,cleanup_seconds=60)
+            authorization.write_text(json.dumps(approval))
+            value=dict(schema='cec-dpos-s06-completion-component-v1',root=str(root),stage='fee-intakes',bindings=bindings,
+                owner_build_id=approval['owner_build_id'],provider_daemon_build_id=approval['provider_daemon_build_id'],
+                issued_ns=now,deadline_ns=now+2400*10**9,original_global_deadline_ns=runner.original_global_deadline_ns,
+                authorization_sha256=ns['sha'](authorization))
+            selection=root/'results/completion-fee-intakes.json'
+            def validate(value=value):
+                selection.write_text(json.dumps(value))
+                return scope['completion_component_budget'](root,ns['sha'](selection),runner.original_global_deadline_ns,
+                    runner.owner_build,approval['provider_daemon_build_id'],'fee-intakes')
+            self.assertEqual(validate(),value)
+            for changed,code in [(dict(value,deadline_ns=value['deadline_ns']+1),'S06_COMPLETION_BOUNDED_UNUSED_WINDOW'),
+                                 (dict(value,owner_build_id='foreign'),'S06_COMPLETION_BOUND_AUTHORIZATION'),
+                                 (dict(value,original_global_deadline_ns=0),'S06_COMPLETION_RETAINED_BINDINGS')]:
+                with self.assertRaisesRegex(RuntimeError,'^'+code+'$'):validate(changed)
+            kept=root/'results/retain-exact-redemption-fee.json';original=kept.read_bytes();kept.write_text('{"changed":true}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_RETAINED_BINDINGS$'):validate()
+            kept.write_bytes(original)
+            (root/'results/completion-fee-intakes-started.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_COMPLETION_BOUNDED_UNUSED_WINDOW$'):validate()
+
     def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -2291,6 +2333,30 @@ class S06FastControllerTests(unittest.TestCase):
 
 class S06ControllerReuseTests(unittest.TestCase):
     load = S06FastControllerTests.load
+
+    def test_completed_transfer_missing_inputs_only_exports_then_intakes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); (root/'requests').mkdir(); (root/'results').mkdir()
+            ns=self.load(root,'transfer'); calls=[]; label='original'; tx='11'*32
+            (root/'results/original.json').write_text(json.dumps(dict(transaction=tx,amount=98,fee=1)))
+            def step(phase,**options):
+                self.assertEqual(phase,'transfer-export-completed')
+                self.assertNotIn('native_ready_gate',options)
+                calls.append(phase)
+                (root/'results/original-inputs.json').write_text(json.dumps(dict(inputs=['22'*32])))
+            def snapshot(label,owners):calls.append((label,owners))
+            runner=types.SimpleNamespace(plan=dict(offered_fee_atoms=1),step=step,snapshot=snapshot,
+                transfer_gate=lambda *args:self.fail('completed payment entered financial gate'),
+                api=lambda *args,**kw:dict(status='CHECKPOINTED',checkpoint_height=9),height=lambda:10,
+                until=lambda action,condition,*args,**kwargs: action())
+            self.assertEqual(ns['transfer'](runner,label,1,2,98),tx)
+            self.assertEqual(calls,['transfer-export-completed',('original-received',(1,2))])
+            (root/'results/original-inputs.json').unlink()
+            def refuse(*args,**kwargs):raise RuntimeError('BAD_PUBLIC_ARTIFACT')
+            runner.step=refuse
+            with self.assertRaisesRegex(RuntimeError,'^BAD_PUBLIC_ARTIFACT$'):
+                ns['transfer'](runner,label,1,2,98)
+            self.assertFalse((root/'results/original-inputs.json').exists())
 
     def test_prepare_prove_retain_original_terms_without_duplicate_check(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -235,8 +235,64 @@ def fee_component_budget(root, digest, original_deadline, owner_build, provider_
     return value
 
 
+def completion_component_budget(root, digest, original_deadline, owner_build, provider_build, stage):
+    """Explicit remaining-goal component; older windows never change."""
+    need(root == ROOTS[1] and stage in ('fee-intakes','tail'), 'S06_COMPLETION_STAGE')
+    path = root/'results'/f'completion-{stage}.json'
+    authorization = root/'results'/f'completion-{stage}-authorization.json'
+    need(path.is_file() and sha(path) == digest and authorization.is_file(),
+         'S06_COMPLETION_EXPLICIT_SELECTION')
+    value,approval = read(path),read(authorization)
+    prior_path = root/'results/fee-transfer-batch-continuation.json'
+    prior = read(prior_path)
+    need(prior.get('schema') == 'cec-dpos-s06-fee-batch-continuation-v1'
+         and prior.get('root') == str(root)
+         and prior.get('authorization_sha256') == sha(root/'results/fee-transfer-batch-authorization.json'),
+         'S06_COMPLETION_PRIOR_SELECTION')
+    # Preserve every historical pin and already completed recovery/Close fact.
+    bindings = dict(prior['bindings'],**prior['previous_records'],**prior['completed'])
+    for name in ('results/fee-transfer-batch-continuation.json',
+                 'results/fee-transfer-batch-authorization.json',
+                 'results/fee-transfer-batch-controller-started.json',
+                 'results/fee-transfer-batch-continuation-started.json',
+                 'results/retain-exact-redemption-fee.json'):
+        bindings[name] = sha(root/name)
+    if stage == 'tail':
+        for name in ('results/fee-transfer-continuation-complete.json',
+                     'results/retain-exact-redemption-fee-inputs.json',
+                     'results/snapshot-retain-exact-redemption-fee-received-1.json',
+                     'results/snapshot-retain-exact-redemption-fee-received-2.json',
+                     's06-retain-exact-redemption-fee-received-owner-1-snapshot.json',
+                     's06-retain-exact-redemption-fee-received-owner-2-snapshot.json'):
+            bindings[name] = sha(root/name)
+    need(value.get('schema') == 'cec-dpos-s06-completion-component-v1'
+         and value.get('root') == str(root) and value.get('stage') == stage
+         and value.get('bindings') == bindings
+         and all(digest == sha(root/name) for name,digest in bindings.items())
+         and value.get('original_global_deadline_ns') == prior.get('original_global_deadline_ns') == original_deadline,
+         'S06_COMPLETION_RETAINED_BINDINGS')
+    need(approval.get('schema') == 'cec-dpos-s06-completion-authorization-v1'
+         and approval.get('owner_authorization') == 'I approve for you to continue until this goal is complete.'
+         and approval.get('root') == str(root) and approval.get('stage') == stage
+         and approval.get('controller_sha256') == sha(Path(__file__))
+         and approval.get('owner_build_id') == value.get('owner_build_id') == owner_build
+         and approval.get('provider_daemon_build_id') == value.get('provider_daemon_build_id') == provider_build
+         and owner_build is not None and provider_build is not None
+         and value.get('authorization_sha256') == sha(authorization),
+         'S06_COMPLETION_BOUND_AUTHORIZATION')
+    issued,deadline,seconds = value.get('issued_ns'),value.get('deadline_ns'),approval.get('work_seconds')
+    need(type(issued) is int and type(deadline) is int and type(seconds) is int
+         and 0 < seconds <= (2400 if stage == 'fee-intakes' else 14400)
+         and prior['deadline_ns'] <= issued <= time.monotonic_ns() < deadline
+         and deadline-issued == seconds*10**9 and approval.get('cleanup_seconds') == 60
+         and not os.path.lexists(root/'results'/f'completion-{stage}-started.json')
+         and not (root/'result.json').exists(), 'S06_COMPLETION_BOUNDED_UNUSED_WINDOW')
+    return value
+
+
 class Journey(base.Journey):
-    def __init__(self, controller_build=None, owner_build=None, provider_daemon_build=None, fee_continuation=False):
+    def __init__(self, controller_build=None, owner_build=None, provider_daemon_build=None, fee_continuation=False,
+                 completion_stage=None):
         root = base.ROOT
         runtime = read(root/'runtime.json')
         need(runtime.get('schema') == 'cec-dpos-s06-runtime-v1','S06_RUNTIME')
@@ -253,6 +309,8 @@ class Journey(base.Journey):
         self.controller_selection = None
         self.fee_component_budget = None
         self.fee_continuation = fee_continuation
+        self.completion_stage = completion_stage
+        self.completion_component_budget = None
         retained_deadline = None
         self.owner_build = owner_build
         if controller_build is None:
@@ -282,15 +340,22 @@ class Journey(base.Journey):
                 ticks_ns = prior['start_ticks']*10**9//os.sysconf('SC_CLK_TCK')
                 limit_ns = policy(root/'reviewed-plan.json')['controller_seconds']*10**9
                 allowance = supplement['provenance'].get('fee_component_budget_sha256')
+                completion = supplement['provenance'].get('completion_component_budget_sha256')
                 need(prior['deadline_ns'] <= ticks_ns+limit_ns
-                     and (time.monotonic_ns() < prior['deadline_ns'] or allowance is not None),
+                     and (time.monotonic_ns() < prior['deadline_ns'] or allowance is not None or completion is not None),
                      'S06_ORIGINAL_CONTROLLER_DEADLINE_BOUND')
+                need(allowance is None or completion is None, 'S06_ONE_SELECTED_ALLOWANCE')
                 retained_deadline = prior['deadline_ns']
                 if allowance is not None:
                     need(fee_continuation, 'S06_FEE_COMPONENT_REQUIRES_FEE_MODE')
                     self.fee_component_budget = fee_component_budget(root,allowance,prior['deadline_ns'],
                         owner_build,provider_daemon_build)
                     retained_deadline = self.fee_component_budget['deadline_ns']
+                if completion is not None:
+                    need(not fee_continuation, 'S06_COMPLETION_SEPARATE_FROM_FEE_ATTEMPT')
+                    self.completion_component_budget = completion_component_budget(root,completion,prior['deadline_ns'],
+                        owner_build,provider_daemon_build,completion_stage)
+                    retained_deadline = self.completion_component_budget['deadline_ns']
             self.controller_correction = dict(schema='cec-dpos-s06-controller-selection-v1',
                 build_id=controller_build,build=supplement,controller_sha256=sha(Path(__file__)),
                 owner_build_id=owner_build,
@@ -327,6 +392,15 @@ class Journey(base.Journey):
             save(root/'results/fee-transfer-batch-controller-started.json',dict(
                 schema='cec-dpos-s06-fee-component-started-v1',controller_build_id=controller_build,
                 selection_sha256=sha(root/'results/fee-transfer-batch-continuation.json'),
+                deadline_ns=self.capture.deadline_ns,original_global_deadline_ns=self.original_global_deadline_ns))
+        need(completion_stage is None or self.completion_component_budget is not None,
+             'S06_COMPLETION_REQUIRES_EXPLICIT_ALLOWANCE')
+        if self.completion_component_budget is not None:
+            base.stopped_owned_handles(self.run)
+            self.original_global_deadline_ns = self.completion_component_budget['original_global_deadline_ns']
+            save(root/'results'/f'completion-{completion_stage}-started.json',dict(
+                schema='cec-dpos-s06-completion-started-v1',controller_build_id=controller_build,
+                selection_sha256=sha(root/'results'/f'completion-{completion_stage}.json'),
                 deadline_ns=self.capture.deadline_ns,original_global_deadline_ns=self.original_global_deadline_ns))
         self.active_indices = [1,2,3] if (root/'operator-offline.json').exists() else [0,1,2,3]
         self.ordinal = time.time_ns()
@@ -1210,7 +1284,12 @@ class Journey(base.Journey):
                  and any(row['origin'] == record['transaction'] and row['asset'] == '00'*32
                      and int(row['amount']) == amount for row in read(intake)['notes']),'S06_RETAINED_TRANSFER_INTAKE')
             return record['transaction']
-        if not (prior.exists() and (root/'results'/f'{label}-inputs.json').exists()):
+        if prior.exists() and not (root/'results'/f'{label}-inputs.json').exists():
+            # The original transaction already reached the checkpoint query.
+            # Recover its public input export without an owner actor, readiness
+            # handover or any financial continuation.
+            self.step('transfer-export-completed',CEC_DPOS_S06_REQUEST=str(path))
+        elif not prior.exists():
             self.step('transfer',native_ready_gate=self.transfer_gate(label),CEC_DPOS_S06_REQUEST=str(path))
         tx = read(root/'results'/f'{label}.json')['transaction']
         def included():
@@ -1525,7 +1604,7 @@ class Journey(base.Journey):
             selected = self.snapshot('retain-exact-redemption-fee-received',owners=(1,2))
             need(selected['height'] >= closed_exit['height'],'S06_FEE_SELECTION_AFTER_CLOSE')
             need(int(read(root/'s06-retain-exact-redemption-fee-received-owner-1-snapshot.json')['balances']['00'*32]) == retained_fees,'S06_EXACT_FEE_BEFORE_REDEMPTION')
-            if getattr(self,'fee_continuation',False):
+            if getattr(self,'fee_continuation',False) or getattr(self,'completion_stage',None) == 'fee-intakes':
                 save(root/'results/fee-transfer-continuation-complete.json',dict(
                     status='FEE_SELECTION_COMPLETE_MAIN_NOT_COMPLETE',
                     transaction=read(root/'results/retain-exact-redemption-fee.json')['transaction'],
@@ -1637,6 +1716,7 @@ def main():
     parser.add_argument('--controller-build')
     parser.add_argument('--provider-daemon-build',help='explicit server-only supplemental artifact; original enrolled worker pins stay unchanged')
     parser.add_argument('--fee-continuation',action='store_true',help='separately approved bounded original fee transfer and intakes only; stop before Redeem')
+    parser.add_argument('--completion-stage',choices=('fee-intakes','tail'),help='explicitly selected bounded remaining-goal component')
     args = parser.parse_args()
     need(args.root in ROOTS and args.root.is_absolute() and not args.root.is_symlink(),'S06_EXACT_ROOT')
     base.ROOT = args.root
@@ -1653,6 +1733,10 @@ def main():
          'S06_FEE_CONTINUATION_REQUIRES_EXPLICIT_SUPPLEMENTS')
     need(not args.fee_continuation or not (args.root/'results/fee-transfer-continuation-complete.json').exists(),
          'S06_FEE_CONTINUATION_ALREADY_COMPLETE')
+    need(args.completion_stage is None or (args.root == ROOTS[1] and args.action == 'resume'
+         and args.controller_build is not None and args.owner_build is not None
+         and args.provider_daemon_build is not None and not args.fee_continuation),
+         'S06_COMPLETION_REQUIRES_EXPLICIT_RESUME')
     if args.action == 'prepare':
         need(args.roles and args.plan and args.engine_guard_candidate,'S06_PREPARE_INPUTS')
         prepare(args)
@@ -1660,7 +1744,8 @@ def main():
         if args.root == ROOTS[1] and args.action in ('run','resume'):
             require_unbound_owner_ipc(args.root)
         journey = Journey(controller_build=args.controller_build,owner_build=args.owner_build,
-                          provider_daemon_build=args.provider_daemon_build,fee_continuation=args.fee_continuation)
+                          provider_daemon_build=args.provider_daemon_build,fee_continuation=args.fee_continuation,
+                          completion_stage=args.completion_stage)
         journey.fee_continuation = args.fee_continuation
         if args.fee_continuation:
             gate = journey.transfer_gate('retain-exact-redemption-fee')
@@ -1675,7 +1760,7 @@ def main():
                 need(frozen['status'] == 'PASS' and frozen['controller_sha256'] == journey.original_controller_sha256
                      and frozen['clock'] == journey.plan['clock']
                      and frozen['roles'] == journey.runtime['roles'],'S06_COLD_PREFLIGHT_FIRST')
-            if args.fee_continuation:execute_fee_continuation(journey)
+            if args.fee_continuation or args.completion_stage is not None:execute_fee_continuation(journey)
             else:journey.execute_s06(cold=args.action == 'cold-preflight')
 
 if __name__ == '__main__':

@@ -26,6 +26,7 @@ enum TransferPhase {
     Prepare,
     Complete,
     ObserveOriginal,
+    ExportCompleted,
 }
 
 fn session_process_start(pid: u32) -> Check<String> {
@@ -311,18 +312,18 @@ fn confirmed_candidate_lineage(
     })
 }
 
-fn confirmed_public_candidate(
+fn public_candidate(
     artifact: &Value,
-    expected: &ConfirmedCandidate,
+    transaction: Id,
     context: &cec_nam::operation::Context,
-) -> Check<Value> {
+) -> Check<cec_nam::operation::Candidate> {
     need(
         artifact.as_object().is_some_and(|fields| {
             fields.len() == 3
                 && ["tx_id_hex", "kind", "artifact_b64"]
                     .iter()
                     .all(|name| fields.contains_key(*name))
-        }) && artifact["tx_id_hex"] == hex::encode(expected.transaction)
+        }) && artifact["tx_id_hex"] == hex::encode(transaction)
             && artifact["kind"] == json!(cec_api::ArtifactKind::Payment),
         "S06_EXPORT_PUBLIC_ARTIFACT",
     )?;
@@ -340,19 +341,62 @@ fn confirmed_public_candidate(
     need(
         ck(candidate.encode(), "S06_EXPORT_PUBLIC_CANDIDATE")? == raw
             && cec_api::encode(&raw) == encoded
-            && ck(candidate.identity(), "S06_EXPORT_PUBLIC_CANDIDATE")? == expected.transaction
-            && candidate.body.context == *context
-            && matches!(
-                candidate.body.kind,
-                cec_nam::operation::Kind::DposClaim { .. }
-            )
-            && <Id>::from(Sha256::digest(&raw)) == expected.candidate_sha256,
+            && ck(candidate.identity(), "S06_EXPORT_PUBLIC_CANDIDATE")? == transaction
+            && candidate.body.context == *context,
+        "S06_EXPORT_PUBLIC_BINDING",
+    )?;
+    Ok(candidate)
+}
+
+fn confirmed_public_candidate(
+    artifact: &Value,
+    expected: &ConfirmedCandidate,
+    context: &cec_nam::operation::Context,
+) -> Check<Value> {
+    let candidate = public_candidate(artifact, expected.transaction, context)?;
+    need(
+        matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::DposClaim { .. }
+        ) && <Id>::from(Sha256::digest(ck(
+            candidate.encode(),
+            "S06_EXPORT_PUBLIC_CANDIDATE",
+        )?)) == expected.candidate_sha256,
         "S06_EXPORT_PUBLIC_BINDING",
     )?;
     Ok(
-        json!({"transaction":hex::encode(expected.transaction),"candidate_b64":encoded,
+        json!({"transaction":hex::encode(expected.transaction),"candidate_b64":artifact["artifact_b64"],
         "candidate_sha256":hex::encode(expected.candidate_sha256)}),
     )
+}
+
+fn completed_transfer_inputs(
+    artifact: &Value,
+    transaction: Id,
+    fee: u64,
+    required: Option<&str>,
+    context: &cec_nam::operation::Context,
+) -> Check<Value> {
+    let candidate = public_candidate(artifact, transaction, context)?;
+    need(
+        matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer)
+            && candidate.body.fee == fee,
+        "S06_EXPORT_TRANSFER_KIND_FEE",
+    )?;
+    // The ordinary owner candidate checks bind these to sorted intent.inputs.
+    // This exports public DATA only. Signed history and paired intakes still
+    // establish inclusion, spending and recipient/change eligibility.
+    let inputs: Vec<_> = candidate
+        .body
+        .nullifiers
+        .iter()
+        .map(|id| hex::encode(id.bytes()))
+        .collect();
+    need(
+        !inputs.is_empty() && required.is_none_or(|wanted| inputs == [wanted]),
+        "S06_EXACT_REDEEMED_NOTE_SPENT",
+    )?;
+    Ok(json!({"inputs":inputs,"required_input":required}))
 }
 
 #[cfg(test)]
@@ -474,6 +518,55 @@ mod confirmed_public_export_tests {
         );
         [prepared, proved, submitted, confirmed]
     }
+    #[test]
+    fn completed_transfer_exports_only_the_exact_public_input_set() {
+        let mut candidate = wire();
+        candidate.body.kind = Kind::Transfer;
+        candidate.body.outputs = vec![field(10)];
+        candidate.body.fee = 1;
+        let tx = candidate.identity().unwrap();
+        let original = artifact(&candidate);
+        let required = hex::encode(candidate.body.nullifiers[0].bytes());
+        let export = |value: &Value, transaction, fee, required| {
+            completed_transfer_inputs(value, transaction, fee, required, &candidate.body.context)
+        };
+        assert_eq!(
+            export(&original, tx, 1, Some(required.as_str())).unwrap(),
+            json!({"inputs":[required],"required_input":required})
+        );
+        assert!(export(&original, tx, 1, None).is_ok());
+        assert!(export(&original, [99; 32], 1, None).is_err());
+        assert!(export(&original, tx, 2, None).is_err());
+        let wrong_input = "99".repeat(32);
+        assert!(export(&original, tx, 1, Some(&wrong_input)).is_err());
+        let mut wrong_context = candidate.body.context.clone();
+        wrong_context.genesis[0] ^= 1;
+        assert!(completed_transfer_inputs(&original, tx, 1, None, &wrong_context).is_err());
+        let staking = wire();
+        assert!(export(&artifact(&staking), staking.identity().unwrap(), 0, None).is_err());
+        let mut extra = original.clone();
+        extra["unknown"] = json!(true);
+        assert!(export(&extra, tx, 1, None).is_err());
+        let mut crossed = candidate.clone();
+        crossed.proof[0] ^= 1;
+        let mut crossed_artifact = artifact(&crossed);
+        crossed_artifact["tx_id_hex"] = original["tx_id_hex"].clone();
+        assert!(export(&crossed_artifact, tx, 1, None).is_err());
+        let mut multiple = candidate.clone();
+        multiple.body.nullifiers.push(field(13));
+        let multiple_tx = multiple.identity().unwrap();
+        assert!(export(&artifact(&multiple), multiple_tx, 1, None).is_ok());
+        assert!(
+            export(
+                &artifact(&multiple),
+                multiple_tx,
+                1,
+                Some(required.as_str())
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn full_confirm_lineage_accepts_only_exact_completed_records() {
         let candidate = wire();
@@ -1862,33 +1955,7 @@ impl Run {
             &result(&submitted)?,
             &result(confirmed)?,
         )?;
-        let address = ck(
-            self.manifest["validators"][session.owner]["api_address"]
-                .as_str()
-                .ok_or("S06_EXPORT_PUBLIC_API")?
-                .parse(),
-            "S06_EXPORT_PUBLIC_API",
-        )?;
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or("S06_EXPORT_PARENT")?;
-        let timeout = (remaining / 2).min(Duration::from_secs(3));
-        need(!timeout.is_zero(), "S06_EXPORT_PARENT")?;
-        let response = ck(
-            cec_api::http::post_blocking_guarded_local_until(
-                address,
-                &cec_api::Request::GetArtifact {
-                    tx_id_hex: hex::encode(expected.transaction),
-                    kind: cec_api::ArtifactKind::Payment,
-                },
-                128 * 1024,
-                timeout,
-                deadline,
-                || Ok(()),
-            ),
-            "S06_EXPORT_PUBLIC_REQUEST",
-        )?;
-        let artifact = ck(response.into_result(), "S06_EXPORT_PUBLIC_REPLY")?;
+        let artifact = self.s06_public_artifact(session.owner, expected.transaction, deadline)?;
         let export = confirmed_public_candidate(
             &artifact,
             &expected,
@@ -1908,6 +1975,41 @@ impl Run {
         } else {
             save(&path, &export)
         }
+    }
+
+    fn s06_public_artifact(
+        &self,
+        owner: usize,
+        transaction: Id,
+        deadline: Instant,
+    ) -> Check<Value> {
+        let address = ck(
+            self.manifest["validators"][owner]["api_address"]
+                .as_str()
+                .ok_or("S06_EXPORT_PUBLIC_API")?
+                .parse(),
+            "S06_EXPORT_PUBLIC_API",
+        )?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("S06_EXPORT_PARENT")?;
+        let timeout = (remaining / 2).min(Duration::from_secs(3));
+        need(!timeout.is_zero(), "S06_EXPORT_PARENT")?;
+        let response = ck(
+            cec_api::http::post_blocking_guarded_local_until(
+                address,
+                &cec_api::Request::GetArtifact {
+                    tx_id_hex: hex::encode(transaction),
+                    kind: cec_api::ArtifactKind::Payment,
+                },
+                128 * 1024,
+                timeout,
+                deadline,
+                || Ok(()),
+            ),
+            "S06_EXPORT_PUBLIC_REQUEST",
+        )?;
+        ck(response.into_result(), "S06_EXPORT_PUBLIC_REPLY")
     }
 
     fn s06_export_candidate(
@@ -2387,6 +2489,140 @@ impl Run {
         }
         Ok(())
     }
+    fn s06_export_completed_transfer(
+        &self,
+        label: &str,
+        sender: usize,
+        legs: &[api::PaymentLeg],
+        fee: u64,
+        required: Option<&str>,
+        deadline: Instant,
+    ) -> Check {
+        let approval = self
+            .root
+            .join("requests")
+            .join(format!("{label}-approval.json"));
+        let saved: Value = ck(
+            serde_json::from_slice(&read(&approval, 16384)?),
+            "S06_TRANSFER_APPROVAL",
+        )?;
+        need(
+            saved.as_object().is_some_and(|v| v.len() == 3),
+            "S06_TRANSFER_APPROVAL",
+        )?;
+        let clients = self
+            .owner(sender)
+            .join(if self.restored_bob_selected() && sender == 1 {
+                "owner/client"
+            } else {
+                "client"
+            });
+        // Open only the existing client DATA, without creating context or
+        // starting a wallet actor. The validator performs no IPC or delivery.
+        let socket = self.root.join(format!("owner-{sender}.sock"));
+        need(
+            read(&clients.join("context.json"), 4096)?
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clients),
+                    "S06_EXPORT_CLIENT_CONTEXT",
+                )?,
+            "S06_EXPORT_CLIENT_CONTEXT",
+        )?;
+        let client = ck(RuntimeClient::open(&socket, &clients), "S06_EXPORT_CLIENT")?;
+        let retained = ck(
+            client.load(
+                saved["local_request_id"]
+                    .as_str()
+                    .ok_or("S06_TRANSFER_RETAINED")?,
+            ),
+            "S06_TRANSFER_LOAD",
+        )?;
+        need(
+            retained.command_id() == saved["command"].as_str()
+                && Some(retained.request_sha256_hex()) == saved["request_sha256"].as_str(),
+            "S06_TRANSFER_EXACT_RETAINED_APPROVAL",
+        )?;
+        let Command::Confirm { command_id, quote } = ck(
+            client.validate_original_contact_attempt(&retained),
+            "S06_EXPORT_ORIGINAL_ATTEMPT",
+        )?
+        else {
+            return Err("S06_EXPORT_ORIGINAL_CONFIRM".into());
+        };
+        need(
+            Some(command_id.as_str()) == retained.command_id()
+                && quote.payments() == legs
+                && quote.fee == fee,
+            "S06_TRANSFER_RETAINED_TERMS",
+        )?;
+        let result: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("results").join(format!("{label}.json")),
+                16384,
+            )?),
+            "S06_EXPORT_TRANSFER_RESULT",
+        )?;
+        need(
+            result.as_object().is_some_and(|v| v.len() == 4)
+                && result["approval"] == json!(approval)
+                && result["amount"] == legs[0].amount
+                && result["fee"] == fee,
+            "S06_EXPORT_TRANSFER_RESULT",
+        )?;
+        let transaction = hash(
+            result["transaction"]
+                .as_str()
+                .ok_or("S06_EXPORT_TRANSFER_RESULT")?,
+        )?;
+        let artifact = self.s06_public_artifact(sender, transaction, deadline)?;
+        let export = completed_transfer_inputs(
+            &artifact,
+            transaction,
+            fee,
+            required,
+            self.genesis.ledger().descriptor().nam_context(),
+        )?;
+        let prepared = self
+            .root
+            .join("results")
+            .join(format!("{label}-prepared.json"));
+        if prepared.exists() {
+            let expected: Value = ck(
+                serde_json::from_slice(&read(&prepared, 1024 * 1024)?),
+                "S06_PREPARED_CANDIDATE",
+            )?;
+            let raw = ck(
+                cec_api::decode(
+                    artifact["artifact_b64"]
+                        .as_str()
+                        .ok_or("S06_EXPORT_PUBLIC_ARTIFACT")?,
+                    cec_nam::operation::MAX_CANDIDATE,
+                ),
+                "S06_EXPORT_PUBLIC_ENCODING",
+            )?;
+            need(
+                expected["schema"] == "cec-dpos-s06-prepared-ordinary-v1"
+                    && expected["dispatch"] == "WITHHELD_BEFORE_TCP"
+                    && expected["transaction"] == result["transaction"]
+                    && expected["command"] == saved["command"]
+                    && expected["request_sha256"] == saved["request_sha256"]
+                    && expected["amount"] == result["amount"]
+                    && expected["fee"] == fee
+                    && expected["original_approval"] == json!(approval)
+                    && expected["candidate_sha256"] == hex::encode(Sha256::digest(&raw))
+                    && expected["candidate_b64"] == artifact["artifact_b64"],
+                "S06_TRANSFER_EXACT_PREPARED_CANDIDATE",
+            )?;
+        }
+        save(
+            &self
+                .root
+                .join("results")
+                .join(format!("{label}-inputs.json")),
+            &export,
+        )
+    }
+
     fn s06_transfer(&self, target: u64, phase: TransferPhase) -> Check {
         let prepare_only = phase == TransferPhase::Prepare;
         let path = PathBuf::from(std::env::var_os("CEC_DPOS_S06_REQUEST").ok_or("S06_REQUEST")?);
@@ -2400,7 +2636,13 @@ impl Run {
             .as_u64()
             .ok_or("S06_TRANSFER_RECIPIENT")? as usize;
         need(
-            sender < 3
+            input.as_object().is_some_and(|v| v.len() == 7)
+                && input["schema"] == "cec-dpos-s06-transfer-v1"
+                && (input["required_input"].is_null()
+                    || input["required_input"]
+                        .as_str()
+                        .is_some_and(|s| hash(s).is_ok()))
+                && sender < 3
                 && recipient < 3
                 && sender != recipient
                 && label.len() <= 80
@@ -2431,6 +2673,20 @@ impl Run {
             amount,
         }];
         let phase_deadline = fees::phase_deadline()?;
+        if phase == TransferPhase::ExportCompleted
+            || (phase == TransferPhase::Complete && output.exists())
+        {
+            // A retained checkpoint observation is never a reason to reenter
+            // Prepare/Continue. Missing or invalid export DATA fails closed.
+            return self.s06_export_completed_transfer(
+                label,
+                sender,
+                &legs,
+                fee,
+                input["required_input"].as_str(),
+                phase_deadline,
+            );
+        }
         if phase == TransferPhase::ObserveOriginal {
             // A separate observation never enters the expired financial gate
             // or any Prepare/Continue/Confirm command path. Ordinary published
@@ -2659,6 +2915,16 @@ impl Run {
                 std::thread::sleep(Duration::from_millis(100));
             }
         })?;
+        if !prepare_only {
+            return self.s06_export_completed_transfer(
+                label,
+                sender,
+                &legs,
+                fee,
+                input["required_input"].as_str(),
+                phase_deadline,
+            );
+        }
         let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
         let saved: Value = ck(
             serde_json::from_slice(&read(&approval, 16384)?),
@@ -2684,49 +2950,21 @@ impl Run {
             "S06_TRANSFER_OUTBOX",
         )?
         .ok_or("S06_TRANSFER_OUTBOX")?;
-        let candidate_hash = hex::encode(Sha256::digest(&outbox.bytes));
-        if let Some(expected) = &expected_candidate {
-            need(
-                expected["transaction"] == hex::encode(outbox.tx)
-                    && expected["candidate_sha256"] == candidate_hash
-                    && expected["command"] == saved["command"]
-                    && expected["request_sha256"] == saved["request_sha256"],
-                "S06_TRANSFER_EXACT_PREPARED_CANDIDATE",
-            )?;
-        }
-        if prepare_only {
-            return save(
-                &prepared_path,
-                &json!({
-                    "schema":"cec-dpos-s06-prepared-ordinary-v1",
-                    "command":saved["command"],"request_sha256":saved["request_sha256"],
-                    "transaction":hex::encode(outbox.tx),"candidate_sha256":candidate_hash,
-                    "candidate_b64":cec_api::encode(&outbox.bytes),
-                    "amount":amount,"fee":fee,"dispatch":"WITHHELD_BEFORE_TCP",
-                    "authority":"normal proof, protection and fresh initial authorization",
-                    "original_approval":approval,
-                }),
-            );
-        }
-        let intent = ck(
-            owner.wallet.store.intent_data(&operation.native_command),
-            "S06_TRANSFER_INTENT",
-        )?;
-        let required = input["required_input"].as_str();
-        need(
-            required.is_none_or(|wanted| {
-                intent.inputs.len() == 1 && hex::encode(intent.inputs[0]) == wanted
-            }),
-            "S06_EXACT_REDEEMED_NOTE_SPENT",
-        )?;
         save(
-            &self
-                .root
-                .join("results")
-                .join(format!("{label}-inputs.json")),
-            &json!({"inputs":intent.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"required_input":required}),
+            &prepared_path,
+            &json!({
+                "schema":"cec-dpos-s06-prepared-ordinary-v1",
+                "command":saved["command"],"request_sha256":saved["request_sha256"],
+                "transaction":hex::encode(outbox.tx),
+                "candidate_sha256":hex::encode(Sha256::digest(&outbox.bytes)),
+                "candidate_b64":cec_api::encode(&outbox.bytes),
+                "amount":amount,"fee":fee,"dispatch":"WITHHELD_BEFORE_TCP",
+                "authority":"normal proof, protection and fresh initial authorization",
+                "original_approval":approval,
+            }),
         )
     }
+
     fn s06_snapshot(&self, target: u64, label: &str, owner: usize) -> Check {
         let snapshot_label = format!("s06-{label}-owner-{owner}");
         self.observe_actor(owner, target, &snapshot_label)?;
@@ -2960,6 +3198,7 @@ fn native_s06_phase() {
             "transfer" => run.s06_transfer(height, TransferPhase::Complete),
             "transfer-prepare" => run.s06_transfer(height, TransferPhase::Prepare),
             "transfer-observe-original" => run.s06_transfer(height, TransferPhase::ObserveOriginal),
+            "transfer-export-completed" => run.s06_transfer(height, TransferPhase::ExportCompleted),
             "snapshot" => {
                 let label = std::env::var("CEC_DPOS_S06_LABEL").map_err(|_| "S06_LABEL")?;
                 need(
