@@ -984,13 +984,17 @@ class Journey(base.Journey):
             # A separately approved prospective window never edits the expired
             # original gate or the retained approval. It covers startup as well
             # as this exact continuation, and cannot extend the global lifetime.
-            selection = root/'results/fee-transfer-continuation.json'
+            prior_selection = root/'results/fee-transfer-continuation.json'
+            selection = root/'results/fee-transfer-measured-continuation.json'
+            measured = selection.exists()
+            if not measured:selection = prior_selection
             value = read(selection)
             bindings = ('runtime.json','native/manifest.json','provider-plan',
                 'requests/retain-exact-redemption-fee.json',
                 'requests/retain-exact-redemption-fee-approval.json',
                 'results/readiness-gate-transfer-retain-exact-redemption-fee.json')
-            need(value.get('schema') == 'cec-dpos-s06-fee-continuation-v1'
+            schema = 'cec-dpos-s06-fee-measured-continuation-v1' if measured else 'cec-dpos-s06-fee-continuation-v1'
+            need(value.get('schema') == schema
                  and value.get('root') == str(root) and value.get('label') == label
                  and set(value.get('bindings',{})) == set(bindings)
                  and all(value['bindings'][name] == sha(root/name) for name in bindings),
@@ -1005,16 +1009,38 @@ class Journey(base.Journey):
                  'S06_EXACT_FEE_CONTINUATION_ROLES')
             old = read(root/bindings[-1])
             issued,deadline = value.get('issued_ns'),value.get('deadline_ns')
+            if measured:
+                # One separately authorized component window keeps both earlier
+                # decisions intact. It is not a refill or a new payment attempt.
+                prior_started = root/'results/fee-transfer-continuation-started.json'
+                need(prior_selection.is_file() and prior_started.is_file()
+                     and value.get('previous_selection_sha256') == sha(prior_selection)
+                     and value.get('previous_started_sha256') == sha(prior_started),
+                     'S06_MEASURED_FEE_PRIOR_RECORDS')
+                prior = read(prior_selection)
+                need(prior.get('schema') == 'cec-dpos-s06-fee-continuation-v1'
+                     and all(prior.get(key) == value.get(key) for key in
+                         ('root','label','bindings','original_global_deadline_ns'))
+                     and type(issued) is int and type(prior.get('issued_ns')) is int
+                     and type(prior.get('deadline_ns')) is int
+                     and type(old.get('deadline_ns')) is int
+                     and old['deadline_ns'] <= prior['issued_ns'] < prior['deadline_ns'] <= issued
+                     and prior['deadline_ns']-prior['issued_ns'] <= 3600*10**9
+                     and read(prior_started) == dict(schema='cec-dpos-s06-fee-continuation-started-v1',
+                         selection_sha256=sha(prior_selection),gate_label=original+'-provider-correction',
+                         deadline_ns=prior['deadline_ns']),
+                     'S06_MEASURED_FEE_PRIOR_WINDOW')
             need(old.get('schema') == 'cec-dpos-s06-readiness-gate-v1' and old.get('label') == original
                  and type(issued) is int and type(deadline) is int
                  and type(old.get('deadline_ns')) is int
                  and old['deadline_ns'] <= issued <= time.monotonic_ns() < deadline
-                 and 0 < deadline-issued <= 3600*10**9
+                 and 0 < deadline-issued <= (900 if measured else 3600)*10**9
                  and value.get('original_global_deadline_ns') == self.original_global_deadline_ns
                  and deadline <= self.original_global_deadline_ns,
                  'S06_FEE_CONTINUATION_BOUNDED_WINDOW')
-            continued = original+'-provider-correction'
-            exact(root/'results/fee-transfer-continuation-started.json',base.encoded(dict(
+            continued = original+('-measured-continuation' if measured else '-provider-correction')
+            started = 'fee-transfer-measured-continuation-started.json' if measured else 'fee-transfer-continuation-started.json'
+            exact(root/'results'/started,base.encoded(dict(
                 schema='cec-dpos-s06-fee-continuation-started-v1',
                 selection_sha256=sha(selection),gate_label=continued,deadline_ns=deadline)))
             exact(root/'results'/f'readiness-gate-{continued}.json',base.encoded(dict(
@@ -1491,6 +1517,8 @@ class Journey(base.Journey):
                 redeemed_payout_nullifier=redemption['payout_nullifier'],clock=self.plan['clock']))
             success = True
         finally:
+            if getattr(self,'fee_continuation_timer',False):
+                signal.setitimer(signal.ITIMER_REAL,0)
             try:
                 try: highwater = self.height()
                 except (OSError,self.lab.LabError): highwater = None
@@ -1511,6 +1539,26 @@ def require_unbound_owner_ipc(root):
         for suffix in ('sock','sock.control'):
             need(not os.path.lexists(root/f'owner-{owner}.{suffix}'),
                  'S06_OWNER_IPC_RECONCILIATION_REQUIRED')
+
+
+def execute_fee_continuation(journey):
+    # Capture bounds wallet phases; this owning timer also bounds plain polling
+    # and startup. SystemExit unwinds execute_s06's existing guarded cleanup.
+    remaining = (journey.capture.deadline_ns-time.monotonic_ns())/10**9
+    need(remaining > 0,'S06_FEE_CONTINUATION_BOUNDED_WINDOW')
+    need(signal.getitimer(signal.ITIMER_REAL) == (0.0,0.0),'S06_CONTROLLER_TIMER_IN_USE')
+    previous = signal.getsignal(signal.SIGALRM)
+    def expired(signum,frame):
+        raise SystemExit('S06_FEE_CONTINUATION_WINDOW_EXPIRED')
+    signal.signal(signal.SIGALRM,expired)
+    try:
+        journey.fee_continuation_timer = True
+        signal.setitimer(signal.ITIMER_REAL,remaining)
+        journey.execute_s06(cold=False)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        journey.fee_continuation_timer = False
+        signal.signal(signal.SIGALRM,previous)
 
 
 def main():
@@ -1564,7 +1612,8 @@ def main():
                 need(frozen['status'] == 'PASS' and frozen['controller_sha256'] == journey.original_controller_sha256
                      and frozen['clock'] == journey.plan['clock']
                      and frozen['roles'] == journey.runtime['roles'],'S06_COLD_PREFLIGHT_FIRST')
-            journey.execute_s06(cold=args.action == 'cold-preflight')
+            if args.fee_continuation:execute_fee_continuation(journey)
+            else:journey.execute_s06(cold=args.action == 'cold-preflight')
 
 if __name__ == '__main__':
     def terminate_owned(signum, frame):
