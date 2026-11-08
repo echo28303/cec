@@ -74,7 +74,7 @@ def main():
         'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go', 'consensus_time_test.go']]
     if args.s07_evidence:
         source_files += [ROOT / 'tools/engine-observer' / name for name in
-                         ['swaps_fixture_test.go', 's07_evidence_test.go', 's07_native_test.go']]
+                         ['swaps_fixture_test.go', 's07_evidence_test.go', 's07_native_test.go', 's07_terminal_native_test.go']]
     source_hashes = {str(path.relative_to(ROOT)): sha(path) for path in source_files}
     # The signed 8192 fixture test explicitly skips without its exact compiled
     # fixture driver. That qualification runs separately with recorded pins.

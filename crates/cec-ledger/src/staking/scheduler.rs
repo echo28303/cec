@@ -138,7 +138,41 @@ pub struct BlockEffects {
     pub reward_atoms: u64,
     pub fee_atoms: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalHaltReason {
+    NoEligibleValidators,
+}
+impl TerminalHaltReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoEligibleValidators => "HALTED_NO_ELIGIBLE_VALIDATORS",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalHalt {
+    pub height: u64,
+    pub block: Id,
+    pub reason: TerminalHaltReason,
+}
 impl State {
+    /// Derived from the authenticated terminal tag and the existing final block
+    /// record. This is committed authority only after the containing ledger's
+    /// guarded activation; a prepared clone is completion fencing only.
+    pub fn terminal_halt(&self) -> Option<TerminalHalt> {
+        self.halted_no_eligible.then(|| TerminalHalt {
+            height: self.height,
+            block: self.blocks[&self.height].block,
+            reason: TerminalHaltReason::NoEligibleValidators,
+        })
+    }
+    pub(super) fn security_transition_at(&self, height: u64) -> bool {
+        self.config.local_profile == s07_profile()
+            && self
+                .serious_events
+                .values()
+                .any(|event| event.finalized_height == height)
+    }
     pub fn committed_native_context(&self, height: u64) -> Result<crate::BlockContext> {
         if self.in_progress.is_some() && height == self.height {
             return Err(Reject::Context);
@@ -195,7 +229,9 @@ impl State {
         self.authority_at(self.height + 1)
             .expect("validated bounded height")
     }
-    /// Actual retained native authority, plus already emitted immutable updates.
+    /// Retained native rosters, plus already emitted immutable updates. After a
+    /// terminal halt, future snapshots are frozen metadata only; they grant no
+    /// execution or signing authority beyond the terminal block.
     pub fn authority_snapshot(&self, height: u64) -> Result<AuthoritySnapshot> {
         // A proposal can fold ownership at a prospective height without a
         // native record. Only actual retained records extend authority history.
@@ -302,10 +338,11 @@ impl State {
     /// clone; the evaluator also keeps native_authenticated=false, so ledger
     /// activation and native-candidate reuse remain closed.
     pub(crate) fn begin_commission_proposal(&mut self, height: u64) -> Result<()> {
-        if !(self.config.native_commission_shares()
-            || self.config.local_profile == commission_core_profile()
-            || self.config.local_profile == financial_handover_core_profile()
-            || self.config.reserve_capture())
+        if self.halted_no_eligible
+            || !(self.config.native_commission_shares()
+                || self.config.local_profile == commission_core_profile()
+                || self.config.local_profile == financial_handover_core_profile()
+                || self.config.reserve_capture())
             || self.blocks.contains_key(&height)
             || self.blocks.len() >= MAX_BLOCKS
         {
@@ -458,6 +495,9 @@ impl State {
         evidence: &[ObservedEvidence],
         checked: Option<&crate::evidence_verifier::CheckedEvidenceBatch>,
     ) -> Result<BlockEffects> {
+        if self.halted_no_eligible {
+            return Err(Reject::Authorization);
+        }
         if checked.is_some_and(|batch| {
             !batch.matches_block(height, seconds, nanos, block, evidence_hash, evidence)
         }) {
@@ -753,35 +793,6 @@ impl State {
                 .collect::<Vec<_>>();
             let entries =
                 entry::projection(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
-            for id in &entries.refused {
-                let r = next.entries.get_mut(id).ok_or(Reject::State)?;
-                r.effective_height = Some(height);
-                r.result = Some(entry::make_result(
-                    *id,
-                    r,
-                    height,
-                    next.seconds,
-                    next.nanos,
-                    next.blocks[&height].block,
-                    None,
-                ));
-                if next.config.local_profile == s07_profile() {
-                    let result = next.entries[id]
-                        .result
-                        .as_ref()
-                        .ok_or(Reject::State)?
-                        .clone();
-                    next.update_economic(|state, book| {
-                        state.economic_activate_entry(book, &result)
-                    })?;
-                }
-            }
-            for id in &entries.scheduled {
-                next.entries
-                    .get_mut(id)
-                    .ok_or(Reject::State)?
-                    .effective_height = Some(effective);
-            }
             let mut projected = next.clone();
             if entries.monetary.is_some() {
                 projected.monetary = entries.monetary.clone();
@@ -794,52 +805,88 @@ impl State {
                 &ids,
                 height,
             )?;
-            let powers = projection.powers;
-            for id in &projection.no_moves {
-                let r = &next.requests[id];
-                let result = redelegation::make_result(
-                    *id,
-                    r,
-                    height,
-                    next.seconds,
-                    next.nanos,
-                    next.blocks[&height].block,
-                    None,
-                    next.config,
-                )?;
-                let r = next.requests.get_mut(id).ok_or(Reject::State)?;
-                r.effective_height = Some(height);
-                let RequestMode::Move(m) = &mut r.mode else {
-                    return Err(Reject::State);
-                };
-                m.result = Some(result);
-                if next.config.local_profile == s07_profile() {
-                    next.update_economic(|_, book| book.release_branches(2))?;
+            if projection.powers.is_empty() {
+                // No future block exists. Retain every earlier emitted promise
+                // and every still-pending operation exactly as it stands at H;
+                // do not invent H+2 results, refunds or an empty activation.
+                next.halted_no_eligible = true;
+            } else {
+                for id in &entries.refused {
+                    let r = next.entries.get_mut(id).ok_or(Reject::State)?;
+                    r.effective_height = Some(height);
+                    r.result = Some(entry::make_result(
+                        *id,
+                        r,
+                        height,
+                        next.seconds,
+                        next.nanos,
+                        next.blocks[&height].block,
+                        None,
+                    ));
+                    if next.config.local_profile == s07_profile() {
+                        let result = next.entries[id]
+                            .result
+                            .as_ref()
+                            .ok_or(Reject::State)?
+                            .clone();
+                        next.update_economic(|state, book| {
+                            state.economic_activate_entry(book, &result)
+                        })?;
+                    }
                 }
-            }
-            for id in &projection.scheduled {
-                let r = next.requests.get_mut(id).ok_or(Reject::State)?;
-                r.effective_height = Some(effective);
-                if let RequestMode::Move(m) = &mut r.mode {
-                    m.projection = Some(projection.moves.get(id).ok_or(Reject::State)?.clone());
+                for id in &entries.scheduled {
+                    next.entries
+                        .get_mut(id)
+                        .ok_or(Reject::State)?
+                        .effective_height = Some(effective);
                 }
+                let powers = projection.powers;
+                for id in &projection.no_moves {
+                    let r = &next.requests[id];
+                    let result = redelegation::make_result(
+                        *id,
+                        r,
+                        height,
+                        next.seconds,
+                        next.nanos,
+                        next.blocks[&height].block,
+                        None,
+                        next.config,
+                    )?;
+                    let r = next.requests.get_mut(id).ok_or(Reject::State)?;
+                    r.effective_height = Some(height);
+                    let RequestMode::Move(m) = &mut r.mode else {
+                        return Err(Reject::State);
+                    };
+                    m.result = Some(result);
+                    if next.config.local_profile == s07_profile() {
+                        next.update_economic(|_, book| book.release_branches(2))?;
+                    }
+                }
+                for id in &projection.scheduled {
+                    let r = next.requests.get_mut(id).ok_or(Reject::State)?;
+                    r.effective_height = Some(effective);
+                    if let RequestMode::Move(m) = &mut r.mode {
+                        m.projection = Some(projection.moves.get(id).ok_or(Reject::State)?.clone());
+                    }
+                }
+                let ids = projection.scheduled;
+                if next
+                    .schedules
+                    .insert(
+                        effective,
+                        Scheduled {
+                            emitted_height: height,
+                            powers: powers.clone(),
+                            requests: ids,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(Reject::Conflict);
+                }
+                validator_update = Some(powers);
             }
-            let ids = projection.scheduled;
-            if next
-                .schedules
-                .insert(
-                    effective,
-                    Scheduled {
-                        emitted_height: height,
-                        powers: powers.clone(),
-                        requests: ids,
-                    },
-                )
-                .is_some()
-            {
-                return Err(Reject::Conflict);
-            }
-            validator_update = Some(powers);
         } else if next
             .serious_events
             .values()
@@ -854,24 +901,26 @@ impl State {
                 .next_back()
                 .map_or_else(|| next.current.clone(), |schedule| schedule.powers.clone());
             next.exclude_tombstones(&mut powers, height);
-            // Comet cannot accept an empty replacement. This is an explicit
-            // unsupported terminal construction, never last-validator immunity.
-            registry::validate(&powers)?;
-            if next
-                .schedules
-                .insert(
-                    height.checked_add(2).ok_or(Reject::Bounds)?,
-                    Scheduled {
-                        emitted_height: height,
-                        powers: powers.clone(),
-                        requests: Vec::new(),
-                    },
-                )
-                .is_some()
-            {
-                return Err(Reject::Conflict);
+            if powers.is_empty() {
+                next.halted_no_eligible = true;
+            } else {
+                registry::validate(&powers)?;
+                if next
+                    .schedules
+                    .insert(
+                        height.checked_add(2).ok_or(Reject::Bounds)?,
+                        Scheduled {
+                            emitted_height: height,
+                            powers: powers.clone(),
+                            requests: Vec::new(),
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(Reject::Conflict);
+                }
+                validator_update = Some(powers);
             }
-            validator_update = Some(powers);
         }
         next.validate()?;
         let effects = BlockEffects {

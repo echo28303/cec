@@ -34,3 +34,7 @@ mod swaps_native_tests;
 
 #[cfg(test)]
 mod s07_native_tests;
+#[cfg(test)]
+mod s07_terminal_tests;
+#[cfg(test)]
+mod s07_h01_component_tests;

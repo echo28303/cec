@@ -620,6 +620,7 @@ pub(super) fn projection(
             &current.iter().map(|p| p.pool).collect(),
             &state.genesis,
             &net_operator,
+            state.security_transition_at(height),
         )?
     } else {
         registry::select_all(
@@ -629,7 +630,9 @@ pub(super) fn projection(
         )?
     };
     state.exclude_tombstones(&mut out.powers, height);
-    registry::validate(&out.powers)?;
+    if !out.powers.is_empty() || !state.security_transition_at(height) {
+        registry::validate(&out.powers)?;
+    }
     Ok(out)
 }
 pub(super) fn apply_move(

@@ -45,6 +45,7 @@ type nativeSyncControl struct {
 	i5Key         []byte
 	p3Keys        map[string]bool
 	s06           bool
+	s07           bool
 	parameters    types.ConsensusParams
 	hasPeers      bool
 	snapshot      func() syncNativeSnapshot
@@ -121,6 +122,7 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 		validatorHash: types.NewValidatorSet(validators).Hash(), i5Key: i5Key, p3Keys: p3Keys, s06: possession != nil && possession.Schema == "cec-dpos-s06-genesis-pop-v1", parameters: *genesis.ConsensusParams,
 		hasPeers: strings.TrimSpace(configuration.P2P.PersistentPeers) != "", now: time.Now, tickets: make(chan *syncRestartTicket, 1),
 	}
+	control.s07 = possession != nil && possession.Schema == "cec-s07-h01-genesis-pop-v1"
 	control.snapshot = func() syncNativeSnapshot {
 		// A consensus snapshot can lag behind ongoing block sync. Treat either
 		// side of the read reporting WaitSync as already syncing; never use
@@ -133,7 +135,7 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 	control.healthy = func() bool {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		return !g.closed && !g.halted && g.pending == nil && g.bound != nil && *g.bound == retained
+		return !g.closed && !g.halted && g.terminalFence == nil && g.pending == nil && g.bound != nil && *g.bound == retained
 	}
 	return control, nil
 }
@@ -223,7 +225,7 @@ func (c *nativeSyncControl) validState(state sm.State) bool {
 	validAuthority := false
 	if c.p3Keys != nil {
 		validAuthority = c.validP3Set(state.Validators) && c.validP3Set(state.NextValidators) && (state.LastBlockHeight == 0 || c.validP3Set(state.LastValidators))
-		if c.s06 {
+		if c.s06 || c.s07 {
 			validAuthority = validAuthority && c.validS06Transition(state.Validators, state.NextValidators) && (state.LastBlockHeight == 0 || c.validS06Transition(state.LastValidators, state.Validators))
 		}
 	} else if len(c.i5Key) != 0 {
@@ -330,6 +332,9 @@ func (c *nativeSyncControl) evaluate(request syncRequest, peerUID uint32, deadli
 	}
 	if c.closed.Load() {
 		return c.response(request, view, "BUSY", "STOPPING")
+	}
+	if c.s07 && request.Command != "status" {
+		return refuse("S07_RECOVERY_UNAUTHORIZED")
 	}
 	if !c.now().Before(deadline) {
 		return refuse("DEADLINE")

@@ -46,6 +46,7 @@ fn fixture_with_commission(
         Fixture::new(public[0]),
         None,
     )
+    .0
 }
 pub(crate) fn fixture_with_shared(public: &[Id; 4], artifacts: Arc<Artifacts>) -> Fixture {
     fixture_from_base(
@@ -57,12 +58,21 @@ pub(crate) fn fixture_with_shared(public: &[Id; 4], artifacts: Arc<Artifacts>) -
         Fixture::new_with_artifacts(public[0], artifacts),
         None,
     )
+    .0
 }
 pub(crate) fn fixture_with_native_keys(
     public: &[Id; 4],
     artifacts: Arc<Artifacts>,
     native: &[SigningKey; 4],
 ) -> Fixture {
+    fixture_with_native_keys_and_plan(public, artifacts, native).0
+}
+/// Return the already constructed public plan without encoding/decoding it.
+pub(crate) fn fixture_with_native_keys_and_plan(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+) -> (Fixture, gp::Plan) {
     fixture_from_base(
         public,
         false,
@@ -81,7 +91,7 @@ fn fixture_from_base(
     selected_policy: Option<ResourcePolicy>,
     base: Fixture,
     native_keys: Option<&[SigningKey; 4]>,
-) -> Fixture {
+) -> (Fixture, gp::Plan) {
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
     let original = base.genesis.allocations();
@@ -294,7 +304,7 @@ fn fixture_from_base(
     });
     f.descriptor = cj::encode(&descriptor).unwrap();
     f.trust.descriptor = cec_ledger::descriptor_digest(&f.descriptor);
-    f
+    (f, plan)
 }
 
 pub(super) fn vote(outcome: VoteOutcome) -> Vote {

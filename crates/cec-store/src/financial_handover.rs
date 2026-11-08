@@ -1503,7 +1503,11 @@ impl Inner {
         tx: Id,
         authority: AuthorityTag,
     ) -> Result<VoteOutcome, StoreError> {
-        if self.failed || self.state.integrity_halt || self.state.local.halted() {
+        if self.failed
+            || self.state.integrity_halt
+            || self.state.local.halted()
+            || self.state.terminal_fenced()
+        {
             return Ok(VoteOutcome::SafetyHalt);
         }
         self.state.require_handover()?;
@@ -1683,6 +1687,7 @@ impl DurableWriter {
         if g.failed
             || g.state.integrity_halt
             || g.state.local.halted()
+            || g.state.terminal_fenced()
             || !g
                 .state
                 .vote_emission_permitted(&pending.vote, Some(pending.id))
@@ -1699,6 +1704,7 @@ impl DurableWriter {
         if g.failed
             || g.state.integrity_halt
             || g.state.local.halted()
+            || g.state.terminal_fenced()
             || !g.state.vote_emission_permitted(vote, None)
         {
             return Err(StoreError::SigningHalted);
@@ -1715,7 +1721,10 @@ impl DurableWriter {
         Ok(FinancialHandoverStatus {
             effective: g.state.local.authority_tag(),
             financial: g.state.local.financial_authority_tag(),
-            ready: g.state.local.financial_ready() && !g.failed && !g.state.local.halted(),
+            ready: g.state.local.financial_ready()
+                && !g.failed
+                && !g.state.local.halted()
+                && !g.state.terminal_fenced(),
             sealed: g
                 .state
                 .financial
@@ -1734,7 +1743,7 @@ impl DurableWriter {
         let mut g = self.lock()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
-        if g.failed {
+        if g.failed || g.state.terminal_fenced() {
             return Err(StoreError::SigningHalted);
         }
         let pending = g.state.financial.pending_transition()?;
@@ -1806,7 +1815,7 @@ impl DurableWriter {
         let mut g = self.lock()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
-        if g.failed {
+        if g.failed || g.state.terminal_fenced() {
             return Err(StoreError::SigningHalted);
         }
         let transition = manifest.transition()?;
@@ -1895,7 +1904,7 @@ impl DurableWriter {
         let mut g = self.lock()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
-        if g.failed {
+        if g.failed || g.state.terminal_fenced() {
             return Err(StoreError::SigningHalted);
         }
         let id = completion.manifest.transition()?.id()?;

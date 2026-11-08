@@ -313,6 +313,16 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 		g.Close()
 		return nil, err
 	}
+	descriptor, err := readDposP3Descriptor(gen, expected.CECConfigHash)
+	if err != nil {
+		g.Close()
+		return nil, err
+	}
+	g.terminalProfile = descriptor != nil && descriptor.Schema == "cec-network-dpos-s07-core-v1"
+	if g.terminalFence != nil && !g.terminalProfile {
+		g.Close()
+		return nil, errors.New("retained terminal fence outside S07 refused")
+	}
 	_, _, nodePath := nativePaths(p.options.Home)
 	key, err := p2p.LoadNodeKey(nodePath)
 	if err != nil {
@@ -325,7 +335,8 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 	}
 	p.signer = g
 	p.storage = newNativeStorageRegistry(syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: g.id.NodeID}, c)
-	n, err := node.NewNode(c, g, key, proxy.DefaultClientCreator(c.ProxyApp, c.ABCI, c.DBDir()), func() (*types.GenesisDoc, error) { return gen, nil }, p.storage.provide, node.DefaultMetricsProvider(c.Instrumentation), logger)
+	clients := terminalClientCreator{ClientCreator: proxy.DefaultClientCreator(c.ProxyApp, c.ABCI, c.DBDir()), guard: g}
+	n, err := node.NewNode(c, g, key, clients, func() (*types.GenesisDoc, error) { return gen, nil }, p.storage.provide, node.DefaultMetricsProvider(c.Instrumentation), logger)
 	if err != nil {
 		g.Close()
 		return nil, err

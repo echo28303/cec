@@ -9,6 +9,7 @@ pub struct Power {
 }
 
 // P01: compare the exact operator entitlement, then floor aggregate backing once.
+#[cfg(test)]
 pub(super) fn select(
     pool: Id,
     consensus: Id,
@@ -96,7 +97,7 @@ pub(super) fn select_all(
     incumbents: &BTreeSet<Id>,
     genesis: &Genesis,
 ) -> Result<Vec<Power>> {
-    select_all_inner(accounts, incumbents, genesis, None)
+    select_all_inner(accounts, incumbents, genesis, None, false)
 }
 
 /// S07 eligibility uses the current net self-bond partition. Pool share counts
@@ -106,11 +107,18 @@ pub(super) fn select_all_with_operator_assets(
     incumbents: &BTreeSet<Id>,
     genesis: &Genesis,
     net_operator: &BTreeMap<Id, Units>,
+    allow_empty_security_projection: bool,
 ) -> Result<Vec<Power>> {
     if net_operator.keys().ne(accounts.keys()) {
         return Err(Reject::Context);
     }
-    select_all_inner(accounts, incumbents, genesis, Some(net_operator))
+    select_all_inner(
+        accounts,
+        incumbents,
+        genesis,
+        Some(net_operator),
+        allow_empty_security_projection,
+    )
 }
 
 fn select_all_inner(
@@ -118,6 +126,7 @@ fn select_all_inner(
     incumbents: &BTreeSet<Id>,
     genesis: &Genesis,
     net_operator: Option<&BTreeMap<Id, Units>>,
+    allow_empty_security_projection: bool,
 ) -> Result<Vec<Power>> {
     let mut candidates = Vec::new();
     for (id, p) in accounts {
@@ -156,7 +165,9 @@ fn select_all_inner(
     candidates.truncate(32);
     let mut powers = candidates.into_iter().map(|(p, _)| p).collect::<Vec<_>>();
     powers.sort_by_key(|p| p.pool);
-    validate(&powers)?;
+    if !powers.is_empty() || !allow_empty_security_projection {
+        validate(&powers)?;
+    }
     Ok(powers)
 }
 

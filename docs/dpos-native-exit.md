@@ -203,7 +203,8 @@ historical reference owns this fact, avoiding a duplicate tombstone registry.
 There is no admitted dynamic key/registration mutation in this profile.
 
 At finalized H, scheduled beginning-of-height effects run first; E01/M01 then run
-before owner operations and rewards. H/H+1 still use their authentic old authority.
+before owner operations and rewards. Nonterminal transitions retain authentic old
+authority at H/H+1.
 An expedited H+2 vector filters the latest already-emitted vector, preserving the
 H-1 promise for H+1. At an epoch boundary the routine projection and exclusion
 produce one combined update. Accepted owner rights and historical signatures
@@ -233,17 +234,16 @@ commit, signed nil and absent slots separately over 1000 eligible blocks with a
 950-signature provisional threshold, resets on inactivity/reactivation and never
 jails from omission. Accountable downtime attribution remains a required S07 gate.
 
-Current S07 state is CECSTK v13/CECMON05 with a fresh P3 profile; old formats are
+Current S07 state is CECSTK v14/CECMON05 with a fresh S07-H01 profile; old formats are
 rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
 Monetary decode limits bind the immutable genesis population, not the smaller
 current set after removal. Block/reward progression does not require an offender
 financial handover. Existing D2 all-old financial availability limits remain;
 a missing old report can close new financial signing without undoing exclusion.
 
-The native empty-set construction remains explicitly BLOCKED: pinned Comet rejects
-removing all validators before application Commit. Empty ABCI updates mean no
-change, not an empty replacement. There is no last-validator immunity, fabricated
-power or new halt/recovery authority. The general emitted-move/zero-value completion boundary remains unqualified:
+The original P3 empty-set result remains recorded as BLOCKED in its historical
+report. S07-H01 separately approves the terminal boundary below. The general
+emitted-move/zero-value completion boundary remains unqualified:
 if a previously emitted positive move reaches conversion with zero source value
 or an insolvent destination, its NO_MOVE result conflicts with the preserved
 durable projection invariant. A proposed one-quantum construction is refused
@@ -252,6 +252,56 @@ conflicting state is reachable. No invariant or accepted right is weakened.
 No treasury payout or public activation is enabled. Whole S07 remains incomplete;
 general administration, rotation, failover and financial handover recovery remain
 S08. See the S07-P3 report for actual executed scope and unresolved gates.
+
+### S07-H01: terminal commit-and-halt
+
+When a valid security transition leaves no eligible nonempty next set under the
+already authorized rules, complete the triggering block H and its deterministic
+economic effects once, then record `HALTED_NO_ELIGIBLE_VALIDATORS` in authenticated
+staking state. The compact terminal tag refers to the existing H block record;
+the enclosing state hash binds network/context, height, block identity and reason.
+This is a terminal exception, not an empty Comet validator-set activation at H+2.
+Ordinary nonempty transitions retain their H+2 semantics and no new minimum count.
+Use an existing legitimately authorized replacement when one exists.
+
+E01 assessment, actual M01 Treasury collection, tombstones, permitted ordered
+operations, fees and H subsidy/rewards keep their normal ordering. No valid
+evidence is rejected merely to protect the final validator. Existing claims,
+entries/exits/moves, emitted schedules, maturity records, liabilities, consumption,
+candidate bytes, uncertainty locks and private signing history remain retained.
+Anything scheduled after H stays pending. There is no H+1 execution, later issuance,
+wall-clock unlock, automatic refund, redemption or catch-up allocation.
+
+Pinned Comet saves H and its signed commit before FinalizeBlock, saves its response,
+checks validator updates, calls application Commit, then persists engine state.
+The guarded client intercepts the exact terminal response and fsyncs a completion
+fence in the existing private signing journal before returning it to Comet. The
+response contains no invalid delete-all update. The fence denies further consensus
+signing; the verified application Stage also fences new financial signing before
+Activate/Commit. A fence alone does not establish committed application authority.
+An interruption can reconcile the same H through retained Stage/Activate and
+Comet's existing startup handshake, or remain guarded. Restart never clears the
+fence or the authenticated terminal state. Last nonempty engine rosters are frozen
+metadata, not authority for later execution or financial signing. Compliant
+applications reject post-H blocks even if malicious keys sign them; remote
+malicious signing cannot be forcibly prevented by this software.
+
+Terminal history retains the signed H block/commit, independently authenticated
+prior history and original deterministic execution inputs. Report H-1's application
+state authenticated by H, the signed H block, and H's verified-execution-derived
+terminal state separately. No H+1 is required or produced, and this is not ordinary
+F/F+1 root authentication. RPC roots and local checkpoints alone are insufficient.
+Light-wallet chain-dependent actions stay guarded without independent required
+trust. Original-state reopen can reconcile H and serve safe read-only history.
+
+Temporary quorum loss, offline peers, absent signatures or timeouts do not create
+empty eligibility or a committed halt. If quorum disappears before H finalizes,
+the result is the observed quorum-loss boundary. No replacement committee, emergency
+key, tombstone reversal, signing-history reset, recovery genesis or automatic
+recovery is authorized. A terminal halt does not repair pre-existing conflicting
+finality. Accountable downtime/censorship and general emitted-move/zero-backing
+completion remain separate open S07 requirements; this policy does not activate
+S08 or public admission.
 
 A restart reopens the same guarded node, monetary state, original identities,
 scheduled/history state and private signing history. Restoring the offline

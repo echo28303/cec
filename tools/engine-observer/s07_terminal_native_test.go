@@ -1,0 +1,194 @@
+package main
+
+// Test-only synthetic compromise for the ONE fresh H01 native fixture. Native
+// guards keep their original private history; this helper never edits it.
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	dbm "github.com/cometbft/cometbft-db"
+	"github.com/cometbft/cometbft/crypto/ed25519"
+	cmtjson "github.com/cometbft/cometbft/libs/json"
+	"github.com/cometbft/cometbft/privval"
+	rpctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/store"
+	"github.com/cometbft/cometbft/types"
+	"github.com/syndtr/goleveldb/leveldb/opt"
+)
+
+func TestS07H01NativeAllOffenders(t *testing.T) {
+	root := os.Getenv("CEC_S07_H01_ROOT")
+	if root == "" {
+		t.Skip("explicit single fresh H01 native fixture only")
+	}
+	if absolute, err := filepath.Abs(root); err != nil || absolute != root {
+		t.Fatal("native root")
+	}
+	var network struct {
+		Nodes []struct {
+			RPC    string `json:"rpc"`
+			Public string `json:"public_key_hex"`
+		} `json:"nodes"`
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "network.json"))
+	if err != nil || json.Unmarshal(raw, &network) != nil || len(network.Nodes) != 4 {
+		t.Fatal("native roster")
+	}
+	endpoint, err := url.Parse(network.Nodes[0].RPC)
+	if err != nil || endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" || endpoint.User != nil || endpoint.RawQuery != "" {
+		t.Fatal("loopback RPC")
+	}
+	raw, err = os.ReadFile(filepath.Join(root, "engine-genesis.json"))
+	if err != nil {
+		t.Fatal("genesis")
+	}
+	genesis, vals, err := loadGenesis(raw)
+	if err != nil || len(vals.Validators) != 4 {
+		t.Fatal("fresh full genesis")
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	get := func(path string, target interface{}) {
+		t.Helper()
+		response, err := client.Get(endpoint.String() + path)
+		if err != nil {
+			t.Fatal("RPC fetch")
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(response.Body, 4*1024*1024+1))
+		if err != nil || len(body) > 4*1024*1024 || response.StatusCode != 200 || decodeResult(body, target) != nil {
+			t.Fatal("bounded RPC result")
+		}
+	}
+	var common, comparison rpctypes.ResultBlock
+	var commonSigned, trusted rpctypes.ResultCommit
+	get("/block?height=1", &common)
+	get("/commit?height=1", &commonSigned)
+	get("/block?height=2", &comparison)
+	get("/commit?height=2", &trusted)
+	for _, pair := range []struct {
+		block  *rpctypes.ResultBlock
+		signed *rpctypes.ResultCommit
+	}{{&common, &commonSigned}, {&comparison, &trusted}} {
+		if pair.block.Block == nil || pair.signed.Header == nil || !bytes.Equal(pair.block.Block.Hash(), pair.signed.Header.Hash()) || vals.VerifyCommit(genesis.ChainID, pair.block.BlockID, pair.block.Block.Height, pair.signed.Commit) != nil {
+			t.Fatal("authenticated common/comparison history")
+		}
+	}
+	keys := map[string]ed25519.PrivKey{}
+	for index, n := range network.Nodes {
+		var key privval.FilePVKey
+		raw, err = os.ReadFile(filepath.Join(root, fmt.Sprintf("v%d/engine/config/priv_validator_key.json", index)))
+		if err != nil || cmtjson.Unmarshal(raw, &key) != nil || key.PrivKey == nil || hex.EncodeToString(key.PrivKey.PubKey().Bytes()) != n.Public {
+			t.Fatal("fresh fixture credential")
+		}
+		clear(raw)
+		native, ok := key.PrivKey.(ed25519.PrivKey)
+		if !ok {
+			t.Fatal("fresh Ed25519 key")
+		}
+		keys[string(key.PrivKey.PubKey().Address())] = native
+	}
+	// This one-use marker covers all four malicious fixture signatures. It is
+	// completion fencing only, never evidence of a finalized terminal block.
+	marker, err := os.OpenFile(filepath.Join(root, "LCA-SIGNING-CONSUMED"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil || marker.Sync() != nil || marker.Close() != nil {
+		t.Fatal("one-use LCA marker")
+	}
+	directory, err := os.Open(root)
+	if err != nil {
+		t.Fatal("marker parent")
+	}
+	if directory.Sync() != nil || directory.Close() != nil {
+		t.Fatal("durable marker parent")
+	}
+	header := comparison.Block.Header
+	header.AppHash = bytes.Repeat([]byte{0x71}, 32)
+	header.DataHash = bytes.Repeat([]byte{0x72}, 32)
+	blockID := types.BlockID{Hash: header.Hash(), PartSetHeader: types.PartSetHeader{Total: 1, Hash: bytes.Repeat([]byte{0x73}, 32)}}
+	commit, err := llwrCommit(genesis.ChainID, 2, blockID, vals, keys, comparison.Block.Time.Add(time.Second))
+	if err != nil {
+		t.Fatal("genuine malicious fixture commit")
+	}
+	attack := &types.LightClientAttackEvidence{ConflictingBlock: &types.LightBlock{SignedHeader: &types.SignedHeader{Header: &header, Commit: commit}, ValidatorSet: vals}, CommonHeight: 1, TotalVotingPower: vals.TotalVotingPower(), Timestamp: common.Block.Time}
+	attack.ByzantineValidators = attack.GetByzantineValidators(vals, &trusted.SignedHeader)
+	if attack.ValidateBasic() != nil || len(attack.ByzantineValidators) != 4 {
+		t.Fatal("one atomic all-offender LCA")
+	}
+	evidenceRaw, err := cmtjson.Marshal(attack)
+	if err != nil {
+		t.Fatal("evidence encoding")
+	}
+	request := append([]byte(`{"jsonrpc":"2.0","id":1,"method":"broadcast_evidence","params":{"evidence":`), evidenceRaw...)
+	request = append(request, []byte(`}}`)...)
+	response, err := client.Post(endpoint.String(), "application/json", bytes.NewReader(request))
+	if err != nil {
+		t.Fatal("evidence submit uncertain; preserve marker")
+	}
+	defer response.Body.Close()
+	raw, err = io.ReadAll(io.LimitReader(response.Body, 1024*1024))
+	var result rpctypes.ResultBroadcastEvidence
+	if err != nil || response.StatusCode != 200 || decodeResult(raw, &result) != nil || !bytes.Equal(result.Hash, attack.Hash()) {
+		t.Fatal("evidence submit uncertain; preserve marker")
+	}
+	offenders := make([]string, 0, 4)
+	for _, v := range attack.ByzantineValidators {
+		offenders = append(offenders, hex.EncodeToString(v.PubKey.Bytes()))
+	}
+	resultRaw, err := json.Marshal(map[string]interface{}{"status": "SUBMITTED_NOT_FINALIZED", "evidence_hash_hex": hex.EncodeToString(attack.Hash()), "offense_height": 1, "comparison_height": 2, "offenders": offenders})
+	if err != nil || llwrWrite(filepath.Join(root, "evidence-submission.json"), resultRaw) != nil {
+		t.Fatal("submission evidence durability")
+	}
+}
+
+func TestS07H01NativeStoppedExport(t *testing.T) {
+	root := os.Getenv("CEC_S07_H01_ROOT")
+	if root == "" {
+		t.Skip("explicit stopped H01 native fixture only")
+	}
+	t.Setenv("CEC_S07_NATIVE_ROOT", root)
+	TestS07NativeStoppedExport(t) // Same signed block/commit/validator exporter.
+	var cut struct {
+		H int64 `json:"H"`
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "cut.json"))
+	if err != nil || json.Unmarshal(raw, &cut) != nil || cut.H < 3 || cut.H >= 64 {
+		t.Fatal("terminal selection")
+	}
+	rows := make([]map[string]interface{}, 0, 4)
+	for index := 0; index < 4; index++ {
+		directory := filepath.Join(root, fmt.Sprintf("v%d/engine/data", index))
+		blockDB, err := dbm.NewGoLevelDBWithOpts("blockstore", directory, &opt.Options{ReadOnly: true, ErrorIfMissing: true})
+		if err != nil {
+			t.Fatal("stopped block database")
+		}
+		stateDB, err := dbm.NewGoLevelDBWithOpts("state", directory, &opt.Options{ReadOnly: true, ErrorIfMissing: true})
+		if err != nil {
+			blockDB.Close()
+			t.Fatal("stopped state database")
+		}
+		blocks := store.NewBlockStore(blockDB)
+		states := state.NewStore(stateDB, state.StoreOptions{})
+		engine, err := states.Load()
+		if err != nil || blocks.Height() != cut.H || engine.LastBlockHeight != cut.H || blocks.LoadBlock(cut.H+1) != nil || len(engine.Validators.Validators) != 4 || len(engine.NextValidators.Validators) != 4 {
+			t.Fatal("committed terminal engine metadata; no post-H block")
+		}
+		block := blocks.LoadBlock(cut.H)
+		rows = append(rows, map[string]interface{}{"node": index, "blockstore_height": blocks.Height(), "engine_persisted_height": engine.LastBlockHeight, "terminal_block_hash_hex": hex.EncodeToString(block.Hash()), "engine_app_hash_hex": hex.EncodeToString(engine.AppHash), "frozen_current_metadata": len(engine.Validators.Validators), "frozen_next_metadata": len(engine.NextValidators.Validators), "post_H_block_present": false})
+		if stateDB.Close() != nil || blockDB.Close() != nil {
+			t.Fatal("stopped database close")
+		}
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil || llwrWrite(filepath.Join(root, "stopped-native-metadata.json"), encoded) != nil {
+		t.Fatal("metadata evidence")
+	}
+}

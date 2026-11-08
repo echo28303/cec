@@ -30,6 +30,8 @@ type guard struct {
 	pendingSequence  uint64
 	genesisPopIntent *genesisPopRequest
 	genesisPopResult *genesisPopResult
+	terminalFence    *terminalFence
+	terminalProfile  bool
 	disk             diskOps
 	halted           bool
 	closed           bool
@@ -174,8 +176,20 @@ func (g *guard) acceptRecord(r record) error {
 		g.bound = &b
 	case "GENESIS_POP_INTENT", "GENESIS_POP_RESULT":
 		return g.acceptGenesisPop(r)
+	case "TERMINAL_FENCE":
+		if g.terminalFence != nil {
+			return errors.New("duplicate terminal completion fence")
+		}
+		var fence terminalFence
+		if err := strictJSON(r.Data, &fence); err != nil {
+			return err
+		}
+		if err := g.validateTerminalFence(fence); err != nil {
+			return err
+		}
+		g.terminalFence = &fence
 	case "PREPARE":
-		if g.bound == nil || g.pending != nil {
+		if g.bound == nil || g.pending != nil || g.terminalFence != nil {
 			return errors.New("unexpected private intent")
 		}
 		var in intent
@@ -269,7 +283,7 @@ func (g *guard) GetPubKey() (crypto.PubKey, error) {
 // check authenticates the signing identity; the H/R/S journal still fences
 // conflicting signed bytes. Other profiles retain the original exact index.
 func (g *guard) validVoteIndex(index int32) bool {
-	if g.genesisPopIntent != nil && g.genesisPopResult != nil && (g.genesisPopIntent.Schema == "cec-dpos-s05-p3-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s05-p5-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s10-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s12-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s04-genesis-pop-v1") {
+	if g.genesisPopIntent != nil && g.genesisPopResult != nil && (g.genesisPopIntent.Schema == "cec-dpos-s05-p3-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s05-p5-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s10-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s12-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s04-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-s07-h01-genesis-pop-v1") {
 		return index >= 0 && index < 4
 	}
 	return g.bound != nil && index == g.bound.ValidatorIndex
@@ -401,7 +415,7 @@ func (g *guard) verifyResult(in intent, encoded string, stateRaw []byte) error {
 func (g *guard) sign(chain, kind string, raw []byte) (out []byte, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed || g.halted || g.bound == nil || g.pending != nil {
+	if g.closed || g.halted || g.terminalFence != nil || g.bound == nil || g.pending != nil {
 		return nil, errors.New("native signing disabled")
 	}
 	if chain != g.bound.ChainID || len(raw) > maxRequest {

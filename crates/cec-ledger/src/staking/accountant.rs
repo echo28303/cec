@@ -64,6 +64,7 @@ impl State {
                 &self.current.iter().map(|p| p.pool).collect(),
                 &self.genesis,
                 &operator,
+                false,
             )?;
             self.exclude_tombstones(&mut prospective, self.height);
             self.validate_fixed_members(&prospective)?;
@@ -624,7 +625,7 @@ impl State {
         ) {
             return Err(Reject::Authorization);
         }
-        self.apply_checked_at_position(checked, self.checkpoint(), None)
+        self.apply_checked_at_position(checked, self.checkpoint(), None, false)
     }
     /// Actual canonical operation position, supplied by the common evaluator.
     pub(crate) fn apply_checked_at_operation(
@@ -635,7 +636,7 @@ impl State {
         if checked.statement().action == Action::AdoptCommission {
             return Err(Reject::Authorization);
         }
-        self.apply_checked_at_position(checked, self.checkpoint(), Some(operation_index))
+        self.apply_checked_at_position(checked, self.checkpoint(), Some(operation_index), false)
     }
     /// Deferred association, after exact finalized funding, in the same common transition.
     pub(crate) fn apply_commission_after_reward(
@@ -646,17 +647,21 @@ impl State {
         if self.in_progress.is_some() || checked.statement().action != Action::AdoptCommission {
             return Err(Reject::Authorization);
         }
-        self.apply_checked_at(checked, checkpoint)
-    }
-    fn apply_checked_at(&mut self, checked: &CheckedClaim, checkpoint: Id) -> Result<ClaimEffects> {
-        self.apply_checked_at_position(checked, checkpoint, None)
+        // This is the existing deferred association inside the same H
+        // evaluation, after funding. The public entry points cannot use it to
+        // execute a later financial operation on the terminal state.
+        self.apply_checked_at_position(checked, checkpoint, None, true)
     }
     fn apply_checked_at_position(
         &mut self,
         checked: &CheckedClaim,
         checkpoint: Id,
         operation_index: Option<u32>,
+        same_block_commission: bool,
     ) -> Result<ClaimEffects> {
+        if self.halted_no_eligible && !same_block_commission {
+            return Err(Reject::Authorization);
+        }
         let s = checked.statement();
         if matches!(
             s.action,
