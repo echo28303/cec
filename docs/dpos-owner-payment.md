@@ -269,6 +269,27 @@ timer bounds startup and polling as well as wallet phases, and is disarmed befor
 guarded cleanup. Old gates, decisions and UNKNOWN locks are never overwritten;
 reopening the same selection cannot refill its deadline.
 
+After the original global lifetime expires, ordinary resume and the earlier fee
+selections still refuse. One separate fee component requires new explicit owner
+authorization and a controller supplement pinning
+`results/fee-transfer-batch-continuation.json`. It retains the original deadline,
+original financial/runtime bindings, both earlier selection/started pairs, owner
+denial records, clock origin and plan. The authorization binds the exact controller,
+owner and provider artifacts. A fixed 840-second work allowance starts at issuance;
+60 further seconds are reserved for guarded cleanup. An exclusive durable marker
+consumes this allowance before services, and an independent total-budget observer
+reports any overrun while allowing signing-safe cleanup to finish.
+
+The component requires the retained recovery, realization and Close completion
+and export records, together with their existing snapshots. Missing completion
+refuses before services instead of admitting earlier work under the fee allowance.
+It uses the existing original-transfer, fresh-readiness and paired-intake paths,
+then stops before Redeem. No generic retry facility or new payment path is added;
+historical selections remain because they bind accepted and uncertain obligations.
+Provider horizons, maturity, profile, cadence, native height and T50 limits remain
+unchanged. This supported selection requires separate runtime approval; it does
+not establish that the remaining S06 journey fits.
+
 Native ESCAPE treats its 600-second transport allowance as a ceiling when an
 explicit parent has less time remaining. Admission and all I/O use the earlier
 deadline. Expiry before the first write refuses without dispatch; a timeout after

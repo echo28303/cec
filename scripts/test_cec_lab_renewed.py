@@ -2144,6 +2144,89 @@ class S06FastControllerTests(unittest.TestCase):
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.0,0.0))
         self.assertEqual(signal.getsignal(signal.SIGALRM),previous)
 
+    def fee_component_fixture(self, root):
+        ns,runner,prior,measured,first,first_started = self.measured_fee_fixture(root)
+        ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+        budget_ns = self.load(root,'fee_component_budget')
+        now = runner.original_global_deadline_ns+10**9
+        budget_ns.update(ROOTS=(Path('/unused'),root),os=os,
+            __file__=str(DRIVER.with_name('dpos-s06.py')),time=types.SimpleNamespace(monotonic_ns=lambda:now))
+        ns['time'] = budget_ns['time']
+        previous = ['results/fee-transfer-continuation.json','results/fee-transfer-continuation-started.json',
+            'results/fee-transfer-measured-continuation.json','results/fee-transfer-measured-continuation-started.json',
+            'original-owner-offline.json','operator-offline.json','reviewed-plan.json','clock-origin.json']
+        for name in previous[4:]:(root/name).write_text('{}')
+        authorization = root/'results/fee-transfer-batch-authorization.json'
+        approval = dict(schema='cec-dpos-s06-fee-component-authorization-v1',root=str(root),
+            scope='original fee and paired intakes; stop before Redeem',allow_after_original_global_expiry=True,
+            work_seconds=840,cleanup_seconds=60,controller_sha256=ns['sha'](Path(budget_ns['__file__'])),
+            owner_build_id=runner.owner_build,provider_daemon_build_id=runner.controller_correction['provider_daemon_build_id'])
+        authorization.write_text(json.dumps(approval))
+        value = {**prior,'schema':'cec-dpos-s06-fee-batch-continuation-v1',
+            'issued_ns':now,'deadline_ns':now+840*10**9,'cleanup_seconds':60,
+            'authorization_sha256':ns['sha'](authorization),
+            'previous_records':{name:ns['sha'](root/name) for name in previous}}
+        completed = ['restored/bob/restore-complete','restored/recovery-stale-writer-refusal.json',
+                     'recovery-import-checks-s06-at-100-fixture.json']
+        for label in ('restored-realize-exit','restored-close-exit'):
+            completed += [f'results/{label}-{suffix}.json' for suffix in ('confirmed','prove-candidate','session-finished')]
+        for label in ('initial','removed-operator','protected-original-exit-unrealized','recovered-unrealized-move','maturing'):
+            completed += [f'results/snapshot-{label}-1.json',f's06-{label}-owner-1-snapshot.json']
+        for name in completed:
+            path=root/name;path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text('CEC-S26-RESTORED-REOPENED\n' if name.endswith('/restore-complete')
+                            else json.dumps(dict(operation_complete=True)))
+        value['completed']={name:ns['sha'](root/name) for name in completed}
+        selection = root/'results/fee-transfer-batch-continuation.json'
+        selection.write_text(json.dumps(value))
+        def validate():
+            return budget_ns['fee_component_budget'](root,ns['sha'](selection),
+                runner.original_global_deadline_ns,runner.owner_build,
+                runner.controller_correction['provider_daemon_build_id'])
+        return ns,runner,value,selection,authorization,validate
+
+    def test_explicit_fee_component_keeps_expired_history_and_one_use(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            ns,runner,value,selection,authorization,validate=self.fee_component_fixture(root)
+            retained={root/name:(root/name).read_bytes() for name in (*value['bindings'],*value['previous_records'])}
+            original=runner.original_global_deadline_ns
+            runner.fee_component_budget=validate()
+            runner.capture.deadline_ns=value['deadline_ns']
+            gate=ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+            self.assertEqual(gate,'transfer-retain-exact-redemption-fee-batch-continuation')
+            self.assertEqual(runner.readiness_gate(gate)['deadline_ns'],value['deadline_ns'])
+            self.assertEqual(runner.original_global_deadline_ns,original)
+            self.assertEqual({p:p.read_bytes() for p in retained},retained)
+            self.assertEqual(ns['transfer_gate'](runner,'retain-exact-redemption-fee'),gate)
+            (root/'results/fee-transfer-batch-controller-started.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_FEE_COMPONENT_ALREADY_USED$'):validate()
+            value['deadline_ns']+=1;selection.write_text(json.dumps(value))
+            with self.assertRaisesRegex(RuntimeError,'^S06_FEE_COMPONENT_SELECTION_CHANGED$'):
+                ns['transfer_gate'](runner,'retain-exact-redemption-fee')
+
+    def test_explicit_fee_component_refuses_missing_authority_or_changed_history(self):
+        for change,error in [('approval','S06_FEE_COMPONENT_EXPLICIT_AUTHORIZATION'),
+                             ('owner','S06_FEE_COMPONENT_EXPLICIT_AUTHORIZATION'),
+                             ('history','S06_FEE_COMPONENT_RETAINED_BINDINGS'),
+                             ('completion','S06_FEE_COMPONENT_PRIOR_COMPLETION_REQUIRED'),
+                             ('deadline','S06_FEE_COMPONENT_FIXED_ALLOWANCE'),
+                             ('original','S06_FEE_COMPONENT_FIXED_ALLOWANCE')]:
+            with self.subTest(change=change),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary)
+                ns,runner,value,selection,authorization,validate=self.fee_component_fixture(root)
+                if change=='approval':
+                    approval=json.loads(authorization.read_text());approval['allow_after_original_global_expiry']=False
+                    authorization.write_text(json.dumps(approval));value['authorization_sha256']=ns['sha'](authorization)
+                if change=='owner':value['owner_build_id']='00'*32
+                if change=='history':(root/'results/fee-transfer-measured-continuation-started.json').write_text('{}')
+                if change=='completion':(root/'results/restored-close-exit-session-finished.json').unlink()
+                if change=='deadline':value['deadline_ns']+=1
+                if change=='original':value['original_global_deadline_ns']+=1
+                selection.write_text(json.dumps(value))
+                with self.assertRaisesRegex(RuntimeError,'^'+error+'$'):validate()
+                self.assertFalse((root/'results/fee-transfer-batch-controller-started.json').exists())
+
     def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -2644,10 +2727,15 @@ class S06RetainedControllerDeadlineTests(unittest.TestCase):
         record=dict(boot_id=boot,pid=2147483647,start_ticks=ticks,deadline_ns=bound)
         def need(ok,why):
             if not ok:raise RuntimeError(why)
-        def check(prior):
-            ns=dict(supplement=dict(provenance=dict(retained_controller=prior)),root=Path('/disposable/primary'),
+        def check(prior, allowance=None, mode=False):
+            provenance=dict(retained_controller=prior)
+            if allowance is not None:provenance['fee_component_budget_sha256']='ab'*32
+            ns=dict(supplement=dict(provenance=provenance),root=Path('/disposable/primary'),
                     ROOTS=(Path('/disposable/preflight'),Path('/disposable/primary')),need=need,Path=Path,
-                    os=os,time=time,policy=lambda p:dict(controller_seconds=50400),retained_deadline=None)
+                    os=os,time=time,policy=lambda p:dict(controller_seconds=50400),retained_deadline=None,
+                    self=types.SimpleNamespace(fee_component_budget=None),fee_continuation=mode,
+                    owner_build='owner',provider_daemon_build='provider',
+                    fee_component_budget=lambda *args:allowance)
             exec(code,ns);return ns['retained_deadline']
         self.assertEqual(check(record),bound)
         for prior,why in [(None,'S06_PRIMARY_REQUIRES_ORIGINAL_CONTROLLER_DEADLINE'),
@@ -2657,6 +2745,14 @@ class S06RetainedControllerDeadlineTests(unittest.TestCase):
                           (dict(record,deadline_ns=time.monotonic_ns()-1),'S06_ORIGINAL_CONTROLLER_DEADLINE_BOUND')]:
             with self.subTest(why=why),self.assertRaisesRegex(RuntimeError,'^'+why+'$'):
                 check(prior)
+        expired=dict(record,deadline_ns=time.monotonic_ns()-1)
+        allowance=dict(deadline_ns=time.monotonic_ns()+840*10**9,
+                       original_global_deadline_ns=expired['deadline_ns'])
+        with self.assertRaisesRegex(RuntimeError,'^S06_FEE_COMPONENT_REQUIRES_FEE_MODE$'):
+            check(expired,allowance)
+        self.assertEqual(check(expired,allowance,mode=True),allowance['deadline_ns'])
+        with self.assertRaisesRegex(RuntimeError,'^S06_ORIGINAL_CONTROLLER_DEADLINE_BOUND$'):
+            check(dict(record,deadline_ns=bound+1),allowance,mode=True)
 
 
 if __name__ == "__main__":
