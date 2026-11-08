@@ -548,7 +548,7 @@ those original external files must also be retained.
 | `operation` tag | Inputs and checked behavior |
 | --- | --- |
 | `prepare` | `action`, `gas_limit`, `max_fee_per_gas`, `max_priority_fee_per_gas`, optional `preimage_hex`; returns the durable original `attempt_id_hex`. `Claim` independently discovers and verifies actual external backing before durable exposure. |
-| `sign`, `submit` | Original `attempt_id_hex`; signing and body writes recheck action authority. Funding requires actual descriptor-bound native proof, C/N, original candidate/application/output placement, current unspentness and signed timing. |
+| `sign`, `submit` | Original `attempt_id_hex`; signing and body writes recheck action authority. Native-sensitive funding and abort observations first refresh original authenticated native history within the existing parent deadline; opening an owner or setting history_target alone does not advance its selected cut. Funding requires actual descriptor-bound native proof, C/N, original candidate/application/output placement, current unspentness and signed timing. |
 | `query` | Original `attempt_id_hex`; reconciles its canonical charge without retransmission. |
 | `continue_original` | Original `attempt_id_hex`; explicit lookup-first continuation may transmit only the retained exact original signed bytes. |
 | `track_funding` | `transaction_id_hex`; verifies the independently fetched exact external funding. |

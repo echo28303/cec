@@ -3408,6 +3408,17 @@ impl PndrOwnerBackend {
                 .map_err(|_| WalletError::Request)?,
             _ => false,
         };
+        if needs_native {
+            // Opening an owner or supplying history_target does not advance its
+            // authenticated public cut. Refresh the original verified history
+            // before issuing native observation/funding authority; actor startup
+            // and earlier operations may have consumed the signed clock lag.
+            // This reuses the original parent and never renews signed terms.
+            let deadline =
+                history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+            self.services
+                .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
+        }
         let funding_tx = if needs_native {
             Some(self.original_swap_funding(&trade)?)
         } else {
@@ -3425,7 +3436,7 @@ impl PndrOwnerBackend {
                     cec_nam::note::FieldBytes::new(trade.consumption)
                         .map_err(|_| WalletError::History)?,
                 )
-                .map_err(|_| WalletError::History)?,
+                .map_err(external_boundary_error)?,
             )
         } else {
             None
