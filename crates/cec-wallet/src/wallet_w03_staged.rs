@@ -3,13 +3,22 @@ use super::*;
 use crate::dpos_genesis::w03_fixture;
 impl Run {
     pub(super) fn w03_staged_create(&self, n: usize) -> Check {
-        need(self.w03_s07_journey() && n < 2, "W03_STAGED_SELECTION")?;
-        if n == 1 {
+        need(
+            (self.w03_s07_journey() || w03_fixture::independent_root(&self.root)) && n < 2,
+            "W03_STAGED_SELECTION",
+        )?;
+        if n == 1 && self.w03_s07_journey() {
             w03_fixture::allocate_later_q(&self.root)?;
         }
         if n == 0 {
             need(
-                !self.root.join("w/q").exists() && !self.root.join("q").exists(),
+                !self.root.join("q").exists()
+                    && if w03_fixture::independent_root(&self.root) {
+                        !self.root.join("w/q/setup-secrets").exists()
+                            && !self.root.join("w/q/setup-command").exists()
+                    } else {
+                        !self.root.join("w/q").exists()
+                    },
                 "W03_P_BEFORE_Q",
             )?;
         }
@@ -25,11 +34,14 @@ impl Run {
             &self
                 .root
                 .join(format!("results/w03-staged-create-{n}.json")),
-            &json!({"status":"PASS","account":n,"later_q":n==1,"q_private_absent":if n==0{Some(true)}else{None}}),
+            &json!({"status":"PASS","account":n,"later_q":n==1 && self.w03_s07_journey(),"q_private_absent":if n==0 && self.w03_s07_journey(){Some(true)}else{None},"q_setup_material_absent":if n==0{Some(true)}else{None}}),
         )
     }
     pub(super) fn w03_staged_protect(&self, n: usize) -> Check {
-        need(self.w03_s07_journey() && n < 2, "W03_STAGED_SELECTION")?;
+        need(
+            (self.w03_s07_journey() || w03_fixture::independent_root(&self.root)) && n < 2,
+            "W03_STAGED_SELECTION",
+        )?;
         self.protect_owner(n)?;
         save(
             &self
@@ -44,13 +56,16 @@ impl Run {
         change: bool,
         setup_mode: bool,
     ) -> Check<Value> {
-        need(self.w03_s07_journey() && n < 2, "W03_STAGED_SELECTION")?;
+        need(
+            (self.w03_s07_journey() || w03_fixture::independent_root(&self.root)) && n < 2,
+            "W03_STAGED_SELECTION",
+        )?;
         let label = ["p", "q"][n];
         let owner = self.owner(n);
         let endpoint = self.endpoint(n);
         let mut recipients = serde_json::Map::new();
         for name in ["p", "q"] {
-            // During P's setup Q has no independent material. The original
+            // During P's setup Q has no delivery material. The original
             // self route remains available after Q is genuinely provisioned.
             let peer = self.root.join(name);
             let key = peer.join("delivery-key-cipher");

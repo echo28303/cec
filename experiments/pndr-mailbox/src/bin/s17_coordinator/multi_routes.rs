@@ -1165,6 +1165,7 @@ pub(super) fn initialize_staged(
     l::need(
         pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
             .iter()
+            .chain(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
             .any(|p| root == Path::new(p))
             && !peers.is_empty()
             && peers.len() <= 2,

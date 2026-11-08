@@ -6,6 +6,7 @@ const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
     pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
         .iter()
+        .chain(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
         .any(|r| root == Path::new(r))
 }
 struct Selection {
@@ -29,6 +30,10 @@ impl Selection {
         l::need(
             matches!(mode, 1..=3)
                 && is_root(&root)
+                && (!pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS
+                    .iter()
+                    .any(|r| root == Path::new(r))
+                    || mode == 1)
                 && clock == root.join("clock")
                 && worker.is_absolute()
                 && hash != [0; 32]
@@ -536,7 +541,11 @@ fn signals() {
 }
 pub(super) fn recovery_inputs(d: &Driver) -> Result<[PathBuf; 3]> {
     let root = l::current_local_root(&d.sender.work).ok_or(Error::Denied)?;
-    l::need(is_root(&root))?;
+    l::need(
+        pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|r| root == Path::new(r)),
+    )?;
     let endpoint = d.sender.work.parent().ok_or(Error::Denied)?;
     let name = ["p", "q"]
         .into_iter()
@@ -662,6 +671,31 @@ fn staged_envelope_refuses_foreign_root_extra_owner_or_crossed_clock() {
         assert!(Selection::parse(&build(mode, owners, &root.join("clock"))).is_err());
     }
     assert!(Selection::parse(&build(1, &[0], &root.join("other-clock"))).is_err());
+}
+
+#[test]
+fn independent_replacement_staged_route_accepts_only_original_mode_and_r1() {
+    let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS[0]);
+    let build = |root: &Path, mode: u8, owners: &[u8]| {
+        let mut b = TAG.to_vec();
+        b.push(mode);
+        for p in [root, &root.join("clock"), Path::new("/immutable/worker")] {
+            path_blob(&mut b, p).unwrap();
+        }
+        b.extend([1; 32]);
+        b.push(owners.len() as u8);
+        b.extend(owners);
+        b
+    };
+    assert!(Selection::parse(&build(root, 1, &[0])).is_ok());
+    assert!(Selection::parse(&build(root, 1, &[0, 1])).is_ok());
+    for mode in [0, 2, 3, 4] {
+        assert!(Selection::parse(&build(root, mode, &[0])).is_err());
+    }
+    for refused in [root.join("child"), root.parent().unwrap().join("r2")] {
+        assert!(!is_root(&refused));
+        assert!(Selection::parse(&build(&refused, 1, &[0, 1])).is_err());
+    }
 }
 
 #[test]

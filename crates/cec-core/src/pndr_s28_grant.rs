@@ -36,6 +36,9 @@ pub const WALLET_W03_S03_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03/r1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03/r2",
 ];
+/// One authorized fresh W03 S08 independent-wallet replacement case.
+pub const WALLET_W03_S08_ROOTS: [&str; 1] =
+    ["/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s08/r1"];
 /// Finite fresh W03 S07 selected-account recovery scopes.
 pub const WALLET_W03_S07_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s07/r1",
@@ -836,6 +839,7 @@ pub fn verify_local_endpoint_files(
             .chain(WALLET_W03_S03_ROOTS.iter())
             .chain(WALLET_W03_S05_ROOTS.iter())
             .chain(WALLET_W03_S07_ROOTS.iter())
+            .chain(WALLET_W03_S08_ROOTS.iter())
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
@@ -864,6 +868,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .chain(WALLET_W03_S03_ROOTS)
         .chain(WALLET_W03_S05_ROOTS)
         .chain(WALLET_W03_S07_ROOTS)
+        .chain(WALLET_W03_S08_ROOTS)
     {
         for role in ["p", "q", "r"] {
             let root = std::path::Path::new(run).join(role);
@@ -1050,6 +1055,7 @@ mod tests {
             .chain(WALLET_W03_S03_ROOTS)
             .chain(WALLET_W03_S05_ROOTS)
             .chain(WALLET_W03_S07_ROOTS)
+            .chain(WALLET_W03_S08_ROOTS)
         {
             let run = std::path::Path::new(selected);
             for role in ["p", "q", "r"] {

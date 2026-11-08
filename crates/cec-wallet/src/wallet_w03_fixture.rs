@@ -5,14 +5,49 @@ use super::{Check, ck, need};
 use crate::wallet_accounts::AllocatedAccount;
 use cec_wallet_catalog::{Action, Catalog, Command, Scope, StorageKey};
 use cec_wallet_keys::{DerivationPath, DerivationVersion, Purpose, RootSecret};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn exact_root(root: &Path) -> bool {
     cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
         .iter()
         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
+        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
         .any(|allowed| root == Path::new(allowed))
+}
+
+/// Roles remain P=0/Q=1 while independent S08 Catalogs both allocate index 0.
+pub(crate) fn independent_root(root: &Path) -> bool {
+    cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS
+        .iter()
+        .any(|allowed| root == Path::new(allowed))
+}
+pub(crate) fn input_path(root: &Path, role: usize) -> Check<PathBuf> {
+    need(exact_root(root) && role < 2, "W03_EXACT_FIXTURE_SELECTION")?;
+    Ok(root.join(if independent_root(root) {
+        ["fixture-input-p", "fixture-input-q"][role]
+    } else {
+        "fixture-input"
+    }))
+}
+pub(crate) fn catalog_path(root: &Path, role: usize) -> Check<PathBuf> {
+    need(exact_root(root) && role < 2, "W03_EXACT_FIXTURE_SELECTION")?;
+    Ok(root.join(if independent_root(root) {
+        ["account-catalog-p", "account-catalog-q"][role]
+    } else {
+        "account-catalog"
+    }))
+}
+pub(crate) fn derivation_index(root: &Path, role: usize) -> Check<u32> {
+    need(exact_root(root) && role < 2, "W03_EXACT_FIXTURE_SELECTION")?;
+    Ok(if independent_root(root) {
+        0
+    } else {
+        role as u32
+    })
+}
+pub(crate) fn allocation_request(root: &Path, role: usize) -> Check<[u8; 32]> {
+    Ok([0x61 + derivation_index(root, role)? as u8; 32])
 }
 
 /// The private 160-byte test input is root || storage key || wallet ID ||
@@ -24,11 +59,13 @@ pub(crate) fn with_selected<T>(
     action: impl FnOnce(&mut Catalog, &AllocatedAccount) -> Check<T>,
 ) -> Check<T> {
     need(
-        exact_root(root) && account_index < 2,
+        exact_root(root)
+            && account_index < 2
+            && !(independent_root(root) && account_index == 1 && initialize),
         "W03_EXACT_FIXTURE_SELECTION",
     )?;
     let input = ck(
-        crate::pndr_owner_setup::read(&root.join("fixture-input"), 160),
+        crate::pndr_owner_setup::read(&input_path(root, account_index)?, 160),
         "W03_PRIVATE_INPUT",
     )?;
     need(input.len() == 160, "W03_PRIVATE_INPUT_LENGTH")?;
@@ -40,7 +77,7 @@ pub(crate) fn with_selected<T>(
         .try_into()
         .map_err(|_| "W03_PRIVATE_INPUT")?;
     let key = StorageKey::from_bytes(input[32..64].try_into().map_err(|_| "W03_PRIVATE_INPUT")?);
-    let path = root.join("account-catalog");
+    let path = catalog_path(root, account_index)?;
     let mut catalog = if initialize && !path.exists() {
         // Missing metadata after identity/genesis/setup is never a fresh fallback.
         need(
@@ -54,7 +91,11 @@ pub(crate) fn with_selected<T>(
         ck(Catalog::open(&path, key, scope, None), "W03_CATALOG_OPEN")?
     };
     if initialize {
-        for index in 0..if staged_root(root) { 1 } else { 2 } {
+        for index in 0..if staged_root(root) || independent_root(root) {
+            1
+        } else {
+            2
+        } {
             let command = Command {
                 scope,
                 request_id: [0x61 + index as u8; 32],
@@ -67,14 +108,18 @@ pub(crate) fn with_selected<T>(
             };
             ck(catalog.execute(&command), "W03_ORIGINAL_ALLOCATE")?;
         }
-        let capture = root.join("catalog-before-setup");
+        let capture = root.join(if independent_root(root) {
+            ["catalog-before-setup-p", "catalog-before-setup-q"][account_index]
+        } else {
+            "catalog-before-setup"
+        });
         ck(
             catalog.checkpoint(&capture),
             "W03_INITIAL_METADATA_CHECKPOINT",
         )?;
     }
     let original = ck(
-        catalog.lookup_request([0x61 + account_index as u8; 32]),
+        catalog.lookup_request(allocation_request(root, account_index)?),
         "W03_ORIGINAL_ALLOCATION",
     )?
     .ok_or("W03_ORIGINAL_ALLOCATION_REQUIRED")?
@@ -91,7 +136,7 @@ pub(crate) fn with_selected<T>(
                 DerivationPath {
                     version: DerivationVersion::DevV1,
                     network_namespace: namespace,
-                    account_index: account_index as u32,
+                    account_index: derivation_index(root, account_index)?,
                     purpose: Purpose::FinancialSeed,
                 },
             ),
@@ -117,11 +162,11 @@ pub(crate) fn with_public_leaf<T>(
     action: impl FnOnce(&cec_wallet_keys::NamAccountSeed) -> Check<T>,
 ) -> Check<T> {
     need(
-        staged_root(root) && index < 2,
+        (staged_root(root) || independent_root(root)) && index < 2,
         "W03_STAGED_PUBLIC_SELECTION",
     )?;
     let input = ck(
-        crate::pndr_owner_setup::read(&root.join("fixture-input"), 160),
+        crate::pndr_owner_setup::read(&input_path(root, index)?, 160),
         "W03_PRIVATE_INPUT",
     )?;
     need(input.len() == 160, "W03_PRIVATE_INPUT_LENGTH")?;
@@ -132,7 +177,7 @@ pub(crate) fn with_public_leaf<T>(
         network_namespace: input[128..160]
             .try_into()
             .map_err(|_| "W03_PRIVATE_INPUT")?,
-        account_index: index as u32,
+        account_index: derivation_index(root, index)?,
         purpose: Purpose::FinancialSeed,
     });
     action(&leaf)
@@ -297,4 +342,233 @@ fn later_q_uses_current_generation_after_p_setup_and_replays_exact_allocation() 
     assert!(later_q_command(&c).is_err());
     drop(c);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Fresh initialization invokes the production independent-root boundary before
+/// genesis owners are emitted. Partial preparation is retained and never reset.
+pub(crate) fn initialize_independent(root: &Path) -> Check<()> {
+    use crate::wallet_replacement::{self as replacement, IndependentRequest};
+    need(
+        independent_root(root) && !root.join("owners.json").exists(),
+        "W03_S08_INITIALIZATION_ONLY",
+    )?;
+    with_selected(root, 0, true, |_, _| Ok(()))?;
+    let marker = root.join("independent-preparation.json");
+    if marker.exists() {
+        return with_prepared(root, None, |_, _, _| Ok(()));
+    }
+    need(
+        !input_path(root, 1)?.exists() && !catalog_path(root, 1)?.exists(),
+        "W03_S08_NO_PREPARATION_RESET",
+    )?;
+    let assessment = assessment(root, None)?;
+    let input = input_path(root, 1)?;
+    let mut prepared = ck(
+        replacement::prepare_independent(
+            &assessment,
+            IndependentRequest {
+                catalog_directory: catalog_path(root, 1)?,
+                namespace: assessment.source().path().network_namespace,
+                request_id: allocation_request(root, 1)?,
+                label: "W03 S08 independent replacement Q".into(),
+            },
+            |bytes| crate::pndr_owner_setup::write_new(&input, bytes),
+        ),
+        "W03_S08_PREPARE_INDEPENDENT",
+    )?;
+    need(
+        prepared.allocation().path.account_index == 0,
+        "W03_S08_Q_INDEX_ZERO",
+    )?;
+    let owner = ck(prepared.account().owner(), "W03_S08_Q_OWNER")?;
+    let provenance = serde_json::json!({
+        "schema":"cec-wallet-w03-s08-independent-preparation-v1",
+        "source_owner":hex::encode(assessment.source().owner()),
+        "destination_scope":prepared.scope(), "destination_allocation":prepared.allocation(),
+        "destination_owner":hex::encode(owner),
+        "independent_os_entropy":true,"financial_dispatches":0,"payment_effects":0,
+        "configured_namespace":hex::encode(assessment.source().path().network_namespace),
+        "operating_context":"NOT_YET_GENERATED","root_wide_response":"PARTIAL"
+    });
+    ck(
+        prepared
+            .catalog_mut()
+            .checkpoint(&root.join("catalog-before-setup-q")),
+        "W03_S08_Q_CHECKPOINT",
+    )?;
+    ck(
+        crate::pndr_owner_setup::write_new(
+            &marker,
+            &ck(serde_json::to_vec(&provenance), "W03_S08_PROVENANCE_ENCODE")?,
+        ),
+        "W03_S08_PROVENANCE_DURABLE",
+    )?;
+    with_prepared(root, None, |_, _, _| Ok(()))
+}
+
+/// Authenticate P from its actual original Catalog/root before declaring scope.
+/// The initial namespace has no genesis; later movement supplies its actual
+/// authenticated context without inventing a second network.
+pub(crate) fn assessment(
+    root: &Path,
+    context: Option<crate::wallet_accounts::AccountContext>,
+) -> Check<crate::wallet_replacement::Assessment> {
+    use crate::wallet_replacement::{
+        Assessment, Exposure, NamespaceCoverage, Obligation, SourceAccount,
+    };
+    need(independent_root(root), "W03_S08_EXACT_ROOT")?;
+    with_selected(root, 0, false, |catalog, selected| {
+        let bytes = ck(
+            crate::pndr_owner_setup::read(&input_path(root, 0)?, 160),
+            "W03_PRIVATE_INPUT",
+        )?;
+        need(bytes.len() == 160, "W03_PRIVATE_INPUT_LENGTH")?;
+        let authority =
+            RootSecret::from_bytes(bytes[..32].try_into().map_err(|_| "W03_PRIVATE_INPUT")?);
+        let original = ck(
+            catalog.lookup_request(allocation_request(root, 0)?),
+            "W03_P_ALLOCATION",
+        )?
+        .ok_or("W03_P_ALLOCATION")?;
+        let source = ck(
+            SourceAccount::authenticate(
+                catalog,
+                &authority,
+                original.command.scope,
+                original,
+                ck(selected.owner(), "W03_P_OWNER")?,
+            ),
+            "W03_S08_SOURCE",
+        )?;
+        ck(
+            Assessment::declare(
+                source,
+                Exposure::FinancialRoot,
+                "S08 synthetic declared root exposure".into(),
+                false,
+                vec![NamespaceCoverage {
+                    namespace: original.path.network_namespace,
+                    context,
+                    assessed: context.is_some(),
+                }],
+                vec![Obligation::Staking, Obligation::UnselectedOrdinaryFunds],
+            ),
+            "W03_S08_ASSESSMENT",
+        )
+    })
+}
+
+/// Reopen Q through its retained production preparation association. The role
+/// ordinal never becomes the Q derivation index or a shared-Catalog row number.
+pub(crate) fn with_prepared<T>(
+    root: &Path,
+    context: Option<crate::wallet_accounts::AccountContext>,
+    action: impl FnOnce(
+        &mut Catalog,
+        &crate::wallet_replacement::PreparedReplacement,
+        &crate::wallet_replacement::Assessment,
+    ) -> Check<T>,
+) -> Check<T> {
+    need(independent_root(root), "W03_S08_EXACT_ROOT")?;
+    let assessment = assessment(root, context)?;
+    let marker: serde_json::Value = ck(
+        serde_json::from_slice(&ck(
+            crate::pndr_owner_setup::read(&root.join("independent-preparation.json"), 65536),
+            "W03_S08_PROVENANCE_REQUIRED",
+        )?),
+        "W03_S08_PROVENANCE",
+    )?;
+    let scope: Scope = ck(
+        serde_json::from_value(marker["destination_scope"].clone()),
+        "W03_S08_SCOPE",
+    )?;
+    let allocation: cec_wallet_catalog::Receipt = ck(
+        serde_json::from_value(marker["destination_allocation"].clone()),
+        "W03_S08_ALLOCATION",
+    )?;
+    let owner: [u8; 32] = ck(
+        hex::decode(
+            marker["destination_owner"]
+                .as_str()
+                .ok_or("W03_S08_OWNER")?,
+        ),
+        "W03_S08_OWNER",
+    )?
+    .try_into()
+    .map_err(|_| "W03_S08_OWNER")?;
+    need(
+        marker["schema"] == "cec-wallet-w03-s08-independent-preparation-v1"
+            && marker["source_owner"] == hex::encode(assessment.source().owner())
+            && marker["independent_os_entropy"] == true
+            && marker["financial_dispatches"] == 0
+            && allocation.path.account_index == 0
+            && allocation.command.request_id == allocation_request(root, 1)?,
+        "W03_S08_EXACT_PREPARATION",
+    )?;
+    with_selected(root, 1, false, |catalog, selected| {
+        let bytes = ck(
+            crate::pndr_owner_setup::read(&input_path(root, 1)?, 160),
+            "W03_PRIVATE_INPUT",
+        )?;
+        need(bytes.len() == 160, "W03_PRIVATE_INPUT_LENGTH")?;
+        let authority =
+            RootSecret::from_bytes(bytes[..32].try_into().map_err(|_| "W03_PRIVATE_INPUT")?);
+        need(
+            ck(selected.owner(), "W03_S08_SELECTED_OWNER")? == owner,
+            "W03_S08_RETAINED_OWNER",
+        )?;
+        let prepared = ck(
+            crate::wallet_replacement::PreparedReplacement::authenticate_existing(
+                &assessment,
+                catalog,
+                &authority,
+                scope,
+                &allocation,
+                owner,
+                &catalog_path(root, 1)?.join("replacement-preparation.json"),
+            ),
+            "W03_S08_PREPARED_ASSOCIATION",
+        )?;
+        action(catalog, &prepared, &assessment)
+    })
+}
+
+#[test]
+fn independent_replacement_role_paths_do_not_reuse_account_ordinals() {
+    let root = Path::new(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS[0]);
+    assert!(exact_root(root) && independent_root(root) && !staged_root(root));
+    for role in 0..2 {
+        assert_eq!(derivation_index(root, role).unwrap(), 0);
+        assert_eq!(allocation_request(root, role).unwrap(), [0x61; 32]);
+    }
+    assert_ne!(input_path(root, 0).unwrap(), input_path(root, 1).unwrap());
+    assert_ne!(
+        catalog_path(root, 0).unwrap(),
+        catalog_path(root, 1).unwrap()
+    );
+    assert!(input_path(root, 2).is_err());
+    for refused in [
+        root.join("child"),
+        root.parent().unwrap().join("r2"),
+        PathBuf::from("/tmp/w03-s08/r1"),
+    ] {
+        assert!(!exact_root(&refused));
+        assert!(!independent_root(&refused));
+        assert!(catalog_path(&refused, 0).is_err());
+    }
+    for prior in cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
+        .into_iter()
+        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS)
+        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS)
+    {
+        let prior = Path::new(prior);
+        assert!(!independent_root(prior));
+        assert_eq!(input_path(prior, 1).unwrap(), prior.join("fixture-input"));
+        assert_eq!(
+            catalog_path(prior, 1).unwrap(),
+            prior.join("account-catalog")
+        );
+        assert_eq!(derivation_index(prior, 1).unwrap(), 1);
+        assert_eq!(allocation_request(prior, 1).unwrap(), [0x62; 32]);
+    }
 }

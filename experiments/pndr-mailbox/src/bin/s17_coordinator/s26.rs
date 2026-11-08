@@ -845,6 +845,7 @@ pub(super) fn protect_keys(
         root == Path::new(l::PRIVATE_NAM_S09)
             || pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
                 .iter()
+                .chain(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
                 .any(|p| root == Path::new(p))
     });
     let mut present = [false; 2];

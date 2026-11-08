@@ -86,6 +86,7 @@ pub fn is_dpos_s06_root(path: &Path) -> bool {
         .chain(crate::pndr_s28_grant::WALLET_W03_S03_ROOTS)
         .chain(crate::pndr_s28_grant::WALLET_W03_S05_ROOTS)
         .chain(crate::pndr_s28_grant::WALLET_W03_S07_ROOTS)
+        .chain(crate::pndr_s28_grant::WALLET_W03_S08_ROOTS)
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 pub fn is_swaps_s04_root(path: &Path) -> bool {
@@ -265,6 +266,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(crate::pndr_s28_grant::WALLET_W03_S05_ROOTS[1]),
         PathBuf::from(crate::pndr_s28_grant::WALLET_W03_S07_ROOTS[0]),
         PathBuf::from(crate::pndr_s28_grant::WALLET_W03_S07_ROOTS[1]),
+        PathBuf::from(crate::pndr_s28_grant::WALLET_W03_S08_ROOTS[0]),
         PathBuf::from(PRIVATE_DPOS_I5),
         PathBuf::from(PRIVATE_DPOS_P6),
         PathBuf::from(PRIVATE_DPOS_P7),
@@ -313,6 +315,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(crate::pndr_s28_grant::WALLET_W03_S05_ROOTS[1]),
             PathBuf::from(crate::pndr_s28_grant::WALLET_W03_S07_ROOTS[0]),
             PathBuf::from(crate::pndr_s28_grant::WALLET_W03_S07_ROOTS[1]),
+            PathBuf::from(crate::pndr_s28_grant::WALLET_W03_S08_ROOTS[0]),
             PathBuf::from(PRIVATE_DPOS_I5),
             PathBuf::from(PRIVATE_DPOS_P6),
             PathBuf::from(PRIVATE_DPOS_P7),
@@ -1600,6 +1603,7 @@ mod current_local_policy_tests {
             .chain(crate::pndr_s28_grant::WALLET_W03_S03_ROOTS)
             .chain(crate::pndr_s28_grant::WALLET_W03_S05_ROOTS)
             .chain(crate::pndr_s28_grant::WALLET_W03_S07_ROOTS)
+            .chain(crate::pndr_s28_grant::WALLET_W03_S08_ROOTS)
         {
             let root = Path::new(selected);
             let third = root.parent().unwrap().join("r3");
