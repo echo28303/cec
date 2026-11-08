@@ -127,6 +127,26 @@ dispatch guard likewise retains full fresh verification on every actual attempt.
 Immediately adjacent duplicate provider observations are removed; no freshness
 result is cached across requests.
 
+Current-local provider GET batches may contain eight objects of at most 8 MiB
+each, with a 64 MiB payload and 67,111,832-byte framed aggregate limit. Scalar
+GET bounds and the overall evidence limit remain unchanged. One complete fresh
+locked audit checks all stored objects and accounting before returning any batch
+member; each member retains its authorization, receipt and retirement checks,
+and the complete response retains its durability barrier. No successful audit
+survives the request. Exact-size serialization writes original scalar frames
+directly into the final response buffer and moves that buffer into transport.
+The provider's two-second reply-write deadline is unchanged.
+
+This aggregate limit requires matching provider and consuming coordinator builds.
+Use the existing explicit supplement mechanism for retained roles; older consumers
+reject oversized replies and there is no fallback retry. Six namespaces with two
+slots each allow up to twelve responses per provider process. Reserve about
+1.6 GiB for their conservative response-buffer allowance, plus existing metadata,
+database caches and allocator overhead. The serial coordinator needs about
+128 MiB of batch buffers alongside its existing evidence accumulation. A measured
+reduction in provider reads does not renew a controller deadline, provider horizon,
+maturity, or native block budget.
+
 Wallet context validation reads its observed floor, private floor and current
 height together from the same authenticated history root. It retains fresh
 selected-head/provider checks before and after the batch, including failed
