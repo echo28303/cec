@@ -143,9 +143,11 @@ impl Selection {
                 &self.query_result,
                 root.join("results/native-claim-original-query.json"),
             ),
+            // Attempt zero stopped at IPC bind and produced no actor report.
+            // Bind only this selected successful retry; never relabel failure.
             (
                 &self.query_actor,
-                root.join("s05-native-claim-original-query-actor.json"),
+                root.join("s05-native-claim-original-query-attempt-1-actor.json"),
             ),
             (
                 &self.failed_process,
