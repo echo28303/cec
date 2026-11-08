@@ -241,8 +241,9 @@ impl RecoveryCapture {
     }
 }
 
-/// Immutable package-only result. Retains exact inputs privately for a future
-/// trusted in-module S07 adapter; no materialization/activation API exists.
+/// Immutable, inactive import retaining exact inputs privately. `select_account`
+/// supplies the explicit S07 materialization/guarded-restore boundary; importing
+/// alone acquires no writer, performs no FENCE and promotes no Catalog.
 pub struct ValidatedRecoveryPackage {
     _raw: Zeroizing<Vec<u8>>,
     snapshot: ImportedSnapshot,
