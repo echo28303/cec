@@ -893,6 +893,50 @@ class FeeContinuationChecks(unittest.TestCase):
                 self.assertEqual(polls,[None])
 
 
+class S04ProfileChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.driver = controller.module('swaps_s04_profile_checks', Path(__file__).with_name('swaps-s04.py'))
+
+    def test_selected_wallet_profile_is_checked_before_clock_and_native_start(self):
+        # Controller ordering only; the real frozen helper owns profile and
+        # genesis authentication. No wallet helper or native service runs here.
+        with tempfile.TemporaryDirectory() as temporary:
+            journey = self.driver.Journey.__new__(self.driver.Journey)
+            journey.capture, journey.roles = object(), {'wallet_test': {'path': '/selected-frozen-wallet'}}
+            events = []
+
+            def checked(capture, roles, name):
+                self.assertIs(capture, journey.capture)
+                self.assertIs(roles, journey.roles)
+                self.assertEqual(name, 'validate-profile')
+                events.append('profile')
+
+            def start(label, operation):
+                self.assertEqual((label, operation), ('s04-native-start', 'start'))
+                events.append('native-start')
+                raise RuntimeError('STOP_AFTER_START_ORDER')
+
+            with patch.object(self.driver.base, 'ROOT', Path(temporary)), \
+                 patch.object(self.driver, 'phase', side_effect=checked), \
+                 patch.object(journey, 'clock', side_effect=lambda **_: events.append('clock')), \
+                 patch.object(journey, 'lifecycle', side_effect=start):
+                with self.assertRaisesRegex(RuntimeError, 'STOP_AFTER_START_ORDER'):
+                    journey.setup_original_owners()
+            self.assertEqual(events, ['profile', 'clock', 'native-start'])
+
+    def test_profile_refusal_prevents_clock_and_native_start(self):
+        journey = self.driver.Journey.__new__(self.driver.Journey)
+        journey.capture, journey.roles = object(), {'wallet_test': {'path': '/selected-frozen-wallet'}}
+        with patch.object(self.driver, 'phase', side_effect=RuntimeError('CURRENT_PROFILE')) as check, \
+             patch.object(journey, 'clock') as clock, patch.object(journey, 'lifecycle') as lifecycle:
+            with self.assertRaisesRegex(RuntimeError, 'CURRENT_PROFILE'):
+                journey.setup_original_owners()
+            check.assert_called_once_with(journey.capture, journey.roles, 'validate-profile')
+            clock.assert_not_called()
+            lifecycle.assert_not_called()
+
+
 class S04RestoreSandboxChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

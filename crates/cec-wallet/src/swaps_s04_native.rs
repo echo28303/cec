@@ -874,6 +874,7 @@ fn native_swaps_s04_phase() {
                 matches!(
                     phase.as_str(),
                     "identity"
+                        | "validate-profile"
                         | "create"
                         | "protect"
                         | "contacts"
@@ -892,6 +893,11 @@ fn native_swaps_s04_phase() {
         }
         let run = Run::load()?;
         need(run.s04_journey(), "S04_ADMITTED_PROFILE")?;
+        if phase == "validate-profile" {
+            // The shared loader authenticates compiled proof material, retained
+            // genesis and the S04 permit without opening any owner or service.
+            return Ok(());
+        }
         let target = std::env::var("CEC_SWAPS_S04_HEIGHT")
             .unwrap_or_else(|_| "1".into())
             .parse::<u64>()

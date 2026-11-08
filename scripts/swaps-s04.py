@@ -539,6 +539,9 @@ class Journey(base.Journey):
 
     def setup_original_owners(self):
         root = base.ROOT
+        # Validate the initialized fixture through the selected frozen wallet
+        # before starting its clock or native services; do not poll a height.
+        phase(self.capture,self.roles,'validate-profile')
         self.clock(resume=(root/'clock').exists())
         self.lifecycle('s04-native-start','start')
         self.until(self.height,lambda h:h>=2,'S04_INITIAL_NATIVE_HISTORY',seconds=900)

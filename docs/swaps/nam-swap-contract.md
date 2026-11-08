@@ -383,6 +383,13 @@ no authority. Fresh roots must be absent and nonsymlink; retained roots
 require authenticated same-fixture continuation without replacing identities,
 artifacts, histories or original service horizons.
 
+Before either the journey or preflight starts its clock or validators, the
+controller runs `validate-profile` through the selected frozen wallet helper.
+Its existing loader checks the compiled NAM proof material, retained profile and
+dependency lock, authenticated genesis and S04 permit. This read-only phase
+opens no owner store or service; a mismatch stops startup with the initialized
+fixture retained.
+
 Each S04 snapshot observes through its selected authenticated cut, stops the
 owner actor, then reopens the indexed store once to check and save note
 eligibility and balances. That same-cut snapshot is not repeated under a second
