@@ -163,8 +163,11 @@ already verified P owner and opens Q once at the same authenticated cut; it stil
 checks both identities, proof/input joins, balances, fees and signed successor.
 The actual restoration and lost-reply disk reopens remain required.
 
-The provider prerequisite is the focused `d16a5a8` implementation or equivalent:
-up to eight 8 MiB objects, 64 MiB payload and 67,111,832-byte framed response.
+The provider prerequisite is the focused `d16a5a8` implementation or a verified
+successor. Current main permits up to 64 objects within the same 64 MiB payload,
+still at most 8 MiB each, with a 67,132,496-byte maximum framed response. The
+retained S07 native journey used the earlier eight-object bound; merging the
+successor does not change that historical execution claim or its frozen pins.
 Scalar bounds, fresh complete audits, unrequested corruption detection, per-item
 authorization, exact receipts, retirement checks and WAL durability remain.
 Provider and consuming coordinator/source-including workers must match the

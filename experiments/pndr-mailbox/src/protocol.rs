@@ -1256,22 +1256,28 @@ mod capacity_tests {
 /// Explicit current-local S28 optimization. Every inner request/response keeps
 /// its original S09 authentication and query/object binding. No legacy opcode
 /// or capacity identity is reinterpreted.
-pub const GET_BATCH_MAX_COUNT: usize = 8;
+pub const GET_BATCH_MAX_COUNT: usize = 64;
 pub const GET_BATCH_FIXED: usize = 9 + 32 + 2;
 const GET_BATCH_RESPONSE_FIXED: usize = 4 + 9 + 1 + 2;
 // Current-local aggregate limit; each original scalar object/frame retains its
 // own unchanged bound. Provider and coordinator selection must be coordinated.
-pub const GET_BATCH_MAX_PAYLOAD: usize = GET_BATCH_MAX_COUNT * MAX_OBJECT;
-pub const GET_BATCH_MAX_RESPONSE: usize =
-    GET_BATCH_RESPONSE_FIXED + GET_BATCH_MAX_COUNT * (4 + 4 + MAX_RESPONSE);
+pub const GET_BATCH_MAX_PAYLOAD: usize = 8 * MAX_OBJECT;
+pub const GET_BATCH_MAX_RESPONSE: usize = GET_BATCH_RESPONSE_FIXED
+    + GET_BATCH_MAX_COUNT * (4 + 4 + RESPONSE_FIXED + RECEIPT_LEN)
+    + GET_BATCH_MAX_PAYLOAD;
 
 pub fn get_batch_response_length(lengths: &[u32]) -> Result<usize> {
     if lengths.is_empty() || lengths.len() > GET_BATCH_MAX_COUNT {
         return Err(Error::Invalid);
     }
     let mut total = GET_BATCH_RESPONSE_FIXED;
+    let mut payload = 0usize;
     for &length in lengths {
         if length == 0 || length as usize > MAX_OBJECT {
+            return Err(Error::Invalid);
+        }
+        payload = payload.checked_add(length as usize).ok_or(Error::Invalid)?;
+        if payload > GET_BATCH_MAX_PAYLOAD {
             return Err(Error::Invalid);
         }
         total = total
@@ -1426,6 +1432,7 @@ pub fn verify_get_batch(
     }
     let mut out = Vec::with_capacity(count);
     let mut at = GET_BATCH_RESPONSE_FIXED;
+    let mut payload = 0usize;
     for (query, object) in queries.iter().zip(objects) {
         let end = at.checked_add(4).ok_or(Error::Invalid)?;
         let n = u32::from_be_bytes(
@@ -1437,7 +1444,12 @@ pub fn verify_get_batch(
         at = end;
         let end = at.checked_add(n).ok_or(Error::Invalid)?;
         let inner = raw.get(at..end).ok_or(Error::Invalid)?;
-        out.push(verify_get(inner, query, namespace, object, pin, metrics)?);
+        let value = verify_get(inner, query, namespace, object, pin, metrics)?;
+        payload = payload.checked_add(value.1.len()).ok_or(Error::Invalid)?;
+        if payload > GET_BATCH_MAX_PAYLOAD {
+            return Err(Error::Invalid);
+        }
+        out.push(value);
         at = end;
     }
     if at != raw.len() {

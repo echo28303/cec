@@ -3003,6 +3003,8 @@ pub(crate) struct DposProofResult {
 }
 impl DposProofJob {
     pub(crate) fn run(self) -> Result<DposProofResult> {
+        #[cfg(test)]
+        let proving_started = std::time::Instant::now();
         if std::time::Instant::now() >= self.deadline {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -3020,6 +3022,11 @@ impl DposProofJob {
             .map_err(|_| WalletError::Crypto)?;
         // Preserve completed bytes even if observation elapsed during proving.
         // Current writer/admission checks still own any later publication/release.
+        #[cfg(test)]
+        eprintln!(
+            "DPOS_PROOF_COST stage=PROVE elapsed_ms={}",
+            proving_started.elapsed().as_millis()
+        );
         Ok(DposProofResult {
             plan: self.plan,
             candidate,
