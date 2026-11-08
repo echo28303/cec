@@ -557,6 +557,15 @@ those original external files must also be retained.
 | `abort` | Observes the original descriptor-bound native funding proof, exact C/N and current consumption, plus actual checked canonical external escrow/backing. Returns native-only-funded or both-funded-without-locally-known-exposure, original refund thresholds and maturity flags. Exposure requires protective resolution; consumed native funding is already resolved. Unknown or invalid external identity remains refusal. No proof, reservation, refund or financial submission is created. |
 | `status` | Reconciled per-action actual/reserved fee accounting and residual token allowance. |
 
+Automatic funding discovery begins at the external journal's creation height.
+When the original Fund predates that journal, call `track_funding` with its
+public transaction ID before preparing Claim. This ID is a locator, not
+authority: the owner independently fetches and verifies the original transaction,
+receipt, event, canonical ancestry, selected identities, exact terms and current
+backing. Claim preparation and release still recheck that retained funding.
+The S05 fixture explicitly tracks Bob's original Fund in Alice's owner before
+the first secret-bearing preparation.
+
 Wei fee fields preserve `u128` exactly: serialization uses canonical decimal
 strings; decoding also accepts exact JSON `u64` numbers. Floats, negatives,
 leading-zero/string aliases and overflow refuse.

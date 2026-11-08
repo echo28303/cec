@@ -161,12 +161,13 @@ class Journey(native.Journey):
 
     def select_continuation(self,store,original_build,owner_build,path,expected,stage):
         """Select a compatible owner correction without changing enrolled roles."""
-        clocks = stage == 'resume-clocks'
-        need(stage in ('resume','resume-clocks') and path == ROOT/('continuation-clocks.json' if clocks else 'continuation.json')
+        funding_resume = stage == 'resume-funding'
+        clocks = stage in ('resume-clocks','resume-funding')
+        need(stage in ('resume','resume-clocks','resume-funding') and path == ROOT/('continuation-funding.json' if funding_resume else 'continuation-clocks.json' if clocks else 'continuation.json')
              and path.is_file() and not path.is_symlink() and sha(path) == expected,
              'S05_EXACT_CONTINUATION_SUPPLEMENT')
         selected = read(path)
-        need(selected.get('schema') == ('cec-swaps-s05-original-clock-continuation-v1' if clocks else 'cec-swaps-s05-original-continuation-v1')
+        need(selected.get('schema') == ('cec-swaps-s05-original-funding-continuation-v1' if funding_resume else 'cec-swaps-s05-original-clock-continuation-v1' if clocks else 'cec-swaps-s05-original-continuation-v1')
              and selected.get('root') == str(ROOT)
              and selected.get('owner_build_id') == owner_build,'S05_CONTINUATION_SCHEMA')
         _,owner = base.validated_build_selection(store,owner_build)
@@ -209,6 +210,22 @@ class Journey(native.Journey):
                 'captures/s05-command-abort-native-only-refreshed/stdout',
                 'captures/s05-command-abort-native-only-refreshed/stderr',
                 'captures/s05-command-abort-native-only-refreshed/wait.json','cleanup-1794175613280121819.json'}
+        if funding_resume:
+            required |= {'continuation-clocks.json','continuation-clocks-started.json',
+                'continuation-clocks-native-advance.json','continuation-clocks-observation.json',
+                'results/abort-both-funded.json','results/external-terminal-external-approve.json',
+                'results/external-terminal-external-fund.json','cleanup-1794177168725017287.json',
+                'requests/external-failed-claim-prepare.json','requests/external-failed-claim-prepare.retained',
+                'results/external-failed-claim-prepare.json','s05-external-failed-claim-prepare-config.json',
+                's05-external-failed-claim-prepare-actor.json',
+                'captures/s05-command-external-failed-claim-prepare/process.json',
+                'captures/s05-command-external-failed-claim-prepare/stdout',
+                'captures/s05-command-external-failed-claim-prepare/stderr',
+                'captures/s05-command-external-failed-claim-prepare/wait.json'}
+            required |= {f'{folder}/{label}-{action}.json' for folder in ('requests','results')
+                         for label in ('external-approve','external-fund')
+                         for action in ('prepare','sign','submit','query')}
+            required |= {'requests/external-fund-delivery.json','results/external-fund-delivery.json'}
         need(type(selected.get('retained_files')) is dict and set(selected['retained_files']) == required,
              'S05_CONTINUATION_RETAINED_FILES')
         for name,digest in selected['retained_files'].items():
@@ -241,14 +258,40 @@ class Journey(native.Journey):
                  and stopped['success'] is False and stopped['scope'] == 's05-continuation'
                  and all(r['actual_exit'] == 0 and r['actual_signal'] is None for r in stopped['owned_children']),
                  'S05_CLOCK_CORRECTION_RETAINED_REFUSAL_AND_STOP')
-        return dict(value=selected,path=path,sha256=expected,owner_build_id=owner_build,clocks=clocks,
+        if funding_resume:
+            previous = read(ROOT/'continuation-clocks-started.json')
+            failed_prepare = read(ROOT/'results/external-failed-claim-prepare.json')
+            actor = read(ROOT/'s05-external-failed-claim-prepare-actor.json')
+            stopped = read(ROOT/'cleanup-1794177168725017287.json')
+            need(previous['supplement_sha256'] == sha(ROOT/'continuation-clocks.json')
+                 and previous['original_parent_sha256'] == sha(ROOT/'controller-parent.json')
+                 and previous['deadline_monotonic_ns'] == read(ROOT/'controller-parent.json')['deadline_monotonic_ns']
+                 and previous['original_trade'] == funding['swap']['trade_id_hex']
+                 and previous['original_funding'] == funding['swap']['transaction_id_hex'],
+                 'S05_FUNDING_CONTINUATION_ORIGINAL_PARENT')
+            need(failed_prepare['response']['status'] == 'refused'
+                 and failed_prepare['response']['error_code'] == 'AUTHORITY_GUARDED'
+                 and actor['outcome'] == 'stopped' and actor['terminal_error'] is None
+                 and all(actor[k] == 0 for k in ('proof_jobs_started','network_jobs_started','worker_failures'))
+                 and stopped['success'] is False and stopped['scope'] == 's05-continuation-clocks'
+                 and all(r['actual_exit'] == 0 and r['actual_signal'] is None for r in stopped['owned_children']),
+                 'S05_FUNDING_CONTINUATION_PRE_ATTEMPT_REFUSAL')
+            for label in ('external-approve','external-fund'):
+                terminal = read(ROOT/'results'/f'external-terminal-{label}.json')
+                need(terminal['owner'] == 1 and terminal['canonical_charge']['success'] is True
+                     and terminal['transaction_id_hex'] == read(ROOT/'results'/f'{label}-submit.json')['response']['swap']['transaction_id_hex'],
+                     'S05_ORIGINAL_EXTERNAL_FUNDING_COMPLETED')
+            need(read(ROOT/'results/external-fund-delivery.json')['response']['status'] == 'observed'
+                 and read(ROOT/'results/abort-both-funded.json')['response']['swap']['abort_observation']['decision']
+                     == 'both_funded_without_locally_known_exposure','S05_RETAINED_BOTH_FUNDED_OBSERVATION')
+        return dict(value=selected,path=path,sha256=expected,owner_build_id=owner_build,clocks=clocks,funding_resume=funding_resume,
                     trade=funding['swap']['trade_id_hex'],funding=funding['swap']['transaction_id_hex'])
 
     def continue_original(self):
         """Finish the retained funded trade after a corrected read-only first gate."""
         selection = self.continuation
         need(selection is not None,'S05_CONTINUATION_SELECTED')
-        marker = ROOT/('continuation-clocks-started.json' if selection['clocks'] else 'continuation-started.json')
+        marker = ROOT/('continuation-funding-started.json' if selection['funding_resume'] else 'continuation-clocks-started.json' if selection['clocks'] else 'continuation-started.json')
         need(not os.path.lexists(marker),'S05_CONTINUATION_ALREADY_CONSUMED')
         need(time.monotonic_ns() < self.capture.deadline_ns,'S05_CONTINUATION_PARENT_EXPIRED')
         timing = read(ROOT/'trade.json')['terms']['timing']
@@ -277,32 +320,38 @@ class Journey(native.Journey):
                      'S05_ORIGINAL_EVM_GENESIS_AND_ENDPOINT')
                 need(time.monotonic_ns() < self.capture.deadline_ns,'S05_CONTINUATION_PARENT_EXPIRED')
                 for actor in ('alice','bob'):
-                    need(all(int(chain.rpc.call('eth_getTransactionCount',[deployment['roles'][actor],tag]),16) == 0
-                             for tag in ('latest','pending')),'S05_ORIGINAL_EXTERNAL_NONCE_ZERO')
+                    need(all(int(chain.rpc.call('eth_getTransactionCount',[deployment['roles'][actor],tag]),16) == (2 if selection['funding_resume'] and actor == 'bob' else 0)
+                             for tag in ('latest','pending')),'S05_ORIGINAL_EXTERNAL_NONCES')
+                if selection['funding_resume']: self.verify_original_external_transactions(chain,deployment)
                 self.clock()
                 self.lifecycle('s05-continued-native-start','start',deadline_ns=self.capture.deadline_ns)
                 before,after = self.fresh_restart_height()
-                save(ROOT/('continuation-clocks-native-advance.json' if selection['clocks'] else 'continuation-native-advance.json'),
+                save(ROOT/('continuation-funding-native-advance.json' if selection['funding_resume'] else 'continuation-clocks-native-advance.json' if selection['clocks'] else 'continuation-native-advance.json'),
                      dict(height_after_start=before,height_after_fresh_blocks=after,required_advance=3))
                 cut = max(2,self.height()-1)
                 self.history(cut); self.start_recovery_history(cut)
                 self.start_providers()
                 # Terminal refusal is retained. This distinct read-only request
                 # observes the same trade after the corrected authenticated refresh.
-                label = 'abort-native-only-fresh-clocks' if selection['clocks'] else 'abort-native-only-refreshed'
+                if selection['funding_resume']:
+                    alice = self.external('alice-before-claim-status',0,selection['trade'],dict(operation='status'))
+                    need(alice['attempt_ids_hex'] == [] and alice['possibly_exposed'] is False
+                         and all(int(row['actual_paid']) == int(row['unresolved_reserved']) == 0 for row in alice['accounting']),
+                         'S05_ALICE_HAS_NO_PRIOR_ATTEMPT_OR_EXPOSURE')
+                label = 'abort-both-funded-original-continuation' if selection['funding_resume'] else 'abort-native-only-fresh-clocks' if selection['clocks'] else 'abort-native-only-refreshed'
                 abort = self.external(label,1,selection['trade'],dict(operation='abort'))['abort_observation']
                 actor = read(ROOT/f's05-{label}-actor.json')
                 need(actor['outcome'] == 'stopped' and actor['terminal_error'] is None
                      and all(actor[k] == 0 for k in ('proof_jobs_started','network_jobs_started','worker_failures')),
                      'S05_CORRECTED_ABORT_HEALTHY_READONLY_ACTOR')
-                need(abort['decision'] == 'native_only_funded' and abort['financial_effects'] is False
+                need(abort['decision'] == ('both_funded_without_locally_known_exposure' if selection['funding_resume'] else 'native_only_funded') and abort['financial_effects'] is False
                      and abort['native_funding_transaction_id_hex'] == selection['funding']
                      and abort['native_consumed_by_transaction_id_hex'] is None
                      and abort['native_verified_height'] >= max(cut,read(ROOT/'results/state-native-funded-1.json')['height'])
-                     and abort['external']['state'] == 'Absent'
+                     and abort['external']['state'] == ('FundedWithoutLocallyKnownExposure' if selection['funding_resume'] else 'Absent')
                      and abort['external']['locally_known_exposure'] is False,
                      'S05_CORRECTED_ORIGINAL_NATIVE_ONLY_ABORT')
-                save(ROOT/('continuation-clocks-observation.json' if selection['clocks'] else 'continuation-observation.json'),dict(status='PASS',owner_build_id=selection['owner_build_id'],
+                save(ROOT/('continuation-funding-observation.json' if selection['funding_resume'] else 'continuation-clocks-observation.json' if selection['clocks'] else 'continuation-observation.json'),dict(status='PASS',owner_build_id=selection['owner_build_id'],
                     trade_id_hex=selection['trade'],native_funding_transaction_id_hex=selection['funding'],
                     result_sha256=sha(ROOT/'results'/f'{label}.json'),actor_sha256=sha(ROOT/f's05-{label}-actor.json'),
                     native_observation=abort,
@@ -311,8 +360,27 @@ class Journey(native.Journey):
                 success = True
         finally:
             self.capture.deadline_ns = self.total_deadline_ns
-            self.shutdown(success,'s05-continuation-clocks' if selection['clocks'] else 's05-continuation')
+            self.shutdown(success,'s05-continuation-funding' if selection['funding_resume'] else 's05-continuation-clocks' if selection['clocks'] else 's05-continuation')
         if success: self.verify_final()
+
+    def verify_original_external_transactions(self,chain,deployment):
+        for nonce,label in enumerate(('external-approve','external-fund')):
+            original = read(ROOT/'results'/f'external-terminal-{label}.json')
+            txid = '0x'+original['transaction_id_hex']
+            receipt = chain.rpc.call('eth_getTransactionReceipt',[txid])
+            tx = chain.rpc.call('eth_getTransactionByHash',[txid])
+            charge = original['canonical_charge']
+            need(receipt is not None and tx is not None and receipt['status'] == '0x1'
+                 and receipt['transactionHash'].lower() == txid and tx['hash'].lower() == txid
+                 and int(tx['nonce'],16) == nonce and tx['from'].lower() == deployment['roles']['bob'].lower()
+                 and tx['to'].lower() == deployment['token' if nonce == 0 else 'escrow'].lower()
+                 and receipt['blockHash'] == tx['blockHash']
+                 and int(receipt['blockNumber'],16) == charge['block']['number']
+                 and list(bytes.fromhex(receipt['blockHash'][2:])) == charge['block']['hash']
+                 and int(receipt['gasUsed'],16)*int(receipt['effectiveGasPrice'],16) == int(charge['paid']),
+                 'S05_ORIGINAL_EXTERNAL_TRANSACTION')
+            block = chain.rpc.call('eth_getBlockByNumber',[receipt['blockNumber'],False])
+            need(block['hash'] == receipt['blockHash'],'S05_ORIGINAL_EXTERNAL_CANONICAL_BLOCK')
 
     def fresh_restart_height(self):
         # Stored API height is already readable during native restart. Require
@@ -367,10 +435,10 @@ class Journey(native.Journey):
     def external(self,label,owner,trade,operation):
         return self.command(label,owner,dict(op='external',trade_id_hex=trade,operation=operation))
 
-    def transact(self,label,owner,trade,action,secret=None,gas=300000,expected_success=True):
+    def transact(self,label,owner,trade,action,secret=None,gas=300000,expected_success=True,prepare_label=None):
         operation = dict(operation='prepare',action=action,gas_limit=gas,max_fee_per_gas=2000000000,max_priority_fee_per_gas=1000000000)
         if secret is not None: operation['preimage_hex'] = secret
-        prepared = self.external(label+'-prepare',owner,trade,operation)
+        prepared = self.external(prepare_label or label+'-prepare',owner,trade,operation)
         attempt = prepared['attempt_id_hex']
         signed = self.external(label+'-sign',owner,trade,dict(operation='sign',attempt_id_hex=attempt))
         if action == 'Claim' and not expected_success:
@@ -466,11 +534,14 @@ class Journey(native.Journey):
 
     def complete_pair(self,evm,chain,deployment,trade,fund_tx):
         self.transact('external-approve',1,trade,'Approve')
-        self.transact('external-fund',1,trade,'Fund')
+        _,external_fund,_ = self.transact('external-fund',1,trade,'Fund')
+        self.external('alice-track-original-funding',0,trade,dict(operation='track_funding',
+            transaction_id_hex=external_fund['transaction_id_hex']))
         abort = self.external('abort-both-funded',1,trade,dict(operation='abort'))['abort_observation']
         need(abort['decision'] == 'both_funded_without_locally_known_exposure' and abort['financial_effects'] is False,'S05_BOTH_FUNDED_ABORT_OBSERVATION')
         secret = (ROOT/'w/p/swap-secret').read_bytes().hex()
-        self.transact('external-failed-claim',0,trade,'Claim',secret,gas=30000,expected_success=False)
+        retry_prepare = 'external-failed-claim-original-funding-prepare' if self.continuation is not None and self.continuation['funding_resume'] else None
+        self.transact('external-failed-claim',0,trade,'Claim',secret,gas=30000,expected_success=False,prepare_label=retry_prepare)
         observed = self.external('bob-observe-public-preimage',1,trade,dict(operation='observe'))
         claimed = self.command('native-claim',1,dict(op='protective_claim',command_id=self.command_id('native-claim'),trade_id_hex=trade,fee=1))
         claim_tx = claimed['transaction_id_hex']; self.included(claim_tx)
@@ -574,7 +645,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare','run','phase','resume','resume-clocks'))
+    parser.add_argument('action',choices=('prepare','run','phase','resume','resume-clocks','resume-funding'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path); parser.add_argument('--plan',type=Path)
     parser.add_argument('--engine-guard-candidate',type=Path); parser.add_argument('--phase'); parser.add_argument('--height',type=int,default=1)
@@ -584,7 +655,7 @@ def main():
     base.ROOT = ROOT
     if args.action == 'prepare': prepare(args)
     else:
-        stage = args.action if args.action in ('resume','resume-clocks') else None
+        stage = args.action if args.action in ('resume','resume-clocks','resume-funding') else None
         journey = Journey(args.owner_build,args.supplement,args.supplement_sha256,stage)
         if stage is not None: journey.continue_original()
         elif args.action == 'phase': phase(journey.capture,journey.roles,args.phase,args.height)
