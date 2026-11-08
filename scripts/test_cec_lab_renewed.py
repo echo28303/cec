@@ -2472,6 +2472,34 @@ class S06FastControllerTests(unittest.TestCase):
             (root/'results/restored-realize-move-confirmation-continuation-started.json').write_text('{}')
             with self.assertRaisesRegex(RuntimeError,'^S06_CONFIRMATION_CONTINUATION_ALREADY_USED$'):validate_publication()
 
+            # A failed provider startup never consumed the actor permit. A new
+            # controller must keep that permit's shorter original parent.
+            (root/'results/restored-realize-move-confirmation-continuation-started.json').unlink()
+            (root/'results/completion-tail-publication-started.json').write_text(json.dumps(dict(selection_sha256=ns['sha'](selection))))
+            original_deadline=value['deadline_ns'];original_permit=(root/'results/restored-realize-move-confirmation-continuation.json').read_bytes()
+            stops=dict(native='stopped-highwater-1.json',controller='controller-stop-1.json')
+            (root/stops['native']).write_text(json.dumps(dict(observed_before_stop=3658,
+                actual_guarded_stop=dict(status='STOPPED',history_preserved=True))))
+            (root/stops['controller']).write_text(json.dumps(dict(success=False,clock_error=None)))
+            extra=['results/completion-tail-publication.json','results/completion-tail-publication-authorization.json',
+                   'results/completion-tail-publication-started.json',*stops.values()]
+            now+=1000*10**9
+            approval.update(stage='tail-sealed-parent',work_seconds=5000,confirmation_deadline_ns=original_deadline)
+            authorization=root/'results/completion-tail-sealed-parent-authorization.json';authorization.write_text(json.dumps(approval))
+            value=dict(value,stage='tail-sealed-parent',confirmation_deadline_ns=original_deadline,previous_stops=stops,
+                bindings=dict(value['bindings'],**{name:ns['sha'](root/name) for name in extra}),issued_ns=now,
+                deadline_ns=now+5000*10**9,authorization_sha256=ns['sha'](authorization))
+            selection=root/'results/completion-tail-sealed-parent.json';selection.write_text(json.dumps(value))
+            def validate_parent():return scope['completion_component_budget'](root,ns['sha'](selection),runner.original_global_deadline_ns,
+                runner.owner_build,approval['provider_daemon_build_id'],'tail-sealed-parent')
+            self.assertEqual(validate_parent(),value)
+            self.assertEqual((root/'results/restored-realize-move-confirmation-continuation.json').read_bytes(),original_permit)
+            changed=dict(value,confirmation_deadline_ns=original_deadline+1);selection.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(RuntimeError,'^S06_CONFIRMATION_CONTINUATION_BINDINGS$'):validate_parent()
+            selection.write_text(json.dumps(value))
+            (root/'results/restored-realize-move-confirmation-continuation-started.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'^S06_CONFIRMATION_CONTINUATION_ALREADY_USED$'):validate_parent()
+
     def test_one_original_continuation_preserves_old_cuts_bytes_and_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -2979,15 +3007,20 @@ class S06ConfirmationContinuationTests(unittest.TestCase):
                 ns['move_confirmation_continuation'](root,100)
 
     def test_selected_original_confirm_requires_healthy_stop_and_exact_export_witness(self):
-        for fault in (None,'ordinary-confirm','failed-actor','new-proof','different-export','incomplete','lost-result'):
+        for fault in (None,'ordinary-confirm','startup-correction','expired-original-parent',
+                      'failed-actor','new-proof','different-export','incomplete','lost-result'):
             with self.subTest(fault=fault),tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary);permit=self.permit_fixture(root,100)
                 ns=self.load(root,'move_confirmation_continuation','settle_confirmation_continuation','settle')
-                selected=dict(bindings=permit['bindings']);selection=root/'results/completion-tail-publication.json'
+                ns['time']=types.SimpleNamespace(monotonic_ns=lambda:101 if fault=='expired-original-parent' else 50)
+                stage='tail-sealed-parent' if fault in ('startup-correction','expired-original-parent') else 'tail-publication'
+                selected=dict(bindings=permit['bindings'])
+                if stage=='tail-sealed-parent':selected['confirmation_deadline_ns']=100
+                selection=root/'results'/f'completion-{stage}.json'
                 selection.write_text(json.dumps(selected));calls=[]
                 preserved={root/name:(root/name).read_bytes() for name in permit['bindings']}
-                runner=types.SimpleNamespace(completion_stage='tail-publication',completion_component_budget=selected,
-                    capture=types.SimpleNamespace(deadline_ns=100))
+                runner=types.SimpleNamespace(completion_stage=stage,completion_component_budget=selected,
+                    capture=types.SimpleNamespace(deadline_ns=200 if stage=='tail-sealed-parent' else 100))
                 runner.settle_confirmation_continuation=types.MethodType(ns['settle_confirmation_continuation'],runner)
                 def step(name,**env):
                     self.assertEqual(name,'owner-session-confirmation');calls.append(name)
@@ -3017,7 +3050,7 @@ class S06ConfirmationContinuationTests(unittest.TestCase):
                     (root/'results'/f'{label}-confirmation-continuation-finished.json').write_text(json.dumps(witness))
                 runner.step=step
                 def forbidden():self.fail('continuation evaluated replacement operation')
-                if fault in (None,'ordinary-confirm'):
+                if fault in (None,'ordinary-confirm','startup-correction'):
                     self.assertEqual(ns['settle'](runner,permit['label'],1,forbidden)['transaction'],permit['transaction'])
                     self.assertEqual(ns['settle'](runner,permit['label'],1,forbidden)['height'],9)
                 else:
@@ -3025,7 +3058,7 @@ class S06ConfirmationContinuationTests(unittest.TestCase):
                     if fault=='lost-result':
                         with self.assertRaisesRegex(RuntimeError,'^S06_CONFIRMATION_CONTINUATION_ALREADY_USED$'):
                             ns['settle'](runner,permit['label'],1,forbidden)
-                self.assertEqual(calls,['owner-session-confirmation'])
+                self.assertEqual(calls,[] if fault=='expired-original-parent' else ['owner-session-confirmation'])
                 self.assertTrue(all(path.read_bytes()==raw for path,raw in preserved.items()))
 
 
