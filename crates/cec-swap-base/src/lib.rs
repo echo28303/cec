@@ -1,10 +1,10 @@
 //! Base USDC escrow v1 verification and bounded transaction planning.
 //! RPC transport/signing is deliberately supplied by the wallet. No production defaults.
-pub mod local_rpc;
 #[cfg(feature = "engine-boundary")]
 pub mod evm_guards;
+pub mod local_rpc;
 #[cfg(feature = "engine-boundary")]
-pub mod pair;
+pub mod nam;
 #[cfg(feature = "engine-boundary")]
 pub mod transaction;
 use serde::{Deserialize, Serialize};
@@ -563,27 +563,6 @@ impl NonceBook {
         self.pending.insert(plan.nonce, plan);
         Ok(())
     }
-}
-
-/// Engine-gated first disclosure. Primitive encoding above never sends bytes;
-/// every remote integration must use this entrypoint before signing/exporting.
-#[cfg(feature = "engine-boundary")]
-pub fn claim_for_permit(
-    id: Hash,
-    terms: &Terms,
-    agreement_digest: Hash,
-    permit: &cec_swap_core::adapter::ExposurePermit<'_>,
-) -> Result<Vec<u8>, Error> {
-    permit
-        .check_disclosure_time()
-        .map_err(|_| Error::DisclosureDeadline)?;
-    if permit.agreement_digest() != agreement_digest
-        || permit.journal_sequence() == 0
-        || hash_secret(permit.secret())? != terms.hashlock
-    {
-        return Err(Error::Terms);
-    }
-    claim_calldata(id, permit.secret())
 }
 
 #[cfg(test)]

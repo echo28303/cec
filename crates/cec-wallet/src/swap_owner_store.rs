@@ -19,6 +19,7 @@ const TRADE: &[u8] = b"p/swap-trade/";
 const RESERVATION: &[u8] = b"p/swap-consumption/";
 const LOCK: &[u8] = b"swap-consumption-lock/";
 const EXPOSURE: &[u8] = b"p/swap-exposure/";
+const EXTERNAL_HISTORY: &[u8] = b"p/swap-external-history/";
 const MAX_TRADES: usize = 64;
 
 fn bytes(s: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -570,6 +571,71 @@ impl HandoffData {
     }
 }
 
+/// Dependency on the original external journal, retained in the existing
+/// encrypted wallet before any external signing/preparation can occur. It is
+/// not another financial journal and contains no external keys or calldata.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalHistoryData {
+    pub schema: String,
+    pub trade: Id,
+    pub approval: Id,
+    pub owner: Id,
+    pub role: Role,
+    pub selection: Id,
+    pub selection_path: std::path::PathBuf,
+    pub signer_key_path: std::path::PathBuf,
+    pub directory: std::path::PathBuf,
+    pub keyring: std::path::PathBuf,
+}
+impl ExternalHistoryData {
+    fn check(&self, trade: &TradeData) -> Result<()> {
+        let parent = self.directory.parent().ok_or(WalletError::History)?;
+        let owner = parent.parent().ok_or(WalletError::History)?;
+        if self.schema != "cec-swap-external-history-dependency-v1"
+            || self.trade != trade.id
+            || self.approval != trade.approval
+            || self.owner != trade.owner
+            || self.role != trade.role
+            || self.selection == [0; 32]
+            || !owner.is_absolute()
+            || owner.components().collect::<std::path::PathBuf>() != owner
+            || owner.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::CurDir | std::path::Component::ParentDir
+                )
+            })
+            || parent != owner.join("swap-external")
+            || self.directory != parent.join(hex::encode(trade.id))
+            || self.keyring != parent.join(format!("{}-keyring", hex::encode(trade.id)))
+            || self.selection_path != owner.join("swap-external-selection.json")
+            || self.signer_key_path != owner.join("swap-external-key")
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+    fn require_original_directories(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for path in [&self.directory, &self.keyring] {
+            let metadata =
+                std::fs::symlink_metadata(path).map_err(|_| WalletError::RecoveryGuarded)?;
+            if !metadata.is_dir()
+                || metadata.mode() & 0o077 != 0
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || path
+                    .canonicalize()
+                    .map_err(|_| WalletError::RecoveryGuarded)?
+                    != *path
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct FundingData {
@@ -593,6 +659,39 @@ struct ExposureData {
 }
 
 impl WalletStore {
+    /// Registered history cannot silently become a fresh journal, even when
+    /// both original directory trees are missing. Journal contents and retained
+    /// encrypted heads are checked separately by the existing external store.
+    pub(crate) fn swap_external_history(&mut self, row: &ExternalHistoryData) -> Result<bool> {
+        self.ensure_committed()?;
+        row.check(&self.swap_trade(&row.trade)?)?;
+        if let Some(old) =
+            self.optional::<ExternalHistoryData>(&key(EXTERNAL_HISTORY, &row.trade))?
+        {
+            if old != *row {
+                return Err(WalletError::History);
+            }
+            row.require_original_directories()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    pub(crate) fn retain_swap_external_history(
+        &mut self,
+        row: &ExternalHistoryData,
+    ) -> Result<bool> {
+        self.check_native_writable()?;
+        if self.swap_external_history(row)? {
+            return Ok(false);
+        }
+        row.require_original_directories()?;
+        let mut batch = self.batch();
+        batch.retained(key(EXTERNAL_HISTORY, &row.trade), row)?;
+        self.commit(batch)?;
+        Ok(true)
+    }
+
     /// Caller has already opened and authenticated the participant package,
     /// independent original approval/contact and complete native funding proof.
     /// Retain both closure members atomically; a retry cannot change ciphertext
@@ -1242,6 +1341,22 @@ impl WalletStore {
                     .unwrap()
                     .insert(key(HANDOFF, &trade.id));
             }
+        }
+        let external = self.engine.prefix(
+            EXTERNAL_HISTORY,
+            None,
+            MAX_TRADES + 1,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if external.next.is_some() || external.rows.len() > MAX_TRADES {
+            return Err(WalletError::Limit);
+        }
+        for (k, raw) in external.rows {
+            let row: ExternalHistoryData = decode(&raw)?;
+            if k != key(EXTERNAL_HISTORY, &row.trade) || !trades.contains(&row.trade) {
+                return Err(WalletError::History);
+            }
+            row.check(&self.swap_trade(&row.trade)?)?;
         }
         let funding =
             self.engine

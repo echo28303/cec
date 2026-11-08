@@ -126,6 +126,12 @@ impl ApprovedNativeIntent {
             .min(self.terms.timing.last_new_exposure)
     }
 
+    /// The retained signed timing policy; callers still authenticate the clocks
+    /// and current backing at their own release boundary.
+    pub fn timing(&self) -> &Timing {
+        &self.terms.timing
+    }
+
     /// Protective resolution uses this previously validated immutable intent.
     /// Quote expiry does not revoke an already funded escrow's protection.
     /// Native admission independently establishes actual funding and current eligibility.

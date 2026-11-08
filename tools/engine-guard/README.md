@@ -1,5 +1,11 @@
 # Guarded native launcher — source candidate
 
+S05 separately selects `cec-network-swaps-s05-local-v1` and
+`cec-swaps-s05-genesis-pop-v1` with its own profile and retained possession
+records. It shares the unchanged complete fixed-four verifier and refuses
+crossed S04 or unsupported S05 selectors. S04 pins and retained runs remain
+unchanged.
+
 S04 selects the distinct `cec-network-swaps-s04-local-v1` descriptor and
 `cec-swaps-s04-genesis-pop-v1` possession statement. It requires the complete
 original four-key roster and retained original possession records. It keeps the

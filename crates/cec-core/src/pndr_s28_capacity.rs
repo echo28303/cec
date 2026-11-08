@@ -358,6 +358,25 @@ impl SwapsS04Local {
     }
 }
 
+/// Independently selected current-NAM/local-EVM development profile. This
+/// preserves the fixed-four clock and epoch rules; admission needs its own permit.
+pub struct SwapsS05Local;
+impl SwapsS05Local {
+    pub const MEMBERS: usize = 4;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
+    pub const BLOCK_INTERVAL_MS: u64 = 12_000;
+    pub const EPOCH_BLOCKS: u64 = 240;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-SWAPS-S05-LOCAL-FIXED4-12S-NAM-EVM-v1\0");
+        hash.update(NamS12Local::identity());
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        hash.update(Self::BLOCK_INTERVAL_MS.to_be_bytes());
+        hash.update(Self::EPOCH_BLOCKS.to_be_bytes());
+        hash.finalize().into()
+    }
+}
+
 /// Prospective accelerated local clock. Choosing a value does not authorize
 /// enrollment; it must be selected after preflight and frozen in genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -407,6 +426,11 @@ mod native_identity_tests {
                 0x91, 0xc8, 0x9d, 0x55,
             ]
         );
+        assert_ne!(SwapsS05Local::identity(), SwapsS04Local::identity());
+        assert_ne!(SwapsS05Local::identity(), DposS06Local::identity());
+        assert_eq!(SwapsS05Local::MEMBERS, 4);
+        assert_eq!(SwapsS05Local::BLOCK_INTERVAL_MS, 12_000);
+        assert_eq!(SwapsS05Local::EPOCH_BLOCKS, 240);
         assert_ne!(SwapsS04Local::identity(), DposS06Local::identity());
         assert_ne!(SwapsS04Local::identity(), NamS12Local::identity());
         assert_eq!(SwapsS04Local::MEMBERS, 4);

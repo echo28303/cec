@@ -27,7 +27,7 @@ impl SubmissionTransport<'_> {
             #[cfg(feature = "pndr-local-network-candidate")]
             Self::Local(_) => {
                 (genesis.ledger().descriptor().dpos_s06_local()
-                    || genesis.ledger().descriptor().swaps_s04_local())
+                    || genesis.ledger().descriptor().swaps_local())
                     && matches!(request, cec_api::Request::SubmitPayment { .. })
             }
             _ => false,

@@ -1170,6 +1170,7 @@ impl RuntimeClient {
                 operation:
                     crate::swap_owner::Command::Fund { command_id, .. }
                     | crate::swap_owner::Command::Claim { command_id, .. }
+                    | crate::swap_owner::Command::ProtectiveClaim { command_id, .. }
                     | crate::swap_owner::Command::Refund { command_id, .. },
             } => Some(command_id.as_str()),
             _ => None,
@@ -1979,6 +1980,7 @@ impl RuntimeClient {
             TypedRuntimeCommand::Swap {
                 operation: crate::swap_owner::Command::Fund { .. }
                     | crate::swap_owner::Command::Claim { .. }
+                    | crate::swap_owner::Command::ProtectiveClaim { .. }
                     | crate::swap_owner::Command::Refund { .. }
             }
         ) {
@@ -2003,6 +2005,7 @@ impl RuntimeClient {
             operation:
                 crate::swap_owner::Command::Fund { command_id, .. }
                 | crate::swap_owner::Command::Claim { command_id, .. }
+                | crate::swap_owner::Command::ProtectiveClaim { command_id, .. }
                 | crate::swap_owner::Command::Refund { command_id, .. },
         } = &current.record.request.command
         else {
@@ -2711,6 +2714,11 @@ mod tests {
                 claimant_root_hex: "22".repeat(32),
                 fee: 1,
             },
+            Command::ProtectiveClaim {
+                command_id: "03".repeat(16),
+                trade_id_hex: "33".repeat(32),
+                fee: 1,
+            },
             Command::Refund {
                 command_id: "02".repeat(16),
                 trade_id_hex: "33".repeat(32),
@@ -2736,6 +2744,10 @@ mod tests {
                 funder_root_hex: "66".repeat(32),
                 funding_tx_hex: "77".repeat(32),
                 frame_b64: cec_api::encode(&[3]),
+            },
+            Command::External {
+                trade_id_hex: "33".repeat(32),
+                operation: crate::swap_owner::ExternalCommand::Status,
             },
             Command::Status { trade_id_hex: None },
         ] {

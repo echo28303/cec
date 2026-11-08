@@ -33,10 +33,20 @@ pub enum Command {
         preimage_hex: String,
         native_only_test: bool,
     },
+    /// Resolve from independently observed public external calldata only.
+    ProtectiveClaim {
+        command_id: String,
+        trade_id_hex: String,
+        fee: u64,
+    },
     Refund {
         command_id: String,
         trade_id_hex: String,
         fee: u64,
+    },
+    External {
+        trade_id_hex: String,
+        operation: ExternalCommand,
     },
     Continue {
         command_id: String,
@@ -86,24 +96,126 @@ impl Command {
                 command_id,
                 trade_id_hex,
                 preimage_hex,
-                native_only_test,
                 ..
-            } => {
-                hex_id(command_id, 32)
-                    && hex_id(trade_id_hex, 64)
-                    && hex_id(preimage_hex, 64)
-                    && *native_only_test
-            }
+            } => hex_id(command_id, 32) && hex_id(trade_id_hex, 64) && hex_id(preimage_hex, 64),
+            Self::ProtectiveClaim {
+                command_id,
+                trade_id_hex,
+                ..
+            } => hex_id(command_id, 32) && hex_id(trade_id_hex, 64),
             Self::Refund {
                 command_id,
                 trade_id_hex,
                 ..
             } => hex_id(command_id, 32) && hex_id(trade_id_hex, 64),
+            Self::External {
+                trade_id_hex,
+                operation,
+            } => hex_id(trade_id_hex, 64) && operation.valid(),
             Self::Continue { command_id } => hex_id(command_id, 32),
             Self::Status { trade_id_hex } => trade_id_hex.as_ref().is_none_or(|s| hex_id(s, 64)),
         }
     }
 }
+/// Exact local external attempt operations. The owner supplies retained approval,
+/// native funding evidence, signer and independent deployment pins.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExternalCommand {
+    Prepare {
+        action: cec_swap_base::nam::ExternalAction,
+        gas_limit: u64,
+        #[serde(with = "cec_swap_base::nam::wei")]
+        max_fee_per_gas: u128,
+        #[serde(with = "cec_swap_base::nam::wei")]
+        max_priority_fee_per_gas: u128,
+        preimage_hex: Option<String>,
+    },
+    Sign {
+        attempt_id_hex: String,
+    },
+    Submit {
+        attempt_id_hex: String,
+    },
+    Query {
+        attempt_id_hex: String,
+    },
+    ContinueOriginal {
+        attempt_id_hex: String,
+    },
+    VerifyDelivery {
+        transaction_id_hex: String,
+        action: cec_swap_base::nam::ExternalAction,
+    },
+    TrackFunding {
+        transaction_id_hex: String,
+    },
+    Observe,
+    /// Observe original abort/refund rights without dispatch or new risk.
+    Abort,
+    Status,
+}
+impl ExternalCommand {
+    fn valid(&self) -> bool {
+        use crate::pndr_api::hex_id;
+        match self {
+            Self::Prepare {
+                gas_limit,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                preimage_hex,
+                ..
+            } => {
+                *gas_limit > 0
+                    && *max_fee_per_gas > 0
+                    && *max_priority_fee_per_gas <= *max_fee_per_gas
+                    && preimage_hex.as_ref().is_none_or(|s| hex_id(s, 64))
+            }
+            Self::Sign { attempt_id_hex }
+            | Self::Submit { attempt_id_hex }
+            | Self::Query { attempt_id_hex }
+            | Self::ContinueOriginal { attempt_id_hex } => hex_id(attempt_id_hex, 64),
+            Self::TrackFunding { transaction_id_hex } => hex_id(transaction_id_hex, 64),
+            Self::VerifyDelivery {
+                transaction_id_hex,
+                action,
+            } => {
+                hex_id(transaction_id_hex, 64)
+                    && matches!(
+                        action,
+                        cec_swap_base::nam::ExternalAction::Fund
+                            | cec_swap_base::nam::ExternalAction::Claim
+                            | cec_swap_base::nam::ExternalAction::Refund
+                    )
+            }
+            Self::Observe | Self::Abort | Self::Status => true,
+        }
+    }
+}
+
+/// Diagnostic decisions from two independently checked observations. These
+/// values neither authorize refunds nor claim global absence of disclosure.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AbortDecision {
+    NativeOnlyFunded,
+    BothFundedWithoutLocallyKnownExposure,
+    ProtectiveResolutionRequired,
+    NativeResolved,
+    ExternalRefundedNativeRefundPending,
+}
+
+/// Loaded from the separately pinned private owner runtime configuration. No
+/// incoming terms or command may appoint its RPC, code pins or signing key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalSelection {
+    pub rpc: std::net::SocketAddr,
+    pub policy: cec_swap_base::nam::SelectedLocalPolicy,
+    pub signer_key: crate::pndr_owner_runtime::PinnedFile,
+    pub emergency_reserve: u128,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SwapApproval {

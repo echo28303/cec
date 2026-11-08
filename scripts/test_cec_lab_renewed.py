@@ -33,7 +33,7 @@ LOCAL_PROFILE_IDENTITIES = {name: "a" * 64 for name in (
     "dpos_p3_local_profile_hex", "dpos_p5_local_profile_hex", "dpos_p6_local_profile_hex",
     "dpos_p7_local_profile_hex", "dpos_p9_local_profile_hex", "dpos_p10_local_profile_hex",
     "dpos_p11_local_profile_hex", "nam_s10_local_profile_hex", "nam_s12_local_profile_hex",
-    "nam_s12_service_capacity_hex", "dpos_s06_local_profile_hex", "swaps_s04_local_profile_hex",
+    "nam_s12_service_capacity_hex", "dpos_s06_local_profile_hex", "swaps_s04_local_profile_hex", "swaps_s05_local_profile_hex",
 )}
 SUPPORT = Path(subprocess.check_output(
     ["git", "-C", str(DRIVER.parent.parent), "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1449,6 +1449,154 @@ class S06RestoreContinuationTests(unittest.TestCase):
             self.assertEqual(len(calls), 3)
 
 
+class SwapsS05LauncherSelectionTests(unittest.TestCase):
+    """Exercise slice admission and crossed-profile refusals without services."""
+    def setUp(self):
+        tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+        names = {"LabError", "require", "swaps_s04_run_path", "swaps_s05_run_path",
+                 "_current_local_topology", "require_generated_profile", "reviewed_guard_candidate"}
+        body = [node for node in tree.body
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
+        self.scope = dict(Path=Path, re=re, SWAPS_S05_GUARD_CANDIDATE_SHA256=None,
+                          SWAPS_S05_GUARD_BINARY_SHA256=None)
+        exec(compile(ast.Module(body=body, type_ignores=[]), str(DRIVER), 'exec'), self.scope)
+        self.base = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS')
+
+    def test_only_explicit_s05_root_and_four_validators_are_admitted(self):
+        admitted = self.scope['swaps_s05_run_path']
+        self.assertTrue(admitted(self.base/'S05/r1/native'))
+        for path in ('S05/r2/native', 'S05/p1/native', 'S05/r1/native-copy',
+                     'S05/r1/../r1/native', 'S04/r1/native', 'S04/r15/native'):
+            self.assertFalse(admitted(self.base/path), path)
+        self.assertTrue(self.scope['swaps_s04_run_path'](self.base/'S04/r15/native'))
+        self.assertFalse(self.scope['swaps_s04_run_path'](self.base/'S05/r1/native'))
+        topology = self.scope['_current_local_topology']
+        self.assertTrue(topology(dict(validator_count=4, swaps_s05={})))
+        for plan in (dict(validator_count=9, swaps_s05={}),
+                     dict(validator_count=True, swaps_s05={}),
+                     dict(validator_count=4, swaps_s05={}, swaps_s04={}),
+                     dict(validator_count=4, swaps_s05={}, dpos_s06={})):
+            self.assertFalse(topology(plan))
+
+    def profile_fixture(self):
+        identity = dict(profile_id_hex='1'*64, artifact_sha256={'fixture':'2'*64},
+                        swaps_s05_local_profile_hex='3'*64, nam_s12_service_capacity_hex='4'*64,
+                        swaps_s04_local_profile_hex='5'*64)
+        staking = dict(local_profile_hex=identity['swaps_s05_local_profile_hex'], epoch_blocks=240)
+        policy = dict(selected='fixture')
+        plan = dict(swaps_s05=staking, swaps_s05_binding=dict(capacity_id_hex='4'*64),
+                    resource_policy=policy, pndr_local_authorization=True)
+        descriptor = dict(schema_version='cec-network-swaps-s05-local-v1', staking=staking,
+                          profile_id='1'*64, genesis_artifact='6'*64, resource_policy=policy)
+        generated = dict(swaps_s05=True, profile_id_hex='1'*64, genesis_artifact_hex='6'*64,
+                         resource_policy_id_hex='7'*64, descriptor_id_hex='8'*64,
+                         pndr_local_authorization=True)
+        files = {'normalized-plan.json':plan, 'network-descriptor.json':descriptor,
+                 'generated-public.json':generated,
+                 'app-state.json':dict(schema_version='cec-engine-app-state-nam-v1',
+                     network_descriptor_hex=b'descriptor'.hex(), nam_genesis_hex=b'genesis'.hex()),
+                 'initialization-trust.json':dict(proof='1'*64, genesis_artifact='6'*64,
+                                                policy='7'*64, descriptor='8'*64)}
+        self.scope.update(read_json=lambda path, *args:files[path.name],
+                          profile_file=lambda path:b'descriptor' if path.name == 'network-descriptor.json' else b'genesis',
+                          profile_artifact_hashes=lambda *args:identity['artifact_sha256'])
+        return identity, files
+
+    def test_generated_s05_binds_its_descriptor_profile_and_capacity(self):
+        identity, files = self.profile_fixture()
+        check = self.scope['require_generated_profile']
+        self.assertIs(check(Path('/disposable-run'), identity), files['generated-public.json'])
+        mutations = [('network-descriptor.json', 'schema_version', 'cec-network-swaps-s04-local-v1'),
+                     ('generated-public.json', 'swaps_s05', False),
+                     ('generated-public.json', 'profile_id_hex', '9'*64)]
+        for filename, key, substituted in mutations:
+            with self.subTest(boundary=key):
+                saved = files[filename][key]
+                files[filename][key] = substituted
+                with self.assertRaisesRegex(self.scope['LabError'], '^RUN_CURRENT_NAM_IDENTITY_MISMATCH$'):
+                    check(Path('/disposable-run'), identity)
+                files[filename][key] = saved
+        files['normalized-plan.json']['swaps_s05']['local_profile_hex'] = identity['swaps_s04_local_profile_hex']
+        with self.assertRaisesRegex(self.scope['LabError'], '^RUN_CURRENT_NAM_IDENTITY_MISMATCH$'):
+            check(Path('/disposable-run'), identity)
+        files['normalized-plan.json']['swaps_s05']['local_profile_hex'] = identity['swaps_s05_local_profile_hex']
+        files['normalized-plan.json']['swaps_s05_binding']['capacity_id_hex'] = '0'*64
+        with self.assertRaisesRegex(self.scope['LabError'], '^RUN_CURRENT_NAM_IDENTITY_MISMATCH$'):
+            check(Path('/disposable-run'), identity)
+
+    def test_s05_permit_keeps_distinct_scope_and_exact_artifact_bindings(self):
+        tree = ast.parse(DRIVER.read_text())
+        tail = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == '_finish_initialization_tail')
+        permit = next(node for node in tail.body if isinstance(node, ast.If)
+                      and isinstance(node.test, ast.Name) and node.test.id == 'pndr_local')
+        bind = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == 'bind_p3_pool_authorization')
+        exec(compile(ast.Module(body=[bind], type_ignores=[]), str(DRIVER), 'exec'), self.scope)
+        profiles = ['dpos_i5','dpos_p3','dpos_p5','dpos_p6','dpos_p7','dpos_p9',
+                    'dpos_p10','dpos_p11','nam_s10','nam_s12','dpos_s06','swaps_s04','swaps_s05']
+        for selected in ('swaps_s04', 'swaps_s05'):
+            with self.subTest(selected=selected):
+                pools = [dict(consensus_hex=f'{index+1:064x}', pool_id_hex=f'{index+11:064x}',
+                              operator_public_key_hex=f'{index+21:064x}', initial_power=100)
+                         for index in range(4)]
+                nodes = [dict(operator_id=f'v{index:03}', comet_public_key_hex=pool['consensus_hex'],
+                              engine_node_id=f'node{index}', api_address='127.0.0.1:1',
+                              abci_address='127.0.0.1:2', engine_rpc='127.0.0.1:3')
+                         for index, pool in enumerate(pools)]
+                generated = {key:'a'*64 for key in ('network_id_hex','config_hash_hex','genesis_hash_hex',
+                    'profile_id_hex','genesis_artifact_hex','resource_policy_id_hex','descriptor_id_hex')}
+                generated.update(native_genesis_pools=pools, validators=[dict(cec_public_key_hex='b'*64,
+                    comet_public_key_hex=node['comet_public_key_hex'],libp2p_peer_id='peer',
+                    listen_multiaddress='/ip4/127.0.0.1/tcp/4') for node in nodes])
+                binaries = {role:dict(sha256=str(index)*64) for index, role in
+                            enumerate(('engine','engine_guard','helper'), 1)}
+                binding = dict(selected=selected)
+                written = []
+                self.scope.update({profile:profile == selected for profile in profiles})
+                self.scope.update(run=Path('/disposable-run'), run_id='run', pndr_local=True,
+                    nodes=nodes, generated=generated, binaries=binaries, genesis_hash='c'*64,
+                    native_roster=[dict(engine_p2p='127.0.0.1:5') for _ in nodes],
+                    plan=dict(validator_count=4, **{selected:dict(local_profile_hex='d'*64),
+                        selected+'_binding':binding}, local=dict(optional_selection='selected')),
+                    digest=lambda path:'e'*64, json=json,
+                    write_new=lambda path, raw:written.append((path, json.loads(raw))))
+                exec(compile(ast.Module(body=[permit], type_ignores=[]), str(DRIVER), 'exec'), self.scope)
+                self.assertEqual(len(written), 1)
+                authorization = written[0][1]
+                self.assertEqual(authorization['schema_version'],
+                                 'cec-'+selected.replace('_','-')+'-local-network-authorization-v1')
+                self.assertEqual(authorization['pndr_binding'], binding)
+                self.assertEqual(authorization['local_profile_hex'], 'd'*64)
+                self.assertEqual(authorization['native_artifacts'],
+                    {name+'_sha256_hex':binaries[role]['sha256'] for name, role in
+                     (('engine','engine'),('guard','engine_guard'),('observer','helper'))})
+
+    def test_s05_writer_initialization_refuses_s04_result(self):
+        tree = ast.parse(DRIVER.read_text())
+        tail = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == '_finish_initialization_tail')
+        initialization = next(node for node in tail.body if isinstance(node, ast.If)
+                              and any(isinstance(child, ast.Constant)
+                                      and child.value == '__initialize_swaps_s05_writers'
+                                      for child in ast.walk(node)))
+        calls = []
+        result = dict(status='SWAPS_S05_WRITERS_INITIALIZED', validators=4, engine_genesis_sha256='a'*64)
+        self.scope.update(swaps_s04=False, swaps_s05=True, run=Path('/disposable-run'),
+            generator='/disposable-generator', genesis_hash='a'*64,
+            plan=dict(local=dict(proof_workers=1)), read_json=lambda path:result,
+            command=lambda argv, *args:calls.append(argv))
+        exec(compile(ast.Module(body=[initialization], type_ignores=[]), str(DRIVER), 'exec'), self.scope)
+        self.assertEqual(calls, [['/disposable-generator','__initialize_swaps_s05_writers','/disposable-run']])
+        result['status'] = 'SWAPS_S04_WRITERS_INITIALIZED'
+        with self.assertRaisesRegex(self.scope['LabError'], '^SWAPS_S05_NATIVE_WRITER_INITIALIZATION$'):
+            exec(compile(ast.Module(body=[initialization], type_ignores=[]), str(DRIVER), 'exec'), self.scope)
+
+    def test_s05_without_reviewed_guard_pin_refuses_before_file_access(self):
+        with self.assertRaisesRegex(self.scope['LabError'], '^DPOS_I5_REVIEWED_GUARD_PIN_REQUIRED$'):
+            self.scope['reviewed_guard_candidate'](Path('/must-not-open'), swaps_s05=True)
+
+
 class S06FreshObserverTests(unittest.TestCase):
     """Normal fresh selection; no retained run or executable is opened."""
     def test_only_fast_fresh_roots_are_admitted_and_all_finish_roots_refuse(self):
@@ -1480,9 +1628,10 @@ class S06FreshObserverTests(unittest.TestCase):
         selection = next(node for node in ast.walk(initializer) if isinstance(node, ast.Assign)
                          and any(isinstance(target, ast.Name) and target.id == 'observer_lock'
                                  for target in node.targets))
-        for s06, swaps, name in [(True, False, 'abci-observer-s06-subset-lock.json'),
-                                 (False, False, 'abci-observer-lock.json'),
-                                 (False, True, 'abci-observer-swaps-s04-lock.json')]:
+        for s06, swaps, s05, name in [(True, False, False, 'abci-observer-s06-subset-lock.json'),
+                                 (False, False, False, 'abci-observer-lock.json'),
+                                 (False, True, False, 'abci-observer-swaps-s04-lock.json'),
+                                 (False, False, True, 'abci-observer-swaps-s04-lock.json')]:
             with self.subTest(s06=s06, swaps=swaps):
                 reads = []
                 lock = dict(binary_sha256='ab'*32)
@@ -1490,7 +1639,7 @@ class S06FreshObserverTests(unittest.TestCase):
                     reads.append(path)
                     return lock
                 namespace = dict(ROOT=Path('/disposable-source'), dpos_s06=s06,
-                                 swaps_s04=swaps, read_json=read_json)
+                                 swaps_s04=swaps, swaps_s05=s05, read_json=read_json)
                 exec(compile(ast.Module(body=[selection], type_ignores=[]), str(DRIVER), 'exec'), namespace)
                 self.assertEqual(reads, [Path('/disposable-source/artifacts')/name])
                 self.assertIs(namespace['observer_lock'], lock)

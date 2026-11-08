@@ -683,6 +683,7 @@ impl TypedRuntimeCommand {
             Self::Swap { operation } => match operation {
                 crate::swap_owner::Command::Fund { command_id, .. }
                 | crate::swap_owner::Command::Claim { command_id, .. }
+                | crate::swap_owner::Command::ProtectiveClaim { command_id, .. }
                 | crate::swap_owner::Command::Refund { command_id, .. }
                 | crate::swap_owner::Command::Continue { command_id } => Some(command_id),
                 _ => None,
@@ -2615,5 +2616,86 @@ mod selected_disclosure_ipc_tests {
         assert!(!disclosure_response_valid(&response, &command));
         response.disclosure_preview = None;
         assert!(disclosure_response_valid(&response, &command));
+    }
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod swap_external_fee_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    fn request(fee: Value, priority: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema": SCHEMA,
+            "command": {"command": "swap", "operation": {
+                "op": "external", "trade_id_hex": "11".repeat(32),
+                "operation": {"operation": "prepare", "action": "Approve",
+                    "gas_limit": 100000, "max_fee_per_gas": fee,
+                    "max_priority_fee_per_gas": priority, "preimage_hex": null}
+            }}
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn nested_swap_external_fees_preserve_exact_u128_and_refuse_aliases() {
+        use crate::swap_owner::{Command, ExternalCommand};
+        for (fee, priority, expected) in [
+            (
+                json!(2_000_000_000u64),
+                json!(1_000_000_000u64),
+                (2_000_000_000u128, 1_000_000_000u128),
+            ),
+            (
+                json!((u64::MAX as u128 + 1).to_string()),
+                json!("1"),
+                (u64::MAX as u128 + 1, 1),
+            ),
+            (
+                json!(u128::MAX.to_string()),
+                json!(u128::MAX.to_string()),
+                (u128::MAX, u128::MAX),
+            ),
+        ] {
+            let decoded = decode_request(&request(fee, priority)).unwrap();
+            let TypedRuntimeCommand::Swap {
+                operation:
+                    Command::External {
+                        operation:
+                            ExternalCommand::Prepare {
+                                max_fee_per_gas,
+                                max_priority_fee_per_gas,
+                                ..
+                            },
+                        ..
+                    },
+            } = &decoded.command
+            else {
+                panic!("exact external prepare")
+            };
+            assert_eq!((*max_fee_per_gas, *max_priority_fee_per_gas), expected);
+            let canonical: Value = serde_json::to_value(&decoded).unwrap();
+            assert_eq!(
+                canonical["command"]["operation"]["operation"]["max_fee_per_gas"],
+                json!(expected.0.to_string())
+            );
+            assert_eq!(
+                canonical["command"]["operation"]["operation"]["max_priority_fee_per_gas"],
+                json!(expected.1.to_string())
+            );
+            assert!(decode_request(&serde_json::to_vec(&canonical).unwrap()).is_ok());
+        }
+        for invalid in [
+            json!(2.0),
+            json!(-1),
+            json!("01"),
+            json!("+1"),
+            json!("1e3"),
+            json!(" 1"),
+            json!("0x1"),
+            json!(""),
+            json!("340282366920938463463374607431768211456"),
+        ] {
+            assert!(decode_request(&request(invalid.clone(), json!(0))).is_err());
+            assert!(decode_request(&request(json!(u128::MAX.to_string()), invalid)).is_err());
+        }
     }
 }

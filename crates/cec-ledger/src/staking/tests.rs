@@ -2683,6 +2683,8 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
         cec_core::pndr_s28_capacity::DposP11Local::identity(),
         cec_core::pndr_s28_capacity::NamS10Local::identity(),
         cec_core::pndr_s28_capacity::NamS12Local::identity(),
+        cec_core::pndr_s28_capacity::SwapsS04Local::identity(),
+        cec_core::pndr_s28_capacity::SwapsS05Local::identity(),
     ] {
         config.local_profile = profile;
         assert_eq!(config.epoch_blocks(), 240);
@@ -2750,7 +2752,7 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
     assert!(State::decode(&state.genesis, &f.trust, f.state.config, &bytes).is_err());
 }
 
-#[path = "s07_evidence_tests.rs"]
-mod s07_evidence_tests;
 #[path = "monetary_state_tests.rs"]
 mod monetary_state_tests;
+#[path = "s07_evidence_tests.rs"]
+mod s07_evidence_tests;

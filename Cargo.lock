@@ -793,7 +793,10 @@ dependencies = [
 name = "cec-swap-base"
 version = "0.1.0"
 dependencies = [
+ "cec-abci",
+ "cec-nam",
  "cec-swap-core",
+ "ed25519-dalek",
  "hex",
  "secp256k1",
  "serde",
@@ -865,6 +868,7 @@ dependencies = [
  "cec-ledger",
  "cec-nam",
  "cec-store",
+ "cec-swap-base",
  "cec-swap-core",
  "cec-wallet-catalog",
  "cec-wallet-keys",

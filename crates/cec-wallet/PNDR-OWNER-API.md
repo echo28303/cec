@@ -513,6 +513,73 @@ and [original-kit recovery](PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
 VIEW's ordinary-Transfer disclosure remains separate; swap disclosure is a
 future integration seam, not an authorization granted by this owner API.
 
+### Selected local S05 external connection
+
+The distinct `swaps-s05-local-v1` profile admits only the selected S05 root,
+original worker pins and four-validator native context. Shared native funding,
+participant import, proof, reservations, protection and exact continuation keep
+using the existing owner journal. S04's `native_only_test: true` Claim remains
+confined to S04. In S05, `ProtectiveClaim { command_id, trade_id_hex, fee }`
+derives its preimage from independently fetched matching external calldata and
+retained provenance. It has the same stable-ID query/continuation lifecycle as
+Claim. An explicit S05 Claim with `native_only_test: false` must match that
+observed preimage; a coordinator-supplied preimage alone grants no authority.
+A reverted external transaction or expired quote does not revoke protective
+native resolution, and retained public knowledge needs no new external RPC.
+
+`OwnerRuntimeConfig.swap_external` optionally pins a private JSON selection at
+`wallet_directory.parent()/swap-external-selection.json`. It selects a loopback
+RPC socket, `cec_swap_base::nam::SelectedLocalPolicy`, emergency ETH reserve and
+`signer_key: PinnedFile` for the owner's separate raw32 private file
+`swap-external-key`. Deployment genesis, token/code, escrow/code and policy pins
+come from this selection independently of incoming terms. Each native trade's
+external encrypted journal/keyring is isolated beneath that same wallet parent
+in `swap-external/<trade-id>` and `<trade-id>-keyring`. Before any external
+financial preparation or signing, the existing encrypted native owner store
+retains a dependency bound to the exact trade, approval, owner/role, selection
+hash and paths. A registered trade requires both original external directories;
+losing both cannot select fresh initialization. Incomplete or missing retained
+state refuses without reset. This dependency is not another financial journal
+or a claim that native recovery reconstructs external journal/keyring data;
+those original external files must also be retained.
+
+`External { trade_id_hex, operation }` executes inside the sole owner actor:
+
+| `operation` tag | Inputs and checked behavior |
+| --- | --- |
+| `prepare` | `action`, `gas_limit`, `max_fee_per_gas`, `max_priority_fee_per_gas`, optional `preimage_hex`; returns the durable original `attempt_id_hex`. `Claim` independently discovers and verifies actual external backing before durable exposure. |
+| `sign`, `submit` | Original `attempt_id_hex`; signing and body writes recheck action authority. Funding requires actual descriptor-bound native proof, C/N, original candidate/application/output placement, current unspentness and signed timing. |
+| `query` | Original `attempt_id_hex`; reconciles its canonical charge without retransmission. |
+| `continue_original` | Original `attempt_id_hex`; explicit lookup-first continuation may transmit only the retained exact original signed bytes. |
+| `track_funding` | `transaction_id_hex`; verifies the independently fetched exact external funding. |
+| `verify_delivery` | `transaction_id_hex` and `action` (`Fund`, `Claim`, `Refund`); verifies actual recipient/escrow token deltas and escrow liabilities at the canonical transaction block. |
+| `observe` | Independently scans matching pending/mined secret calldata, including failed/reverted attempts, and retains public knowledge before identity refusal. No secret is returned. |
+| `abort` | Observes the original descriptor-bound native funding proof, exact C/N and current consumption, plus actual checked canonical external escrow/backing. Returns native-only-funded or both-funded-without-locally-known-exposure, original refund thresholds and maturity flags. Exposure requires protective resolution; consumed native funding is already resolved. Unknown or invalid external identity remains refusal. No proof, reservation, refund or financial submission is created. |
+| `status` | Reconciled per-action actual/reserved fee accounting and residual token allowance. |
+
+Wei fee fields preserve `u128` exactly: serialization uses canonical decimal
+strings; decoding also accepts exact JSON `u64` numbers. Floats, negatives,
+leading-zero/string aliases and overflow refuse.
+
+External action enum values are `ResetAllowance`, `Approve`, `Fund`,
+`RevokeAllowance`, `Claim`, `Refund`. Requests and replies remain private.
+Abort's native maturity uses only authenticated prior committed native time;
+its external maturity uses the checked canonical EVM time. Neither wall time
+nor external maturity establishes native refund eligibility. A diagnostic
+no-locally-known-exposure result does not establish global absence of disclosure
+or promise that both refunds can succeed; actual dispatch retains each original
+owner's fee, reservation, maturity and fresh authorization checks.
+
+Every external reply includes retained `attempt_ids_hex`, accounting and monotonic
+`possibly_exposed`; these JSON diagnostics are never portable native funding
+authority. A lost reply queries the original attempt; a fresh preparation cannot
+replace an unresolved attempt. External operations use `deliver_once`, then an
+explicit new query/status request. The native funding capability is opaque,
+nonserializable and borrowed from the actual authenticated owner view across
+external funding writes. External intent, exact signed bytes, nonce/fee groups
+and exposure use the existing encrypted external journal, with aggregate signed
+fee limits and unresolved reservations preserved.
+
 ## Shared fee offers and conditional additions
 
 `Estimate { legs, max_age_seconds }` provides ordinary Transfer advice: the current immutable policy ID,

@@ -16,13 +16,15 @@ successor 1175: exactly eight original monetary effects and eight CEC fees.
 The cumulative `codex/swaps-s01` lane retains the common ordinary/staking proof
 prefix and reviewed DPoS safeguards. VIEW remains separate; its ordinary-Transfer
 disclosure does not establish swap disclosure. Between-run integration with main
-is owner-authorized. External-chain execution, public admission, release,
+is owner-authorized. S05 adds the explicitly selected loopback EVM pair through
+the same native owner. Public admission, public-network execution, release,
 deployment and real funds remain unselected.
 
 The [NAM contract](../nam-contract.md) identifies removed pre-NAM formats.
-Historical external component APIs retain their existing callers, but S01 terms
-are not converted into the old CEC-only `Agreement`. Their historical reports
-are not evidence of an end-to-end current-NAM swap.
+S05 removes the orphan Base `PairAdapter`, its old `Agreement` conversion seam
+and historical fake-native examples. Shared EVM transaction and guard primitives
+still serve ETH. Current signed terms are never converted to the old CEC-only
+`Agreement`; retained historical reports keep their original evidence scope.
 
 The new wire grammar and signing domains belong to `nam_terms.rs`. Its native
 identity carries the four complete NAM IDs (bootstrap, genesis, proof, policy),
@@ -306,7 +308,7 @@ the preimage and remains set after failure, timeout, reopen or missing reply.
 Fresh funding's current negotiation/exposure cutoffs are rechecked at actual
 protected release and before each HTTP write; a previously completed proof does
 not renew funding authority. Protective claim/refund remain separate and do not
-inherit a funding-expiry rule. The selected claim API requires `native_only_test: true`; it supplies no external
+inherit a funding-expiry rule. The S04 claim API requires `native_only_test: true`; it supplies no external
 funding evidence or authorization for production secret revelation.
 
 The claimant handoff is a typed, domain-separated `ParticipantPackage` encrypted
@@ -345,21 +347,58 @@ outcome before any permitted continuation. Status/query is read-only. See the
 [owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#native-swap-owner-operations)
 and [original-kit contract](../../crates/cec-wallet/PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
 
-## S05 adapter handoff boundary
+## S05 selected local Base connection
 
-A future adapter can use [`swap_owner::Command`](../../crates/cec-wallet/src/swap_owner.rs)
-through [`RuntimeClient`](../../crates/cec-wallet/src/runtime_client.rs):
-`retain_swap`, `deliver_or_query_swap`, `query_original` and
-`continue_original_swap`. These retain the original approved trade and protected
-Fund/Claim/Refund command, exact uncertainty continuation, authenticated native
-observations/receipts, participant import, recoverable local state and the
-ordinary payout import/spend path. The current response is
-`RuntimeResponse.swap: Option<serde_json::Value>`; no separate typed observation
-API is implied. Claim currently requires `native_only_test: true`.
+`cec-swap-base::nam::LocalNamAdapter` maps `SignedTerms`, independent
+`ExpectedTerms` and `ApprovedNativeIntent` directly to the deployed fixed-token
+escrow. The Solidity offer is the complete canonical Terms digest, not the signed
+envelope digest. Native amounts remain `u64`, external amounts `u128`, and native
+asset IDs retain all 32 bytes. This route selects only chain 31337 on loopback,
+a direct exact-transfer synthetic six-decimal token, and independently pinned
+actual genesis, token code, escrow address and immutable-patched runtime code.
+Public Base and Circle USDC are not selected.
 
-S04 supplies neither external-chain observations nor production reveal
-authorization. A future VIEW disclosure seam remains separate. This handoff
-documents existing entry points only; S05 implementation is outside this scope.
+The existing sole native owner authenticates the original participant import,
+bilateral approval, real native proof/candidate, C/N, exact applied position,
+commitment and current consumption. The nonserializable `NativeFunding` check
+borrows authenticated `VerifiedIncremental`; a JSON `included` flag or copied
+hash cannot construct authority. Freshness and the original funding cutoff are
+checked again at signing and actual HTTP body writes. S05 has its own exact
+root, descriptor, profile and local permit. It retains four validators, 12-second
+cadence and 240-block epochs, and validates initialized profile/genesis/locks
+before clocks or services start.
+
+The external adapter reuses the encrypted external journal and exact signed
+transaction/nonce machinery. Before any external signer or RPC receives a
+preimage, both the original action and possibly-exposed state are durable.
+Checked receipt/event/storage/backing/code/ancestry observations precede first
+disclosure; final release guards run after intervening I/O. Rejection, revert,
+missing reply and reorg never erase exposure. Each independently fetched matching
+public preimage is persisted before a later scan RPC can fail. `protective_claim`
+uses that retained original-trade provenance inside the native owner, without an
+external-success or new quote-expiry gate. It still requires current native
+backing, owner authority, fees, reservations and complete protection.
+
+The S05 execution policy interprets the external funding fee ceiling as one
+aggregate wei budget for allowance reset, exact approval, Fund, unused allowance
+revocation and failed attempts. Canonical actual paid gas plus the maximum cost
+of each unresolved nonce group must remain within the signed action ceiling.
+Same-nonce replacements reserve their maximum; separate groups sum. A removed
+receipt restores unresolved reservation, failed mined gas remains paid, and
+reopen/ordinary query never resends. Claim and Refund use their own signed
+budgets and actual ETH/emergency reserves. Local L1 fee is zero. Operator
+contract deployment and synthetic minting are separate setup costs.
+
+The local driver is `scripts/swaps-s05.py`; its external dependency is the
+maintained `scripts/cec-swap-base-local.py`. Alice contributes native token01
+and creates the secret, Bob funds the synthetic token and claims native, and
+Carol receives the exact original native payout onward. Original genesis
+principal and separate fee notes remove both S04 setup transfers. Full-pair,
+CEC proof-component, changed external failure/refund and reused S04 recovery
+coverage are reported separately in `reports/CEC-SWAPS/S05/SUMMARY.md` in the
+support repository. A component proof or external-only fixture never establishes
+a complete pair. See [the owner API](../../crates/cec-wallet/PNDR-OWNER-API.md)
+for the exact command and continuation interfaces.
 
 ## Selected S04 local scope and evidence boundary
 
@@ -458,8 +497,10 @@ that journey. Maturity/FENCE cannot override retained claim/exposure conflicts.
 
 The selected S04 local wallet and original-kit acceptance passed in R15.
 Full network qualification, claimant device-loss recovery, provider replacement,
-viewing-key swap disclosure, external-chain execution, bounded crosschain
-liveness and public qualification are separate NOT_RUN scopes. The current
+viewing-key swap disclosure, bounded crosschain liveness and public
+qualification are separate NOT_RUN scopes. S05 external local implementation
+and its selected evidence are tracked separately above. The current
 financial handover can pause signing indefinitely; partial retained reservations
 can prevent a competing refund.
-Stop before S05; no external adapter or public activation is supplied here.
+The S04 evidence is reused at its original pins. S05 does not repeat the
+original-kit/FENCE campaign or authorize S06 or public activation.

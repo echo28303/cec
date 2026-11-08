@@ -136,6 +136,11 @@ fn history_turn_keeps_original_parent_instead_of_resetting_allowance() {
     );
 }
 
+fn external_boundary_error(error: cec_swap_core::Error) -> WalletError {
+    eprintln!("PNDR_OWNER_SWAP_EXTERNAL class={error}");
+    WalletError::RecoveryGuarded
+}
+
 pub(crate) enum ReleaseTarget {
     /// Explicit finite offline fixture: release once into a fresh private file.
     Offline { path: PathBuf },
@@ -157,6 +162,8 @@ pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) staking_genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
     pub(crate) seal_worker: Arc<PinnedSealWorker>,
     pub(crate) escrow_worker: Option<Arc<crate::pndr_request_worker::PinnedRequestWorker>>,
+    pub(crate) swap_external: Option<crate::pndr_owner_runtime::PinnedFile>,
+    pub(crate) owner_directory: PathBuf,
     pub(crate) seal_timeout: Duration,
     pub(crate) proof_timeout: Duration,
     pub(crate) release: ReleaseTarget,
@@ -1314,7 +1321,7 @@ impl PndrOwnerBackend {
         }
         if config.seal_timeout.is_zero()
             || config.seal_timeout > Duration::from_secs(120)
-            || config.escrow_worker.is_some() != view.network_descriptor().swaps_s04_local()
+            || config.escrow_worker.is_some() != view.network_descriptor().swaps_local()
             || config.proof_timeout.is_zero()
             || config.proof_timeout > Duration::from_secs(1800)
             || view.context().network != contact.context.network
@@ -3204,12 +3211,397 @@ impl PndrOwnerBackend {
         let status = self.queue_accepted_operation(&operation)?;
         self.swap_response(status, &operation)
     }
+    /// The external signer is opened only under this sole owner, with the
+    /// independently pinned deployment selection and the original approval.
+    fn external_adapter(
+        &mut self,
+        trade: &crate::wallet_store::swap_owner_store::TradeData,
+    ) -> Result<(
+        cec_swap_base::nam::LocalNamAdapter,
+        zeroize::Zeroizing<[u8; 32]>,
+        cec_swap_core::nam_intent::ApprovedNativeIntent,
+    )> {
+        if !self.view.network_descriptor().swaps_s05_local() {
+            return Err(WalletError::Network);
+        }
+        let actual = crate::swap_owner::native_context(&self.view)?;
+        let (approved, _) = trade.restore(&actual, self.wallet.nam_owner()?.bytes())?;
+        let pin = self
+            .config
+            .swap_external
+            .as_ref()
+            .ok_or(WalletError::Network)?;
+        if pin.path
+            != self
+                .config
+                .owner_directory
+                .join("swap-external-selection.json")
+        {
+            return Err(WalletError::Network);
+        }
+        let selected: crate::swap_owner::ExternalSelection = serde_json::from_slice(
+            &pin.private_bytes(32768)
+                .map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        if !selected.rpc.ip().is_loopback()
+            || selected.rpc.port() == 0
+            || selected.signer_key.path != self.config.owner_directory.join("swap-external-key")
+        {
+            return Err(WalletError::Network);
+        }
+        let secret = selected
+            .signer_key
+            .private_bytes(32)
+            .map_err(|_| WalletError::Artifact)?;
+        let secret = zeroize::Zeroizing::new(
+            <[u8; 32]>::try_from(secret.as_slice()).map_err(|_| WalletError::Artifact)?,
+        );
+        let signer = cec_swap_base::transaction::address_for_key(&secret)
+            .map_err(|_| WalletError::Artifact)?;
+        let signed = cec_swap_core::nam_terms::SignedTerms::from_canonical(
+            &cec_api::decode(&trade.agreement, 32768).map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::History)?;
+        let expected = cec_swap_core::nam_terms::ExpectedTerms::decode_private(
+            &cec_api::decode(&trade.expected, 256).map_err(|_| WalletError::History)?,
+            trade.role,
+            trade.identity,
+        )
+        .map_err(|_| WalletError::History)?;
+        let parent = self.config.owner_directory.join("swap-external");
+        if !parent.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&parent)
+                .map_err(|_| WalletError::Io)?;
+        }
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(&parent).map_err(|_| WalletError::Io)?;
+            if !metadata.is_dir()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o077 != 0
+                || parent.canonicalize().map_err(|_| WalletError::Io)? != parent
+            {
+                return Err(WalletError::Permissions);
+            }
+        }
+        let directory = parent.join(hex::encode(trade.id));
+        let keyring = parent.join(format!("{}-keyring", hex::encode(trade.id)));
+        let dependency = crate::wallet_store::swap_owner_store::ExternalHistoryData {
+            schema: "cec-swap-external-history-dependency-v1".into(),
+            trade: trade.id,
+            approval: trade.approval,
+            owner: trade.owner,
+            role: trade.role,
+            selection: full_id(&pin.sha256_hex)?,
+            selection_path: pin.path.clone(),
+            signer_key_path: selected.signer_key.path.clone(),
+            directory: directory.clone(),
+            keyring: keyring.clone(),
+        };
+        let registered = self.wallet.store.swap_external_history(&dependency)?;
+        let rpc = cec_swap_base::local_rpc::LocalRpc::retained(selected.rpc)
+            .map_err(|_| WalletError::Network)?;
+        // An incomplete retained journal refuses; it is never reset/replaced.
+        let adapter = if registered || directory.exists() || keyring.exists() {
+            cec_swap_base::nam::LocalNamAdapter::open_retained(
+                rpc,
+                &signed,
+                &expected,
+                &actual,
+                selected.policy,
+                signer,
+                selected.emergency_reserve,
+                &directory,
+                &keyring,
+            )
+        } else {
+            cec_swap_base::nam::LocalNamAdapter::create(
+                rpc,
+                &signed,
+                &expected,
+                &actual,
+                selected.policy,
+                signer,
+                selected.emergency_reserve,
+                &directory,
+                &keyring,
+            )
+        }
+        .map_err(external_boundary_error)?;
+        // Construction has no financial/signing effects. Commit the original
+        // history dependency before returning any externally usable adapter.
+        if self
+            .wallet
+            .store
+            .retain_swap_external_history(&dependency)?
+        {
+            self.wallet.refresh_view(&mut self.view)?;
+        }
+        Ok((adapter, secret, approved))
+    }
+    fn original_swap_funding(
+        &mut self,
+        trade: &crate::wallet_store::swap_owner_store::TradeData,
+    ) -> Result<Id> {
+        if let Some(handoff) = self.wallet.store.swap_handoff(&trade.id)? {
+            return Ok(handoff.tx);
+        }
+        if trade.role != cec_swap_core::nam_terms::Role::NativeContributor {
+            return Err(WalletError::History);
+        }
+        let mut original = None;
+        for command in self.wallet.store.pndr_send_commands(256)? {
+            let request = self
+                .wallet
+                .store
+                .pndr_send_request(&command)?
+                .ok_or(WalletError::Artifact)?;
+            if request
+                .swap
+                .as_ref()
+                .is_some_and(|plan| plan.trade == trade.id && plan.branch == 1)
+            {
+                let outbox = self
+                    .wallet
+                    .store
+                    .pndr_outbox(&command)?
+                    .ok_or(WalletError::NotSynchronized)?;
+                if original.replace(outbox.tx).is_some() {
+                    return Err(WalletError::History);
+                }
+            }
+        }
+        original.ok_or(WalletError::NotSynchronized)
+    }
+    fn external_swap_command(
+        &mut self,
+        trade_id: Id,
+        operation: crate::swap_owner::ExternalCommand,
+    ) -> Result<RuntimeResponse> {
+        use crate::swap_owner::ExternalCommand as External;
+        if self.frozen() || self.policy.paused || self.owner_recovery.is_some() {
+            return Err(WalletError::Busy);
+        }
+        self.wallet.store.check_native_writable()?;
+        let trade = self.wallet.store.swap_trade(&trade_id)?;
+        let (mut adapter, key, approved) = self.external_adapter(&trade)?;
+        if !matches!(operation, External::Observe | External::Abort) {
+            adapter.reconcile().map_err(external_boundary_error)?;
+        }
+        let mut response = serde_json::json!({"trade_id_hex": hex::encode(trade.id)});
+        let needs_native = match &operation {
+            External::Abort => true,
+            External::Prepare { action, .. } => matches!(
+                action,
+                cec_swap_base::nam::ExternalAction::ResetAllowance
+                    | cec_swap_base::nam::ExternalAction::Approve
+                    | cec_swap_base::nam::ExternalAction::Fund
+            ),
+            External::Sign { attempt_id_hex }
+            | External::Submit { attempt_id_hex }
+            | External::ContinueOriginal { attempt_id_hex } => adapter
+                .requires_native(full_id(attempt_id_hex)?)
+                .map_err(|_| WalletError::Request)?,
+            _ => false,
+        };
+        let funding_tx = if needs_native {
+            Some(self.original_swap_funding(&trade)?)
+        } else {
+            None
+        };
+        let native_height = self.view.height();
+        let native = if let Some(tx) = funding_tx {
+            Some(
+                cec_swap_base::nam::NativeFunding::verify(
+                    &mut self.view,
+                    &approved,
+                    tx,
+                    cec_nam::note::FieldBytes::new(trade.escrow)
+                        .map_err(|_| WalletError::History)?,
+                    cec_nam::note::FieldBytes::new(trade.consumption)
+                        .map_err(|_| WalletError::History)?,
+                )
+                .map_err(|_| WalletError::History)?,
+            )
+        } else {
+            None
+        };
+        match operation {
+            External::Prepare {
+                action,
+                gas_limit,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                preimage_hex,
+            } => {
+                let secret = preimage_hex
+                    .as_deref()
+                    .map(full_id)
+                    .transpose()?
+                    .map(zeroize::Zeroizing::new);
+                if action == cec_swap_base::nam::ExternalAction::Claim {
+                    adapter
+                        .discover_funding()
+                        .map_err(external_boundary_error)?;
+                }
+                let id = adapter
+                    .prepare(
+                        action,
+                        gas_limit,
+                        max_fee_per_gas,
+                        max_priority_fee_per_gas,
+                        native.as_ref(),
+                        secret.as_deref(),
+                    )
+                    .map_err(external_boundary_error)?;
+                response["attempt_id_hex"] = hex::encode(id).into();
+            }
+            External::Sign { attempt_id_hex } => {
+                let tx = adapter
+                    .sign_original(full_id(&attempt_id_hex)?, &key, native.as_ref())
+                    .map_err(external_boundary_error)?;
+                response["transaction_id_hex"] = hex::encode(tx).into();
+            }
+            External::Submit { attempt_id_hex } => {
+                let tx = adapter
+                    .submit_original(full_id(&attempt_id_hex)?, native.as_ref())
+                    .map_err(external_boundary_error)?;
+                response["transaction_id_hex"] = hex::encode(tx).into();
+            }
+            External::Query { attempt_id_hex } => {
+                response["canonical_charge"] = serde_json::to_value(
+                    adapter
+                        .query_original(full_id(&attempt_id_hex)?)
+                        .map_err(external_boundary_error)?,
+                )
+                .map_err(|_| WalletError::Artifact)?;
+            }
+            External::ContinueOriginal { attempt_id_hex } => {
+                let tx = adapter
+                    .continue_original(full_id(&attempt_id_hex)?, native.as_ref())
+                    .map_err(external_boundary_error)?;
+                response["transaction_id_hex"] = hex::encode(tx).into();
+            }
+            External::VerifyDelivery {
+                transaction_id_hex,
+                action,
+            } => {
+                response["checked_delivery"] = serde_json::to_value(
+                    adapter
+                        .verify_delivery(full_id(&transaction_id_hex)?, action)
+                        .map_err(external_boundary_error)?,
+                )
+                .map_err(|_| WalletError::Artifact)?;
+            }
+            External::TrackFunding { transaction_id_hex } => {
+                adapter
+                    .track_funding(full_id(&transaction_id_hex)?)
+                    .map_err(external_boundary_error)?;
+                response["external_funding_checked"] = true.into();
+            }
+            External::Observe => {
+                if let Some(observed) = adapter.scan_preimages().map_err(external_boundary_error)? {
+                    response["observed_preimage_transaction_id_hex"] =
+                        hex::encode(observed.transaction).into();
+                }
+            }
+            External::Abort => {
+                use crate::swap_owner::AbortDecision;
+                use cec_swap_base::nam::ExternalAbortState;
+                let native = native.as_ref().ok_or(WalletError::History)?;
+                let external = adapter.observe_abort().map_err(external_boundary_error)?;
+                native
+                    .check_observation(approved.intent().terms)
+                    .map_err(external_boundary_error)?;
+                let consumed = native
+                    .current_consumption()
+                    .map_err(external_boundary_error)?;
+                let decision = if consumed.is_some() {
+                    AbortDecision::NativeResolved
+                } else if external.locally_known_exposure
+                    || matches!(
+                        &external.state,
+                        ExternalAbortState::ExposedRequiresProtectiveResolution
+                            | ExternalAbortState::Claimed
+                    )
+                {
+                    AbortDecision::ProtectiveResolutionRequired
+                } else {
+                    match &external.state {
+                        ExternalAbortState::Absent => AbortDecision::NativeOnlyFunded,
+                        ExternalAbortState::FundedWithoutLocallyKnownExposure => {
+                            AbortDecision::BothFundedWithoutLocallyKnownExposure
+                        }
+                        ExternalAbortState::Refunded => {
+                            AbortDecision::ExternalRefundedNativeRefundPending
+                        }
+                        ExternalAbortState::ExposedRequiresProtectiveResolution
+                        | ExternalAbortState::Claimed => {
+                            AbortDecision::ProtectiveResolutionRequired
+                        }
+                    }
+                };
+                response["abort_observation"] = serde_json::json!({
+                    "decision": decision,
+                    "native_funding_transaction_id_hex": hex::encode(native.transaction()),
+                    "native_escrow_commitment_hex": hex::encode(trade.escrow),
+                    "native_consumption_hex": hex::encode(trade.consumption),
+                    "native_verified_height": native_height,
+                    "native_consensus_time": native.native_time(),
+                    "native_refund_after": approved.intent().refund_after,
+                    "native_refund_mature": native.native_time() >= approved.intent().refund_after,
+                    "native_consumed_by_transaction_id_hex": consumed.map(hex::encode),
+                    "external": external,
+                    "financial_effects": false
+                });
+            }
+            External::Status => {
+                response["residual_allowance"] = serde_json::to_value(
+                    adapter
+                        .residual_allowance()
+                        .map_err(external_boundary_error)?,
+                )
+                .map_err(|_| WalletError::Artifact)?;
+            }
+        }
+        response["attempt_ids_hex"] = serde_json::to_value(
+            adapter
+                .attempt_ids()
+                .into_iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        response["possibly_exposed"] = adapter.possibly_exposed().into();
+        response["accounting"] = serde_json::to_value(
+            [
+                adapter.accounting(cec_swap_base::nam::FeeClass::Funding),
+                adapter.accounting(cec_swap_base::nam::FeeClass::Claim),
+                adapter.accounting(cec_swap_base::nam::FeeClass::Refund),
+            ]
+            .into_iter()
+            .collect::<cec_swap_core::Result<Vec<_>>>()
+            .map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        let mut result = RuntimeResponse::new(ResponseStatus::Observed);
+        result.swap = Some(response);
+        Ok(result)
+    }
     fn swap_command(&mut self, operation: crate::swap_owner::Command) -> Result<RuntimeResponse> {
         use crate::swap_owner::Command as Swap;
-        if !operation.valid() || !self.view.network_descriptor().swaps_s04_local() {
+        if !operation.valid() || !self.view.network_descriptor().swaps_local() {
             return Err(WalletError::Network);
         }
         match operation {
+            Swap::External {
+                trade_id_hex,
+                operation,
+            } => self.external_swap_command(full_id(&trade_id_hex)?, operation),
             Swap::Status { trade_id_hex } => {
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
                 if let Some(id) = trade_id_hex {
@@ -3321,15 +3713,68 @@ impl PndrOwnerBackend {
                 trade_id_hex,
                 fee,
                 preimage_hex,
-                native_only_test: _,
-            } => self.accept_swap(
+                native_only_test,
+            } => {
+                let trade_id = full_id(&trade_id_hex)?;
+                let preimage = full_id(&preimage_hex)?;
+                if self.view.network_descriptor().swaps_s05_local() {
+                    if native_only_test {
+                        return Err(WalletError::Request);
+                    }
+                    let trade = self.wallet.store.swap_trade(&trade_id)?;
+                    let (mut adapter, _, _) = self.external_adapter(&trade)?;
+                    // Public knowledge remains protective after quote expiry,
+                    // reverted payout or a changed external token assumption.
+                    if adapter.observed_preimage().is_none() {
+                        adapter
+                            .scan_preimages()
+                            .map_err(|_| WalletError::RecoveryGuarded)?;
+                    }
+                    if adapter.observed_preimage().map(|p| p.secret()) != Some(&preimage) {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                } else if !native_only_test {
+                    return Err(WalletError::Request);
+                }
+                self.accept_swap(
+                    command_id,
+                    trade_id,
+                    2,
+                    fee,
+                    Some(preimage),
+                    self.contact.own_root,
+                )
+            }
+            Swap::ProtectiveClaim {
                 command_id,
-                full_id(&trade_id_hex)?,
-                2,
+                trade_id_hex,
                 fee,
-                Some(full_id(&preimage_hex)?),
-                self.contact.own_root,
-            ),
+            } => {
+                if !self.view.network_descriptor().swaps_s05_local() {
+                    return Err(WalletError::Network);
+                }
+                let trade_id = full_id(&trade_id_hex)?;
+                let trade = self.wallet.store.swap_trade(&trade_id)?;
+                let (mut adapter, _, _) = self.external_adapter(&trade)?;
+                if adapter.observed_preimage().is_none() {
+                    adapter
+                        .scan_preimages()
+                        .map_err(|_| WalletError::RecoveryGuarded)?;
+                }
+                let preimage = *adapter
+                    .observed_preimage()
+                    .ok_or(WalletError::RecoveryGuarded)?
+                    .secret();
+                drop(adapter);
+                self.accept_swap(
+                    command_id,
+                    trade_id,
+                    2,
+                    fee,
+                    Some(preimage),
+                    self.contact.own_root,
+                )
+            }
             Swap::Refund {
                 command_id,
                 trade_id_hex,
@@ -3363,7 +3808,7 @@ impl PndrOwnerBackend {
                         self.config.observation_deadline,
                         Instant::now(),
                     )?;
-                    self.services.refresh_swaps_s04_history(
+                    self.services.refresh_swaps_history(
                         &mut self.wallet,
                         &mut self.view,
                         deadline,

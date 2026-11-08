@@ -327,12 +327,22 @@ impl Run {
             "kit_checked_before_agreement":true,"external_execution":"DISABLED"}),
         )
     }
-    fn s04_command(&self, target: u64) -> Check {
-        let path = PathBuf::from(std::env::var_os("CEC_SWAPS_S04_REQUEST").ok_or("S04_REQUEST")?);
+    fn swaps_slice(&self) -> &'static str {
+        if self.s05_journey() { "s05" } else { "s04" }
+    }
+    fn swaps_env(&self, suffix: &str) -> String {
+        format!(
+            "CEC_SWAPS_{}_{}",
+            self.swaps_slice().to_ascii_uppercase(),
+            suffix
+        )
+    }
+    pub(super) fn swaps_command(&self, target: u64) -> Check {
+        let path = PathBuf::from(std::env::var_os(self.swaps_env("REQUEST")).ok_or("S04_REQUEST")?);
         let raw = read(&path, 65536)?;
         let request: Request = ck(serde_json::from_slice(&raw), "S04_REQUEST_CODEC")?;
         need(
-            request.schema == "cec-swaps-s04-command-v1"
+            request.schema == format!("cec-swaps-{}-command-v1", self.swaps_slice())
                 && request.owner < 3
                 && label(&request.label)
                 && request.operation.valid()
@@ -365,6 +375,7 @@ impl Run {
         }
         let financial_id = match &request.operation {
             Swap::Fund { command_id, .. }
+            | Swap::ProtectiveClaim { command_id, .. }
             | Swap::Claim { command_id, .. }
             | Swap::Refund { command_id, .. }
             | Swap::Continue { command_id } => Some(command_id.clone()),
@@ -372,10 +383,15 @@ impl Run {
         };
         let is_financial = matches!(
             &request.operation,
-            Swap::Fund { .. } | Swap::Claim { .. } | Swap::Refund { .. } | Swap::Continue { .. }
+            Swap::Fund { .. }
+                | Swap::Claim { .. }
+                | Swap::ProtectiveClaim { .. }
+                | Swap::Refund { .. }
+                | Swap::Continue { .. }
         );
         need(
             matches!(&request.operation, Swap::Status { .. })
+                || self.s05_journey() && self.root.join("setup-result.json").is_file()
                 || self.root.join("recovery-kit-check.json").is_file(),
             "S04_ORIGINAL_KIT_BEFORE_SWAPS",
         )?;
@@ -429,6 +445,7 @@ impl Run {
             )?;
             let id = match &original.operation {
                 Swap::Fund { command_id, .. }
+                | Swap::ProtectiveClaim { command_id, .. }
                 | Swap::Claim { command_id, .. }
                 | Swap::Refund { command_id, .. } => command_id,
                 _ => return Err("S04_CONTINUATION_ORIGINAL_FINANCIAL_COMMAND".into()),
@@ -453,7 +470,7 @@ impl Run {
         let command = TypedRuntimeCommand::Swap { operation };
         let mut native_observation = None;
         let outcome = self.actor_until_with_recovery(request.owner, target, change,
-            &self.unused_label(&format!("s04-{}", request.label))?, Some(deadline), native_ready,
+            &self.unused_label(&format!("{}-{}", self.swaps_slice(), request.label))?, Some(deadline), native_ready,
             None, native_response, |client, actor| {
                 let retained_before = retained_path.exists();
                 let retained = if retained_before {
@@ -478,7 +495,7 @@ impl Run {
                 let mut swap = response.swap.clone();
                 loop {
                     if request.drop_native_ack && cut.load(Ordering::Acquire) {
-                        return save(&output, &json!({"schema":"cec-swaps-s04-command-result-v1","request_sha256":request_hash,
+                        return save(&output, &json!({"schema":format!("cec-swaps-{}-command-result-v1", self.swaps_slice()),"request_sha256":request_hash,
                             "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),
                             "status":"ACKNOWLEDGEMENT_DROPPED","response":response}));
                     }
@@ -511,7 +528,7 @@ impl Run {
                     }
                     if completed {
                         if response.swap.is_none() {response.swap=swap.clone();}
-                        return save(&output, &json!({"schema":"cec-swaps-s04-command-result-v1","request_sha256":request_hash,
+                        return save(&output, &json!({"schema":format!("cec-swaps-{}-command-result-v1", self.swaps_slice()),"request_sha256":request_hash,
                             "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),"response":response}));
                     }
                     need(!actor.is_finished(), "S04_ORIGINAL_COMMAND_PARENT")?;
@@ -527,7 +544,7 @@ impl Run {
                 }
             });
         let capture = if let Some(id) = financial_id {
-            self.s04_command_capture(
+            self.swaps_command_capture(
                 request.owner,
                 target,
                 &request.label,
@@ -546,7 +563,7 @@ impl Run {
             capture
         }
     }
-    fn s04_command_capture(
+    pub(super) fn swaps_command_capture(
         &self,
         owner: usize,
         target: u64,
@@ -610,9 +627,10 @@ impl Run {
             "possibly_exposed":if approval.branch==2 {ck(state.wallet.store.swap_exposed(&operation.native_command),"S04_CAPTURE_EXPOSURE")?}else{false}}),
         )
     }
-    fn s04_transfer(&self, target: u64) -> Check {
-        let path =
-            PathBuf::from(std::env::var_os("CEC_SWAPS_S04_REQUEST").ok_or("S04_TRANSFER_REQUEST")?);
+    pub(super) fn swaps_transfer(&self, target: u64) -> Check {
+        let path = PathBuf::from(
+            std::env::var_os(self.swaps_env("REQUEST")).ok_or("S04_TRANSFER_REQUEST")?,
+        );
         let input: Value = ck(
             serde_json::from_slice(&read(&path, 16384)?),
             "S04_TRANSFER_CODEC",
@@ -634,7 +652,7 @@ impl Run {
         let asset_id = hash(asset)?;
         let required = input["required_input"].as_str().map(hash).transpose()?;
         need(
-            input["schema"] == "cec-swaps-s04-transfer-v1"
+            input["schema"] == format!("cec-swaps-{}-transfer-v1", self.swaps_slice())
                 && sender < 3
                 && recipient < 3
                 && sender != recipient
@@ -705,14 +723,14 @@ impl Run {
             asset_hex: asset.into(),
             amount,
         }];
-        self.actor_until(sender, target, true, &self.unused_label(&format!("s04-{name}"))?, Some(deadline), Some(hook), |client, actor| {
+        self.actor_until(sender, target, true, &self.unused_label(&format!("{}-{name}", self.swaps_slice()))?, Some(deadline), Some(hook), |client, actor| {
             let retained = if approval.exists() {
                 let saved: Value = ck(serde_json::from_slice(&read(&approval, 16384)?), "S04_TRANSFER_APPROVAL")?;
                 let retained = ck(client.load(saved["local_request_id"].as_str().ok_or("S04_TRANSFER_RETAINED")?), "S04_TRANSFER_LOAD")?;
                 need(saved["request_sha256"].as_str() == Some(retained.request_sha256_hex()), "S04_TRANSFER_ORIGINAL_APPROVAL")?;
                 retained
             } else {
-                let request = Command::Quote {legs:legs.clone(), fee, memo:"S04 exact original native payout".into(), request_id:None};
+                let request = Command::Quote {legs:legs.clone(), fee, memo:"Exact original native swap payout".into(), request_id:None};
                 let response = ck(client.contact_payment(request.clone()), "S04_TRANSFER_QUOTE")?;
                 need(response.valid_for(&request), "S04_TRANSFER_WHOLE_QUOTE")?;
                 let Response::Quote { quote } = response else {return Err("S04_TRANSFER_QUOTE_RESPONSE".into())};
@@ -737,7 +755,7 @@ impl Run {
                         let address = ck(self.manifest["validators"][sender]["api_address"].as_str().ok_or("S04_TRANSFER_API")?.parse(), "S04_TRANSFER_API")?;
                         if let Ok(Ok(row)) = cec_api::http::post_blocking(address, &cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()}, 65536, Duration::from_secs(3)).map(|reply|reply.into_result()) {
                           if payment_checkpointed(&tx, &row)? {
-                            save(&output, &json!({"schema":"cec-swaps-s04-transfer-result-v1","transaction":tx,"command":retained.command_id(),
+                            save(&output, &json!({"schema":format!("cec-swaps-{}-transfer-result-v1", self.swaps_slice()),"transaction":tx,"command":retained.command_id(),
                                 "asset_hex":asset,"amount":amount,"fee":fee,"required_input":required.map(hex::encode)}))?;
                             return Ok(());
                           }
@@ -804,12 +822,12 @@ impl Run {
                 "transaction":hex::encode(outbox.tx),"candidate_sha256":hex::encode(Sha256::digest(&outbox.bytes))}),
         )
     }
-    fn s04_snapshot(&self, target: u64) -> Check {
-        let selected = std::env::var("CEC_SWAPS_S04_OWNER")
+    pub(super) fn swaps_snapshot(&self, target: u64) -> Check {
+        let selected = std::env::var(self.swaps_env("OWNER"))
             .map_err(|_| "S04_OWNER")?
             .parse::<usize>()
             .map_err(|_| "S04_OWNER")?;
-        let name = std::env::var("CEC_SWAPS_S04_LABEL").map_err(|_| "S04_LABEL")?;
+        let name = std::env::var(self.swaps_env("LABEL")).map_err(|_| "S04_LABEL")?;
         need(selected < 3 && label(&name), "S04_SNAPSHOT_SCOPE")?;
         // observe_named stops its actor and reopens the indexed store for the
         // snapshot. Retain that checked result under the controller's final
@@ -817,8 +835,8 @@ impl Run {
         self.observe_named(
             selected,
             target,
-            &format!("s04-{name}-owner-{selected}"),
-            &format!("s04-{name}-reopened-owner-{selected}"),
+            &format!("{}-{name}-owner-{selected}", self.swaps_slice()),
+            &format!("{}-{name}-reopened-owner-{selected}", self.swaps_slice()),
         )?;
         let mut state = self.published(selected, &self.config(selected, target, false)?)?;
         let actual = ck(
@@ -910,7 +928,7 @@ fn native_swaps_s04_phase() {
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "trade-requests" => run.s04_trade_requests(target),
-            "command" => run.s04_command(target),
+            "command" => run.swaps_command(target),
             "command-capture" => {
                 let path = PathBuf::from(
                     std::env::var_os("CEC_SWAPS_S04_REQUEST").ok_or("S04_CAPTURE_REQUEST")?,
@@ -935,10 +953,10 @@ fn native_swaps_s04_phase() {
                     | Swap::Refund { command_id, .. } => command_id,
                     _ => return Err("S04_CAPTURE_FINANCIAL_REQUEST".into()),
                 };
-                run.s04_command_capture(request.owner, target, &request.label, id, None)
+                run.swaps_command_capture(request.owner, target, &request.label, id, None)
             }
-            "snapshot" => run.s04_snapshot(target),
-            "transfer" => run.s04_transfer(target),
+            "snapshot" => run.swaps_snapshot(target),
+            "transfer" => run.swaps_transfer(target),
             _ => Err("S04_UNKNOWN_PHASE".into()),
         }
     })();

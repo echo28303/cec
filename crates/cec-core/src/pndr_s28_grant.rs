@@ -64,6 +64,9 @@ pub const VIEW_S07_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s07/r1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/viewing-keys/cec/.local/view-s07/r2",
 ];
+/// One explicitly selected fresh S05 local pair; no retry or preflight ladder.
+pub const SWAPS_S05_ROOTS: [&str; 1] =
+    ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S05/r1"];
 pub const SWAPS_S04_ROOTS: [&str; 17] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1",
@@ -830,9 +833,10 @@ pub fn verify_local_endpoint_files(
             .iter()
             .any(|run| parent.as_os_str() == std::path::Path::new(run).as_os_str())
     });
-    let swaps_s04 = root.parent().is_some_and(|parent| {
+    let swaps = root.parent().is_some_and(|parent| {
         SWAPS_S04_ROOTS
             .iter()
+            .chain(SWAPS_S05_ROOTS.iter())
             .any(|run| parent == std::path::Path::new(run))
     });
     let s06 = root.parent().is_some_and(|parent| {
@@ -847,7 +851,7 @@ pub fn verify_local_endpoint_files(
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
-        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06 || swaps_s04)
+        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06 || swaps)
             == (expected_capacity == DposI5Local::identity()),
     )?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
@@ -869,6 +873,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .chain(VIEW_S03_ROOTS)
         .chain(VIEW_S07_ROOTS)
         .chain(SWAPS_S04_ROOTS)
+        .chain(SWAPS_S05_ROOTS)
         .chain(WALLET_W03_S03_ROOTS)
         .chain(WALLET_W03_S05_ROOTS)
         .chain(WALLET_W03_S07_ROOTS)
@@ -1056,6 +1061,7 @@ mod tests {
             .chain(VIEW_S03_ROOTS)
             .chain(VIEW_S07_ROOTS)
             .chain(SWAPS_S04_ROOTS)
+            .chain(SWAPS_S05_ROOTS)
             .chain(WALLET_W03_S03_ROOTS)
             .chain(WALLET_W03_S05_ROOTS)
             .chain(WALLET_W03_S07_ROOTS)

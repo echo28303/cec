@@ -117,6 +117,7 @@ fn local_api_endpoint(
             manifest["schema_version"].as_str(),
             Some(
                 "cec-swaps-s04-local-network-authorization-v1"
+                    | "cec-swaps-s05-local-network-authorization-v1"
                     | "cec-dpos-s06-local-network-authorization-v3"
                     | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
@@ -178,7 +179,17 @@ impl CheckedLocalSelection {
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
-        let expected_schema = if descriptor.swaps_s04_local() {
+        let expected_schema = if descriptor.swaps_s05_local() {
+            if !descriptor.dpos_enabled()
+                || !descriptor.nam_genesis().partition().is_dpos()
+                || !descriptor.network_admission_allowed()
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_swaps_s05_binding::verify(&permit.manifest()["pndr_binding"])
+                .map_err(|_| Error::Configuration)?;
+            "cec-swaps-s05-local-network-authorization-v1"
+        } else if descriptor.swaps_s04_local() {
             if !descriptor.dpos_enabled()
                 || !descriptor.nam_genesis().partition().is_dpos()
                 || !descriptor.network_admission_allowed()
@@ -588,6 +599,9 @@ pub struct OwnerRuntimeConfig {
     pub seal_worker: PinnedFile,
     /// Exact S04 participant-envelope worker; selected before original enrollment.
     pub escrow_worker: Option<PinnedFile>,
+    /// Independently selected local S05 deployment, signer and fee reserve.
+    #[serde(default)]
+    pub swap_external: Option<PinnedFile>,
     pub services: ServiceSettings,
     pub release: ReleaseSettings,
     pub requests: Option<RequestSettings>,
@@ -607,7 +621,7 @@ pub(crate) fn check_selected_runtime_workers(
     config: &OwnerRuntimeConfig,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
-    if !descriptor.swaps_s04_local() && config.escrow_worker.is_some() {
+    if !descriptor.swaps_local() && config.escrow_worker.is_some() {
         return Err(Error::Configuration);
     }
     let value: serde_json::Value =
@@ -672,11 +686,12 @@ pub(crate) fn check_selected_runtime_workers(
     let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
     let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
     let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
+    let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
     let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
     let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
     let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-    let recovery = p10 || p11 || s12 || s06 || swaps_s04;
+    let recovery = p10 || p11 || s12 || s06 || swaps_s04 || swaps_s05;
     if !s10
         && !p7
         && !p9
@@ -688,7 +703,9 @@ pub(crate) fn check_selected_runtime_workers(
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = if swaps_s04 {
+    let binding = if swaps_s05 {
+        cec_core::pndr_swaps_s05_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if swaps_s04 {
         cec_core::pndr_swaps_s04_binding::verify(&permit.manifest()["pndr_binding"])
     } else if s06 {
         cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
@@ -708,7 +725,7 @@ pub(crate) fn check_selected_runtime_workers(
         cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
     }
     .map_err(|_| Error::Configuration)?;
-    if swaps_s04 {
+    if swaps_s04 || swaps_s05 {
         let selected = config.escrow_worker.as_ref().ok_or(Error::Configuration)?;
         let expected = binding.workers.get("escrow").ok_or(Error::Configuration)?;
         if selected.path != expected.path || selected.sha256_hex != hex::encode(expected.sha256) {
@@ -1269,6 +1286,10 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 let load = if manifest["schema_version"]
+                    == "cec-swaps-s05-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_swaps_s05_local_with_cancel
+                } else if manifest["schema_version"]
                     == "cec-swaps-s04-local-network-authorization-v1"
                 {
                     ApplicationGenesis::load_swaps_s04_local_with_cancel
@@ -1358,7 +1379,7 @@ impl OwnerRuntimeHandle {
         let contact_pin = config.contact_history_worker.worker()?;
         #[cfg(feature = "pndr-local-network-candidate")]
         check_selected_runtime_workers(&genesis, &config)?;
-        if !genesis.ledger().descriptor().swaps_s04_local() && config.escrow_worker.is_some() {
+        if !genesis.ledger().descriptor().swaps_local() && config.escrow_worker.is_some() {
             return Err(Error::Configuration);
         }
         let escrow_worker = config
@@ -1371,8 +1392,21 @@ impl OwnerRuntimeHandle {
                     .map_err(|_| Error::ArtifactPin)
             })
             .transpose()?;
-        if genesis.ledger().descriptor().swaps_s04_local() && escrow_worker.is_none() {
+        if genesis.ledger().descriptor().swaps_local() && escrow_worker.is_none() {
             return Err(Error::Configuration);
+        }
+        if let Some(selected) = &config.swap_external {
+            if !genesis.ledger().descriptor().swaps_s05_local()
+                || Some(selected.path.as_path())
+                    != config
+                        .wallet_directory
+                        .parent()
+                        .map(|p| p.join("swap-external-selection.json"))
+                        .as_deref()
+            {
+                return Err(Error::Configuration);
+            }
+            selected.private_bytes(32768)?;
         }
         let seal_pin = config.seal_worker.worker()?;
         let own_root = id(&config.own_contact_root_hex)?;
@@ -1657,6 +1691,12 @@ impl OwnerRuntimeHandle {
                 observation_deadline: parent,
                 requests,
                 escrow_worker,
+                swap_external: config.swap_external.clone(),
+                owner_directory: config
+                    .wallet_directory
+                    .parent()
+                    .ok_or(Error::Configuration)?
+                    .to_path_buf(),
             },
         )
         .map_err(|_error| {
