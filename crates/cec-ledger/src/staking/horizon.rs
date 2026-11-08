@@ -69,6 +69,11 @@ impl State {
             Class::Reserved | Class::ReserveReserved => (3, 0, 1),
             Class::Exit => (2, 0, 1),
             Class::Resolved => (1, 0, 1),
+            Class::Mature
+                if self.config.local_profile == s07_profile() && metadata.units == Units::ZERO =>
+            {
+                (0, 0, 0)
+            }
             Class::Mature => (0, 0, 1),
             Class::Active
                 if metadata.target_lineage != [0; 32]

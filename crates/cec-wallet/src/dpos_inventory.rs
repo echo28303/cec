@@ -36,6 +36,7 @@ impl Domain {
         if d.dpos_s06_local()
             || (d.staking_config().is_some_and(|c| {
                 c.local_profile == cec_ledger::staking::funded_entry_core_profile()
+                    || c.local_profile == cec_ledger::staking::s07_profile()
             }) && !d.network_admission_allowed())
         {
             return Ok(Self::FundedEntry);
@@ -367,6 +368,8 @@ fn target_request_outputs(s: &Statement) -> Result<()> {
 /// Retention owns the immutable proposed representation, not current readiness.
 /// A prepared Settle remains locked and archivable if new evidence later blocks
 /// inclusion. Accepted history separately checks the inclusion-time authority.
+/// A proposed reduction cannot increase value or change the original history;
+/// its exact amount is authenticated by the ledger's historical closure check.
 fn settlement_output(s: &Statement) -> Result<()> {
     let input = &s.inputs[0];
     if input
@@ -378,27 +381,35 @@ fn settlement_output(s: &Statement) -> Result<()> {
     }
     let mut expected = input.clone();
     expected.class = Class::Resolved;
-    if s.outputs[0].1 != expected {
+    expected.units = s.outputs[0].1.units;
+    if expected.units > input.units || s.outputs[0].1 != expected {
         return Err(WalletError::History);
     }
     Ok(())
 }
 /// Immutable proposed conversion only. Current readiness belongs to inclusion;
 /// retention must keep an exact exposed plan locked after a later observation.
+/// A later monetary event may reduce an authentic Resolved predecessor. The
+/// ledger owns the exact payout; retained DATA only preserves its upper bound.
 fn redemption_output(s: &Statement) -> Result<()> {
     let input = &s.inputs[0];
-    let (atoms, carry) = input.units.atoms_and_carry();
+    let output = &s.outputs[0].1;
+    let paid = Units::from_atoms(s.payout_atoms).map_err(|_| WalletError::History)?;
+    let total = paid
+        .checked_add(output.units)
+        .map_err(|_| WalletError::History)?;
     let mut expected = input.clone();
     expected.class = Class::Mature;
-    expected.units = carry;
+    expected.units = output.units;
     expected.maturity_seconds = 0;
     expected.reservation = [0; 32];
     expected.target_lineage = [0; 32];
     expected.move_lineage = [0; 32];
     expected.exposures.clear();
-    if s.outputs[0].1 != expected
-        || s.payout_atoms != atoms
-        || s.payout_commitment.is_some() != (atoms != 0)
+    if *output != expected
+        || output.units.get() >= cec_nam::dpos::Q
+        || total > input.units
+        || s.payout_commitment.is_some() != (s.payout_atoms != 0)
     {
         return Err(WalletError::History);
     }
@@ -839,6 +850,21 @@ fn opening_summary(
         "predecessor":s.commission_selection.map(|v|v.predecessor),"through_height":s.commission_selection.map(|v|v.through_height),
         "consumed_claim_nullifiers":s.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>()
     });
+    let monetary = state.config().local_profile == cec_ledger::staking::s07_profile();
+    let current = !state.claim_spent(nf.bytes());
+    if monetary {
+        // Accepted ancestors keep their original metadata and proof bytes.
+        // Their buckets may have moved, paid out or closed; only current
+        // private rights are valued against the current authenticated book.
+        let assets = if current {
+            state
+                .owned_assets(metadata)
+                .map_err(|_| WalletError::History)?
+        } else {
+            Units::ZERO
+        };
+        row["current_value_asset_quanta"] = assets.get().into();
+    }
     if metadata.class == Class::PendingEntry {
         let record = state
             .entry_record(metadata.reservation)
@@ -865,10 +891,23 @@ fn opening_summary(
         let selected = state
             .target_selection(request)
             .ok_or(WalletError::History)?;
+        if monetary {
+            row["original_locked_share_units"] = selected.original_units.get().into();
+            row["retained_share_units"] = selected.retained_units.get().into();
+            row["pending_exit_share_units"] = if state.result(request).is_none() {
+                selected.withdrawn_units.get()
+            } else {
+                0
+            }
+            .into();
+            row["original_exited_asset_quanta"] =
+                state.result(request).map(|r| r.metadata.units.get()).into();
+            row["target_atoms"] = selected.target_atoms.into();
+            return Ok(row);
+        }
         let pool = state
             .pool_for(metadata.pool)
             .map_err(|_| WalletError::History)?;
-        let current = !state.claim_spent(nf.bytes());
         let value = |units: Units| -> Result<Units> {
             if !current || units == Units::ZERO {
                 Ok(Units::ZERO)
@@ -1651,6 +1690,21 @@ pub(crate) fn audit_commission_inventory(
             &mut owned_notes,
         )?;
     }
+    let monetary = state.config().local_profile == cec_ledger::staking::s07_profile();
+    let held_penalties = state.held_penalty_outflows();
+    let penalty_outflows = state.penalty_outflows();
+    if monetary {
+        let collected = penalty_outflows
+            .values()
+            .try_fold(Units::ZERO, |total, debit| total.checked_add(*debit))
+            .map_err(|_| WalletError::History)?;
+        if collected != state.locked_treasury() {
+            return Err(WalletError::History);
+        }
+        summary.results.push(serde_json::json!({
+            "kind":"LOCKED_TREASURY", "amount_asset_quanta":collected.get()
+        }));
+    }
     for pool in state.pool_ids() {
         let owned = state
             .financial_owner(pool)
@@ -1784,6 +1838,15 @@ pub(crate) fn audit_commission_inventory(
                 .ok_or(WalletError::Limit)?
                 != u128::from(diag.held_reserve.get())
                     .checked_add(paid_quanta.get(&pool).copied().unwrap_or(0))
+                    .and_then(|q| {
+                        q.checked_add(u128::from(
+                            held_penalties
+                                .get(&pool)
+                                .copied()
+                                .unwrap_or(Units::ZERO)
+                                .get(),
+                        ))
+                    })
                     .ok_or(WalletError::Limit)?
         {
             return Err(WalletError::History);
@@ -1805,6 +1868,34 @@ pub(crate) fn audit_commission_inventory(
             "initial_delegation_units":initial.delegator_units.get(),"effectively_exited_delegation_units":lifetime_value(exited_delegation),"current_delegation_units":diag.delegator_units.get(),
             "moved_out_share_units":lifetime_value(moved_out.get(&pool).copied().unwrap_or(0)),"moved_in_share_units":lifetime_value(moved_in.get(&pool).copied().unwrap_or(0)),
             "pending_asset_quanta":pending_q.get(),"realized_asset_quanta":realized_q.get(),"exit_held_asset_quanta":lifetime_value(exit_held.get(&pool).copied().unwrap_or(0)),"held_asset_quanta":diag.held_reserve.get(),"paid_asset_quanta":lifetime_value(diag.paid_native)}));
+        if monetary {
+            let row = summary.pools.last_mut().ok_or(WalletError::History)?;
+            row.as_object_mut()
+                .ok_or(WalletError::History)?
+                .remove("exit_held_asset_quanta");
+            row["original_exit_inflow_asset_quanta"] =
+                lifetime_value(exit_held.get(&pool).copied().unwrap_or(0));
+            row["held_penalty_outflow_asset_quanta"] = held_penalties
+                .get(&pool)
+                .copied()
+                .unwrap_or(Units::ZERO)
+                .get()
+                .into();
+            row["penalty_outflow_asset_quanta"] = penalty_outflows
+                .get(&pool)
+                .copied()
+                .unwrap_or(Units::ZERO)
+                .get()
+                .into();
+            if let Some(assessment) = state.monetary_assessment(pool) {
+                row["monetary_assessment"] = serde_json::json!({
+                    "basis_asset_quanta":assessment.basis.get(),
+                    "nominal_asset_quanta":assessment.nominal.get(),
+                    "collected_asset_quanta":assessment.collected.get(),
+                    "debt_asset_quanta":assessment.debt.get()
+                });
+            }
+        }
     }
     summary.claims.sort_by_key(|r| {
         (
@@ -2849,6 +2940,21 @@ mod tests {
         redemption.outputs[0].1.class = Class::Mature;
         redemption.outputs[0].1.target_lineage = [0; 32];
         redemption_output(&redemption).unwrap();
+        let mut reduced_redemption = redemption.clone();
+        reduced_redemption.outputs[0].1.units = Units::new(16).unwrap();
+        redemption_output(&reduced_redemption).unwrap();
+        reduced_redemption.outputs[0].1.units = Units::ZERO;
+        redemption_output(&reduced_redemption).unwrap();
+        let mut increased_redemption = redemption.clone();
+        increased_redemption.outputs[0].1.units = Units::new(18).unwrap();
+        assert!(redemption_output(&increased_redemption).is_err());
+        let mut paid_redemption = redemption.clone();
+        paid_redemption.inputs[0].units = Units::new(2 * cec_nam::dpos::Q + 17).unwrap();
+        paid_redemption.payout_atoms = 1;
+        paid_redemption.payout_commitment = Some(field(10));
+        redemption_output(&paid_redemption).unwrap();
+        paid_redemption.outputs[0].1.units = Units::new(cec_nam::dpos::Q).unwrap();
+        assert!(redemption_output(&paid_redemption).is_err());
         redemption.outputs[0].1.target_lineage = [42; 32];
         assert!(redemption_output(&redemption).is_err());
         let mut duplicate = request.clone();
@@ -2970,6 +3076,20 @@ mod tests {
         assert!(!Domain::Shares.allows(&settle));
         assert!(!Domain::Reserve.allows(&settle));
         settlement_output(&settle).unwrap();
+        let mut reduced = settle.clone();
+        reduced.outputs[0].1.units = reduced.inputs[0]
+            .units
+            .checked_sub(Units::new(1).unwrap())
+            .unwrap();
+        settlement_output(&reduced).unwrap();
+        reduced.outputs[0].1.units = Units::ZERO;
+        settlement_output(&reduced).unwrap();
+        let mut increased = settle.clone();
+        increased.outputs[0].1.units = increased.inputs[0]
+            .units
+            .checked_add(Units::new(1).unwrap())
+            .unwrap();
+        assert!(settlement_output(&increased).is_err());
         let mut changed = settle.clone();
         changed.outputs[0].1.maturity_seconds += 1;
         assert!(settlement_output(&changed).is_err());

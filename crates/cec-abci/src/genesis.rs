@@ -81,6 +81,7 @@ pub struct ApplicationGenesis {
 enum ObserverProfile {
     Original,
     S06,
+    S07,
     SwapsS04,
 }
 
@@ -910,6 +911,46 @@ impl ApplicationGenesis {
         )
     }
 
+    /// Load the pinned S07 evidence component for retained public-history replay.
+    /// This factory never authorizes a native application or financial service.
+    pub fn load_s07_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+            ObserverProfile::S07,
+        )?;
+        if !genesis.ledger.descriptor().dpos_s07_core()
+            || genesis.ledger.descriptor().network_admission_allowed()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        let executable = genesis
+            .native_executable()
+            .ok_or(BootstrapError::Contract)?;
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
+            executable,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        Ok(genesis)
+    }
+
     /// Native helper ownership, cancellation and one startup deadline are the
     /// same as the maintained engine contract. NAM artifacts are compiled trusted
     /// material; no old monetary profile/KAT is consulted to authenticate them.
@@ -965,6 +1006,9 @@ impl ApplicationGenesis {
             ObserverProfile::SwapsS04 => {
                 NativeExecutable::pin_swaps_s04_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::S07 => {
+                NativeExecutable::pin_s07_controlled(helper, cancel.clone(), deadline)?
+            }
         });
         let mut process = NativeProcess::spawn_pinned(
             &native_executable,
@@ -1002,7 +1046,9 @@ impl ApplicationGenesis {
             trusted,
         )?;
         check_control(&cancel, deadline)?;
-        if matches!(observer, ObserverProfile::SwapsS04) != ledger.descriptor().swaps_s04_local() {
+        if matches!(observer, ObserverProfile::SwapsS04) != ledger.descriptor().swaps_s04_local()
+            || matches!(observer, ObserverProfile::S07) != ledger.descriptor().dpos_s07_core()
+        {
             return Err(BootstrapError::Contract);
         }
         if ledger.context().config != expected_config_hash
@@ -1039,7 +1085,11 @@ impl ApplicationGenesis {
                 || profile == cec_core::pndr_s28_capacity::DposP9Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP10Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP11Local::identity();
-            if !fixed_four && profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
+            let s07_component = ledger.descriptor().dpos_s07_core();
+            if !fixed_four
+                && !s07_component
+                && profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+            {
                 return Err(BootstrapError::Contract);
             }
             let powers = staking
@@ -1047,7 +1097,7 @@ impl ApplicationGenesis {
                 .map_err(|_| BootstrapError::Contract)?;
             // Economic vectors use pool order; native vectors use consensus
             // keys. Authenticate every association before comparing powers.
-            if (!fixed_four && powers.len() != 1)
+            if (!fixed_four && !s07_component && powers.len() != 1)
                 || powers.len() != validators.len()
                 || powers
                     .iter()

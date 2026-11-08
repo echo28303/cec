@@ -104,7 +104,9 @@ pub struct Metadata {
     pub effective_height: u64,
     pub maturity_seconds: u128,
     pub reservation: Id,
-    /// Authenticated target remainder provenance; zero for ordinary claims.
+    /// Authenticated target remainder provenance. Closed S07 Exit/Resolved
+    /// claims use their accepted exit request here to identify exact held value;
+    /// the request retains the predecessor's original target lineage.
     pub target_lineage: Id,
     /// Immutable direct-move result linking the one retained source obligation.
     pub move_lineage: Id,

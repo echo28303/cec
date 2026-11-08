@@ -34,6 +34,40 @@ impl State {
         pending.class = Class::Reserved;
         pending.reservation = request;
         pending.encode()?;
+        let pending = pending.clone();
+        if self.config.local_profile == s07_profile() {
+            let mut book = self.monetary.clone().ok_or(Reject::State)?;
+            for (id, request) in self.requests.iter().filter(|(_, r)| {
+                self.economically_pending(r)
+                    && r.pending.units != Units::ZERO
+                    && !matches!(r.mode, scheduler::RequestMode::Reserve { .. })
+            }) {
+                self.economic_take(&mut book, &request.pending, *id, monetary::BranchKind::Held)?;
+            }
+            if outputs.len() == 2 {
+                book.reserve_branches(
+                    self.economic_portions(&pending)?
+                        .len()
+                        .checked_mul(2)
+                        .ok_or(Reject::Bounds)?,
+                )?;
+            }
+            self.economic_take(&mut book, &pending, request, monetary::BranchKind::Held)?;
+            let mut accounts = self.pools.clone();
+            self.economic_sync(&book, &mut accounts)?;
+            let operator = accounts
+                .keys()
+                .map(|id| Ok((*id, book.pool_assets(*id, Some(Role::SelfBond))?)))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let prospective = registry::select_all_with_operator_assets(
+                &accounts,
+                &self.current.iter().map(|p| p.pool).collect(),
+                &self.genesis,
+                &operator,
+            )?;
+            self.validate_fixed_members(&prospective)?;
+            return Ok(outputs);
+        }
         // Pending exits reserve their actual role without changing the effective
         // financial book. A self-bond shortfall removes eligibility, not ownership.
         let mut accounts = self.pools.clone();
@@ -129,7 +163,9 @@ impl State {
                 || result.realized_height.is_none()
                 || !self.consumed.contains(&result.identity)
                 || !self.consumed.contains(&result.source)
-                || m.target_lineage != [0; 32]
+                || (m.target_lineage != [0; 32]
+                    && !(self.config.local_profile == s07_profile()
+                        && matches!(m.class, Class::Exit | Class::Resolved)))
                 || (matches!(m.class, Class::BondedReserve | Class::ReserveReserved)
                     && m.effective_height != result.origin_height)
             {
@@ -143,8 +179,27 @@ impl State {
         if self.check_entry_cohort(m)? {
             return Ok(());
         }
+        if self.config.local_profile == s07_profile() {
+            if let Ok(origin) = self.entitlement(e.history) {
+                if origin.pool != m.pool
+                    || origin.role != m.role
+                    || e.basis > Units::from_atoms(origin.amount)?
+                    || ((m.class.is_shares() || m.class.is_reserved())
+                        && m.effective_height != self.config.initial_height)
+                {
+                    return Err(Reject::Context);
+                }
+                return Ok(());
+            }
+        }
         if e.history == p.cohort {
-            return Ok(());
+            return if self.config.local_profile == s07_profile() {
+                // A shared pre-P2 pool cohort cannot identify which original
+                // economic interest owns a fixed debt or a later deposit.
+                Err(Reject::Context)
+            } else {
+                Ok(())
+            };
         }
         // Only an accepted SHARE prefix can introduce another history. Proof
         // membership and the predecessor relation retain its exact private chain;
@@ -197,6 +252,18 @@ impl State {
             .ok_or(Reject::Authorization)
     }
     pub fn redeemed_metadata(&self, input: &Metadata) -> Result<(Metadata, u64)> {
+        if self.config.local_profile == s07_profile() {
+            if input.class != Class::Resolved {
+                return Err(Reject::Authorization);
+            }
+            let domain = self.economic_exit_domain(input)?;
+            let (original, _, _, _) = self.economic_exit_facts(domain)?;
+            let current = self.economic_closure_at(&original, self.height, self.seconds, false)?;
+            if current.units > input.units || input.units > original.units {
+                return Err(Reject::Context);
+            }
+            return Self::redemption_output(&current);
+        }
         let exit = Self::redemption_exit(input)?;
         // Resolved is not a readiness waiver. Recheck the immutable realized
         // result, original maturity/deadline, current cohort and zero liability
@@ -215,6 +282,17 @@ impl State {
         input: &Metadata,
         height: u64,
     ) -> Result<(Metadata, u64)> {
+        if self.config.local_profile == s07_profile() {
+            if input.class != Class::Resolved {
+                return Err(Reject::Authorization);
+            }
+            let domain = self.economic_exit_domain(input)?;
+            let debit = self.monetary_debits.iter().find(|debit| debit.height == height && matches!(debit.kind, monetary_state::EconomicDebitKind::Redeem { domain: recorded } if recorded == domain)
+                && debit.input_units == input.units).ok_or(Reject::Context)?;
+            let mut output = input.clone();
+            output.units = Units::from_atoms(debit.payout_atoms)?.checked_add(debit.carry)?;
+            return Self::redemption_output(&output);
+        }
         let exit = Self::redemption_exit(input)?;
         if self.historical_closure_metadata(&exit, height)? != *input {
             return Err(Reject::Context);
@@ -466,6 +544,19 @@ impl State {
             if outputs != expected || s.payout_atoms != payout {
                 return Err(Reject::Context);
             }
+            if self.config.local_profile == s07_profile() {
+                for output in &outputs {
+                    if output.class.is_shares()
+                        || matches!(output.class, Class::Reserved | Class::MoveReserved)
+                    {
+                        // A prefix of accrued commission may span several
+                        // independently accountable origins. Admit an optional
+                        // split only if every origin share remains representable.
+                        // Later debt never changes this original share partition.
+                        self.economic_portions(output)?;
+                    }
+                }
+            }
         }
         if s.payout_atoms > 0
             && Units::from_atoms(s.payout_atoms)?
@@ -484,9 +575,13 @@ impl State {
                 self.commission_claim_budget(&self.statement_credit(s)?)
             }
         } else {
-            s.inputs.iter().map(Metadata::reserved_slots).sum()
+            s.inputs.iter().map(|m| self.claim_reserved_slots(m)).sum()
         };
-        let added: u32 = s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum();
+        let added: u32 = s
+            .outputs
+            .iter()
+            .map(|(_, m)| self.claim_reserved_slots(m))
+            .sum();
         let reserved = self
             .reserved_slots
             .checked_sub(freed)
@@ -511,6 +606,12 @@ impl State {
         commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
         cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
         self.check_completion_statement(s)?;
+        if self.config.local_profile == s07_profile() {
+            let count = self.economic_reservation_count(s)?;
+            let mut book = self.monetary.clone().ok_or(Reject::State)?;
+            book.reserve_branches(count)?;
+            self.check_monetary_capacity(&book)?;
+        }
         Ok(())
     }
     /// Opaque proof verification is mandatory before this transactional state update.
@@ -589,11 +690,14 @@ impl State {
                     self.commission_claim_budget(&self.statement_credit(s)?)
                 }
             } else {
-                s.inputs.iter().map(Metadata::reserved_slots).sum()
+                s.inputs.iter().map(|m| self.claim_reserved_slots(m)).sum()
             };
             (
                 freed,
-                s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum(),
+                s.outputs
+                    .iter()
+                    .map(|(_, m)| self.claim_reserved_slots(m))
+                    .sum(),
             )
         };
         next.reserved_slots = next
@@ -610,6 +714,15 @@ impl State {
             )?;
         } else if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_reserve_statement(s)?;
+            if next.config.local_profile == s07_profile() && s.action == Action::CaptureReserve {
+                let result = next
+                    .reserve_result(
+                        s.reserve_selection.ok_or(Reject::Encoding)?.pool,
+                        s.entitlement,
+                    )?
+                    .clone();
+                next.update_economic(|state, book| state.economic_capture(book, &result))?;
+            }
         } else if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_err() {
                 next.materialize_credit(self.statement_credit(s)?)?;
@@ -747,6 +860,70 @@ impl State {
         }
         if !matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_completion_transition(self, s, false)?;
+        }
+        if next.config.local_profile == s07_profile() {
+            use monetary_state::{EconomicDebit, EconomicDebitKind};
+            let count = self.economic_reservation_count(s)?;
+            let kind = if count != 0 {
+                Some(EconomicDebitKind::ReserveBranches {
+                    count: u32::try_from(count).map_err(|_| Reject::Bounds)?,
+                })
+            } else {
+                match s.action {
+                    Action::Redeem => Some(EconomicDebitKind::Redeem {
+                        domain: self.economic_exit_domain(&s.inputs[0])?,
+                    }),
+                    Action::RefundEntry => Some(EconomicDebitKind::RefundEntry {
+                        source: self
+                            .entry_by_identity(s.inputs[0].exposures[0].history)?
+                            .pending
+                            .reservation,
+                    }),
+                    Action::Merge if s.payout_atoms != 0 => Some(EconomicDebitKind::Merge),
+                    _ => None,
+                }
+            };
+            if let Some(kind) = kind {
+                let operation_index = operation_index.ok_or(Reject::Context)?;
+                if next.in_progress.is_none() || !next.blocks.contains_key(&next.height) {
+                    return Err(Reject::Context);
+                }
+                let reservation = matches!(kind, EconomicDebitKind::ReserveBranches { .. });
+                let debit = EconomicDebit {
+                    height: next.height,
+                    operation_index,
+                    statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                    nullifier: s.nullifiers.first().ok_or(Reject::Encoding)?.bytes(),
+                    second_nullifier: if s.action == Action::Merge {
+                        Some(s.nullifiers[1].bytes())
+                    } else {
+                        None
+                    },
+                    pool: s.inputs[0].pool,
+                    role: s.inputs[0].role,
+                    kind,
+                    input_units: if reservation {
+                        Units::ZERO
+                    } else {
+                        s.inputs
+                            .iter()
+                            .try_fold(Units::ZERO, |sum, m| sum.checked_add(m.units))?
+                    },
+                    payout_atoms: if reservation { 0 } else { s.payout_atoms },
+                    carry: if reservation {
+                        Units::ZERO
+                    } else {
+                        s.outputs[0].1.units
+                    },
+                };
+                if next.monetary_debits.last().is_some_and(|old| {
+                    (old.height, old.operation_index) >= (debit.height, debit.operation_index)
+                }) {
+                    return Err(Reject::Conflict);
+                }
+                next.monetary_debits.push(debit.clone());
+                next.update_economic(|state, book| state.economic_apply_debit(book, &debit))?;
+            }
         }
         next.validate()?;
         let effects = ClaimEffects {

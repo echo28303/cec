@@ -16,13 +16,35 @@ pub(super) fn select(
     operator: Units,
     minimum: u64,
 ) -> Result<Power> {
+    select_with_operator_assets(pool, consensus, p, operator, minimum, None)
+}
+
+fn select_with_operator_assets(
+    pool: Id,
+    consensus: Id,
+    p: Pool,
+    operator: Units,
+    minimum: u64,
+    operator_assets: Option<Units>,
+) -> Result<Power> {
     if minimum == 0
         || minimum > cec_nam::supply::TOTAL_CEC as u64
-        || operator > p.supply
+        || (operator_assets.is_none() && operator > p.supply)
         || p.supply == Units::ZERO
-        || u128::from(p.backing.get()) * u128::from(operator.get())
-            < u128::from(minimum) * u128::from(Q) * u128::from(p.supply.get())
     {
+        return Err(Reject::Authorization);
+    }
+    if operator_assets.is_some_and(|assets| assets > p.backing) {
+        return Err(Reject::State);
+    }
+    let insufficient = match operator_assets {
+        Some(assets) => u128::from(assets.get()) < u128::from(minimum) * u128::from(Q),
+        None => {
+            u128::from(p.backing.get()) * u128::from(operator.get())
+                < u128::from(minimum) * u128::from(Q) * u128::from(p.supply.get())
+        }
+    };
+    if insufficient {
         return Err(Reject::Authorization);
     }
     let power = p.backing.get() / Q;
@@ -74,6 +96,29 @@ pub(super) fn select_all(
     incumbents: &BTreeSet<Id>,
     genesis: &Genesis,
 ) -> Result<Vec<Power>> {
+    select_all_inner(accounts, incumbents, genesis, None)
+}
+
+/// S07 eligibility uses the current net self-bond partition. Pool share counts
+/// remain a supply check; a historical debit cannot leave phantom self-bond.
+pub(super) fn select_all_with_operator_assets(
+    accounts: &BTreeMap<Id, PoolAccount>,
+    incumbents: &BTreeSet<Id>,
+    genesis: &Genesis,
+    net_operator: &BTreeMap<Id, Units>,
+) -> Result<Vec<Power>> {
+    if net_operator.keys().ne(accounts.keys()) {
+        return Err(Reject::Context);
+    }
+    select_all_inner(accounts, incumbents, genesis, Some(net_operator))
+}
+
+fn select_all_inner(
+    accounts: &BTreeMap<Id, PoolAccount>,
+    incumbents: &BTreeSet<Id>,
+    genesis: &Genesis,
+    net_operator: Option<&BTreeMap<Id, Units>>,
+) -> Result<Vec<Power>> {
     let mut candidates = Vec::new();
     for (id, p) in accounts {
         let registration = &genesis
@@ -86,7 +131,14 @@ pub(super) fn select_all(
         if registration.paused || registration.retired {
             continue;
         }
-        match select(*id, p.consensus, p.pool, p.operator, p.minimum) {
+        match select_with_operator_assets(
+            *id,
+            p.consensus,
+            p.pool,
+            p.operator,
+            p.minimum,
+            net_operator.and_then(|assets| assets.get(id).copied()),
+        ) {
             Ok(power) => candidates.push((power, p.pool.backing)),
             Err(Reject::Authorization) => continue,
             Err(e) => return Err(e),
@@ -106,6 +158,28 @@ pub(super) fn select_all(
     powers.sort_by_key(|p| p.pool);
     validate(&powers)?;
     Ok(powers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_operator_minimum_uses_owned_assets_after_targeted_debit() {
+        let atoms = |value| Units::from_atoms(value).unwrap();
+        let pool = Pool::new(atoms(1950), atoms(2000)).unwrap();
+        // Old self-bond owns 950 after its 50 debit; the later entrant retains
+        // 1000. A pool-wide ratio would incorrectly count 975 as self-bond.
+        assert!(select([1; 32], [2; 32], pool, atoms(1000), 960).is_ok());
+        assert_eq!(
+            select_with_operator_assets([1; 32], [2; 32], pool, atoms(1000), 960, Some(atoms(950))),
+            Err(Reject::Authorization)
+        );
+        let selected =
+            select_with_operator_assets([1; 32], [2; 32], pool, atoms(1000), 950, Some(atoms(950)))
+                .unwrap();
+        assert_eq!(selected.power, 1950);
+    }
 }
 /// Approved S05-R01: one whole-atom allocation of combined actual block sources.
 pub(super) fn allocate(gross: u64, powers: &[Power]) -> Result<BTreeMap<Id, u64>> {

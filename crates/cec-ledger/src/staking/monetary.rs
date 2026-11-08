@@ -1,0 +1,2020 @@
+//! Owned net-asset partition for historical monetary assessments.
+//!
+//! Origins are accepted economic history, never private owners or note IDs. A
+//! private share split does not change this book. Public exits/moves partition a
+//! branch, retaining its origin; debt belongs to the origin across all branches.
+//! There is no gross asset balance alongside these net balances. The enclosing
+//! reducer supplies authenticated history and stages this book with the ledger.
+use cec_nam::{
+    Id,
+    dpos::{Reject, Result, Units},
+    genesis_partition::Role,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OriginKind {
+    Genesis,
+    Funding,
+    Commission,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(byte: u8) -> Id {
+        [byte; 32]
+    }
+    fn u(value: u64) -> Units {
+        Units::new(value).unwrap()
+    }
+    fn book() -> MonetaryBook {
+        MonetaryBook::new(Limits {
+            pools: 16,
+            origins: 16,
+            branches: 32,
+            events: 8,
+            liabilities: 64,
+        })
+    }
+    fn add(book: &mut MonetaryBook, origin: u8, branch: u8, amount: u64, kind: BranchKind) {
+        book.add_origin(
+            id(origin),
+            Origin {
+                kind: OriginKind::Genesis,
+                accepted_height: 1,
+            },
+            id(branch),
+            Branch {
+                parent: None,
+                domain: id(80),
+                origin: id(origin),
+                pool: id(90),
+                kind,
+                shares: u(amount),
+                economic_shares: u(amount),
+                assets: u(amount),
+            },
+        )
+        .unwrap();
+    }
+    fn event(height: u64, identity: u8, validator: u8, basis: &[(u8, u64)]) -> AssessmentInput {
+        AssessmentInput {
+            order: EventOrder {
+                finalized_height: height,
+                identity: id(identity),
+            },
+            validator: id(validator),
+            reference_height: 1,
+            basis: basis
+                .iter()
+                .map(|(origin, value)| (id(*origin), u(*value)))
+                .collect(),
+            scopes: basis
+                .iter()
+                .map(|(origin, _)| (id(*origin), [id(*origin + 10)].into_iter().collect()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn historical_old_1000_new_1000_net_rewards_and_partial_exit() {
+        let mut b = book();
+        add(&mut b, 1, 11, 1000, BranchKind::Bonded(Role::SelfBond));
+        let old_snapshot = b.snapshot(id(90)).unwrap();
+        add(&mut b, 2, 12, 1000, BranchKind::Bonded(Role::Delegation));
+        let input = AssessmentInput {
+            basis: old_snapshot.basis,
+            scopes: old_snapshot.scopes,
+            ..event(3, 31, 41, &[])
+        };
+        assert_eq!(b.assess_batch(vec![input.clone()]), Ok(u(50)));
+        assert_eq!(b.branches[&id(11)].assets, u(950));
+        assert_eq!(b.branches[&id(12)].assets, u(1000));
+        assert_eq!(b.pool_assets(id(90), Some(Role::SelfBond)), Ok(u(950)));
+        assert_eq!(b.reward(id(90), u(195)), Ok(u(0)));
+        assert_eq!(b.branches[&id(11)].assets, u(1045));
+        assert_eq!(b.branches[&id(12)].assets, u(1100));
+        let before = b.clone();
+        assert_eq!(
+            b.split_branch(
+                id(11),
+                id(14),
+                id(13),
+                u(500),
+                id(90),
+                id(81),
+                BranchKind::Held,
+                false
+            ),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(b, before); // optional fractional split cannot shed its remainder
+        b.reserve_branches(2).unwrap();
+        assert_eq!(
+            b.split_branch(
+                id(11),
+                id(14),
+                id(13),
+                u(500),
+                id(90),
+                id(81),
+                BranchKind::Held,
+                true
+            ),
+            Ok(u(522))
+        );
+        assert_eq!(b.branches[&id(14)].assets, u(523));
+        assert_eq!(b.pool_assets(id(90), Some(Role::SelfBond)), Ok(u(523)));
+        assert_eq!(b.pay(id(13)), Ok(u(522)));
+        assert_eq!(b.pay(id(13)), Err(Reject::State));
+        assert_eq!(b.branches[&id(13)].kind, BranchKind::Paid);
+        assert_eq!(b.assess_batch(vec![input]), Ok(u(0)));
+        assert_eq!(b.treasury, u(50));
+        assert_eq!(b.stock(), Ok(u(1673)));
+        assert_eq!(b.stock().unwrap().checked_add(u(522)), Ok(u(2195)));
+    }
+
+    #[test]
+    fn exact_estate_largest_remainder_and_one_event_floor() {
+        let weights = [(id(3), u(1)), (id(2), u(1)), (id(1), u(1))]
+            .into_iter()
+            .collect();
+        let values = apportion(u(10), &weights).unwrap();
+        assert_eq!(
+            values,
+            [(id(1), u(4)), (id(2), u(3)), (id(3), u(3))]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(sum(values.values().copied()), Ok(u(10)));
+        let mut b = book();
+        for (origin, amount) in [(1, 7), (2, 7), (3, 6)] {
+            add(
+                &mut b,
+                origin,
+                origin + 10,
+                amount,
+                BranchKind::Bonded(Role::Delegation),
+            );
+        }
+        assert_eq!(
+            b.assess_batch(vec![event(2, 31, 41, &[(3, 6), (2, 7), (1, 7)])]),
+            Ok(u(1))
+        );
+        let e = &b.events[&EventOrder {
+            finalized_height: 2,
+            identity: id(31),
+        }];
+        assert_eq!(e.nominal, u(1)); // not three independent floors of zero
+        assert_eq!(e.groups[&id(1)].assessed, u(1));
+        assert_eq!(e.groups[&id(2)].assessed, u(0));
+        assert_eq!(e.groups[&id(3)].assessed, u(0));
+        assert_eq!(b.branches[&id(11)].assets, u(6));
+        assert_eq!(e.status(), Ok(CollectionStatus::FullyCollected));
+        let mut zero = book();
+        add(&mut zero, 1, 11, 19, BranchKind::Bonded(Role::Delegation));
+        zero.assess_batch(vec![event(2, 31, 41, &[(1, 19)])])
+            .unwrap();
+        let e = zero.events.values().next().unwrap();
+        assert_eq!(e.uncharged_twentieths, 19);
+        assert_eq!(e.nominal, u(0));
+        assert_eq!(e.status(), Ok(CollectionStatus::FullyCollected));
+        assert_eq!(
+            zero.assess_batch(vec![event(3, 32, 41, &[(1, 19)])]),
+            Err(Reject::Conflict)
+        );
+    }
+
+    #[test]
+    fn moved_destination_and_residual_share_one_obligation() {
+        let mut b = book();
+        add(&mut b, 1, 11, 1000, BranchKind::Bonded(Role::Delegation));
+        b.split_branch(
+            id(11),
+            id(14),
+            id(12),
+            u(400),
+            id(91),
+            id(81),
+            BranchKind::Bonded(Role::Delegation),
+            false,
+        )
+        .unwrap();
+        add(&mut b, 2, 13, 1000, BranchKind::Bonded(Role::Delegation));
+        assert_eq!(
+            b.assess_batch(vec![event(3, 31, 41, &[(1, 1000)])]),
+            Ok(u(50))
+        );
+        assert_eq!(b.branches[&id(14)].assets, u(570));
+        assert_eq!(b.branches[&id(12)].assets, u(380));
+        assert_eq!(b.branches[&id(13)].assets, u(1000));
+        assert_eq!(b.treasury, u(50));
+        assert_eq!(b.events.values().next().unwrap().groups.len(), 1);
+        // Destination snapshot has its actual entry value, not source shares.
+        assert_eq!(b.snapshot(id(91)).unwrap().basis[&id(1)], u(380));
+        b.relocate(id(12), id(91), id(81), BranchKind::Held, u(900))
+            .unwrap();
+        assert_eq!(b.pay(id(12)), Ok(u(380)));
+        assert_eq!(b.collect(), Ok(u(0)));
+        assert_eq!(b.treasury, u(50));
+    }
+
+    #[test]
+    fn historical_scope_excludes_sibling_that_exited_before_offense() {
+        let mut b = book();
+        add(&mut b, 1, 11, 100, BranchKind::Bonded(Role::Delegation));
+        b.split_branch(
+            id(11),
+            id(14),
+            id(12),
+            u(50),
+            id(90),
+            id(81),
+            BranchKind::Held,
+            false,
+        )
+        .unwrap();
+        let snapshot = b.snapshot(id(90)).unwrap();
+        assert_eq!(snapshot.basis[&id(1)], u(50));
+        assert_eq!(snapshot.scopes[&id(1)], BTreeSet::from([id(14)]));
+        // The actually exposed remainder was lawfully released before evidence
+        // inclusion. The earlier held sibling is still available but exempt.
+        b.relocate(id(14), id(90), id(82), BranchKind::Held, u(50))
+            .unwrap();
+        assert_eq!(b.pay(id(14)), Ok(u(50)));
+        let input = AssessmentInput {
+            basis: snapshot.basis,
+            scopes: snapshot.scopes,
+            ..event(3, 31, 41, &[])
+        };
+        assert_eq!(b.assess_batch(vec![input]), Ok(u(0)));
+        assert_eq!(b.branches[&id(12)].assets, u(50));
+        assert_eq!(b.events.values().next().unwrap().shortfall(), Ok(u(2)));
+        assert_eq!(b.treasury, u(0));
+        assert_eq!(b.pay(id(12)), Ok(u(50)));
+    }
+
+    #[test]
+    fn independent_events_canonical_priority_shortfall_and_zero_completion() {
+        let mut b = book();
+        // Historical basis is 1000; only 30 remains attributable now.
+        add(&mut b, 1, 11, 30, BranchKind::Reserve);
+        add(&mut b, 2, 12, 1000, BranchKind::Reserve);
+        let first = event(3, 31, 41, &[(1, 1000)]);
+        let second = event(3, 32, 42, &[(1, 1000)]);
+        assert_eq!(
+            b.assess_batch(vec![second.clone(), first.clone()]),
+            Ok(u(30))
+        );
+        assert_eq!(b.events[&first.order].shortfall(), Ok(u(20)));
+        assert_eq!(b.events[&second.order].shortfall(), Ok(u(50)));
+        assert_eq!(
+            b.events[&first.order].status(),
+            Ok(CollectionStatus::PartiallyCollected)
+        );
+        assert_eq!(
+            b.events[&second.order].status(),
+            Ok(CollectionStatus::Assessed)
+        );
+        assert_eq!(b.branches[&id(12)].assets, u(1000));
+        assert_eq!(b.accrue(id(11), u(25)), Ok(u(25)));
+        assert_eq!(b.events[&first.order].shortfall(), Ok(u(0)));
+        assert_eq!(b.events[&second.order].shortfall(), Ok(u(45)));
+        assert_eq!(b.treasury, u(55));
+        assert_eq!(b.pay(id(11)), Ok(u(0)));
+        assert_eq!(b.branches[&id(11)].kind, BranchKind::Terminal);
+        let closed = b.clone();
+        assert_eq!(b.accrue(id(11), u(100)), Err(Reject::State));
+        assert_eq!(b, closed);
+        add(&mut b, 3, 13, 100, BranchKind::Reserve);
+        assert_eq!(b.collect(), Ok(u(0)));
+        assert_eq!(b.events[&second.order].shortfall(), Ok(u(45)));
+        assert_eq!(b.branches[&id(13)].assets, u(100));
+        assert_eq!(
+            b.assess_batch(vec![event(2, 30, 43, &[(1, 1000)])]),
+            Err(Reject::Conflict)
+        );
+        assert_eq!(b.assess_batch(vec![second, first]), Ok(u(0)));
+    }
+
+    #[test]
+    fn canonical_branch_rounding_and_private_split_invariance() {
+        let mut original = book();
+        add(&mut original, 1, 11, 21, BranchKind::Reserve);
+        original
+            .split_branch(
+                id(11),
+                id(14),
+                id(12),
+                u(7),
+                id(91),
+                id(81),
+                BranchKind::Reserve,
+                false,
+            )
+            .unwrap();
+        original
+            .split_branch(
+                id(14),
+                id(15),
+                id(13),
+                u(7),
+                id(92),
+                id(82),
+                BranchKind::Reserve,
+                false,
+            )
+            .unwrap();
+        let input = event(2, 31, 41, &[(1, 21)]);
+        let mut reordered = original.clone();
+        // A private split changes no public aggregate. Reinsert map rows in a
+        // different order to check that iteration/insertion order is immaterial.
+        reordered.branches = reordered
+            .branches
+            .iter()
+            .rev()
+            .map(|(id, b)| (*id, b.clone()))
+            .collect();
+        original.assess_batch(vec![input.clone()]).unwrap();
+        reordered.assess_batch(vec![input]).unwrap();
+        assert_eq!(original, reordered);
+        assert_eq!(original.branches[&id(12)].assets, u(6));
+        assert_eq!(original.branches[&id(15)].assets, u(7));
+        assert_eq!(original.branches[&id(13)].assets, u(7));
+        assert_eq!(original.stock(), Ok(u(21)));
+        for branch in [12, 13, 15] {
+            original.pay(id(branch)).unwrap();
+        }
+        assert_eq!(original.treasury, u(1));
+        assert_eq!(
+            original.events.values().next().unwrap().shortfall(),
+            Ok(u(0))
+        );
+    }
+
+    #[test]
+    fn maximum_units_and_capacity_reservations_are_atomic() {
+        let maximum = cec_nam::dpos::MAX;
+        let mut b = book();
+        add(&mut b, 1, 11, maximum, BranchKind::Bonded(Role::SelfBond));
+        let weights = [(id(1), u(maximum - 1)), (id(2), u(1))]
+            .into_iter()
+            .collect();
+        assert_eq!(apportion(u(maximum), &weights), Ok(weights));
+        b.assess_batch(vec![event(2, 31, 41, &[(1, maximum)])])
+            .unwrap();
+        assert_eq!(b.treasury, u(maximum / 20));
+        assert_eq!(b.stock(), Ok(u(maximum)));
+        let before = b.clone();
+        assert_eq!(b.reward(id(90), u(1)), Err(Reject::Bounds));
+        assert_eq!(b, before);
+
+        let mut capped = MonetaryBook::new(Limits {
+            pools: 2,
+            origins: 2,
+            branches: 3,
+            events: 1,
+            liabilities: 1,
+        });
+        add(&mut capped, 1, 11, 20, BranchKind::Reserve);
+        capped.reserve_branches(2).unwrap();
+        let before = capped.clone();
+        assert_eq!(capped.reserve_branches(1), Err(Reject::Bounds));
+        assert_eq!(capped, before);
+        assert_eq!(
+            capped.add_origin(
+                id(2),
+                Origin {
+                    kind: OriginKind::Funding,
+                    accepted_height: 2
+                },
+                id(12),
+                Branch {
+                    parent: None,
+                    domain: id(80),
+                    origin: id(2),
+                    pool: id(90),
+                    kind: BranchKind::Reserve,
+                    shares: u(1),
+                    economic_shares: u(1),
+                    assets: u(1),
+                }
+            ),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(capped, before);
+        capped
+            .split_branch(
+                id(11),
+                id(13),
+                id(12),
+                u(10),
+                id(90),
+                id(81),
+                BranchKind::Reserve,
+                true,
+            )
+            .unwrap();
+        assert_eq!(capped.reserved_branches, 0);
+        capped
+            .assess_batch(vec![event(2, 31, 41, &[(1, 20)])])
+            .unwrap();
+        let before = capped.clone();
+        assert_eq!(
+            capped.assess_batch(vec![event(3, 32, 42, &[(1, 20)])]),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(capped, before);
+        assert_eq!(
+            capped.assess_batch(vec![event(2, 31, 41, &[(1, 21)])]),
+            Err(Reject::Conflict)
+        );
+        assert_eq!(capped, before);
+    }
+
+    #[test]
+    fn canonical_codec_preserves_ancestry_scopes_debt_and_actual_outflows() {
+        let mut b = book();
+        add(&mut b, 1, 11, 21, BranchKind::Reserve);
+        b.split_branch(
+            id(11),
+            id(13),
+            id(12),
+            u(7),
+            id(91),
+            id(81),
+            BranchKind::Reserve,
+            false,
+        )
+        .unwrap();
+        b.assess_batch(vec![event(2, 31, 41, &[(1, 1000)])])
+            .unwrap();
+        assert_eq!(b.treasury, u(21));
+        assert_eq!(
+            b.penalty_outflows,
+            [(id(90), u(14)), (id(91), u(7))].into_iter().collect()
+        );
+        assert_eq!(b.held_penalty_outflows, b.penalty_outflows);
+        b.pay(id(12)).unwrap();
+        b.reserve_branches(2).unwrap();
+        let bytes = b.encode(4096).unwrap();
+        assert_eq!(bytes.len(), b.encoded_len().unwrap());
+        assert_eq!(
+            MonetaryBook::decode(&bytes, b.limits, bytes.len()),
+            Ok(b.clone())
+        );
+        assert_eq!(b.encode(bytes.len() - 1), Err(Reject::Bounds));
+        assert_eq!(
+            MonetaryBook::decode(&bytes, b.limits, bytes.len() - 1),
+            Err(Reject::Bounds)
+        );
+        for end in [0, 8, 23, bytes.len() - 1] {
+            assert!(MonetaryBook::decode(&bytes[..end], b.limits, 4096).is_err());
+        }
+        let mut altered = bytes.clone();
+        altered.push(0);
+        assert_eq!(
+            MonetaryBook::decode(&altered, b.limits, 4096),
+            Err(Reject::Encoding)
+        );
+        altered = bytes.clone();
+        altered[8] ^= 1; // Treasury must equal both actual collections and outflows.
+        assert_eq!(
+            MonetaryBook::decode(&altered, b.limits, 4096),
+            Err(Reject::State)
+        );
+        let mut invalid_held = b.clone();
+        invalid_held.held_penalty_outflows.insert(id(90), u(15));
+        assert_eq!(invalid_held.encode(4096), Err(Reject::State));
+        altered = bytes.clone();
+        altered[56] = 9; // Unknown origin-kind encoding.
+        assert_eq!(
+            MonetaryBook::decode(&altered, b.limits, 4096),
+            Err(Reject::Encoding)
+        );
+        // Duplicate origin rows cannot be normalized into a map silently.
+        altered = bytes[..20].to_vec();
+        altered.extend(2_u32.to_le_bytes());
+        altered.extend(&bytes[24..65]);
+        altered.extend(&bytes[24..65]);
+        altered.extend(&bytes[65..]);
+        assert_eq!(
+            MonetaryBook::decode(&altered, b.limits, 4096),
+            Err(Reject::Encoding)
+        );
+        let mut too_small = b.limits;
+        too_small.origins = 0;
+        assert_eq!(
+            MonetaryBook::decode(&bytes, too_small, 4096),
+            Err(Reject::Bounds)
+        );
+    }
+
+    #[test]
+    fn pending_and_released_carry_are_exempt_bounded_codec_stock() {
+        let mut b = book();
+        b.limits.pools = 1;
+        add(&mut b, 1, 11, 21, BranchKind::Pending);
+        b.credit_carry(id(90), Role::Delegation, u(7)).unwrap();
+        assert_eq!(b.stock(), Ok(u(28)));
+        assert!(b.snapshot(id(90)).unwrap().basis.is_empty());
+        assert_eq!(b.reward(id(90), u(10)), Ok(u(10)));
+        assert_eq!(
+            b.assess_batch(vec![event(2, 31, 41, &[(1, 1000)])]),
+            Ok(u(0))
+        );
+        assert_eq!(b.events.values().next().unwrap().shortfall(), Ok(u(50)));
+        assert_eq!(b.stock(), Ok(u(28)));
+        let bytes = b.encode(4096).unwrap();
+        assert_eq!(MonetaryBook::decode(&bytes, b.limits, 4096), Ok(b.clone()));
+        let mut old = bytes.clone();
+        old[6] = 1;
+        assert_eq!(
+            MonetaryBook::decode(&old, b.limits, 4096),
+            Err(Reject::Encoding)
+        );
+        let mut invalid = bytes;
+        let role_offset = invalid.len() - 17;
+        invalid[role_offset] = 3;
+        assert_eq!(
+            MonetaryBook::decode(&invalid, b.limits, 4096),
+            Err(Reject::Encoding)
+        );
+        let before = b.clone();
+        assert_eq!(
+            b.debit_carry(id(90), Role::Delegation, u(8)),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(b, before);
+        assert_eq!(
+            b.credit_carry(id(90), Role::Delegation, u(cec_nam::dpos::MAX)),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(b, before);
+        b.credit_carry(id(90), Role::SelfBond, u(1)).unwrap();
+        let before = b.clone();
+        assert_eq!(
+            b.credit_carry(id(91), Role::SelfBond, u(1)),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(b, before);
+        b.debit_carry(id(90), Role::Delegation, u(7)).unwrap();
+        assert!(!b.released_carries.contains_key(&(id(90), 2)));
+        assert_eq!(b.pay(id(11)), Ok(u(21)));
+        assert_eq!(b.treasury, u(0));
+        assert_eq!(b.stock(), Ok(u(1)));
+    }
+
+    #[test]
+    fn common_share_valuation_then_net_reward_after_first_bonded_debit() {
+        let mut b = book();
+        add(&mut b, 1, 11, 1, BranchKind::Bonded(Role::SelfBond));
+        add(&mut b, 2, 12, 2, BranchKind::Bonded(Role::Delegation));
+        b.reward(id(90), u(1)).unwrap();
+        b.reward(id(90), u(1)).unwrap();
+        assert_eq!(b.branches[&id(11)].assets, u(2));
+        assert_eq!(b.branches[&id(12)].assets, u(3));
+        assert!(b.partitioned_pools.is_empty());
+        b.assess_batch(vec![event(2, 31, 41, &[(1, 20)])]).unwrap();
+        assert_eq!(b.branches[&id(11)].assets, u(1));
+        assert_eq!(b.partitioned_pools, BTreeSet::from([id(90)]));
+        let before = b.clone();
+        b.revalue(id(90)).unwrap();
+        assert_eq!(b, before);
+        b.reward(id(90), u(4)).unwrap();
+        assert_eq!(b.branches[&id(11)].assets, u(2));
+        assert_eq!(b.branches[&id(12)].assets, u(6));
+        let bytes = b.encode(4096).unwrap();
+        assert_eq!(MonetaryBook::decode(&bytes, b.limits, 4096), Ok(b));
+    }
+
+    #[test]
+    fn economic_price_survives_tiny_rewards_and_priced_commission_entry() {
+        let mut b = book();
+        add(&mut b, 1, 11, 1, BranchKind::Bonded(Role::SelfBond));
+        add(&mut b, 2, 12, 2, BranchKind::Bonded(Role::Delegation));
+        b.reward(id(90), u(1)).unwrap();
+        b.reward(id(90), u(1)).unwrap();
+        b.assess_batch(vec![event(2, 31, 41, &[(1, 20)])]).unwrap();
+        assert_eq!(b.branches[&id(11)].economic_shares, u(1));
+        assert_eq!(b.branches[&id(12)].economic_shares, u(3));
+        assert_eq!(b.pool_economic_shares(id(90)), Ok(u(4)));
+        assert_eq!(b.pool_shares(id(90), None), Ok(u(3)));
+        b.reward(id(90), u(1)).unwrap();
+        b.reward(id(90), u(1)).unwrap();
+        assert_eq!(b.branches[&id(11)].assets, u(2));
+        assert_eq!(b.branches[&id(12)].assets, u(4));
+        // A cost3 commission at B6/S4 receives two economic shares. It has
+        // its own canonical accrual origin and cannot fund the old event.
+        b.add_origin(
+            id(3),
+            Origin {
+                kind: OriginKind::Commission,
+                accepted_height: 3,
+            },
+            id(13),
+            Branch {
+                parent: None,
+                domain: id(83),
+                origin: id(3),
+                pool: id(90),
+                kind: BranchKind::Bonded(Role::SelfBond),
+                shares: u(2),
+                economic_shares: u(2),
+                assets: u(3),
+            },
+        )
+        .unwrap();
+        b.revalue(id(90)).unwrap();
+        b.reward(id(90), u(1)).unwrap();
+        b.reward(id(90), u(1)).unwrap();
+        assert_eq!(b.branches[&id(11)].assets, u(2));
+        assert_eq!(b.branches[&id(12)].assets, u(5));
+        assert_eq!(b.branches[&id(13)].assets, u(4));
+        assert_eq!(b.pool_economic_shares(id(90)), Ok(u(6)));
+        assert_eq!(b.treasury, u(1));
+        assert!(b.held_penalty_outflows.is_empty());
+        assert_eq!(b.stock(), Ok(u(12)));
+        let bytes = b.encode(4096).unwrap();
+        assert_eq!(MonetaryBook::decode(&bytes, b.limits, 4096), Ok(b));
+    }
+
+    #[test]
+    fn mandatory_partial_public_exit_preserves_innocent_priced_assets() {
+        let mut b = book();
+        for (origin, branch, public) in [(1, 11, 3), (2, 12, 1)] {
+            b.add_origin(
+                id(origin),
+                Origin {
+                    kind: OriginKind::Genesis,
+                    accepted_height: 1,
+                },
+                id(branch),
+                Branch {
+                    parent: None,
+                    domain: id(80),
+                    origin: id(origin),
+                    pool: id(90),
+                    kind: BranchKind::Bonded(Role::Delegation),
+                    shares: u(public),
+                    economic_shares: u(1),
+                    assets: u(1000),
+                },
+            )
+            .unwrap();
+        }
+        let mut rebased = b.clone();
+        rebased.rebase(id(90)).unwrap();
+        assert_eq!(rebased.stock(), b.stock());
+        assert_eq!(rebased.treasury, b.treasury);
+        assert_eq!(rebased.events, b.events);
+        assert_eq!(rebased.penalty_outflows, b.penalty_outflows);
+        assert_eq!(rebased.held_penalty_outflows, b.held_penalty_outflows);
+        for branch in [11, 12] {
+            assert_eq!(
+                rebased.branches[&id(branch)].assets,
+                b.branches[&id(branch)].assets
+            );
+            assert_eq!(
+                rebased.branches[&id(branch)].shares,
+                b.branches[&id(branch)].shares
+            );
+        }
+        // The unmodified source has only one economic unit. Splitting that unit
+        // first would leave zero for the exit and socialize 167 of its value.
+        b.reserve_branches(2).unwrap();
+        assert_eq!(
+            b.split_branch(
+                id(11),
+                id(13),
+                id(14),
+                u(1),
+                id(90),
+                id(81),
+                BranchKind::Held,
+                true
+            ),
+            Ok(u(333))
+        );
+        assert_eq!(b.branches[&id(13)].assets, u(667));
+        assert_eq!(b.branches[&id(13)].economic_shares, u(667));
+        assert_eq!(b.branches[&id(14)].assets, u(333));
+        assert_eq!(b.branches[&id(14)].economic_shares, u(333));
+        assert_eq!(b.branches[&id(12)].assets, u(1000));
+        assert_eq!(b.pool_economic_shares(id(90)), Ok(u(1667)));
+        b.revalue(id(90)).unwrap();
+        assert_eq!(b.branches[&id(12)].assets, u(1000));
+        b.reward(id(90), u(1)).unwrap();
+        assert_eq!(b.branches[&id(13)].assets, u(667));
+        assert_eq!(b.branches[&id(12)].assets, u(1001));
+        // At B1668/S1667, 1000 priced economic units cost ceil(...)=1001.
+        b.add_origin(
+            id(3),
+            Origin {
+                kind: OriginKind::Funding,
+                accepted_height: 3,
+            },
+            id(15),
+            Branch {
+                parent: None,
+                domain: id(83),
+                origin: id(3),
+                pool: id(90),
+                kind: BranchKind::Bonded(Role::Delegation),
+                shares: u(1000),
+                economic_shares: u(1000),
+                assets: u(1001),
+            },
+        )
+        .unwrap();
+        b.revalue(id(90)).unwrap();
+        assert_eq!(b.branches[&id(13)].assets, u(667));
+        assert_eq!(b.branches[&id(12)].assets, u(1001));
+        assert_eq!(b.branches[&id(15)].assets, u(1001));
+        b.reward(id(90), u(1)).unwrap();
+        assert_eq!(b.branches[&id(13)].assets, u(668));
+        assert_eq!(b.branches[&id(12)].assets, u(1001));
+        assert_eq!(b.branches[&id(15)].assets, u(1001));
+        assert_eq!(b.branches[&id(14)].assets, u(333));
+        assert_eq!(b.pool_economic_shares(id(90)), Ok(u(2667)));
+        assert_eq!(b.stock(), Ok(u(3003)));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Origin {
+    pub kind: OriginKind,
+    pub accepted_height: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BranchKind {
+    Bonded(Role),
+    /// Accepted funded principal awaiting effective entry or refund. It has
+    /// never participated in effective signing and cannot collateralize debt.
+    Pending,
+    Held,
+    Reserve,
+    /// A lawfully paid branch remains recorded and cannot collateralize debt.
+    Paid,
+    /// Zero-backed completion retains its origin and event shortfall history.
+    Terminal,
+}
+
+impl std::fmt::Debug for BranchKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Bonded(Role::SelfBond) => "Bonded(SelfBond)",
+            Self::Bonded(Role::Delegation) => "Bonded(Delegation)",
+            Self::Pending => "Pending",
+            Self::Held => "Held",
+            Self::Reserve => "Reserve",
+            Self::Paid => "Paid",
+            Self::Terminal => "Terminal",
+        })
+    }
+}
+
+impl BranchKind {
+    fn available(self) -> bool {
+        !matches!(self, Self::Paid | Self::Terminal)
+    }
+
+    fn collateral(self) -> bool {
+        matches!(self, Self::Bonded(_) | Self::Held | Self::Reserve)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Branch {
+    /// Immutable public economic ancestry; private note splits add no node.
+    pub parent: Option<Id>,
+    /// Current accepted economic bucket, independent of origin and private note identity.
+    pub domain: Id,
+    pub origin: Id,
+    pub pool: Id,
+    pub kind: BranchKind,
+    /// Group aggregate shares. Private descendants partition these shares only.
+    pub shares: Units,
+    /// Internal finite pricing units, distinct from immutable public rights.
+    /// Rebased at an actual bonded penalty or public partial economic split.
+    pub economic_shares: Units,
+    /// Sole owned balance, already reduced by actual collections.
+    pub assets: Units,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct EventOrder {
+    pub finalized_height: u64,
+    pub identity: Id,
+}
+
+/// Internal DATA, not a misconduct-verification authority token. The enclosing
+/// reducer must join this to its selected sealed verdict and canonical BOB state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AssessmentInput {
+    pub order: EventOrder,
+    pub validator: Id,
+    pub reference_height: u64,
+    pub basis: BTreeMap<Id, Units>,
+    pub scopes: BTreeMap<Id, BTreeSet<Id>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Snapshot {
+    pub basis: BTreeMap<Id, Units>,
+    pub scopes: BTreeMap<Id, BTreeSet<Id>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Liability {
+    /// Branches actually participating at the historical cut, not all root funding siblings.
+    pub roots: BTreeSet<Id>,
+    pub basis: Units,
+    pub assessed: Units,
+    pub collected: Units,
+}
+
+impl Liability {
+    pub fn shortfall(&self) -> Result<Units> {
+        self.assessed.checked_sub(self.collected)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CollectionStatus {
+    NoMonetaryEligibility,
+    FullyCollected,
+    PartiallyCollected,
+    Assessed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EventAssessment {
+    pub validator: Id,
+    pub reference_height: u64,
+    pub basis: Units,
+    pub nominal: Units,
+    /// B mod 20 stays in beneficial holdings; it is never a treasury receivable.
+    pub uncharged_twentieths: u8,
+    pub groups: BTreeMap<Id, Liability>,
+}
+
+impl EventAssessment {
+    pub fn collected(&self) -> Result<Units> {
+        sum(self.groups.values().map(|l| l.collected))
+    }
+
+    pub fn shortfall(&self) -> Result<Units> {
+        self.nominal.checked_sub(self.collected()?)
+    }
+
+    pub fn status(&self) -> Result<CollectionStatus> {
+        Ok(if self.basis == Units::ZERO {
+            CollectionStatus::NoMonetaryEligibility
+        } else if self.shortfall()? == Units::ZERO {
+            CollectionStatus::FullyCollected
+        } else if self.collected()? == Units::ZERO {
+            CollectionStatus::Assessed
+        } else {
+            CollectionStatus::PartiallyCollected
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Limits {
+    pub pools: usize,
+    pub origins: usize,
+    pub branches: usize,
+    pub events: usize,
+    pub liabilities: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MonetaryBook {
+    pub origins: BTreeMap<Id, Origin>,
+    pub branches: BTreeMap<Id, Branch>,
+    pub events: BTreeMap<EventOrder, EventAssessment>,
+    pub treasury: Units,
+    /// Historical actual debit by current collateral location, not an asset.
+    pub penalty_outflows: BTreeMap<Id, Units>,
+    /// Actual penalties collected from Held/Reserve, excluded from bonded
+    /// price rebasing and recorded separately for dimensional conservation.
+    pub held_penalty_outflows: BTreeMap<Id, Units>,
+    /// Lawfully released sub-atom holdings, authenticated by private Mature
+    /// claims. These public pool/role totals are never old-event collateral.
+    pub released_carries: BTreeMap<(Id, u8), Units>,
+    /// Audit marker: a positive bonded debit rebased this pool's economic
+    /// shares at least once. It never selects a different reward algorithm.
+    pub partitioned_pools: BTreeSet<Id>,
+    pub limits: Limits,
+    /// Accepted requests reserve their mandatory public completion branches.
+    pub reserved_branches: usize,
+}
+
+fn sum(values: impl IntoIterator<Item = Units>) -> Result<Units> {
+    values.into_iter().try_fold(Units::ZERO, Units::checked_add)
+}
+
+fn descendant(branches: &BTreeMap<Id, Branch>, mut branch: Id, roots: &BTreeSet<Id>) -> bool {
+    for _ in 0..=branches.len() {
+        if roots.contains(&branch) {
+            return true;
+        }
+        match branches.get(&branch).and_then(|b| b.parent) {
+            Some(parent) => branch = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Exact rational quota arithmetic, with less than one quantum valuation error
+/// per row. The sum equals `total` exactly. Assessment allocation has its own
+/// separate <1 quantum per-origin error, after the single event-level floor.
+/// Zero weights are retained as zero, and origin-ID bytes break remainder ties.
+pub(super) fn apportion(
+    total: Units,
+    weights: &BTreeMap<Id, Units>,
+) -> Result<BTreeMap<Id, Units>> {
+    let denominator = sum(weights.values().copied())?;
+    if denominator == Units::ZERO {
+        if total != Units::ZERO {
+            return Err(Reject::Bounds);
+        }
+        return Ok(weights.keys().map(|id| (*id, Units::ZERO)).collect());
+    }
+    let denominator = u128::from(denominator.get());
+    let mut rows = Vec::with_capacity(weights.len());
+    let mut assigned = Units::ZERO;
+    for (id, weight) in weights {
+        let product = u128::from(total.get()) * u128::from(weight.get());
+        let floor = Units::new(u64::try_from(product / denominator).map_err(|_| Reject::Bounds)?)?;
+        assigned = assigned.checked_add(floor)?;
+        rows.push((*id, floor, product % denominator));
+    }
+    let remainder = total.checked_sub(assigned)?.get();
+    if remainder > rows.len() as u64 {
+        return Err(Reject::State);
+    }
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    for row in rows.iter_mut().take(remainder as usize) {
+        row.1 = row.1.checked_add(Units::new(1)?)?;
+    }
+    Ok(rows.into_iter().map(|(id, value, _)| (id, value)).collect())
+}
+
+const MAGIC: &[u8; 8] = b"CECMON\x03\x00";
+
+fn put_count(bytes: &mut Vec<u8>, count: usize) -> Result<()> {
+    bytes.extend(
+        u32::try_from(count)
+            .map_err(|_| Reject::Bounds)?
+            .to_le_bytes(),
+    );
+    Ok(())
+}
+
+fn ordered<T: Copy + Ord>(previous: &mut Option<T>, value: T) -> Result<()> {
+    if previous.is_some_and(|old| old >= value) {
+        return Err(Reject::Encoding);
+    }
+    *previous = Some(value);
+    Ok(())
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl Reader<'_> {
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let end = self.position.checked_add(N).ok_or(Reject::Bounds)?;
+        let value = self
+            .bytes
+            .get(self.position..end)
+            .ok_or(Reject::Encoding)?
+            .try_into()
+            .map_err(|_| Reject::Encoding)?;
+        self.position = end;
+        Ok(value)
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.fixed::<1>()?[0])
+    }
+    fn number(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.fixed()?))
+    }
+    fn units(&mut self) -> Result<Units> {
+        Units::new(self.number()?)
+    }
+    fn count(&mut self, maximum: usize) -> Result<usize> {
+        let count = u32::from_le_bytes(self.fixed()?) as usize;
+        if count > maximum {
+            return Err(Reject::Bounds);
+        }
+        Ok(count)
+    }
+}
+
+impl MonetaryBook {
+    /// Exact canonical layout: magic8, treasury8, reserved4; then seven u32-
+    /// counted collections: origins, branches, events, penalty outflows,
+    /// released carries, partitioned pools, held penalty outflows.
+    /// Origin = ID32/kind1/height8. Branch = ID32/parent-option1[ID32]/
+    /// domain32/origin32/pool32/kind1/public-shares8/economic-shares8/assets8.
+    /// Event = height8/ID32/
+    /// validator32/reference8/basis8/nominal8/remainder1/group-count4.
+    /// Group = origin32/basis8/assessed8/collected8/root-count4/root-IDs32.
+    /// Outflow = pool32/actual-debit8; carry = pool32/role1/value8;
+    /// partitioned pool = ID32; held outflow = pool32/actual-debit8. Every map/set is strictly ascending;
+    /// caps and external byte budget are authenticated construction, not bytes.
+    /// A root accrual costs origin41 + branch154 =195 bytes; its one-root
+    /// liability costs92 more, for287 bytes before shared map/event framing.
+    pub fn encoded_len(&self) -> Result<usize> {
+        self.validate()?;
+        let mut length = 8_usize + 8 + 4 + 7 * 4;
+        let mut add = |amount: usize| -> Result<()> {
+            length = length.checked_add(amount).ok_or(Reject::Bounds)?;
+            Ok(())
+        };
+        for count in [
+            self.origins.len(),
+            self.branches.len(),
+            self.events.len(),
+            self.penalty_outflows.len(),
+            self.released_carries.len(),
+            self.partitioned_pools.len(),
+            self.held_penalty_outflows.len(),
+            self.reserved_branches,
+        ] {
+            u32::try_from(count).map_err(|_| Reject::Bounds)?;
+        }
+        add(self.origins.len().checked_mul(41).ok_or(Reject::Bounds)?)?;
+        for branch in self.branches.values() {
+            add(154 + if branch.parent.is_some() { 32 } else { 0 })?;
+        }
+        for event in self.events.values() {
+            u32::try_from(event.groups.len()).map_err(|_| Reject::Bounds)?;
+            add(101)?;
+            for liability in event.groups.values() {
+                u32::try_from(liability.roots.len()).map_err(|_| Reject::Bounds)?;
+                add(60_usize
+                    .checked_add(
+                        liability
+                            .roots
+                            .len()
+                            .checked_mul(32)
+                            .ok_or(Reject::Bounds)?,
+                    )
+                    .ok_or(Reject::Bounds)?)?;
+            }
+        }
+        add(self
+            .penalty_outflows
+            .len()
+            .checked_mul(40)
+            .ok_or(Reject::Bounds)?)?;
+        add(self
+            .released_carries
+            .len()
+            .checked_mul(41)
+            .ok_or(Reject::Bounds)?)?;
+        add(self
+            .partitioned_pools
+            .len()
+            .checked_mul(32)
+            .ok_or(Reject::Bounds)?)?;
+        add(self
+            .held_penalty_outflows
+            .len()
+            .checked_mul(40)
+            .ok_or(Reject::Bounds)?)?;
+        Ok(length)
+    }
+
+    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>> {
+        let length = self.encoded_len()?;
+        if length > max_bytes {
+            return Err(Reject::Bounds);
+        }
+        let mut bytes = Vec::with_capacity(length);
+        bytes.extend(MAGIC);
+        bytes.extend(self.treasury.encode());
+        put_count(&mut bytes, self.reserved_branches)?;
+        put_count(&mut bytes, self.origins.len())?;
+        for (id, origin) in &self.origins {
+            bytes.extend(id);
+            bytes.push(match origin.kind {
+                OriginKind::Genesis => 1,
+                OriginKind::Funding => 2,
+                OriginKind::Commission => 3,
+            });
+            bytes.extend(origin.accepted_height.to_le_bytes());
+        }
+        put_count(&mut bytes, self.branches.len())?;
+        for (id, branch) in &self.branches {
+            bytes.extend(id);
+            bytes.push(u8::from(branch.parent.is_some()));
+            if let Some(parent) = branch.parent {
+                bytes.extend(parent);
+            }
+            bytes.extend(branch.domain);
+            bytes.extend(branch.origin);
+            bytes.extend(branch.pool);
+            bytes.push(match branch.kind {
+                BranchKind::Bonded(Role::SelfBond) => 1,
+                BranchKind::Bonded(Role::Delegation) => 2,
+                BranchKind::Held => 3,
+                BranchKind::Reserve => 4,
+                BranchKind::Paid => 5,
+                BranchKind::Terminal => 6,
+                BranchKind::Pending => 7,
+            });
+            bytes.extend(branch.shares.encode());
+            bytes.extend(branch.economic_shares.encode());
+            bytes.extend(branch.assets.encode());
+        }
+        put_count(&mut bytes, self.events.len())?;
+        for (order, event) in &self.events {
+            bytes.extend(order.finalized_height.to_le_bytes());
+            bytes.extend(order.identity);
+            bytes.extend(event.validator);
+            bytes.extend(event.reference_height.to_le_bytes());
+            bytes.extend(event.basis.encode());
+            bytes.extend(event.nominal.encode());
+            bytes.push(event.uncharged_twentieths);
+            put_count(&mut bytes, event.groups.len())?;
+            for (origin, liability) in &event.groups {
+                bytes.extend(origin);
+                bytes.extend(liability.basis.encode());
+                bytes.extend(liability.assessed.encode());
+                bytes.extend(liability.collected.encode());
+                put_count(&mut bytes, liability.roots.len())?;
+                for root in &liability.roots {
+                    bytes.extend(root);
+                }
+            }
+        }
+        put_count(&mut bytes, self.penalty_outflows.len())?;
+        for (pool, debit) in &self.penalty_outflows {
+            bytes.extend(pool);
+            bytes.extend(debit.encode());
+        }
+        put_count(&mut bytes, self.released_carries.len())?;
+        for ((pool, role), carry) in &self.released_carries {
+            bytes.extend(pool);
+            bytes.push(*role);
+            bytes.extend(carry.encode());
+        }
+        put_count(&mut bytes, self.partitioned_pools.len())?;
+        for pool in &self.partitioned_pools {
+            bytes.extend(pool);
+        }
+        put_count(&mut bytes, self.held_penalty_outflows.len())?;
+        for (pool, debit) in &self.held_penalty_outflows {
+            bytes.extend(pool);
+            bytes.extend(debit.encode());
+        }
+        if bytes.len() != length {
+            return Err(Reject::State);
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode(bytes: &[u8], limits: Limits, max_bytes: usize) -> Result<Self> {
+        if bytes.len() > max_bytes {
+            return Err(Reject::Bounds);
+        }
+        let mut reader = Reader { bytes, position: 0 };
+        if reader.fixed::<8>()? != *MAGIC {
+            return Err(Reject::Encoding);
+        }
+        let mut book = Self::new(limits);
+        book.treasury = reader.units()?;
+        book.reserved_branches = reader.count(limits.branches)?;
+        let mut previous = None;
+        for _ in 0..reader.count(limits.origins)? {
+            let id = reader.fixed()?;
+            ordered(&mut previous, id)?;
+            let kind = match reader.byte()? {
+                1 => OriginKind::Genesis,
+                2 => OriginKind::Funding,
+                3 => OriginKind::Commission,
+                _ => return Err(Reject::Encoding),
+            };
+            book.origins.insert(
+                id,
+                Origin {
+                    kind,
+                    accepted_height: reader.number()?,
+                },
+            );
+        }
+        let mut previous = None;
+        for _ in 0..reader.count(limits.branches.saturating_sub(book.reserved_branches))? {
+            let id = reader.fixed()?;
+            ordered(&mut previous, id)?;
+            let parent = match reader.byte()? {
+                0 => None,
+                1 => Some(reader.fixed()?),
+                _ => return Err(Reject::Encoding),
+            };
+            let domain = reader.fixed()?;
+            let origin = reader.fixed()?;
+            let pool = reader.fixed()?;
+            let kind = match reader.byte()? {
+                1 => BranchKind::Bonded(Role::SelfBond),
+                2 => BranchKind::Bonded(Role::Delegation),
+                3 => BranchKind::Held,
+                4 => BranchKind::Reserve,
+                5 => BranchKind::Paid,
+                6 => BranchKind::Terminal,
+                7 => BranchKind::Pending,
+                _ => return Err(Reject::Encoding),
+            };
+            book.branches.insert(
+                id,
+                Branch {
+                    parent,
+                    domain,
+                    origin,
+                    pool,
+                    kind,
+                    shares: reader.units()?,
+                    economic_shares: reader.units()?,
+                    assets: reader.units()?,
+                },
+            );
+        }
+        let mut previous = None;
+        let mut liabilities_left = limits.liabilities;
+        for _ in 0..reader.count(limits.events)? {
+            let order = EventOrder {
+                finalized_height: reader.number()?,
+                identity: reader.fixed()?,
+            };
+            ordered(&mut previous, order)?;
+            let validator = reader.fixed()?;
+            let reference_height = reader.number()?;
+            let basis = reader.units()?;
+            let nominal = reader.units()?;
+            let uncharged_twentieths = reader.byte()?;
+            let mut groups = BTreeMap::new();
+            let count = reader.count(liabilities_left)?;
+            liabilities_left = liabilities_left.checked_sub(count).ok_or(Reject::Bounds)?;
+            let mut previous = None;
+            for _ in 0..count {
+                let origin = reader.fixed()?;
+                ordered(&mut previous, origin)?;
+                let basis = reader.units()?;
+                let assessed = reader.units()?;
+                let collected = reader.units()?;
+                let mut roots = BTreeSet::new();
+                let mut previous = None;
+                for _ in 0..reader.count(limits.branches)? {
+                    let root = reader.fixed()?;
+                    ordered(&mut previous, root)?;
+                    roots.insert(root);
+                }
+                groups.insert(
+                    origin,
+                    Liability {
+                        roots,
+                        basis,
+                        assessed,
+                        collected,
+                    },
+                );
+            }
+            book.events.insert(
+                order,
+                EventAssessment {
+                    validator,
+                    reference_height,
+                    basis,
+                    nominal,
+                    uncharged_twentieths,
+                    groups,
+                },
+            );
+        }
+        let mut previous = None;
+        for _ in 0..reader.count(limits.pools)? {
+            let pool = reader.fixed()?;
+            ordered(&mut previous, pool)?;
+            book.penalty_outflows.insert(pool, reader.units()?);
+        }
+        let mut previous = None;
+        for _ in 0..reader.count(limits.pools.checked_mul(2).ok_or(Reject::Bounds)?)? {
+            let pool = reader.fixed()?;
+            let role = reader.byte()?;
+            if !matches!(role, 1 | 2) {
+                return Err(Reject::Encoding);
+            }
+            let key = (pool, role);
+            ordered(&mut previous, key)?;
+            book.released_carries.insert(key, reader.units()?);
+        }
+        let mut previous = None;
+        for _ in 0..reader.count(limits.pools)? {
+            let pool = reader.fixed()?;
+            ordered(&mut previous, pool)?;
+            book.partitioned_pools.insert(pool);
+        }
+        let mut previous = None;
+        for _ in 0..reader.count(limits.pools)? {
+            let pool = reader.fixed()?;
+            ordered(&mut previous, pool)?;
+            book.held_penalty_outflows.insert(pool, reader.units()?);
+        }
+        if reader.position != bytes.len() {
+            return Err(Reject::Encoding);
+        }
+        book.validate()?;
+        if book.encoded_len()? != bytes.len() {
+            return Err(Reject::Encoding);
+        }
+        Ok(book)
+    }
+}
+
+impl MonetaryBook {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            origins: BTreeMap::new(),
+            branches: BTreeMap::new(),
+            events: BTreeMap::new(),
+            treasury: Units::ZERO,
+            penalty_outflows: BTreeMap::new(),
+            held_penalty_outflows: BTreeMap::new(),
+            released_carries: BTreeMap::new(),
+            partitioned_pools: BTreeSet::new(),
+            limits,
+            reserved_branches: 0,
+        }
+    }
+
+    /// Mutations are checked on a bounded candidate, then swapped atomically.
+    fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut next = self.clone();
+        let result = f(&mut next)?;
+        next.validate()?;
+        *self = next;
+        Ok(result)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let liabilities = self.events.values().try_fold(0_usize, |n, e| {
+            n.checked_add(e.groups.len()).ok_or(Reject::Bounds)
+        })?;
+        if self.origins.len() > self.limits.origins
+            || self
+                .branches
+                .len()
+                .checked_add(self.reserved_branches)
+                .ok_or(Reject::Bounds)?
+                > self.limits.branches
+            || self.events.len() > self.limits.events
+            || liabilities > self.limits.liabilities
+            || self.penalty_outflows.len() > self.limits.pools
+            || self.held_penalty_outflows.len() > self.limits.pools
+            || self.released_carries.len()
+                > self.limits.pools.checked_mul(2).ok_or(Reject::Bounds)?
+            || self.partitioned_pools.len() > self.limits.pools
+        {
+            return Err(Reject::Bounds);
+        }
+        let mut validators = BTreeSet::new();
+        for (order, event) in &self.events {
+            if !validators.insert(event.validator)
+                || event.reference_height == 0
+                || event.reference_height > order.finalized_height
+                || event.basis != sum(event.groups.values().map(|l| l.basis))?
+                || event.nominal.get() != event.basis.get() / 20
+                || event.uncharged_twentieths != (event.basis.get() % 20) as u8
+                || event.nominal != sum(event.groups.values().map(|l| l.assessed))?
+            {
+                return Err(Reject::State);
+            }
+            let expected = apportion(
+                event.nominal,
+                &event.groups.iter().map(|(id, l)| (*id, l.basis)).collect(),
+            )?;
+            for (origin, liability) in &event.groups {
+                if !self.origins.contains_key(origin)
+                    || liability.collected > liability.assessed
+                    || expected[origin] != liability.assessed
+                    || liability.roots.is_empty()
+                {
+                    return Err(Reject::State);
+                }
+                for root in &liability.roots {
+                    if self.branches.get(root).is_none_or(|b| b.origin != *origin) {
+                        return Err(Reject::State);
+                    }
+                    let others = liability
+                        .roots
+                        .iter()
+                        .filter(|id| *id != root)
+                        .copied()
+                        .collect();
+                    if descendant(&self.branches, *root, &others) {
+                        return Err(Reject::State);
+                    }
+                }
+            }
+        }
+        if self.treasury
+            != sum(self
+                .events
+                .values()
+                .map(EventAssessment::collected)
+                .collect::<Result<Vec<_>>>()?)?
+        {
+            return Err(Reject::State);
+        }
+        if self.penalty_outflows.values().any(|v| *v == Units::ZERO)
+            || self.treasury != sum(self.penalty_outflows.values().copied())?
+            || self
+                .released_carries
+                .iter()
+                .any(|((_, role), value)| !matches!(role, 1 | 2) || *value == Units::ZERO)
+            || self
+                .partitioned_pools
+                .iter()
+                .any(|pool| !self.penalty_outflows.contains_key(pool))
+        {
+            return Err(Reject::State);
+        }
+        if self.held_penalty_outflows.iter().any(|(pool, amount)| {
+            *amount == Units::ZERO
+                || self
+                    .penalty_outflows
+                    .get(pool)
+                    .is_none_or(|total| amount > total)
+        }) {
+            return Err(Reject::State);
+        }
+        let mut origin_roots = BTreeMap::new();
+        for (id, branch) in &self.branches {
+            if !self.origins.contains_key(&branch.origin)
+                || (!branch.kind.available()
+                    && (branch.assets != Units::ZERO
+                        || branch.shares != Units::ZERO
+                        || branch.economic_shares != Units::ZERO))
+                || (matches!(branch.kind, BranchKind::Bonded(_)) && branch.shares == Units::ZERO)
+            {
+                return Err(Reject::State);
+            }
+            if branch.parent.is_none() {
+                let count = origin_roots.entry(branch.origin).or_insert(0_usize);
+                *count = count.checked_add(1).ok_or(Reject::Bounds)?;
+            }
+            let mut visited = BTreeSet::from([*id]);
+            let mut parent = branch.parent;
+            while let Some(id) = parent {
+                if !visited.insert(id) {
+                    return Err(Reject::State);
+                }
+                let ancestor = self.branches.get(&id).ok_or(Reject::State)?;
+                if ancestor.origin != branch.origin || ancestor.kind != BranchKind::Terminal {
+                    return Err(Reject::State);
+                }
+                parent = ancestor.parent;
+            }
+        }
+        if self
+            .origins
+            .keys()
+            .any(|origin| origin_roots.get(origin) != Some(&1))
+        {
+            return Err(Reject::State);
+        }
+        self.stock()?;
+        for pool in self
+            .branches
+            .values()
+            .filter(|b| matches!(b.kind, BranchKind::Bonded(_)))
+            .map(|b| b.pool)
+            .collect::<BTreeSet<_>>()
+        {
+            self.pool_economic_shares(pool)?;
+        }
+        Ok(())
+    }
+
+    /// Accountable assets plus actual locked receipts, each counted once.
+    pub fn stock(&self) -> Result<Units> {
+        self.treasury
+            .checked_add(sum(self.branches.values().map(|b| b.assets))?)
+            .and_then(|assets| assets.checked_add(sum(self.released_carries.values().copied())?))
+    }
+
+    pub fn credit_carry(&mut self, pool: Id, role: Role, value: Units) -> Result<()> {
+        self.transaction(|book| {
+            if value == Units::ZERO {
+                return Ok(());
+            }
+            let key = (
+                pool,
+                match role {
+                    Role::SelfBond => 1,
+                    Role::Delegation => 2,
+                },
+            );
+            let owned = book.released_carries.entry(key).or_insert(Units::ZERO);
+            *owned = owned.checked_add(value)?;
+            Ok(())
+        })
+    }
+
+    pub fn debit_carry(&mut self, pool: Id, role: Role, value: Units) -> Result<()> {
+        self.transaction(|book| {
+            if value == Units::ZERO {
+                return Ok(());
+            }
+            let key = (
+                pool,
+                match role {
+                    Role::SelfBond => 1,
+                    Role::Delegation => 2,
+                },
+            );
+            let owned = book
+                .released_carries
+                .get(&key)
+                .copied()
+                .unwrap_or(Units::ZERO)
+                .checked_sub(value)?;
+            if owned == Units::ZERO {
+                book.released_carries.remove(&key);
+            } else {
+                book.released_carries.insert(key, owned);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn reserve_branches(&mut self, count: usize) -> Result<()> {
+        self.transaction(|book| {
+            book.reserved_branches = book
+                .reserved_branches
+                .checked_add(count)
+                .ok_or(Reject::Bounds)?;
+            Ok(())
+        })
+    }
+
+    pub fn release_branches(&mut self, count: usize) -> Result<()> {
+        self.transaction(|book| {
+            book.reserved_branches = book
+                .reserved_branches
+                .checked_sub(count)
+                .ok_or(Reject::Bounds)?;
+            Ok(())
+        })
+    }
+
+    pub fn add_origin(
+        &mut self,
+        id: Id,
+        origin: Origin,
+        branch_id: Id,
+        branch: Branch,
+    ) -> Result<()> {
+        self.transaction(|book| {
+            if branch.origin != id
+                || branch.parent.is_some()
+                || book.origins.contains_key(&id)
+                || book.branches.contains_key(&branch_id)
+            {
+                return Err(Reject::Conflict);
+            }
+            book.origins.insert(id, origin);
+            book.branches.insert(branch_id, branch);
+            Ok(())
+        })
+    }
+
+    pub fn pool_assets(&self, pool: Id, role: Option<Role>) -> Result<Units> {
+        sum(self
+            .branches
+            .values()
+            .filter(|branch| {
+                branch.pool == pool
+                    && match branch.kind {
+                        BranchKind::Bonded(actual) => role.is_none_or(|wanted| wanted == actual),
+                        _ => false,
+                    }
+            })
+            .map(|b| b.assets))
+    }
+
+    pub fn pool_shares(&self, pool: Id, role: Option<Role>) -> Result<Units> {
+        sum(self
+            .branches
+            .values()
+            .filter(|branch| {
+                branch.pool == pool
+                    && match branch.kind {
+                        BranchKind::Bonded(actual) => role.is_none_or(|wanted| wanted == actual),
+                        _ => false,
+                    }
+            })
+            .map(|b| b.shares))
+    }
+
+    pub fn pool_economic_shares(&self, pool: Id) -> Result<Units> {
+        sum(self
+            .branches
+            .values()
+            .filter(|branch| branch.pool == pool && matches!(branch.kind, BranchKind::Bonded(_)))
+            .map(|branch| branch.economic_shares))
+    }
+
+    /// Run against the canonical beginning-of-height book, not its later state.
+    pub fn snapshot(&self, pool: Id) -> Result<Snapshot> {
+        let mut basis = BTreeMap::new();
+        let mut scopes: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        for branch in self
+            .branches
+            .values()
+            .filter(|b| b.pool == pool && matches!(b.kind, BranchKind::Bonded(_)))
+        {
+            let value = basis.entry(branch.origin).or_insert(Units::ZERO);
+            *value = value.checked_add(branch.assets)?;
+        }
+        for (id, branch) in &self.branches {
+            if branch.pool == pool && matches!(branch.kind, BranchKind::Bonded(_)) {
+                scopes.entry(branch.origin).or_default().insert(*id);
+            }
+        }
+        Ok(Snapshot { basis, scopes })
+    }
+
+    /// Assess a complete inclusion batch before owner closures. Retry is exact;
+    /// older newly inserted events are refused rather than changing priority.
+    pub fn assess_batch(&mut self, mut inputs: Vec<AssessmentInput>) -> Result<Units> {
+        self.transaction(|book| {
+            inputs.sort_by_key(|input| input.order);
+            if inputs.windows(2).any(|pair| pair[0].order == pair[1].order) {
+                return Err(Reject::Conflict);
+            }
+            for input in inputs {
+                if input.basis.keys().ne(input.scopes.keys()) {
+                    return Err(Reject::Context);
+                }
+                let basis = sum(input.basis.values().copied())?;
+                let nominal = Units::new(basis.get() / 20)?;
+                let allocated = apportion(nominal, &input.basis)?;
+                let assessment = EventAssessment {
+                    validator: input.validator,
+                    reference_height: input.reference_height,
+                    basis,
+                    nominal,
+                    uncharged_twentieths: (basis.get() % 20) as u8,
+                    groups: input
+                        .basis
+                        .into_iter()
+                        .map(|(origin, basis)| {
+                            Ok((
+                                origin,
+                                Liability {
+                                    roots: input
+                                        .scopes
+                                        .get(&origin)
+                                        .ok_or(Reject::Context)?
+                                        .clone(),
+                                    basis,
+                                    assessed: allocated[&origin],
+                                    collected: Units::ZERO,
+                                },
+                            ))
+                        })
+                        .collect::<Result<_>>()?,
+                };
+                if let Some(old) = book.events.get(&input.order) {
+                    let mut original = old.clone();
+                    for liability in original.groups.values_mut() {
+                        liability.collected = Units::ZERO;
+                    }
+                    if original != assessment {
+                        return Err(Reject::Conflict);
+                    }
+                    continue;
+                }
+                if book
+                    .events
+                    .keys()
+                    .next_back()
+                    .is_some_and(|last| *last >= input.order)
+                    || book
+                        .events
+                        .values()
+                        .any(|old| old.validator == input.validator)
+                {
+                    return Err(Reject::Conflict);
+                }
+                book.events.insert(input.order, assessment);
+            }
+            book.collect_inner()
+        })
+    }
+
+    pub fn collect(&mut self) -> Result<Units> {
+        self.transaction(Self::collect_inner)
+    }
+
+    fn collect_inner(&mut self) -> Result<Units> {
+        let mut total = Units::ZERO;
+        for event in self.events.values_mut() {
+            let mut rebased_pools = BTreeSet::new();
+            for (origin, liability) in &mut event.groups {
+                let weights: BTreeMap<_, _> = self
+                    .branches
+                    .iter()
+                    .filter(|(id, b)| {
+                        b.origin == *origin
+                            && b.kind.collateral()
+                            && descendant(&self.branches, **id, &liability.roots)
+                    })
+                    .map(|(id, b)| (*id, b.assets))
+                    .collect();
+                let debit = liability.shortfall()?.min(sum(weights.values().copied())?);
+                for (branch, amount) in apportion(debit, &weights)? {
+                    let branch = self.branches.get_mut(&branch).ok_or(Reject::State)?;
+                    branch.assets = branch.assets.checked_sub(amount)?;
+                    if amount != Units::ZERO {
+                        if matches!(branch.kind, BranchKind::Bonded(_)) {
+                            self.partitioned_pools.insert(branch.pool);
+                            rebased_pools.insert(branch.pool);
+                        } else if matches!(branch.kind, BranchKind::Held | BranchKind::Reserve) {
+                            let held = self
+                                .held_penalty_outflows
+                                .entry(branch.pool)
+                                .or_insert(Units::ZERO);
+                            *held = held.checked_add(amount)?;
+                        }
+                        let outflow = self
+                            .penalty_outflows
+                            .entry(branch.pool)
+                            .or_insert(Units::ZERO);
+                        *outflow = outflow.checked_add(amount)?;
+                    }
+                }
+                liability.collected = liability.collected.checked_add(debit)?;
+                self.treasury = self.treasury.checked_add(debit)?;
+                total = total.checked_add(debit)?;
+            }
+            // One approved quantization boundary after this event's complete
+            // debit, including every origin sharing the affected pool price.
+            for branch in self.branches.values_mut().filter(|b| {
+                rebased_pools.contains(&b.pool) && matches!(b.kind, BranchKind::Bonded(_))
+            }) {
+                branch.economic_shares = branch.assets;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Revalue the whole post-reward estate from finite economic shares, first
+    /// by immutable origin, then by public branch. Each origin valuation error
+    /// is <1 quantum; conditional branch allocation adds <1 quantum. Successive
+    /// rewards preserve one cumulative B/S price instead of compounding rounded
+    /// asset increments. Rewards and new commission never rebase economic shares.
+    pub fn reward(&mut self, pool: Id, amount: Units) -> Result<Units> {
+        self.transaction(|book| {
+            book.collect_inner()?;
+            if book.pool_economic_shares(pool)? == Units::ZERO {
+                return Ok(amount);
+            }
+            let post_reward = book.pool_assets(pool, None)?.checked_add(amount)?;
+            book.revalue_total(pool, post_reward)?;
+            book.collect_inner()?;
+            Ok(Units::ZERO)
+        })
+    }
+
+    /// Entry and commission conversion change total backing and economic supply
+    /// at the current price. Use the same valuation without creating a reward.
+    pub fn revalue(&mut self, pool: Id) -> Result<()> {
+        self.transaction(|book| book.revalue_total(pool, book.pool_assets(pool, None)?))
+    }
+
+    /// Quantize an actual public economic split boundary without moving money.
+    /// Private note splits do not call this. Assets, treasury, liabilities and
+    /// outflows remain unchanged; rewards and new entries retain their price.
+    pub fn rebase(&mut self, pool: Id) -> Result<()> {
+        self.transaction(|book| {
+            book.rebase_inner(pool);
+            Ok(())
+        })
+    }
+
+    fn rebase_inner(&mut self, pool: Id) {
+        for branch in self
+            .branches
+            .values_mut()
+            .filter(|b| b.pool == pool && matches!(b.kind, BranchKind::Bonded(_)))
+        {
+            branch.economic_shares = branch.assets;
+        }
+    }
+
+    fn revalue_total(&mut self, pool: Id, total: Units) -> Result<()> {
+        let mut origins = BTreeMap::new();
+        for branch in self
+            .branches
+            .values()
+            .filter(|b| b.pool == pool && matches!(b.kind, BranchKind::Bonded(_)))
+        {
+            let shares = origins.entry(branch.origin).or_insert(Units::ZERO);
+            *shares = shares.checked_add(branch.economic_shares)?;
+        }
+        for (origin, assets) in apportion(total, &origins)? {
+            let shares = self
+                .branches
+                .iter()
+                .filter(|(_, b)| {
+                    b.origin == origin && b.pool == pool && matches!(b.kind, BranchKind::Bonded(_))
+                })
+                .map(|(id, b)| (*id, b.economic_shares))
+                .collect();
+            for (id, assets) in apportion(assets, &shares)? {
+                self.branches.get_mut(&id).ok_or(Reject::State)?.assets = assets;
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit same-lineage accrual only. Unrelated funding must add an origin;
+    /// paid/terminal rights cannot be revived to fund an historical deficit.
+    pub fn accrue(&mut self, branch: Id, amount: Units) -> Result<Units> {
+        self.transaction(|book| {
+            let branch = book.branches.get_mut(&branch).ok_or(Reject::State)?;
+            if !branch.kind.available() {
+                return Err(Reject::State);
+            }
+            branch.assets = branch.assets.checked_add(amount)?;
+            book.collect_inner()
+        })
+    }
+
+    /// An optional split refuses a fractional asset quantum; mandatory accepted
+    /// completions use a reserved slot and assign the exact floor to the child,
+    /// leaving all residual quanta with the source. Debt is never split/floored.
+    pub fn split_branch(
+        &mut self,
+        source: Id,
+        residual: Id,
+        child: Id,
+        shares: Units,
+        pool: Id,
+        domain: Id,
+        kind: BranchKind,
+        reserved: bool,
+    ) -> Result<Units> {
+        self.transaction(|book| {
+            book.collect_inner()?;
+            if residual == child
+                || residual == source
+                || child == source
+                || book.branches.contains_key(&child)
+                || book.branches.contains_key(&residual)
+                || !kind.available()
+                || shares == Units::ZERO
+            {
+                return Err(Reject::Conflict);
+            }
+            let original = book.branches.get(&source).ok_or(Reject::State)?.clone();
+            if !original.kind.available() || shares > original.shares {
+                return Err(Reject::Bounds);
+            }
+            if matches!(original.kind, BranchKind::Bonded(_)) && shares < original.shares {
+                // This public source/residual split must retain the priced
+                // assets of innocent pool interests even if one old economic
+                // unit now represents many quanta. Rebase once at this actual
+                // boundary, then partition without refusing mandatory work.
+                book.rebase_inner(original.pool);
+            }
+            let original = book.branches.get(&source).ok_or(Reject::State)?.clone();
+            let product = u128::from(original.assets.get()) * u128::from(shares.get());
+            let denominator = u128::from(original.shares.get());
+            if !reserved && product % denominator != 0 {
+                return Err(Reject::Bounds);
+            }
+            let assets =
+                Units::new(u64::try_from(product / denominator).map_err(|_| Reject::Bounds)?)?;
+            let economic_product =
+                u128::from(original.economic_shares.get()) * u128::from(shares.get());
+            let economic_shares = Units::new(
+                u64::try_from(economic_product / denominator).map_err(|_| Reject::Bounds)?,
+            )?;
+            let remaining_assets = original.assets.checked_sub(assets)?;
+            let remaining_shares = original.shares.checked_sub(shares)?;
+            let remaining_economic_shares =
+                original.economic_shares.checked_sub(economic_shares)?;
+            let parent = book.branches.get_mut(&source).ok_or(Reject::State)?;
+            parent.assets = Units::ZERO;
+            parent.shares = Units::ZERO;
+            parent.economic_shares = Units::ZERO;
+            parent.kind = BranchKind::Terminal;
+            if reserved {
+                book.reserved_branches = book
+                    .reserved_branches
+                    .checked_sub(2)
+                    .ok_or(Reject::Bounds)?;
+            }
+            book.branches.insert(
+                residual,
+                Branch {
+                    parent: Some(source),
+                    domain: original.domain,
+                    origin: original.origin,
+                    pool: original.pool,
+                    kind: if remaining_shares == Units::ZERO {
+                        BranchKind::Terminal
+                    } else {
+                        original.kind
+                    },
+                    shares: remaining_shares,
+                    economic_shares: remaining_economic_shares,
+                    assets: remaining_assets,
+                },
+            );
+            book.branches.insert(
+                child,
+                Branch {
+                    parent: Some(source),
+                    domain,
+                    origin: original.origin,
+                    pool,
+                    kind,
+                    shares,
+                    economic_shares,
+                    assets,
+                },
+            );
+            Ok(assets)
+        })
+    }
+
+    /// Public effective transition retaining the same origin and all its debt.
+    pub fn relocate(
+        &mut self,
+        branch: Id,
+        pool: Id,
+        domain: Id,
+        kind: BranchKind,
+        shares: Units,
+    ) -> Result<()> {
+        self.transaction(|book| {
+            book.collect_inner()?;
+            let branch = book.branches.get_mut(&branch).ok_or(Reject::State)?;
+            if !branch.kind.available() || !kind.available() || shares == Units::ZERO {
+                return Err(Reject::State);
+            }
+            branch.economic_shares = if matches!(kind, BranchKind::Bonded(_)) {
+                if matches!(branch.kind, BranchKind::Bonded(_)) && branch.pool == pool {
+                    branch.economic_shares
+                } else {
+                    shares
+                }
+            } else {
+                Units::ZERO
+            };
+            branch.pool = pool;
+            branch.domain = domain;
+            branch.kind = kind;
+            branch.shares = shares;
+            Ok(())
+        })
+    }
+
+    /// Current claim-specific history/maturity checks belong to the reducer.
+    /// This checked debit retains a consumed record even for zero-value rights.
+    pub fn pay(&mut self, branch: Id) -> Result<Units> {
+        self.transaction(|book| {
+            book.collect_inner()?;
+            let branch = book.branches.get_mut(&branch).ok_or(Reject::State)?;
+            if !branch.kind.available() || matches!(branch.kind, BranchKind::Bonded(_)) {
+                return Err(Reject::State);
+            }
+            let paid = branch.assets;
+            branch.assets = Units::ZERO;
+            branch.shares = Units::ZERO;
+            branch.economic_shares = Units::ZERO;
+            branch.kind = if paid == Units::ZERO {
+                BranchKind::Terminal
+            } else {
+                BranchKind::Paid
+            };
+            Ok(paid)
+        })
+    }
+}

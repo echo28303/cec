@@ -3,8 +3,9 @@
 
 --record-reviewed-build explicitly records a changed reviewed legacy helper.
 S06 uses --isolated --s06-known-subset --candidate-lock below .local. S04 uses
---isolated --swaps-s04-fixed-four --candidate-lock there instead. Both leave the
-public original lock and executable untouched for independent review.
+--isolated --swaps-s04-fixed-four --candidate-lock there instead. S07 uses
+--isolated --s07-evidence --candidate-lock and also builds its test-only fixture.
+These selections leave the original lock and executable untouched for review.
 """
 import argparse
 from datetime import datetime, timezone
@@ -39,12 +40,14 @@ def main():
                         help='build the separately reviewed S06 known-subset execution capability')
     parser.add_argument('--swaps-s04-fixed-four', action='store_true',
                         help='build the separately reviewed S04 fixed-four execution selection')
+    parser.add_argument('--s07-evidence', action='store_true',
+                        help='build the DEVELOPMENT-only S07 signed evidence verifier')
     parser.add_argument('--candidate-lock', type=Path,
                         help='write a new private candidate lock; never replace the original public lock')
     args = parser.parse_args()
     candidate_lock = None
-    if args.s06_known_subset or args.swaps_s04_fixed_four or args.candidate_lock is not None:
-        if (sum((args.s06_known_subset, args.swaps_s04_fixed_four)) != 1
+    if args.s06_known_subset or args.swaps_s04_fixed_four or args.s07_evidence or args.candidate_lock is not None:
+        if (sum((args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence)) != 1
                 or args.candidate_lock is None or not args.isolated or args.record_reviewed_build):
             parser.error('one selected capability requires --isolated --candidate-lock and forbids --record-reviewed-build')
         candidate_lock = args.candidate_lock.absolute()
@@ -69,6 +72,9 @@ def main():
     source = support / 'upstream/cometbft-v0.38.26-cec-reference'
     source_files = [ROOT / 'tools/engine-observer' / name for name in [
         'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go', 'consensus_time_test.go']]
+    if args.s07_evidence:
+        source_files += [ROOT / 'tools/engine-observer' / name for name in
+                         ['swaps_fixture_test.go', 's07_evidence_test.go']]
     source_hashes = {str(path.relative_to(ROOT)): sha(path) for path in source_files}
     # The signed 8192 fixture test explicitly skips without its exact compiled
     # fixture driver. That qualification runs separately with recorded pins.
@@ -124,6 +130,9 @@ def main():
     run('native-tests', [str(go), 'test', '-v', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s', '-run', args.test_filter,
                          *map(str, source_files)])
     run('native-build', [str(go), 'build', '-p', '2', '-trimpath', '-mod=readonly', '-o', str(output), str(source_files[0])])
+    if args.s07_evidence:
+        run('fixture-build', [str(go), 'test', '-c', '-p', '2', '-trimpath', '-mod=readonly',
+                              '-o', str(evidence / 's07-fixture'), *map(str, source_files)])
     if source_hashes != {str(path.relative_to(ROOT)): sha(path) for path in source_files}:
         raise RuntimeError('observer source changed during build')
     lock = {'schema': 'cec-native-observer-build-v1', 'replay_protocol': 'cec-native-observer-frames-v2',
@@ -137,7 +146,9 @@ def main():
     lock_path = original_lock_path
     if candidate_lock is not None:
         lock.update(original_observer_binary_sha256=original_lock['binary_sha256'],
-                    capability='cec-swaps-s04-fixed-four-v1' if args.swaps_s04_fixed_four else 'cec-dpos-s06-known-subset-v1')
+                    capability=('cec-dpos-s07-evidence-v1' if args.s07_evidence else
+                                'cec-swaps-s04-fixed-four-v1' if args.swaps_s04_fixed_four else
+                                'cec-dpos-s06-known-subset-v1'))
         if lock_path.read_bytes() != original_lock_bytes:
             raise RuntimeError('original observer lock changed during candidate build')
         candidate_lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

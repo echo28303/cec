@@ -13,7 +13,7 @@ use pndr_recovery::DposRecoveryView;
 fn owner(secret: FieldBytes) -> FieldBytes {
     FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap())
 }
-fn append_genesis_note(
+pub(super) fn append_genesis_note(
     store: &mut WalletStore,
     genesis: &cec_ledger::Ledger,
     secret: FieldBytes,
@@ -59,7 +59,7 @@ fn append_genesis_note(
     store.commit(batch).unwrap();
     note
 }
-fn funded_plan(
+pub(super) fn funded_plan(
     core: &Core,
     secret: FieldBytes,
     note: &NamNoteData,
@@ -117,7 +117,7 @@ fn funded_plan(
         .unwrap();
     (witness, plan, intent)
 }
-fn confirm_funded(
+pub(super) fn confirm_funded(
     core: &mut Core,
     store: &mut WalletStore,
     secret: FieldBytes,
@@ -164,7 +164,7 @@ fn confirm_funded(
     public_positions(store, core);
     note
 }
-fn entry_continuation(
+pub(super) fn entry_continuation(
     core: &Core,
     secret: FieldBytes,
     input: dpos::Claim,

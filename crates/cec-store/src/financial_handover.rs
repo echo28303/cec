@@ -1633,11 +1633,15 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .saturating_add(1)
         .saturating_sub(staking.config().initial_height);
     let blocks = (cec_ledger::staking::MAX_BLOCKS as u64).saturating_sub(processed);
+    // Keep all four encoded copies. The native encoder's field counts bound
+    // emitted bytes more tightly than its unchanged outer parsing envelope.
     let per_native_block = h(staking
         .maximum_encoded_bytes()
         .map_err(cec_ledger::LedgerError::Staking)?)?
     .checked_add(h(cec_ledger::MAX_REGISTRY_STATE_BYTES)?)
-    .and_then(|n| n.checked_add(cec_ledger::NativeBlockInput::MAX_ENCODED_BYTES as u64 * 4))
+    .and_then(|n| {
+        n.checked_add(cec_ledger::NativeBlockInput::MAX_CANONICAL_ENCODED_BYTES as u64 * 4)
+    })
     .and_then(|n| n.checked_add(64 * 1024))
     .ok_or(StoreError::Limit)?;
     let native = blocks
@@ -3034,17 +3038,17 @@ mod p8_capacity_tests {
         let native = DposS06Local::MAX_NATIVE_HEIGHT
             * (native_state
                 + cec_ledger::MAX_REGISTRY_STATE_BYTES as u64
-                + 4 * cec_ledger::NativeBlockInput::MAX_ENCODED_BYTES as u64
+                + 4 * cec_ledger::NativeBlockInput::MAX_CANONICAL_ENCODED_BYTES as u64
                 + 64 * 1024);
-        assert_eq!(native, 46_589_149_184);
+        assert_eq!(native, 38_067_159_040);
         let phase_work = 16 * s06.global_dependency_bytes() as u64
             + 256 * (16 * DposS06Local::MAX_HANDOVER_CERTIFICATE_BYTES as u64 + 64 * 1024);
         let credit =
             control + continuation + native + phase_work + 8 * 1024 * 1024 + 2 * 131_072 + 4096;
-        assert_eq!(credit, 68_139_165_776);
+        assert_eq!(credit, 59_617_175_632);
         let ceiling = 64 * 1024 * 1024 * 1024;
         let journal = ceiling - credit;
-        assert_eq!(journal, 580_310_960);
+        assert_eq!(journal, 9_102_301_104);
         assert!(check_journal_headroom(journal, credit, ceiling).is_ok());
         assert!(check_journal_headroom(journal + 1, credit, ceiling).is_err());
         assert!(check_journal_headroom(u64::MAX, 1, u64::MAX).is_err());

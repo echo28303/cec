@@ -97,6 +97,7 @@ impl NetworkDescriptor {
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
+        let s07_core = v["schema_version"] == "cec-network-dpos-s07-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
         let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
         let share_recovery = v["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
@@ -114,7 +115,8 @@ impl NetworkDescriptor {
             || commission_share
             || reserve_capture
             || v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
-        let dpos = core_entry
+        let dpos = s07_core
+            || core_entry
             || core_commission
             || core_handover
             || core_reserve
@@ -180,6 +182,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if s07_core {
+                        crate::staking::s07_profile()
                     } else if core_entry {
                         crate::staking::funded_entry_core_profile()
                     } else if core_reserve {
@@ -353,7 +357,8 @@ impl NetworkDescriptor {
                                 || p.registration.paused
                                 || p.registration.retired
                         })))
-                || (!core_commission
+                || (!s07_core
+                    && !core_commission
                     && !core_handover
                     && !core_reserve
                     && !core_entry
@@ -478,6 +483,11 @@ impl NetworkDescriptor {
     }
     pub fn staking_config(&self) -> Option<crate::staking::Config> {
         self.staking
+    }
+    /// Maintained-core evidence policy; this does not grant native admission.
+    pub fn dpos_s07_core(&self) -> bool {
+        self.staking
+            .is_some_and(|c| c.local_profile == crate::staking::s07_profile())
     }
     pub fn dpos_enabled(&self) -> bool {
         self.staking.is_some()
@@ -804,6 +814,9 @@ impl NetworkDescriptor {
         self.policy
     }
     pub fn network_admission_allowed(&self) -> bool {
+        if self.dpos_s07_core() {
+            return false;
+        }
         if self.swap_settlement && !self.swaps_s04_local() {
             return false;
         }

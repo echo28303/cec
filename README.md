@@ -52,10 +52,11 @@ Recent efficiency improvements are also merged. They reuse verified tree data, a
 
 The DPoS, viewing-key, native-swap and W03 wallet development branches are integrated into `main`.
 DPoS also reuses resident wallet work, paired snapshots and bounded provider reads
-under fresh authority checks. Its S06 qualification remains incomplete: the
-original uncertain fee, recovered payout spending, final reopen and signed-history
-accounting still require completion. The [current S06 continuation](https://github.com/echo28303/cec-support/blob/main/reports/CEC-DPoS/S06-P12/RESUME.md)
-records those limits. Integration does not enable public admission or activation.
+under fresh authority checks. The [S06 development closeout](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S06-P13/SUMMARY.md)
+records its completed isolated financial, recovery and stopped-replay scope.
+The DPoS review branch continues with [S07 verified evidence and historical
+monetary assessment](docs/dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
+S07's remaining P3 security/hold/clock gates and public activation stay separate.
 
 The selected NAM development plan is complete through its documentation handoff.
 Start with the [NAM contract and source map](docs/nam-contract.md),

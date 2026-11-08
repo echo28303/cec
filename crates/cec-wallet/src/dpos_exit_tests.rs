@@ -1265,3 +1265,7 @@ mod pool_closure;
 
 #[path = "dpos_redelegation_tests.rs"]
 mod redelegation;
+
+#[cfg(feature = "local-fault-tests")]
+#[path = "dpos_s07_tests.rs"]
+mod s07;

@@ -261,6 +261,19 @@ impl State {
         self.requests.get(&request)?.result.as_ref()
     }
     pub fn evidence_status(&self) -> EvidenceStatus {
+        if self.config.local_profile == s07_profile() {
+            return if self.evidence.iter().all(|observed| {
+                self.evidence_verdicts.iter().any(|record| {
+                    record.finalized_height == observed.finalized_height
+                        && record.verdict.identity == observed.identity
+                        && record.verdict.disposition != EvidenceDisposition::UnresolvedUnsupported
+                })
+            }) {
+                EvidenceStatus::Complete
+            } else {
+                EvidenceStatus::Unresolved
+            };
+        }
         // There is no supported
         // unrelated evidence class or penalty allocator; retain every observation
         // as an unresolved hold instead of guessing that an unknown key is safe.
@@ -320,6 +333,13 @@ impl State {
             reward_atoms: 0,
             fee_atoms: 0,
         });
+        let mut monetary = next.monetary.clone();
+        // Pure hypothetical economic DATA, never an authenticated block token.
+        // The incomplete-phase marker keeps this fold outside durable state.
+        let proposal_block = digest(
+            b"CEC/DPoS/hypothetical-economic-fold/v1",
+            &[&next.binding, &height.to_le_bytes()],
+        );
         let entry_ids = next
             .entries
             .iter()
@@ -329,6 +349,21 @@ impl State {
         for id in entry_ids {
             let pending = next.entries[&id].pending.clone();
             let q = entry::apply_entry(&mut next.pools, &pending)?;
+            if let Some(book) = monetary.as_mut() {
+                let result = entry::make_result(
+                    id,
+                    &next.entries[&id],
+                    height,
+                    next.seconds,
+                    next.nanos,
+                    proposal_block,
+                    Some(q.clone()),
+                );
+                next.economic_activate_entry(book, &result)?;
+                let mut accounts = next.pools.clone();
+                next.economic_sync(book, &mut accounts)?;
+                next.pools = accounts;
+            }
             next.transient_entry_units
                 .insert(id, (pending.pool, pending.role, q.units));
         }
@@ -341,9 +376,47 @@ impl State {
                     return Err(Reject::State);
                 }
                 if let RequestMode::Move(m) = &r.mode {
-                    let q = redelegation::apply_move(&mut next.pools, &r.pending, m.destination)?;
-                    next.transient_move_flows
-                        .insert(id, (r.pending.pool, m.destination, q.cost));
+                    if let Some(book) = monetary.as_mut() {
+                        let (_, _, result) = next.economic_move(
+                            book,
+                            id,
+                            &r,
+                            next.account(r.pending.pool)?.pool,
+                            next.account(m.destination)?.pool,
+                            height,
+                            next.seconds,
+                            next.nanos,
+                            proposal_block,
+                        )?;
+                        if let Some(quote) = result.quote {
+                            next.transient_move_flows
+                                .insert(id, (r.pending.pool, m.destination, quote.cost));
+                        }
+                        let mut accounts = next.pools.clone();
+                        next.economic_sync(book, &mut accounts)?;
+                        next.pools = accounts;
+                    } else {
+                        let q =
+                            redelegation::apply_move(&mut next.pools, &r.pending, m.destination)?;
+                        next.transient_move_flows
+                            .insert(id, (r.pending.pool, m.destination, q.cost));
+                    }
+                    continue;
+                }
+                if let Some(book) = monetary.as_mut() {
+                    next.economic_exit(
+                        book,
+                        id,
+                        &r,
+                        next.account(r.pending.pool)?.pool,
+                        height,
+                        next.seconds,
+                        next.nanos,
+                        proposal_block,
+                    )?;
+                    let mut accounts = next.pools.clone();
+                    next.economic_sync(book, &mut accounts)?;
+                    next.pools = accounts;
                     continue;
                 }
                 let p = next.account_mut(r.pending.pool)?;
@@ -356,6 +429,7 @@ impl State {
             next.history.insert(height, scheduled.powers);
             next.in_progress.as_mut().ok_or(Reject::State)?.effective = next.current.clone();
         }
+        next.monetary = monetary;
         next.validate()?;
         *self = next;
         Ok(())
@@ -363,6 +437,7 @@ impl State {
     /// ONLY the common ledger's authenticated finalized/replay path calls this.
     /// Ingest the complete native evidence set before E and any owner closure.
     /// The common ledger keeps this prepared clone private until finish and activation.
+    #[cfg(test)]
     pub(crate) fn begin_finalized(
         &mut self,
         height: u64,
@@ -372,6 +447,28 @@ impl State {
         evidence_hash: Id,
         evidence: &[ObservedEvidence],
     ) -> Result<BlockEffects> {
+        self.begin_finalized_checked(height, seconds, nanos, block, evidence_hash, evidence, None)
+    }
+    pub(crate) fn begin_finalized_checked(
+        &mut self,
+        height: u64,
+        seconds: u64,
+        nanos: u32,
+        block: Id,
+        evidence_hash: Id,
+        evidence: &[ObservedEvidence],
+        checked: Option<&crate::evidence_verifier::CheckedEvidenceBatch>,
+    ) -> Result<BlockEffects> {
+        if checked.is_some_and(|batch| {
+            !batch.matches_block(height, seconds, nanos, block, evidence_hash, evidence)
+        }) {
+            return Err(Reject::Context);
+        }
+        if (self.config.local_profile == s07_profile() && !evidence.is_empty() && checked.is_none())
+            || (self.config.local_profile != s07_profile() && checked.is_some())
+        {
+            return Err(Reject::Authorization);
+        }
         if (self.config.reward_only() && !evidence.is_empty())
             || self.in_progress.is_some()
             || height != self.height.checked_add(1).ok_or(Reject::Bounds)?
@@ -394,7 +491,11 @@ impl State {
                 || e.offense_height < next.config.initial_height
                 || e.offense_height > height
                 || e.offense_seconds > seconds
-                || next.evidence.iter().any(|old| old.identity == e.identity)
+                || next.evidence.iter().any(|old| {
+                    old.identity == e.identity
+                        && (next.config.local_profile != s07_profile()
+                            || old.finalized_height == height)
+                })
                 || next.evidence.len() >= MAX_CLAIMS
             {
                 return Err(Reject::Context);
@@ -432,6 +533,29 @@ impl State {
             next.current = scheduled.powers.clone();
             next.history.insert(height, scheduled.powers);
         }
+        // S07-M01's monetary population is the canonical beginning-of-height
+        // state, including scheduled activations. Offender attribution at this
+        // height must also use that now-effective authority. Owner operations
+        // and the height's rewards have not run.
+        if let Some(checked) = checked {
+            next.ingest_checked_evidence(height, block, evidence, checked.records())?;
+            let events = next
+                .serious_events
+                .values()
+                .filter(|event| event.finalized_height == height)
+                .cloned()
+                .collect::<Vec<_>>();
+            if !events.is_empty() {
+                let cuts = events
+                    .iter()
+                    .map(|event| (event.validator, event.attribution_height))
+                    .collect();
+                let (_, snapshots) = next.reconstruct_monetary(&cuts)?;
+                next.update_economic(|state, book| {
+                    state.economic_assess(book, &events, &snapshots)
+                })?;
+            }
+        }
         let effects = BlockEffects {
             validator_update: None,
             effective: next.current.clone(),
@@ -455,16 +579,32 @@ impl State {
             return self.settle_move(id);
         }
         let quote = self.account(r.pending.pool)?.pool;
-        let (pool, assets, result) = exit_result(
-            id,
-            &r,
-            quote,
-            self.height,
-            self.seconds,
-            self.nanos,
-            self.blocks.get(&self.height).ok_or(Reject::State)?.block,
-            self.config,
-        )?;
+        let (pool, assets, result) = if self.config.local_profile == s07_profile() {
+            let mut book = self.monetary.clone().ok_or(Reject::State)?;
+            let result = self.economic_exit(
+                &mut book,
+                id,
+                &r,
+                quote,
+                self.height,
+                self.seconds,
+                self.nanos,
+                self.blocks.get(&self.height).ok_or(Reject::State)?.block,
+            )?;
+            self.monetary = Some(book);
+            result
+        } else {
+            exit_result(
+                id,
+                &r,
+                quote,
+                self.height,
+                self.seconds,
+                self.nanos,
+                self.blocks.get(&self.height).ok_or(Reject::State)?.block,
+                self.config,
+            )?
+        };
         if !matches!(r.mode, RequestMode::Reserve { .. }) {
             let p = self.account_mut(r.pending.pool)?;
             p.pool = pool;
@@ -515,8 +655,10 @@ impl State {
         let allocations = registry::allocate(gross, &next.current)?;
         let authority = next.authority_snapshot(height)?.identity;
         let mut records = BTreeMap::new();
+        let mut monetary = next.monetary.clone();
         for (id, atoms) in allocations {
             let rate = next.commission_rate(id)?;
+            let net_partition = next.config.local_profile == s07_profile();
             let p = next.account_mut(id)?;
             // A zero allocation is a validated source row, never another conversion event.
             let accrual = if atoms == 0 {
@@ -529,7 +671,11 @@ impl State {
                     rate_carry: p.commission.rate_carry,
                 }
             } else {
-                rewards::accrue(
+                (if net_partition {
+                    rewards::accrue_net
+                } else {
+                    rewards::accrue
+                })(
                     p.pool,
                     p.commission.reserve,
                     Units::from_atoms(atoms)?,
@@ -559,6 +705,21 @@ impl State {
                 .funded_rewards
                 .checked_add(u128::from(Units::from_atoms(atoms)?.get()))
                 .ok_or(Reject::Bounds)?;
+            if let Some(book) = monetary.as_mut() {
+                next.economic_reward(
+                    book,
+                    id,
+                    height,
+                    next.blocks[&height].block,
+                    records.get(&id).ok_or(Reject::State)?,
+                )?;
+            }
+        }
+        if let Some(book) = monetary {
+            let mut accounts = next.pools.clone();
+            next.economic_sync(&book, &mut accounts)?;
+            next.pools = accounts;
+            next.monetary = Some(book);
         }
         let record = next.blocks.get_mut(&height).ok_or(Reject::State)?;
         record.reward_atoms = reward_atoms;
@@ -596,6 +757,16 @@ impl State {
                     next.blocks[&height].block,
                     None,
                 ));
+                if next.config.local_profile == s07_profile() {
+                    let result = next.entries[id]
+                        .result
+                        .as_ref()
+                        .ok_or(Reject::State)?
+                        .clone();
+                    next.update_economic(|state, book| {
+                        state.economic_activate_entry(book, &result)
+                    })?;
+                }
             }
             for id in &entries.scheduled {
                 next.entries
@@ -603,8 +774,18 @@ impl State {
                     .ok_or(Reject::State)?
                     .effective_height = Some(effective);
             }
-            let projection =
-                redelegation::projection(&next, &entries.accounts, &next.current, &ids, height)?;
+            let mut projected = next.clone();
+            if entries.monetary.is_some() {
+                projected.monetary = entries.monetary.clone();
+                projected.pools = entries.accounts.clone();
+            }
+            let projection = redelegation::projection(
+                &projected,
+                &entries.accounts,
+                &next.current,
+                &ids,
+                height,
+            )?;
             let powers = projection.powers;
             for id in &projection.no_moves {
                 let r = &next.requests[id];
@@ -624,6 +805,9 @@ impl State {
                     return Err(Reject::State);
                 };
                 m.result = Some(result);
+                if next.config.local_profile == s07_profile() {
+                    next.update_economic(|_, book| book.release_branches(2))?;
+                }
             }
             for id in &projection.scheduled {
                 let r = next.requests.get_mut(id).ok_or(Reject::State)?;
@@ -661,6 +845,9 @@ impl State {
         Ok(effects)
     }
     pub fn closure_metadata(&self, input: &Metadata) -> Result<Metadata> {
+        if self.config.local_profile == s07_profile() {
+            return self.economic_closure_at(input, self.height, self.seconds, false);
+        }
         self.closure_metadata_at(
             input,
             self.height,
@@ -676,6 +863,9 @@ impl State {
             return Err(Reject::Context);
         }
         let block = self.blocks.get(&height).ok_or(Reject::Context)?;
+        if self.config.local_profile == s07_profile() {
+            return self.economic_closure_at(input, height, block.seconds, true);
+        }
         self.closure_metadata_at(
             input,
             height,
@@ -774,6 +964,11 @@ pub(super) fn exit_result(
     let mut metadata = r.pending.clone();
     metadata.class = Class::Exit;
     metadata.reservation = [0; 32];
+    if config.local_profile == s07_profile() {
+        // Authenticated existing request identity disambiguates equal-value
+        // same-origin exits; its earlier lineage remains in request.pending.
+        metadata.target_lineage = id;
+    }
     metadata.units = assets;
     metadata.effective_height = height;
     metadata.maturity_seconds = u128::from(

@@ -28,4 +28,6 @@ pub use tendermint_proto::v0_38::abci as native_messages;
 #[cfg(test)]
 mod nam_fixtures;
 #[cfg(test)]
+mod s07_evidence_tests;
+#[cfg(test)]
 mod swaps_native_tests;

@@ -58,6 +58,144 @@ and time limits to expire; the local 4096-block retention does not extend CEC's
 configured finalization deadline. Observed unsupported evidence retains a hold.
 This profile does not qualify general slashing or recovery from a halted chain.
 
+## S07: authenticated evidence at DEVELOPMENT scope
+
+The separate `cec-network-dpos-s07-core-v1` profile uses five-block epochs and
+the ordinary five/six/seven-day trust/evidence/unbonding windows. It has no native
+or public admission. The original I5/S06/swaps profiles and frozen observer pins
+retain their existing contracts. The retained S07-P1 result established immutable
+references without monetary effects. S07-M01 separately approves the P2 closed
+monetary construction described below; it grants no native activation.
+
+`ApplicationGenesis::load_s07_component` selects the dedicated
+`abci-observer-s07-evidence-lock.json` executable, built from pinned CometBFT
+v0.38.26 (`94d77f9f51a72e2b7d832798859f6222f08028f8`). The existing bounded
+process runner now lives in `cec-ledger::native_verifier`, shared with ABCI.
+Every S07 ledger preparation, including an empty supplied evidence list, verifies
+the exact retained signed history. Only that completed process can create the
+nonserializable checked batch. `NativeBlockInput`, streamed verdict JSON and
+decoded public state remain DATA. The Rust boundary joins genesis, chain,
+parent application hash, containing block/time, full current/next powers,
+evidence-root digest and every original observation. Reopen and journal replay
+repeat this verification against the independently selected retained directory;
+another directory cannot silently supply missing dependencies.
+
+The Go boundary shares one proof checker between public replay and live-block
+inspection, with complete canonical historical headers, effective validator sets,
+commit signatures, original evidence bytes and native EvidenceHash inclusion.
+Historical attribution uses the successor block's authenticated `LastCommit`;
+an alternative valid RPC commit certificate cannot change the selected event.
+It invokes the pinned `VerifyDuplicateVote` and `VerifyLightClientAttack`, checks
+basic validity, reference time, native expiry and prior inclusion, and derives
+offenders from cryptographic attribution. The live S07 application remains closed;
+signed fixture histories and the live-adapter component check are not native
+consensus acceptance. Empty attribution remains distinct from unsupported or
+missing history. Missing dependencies in the complete offline closure refuse.
+
+For each stable pool/validator identity, eligible attributable evidence first
+included at the earliest finalized height competes by ascending
+`(reference_height, category_code, SHA256(canonical_evidence_bytes),
+historical_consensus_key_bytes)`. Codes are 1 for DuplicateVote and 2 for
+attributable LightClientAttack; fixed byte strings use unsigned lexicographic
+order. Historical consensus key and exact power join to the historical stable
+identity. The immutable reference binds genesis/configuration/rule, original
+evidence and historical context, and containing block/height/root. The immutable
+reference retains the offender's attribution height separately from the common
+reference height. Monetary status is derived from its assessment and collection
+records; selection alone means `ASSESSMENT_PENDING`. Later proofs, key aliases and repeated categories retain
+audit history without replacing the first reference. No runtime rotation is added.
+
+CEC eligibility is inclusive at `finalized_time <= reference_time + 6 days`,
+including nanoseconds. Native expiry independently requires both block age and
+duration to exceed the pinned thresholds at the prior committed context. Late,
+non-attributable, duplicate and unresolved dispositions remain visible. All
+unsupported observations keep affected payout/evidence guards closed; verification
+alone is not clearance. Withholding evidence before its first finalized inclusion can
+influence the selected reference. Sorting offers no censorship guarantee.
+
+S07 stores bounded verdicts and references in the existing staking state/pages
+and atomic Stage/Activate writer. Original raw proofs remain in the retained
+public block closure rather than being copied into every verdict. Immutable
+historical headers/sets are reused within one authenticated batch, never across
+requests as mutable authority. The component complete-closure request retains
+the existing 2048-block and 64 MiB bounds and 128 KiB response metadata bound;
+oversized or incomplete inputs refuse. This is not a new native stopping rule.
+
+### S07-P2 monetary construction (S07-M01)
+
+S07-M01 is approved for closed CORE, genuine cryptographic and guarded-archive
+DEVELOPMENT only. Its economic reference is the sealed offender attribution
+height's canonical beginning-of-height state, after scheduled activations and
+before evidence deductions, owner operations and rewards. DuplicateVote uses its
+verified voting height. LightClientAttack preserves common, conflicting, trusted
+and attribution heights separately; a common height cannot replace the actual
+offender attribution or select a fork's account values.
+
+Accepted funding, genesis entitlements, commission accrual and public economic
+lineage define the exposure partition. The partition owns actual net assets.
+Genesis continuation now retains its already public entitlement origin instead
+of the older common pool cohort. This adds economic-origin correlation to public
+continuation metadata. Separate deposits remain distinct even for the same owner;
+there is no owner-key registry, stable private-owner identifier or future-nullifier
+index. Commission prefixes select their canonical dated accrual origins, so
+materializing a prefix cannot change when its value became accountable.
+S07 Exit/Resolved metadata also carries its accepted exit request in the existing
+lineage field. This distinguishes equal-sized exits with different rounding
+allocations; the retained request preserves their original ancestry.
+
+An event fixes `N = floor(B / 20)` once from its liable whole-quanta estate B.
+Q remains 4096 quanta per native atom. Exact integer largest-remainder allocation
+uses historical origin-ID byte order for ties. Estate valuation and allocation
+each have a separate error of less than one quantum per group. `B mod 20` is
+uncharged theoretical fractional value retained by the original holdings, never
+treasury cash. A private note split does not create another assessment or floor.
+
+Immutable public branch ancestry limits collection to descendants that actually
+participated at the reference cut. Earlier effective exits are exempt; later
+exits and direct-move destination/residual branches retain one source obligation.
+Different validators' events remain independent and run in finalized-inclusion,
+then canonical event-ID order. Aggregate available attributable collateral before
+allocation, collect at most the fixed remaining debt, and retain any shortfall.
+New deposits, unrelated interests and prior lawful payouts cannot pay that debt.
+
+Actual beneficial debit and equal locked Treasury credit belong to the common
+Stage/Activate transition. Treasury is counted once in current stock. Assessed
+but uncollected debt is not an asset. For penalty effects alone,
+`accountable asset reduction = treasury increase`; issued, burned and fee totals
+do not change. Pool conservation includes actual penalty outflows and the existing
+cross-pool flows, which cancel globally. Surviving net assets govern rewards,
+minimum compliance and claim values.
+
+Original private claim shares remain immutable. The partition separately records
+bounded economic-share weights for current beneficial value; these are rights,
+not a second balance. A positive bonded deduction sets weights from the estate's
+surviving net quanta. An actual mandatory partial exit or move also sets weights
+from current owned quanta when necessary to represent the split; that boundary
+transfers no value between holders. Subsequent rewards and priced entry use the
+cumulative backing/economic-supply ratio between these economic boundaries.
+Repeated small rewards therefore cannot compound independently rounded group
+balances or starve a small interest. A pending partial completion retains every
+rounding remainder in its original lineage and cannot become unrepresentable
+merely because an intervening penalty changed those weights. Private note splits,
+merges, reward blocks and commission accrual do not trigger this rebasing.
+
+Supported closure rechecks the current claim-specific history and owned adjustment,
+then its original maturity and carried source obligations. Reduced Settle/Redeem
+does not rewrite an old claim commitment, restart unbonding or release UNKNOWN
+reservations. A zero-value terminal right retains its history. Archive imports
+remain guarded and authenticate their own complete public and private closure.
+An entirely unbacked pool with still-emitted signing power cannot receive an
+unallocated subsidy. That case refuses; P2 does not supply the P3 security
+transition needed to resolve it. The representative monetary fixture retains
+four solvent validator identities.
+
+General unresolved-evidence finite holds, censorship and clock/halt handling,
+tombstone/key exclusion and expedited H+2 composition remain explicit P3 gates.
+P2 approves no discretionary hold, invented expiry, production indefinite-hold
+policy, treasury payout or public/native admission. General rotation/failover
+remains S08. The P2 report distinguishes construction tests from the completed
+maintained monetary composition; S07 as a whole is not complete at P2.
+
 A restart reopens the same guarded node, monetary state, original identities,
 scheduled/history state and private signing history. Restoring the offline
 owner uses its original saved recovery material, authenticated PNDR services and

@@ -3,7 +3,11 @@
 mod accountant;
 mod codec;
 mod entry;
+mod evidence;
 mod horizon;
+mod monetary;
+mod monetary_capacity;
+mod monetary_state;
 mod redelegation;
 mod registry;
 mod reserve;
@@ -23,6 +27,12 @@ use cec_nam::{
 };
 pub use codec::MAX_STATE_BYTES;
 pub use entry::{EntryQuote, EntryRecord, EntryResult, funded_entry_core_profile};
+pub use evidence::{
+    EvidenceCategory, EvidenceDisposition, EvidenceOffender, EvidenceVerdict,
+    FinalizedEvidenceVerdict, MAX_EVIDENCE_OFFENDERS, SeriousAssessment, SeriousEventReference,
+    s07_profile,
+};
+pub use monetary_state::MonetaryAssessment;
 pub use redelegation::{MoveQuote, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
@@ -57,14 +67,17 @@ impl Config {
     /// Epoch cadence is authenticated by the selected local profile identity.
     /// Other profiles retain their established 240-block schedule.
     pub fn epoch_blocks(self) -> u64 {
-        if self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity() {
+        if self.local_profile == s07_profile() {
+            5
+        } else if self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity() {
             cec_core::pndr_s28_capacity::DposS06Local::EPOCH_BLOCKS
         } else {
             EPOCH
         }
     }
     pub fn funded_entry(self) -> bool {
-        self.local_profile == funded_entry_core_profile()
+        self.local_profile == s07_profile()
+            || self.local_profile == funded_entry_core_profile()
             || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
     }
     pub fn financial_handover(self) -> bool {
@@ -112,7 +125,9 @@ impl Config {
             || self.local_profile == reserve_core_profile()
     }
     fn commission_enabled(self) -> bool {
-        self.local_profile == commission_core_profile() || self.financial_handover()
+        self.local_profile == s07_profile()
+            || self.local_profile == commission_core_profile()
+            || self.financial_handover()
     }
     pub fn reward_only(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
@@ -126,6 +141,7 @@ impl Config {
             || self.protocol_minimum == 0
             || (self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && self.local_profile != commission_core_profile()
+                && self.local_profile != s07_profile()
                 && !self.financial_handover()
                 && self.local_profile != cec_core::pndr_s28_capacity::DposP3Local::identity())
             || (self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
@@ -135,6 +151,10 @@ impl Config {
                     self.unbonding_seconds,
                 )
                 .is_none())
+            || (self.local_profile == s07_profile()
+                && (self.trust_seconds != TRUST_SECONDS
+                    || self.evidence_seconds != EVIDENCE_SECONDS
+                    || self.unbonding_seconds != UNBONDING_SECONDS))
             || self.trust_seconds == 0
             || u128::from(self.trust_seconds) * 6 != u128::from(self.evidence_seconds) * 5
             || u128::from(self.trust_seconds) * 7 != u128::from(self.unbonding_seconds) * 5
@@ -170,6 +190,12 @@ pub struct State {
     schedules: BTreeMap<u64, scheduler::Scheduled>,
     history: BTreeMap<u64, Vec<Power>>,
     evidence: Vec<ObservedEvidence>,
+    evidence_verdicts: Vec<FinalizedEvidenceVerdict>,
+    serious_events: BTreeMap<Id, SeriousEventReference>,
+    // S07's actual net economic partition. Pool totals remain checked sums;
+    // no gross balance or uncollected-debt receivable is a monetary asset.
+    monetary: Option<monetary::MonetaryBook>,
+    monetary_debits: Vec<monetary_state::EconomicDebit>,
     in_progress: Option<BlockEffects>,
     // Proposal-only source fold; never encoded or interpreted as finalized results.
     transient_reserve_captures: BTreeMap<Id, (Id, u64, Units)>,
@@ -358,7 +384,7 @@ impl State {
         }
         let mut history = BTreeMap::new();
         history.insert(config.initial_height, current.clone());
-        let state = Self {
+        let mut state = Self {
             genesis: genesis.clone(),
             config,
             binding,
@@ -385,11 +411,18 @@ impl State {
             schedules: BTreeMap::new(),
             history,
             evidence: vec![],
+            evidence_verdicts: vec![],
+            serious_events: BTreeMap::new(),
+            monetary: None,
+            monetary_debits: Vec::new(),
             in_progress: None,
             transient_reserve_captures: BTreeMap::new(),
             transient_move_flows: BTreeMap::new(),
             transient_entry_units: BTreeMap::new(),
         };
+        if config.local_profile == s07_profile() {
+            state.monetary = Some(state.initial_monetary_book()?);
+        }
         state.validate()?;
         Ok(state)
     }
@@ -542,7 +575,14 @@ impl State {
             target_lineage: [0; 32],
             move_lineage: [0; 32],
             exposures: vec![cec_nam::dpos::Exposure::new(
-                self.account(e.pool)?.cohort,
+                if self.config.local_profile == s07_profile() {
+                    // Economic funding origin, already public in Adopt. It is
+                    // distinct for separate funding, including the same owner.
+                    // No owner key or future claim nullifier enters this book.
+                    e.identity
+                } else {
+                    self.account(e.pool)?.cohort
+                },
                 Units::from_atoms(e.amount)?,
             )],
         })
@@ -691,6 +731,10 @@ impl State {
     pub fn native_completion_reserve(&self) -> usize {
         self.reserved_slots as usize + self.reserve_record_slots()
     }
+    fn claim_reserved_slots(&self, metadata: &Metadata) -> u32 {
+        if self.config.local_profile == s07_profile() && metadata.class == Class::Mature && metadata.units == Units::ZERO { 0 }
+        else { metadata.reserved_slots() }
+    }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
         self.validate_completion_counters()?;
@@ -776,7 +820,9 @@ impl State {
                 .and_then(|v| v.checked_add(transfer_in))
                 .and_then(|v| v.checked_sub(transfer_out))
                 .ok_or(Reject::Bounds)?;
-            if p.operator.checked_add(p.delegation)? != p.pool.supply || assets != funded {
+            let outflow = self.monetary.as_ref().and_then(|book| book.penalty_outflows.get(id)).map_or(0, |value| u128::from(value.get()));
+            if (self.config.local_profile != s07_profile() && p.operator.checked_add(p.delegation)? != p.pool.supply)
+                || assets.checked_add(outflow) != Some(funded) {
                 return Err(Reject::State);
             }
             total = total
@@ -818,6 +864,15 @@ impl State {
                 return Err(Reject::State);
             }
         }
+        if let Some(book) = &self.monetary {
+            if self.config.local_profile != s07_profile() { return Err(Reject::State); }
+            book.validate()?;
+            self.check_monetary_capacity(book)?;
+            let mut expected = self.pools.clone();
+            self.economic_sync(book, &mut expected)?;
+            if expected != self.pools { return Err(Reject::State); }
+            total = total.checked_add(u128::from(book.treasury.get())).ok_or(Reject::Bounds)?;
+        } else if self.config.local_profile == s07_profile() { return Err(Reject::State); }
         if total > u128::from(cec_nam::dpos::MAX) {
             return Err(Reject::Bounds);
         }
