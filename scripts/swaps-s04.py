@@ -373,8 +373,9 @@ class Journey(base.Journey):
         phase(self.capture,self.roles,name,target,native_ready=native_ready if release else None,
               restore_wrapper=self.restore_sandbox if restore else None,completed_without_ready=completed_without_ready,**extra)
 
-    def snapshot(self,name,owners=(0,1,2)):
+    def snapshot(self,name,owners=(0,1,2),height=None):
         root = base.ROOT
+        need(height is None or type(height) is int and 0 < height < 4095, 'S04_FINITE_NATIVE_CUT')
         retained = [root/f's04-{name}-reopened-owner-{owner}-snapshot.json' for owner in owners]
         audits = [root/'results'/f'state-{name}-{owner}.json' for owner in owners]
         present = [os.path.lexists(p) for p in (*retained,*audits)]
@@ -383,11 +384,11 @@ class Journey(base.Journey):
         # audit or run another observation at a newer cut.
         need(not any(present) or all(present), 'S04_PARTIAL_SNAPSHOT_CONTINUE_ORIGINAL_CUT')
         if not any(present):
-            target = max(1,self.height()-1)
+            target = max(1,self.height()-1) if height is None else height
             for owner in owners:
                 self.step('snapshot',target,CEC_SWAPS_S04_LABEL=name,CEC_SWAPS_S04_OWNER=str(owner))
         need(all(p.is_file() and not p.is_symlink() for p in (*retained,*audits)), 'S04_COMPLETE_SNAPSHOT_AUDIT_PAIR')
-        rows = []
+        rows, contexts = [], []
         for owner,path,audit in zip(owners,retained,audits):
             row,state = read(path),read(audit)
             need(isinstance(row,dict) and isinstance(state,dict)
@@ -396,11 +397,37 @@ class Journey(base.Journey):
             need(type(row.get('height')) is int and 0 < row['height'] < 4095
                  and type(state.get('height')) is int and state['height'] == row['height']
                  and row.get('owner') == DEVICES[owner], 'S04_SNAPSHOT_AUDIT_OWNER_AND_CUT')
+            need(height is None or row['height'] == height, 'S04_SNAPSHOT_EXPLICIT_CUT')
             need(isinstance(row.get('state_hash'),str) and len(row['state_hash']) == 64
                  and all(c in '0123456789abcdef' for c in row['state_hash']), 'S04_SNAPSHOT_STATE_HASH')
+            context = state.get('native_context')
+            need(isinstance(context,dict) and context, 'S04_SNAPSHOT_NATIVE_CONTEXT')
+            contexts.append(base.encoded(context))
             rows.append(row)
         need(len({(row['height'],row['state_hash']) for row in rows}) == 1, 'S04_SNAPSHOT_SHARED_CUT')
+        need(len(set(contexts)) == 1, 'S04_SNAPSHOT_SHARED_NATIVE_CONTEXT')
         return rows
+
+    def final_snapshots(self):
+        # The last transfer already reopened and audited Bob and Carol. Keep
+        # those actual captures and bring Alice to their cut, never a newer one.
+        root = base.ROOT
+        evidence = {actor:dict(snapshot=f's04-{name}-reopened-owner-{owner}-snapshot.json',
+                               audit=f'results/state-{name}-{owner}.json')
+                    for owner,actor,name in ((0,'alice','final'),(1,'bob','refund-onward-received'),
+                                             (2,'carol','refund-onward-received'))}
+        need(all(os.path.lexists(root/path) for actor in ('bob','carol')
+                 for path in evidence[actor].values()), 'S04_FINAL_RETAINED_ONWARD_PAIRS')
+        onward = self.snapshot('refund-onward-received',(1,2))
+        final = self.snapshot('final',(0,),height=onward[0]['height'])+onward
+        need(len({(row['height'],row['state_hash']) for row in final}) == 1,
+             'S04_FINAL_AUTHENTICATED_SHARED_CUT')
+        states = [read(root/evidence[actor]['audit']) for actor in ROLES]
+        need(len({base.encoded(state['native_context']) for state in states}) == 1,
+             'S04_FINAL_AUTHENTICATED_SHARED_CONTEXT')
+        need(all(state.get('restored') is (owner == 1) for owner,state in enumerate(states)),
+             'S04_FINAL_ORIGINAL_AND_RESTORED_OWNERS')
+        return final, evidence
 
     def command(self,label,owner,operation,drop=False,original_label=None):
         root = base.ROOT
@@ -673,8 +700,7 @@ class Journey(base.Journey):
             self.included(refund_tx)
             payout = self.payout('refund-payout',1,refund_tx,TOKEN,250)
             refund_onward,_ = self.transfer('refund-onward',1,2,TOKEN,250,payout)
-            final = self.snapshot('final')
-            need(len({row['height'] for row in final}) == 1 and len({row['state_hash'] for row in final}) == 1, 'S04_FINAL_AUTHENTICATED_SHARED_CUT')
+            final, final_evidence = self.final_snapshots()
             at = final[0]['height']
             fees = self.plan['offered_fee_atoms']
             expected = {'alice':{CEC:1000-800-3*fees,TOKEN:400},
@@ -687,7 +713,7 @@ class Journey(base.Journey):
             need(len(set(effects)) == 8, 'S04_EIGHT_DISTINCT_APPROVED_EFFECTS')
             need(sum(int(row['balances'].get(CEC,0)) for row in final) == 1100-8*fees, 'S04_ALL_EXPLICIT_CEC_FEES_ACCOUNTED')
             self.history(at+1)
-            save(root/'journey-result.json',dict(status='PASS',checked_height=at,signed_successor=at+1,
+            save(root/'journey-result.json',dict(status='PASS',checked_height=at,signed_successor=at+1,final_evidence=final_evidence,
                 claim_transaction=claim_tx,claim_onward=claim_onward,refund_funding=fund_tx,refund_transaction=refund_tx,
                 refund_onward=refund_onward,original_kit_sha256=sha(root/'saved-recovery/bob-original-kit'),
                 original_card_sha256=sha(root/'saved-recovery/bob-original-card.json'),lost_ack_sha256=sha(root/'claim-lost-ack.json'),

@@ -1022,15 +1022,17 @@ class S04SnapshotChecks(unittest.TestCase):
         self.journey.height = lambda: self.fail('retained evidence must not poll native state')
         self.journey.step = lambda *args, **kwargs: self.fail('retained evidence must not launch another phase')
 
-    def pair(self, owner=1, height=7):
+    def pair(self, owner=1, height=7, name='retained'):
         # Synthetic readback DATA only; these tests do not establish native
         # authentication, wallet recovery or financial completion.
         snapshot = dict(height=height, owner=self.driver.DEVICES[owner], state_hash='11'*32,
                         balances={}, notes=[])
-        state = dict(height=height, consensus_time=dict(seconds=123, nanos=0), native_context={},
+        context = dict(nam={field:[index]*32 for index,field in enumerate(('bootstrap','genesis','proof','policy'),1)},
+                       network=[5]*32, configuration=[6]*32, suite=1, profile=[7]*32, engine_genesis=[8]*32)
+        state = dict(height=height, consensus_time=dict(seconds=123, nanos=0), native_context=context,
                      disk_reopened=True, restored=owner == 1, trade_ids=[], trade_closure_audited=True)
-        snapshot_path = self.root/f's04-retained-reopened-owner-{owner}-snapshot.json'
-        state_path = self.root/'results'/f'state-retained-{owner}.json'
+        snapshot_path = self.root/f's04-{name}-reopened-owner-{owner}-snapshot.json'
+        state_path = self.root/'results'/f'state-{name}-{owner}.json'
         snapshot_path.write_text(json.dumps(snapshot))
         state_path.write_text(json.dumps(state))
         return snapshot, state, snapshot_path, state_path
@@ -1098,6 +1100,74 @@ class S04SnapshotChecks(unittest.TestCase):
         self.journey.height = lambda: self.fail('partial evidence must not select a new cut')
         self.journey.step = lambda *args, **kwargs: self.fail('partial evidence must not restart')
         self.refused('S04_PARTIAL_SNAPSHOT_CONTINUE_ORIGINAL_CUT')
+
+    def test_final_reuses_onward_pairs_and_only_observes_alice_at_their_cut(self):
+        onward = [self.pair(owner, name='refund-onward-received')[0] for owner in (1,2)]
+        original = {path: path.read_bytes() for path in self.root.rglob('*.json')}
+        calls = []
+        def observe(name, height, **extra):
+            calls.append((name, height, extra))
+            self.pair(int(extra['CEC_SWAPS_S04_OWNER']), height, extra['CEC_SWAPS_S04_LABEL'])
+        self.journey.step = observe
+        rows, evidence = self.journey.final_snapshots()
+        self.assertEqual(calls, [('snapshot',7,dict(CEC_SWAPS_S04_LABEL='final',CEC_SWAPS_S04_OWNER='0'))])
+        self.assertEqual(rows[1:], onward)
+        self.assertEqual([row['owner'] for row in rows], ['p','q','r'])
+        self.assertEqual(evidence, {
+            'alice':dict(snapshot='s04-final-reopened-owner-0-snapshot.json',audit='results/state-final-0.json'),
+            'bob':dict(snapshot='s04-refund-onward-received-reopened-owner-1-snapshot.json',audit='results/state-refund-onward-received-1.json'),
+            'carol':dict(snapshot='s04-refund-onward-received-reopened-owner-2-snapshot.json',audit='results/state-refund-onward-received-2.json')})
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+        self.assertEqual({path.relative_to(self.root).as_posix() for path in self.root.rglob('*.json')},
+                         {path for pair in evidence.values() for path in pair.values()})
+        self.journey.step = lambda *args, **kwargs: self.fail('completed final pairs must be reused')
+        self.assertEqual(self.journey.final_snapshots(), (rows, evidence))
+
+    def test_final_requires_completed_onward_pairs_before_any_alice_work(self):
+        with self.assertRaisesRegex(RuntimeError, 'S04_FINAL_RETAINED_ONWARD_PAIRS'):
+            self.journey.final_snapshots()
+        self.pair(2, name='refund-onward-received')
+        for missing in (2,3):
+            with self.subTest(missing=missing):
+                self.pair(1, name='refund-onward-received')[missing].unlink()
+                with self.assertRaisesRegex(RuntimeError, 'S04_FINAL_RETAINED_ONWARD_PAIRS'):
+                    self.journey.final_snapshots()
+        _, state, _, path = self.pair(1, name='refund-onward-received')
+        state['trade_closure_audited'] = False
+        path.write_text(json.dumps(state))
+        with self.assertRaisesRegex(RuntimeError, 'S04_COMPLETED_SNAPSHOT_AUDIT'):
+            self.journey.final_snapshots()
+
+    def test_final_refuses_different_alice_cut_state_or_context_without_rewind(self):
+        for owner in (1,2):self.pair(owner, name='refund-onward-received')
+        for height, changed, code in ((6,None,'S04_SNAPSHOT_EXPLICIT_CUT'),
+                                      (8,None,'S04_SNAPSHOT_EXPLICIT_CUT'),
+                                      (7,'state','S04_FINAL_AUTHENTICATED_SHARED_CUT'),
+                                      (7,'context','S04_FINAL_AUTHENTICATED_SHARED_CONTEXT'),
+                                      (7,'restored','S04_FINAL_ORIGINAL_AND_RESTORED_OWNERS')):
+            with self.subTest(height=height, changed=changed):
+                row, state, snapshot, audit = self.pair(0, height, 'final')
+                if changed == 'state':
+                    row['state_hash'] = '22'*32
+                    snapshot.write_text(json.dumps(row))
+                if changed == 'context':
+                    state['native_context']['engine_genesis'] = [9]*32
+                    audit.write_text(json.dumps(state))
+                if changed == 'restored':
+                    state['restored'] = True
+                    audit.write_text(json.dumps(state))
+                original = {path: path.read_bytes() for path in self.root.rglob('*.json')}
+                with self.assertRaisesRegex(RuntimeError, code):self.journey.final_snapshots()
+                self.assertEqual({path: path.read_bytes() for path in self.root.rglob('*.json')}, original)
+
+    def test_snapshot_refuses_missing_or_mixed_native_contexts(self):
+        self.pair(0)
+        for context in (None, {}, {'engine_genesis':[9]*32}):
+            with self.subTest(context=context):
+                _, state, _, path = self.pair(1)
+                state['native_context'] = context
+                path.write_text(json.dumps(state))
+                self.refused('S04_SNAPSHOT_SHARED_NATIVE_CONTEXT' if context else 'S04_SNAPSHOT_NATIVE_CONTEXT', (0,1))
 
 
 if __name__ == '__main__':
