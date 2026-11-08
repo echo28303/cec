@@ -425,6 +425,32 @@ impl Core {
             false,
             Some(later),
             10_000_000,
+            100_000_000,
+        )
+    }
+    /// P4 isolates reward redistribution from a dominant removed source to
+    /// small surviving pools. These are genuine genesis funding parameters.
+    pub fn new_s07_p4(
+        root: &Path,
+        old: FieldBytes,
+        later: FieldBytes,
+        operator: FieldBytes,
+    ) -> Self {
+        assert!(cfg!(feature = "local-fault-tests"));
+        assert!(old != later && old != operator && later != operator);
+        Self::new_mode_with_s07_principal(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            1_000_000_000_000,
+            6,
         )
     }
     fn new_mode(
@@ -451,6 +477,7 @@ impl Core {
             entry,
             s07,
             1_200_000_000,
+            100_000_000,
         )
     }
     fn new_mode_with_s07_principal(
@@ -465,6 +492,7 @@ impl Core {
         entry: bool,
         s07: Option<FieldBytes>,
         s07_principal: u64,
+        s07_self_bond: u64,
     ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
@@ -710,6 +738,8 @@ impl Core {
                                 1
                             } else if !delegation && r.registration.pool == own_pool {
                                 1_000_000_000
+                            } else if s07.is_some() {
+                                s07_self_bond
                             } else {
                                 100_000_000
                             },

@@ -382,9 +382,11 @@ pub(super) struct RequestProjection {
     pub no_moves: Vec<Id>,
 }
 /// Both scheduling and durable replay use this exact canonical projection.
-/// H+1 is not an epoch boundary. Its only effective book changes are funded
-/// rewards/commission. Incoming and outgoing move sets are disjoint; all moves
-/// precede ordinary exits, each group in request-nullifier order.
+/// H+1 is not an epoch boundary, but may activate a previously emitted security
+/// correction and collect penalties as well as rewards/commission. The reward
+/// ceiling must use that already-promised H+1 authority. It is not a lower-bound
+/// proof against every intervening monetary debit. Incoming and outgoing move
+/// sets are disjoint; moves precede ordinary exits in request-nullifier order.
 pub(super) fn projection(
     state: &State,
     accounts: &BTreeMap<Id, PoolAccount>,
@@ -429,7 +431,15 @@ pub(super) fn projection(
         .checked_sub(total)
         .ok_or(Reject::Bounds)?)
         / u128::from(Q);
-    let power_sum = current.iter().try_fold(0u128, |s, p| {
+    // Use the supplied chronological replay state, not authority_at(): durable
+    // reconstruction retains final block records alongside historical schedules.
+    let reward_height = height.checked_add(1).ok_or(Reject::Bounds)?;
+    let reward_powers = state
+        .schedules
+        .range(..=reward_height)
+        .next_back()
+        .map_or(current, |(_, scheduled)| scheduled.powers.as_slice());
+    let power_sum = reward_powers.iter().try_fold(0u128, |s, p| {
         s.checked_add(u128::from(p.power)).ok_or(Reject::Bounds)
     })?;
     for id in ids {
@@ -443,6 +453,10 @@ pub(super) fn projection(
             .iter()
             .find(|p| p.pool == m.destination)
             .map(|p| u128::from(p.power));
+        let reward_power = reward_powers
+            .iter()
+            .find(|p| p.pool == m.destination)
+            .map_or(0, |p| u128::from(p.power));
         let evidence_clear = if monetary.is_some() {
             state.claim_evidence_clear(&r.pending, height)?
         } else {
@@ -466,7 +480,7 @@ pub(super) fn projection(
             && !destinations.contains(&r.pending.pool)
             && !sources.contains(&m.destination);
         if safe {
-            let ap = gross * dp.ok_or(Reject::State)?;
+            let ap = gross * reward_power;
             let allocation = ap / power_sum + u128::from(ap % power_sum != 0);
             let backing = u128::from(destination.pool.backing.get()) + allocation * u128::from(Q);
             let supply = u128::from(destination.pool.supply.get());

@@ -443,6 +443,7 @@ fn replay_error_class(error: &cec_abci::observer::ReplayError) -> &'static str {
         ReplayError::Ledger(_) => "LEDGER",
         ReplayError::Evidence => "EVIDENCE",
         ReplayError::ProtectedState => "PROTECTED_STATE",
+        ReplayError::Halted => "HALTED",
         ReplayError::PagedAttempt { .. } => "PAGED_ATTEMPT",
         ReplayError::Observed { source, .. } => replay_error_class(source),
     }

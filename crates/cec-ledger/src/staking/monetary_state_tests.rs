@@ -420,6 +420,10 @@ fn s07_state_scheduled_positive_partial_and_full_moves_replay_original_source() 
 }
 
 fn evidence_at_next_block(state: &mut State, pool: Id, identity: u8) {
+    evidence_with_reward(state, pool, identity, 0);
+}
+
+fn evidence_with_reward(state: &mut State, pool: Id, identity: u8, reward: u64) {
     let height = state.height + 1;
     let historical = state
         .authority_at(1)
@@ -477,7 +481,115 @@ fn evidence_at_next_block(state: &mut State, pool: Id, identity: u8) {
             Some(&token),
         )
         .unwrap();
-    finish(state, 0);
+    finish(state, reward);
+}
+
+#[test]
+fn s07_p4_queued_security_reward_bound() {
+    const REWARD: u64 = 4_000_000;
+    for (amount, positive) in [(1053, false), (1_000_000_000_000_000, true)] {
+        let mut state = initial();
+        let old = state
+            .initial_metadata(monetary_fixture().delegator)
+            .unwrap();
+        let destination = state
+            .pool_ids()
+            .into_iter()
+            .find(|p| *p != old.pool && state.commission_rate(*p).unwrap() == 0)
+            .unwrap();
+        begin(&mut state, 1, 1);
+        let id = scalar(43).bytes();
+        let outputs = state
+            .requested_move_metadata(&old, u(amount), destination, id)
+            .unwrap();
+        let pending = outputs.last().unwrap().clone();
+        let mut claim = statement(&state, Action::RequestMove, 43, vec![old.clone()], outputs);
+        claim.move_destination = Some(destination);
+        state.check(&claim).unwrap();
+        let before = state.clone();
+        state.requests.insert(
+            id,
+            Request {
+                mode: RequestMode::Move(redelegation::MoveRecord {
+                    destination,
+                    projection: None,
+                    result: None,
+                }),
+                statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
+                pending: pending.clone(),
+                requested_height: 1,
+                requested_seconds: 1,
+                effective_height: None,
+                result: None,
+                realized: false,
+            },
+        );
+        reserve_for_statement(&mut state, &claim, 0);
+        apply_claim_data(&mut state, &before, &claim);
+        finish(&mut state, REWARD);
+        for height in 2..=3 {
+            begin(&mut state, height, height);
+            finish(&mut state, REWARD);
+        }
+        evidence_with_reward(&mut state, old.pool, 89, REWARD); // H-1=4, correction at 6
+        begin(&mut state, 5, 5);
+        finish(&mut state, REWARD);
+        let RequestMode::Move(record) = &state.requests[&id].mode else {
+            unreachable!()
+        };
+        eprintln!(
+            "P4 H5 projection={:?} source={} destination={:?}",
+            record.projection,
+            state.owned_assets(&pending).unwrap().get(),
+            state.pool_for(destination).unwrap()
+        );
+        if !positive {
+            let book = state.monetary.as_ref().unwrap();
+            assert_eq!(
+                state.economic_lower_assets(book, &pending).unwrap(),
+                u(1000)
+            );
+            let mut predecessor = pending.clone();
+            predecessor.units = u(1052);
+            predecessor.exposures[0].basis = u(1052);
+            assert_eq!(
+                state.economic_lower_assets(book, &predecessor).unwrap(),
+                u(999)
+            );
+        }
+        assert_eq!(record.projection.is_some(), positive);
+        assert_eq!(
+            state.requests[&id].effective_height,
+            Some(if positive { 7 } else { 5 })
+        );
+        reopen(&state);
+        begin(&mut state, 6, 6);
+        finish(&mut state, REWARD);
+        let treasury = state.locked_treasury();
+        begin(&mut state, 7, 7);
+        finish(&mut state, REWARD);
+        let result = state.move_result(id).unwrap();
+        assert_eq!(result.quote.is_some(), positive);
+        if let Some(quote) = &result.quote {
+            assert!(quote.assets > Units::ZERO && quote.destination_units > Units::ZERO);
+            assert_eq!(
+                quote.cost.checked_add(quote.residual).unwrap(),
+                quote.assets
+            );
+        } else {
+            assert_eq!(result.effective_height, 5);
+            assert_eq!(result.outputs().unwrap()[0].pool, old.pool);
+            assert_eq!(result.outputs().unwrap()[0].units, u(amount));
+        }
+        assert_eq!(state.locked_treasury(), treasury);
+        assert!(state.terminal_halt().is_none());
+        reopen(&state);
+        // A future retained block must not make historical replay select H+2's
+        // authority while reconstructing H's H+1 reward ceiling.
+        begin(&mut state, 8, 8);
+        finish(&mut state, REWARD);
+        reopen(&state);
+    }
 }
 
 fn realize_exit_data(state: &mut State, pending: &Metadata, tag: u8) -> Metadata {

@@ -1463,3 +1463,250 @@ fn genuine_tombstoned_source_owner_continuation_and_archive() {
         report
     );
 }
+
+#[test]
+#[ignore = "S07-P4 queued-authority admission, signed owner/replay boundary; 600-second component budget"]
+fn genuine_queued_security_move_admission_and_positive_completion() {
+    let started = Instant::now();
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/s07-p4");
+    let root = parent.canonicalize().unwrap().join(format!(
+        "owner-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    eprintln!(
+        "S07_P4 retained COMPONENT root={} budget_seconds=600",
+        root.display()
+    );
+    let mut seeds = [[0; 32]; 3];
+    for seed in &mut seeds {
+        rand_core::OsRng.fill_bytes(seed);
+    }
+    let [old, later, operator] = seeds.map(|seed| crate::nam_spending_secret(&seed).unwrap());
+    let initialization = Instant::now();
+    let mut core = Core::new_s07_p4(&root, old, later, operator);
+    eprintln!(
+        "S07_P4 genesis_initialization_ms={}",
+        initialization.elapsed().as_millis()
+    );
+    let initial = core.initial.clone();
+    let source = core.own_pool;
+    let destination = core.foreign_pool;
+    let mut store = fresh(&root.join("old"), &initial, seeds[0]);
+    assert_eq!(initial.staking().unwrap().config().epoch_blocks(), 5);
+    assert!(!initial.descriptor().network_admission_allowed());
+    core.apply(None); // H1: signed historical offense basis, before rewards
+    let entitlement = initial
+        .descriptor()
+        .nam_genesis()
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.pool == source && e.owner == owner(old) && e.role == Role::Delegation)
+        .unwrap()
+        .identity;
+    let state = core.ledger.staking().unwrap();
+    let adoption = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        entitlement,
+        old.field(),
+        state.initial_metadata(entitlement).unwrap(),
+        initial.descriptor().nam_context().identity(),
+        FieldBytes::new(core.ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let adopted = commit(&mut core, &mut store, &adoption); // H2
+    let original = claim(&mut store, &adopted, 0);
+    let movement = crate::dpos_move::prepare_dpos_move_request(
+        core.ledger.staking().unwrap(),
+        old,
+        original.clone(),
+        Units::new(1053).unwrap(),
+        destination,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    assert!(
+        crate::dpos_move::prepare_dpos_move_request(
+            core.ledger.staking().unwrap(),
+            later,
+            original.clone(),
+            Units::new(1053).unwrap(),
+            destination,
+            initial.descriptor().nam_context().identity(),
+            core.ledger.root(),
+        )
+        .is_err()
+    );
+    let small = commit(&mut core, &mut store, &movement); // H3: genuine authorization
+    let active = claim(&mut store, &small, 0);
+    let pending = claim(&mut store, &small, 1);
+    let key = core
+        .ledger
+        .staking()
+        .unwrap()
+        .authority_at(1)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.pool == source)
+        .unwrap()
+        .consensus;
+    core.apply_signed_at(
+        None,
+        103,
+        123,
+        Some(SignedEvidence {
+            case: "duplicate_vote",
+            reference_height: 1,
+            conflicting_height: 1,
+            duplicate_consensus: Some(key),
+        }),
+        false,
+    ); // H-1=4, genuine first lifetime event; correction due H6
+    let state = core.ledger.staking().unwrap();
+    assert!(state.is_tombstoned(source));
+    assert_eq!(state.authority_at(5).unwrap().len(), 4);
+    let h6 = state.authority_at(6).unwrap();
+    assert_eq!(h6.len(), 3);
+    let treasury = state.locked_treasury();
+    let assessment = state.monetary_assessment(source).unwrap();
+    assert_eq!(assessment.nominal, treasury);
+    assert_eq!(assessment.collected, treasury);
+    assert_eq!(assessment.debt, Units::ZERO);
+    core.apply_signed_at(None, 104, 123, None, true); // changed H5 Stage/reopen/exact retry
+    let state = core.ledger.staking().unwrap();
+    let result = state.move_result(pending.metadata.reservation).unwrap();
+    assert_eq!(result.effective_height, 5);
+    assert!(result.quote.is_none()); // refusal is BEFORE emission, retaining source rights
+    assert!(state.authority_at(6).unwrap() == h6);
+    assert_eq!(state.locked_treasury(), treasury);
+    eprintln!(
+        "S07_P4 signed_H5 source_assets={} destination_backing={} destination_supply={} treasury={}",
+        state.owned_assets(&pending.metadata).unwrap().get(),
+        state.pool_for(destination).unwrap().backing.get(),
+        state.pool_for(destination).unwrap().supply.get(),
+        treasury.get()
+    );
+    core.apply(None); // H6: redistributed ordinary reward
+    let state = core.ledger.staking().unwrap();
+    let target = state.pool_for(destination).unwrap();
+    let x = state.owned_assets(&pending.metadata).unwrap();
+    assert_eq!(
+        u128::from(x.get()) * u128::from(target.supply.get()) / u128::from(target.backing.get()),
+        0
+    );
+    eprintln!(
+        "S07_P4 signed_H6 source_assets={} destination_backing={} destination_supply={} hypothetical_units=0",
+        x.get(),
+        target.backing.get(),
+        target.supply.get()
+    );
+    let return_witness = crate::dpos_move::prepare_dpos_move_realization(
+        state,
+        old,
+        pending,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let returned = commit(&mut core, &mut store, &return_witness); // H7
+    let returned_claim = claim(&mut store, &returned, 0);
+    assert_eq!(returned_claim.metadata.pool, source);
+    assert_eq!(returned_claim.metadata.units, Units::new(1053).unwrap());
+    assert_eq!(returned_claim.metadata.class, Class::Active);
+    assert_eq!(assets(&core, &returned_claim.metadata), x);
+
+    let positive = crate::dpos_move::prepare_dpos_move_request(
+        core.ledger.staking().unwrap(),
+        old,
+        active.clone(),
+        active.metadata.units,
+        destination,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let positive_plan = commit(&mut core, &mut store, &positive); // H8
+    let positive_pending = claim(&mut store, &positive_plan, 0);
+    while core.ledger.height() < 11 {
+        core.apply(None);
+    }
+    assert!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .move_result(positive_pending.metadata.reservation)
+            .is_none()
+    );
+    core.apply(None); // E12: emitted nonzero move executes
+    let result = core
+        .ledger
+        .staking()
+        .unwrap()
+        .move_result(positive_pending.metadata.reservation)
+        .unwrap()
+        .clone();
+    let quote = result.quote.as_ref().unwrap().clone();
+    assert_eq!(result.effective_height, 12);
+    assert!(quote.assets > Units::ZERO && quote.destination_units > Units::ZERO);
+    assert_eq!(
+        quote.cost.checked_add(quote.residual).unwrap(),
+        quote.assets
+    );
+    assert_eq!(
+        result.maturity_seconds,
+        u128::from(result.effective_seconds + 604800 + u64::from(result.effective_nanos > 0))
+    );
+    let realization = crate::dpos_move::prepare_dpos_move_realization(
+        core.ledger.staking().unwrap(),
+        old,
+        positive_pending,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let realized = commit(&mut core, &mut store, &realization); // H13, exact same owner
+    let destination_claim = claim(&mut store, &realized, 0);
+    assert_eq!(destination_claim.metadata.pool, destination);
+    assert_eq!(destination_claim.metadata.units, quote.destination_units);
+    assert!(assets(&core, &destination_claim.metadata) > Units::ZERO);
+    core.apply(None); // H14 authenticates follow-on history
+    public_positions(&mut store, &mut core);
+    assert_eq!(core.ledger.staking().unwrap().locked_treasury(), treasury);
+    assert!(core.ledger.staking().unwrap().terminal_halt().is_none());
+    assert_eq!(
+        core.ledger.staking().unwrap().funded_subsidy_atoms(),
+        14 * 4_000_000
+    );
+    core.finish_signed();
+    let replay = Instant::now();
+    core.replay_and_reopen();
+    let replay_ms = replay.elapsed().as_millis();
+    let archived = Instant::now();
+    let recovered = import(&root, "p4-final", &mut store, &mut core);
+    let archive_ms = archived.elapsed().as_millis();
+    let summary = serde_json::json!({
+        "signed_blocks":14, "genuine_owner_proofs":core.proof_count,
+        "refused_before_emission":5, "interrupted_height":5,
+        "positive_move_effective":12, "X":quote.assets.get(), "v":quote.destination_units.get(),
+        "C":quote.cost.get(), "R":quote.residual.get(), "treasury":treasury.get(),
+        "replay_reopen_ms":replay_ms, "archive_ms":archive_ms, "elapsed_ms":started.elapsed().as_millis(),
+        "scope":"component; queued-authority correction only; general net-origin invariant inconclusive"
+    });
+    fs::write(
+        root.join("p4-result.json"),
+        serde_json::to_vec_pretty(&summary).unwrap(),
+    )
+    .unwrap();
+    eprintln!("S07_P4_COMPONENT_PASS {summary}");
+    drop(recovered);
+    drop(store);
+    drop(core);
+    assert!(started.elapsed() < Duration::from_secs(600));
+}
