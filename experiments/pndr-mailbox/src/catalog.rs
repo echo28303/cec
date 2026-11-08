@@ -954,7 +954,9 @@ pub fn page_body(head: &Head, offset: u64, limit: u8) -> Vec<u8> {
 /// Current-local S28/DPoS transport only. Version 1 remains the distinct GET-only batch.
 /// Each enclosed frame is an unchanged S11 PAGE request or response; neither
 /// this envelope nor a successful batch confers authority on a later request.
-pub const PAGE_BATCH_MAX_COUNT: usize = super::super::protocol::GET_BATCH_MAX_COUNT;
+// Catalog-page batching has its own unchanged frame budget. A larger object
+// GET count must not widen this separate protocol's response allocation.
+pub const PAGE_BATCH_MAX_COUNT: usize = 8;
 pub(crate) const PAGE_BATCH_FIXED: usize = 9 + 32 + 2;
 pub const PAGE_BATCH_MAX_RESPONSE: usize = 16 + PAGE_BATCH_MAX_COUNT * (4 + MAX_RESPONSE11);
 pub fn page_batch_request(

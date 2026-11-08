@@ -57,7 +57,7 @@ impl Fixture {
                 right,
                 max_object: p::MAX_OBJECT as u32,
                 max_bytes: lengths.iter().sum::<usize>().max(64 * 1024 * 1024) as u64,
-                max_objects: 16,
+                max_objects: lengths.len().max(16) as u32,
                 generation: 1,
             })
             .collect();
@@ -433,13 +433,18 @@ fn get_batch_denied_missing_duplicate_and_aggregate_refuse_whole_response() -> R
     assert_eq!(store.test_oracle()?, oracle);
     assert_eq!(
         p::get_batch_response_length(&[p::MAX_OBJECT as u32; 8])?,
+        67_111_832
+    );
+    assert_eq!(p::GET_BATCH_MAX_RESPONSE, 67_132_496);
+    assert_eq!(
+        p::get_batch_response_length(&[1024 * 1024; 64])?,
         p::GET_BATCH_MAX_RESPONSE
     );
-    assert_eq!(p::GET_BATCH_MAX_RESPONSE, 67_111_832);
     assert_eq!(p::MAX_RESPONSE + 4, 8_388_973);
     assert!(p::get_batch_response_length(&[p::MAX_OBJECT as u32 + 1]).is_err());
     assert!(p::get_batch_response_length(&[0]).is_err());
-    assert!(p::get_batch_response_length(&[1; 9]).is_err());
+    assert!(p::get_batch_response_length(&[1; 65]).is_err());
+    assert!(p::get_batch_response_length(&[p::MAX_OBJECT as u32; 9]).is_err());
     let (large, large_store) = Fixture::new(&[4 * 1024 * 1024, 4 * 1024 * 1024])?;
     let oracle = large_store.test_oracle()?;
     assert_eq!(large_store.get_batch(&large.requests()?)?.len(), 2);
@@ -465,6 +470,94 @@ fn get_batch_denied_missing_duplicate_and_aggregate_refuse_whole_response() -> R
     Ok(())
 }
 #[test]
+fn get_batch_small_objects_share_one_bounded_fresh_audit() -> Result<()> {
+    let (f, store) = Fixture::new(&[1024 * 1024; 64])?;
+    let requests = f.requests()?;
+    let oracle = store.test_oracle()?;
+    let rchar = || -> Result<u64> {
+        fs::read_to_string("/proc/self/io")
+            .map_err(|_| Error::Invalid)?
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: ").and_then(|n| n.parse().ok()))
+            .ok_or(Error::Invalid)
+    };
+    let measure = |count| -> Result<(u128, u64)> {
+        let before = f.metrics.snapshot_s11();
+        let reads = rchar()?;
+        let started = std::time::Instant::now();
+        for chunk in requests.chunks(count) {
+            let raw = p::get_batch_response(chunk, store.get_batch(chunk))?;
+            let values = p::verify_get_batch(
+                &raw,
+                &chunk.iter().map(|r| r.request).collect::<Vec<_>>(),
+                &f.read.grant().namespace,
+                &chunk.iter().map(|r| r.object).collect::<Vec<_>>(),
+                &f.pin,
+                &f.metrics,
+            )?;
+            for (request, (_, bytes)) in chunk.iter().zip(values) {
+                let index = f
+                    .objects
+                    .iter()
+                    .position(|id| id == &request.object)
+                    .ok_or(Error::Invalid)?;
+                assert_eq!(bytes, f.payloads[index]);
+            }
+        }
+        let elapsed = started.elapsed().as_millis();
+        let read_bytes = rchar()? - reads;
+        let after = f.metrics.snapshot_s11();
+        assert_eq!(
+            after[metric::CAT_AUDIT] - before[metric::CAT_AUDIT],
+            64 / count as u64
+        );
+        assert_eq!(
+            after[metric::READBACK] - before[metric::READBACK],
+            64 * 64 / count as u64
+        );
+        Ok((elapsed, read_bytes))
+    };
+    let baseline = measure(8)?;
+    let candidate = measure(64)?;
+    eprintln!(
+        "S28_SMALL_OBJECT_BATCH count=64 payload_bytes=67108864 baseline_ms={} candidate_ms={} baseline_rchar={} candidate_rchar={}",
+        baseline.0, candidate.0, baseline.1, candidate.1
+    );
+    assert_eq!(store.test_oracle()?, oracle);
+    drop(store);
+    let node = Node::open_with_clock(
+        &f.root.join("namespace"),
+        f.metrics.clone(),
+        Arc::new(Clock),
+    )?;
+    let (wire, queries) = f.wire()?;
+    let socket = f.root.join("namespace/m.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let child = thread::spawn(move || node.serve_current_s28_batches(thread_stop));
+    let result = (|| {
+        let raw = exchange(&socket, &wire)?;
+        assert_eq!(raw.len(), p::GET_BATCH_MAX_RESPONSE);
+        let values = p::verify_get_batch(
+            &raw,
+            &queries,
+            &f.read.grant().namespace,
+            &f.objects,
+            &f.pin,
+            &f.metrics,
+        )?;
+        assert_eq!(values.len(), 64);
+        for (index, (_, bytes)) in values.iter().enumerate() {
+            assert_eq!(bytes, &f.payloads[index]);
+        }
+        Ok(())
+    })();
+    stop.store(true, Ordering::SeqCst);
+    child.join().map_err(|_| Error::Invalid)??;
+    result
+}
+
+#[test]
 fn get_batch_eight_full_objects_bound_buffers_and_check_unrequested_corruption() -> Result<()> {
     let mut lengths = vec![p::MAX_OBJECT; 8];
     lengths.push(64);
@@ -480,7 +573,10 @@ fn get_batch_eight_full_objects_bound_buffers_and_check_unrequested_corruption()
     assert_eq!(after[metric::READBACK] - before[metric::READBACK], 9);
     assert_eq!(after[metric::WAL_BARRIER] - before[metric::WAL_BARRIER], 1);
     let raw = p::get_batch_response(requests, Ok(values))?;
-    assert_eq!(raw.len(), p::GET_BATCH_MAX_RESPONSE);
+    assert_eq!(
+        raw.len(),
+        p::get_batch_response_length(&[p::MAX_OBJECT as u32; 8])?
+    );
     assert_eq!(raw.capacity(), raw.len());
     let values = p::verify_get_batch(
         &raw,
@@ -497,6 +593,33 @@ fn get_batch_eight_full_objects_bound_buffers_and_check_unrequested_corruption()
         assert_eq!(bytes, &f.payloads[index]);
     }
     assert_eq!(store.test_oracle()?, oracle);
+    // All nine inner responses are valid, and their combined framing fits
+    // the wider count bound, but payload exceeds the unchanged 64 MiB cap.
+    let all = f.requests()?;
+    let mut oversized = vec![0; 4];
+    oversized.extend(b"PNDRS28R\x01");
+    oversized.push(0);
+    oversized.extend(9u16.to_be_bytes());
+    for request in &all {
+        let raw = p::response(2, &request.request, store.get(&f.read, request.object));
+        oversized.extend((raw.len() as u32).to_be_bytes());
+        oversized.extend_from_slice(&raw);
+    }
+    let frame_length = (oversized.len() - 4) as u32;
+    oversized[..4].copy_from_slice(&frame_length.to_be_bytes());
+    assert!(oversized.len() <= p::GET_BATCH_MAX_RESPONSE);
+    assert!(
+        p::verify_get_batch(
+            &oversized,
+            &all.iter().map(|r| r.request).collect::<Vec<_>>(),
+            &f.read.grant().namespace,
+            &f.objects,
+            &f.pin,
+            &f.metrics
+        )
+        .is_err()
+    );
+    drop(oversized);
     let expected_response = p::hash(&raw, &f.metrics);
     drop(values);
     drop(raw);
@@ -522,7 +645,10 @@ fn get_batch_eight_full_objects_bound_buffers_and_check_unrequested_corruption()
     let result = (|| {
         let before = f.metrics.snapshot_s11();
         let actual = exchange(&socket, &wire)?;
-        assert_eq!(actual.len(), p::GET_BATCH_MAX_RESPONSE);
+        assert_eq!(
+            actual.len(),
+            p::get_batch_response_length(&[p::MAX_OBJECT as u32; 8])?
+        );
         assert_eq!(p::hash(&actual, &f.metrics), expected_response);
         let after = f.metrics.snapshot_s11();
         assert_eq!(after[metric::CAT_AUDIT] - before[metric::CAT_AUDIT], 1);

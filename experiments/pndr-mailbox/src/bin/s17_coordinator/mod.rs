@@ -750,10 +750,9 @@ fn s28_evidence_batch_selection_keeps_exact_order_and_bounded_objects() {
         generation: 1,
         request: [index; 32],
     };
-    let members = (0..17).map(|index| make(index, 65536)).collect::<Vec<_>>();
-    assert_eq!(evidence_member_batch_end(&members, 0, true), 8);
-    assert_eq!(evidence_member_batch_end(&members, 8, true), 16);
-    assert_eq!(evidence_member_batch_end(&members, 16, true), 17);
+    let members = (0..65).map(|index| make(index, 65536)).collect::<Vec<_>>();
+    assert_eq!(evidence_member_batch_end(&members, 0, true), 64);
+    assert_eq!(evidence_member_batch_end(&members, 64, true), 65);
     assert_eq!(evidence_member_batch_end(&members, 0, false), 1);
     assert_eq!(
         evidence_member_batch_end(&[make(1, 1), make(1, 1)], 0, true),
