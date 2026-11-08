@@ -898,7 +898,8 @@ impl Store {
         // while the scan has seen only part of the requested payloads.
         let overhead =
             super::protocol::get_batch_response_length(&vec![1; requests.len()])? - requests.len();
-        let payload_limit = super::protocol::GET_BATCH_MAX_RESPONSE - overhead;
+        let payload_limit = (super::protocol::GET_BATCH_MAX_RESPONSE - overhead)
+            .min(super::protocol::GET_BATCH_MAX_PAYLOAD);
         self.guarded(self.audit_inner_collect(
             &objects,
             payload_limit,
@@ -1069,7 +1070,9 @@ impl Store {
             BTreeMap<Id, Vec<u8>>,
         ) -> Result<T>,
     ) -> Result<T> {
-        if payload_limit > MAX_OBJECT || requested.len() > super::protocol::GET_BATCH_MAX_COUNT {
+        if payload_limit > super::protocol::GET_BATCH_MAX_PAYLOAD
+            || requested.len() > super::protocol::GET_BATCH_MAX_COUNT
+        {
             return Err(Error::Invalid);
         }
         if self.required(N, journal::MAX_CONFIG12)? != *self.config.raw {

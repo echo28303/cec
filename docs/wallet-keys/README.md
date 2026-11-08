@@ -41,7 +41,12 @@ S06 implements [protected portable recovery composition](RECOVERY-PACKAGE.md):
 the original financial root, authenticated catalog plus independent key, and exact
 original selected kits/cards under caller-controlled age protection. Independent
 intended-account trust and actual saved-file readback produce inactive checked
-factor coverage. Restore, FENCE and financial reopen remain S07 work.
+factor coverage.
+
+S07 adds [selected-account restoration](RESTORE.md): genuine P-before-Q creation,
+protected-package selection into the original guarded engine, account-bound
+restored startup and explicit per-account reuse across old/latest captures.
+Execution evidence and limits are recorded separately in the S07 support report.
 
 ## Current authority inventory
 
@@ -253,9 +258,11 @@ current authority and S07 restore. Later accounts are unknown to an old-only imp
 ## Integration ownership and coordination triggers
 
 `cec-wallet-keys` is implemented in S01 and `cec-wallet-catalog` in S02.
-The S03 setup/runtime adapter, S04 portable package and S05 observer are
-implemented. S06 protected recovery composition is implemented; guarded restore
-and onward spending remain S07 work.
+The S03 setup/runtime adapter, S04 portable package, S05 observer and S06 protected
+recovery composition are implemented. S07 adds the selected-account restoration
+and ordinary startup adapters. Its bounded native acceptance remains incomplete:
+P is retained under its original restore guard; Q recovery and onward spending
+were not reached. The S07 support report records the exact endpoint and limits.
 Current paths are inspection references, not blanket edit permission.
 
 | Boundary | New location / merge-sensitive adapters | Actual consumers and invariant | Coordinate when |
@@ -301,12 +308,11 @@ all-origin completeness, privacy-service defaults, genesis distribution/enrollme
 and GUI design. S00/S01/S02 choose none of these through hidden defaults;
 the S02 supplied-key adapter is a development boundary only.
 
-**Next slice only: S07 — Restore, guarded recovery and onward spending.**
-Consume the [S06 recovery contract](RECOVERY-PACKAGE.md), exact captured allocation
-and original factor identities, independent trust/opening material and explicit
-external dependencies. Recheck current main and the recorded late swaps corrections
-before a separately authorized campaign. S06 starts no services, restore or FENCE
-and does not renew S05 or original service horizons.
+**Successor boundary: S08 — Scoped exposure response and ordinary-account replacement.**
+The [S07 restore contract](RESTORE.md) exposes captured selection, guarded
+per-account readiness and exact original-operation handling. No S08 action or
+writable Catalog recovery is authorized by S07. S03-S06 retained contexts,
+deadlines and uncertain operations remain separate historical evidence.
 
 Simplification: reuse the existing terminal NAM relation, actor, catalog/receipt
 verifiers and restore engine. Add only missing derivation, reader and package

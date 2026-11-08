@@ -93,9 +93,9 @@ def prepare(args):
     root = args.root
     plan = policy(args.plan)
     wallet_w03 = bool(getattr(args, 'wallet_w03', False))
-    w03_slice = 's05' if getattr(args, 'wallet_w03_s05', False) else 's03'
+    w03_slice = 's07' if getattr(args, 'wallet_w03_s07', False) else 's05' if getattr(args, 'wallet_w03_s05', False) else 's03'
     if wallet_w03:
-        need(plan['controller_seconds'] == 7200, 'W03_ORIGINAL_7200_PLAN')
+        need(plan['controller_seconds'] == (10800 if w03_slice == 's07' else 7200), 'W03_ORIGINAL_CONTROLLER_PLAN')
         plan = {**plan, 'history_address': args.w03_endpoints[-1]}
     need(root in ROOTS and not os.path.lexists(root),'S06_FRESH_ABSENT_ROOT')
     selected = read(args.roles)
@@ -130,6 +130,28 @@ def prepare(args):
             names += ('crates/cec-wallet/src/wallet_w03_s05_native.rs', 'scripts/wallet-w03-s03.py',
                       'scripts/wallet-w03-s05-observer.py', 'scripts/wallet-w03-observer-sandbox.py')
             provenance['observer_boundary'] = args.w03_observer_boundary
+        if w03_slice == 's07':
+            names += ('crates/cec-wallet/src/wallet_w03_s07_native.rs',
+                      'crates/cec-wallet/src/wallet_w03_s07_adapter.rs',
+                      'crates/cec-wallet/src/wallet_w03_staged.rs',
+                      'crates/cec-wallet/src/wallet_recovery_package.rs',
+                      'crates/cec-wallet/src/wallet_recovery_package/restore.rs',
+                      'crates/cec-wallet/src/wallet_recovery_package/records.rs',
+                      'crates/cec-wallet/src/pndr_owner_restore.rs',
+                      'crates/cec-wallet/src/pndr_owner_services.rs',
+                      'crates/cec-wallet/src/pndr_sender_restore.rs',
+                      'crates/cec-wallet/src/dpos_i5_native.rs',
+                      'crates/cec-wallet/src/nam_recovery_native.rs',
+                      'experiments/pndr-mailbox/src/bin/s17_coordinator/mod.rs',
+                      'experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs',
+                      'experiments/pndr-mailbox/src/bin/s17_coordinator/multi_routes.rs',
+                      'experiments/pndr-mailbox/src/bin/s17_coordinator/s26.rs',
+                      'experiments/pndr-mailbox/src/bin/s17_coordinator/s19.rs',
+                      'experiments/pndr-mailbox/src/bin/s17_coordinator/w03_staged.rs',
+                      'experiments/pndr-mailbox/src/lib.rs',
+                      'experiments/pndr-mailbox/src/protocol.rs',
+                      'experiments/pndr-mailbox/src/publication.rs',
+                      'experiments/pndr-mailbox/src/store.rs')
         provenance['current_source_files'].update({name: dict(sha256=sha(C/name), bytes=(C/name).stat().st_size) for name in names})
         need(metadata[f'wallet_w03_{w03_slice}_driver_sha256'] == sha(C/f'scripts/wallet-w03-{w03_slice}.py'), 'W03_SOURCE_BOUND_DRIVER')
     runtime_id = store.publish_build({name:paths[name] for name in RUNTIME},provenance)
@@ -177,6 +199,10 @@ def prepare(args):
         value['dpos_s06_binding'] = dict(capacity_id_hex=profile['dpos_i5_local_profile_hex'],restored_owner_root=str(root/'restored/bob'),
             owners=[dict(owner=name,owner_key_hex=value['nam_owners'][name],owner_root=str(root/'w'/role),endpoint_root=str(root/role)) for name,role in zip(ROLES,('p','q','r'))],
             workers={role:{**roles[role],'abi':abi} for role,abi in base.fee_worker_abis().items()})
+        if wallet_w03 and w03_slice == 's07':
+            value['dpos_s06_binding'].pop('restored_owner_root')
+            value['dpos_s06_binding']['restored_owner_roots'] = {
+                'alice': str(root/'restored/p'), 'bob': str(root/'restored/q')}
         value['consensus_limits'].update(max_transaction_bytes=67000,max_frame_bytes=131072,max_checkpoint_bytes=1048576,max_checkpoint_transactions=64)
         value['local'].update(optional_selection=plan['optional_selection'],checkpoint_interval_ms=plan['checkpoint_interval_ms'],
             initializer_proof_threads=4 if viewing_slice or wallet_w03 else 8,node_proof_threads=4,proof_workers=4,verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)

@@ -827,7 +827,14 @@ fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
                 l::PRIVATE_DPOS_S06,
             ]
             .into_iter()
-            .any(|root| work.as_os_str() == Path::new(root).join("q/send").as_os_str());
+            .any(|root| work.as_os_str() == Path::new(root).join("q/send").as_os_str())
+            || pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+                .into_iter()
+                .any(|root| {
+                    ["p/send", "q/send"]
+                        .into_iter()
+                        .any(|role| work.as_os_str() == Path::new(root).join(role).as_os_str())
+                });
     }
     capacity == w::Capacity::S28LocalV1
         && l::current_local_root(work).is_some_and(|root| {
@@ -1252,6 +1259,62 @@ mod successor_tests {
         );
         assert!(!successor_fence_work(&work, w::Capacity::S28LocalV1));
         assert!(successor_fence_work(&work, w::Capacity::DposI5LocalV1));
+    }
+
+    #[test]
+    fn wallet_w03_s07_successor_requires_exact_route_capacity_and_writer() {
+        let (pair, statement, raw) = signed_fence_for_capacity(w::Capacity::DposI5LocalV1);
+        let proof =
+            w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
+                .unwrap();
+        let parent = statement.native.head;
+        let writers = [
+            (2, statement.next_session, statement.next_grants[0]),
+            (2, statement.next_session, statement.next_grants[1]),
+        ];
+        for root in pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS {
+            for role in ["p/send", "q/send"] {
+                let work = Path::new(root).join(role);
+                assert!(s26_successor_fence_matches(&work, &proof, parent, writers));
+                assert!(!successor_fence_work(&work, w::Capacity::S28LocalV1));
+                assert!(!s26_successor_fence_matches(
+                    &work, &proof, [99; 32], writers
+                ));
+                for domain in 0..2 {
+                    let mut wrong = writers;
+                    wrong[domain].0 = statement.generation;
+                    assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+                    wrong = writers;
+                    wrong[domain].1 = statement.session;
+                    assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+                    wrong = writers;
+                    wrong[domain].2 = statement.next_grants[1 - domain];
+                    assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+                }
+                let foreign = Path::new(root).parent().unwrap().join("r3").join(role);
+                assert!(!s26_successor_fence_matches(
+                    &foreign, &proof, parent, writers
+                ));
+                assert!(!successor_fence_work(
+                    &work.join("other"),
+                    w::Capacity::DposI5LocalV1
+                ));
+            }
+            for wrong in [
+                "r/send",
+                "p/recv",
+                "q/recv",
+                "recovery/p/send",
+                "recovery/q/send",
+            ] {
+                assert!(!s26_successor_fence_matches(
+                    &Path::new(root).join(wrong),
+                    &proof,
+                    parent,
+                    writers
+                ));
+            }
+        }
     }
 
     #[test]

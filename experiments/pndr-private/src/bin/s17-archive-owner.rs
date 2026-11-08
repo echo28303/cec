@@ -38,8 +38,10 @@ const DPOS_P11_ROOT: &str =
 // Offline original-factor checking only; no enrollment, sealing or archives.
 const WALLET_W03_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
-const ROOTS: [&str; 25] = [
+const ROOTS: [&str; 27] = [
     WALLET_W03_S06_ROOT,
+    pndr_private::s28_grant::WALLET_W03_S07_ROOTS[0],
+    pndr_private::s28_grant::WALLET_W03_S07_ROOTS[1],
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -341,6 +343,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                     .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS.iter())
                     .any(|root| original_path.starts_with(root))
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
@@ -699,6 +702,7 @@ mod tests {
             .chain(pndr_private::s28_grant::VIEW_S07_ROOTS)
             .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS)
             .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS)
         {
             let root = Path::new(selected);
             let third = root.parent().unwrap().join("r3/q/enrollment");
@@ -928,6 +932,20 @@ mod tests {
         frozen_archive_namespaces(Path::new(DPOS_P11_ROOT), &worker, &expected);
     }
 
+    #[test]
+    #[ignore = "requires CEC_W03_S07_ARCHIVE_WORKER, SHA256 and bubblewrap; disposable mount overlay only"]
+    fn w03_s07_frozen_binary_accepts_staged_import_checker_and_restored_namespaces() {
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_W03_S07_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected =
+            std::env::var("CEC_W03_S07_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        frozen_archive_namespaces(
+            Path::new(pndr_private::s28_grant::WALLET_W03_S07_ROOTS[0]),
+            &worker,
+            &expected,
+        );
+    }
+
     /// Real enrollment/key opening in a mount overlay; no prospective or retained
     /// fixture, original wallet, provider or financial operation is accessed.
     #[test]
@@ -942,6 +960,7 @@ mod tests {
             .chain(pndr_private::s28_grant::VIEW_S07_ROOTS)
             .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS)
             .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS)
+            .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS)
         {
             frozen_archive_namespaces(Path::new(root), &worker, &expected);
         }
@@ -998,18 +1017,31 @@ mod tests {
             &owned.join("ARCHIVE-NAMESPACE-PREFLIGHT"),
             b"disposable synthetic backend only\n",
         );
-        let namespaces = if root == Path::new(DPOS_P11_ROOT) {
-            [
+        let namespaces = if pndr_private::s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|r| root == Path::new(r))
+        {
+            vec![
+                ("original-p", "w/p"),
+                ("original-q", "w/q"),
+                ("import-p", "imports/p/originals"),
+                ("import-q", "imports/q/originals"),
+                ("checker", "recovery-checks/factor-check"),
+                ("restored-p", "restored/p/original-inputs"),
+                ("restored-q", "restored/q/original-inputs"),
+            ]
+        } else if root == Path::new(DPOS_P11_ROOT) {
+            vec![
                 ("original", "w/operator"),
                 ("imported", "restored/operator/original-inputs"),
             ]
         } else {
-            [
+            vec![
                 ("original", "w/p"),
                 ("imported", "restored/bob/original-inputs"),
             ]
         };
-        for (_, path) in namespaces {
+        for (_, path) in &namespaces {
             fs::DirBuilder::new()
                 .mode(0o700)
                 .recursive(true)
@@ -1094,6 +1126,32 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+            if pndr_private::s28_grant::WALLET_W03_S07_ROOTS
+                .iter()
+                .any(|r| root == Path::new(r))
+            {
+                let plain = root.join(relative).join("plain");
+                let cipher = root.join(relative).join("cipher");
+                let opened = root.join(relative).join("opened");
+                write_private(
+                    &shadow.join(relative).join("plain"),
+                    b"disposable exact namespace seal/open",
+                );
+                let seal = invoke(
+                    &format!("{name}-seal.request"),
+                    &encode(TAG, 4, &[&source, &backend, &plain, &cipher]),
+                );
+                assert!(seal.status.success(), "ACTUAL_NAMESPACE_SEAL_REFUSED");
+                let open = invoke(
+                    &format!("{name}-unseal.request"),
+                    &encode(TAG, 5, &[&source, &backend, &cipher, &opened]),
+                );
+                assert!(open.status.success(), "ACTUAL_NAMESPACE_OPEN_REFUSED");
+                assert_eq!(
+                    fs::read(shadow.join(relative).join("opened")).unwrap(),
+                    b"disposable exact namespace seal/open"
+                );
+            }
             let wrong_source = root.join(relative).join("wrong-original");
             let mut wrong = context;
             wrong[0] ^= 1;

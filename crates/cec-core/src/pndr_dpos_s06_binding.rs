@@ -11,6 +11,7 @@ pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subag
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02/restored/bob";
 pub const WALLET_W03_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S03_ROOTS;
 pub const WALLET_W03_S05_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S05_ROOTS;
+pub const WALLET_W03_S07_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S07_ROOTS;
 pub const VIEW_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S03_ROOTS;
 pub const VIEW_CONTROL_ROOTS: [&str; 2] = crate::pndr_s28_grant::VIEW_S04_ROOTS;
 pub const VIEW_SNAPSHOT_ROOTS: [&str; 2] = [
@@ -34,14 +35,61 @@ pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
         .chain(WALLET_W03_S05_ROOTS)
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
-    fixture_roots().any(|allowed| root == std::path::Path::new(allowed))
+    fixture_roots()
+        .chain(WALLET_W03_S07_ROOTS)
+        .any(|allowed| root == std::path::Path::new(allowed))
 }
 /// The selected destination is data authenticated by the original binding;
 /// a path match never supplies FENCE or writable-owner authority.
 pub fn restored_owner_root(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    is_fixture_root(root).then(|| root.join("restored/bob"))
+    fixture_roots()
+        .any(|allowed| root == std::path::Path::new(allowed))
+        .then(|| root.join("restored/bob"))
+}
+/// Both selected destinations belong to one immutable public S07 permit.
+/// This route carries no owner secret and grants no FENCE/currentness authority.
+pub fn wallet_w03_s07_restored_root(
+    root: &std::path::Path,
+    role: &str,
+) -> Option<std::path::PathBuf> {
+    (WALLET_W03_S07_ROOTS
+        .iter()
+        .any(|allowed| root == std::path::Path::new(allowed))
+        && matches!(role, "p" | "q"))
+    .then(|| root.join("restored").join(role))
+}
+fn verify_w03_s07(value: &Value) -> Result<Binding> {
+    let mut original = value.clone();
+    let selected = original
+        .as_object_mut()
+        .ok_or(Error::Malformed)?
+        .remove("restored_owner_roots")
+        .ok_or(Error::InvalidAuthorization)?;
+    WALLET_W03_S07_ROOTS
+        .into_iter()
+        .find_map(|root| {
+            if selected
+                != serde_json::json!({
+                    "alice":format!("{root}/restored/p"),
+                    "bob":format!("{root}/restored/q")
+                })
+            {
+                return None;
+            }
+            pndr_p6_binding::verify_for_capacity(
+                &original,
+                root,
+                &[("alice", "p", "p"), ("bob", "q", "q"), ("carol", "r", "r")],
+                crate::pndr_publication::Capacity::DposI5LocalV1.identity(),
+            )
+            .ok()
+        })
+        .ok_or(Error::InvalidAuthorization)
 }
 pub fn verify(value: &Value) -> Result<Binding> {
+    if value.get("restored_owner_roots").is_some() {
+        return verify_w03_s07(value);
+    }
     let mut original = value.clone();
     let selected = original
         .as_object_mut()
@@ -75,6 +123,70 @@ mod tests {
             "owners":([("alice","p"),("bob","q"),("carol","r")]).into_iter().enumerate().map(|(i,(owner,role))|
                 json!({"owner":owner,"owner_key_hex":hex::encode([i as u8+1;32]),"owner_root":format!("{root}/w/{role}"),"endpoint_root":format!("{root}/{role}")})).collect::<Vec<_>>(),
             "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()})
+    }
+    #[test]
+    fn wallet_w03_s07_binds_both_selected_owners_without_crossing_attempts() {
+        for root in WALLET_W03_S07_ROOTS {
+            let mut value = binding(root);
+            value.as_object_mut().unwrap().remove("restored_owner_root");
+            value["restored_owner_roots"] = json!({
+                "alice":format!("{root}/restored/p"), "bob":format!("{root}/restored/q")
+            });
+            assert!(verify(&value).is_ok());
+            assert!(is_fixture_root(std::path::Path::new(root)));
+            assert!(restored_owner_root(std::path::Path::new(root)).is_none());
+            assert!(verify(&binding(root)).is_err());
+            for role in ["p", "q"] {
+                assert_eq!(
+                    wallet_w03_s07_restored_root(std::path::Path::new(root), role),
+                    Some(std::path::Path::new(root).join("restored").join(role))
+                );
+            }
+            for (pointer, replacement) in [
+                (
+                    "/restored_owner_roots/alice",
+                    json!(format!("{root}/restored/q")),
+                ),
+                (
+                    "/restored_owner_roots/bob",
+                    json!(format!("{root}/restored/bob")),
+                ),
+                (
+                    "/restored_owner_roots",
+                    json!({"alice":format!("{root}/restored/p")}),
+                ),
+                ("/owners/0/owner_root", json!(format!("{root}/w/q"))),
+                (
+                    "/owners/0/owner_key_hex",
+                    value["owners"][1]["owner_key_hex"].clone(),
+                ),
+            ] {
+                let mut bad = value.clone();
+                *bad.pointer_mut(pointer).unwrap() = replacement;
+                assert!(verify(&bad).is_err(), "{pointer}");
+            }
+            for other in WALLET_W03_S07_ROOTS
+                .into_iter()
+                .chain(fixture_roots())
+                .filter(|other| *other != root)
+            {
+                let mut crossed = value.clone();
+                crossed["restored_owner_roots"]["alice"] = json!(format!("{other}/restored/p"));
+                assert!(verify(&crossed).is_err());
+                let mut crossed = value.clone();
+                crossed["owners"][1]["endpoint_root"] = json!(format!("{other}/q"));
+                assert!(verify(&crossed).is_err());
+            }
+            let mut extra = value.clone();
+            extra["restored_owner_root"] = json!(format!("{root}/restored/bob"));
+            assert!(verify(&extra).is_err());
+        }
+        let r3 = std::path::Path::new(WALLET_W03_S07_ROOTS[0])
+            .parent()
+            .unwrap()
+            .join("r3");
+        assert!(!is_fixture_root(&r3));
+        assert!(wallet_w03_s07_restored_root(&r3, "p").is_none());
     }
     #[test]
     fn wallet_w03_scope_is_exact_and_cannot_cross_attempts() {

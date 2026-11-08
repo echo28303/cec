@@ -6,7 +6,8 @@ protects the original W03 root, independently usable authenticated catalog
 checkpoint, and exact original software kits/cards for an explicit account
 manifest. It returns an inactive validated package. It does not restore, open a
 financial wallet, contact providers, FENCE, determine spendability or start an
-actor. S07 remains a separate authorized task.
+actor. The separately invoked [S07 selected-account adapter](RESTORE.md) composes
+this inactive package with the existing guarded engine and ordinary runtime.
 
 The root retains authority over every supported descendant, including accounts
 absent from the selected manifest. Selecting fewer factors does not attenuate
@@ -185,19 +186,15 @@ access are denied. The only output is inactive validation evidence.
 W04/W05 consumer password/passkey/keychain/hardware/KDF policies remain open. S06
 uses a caller-controlled independently retained development age identity.
 
-## S07 handoff
+## Selected-account restoration
 
-S07 can add a narrow trusted internal adapter from the opaque package's exact
-original bytes to the existing restore engine. No raw public root/kit getter or
-replacement restore engine is needed. It owns destination materialization,
-archive/history retrieval, successor FENCE, authenticated native replay, guarded
-financial reopen, original uncertain-operation reconciliation and onward spend.
-
-Before any S07 campaign, recheck main and the late swaps corrections: duplicate
-snapshot reopen, completed-audit/owner/cut gates, recovery scratch outside restored
-state and frozen-wallet profile startup. S06 does not port that lane or extend
-S05 deadlines, enrollments, service horizons or native allowances. Restore,
-FENCE, financial reopen, onward spend and public activation are **NOT_RUN**.
+The [S07 adapter](RESTORE.md) now selects an authenticated captured account and
+materializes only its exact original factors for the existing guarded engine.
+Import itself remains inactive. The original S06 encoding, saved-file checks,
+independent intended trust and read-only Catalog boundary are unchanged.
+Actual archive/history recovery, FENCE/currentness, recovered seed/owner/context,
+normal disk reopen and per-account coverage have their separate S07 checks.
+No S06 or earlier retained deadline or service horizon is renewed.
 
 Simplification: one protected composition around the unchanged catalog and kit
 validators, with a private bounded codec; no projected second catalog, persistent

@@ -24,6 +24,12 @@ use zeroize::Zeroizing;
 
 mod files;
 #[cfg(test)]
+pub(crate) mod records;
+mod restore;
+pub use restore::{
+    OriginalMaterialization, RestoredAccount, SelectedRecoveryAccount, TrustedRestoreExecution,
+};
+#[cfg(test)]
 mod tests;
 mod wire;
 #[cfg(test)]

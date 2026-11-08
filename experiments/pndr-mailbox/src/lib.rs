@@ -665,7 +665,9 @@ impl Node {
                                     hook(Stage::BeforeWork)?;
                                 }
                                 let values = store.get_batch(&requests)?;
-                                Ok(protocol::get_batch_response(&requests, Ok(values))?.to_vec())
+                                let mut response =
+                                    protocol::get_batch_response(&requests, Ok(values))?;
+                                Ok(std::mem::take(&mut *response))
                             } else if s13 {
                                 if declared < migration::HEADER || declared > migration::MAX_FRAME {
                                     return Err(Error::Invalid);

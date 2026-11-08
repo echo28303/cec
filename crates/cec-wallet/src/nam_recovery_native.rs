@@ -245,8 +245,21 @@ impl Run {
             "endpoint_root":self.root.join(dir)})
             })
             .collect::<Vec<_>>();
-        let binding = json!({"capacity_id_hex":hex::encode(if self.healthy_original_pair_journey() { cec_core::pndr_publication::Capacity::DposI5LocalV1.identity() } else { cec_core::pndr_publication::S28Local::identity() }),
+        let mut binding = json!({"capacity_id_hex":hex::encode(if self.healthy_original_pair_journey() { cec_core::pndr_publication::Capacity::DposI5LocalV1.identity() } else { cec_core::pndr_publication::S28Local::identity() }),
             "owners":owner_bindings,"workers":workers,"restored_owner_root":self.root.join("restored/bob")});
+        // S07 enrolls both exact selected restore destinations in its original
+        // public permit. No legacy Bob substitution can qualify P or Q.
+        if cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|root| self.root == Path::new(root))
+        {
+            binding
+                .as_object_mut()
+                .ok_or("W03_S07_BINDING")?
+                .remove("restored_owner_root");
+            binding["restored_owner_roots"] = json!({
+                "alice":self.root.join("restored/p"),"bob":self.root.join("restored/q")});
+        }
         ck(
             if self.s04_journey() {
                 cec_core::pndr_swaps_s04_binding::verify(&binding)

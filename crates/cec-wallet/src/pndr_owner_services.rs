@@ -2033,6 +2033,22 @@ impl PndrOwnerServices {
             self.genesis.ledger().genesis_hash(),
         ]
         .concat();
+        let expected_plan = if cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .any(|root| Path::new(run_root) == Path::new(root))
+        {
+            let role = selected
+                .endpoint_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(WalletError::Network)?;
+            if !matches!(role, "p" | "q") {
+                return Err(WalletError::Network);
+            }
+            Path::new(run_root).join(format!("provider-setup-plan-{role}"))
+        } else {
+            Path::new(run_root).join("provider-setup-plan")
+        };
         if self.config.original != selected.owner_root.join("original")
             || self.config.recovery_backend != selected.owner_root.join("recovery-backend")
             || self.config.sender_key_cipher != selected.owner_root.join("change-key.cipher")
@@ -2058,7 +2074,7 @@ impl PndrOwnerServices {
                 .config
                 .current_local_plan
                 .as_ref()
-                .is_none_or(|plan| plan.path != Path::new(run_root).join("provider-setup-plan"))
+                .is_none_or(|plan| plan.path != expected_plan)
         {
             return Err(WalletError::Network);
         }
@@ -6170,6 +6186,13 @@ pub(crate) fn recovery_same_pair_restore_layout(
                 writer,
                 owner_root,
             )
+        })
+        .or_else(|| {
+            crate::pndr_owner_restore::RecoveryProfile::WALLET_W03_S07_PROFILES
+                .into_iter()
+                .find_map(|profile| {
+                    selected_recovery_layout(profile, original, endpoint, writer, owner_root)
+                })
         })
         .or_else(|| {
             crate::pndr_owner_restore::RecoveryProfile::SWAPS_S04_PROFILES

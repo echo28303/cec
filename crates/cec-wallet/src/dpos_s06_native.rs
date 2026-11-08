@@ -830,7 +830,7 @@ fn s06_submission_observation_requires_bound_native_progress_and_refuses_errors(
     assert!(submission_ready(&row, &plan).is_err());
 }
 
-fn identity(root: &Path) -> Check {
+pub(super) fn identity(root: &Path) -> Check {
     need(
         cec_core::pndr_dpos_s06_binding::is_fixture_root(root),
         "S06_IDENTITY_ROOT",

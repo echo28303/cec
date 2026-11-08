@@ -973,6 +973,12 @@ fn check_derived_runtime_paths(
     Ok(())
 }
 
+/// Private bridge; runtime accepts no serialized restored identity authority.
+pub(crate) trait RestoredIdentity {
+    fn check_runtime_config(&self, config: &OwnerRuntimeConfig) -> crate::Result<()>;
+    fn check_store(&self, store: &mut crate::wallet_store::WalletStore) -> crate::Result<()>;
+}
+
 impl OwnerRuntimeHandle {
     pub fn start_file(configuration: &Path) -> Result<Self> {
         canonical(configuration)?;
@@ -993,6 +999,7 @@ impl OwnerRuntimeHandle {
             None,
             None,
             crate::pndr_owner_setup::SetupIdentity::Legacy,
+            None,
         )
     }
 
@@ -1005,6 +1012,7 @@ impl OwnerRuntimeHandle {
             None,
             None,
             crate::pndr_owner_setup::SetupIdentity::Legacy,
+            None,
         )
     }
 
@@ -1022,6 +1030,7 @@ impl OwnerRuntimeHandle {
             None,
             None,
             crate::pndr_owner_setup::SetupIdentity::Legacy,
+            None,
         )
     }
 
@@ -1046,6 +1055,7 @@ impl OwnerRuntimeHandle {
             recovery,
             Some(auditor),
             crate::pndr_owner_setup::SetupIdentity::Legacy,
+            None,
         )
     }
 
@@ -1062,6 +1072,7 @@ impl OwnerRuntimeHandle {
             None,
             None,
             crate::pndr_owner_setup::SetupIdentity::Derived(identity),
+            None,
         )
     }
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -1078,6 +1089,7 @@ impl OwnerRuntimeHandle {
             None,
             None,
             crate::pndr_owner_setup::SetupIdentity::Derived(identity),
+            None,
         )
     }
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -1096,6 +1108,29 @@ impl OwnerRuntimeHandle {
             None,
             None,
             crate::pndr_owner_setup::SetupIdentity::Derived(identity),
+            None,
+        )
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    /// Only an authenticated package selection can enter restored-derived mode.
+    /// No original setup-command/secrets are manufactured at the new path.
+    pub(crate) fn start_restored_selected(
+        config: OwnerRuntimeConfig,
+        selected: &crate::wallet_recovery_package::SelectedRecoveryAccount,
+        deadline: Instant,
+        ready: Option<NativeReadyHook>,
+        response: Option<NativeResponseHook>,
+    ) -> Result<Self> {
+        Self::start_inner(
+            config,
+            Some(deadline),
+            ready,
+            response,
+            None,
+            None,
+            crate::pndr_owner_setup::SetupIdentity::Legacy,
+            Some(selected),
         )
     }
 
@@ -1107,6 +1142,7 @@ impl OwnerRuntimeHandle {
         recovery: Option<OwnerProofRecoveryRequest>,
         supplemental_auditor: Option<WorkerPin>,
         identity: crate::pndr_owner_setup::SetupIdentity<'_>,
+        restored: Option<&dyn RestoredIdentity>,
     ) -> Result<Self> {
         if parent.is_some_and(|end| Instant::now() >= end) {
             return Err(Error::Configuration);
@@ -1120,9 +1156,24 @@ impl OwnerRuntimeHandle {
             crate::pndr_owner_setup::SetupIdentity::Derived(expected) => expected.directory,
             _ => config.owner_root.as_path(),
         };
-        let setup_lease = crate::pndr_owner_setup::runtime_setup_lease(setup_directory, identity)
-            .map_err(|_| Error::PrivateState)?;
-        if matches!(identity, crate::pndr_owner_setup::SetupIdentity::Legacy) {
+        let setup_lease = if let Some(selected) = restored {
+            selected
+                .check_runtime_config(&config)
+                .map_err(|_| Error::Configuration)?;
+            None
+        } else {
+            Some(
+                crate::pndr_owner_setup::runtime_setup_lease(setup_directory, identity).map_err(
+                    |_error| {
+                        #[cfg(test)]
+                        eprintln!("PNDR_OWNER_STARTUP stage=SETUP_LEASE class={_error}");
+                        Error::PrivateState
+                    },
+                )?,
+            )
+        };
+        if restored.is_none() && matches!(identity, crate::pndr_owner_setup::SetupIdentity::Legacy)
+        {
             // An ancestor owner_root cannot disguise a derived account behind
             // independently configurable wallet/keyring directories.
             for path in [&config.wallet_directory, &config.keyring_directory] {
@@ -1525,7 +1576,11 @@ impl OwnerRuntimeHandle {
                 &genesis,
                 &config.public_pages,
             )
-            .map_err(|_| Error::Wallet)?,
+            .map_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_OWNER_STARTUP stage=REOPEN_UNPUBLISHED class={_error}");
+                Error::Wallet
+            })?,
             OpenMode::Published => {
                 let identity = crate::secret_store::read_private(
                     &config.keyring_directory.join("llwr-wallet-id"),
@@ -1545,17 +1600,38 @@ impl OwnerRuntimeHandle {
                 };
                 services
                     .reopen_published(&indexed, &config.keyring_directory, identity, parent)
-                    .map_err(|_| Error::Wallet)?
+                    .map_err(|_error| {
+                        #[cfg(test)]
+                        eprintln!("PNDR_OWNER_STARTUP stage=REOPEN_PUBLISHED class={_error}");
+                        Error::Wallet
+                    })?
             }
         };
         // Recheck while holding the actual wallet writer. Genesis loading and
         // remote authority checks above may have overlapped a finishing or
         // failed restore after the initial inexpensive refusal check.
         check_restore_guard(&config.keyring_directory)?;
-        crate::pndr_owner_setup::check_identity_locked(setup_directory, identity, false)
-            .map_err(|_| Error::PrivateState)?;
-        crate::pndr_owner_setup::check_store_identity(&mut wallet.store, identity)
-            .map_err(|_| Error::Wallet)?;
+        if let Some(selected) = restored {
+            selected.check_store(&mut wallet.store).map_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_OWNER_STARTUP stage=CHECK_SELECTED_STORE_IDENTITY class={_error}");
+                Error::Wallet
+            })?;
+        } else {
+            crate::pndr_owner_setup::check_identity_locked(setup_directory, identity, false)
+                .map_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!("PNDR_OWNER_STARTUP stage=CHECK_SETUP_IDENTITY class={_error}");
+                    Error::PrivateState
+                })?;
+            crate::pndr_owner_setup::check_store_identity(&mut wallet.store, identity).map_err(
+                |_error| {
+                    #[cfg(test)]
+                    eprintln!("PNDR_OWNER_STARTUP stage=CHECK_STORE_IDENTITY class={_error}");
+                    Error::Wallet
+                },
+            )?;
+        }
         drop(setup_lease);
         let requests = config
             .requests
@@ -1583,7 +1659,11 @@ impl OwnerRuntimeHandle {
                 escrow_worker,
             },
         )
-        .map_err(|_| Error::Wallet)?;
+        .map_err(|_error| {
+            #[cfg(test)]
+            eprintln!("PNDR_OWNER_STARTUP stage=BACKEND_NEW class={_error}");
+            Error::Wallet
+        })?;
         let actor = if let Some(recovery) = recovery {
             // Keep the owner error classification while the actor owns both
             // bound endpoints and the backend's startup-cancellation guard.

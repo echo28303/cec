@@ -25,7 +25,7 @@ pub(super) fn save_catalog(out: &mut Vec<u8>, e: &c::Enrollment) {
     out.extend(e.read().bytes());
 }
 
-fn load_catalog(
+pub(super) fn load_catalog(
     r: &mut l::Cursor<'_>,
     pair: &w::Pair,
     domain: usize,
@@ -868,11 +868,21 @@ fn current_nam_sender(work: &Path) -> bool {
                 .any(|owner| work == root.join(owner).join("send"))
     })
 }
+fn w03_imported_sender(work: &Path) -> bool {
+    pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+        .into_iter()
+        .any(|root| {
+            ["p/send", "q/send"]
+                .into_iter()
+                .any(|role| work.as_os_str() == Path::new(root).join(role).as_os_str())
+        })
+}
 fn s12_same_pair_work(work: &Path) -> bool {
-    l::current_local_root(work).is_some_and(|root| {
-        l::is_bob_same_pair_recovery_root(&root)
-            && work.as_os_str() == root.join("q/send").as_os_str()
-    })
+    w03_imported_sender(work)
+        || l::current_local_root(work).is_some_and(|root| {
+            l::is_bob_same_pair_recovery_root(&root)
+                && work.as_os_str() == root.join("q/send").as_os_str()
+        })
 }
 fn s12_history_parent_matches(
     work: &Path,
@@ -1463,6 +1473,18 @@ fn pending_predecessor(
             let fence = v::Transaction::parse(&raw, &driver.sender.pair)?;
             let proof = certificate(&driver.sender.pair, &fence)?;
             let parent = proof.statement();
+            if w03_imported_sender(&driver.sender.work) && predecessor.0.kind == w::FENCE {
+                l::need(
+                    raw.as_slice() == predecessor.1.as_slice()
+                        && s12_history_parent_matches(
+                            &driver.sender.work,
+                            binding,
+                            parent,
+                            checked(driver.sender.pair.identity())?,
+                        ),
+                )?;
+                return Ok((parent.clone(), raw.to_vec()));
+            }
             if parent.generation == predecessor.0.generation {
                 l::need(
                     parent.kind == w::FENCE
@@ -1486,6 +1508,150 @@ fn pending_predecessor(
     }
     Ok(predecessor.clone())
 }
+// A missing original-device local journal prefix is never reconstructed.
+// This only parses the exact retained post-FENCE kind2 suffix provisionally;
+// fresh full discovery below must still establish every actual serial ordinal.
+fn w03_sparse_first_matches(
+    work: &Path,
+    serial: u64,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    w03_imported_sender(work)
+        && serial > 1
+        && serial <= w::S28Local::MAX_PUBLICATIONS as u64
+        && parent.kind == w::FENCE
+        && s12_history_parent_matches(work, binding, parent, pair)
+}
+fn w03_sparse_local_parent(
+    driver: &Driver,
+    operations: &[(u64, PathBuf)],
+) -> Result<Option<(u64, w::Statement, Vec<u8>)>> {
+    let Some((serial, dir)) = operations.first() else {
+        return Ok(None);
+    };
+    if !w03_imported_sender(&driver.sender.work) || *serial == 1 {
+        return Ok(None);
+    }
+    let binding = checked(w::NativeBinding::parse(&l::read(
+        &dir.join("native-binding"),
+        201,
+    )?))?;
+    let raw = l::read(
+        &dir.join("parent-committed"),
+        driver.sender.pair.capacity.max_body(),
+    )?;
+    let parent = v::Transaction::parse(&raw, &driver.sender.pair)?;
+    certificate(&driver.sender.pair, &parent)?;
+    l::need(
+        w03_sparse_first_matches(
+            &driver.sender.work,
+            *serial,
+            &binding,
+            &parent.statement,
+            checked(driver.sender.pair.identity())?,
+        ) && raw.as_slice()
+            == l::read(
+                &driver.sender.work.join("fence/committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?
+            .as_slice(),
+    )?;
+    if dir.join("committed").exists() {
+        let child = v::Transaction::parse(
+            &l::read(
+                &dir.join("committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?,
+            &driver.sender.pair,
+        )?;
+        certificate(&driver.sender.pair, &child)?;
+        l::need(
+            child.statement.kind == w::PUBLISH
+                && child.statement.native == binding
+                && child.statement.generation
+                    == parent
+                        .statement
+                        .generation
+                        .checked_add(1)
+                        .ok_or(Error::Invalid)?
+                && child.statement.session == parent.statement.next_session,
+        )?;
+    } else {
+        l::need(
+            operations.len() == 1 && pre_statement_stage(dir)? == PreStatementStage::ParentBound,
+        )?;
+        let current = driver.sender.current()?;
+        certificate(&driver.sender.pair, &current)?;
+        l::need(current.encode()?.as_slice() == raw.as_slice())?;
+    }
+    Ok(Some((*serial - 1, parent.statement, raw.to_vec())))
+}
+// Called only after complete signature, object, ancestry and fresh audit checks
+// in discover_at. A local numeric suffix cannot appoint its own serial floor.
+fn w03_local_ordinals_match(
+    local: &[(u64, w::NativeBinding, bool)],
+    rows: &[(u64, w::Statement)],
+) -> bool {
+    if local.is_empty() {
+        // No local journal claims a serial floor. The ordinary authenticated
+        // discovery/currentness checks still own the provider result.
+        return true;
+    }
+    let mut ordered = rows.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(revision, _)| *revision);
+    let mut ordinals = std::collections::BTreeMap::new();
+    for (_, statement) in ordered {
+        if statement.kind == w::PUBLISH && !ordinals.contains_key(&statement.native.head) {
+            let n = ordinals.len() as u64 + 1;
+            ordinals.insert(statement.native.head, n);
+        }
+    }
+    !ordinals.is_empty()
+        && local
+            .windows(2)
+            .all(|w| w[0].0.checked_add(1) == Some(w[1].0) && w[0].2)
+        && local
+            .iter()
+            .enumerate()
+            .all(|(at, (serial, binding, committed))| {
+                if *committed {
+                    ordinals.get(&binding.head) == Some(serial)
+                } else {
+                    at + 1 == local.len()
+                        && ordinals.len() as u64 + 1 == *serial
+                        && !ordinals.contains_key(&binding.head)
+                }
+            })
+}
+fn check_w03_local_ordinals(driver: &Driver, rows: &[(u64, w::Statement)]) -> Result<()> {
+    if !w03_imported_sender(&driver.sender.work) {
+        return Ok(());
+    }
+    let mut local = Vec::new();
+    for entry in std::fs::read_dir(&driver.sender.work).map_err(|_| Error::StorageUnavailable)? {
+        let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("native-")) else {
+            continue;
+        };
+        let serial = suffix.parse::<u64>().map_err(|_| Error::Invalid)?;
+        l::need(
+            suffix == serial.to_string()
+                && serial > 0
+                && serial <= w::S28Local::MAX_PUBLICATIONS as u64,
+        )?;
+        let binding = checked(w::NativeBinding::parse(&l::read(
+            &entry.path().join("native-binding"),
+            201,
+        )?))?;
+        local.push((serial, binding, entry.path().join("committed").exists()));
+    }
+    local.sort_by_key(|row| row.0);
+    l::need(w03_local_ordinals_match(&local, rows))
+}
+
 fn load_startup_pending_at(
     driver: &Driver,
     original_s30_binding: bool,
@@ -1516,8 +1682,11 @@ fn load_startup_pending_at(
         operations.push((serial, entry.path()));
     }
     operations.sort_by_key(|(serial, _)| *serial);
-    let mut prior = 0;
-    let mut predecessor = None;
+    let imported = w03_sparse_local_parent(driver, &operations)?;
+    let (mut prior, mut predecessor) = match imported {
+        Some((prior, parent, raw)) => (prior, Some((parent, raw))),
+        None => (0, None),
+    };
     let mut pending = None;
     for (serial, dir) in operations {
         l::need(serial == prior + 1 && pending.is_none())?;
@@ -2192,6 +2361,124 @@ mod startup_pending_tests {
         }
         Ok(())
     }
+    #[test]
+    fn w03_imported_pending_prefix_requires_signed_parent_and_authenticated_ordinals() -> Result<()>
+    {
+        assert!(w03_local_ordinals_match(&[], &[]));
+        let (pair, template) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
+        let mut initial = template.statement.clone();
+        initial.kind = w::PUBLISH;
+        initial.native.parent = [0; 32];
+        initial.native.command_kind = 1;
+        initial.next_session = [0; 32];
+        initial.next_grants = [[0; 32]; 2];
+        let initial = signed_statement(&pair, initial, 0, false)?;
+        let fence = signed_statement(&pair, template.statement, 3, false)?;
+        certificate(&pair, &initial)?;
+        certificate(&pair, &fence)?;
+        let mut binding = fence.statement.native.clone();
+        binding.parent = fence.statement.native.head;
+        binding.head = [61; 32];
+        binding.public_record = [62; 32];
+        binding.private_manifest = [63; 32];
+        binding.command_kind = 2;
+        let mut child = fence.statement.clone();
+        child.kind = w::PUBLISH;
+        child.generation += 1;
+        child.session = fence.statement.next_session;
+        child.next_session = [0; 32];
+        child.next_grants = [[0; 32]; 2];
+        child.native = binding.clone();
+        let child = signed_statement(&pair, child, 6, false)?;
+        certificate(&pair, &child)?;
+        let mut later = child.statement.clone();
+        later.native.parent = later.native.head;
+        later.native.head = [64; 32];
+        later.native.public_record = [65; 32];
+        later.native.private_manifest = [66; 32];
+        let later = signed_statement(&pair, later, 9, false)?;
+        certificate(&pair, &later)?;
+        let row = |transaction: &v::Transaction| -> Result<(u64, w::Statement)> {
+            let proof = certificate(&pair, transaction)?;
+            Ok((
+                proof.records()[4].fields().revision,
+                transaction.statement.clone(),
+            ))
+        };
+        let prefix = vec![row(&initial)?, row(&fence)?];
+        let completed = vec![row(&initial)?, row(&fence)?, row(&child)?, row(&later)?];
+        for root in pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS {
+            for role in ["p/send", "q/send"] {
+                let work = Path::new(root).join(role);
+                assert!(w03_sparse_first_matches(
+                    &work,
+                    2,
+                    &binding,
+                    &fence.statement,
+                    checked(pair.identity())?
+                ));
+                assert!(w03_local_ordinals_match(
+                    &[(2, binding.clone(), false)],
+                    &prefix
+                ));
+                assert!(w03_local_ordinals_match(
+                    &[
+                        (2, binding.clone(), true),
+                        (3, later.statement.native.clone(), true)
+                    ],
+                    &completed
+                ));
+                assert!(!w03_local_ordinals_match(
+                    &[(26, binding.clone(), false)],
+                    &prefix
+                ));
+                assert!(!w03_local_ordinals_match(
+                    &[
+                        (2, binding.clone(), false),
+                        (3, later.statement.native.clone(), false)
+                    ],
+                    &prefix
+                ));
+                assert!(!w03_local_ordinals_match(
+                    &[
+                        (2, binding.clone(), true),
+                        (4, later.statement.native.clone(), true)
+                    ],
+                    &completed
+                ));
+                assert!(!w03_local_ordinals_match(
+                    &[(2, binding.clone(), true)],
+                    &completed[1..]
+                ));
+                let mut wrong = fence.statement.clone();
+                wrong.native.head = [71; 32];
+                wrong.native.parent = [71; 32];
+                let wrong = signed_statement(&pair, wrong, 3, false)?;
+                certificate(&pair, &wrong)?;
+                assert!(!w03_sparse_first_matches(
+                    &work,
+                    2,
+                    &binding,
+                    &wrong.statement,
+                    checked(pair.identity())?
+                ));
+                let foreign = Path::new(root).parent().unwrap().join("r3").join(role);
+                assert!(!w03_sparse_first_matches(
+                    &foreign,
+                    2,
+                    &binding,
+                    &fence.statement,
+                    checked(pair.identity())?
+                ));
+            }
+            assert!(!w03_imported_sender(&Path::new(root).join("r/send")));
+        }
+        let mut foreign = pair.clone();
+        foreign.original[0] ^= 1;
+        assert!(certificate(&foreign, &fence).is_err());
+        Ok(())
+    }
+
     #[test]
     fn i5_bare_history_requires_signed_current_fence_and_exact_unallocated_request() -> Result<()> {
         let (pair, current) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
@@ -5187,13 +5474,33 @@ pub(super) fn discover_current_startup(
             .sender
             .work
             .join(format!("native-{}", driver.publication_serial));
-        let retained = v::Transaction::parse(
-            &l::read(
-                &retained_dir.join("committed"),
-                driver.sender.pair.capacity.max_body(),
-            )?,
-            &driver.sender.pair,
-        )?;
+        let retained = if w03_imported_sender(&driver.sender.work)
+            && !retained_dir.join("committed").exists()
+        {
+            let dir = driver
+                .sender
+                .work
+                .join(format!("native-{}", pending.serial));
+            l::need(
+                pending.statement.is_none()
+                    && pre_statement_stage(&dir)? == PreStatementStage::ParentBound,
+            )?;
+            v::Transaction::parse(
+                &l::read(
+                    &dir.join("parent-committed"),
+                    driver.sender.pair.capacity.max_body(),
+                )?,
+                &driver.sender.pair,
+            )?
+        } else {
+            v::Transaction::parse(
+                &l::read(
+                    &retained_dir.join("committed"),
+                    driver.sender.pair.capacity.max_body(),
+                )?,
+                &driver.sender.pair,
+            )?
+        };
         certificate(&driver.sender.pair, &retained)?;
         let selected_parent = pending_predecessor(
             driver,
@@ -5404,17 +5711,18 @@ pub(super) fn discover_current_startup(
 // sealed candidate remains outside it until its exact writer/material pass.
 // Reuse only the already issued successor of the retained exact FENCE.
 fn published_successor_restart_work(work: &Path) -> bool {
-    [
-        Path::new(l::PRIVATE_DPOS_I5).join("r/send"),
-        Path::new(l::PRIVATE_DPOS_P10).join("p/send"),
-        Path::new(l::PRIVATE_DPOS_P11).join("p/send"),
-        Path::new(l::PRIVATE_NAM_S12_PREFLIGHT).join("q/send"),
-        Path::new(l::PRIVATE_NAM_S12).join("q/send"),
-        Path::new(l::PRIVATE_DPOS_S06_PREFLIGHT).join("q/send"),
-        Path::new(l::PRIVATE_DPOS_S06).join("q/send"),
-    ]
-    .iter()
-    .any(|selected| work.as_os_str() == selected.as_os_str())
+    w03_imported_sender(work)
+        || [
+            Path::new(l::PRIVATE_DPOS_I5).join("r/send"),
+            Path::new(l::PRIVATE_DPOS_P10).join("p/send"),
+            Path::new(l::PRIVATE_DPOS_P11).join("p/send"),
+            Path::new(l::PRIVATE_NAM_S12_PREFLIGHT).join("q/send"),
+            Path::new(l::PRIVATE_NAM_S12).join("q/send"),
+            Path::new(l::PRIVATE_DPOS_S06_PREFLIGHT).join("q/send"),
+            Path::new(l::PRIVATE_DPOS_S06).join("q/send"),
+        ]
+        .iter()
+        .any(|selected| work.as_os_str() == selected.as_os_str())
 }
 
 fn check_i5_published_writer_context(
@@ -7450,6 +7758,7 @@ fn discover_at(
             archive_heads.len() as u64,
         )
     };
+    check_w03_local_ordinals(d, &authenticated_statements)?;
     d.upload = Some(uploads);
     d.native_upload = std::array::from_fn(|_| empty_upload());
     d.native_copies = copies;

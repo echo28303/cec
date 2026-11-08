@@ -173,3 +173,12 @@ Only the owner test executable changes; service pins, genesis, original deadline
 setup factors and payment state remain retained. Original manifests and failed
 captures are preserved. This is a bounded local continuation facility, not a
 wallet migration or replacement payment path.
+
+## Restored derived accounts
+
+The [S07 selected-account result](RESTORE.md) is the separate supported startup
+path after total original-device loss. It authenticates the captured allocation,
+original factors and actual recovered seed/owner/context, then uses the same
+sole actor and ordinary currentness checks. It does not recreate S03 setup
+commands/secrets or promote imported Catalog metadata. Original derived startup
+continues to refuse restored indexed directories.

@@ -30,6 +30,20 @@ pub(crate) fn open(configuration: &Path) -> crate::Result<CurrentWallet> {
 pub(crate) fn open_with_services(
     configuration: &Path,
 ) -> crate::Result<(CurrentWallet, PndrOwnerServices)> {
+    open_with_services_selected(configuration, None)
+}
+/// Package-authenticated S07 reopen. The selected leaf is checked against the
+/// actual held store; generic native entry points cannot bypass that selection.
+pub(crate) fn open_w03_selected(
+    configuration: &Path,
+    identity: &dyn runtime::RestoredIdentity,
+) -> crate::Result<(CurrentWallet, PndrOwnerServices)> {
+    open_with_services_selected(configuration, Some(identity))
+}
+fn open_with_services_selected(
+    configuration: &Path,
+    identity: Option<&dyn runtime::RestoredIdentity>,
+) -> crate::Result<(CurrentWallet, PndrOwnerServices)> {
     let raw = secret_store::read_private(configuration, 128 * 1024)?;
     let config: OwnerRuntimeConfig =
         serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
@@ -38,11 +52,25 @@ pub(crate) fn open_with_services(
         cec_core::pndr_dpos_s06_binding::PREFLIGHT_ROOT,
     ]
     .into_iter()
+    .chain(cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS)
     .find(|root| {
         config.owner_root == Path::new(root)
             || cec_core::pndr_dpos_s06_binding::restored_owner_root(Path::new(root)).as_ref()
                 == Some(&config.owner_root)
+            || ["p", "q"].into_iter().any(|role| {
+                cec_core::pndr_dpos_s06_binding::wallet_w03_s07_restored_root(Path::new(root), role)
+                    .as_ref()
+                    == Some(&config.owner_root)
+            })
     });
+    let w03 =
+        s06_root.is_some_and(|root| cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS.contains(&root));
+    if w03 != identity.is_some() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    if let Some(identity) = identity {
+        identity.check_runtime_config(&config)?;
+    }
     let s06 = s06_root.is_some();
     let p6 = config.owner_root == Path::new(cec_core::pndr_p6_binding::RUN_ROOT);
     let p7 = config.owner_root == Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
@@ -289,6 +317,15 @@ pub(crate) fn open_with_services(
         .store
         .private_transport_pin(Some(selection.durable_pin()))?;
     wallet.refresh_view(&mut view)?;
+    if let Some(identity) = identity {
+        identity.check_store(&mut wallet.store)?;
+        crate::wallet_store::pndr_recovery::audit_s06_mixed_recovery(
+            &mut wallet.store,
+            &mut view,
+            &genesis,
+        )?;
+    }
+
     let cli = cli::Config {
         wallet_dir: config.wallet_directory,
         api_address,

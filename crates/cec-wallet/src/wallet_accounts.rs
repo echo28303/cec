@@ -305,9 +305,23 @@ impl AllocatedAccount {
         env: &setup::SetupEnvironment<'_>,
         config: runtime::OwnerRuntimeConfig,
     ) -> Result<runtime::OwnerRuntimeHandle> {
-        self.check_runtime(catalog, binding, request, env, &config)?;
-        runtime::OwnerRuntimeHandle::start_derived(config, &self.identity(binding, request, env)?)
-            .map_err(|_| WalletError::RecoveryGuarded)
+        self.check_runtime(catalog, binding, request, env, &config)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("W03_ALLOCATED_START stage=CHECK_RUNTIME class={_error}");
+            })?;
+        runtime::OwnerRuntimeHandle::start_derived(
+            config,
+            &self.identity(binding, request, env).inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("W03_ALLOCATED_START stage=DERIVED_IDENTITY class={_error}");
+            })?,
+        )
+        .map_err(|_error| {
+            #[cfg(test)]
+            eprintln!("W03_ALLOCATED_START stage=START class={_error}");
+            WalletError::RecoveryGuarded
+        })
     }
 
     pub(crate) fn start_until(
@@ -319,13 +333,24 @@ impl AllocatedAccount {
         config: runtime::OwnerRuntimeConfig,
         deadline: std::time::Instant,
     ) -> Result<runtime::OwnerRuntimeHandle> {
-        self.check_runtime(catalog, binding, request, env, &config)?;
+        self.check_runtime(catalog, binding, request, env, &config)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("W03_ALLOCATED_START stage=CHECK_RUNTIME class={_error}");
+            })?;
         runtime::OwnerRuntimeHandle::start_derived_until(
             config,
-            &self.identity(binding, request, env)?,
+            &self.identity(binding, request, env).inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("W03_ALLOCATED_START stage=DERIVED_IDENTITY class={_error}");
+            })?,
             deadline,
         )
-        .map_err(|_| WalletError::RecoveryGuarded)
+        .map_err(|_error| {
+            #[cfg(test)]
+            eprintln!("W03_ALLOCATED_START stage=START_UNTIL class={_error}");
+            WalletError::RecoveryGuarded
+        })
     }
 
     pub(crate) fn start_until_with_native_ready(
@@ -339,15 +364,26 @@ impl AllocatedAccount {
         ready: runtime::NativeReadyHook,
         response: Option<runtime::NativeResponseHook>,
     ) -> Result<runtime::OwnerRuntimeHandle> {
-        self.check_runtime(catalog, binding, request, env, &config)?;
+        self.check_runtime(catalog, binding, request, env, &config)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("W03_ALLOCATED_START stage=CHECK_RUNTIME class={_error}");
+            })?;
         runtime::OwnerRuntimeHandle::start_derived_until_with_native_ready(
             config,
-            &self.identity(binding, request, env)?,
+            &self.identity(binding, request, env).inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("W03_ALLOCATED_START stage=DERIVED_IDENTITY class={_error}");
+            })?,
             deadline,
             ready,
             response,
         )
-        .map_err(|_| WalletError::RecoveryGuarded)
+        .map_err(|_error| {
+            #[cfg(test)]
+            eprintln!("W03_ALLOCATED_START stage=START_NATIVE_READY class={_error}");
+            WalletError::RecoveryGuarded
+        })
     }
 
     fn declare_backend(

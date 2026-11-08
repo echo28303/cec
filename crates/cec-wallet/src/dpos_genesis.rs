@@ -531,6 +531,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         !cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
             .iter()
             .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+            .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
             .any(|root| input.starts_with(root) || output.starts_with(root)),
         "W03_ACCOUNT_FEATURE_REQUIRED",
     )?;
@@ -569,6 +570,8 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[1],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
+            cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
@@ -731,6 +734,7 @@ mod p3 {
                     if cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
                         .iter()
                         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+                        .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
                         .any(|allowed| root == Path::new(allowed))
                     {
                         "w/reserve/setup-secrets"
@@ -782,6 +786,16 @@ mod p3 {
         directory(&root.join("w"))?;
         let mut owners = BTreeMap::new();
         for (name, label) in OWNERS.into_iter().chain([("reserve", "reserve")]) {
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            if super::w03_fixture::staged_root(root) && name == "q" {
+                // Genesis may plan Q's public credit; no Q allocation/directory
+                // or independent private material exists before old capture.
+                owners.insert(
+                    label,
+                    hex::encode(super::w03_fixture::public_owner(root, 1)?),
+                );
+                continue;
+            }
             let path = root.join("w").join(name);
             directory(&path)?;
             need(
@@ -792,6 +806,7 @@ mod p3 {
             if cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
                 .iter()
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
                 .any(|allowed| root == Path::new(allowed))
                 && matches!(name, "p" | "q")
             {
@@ -1651,6 +1666,7 @@ mod p3 {
             let derived = cec_core::pndr_dpos_s06_binding::WALLET_W03_ROOTS
                 .iter()
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS.iter())
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
                 .any(|allowed| root == Path::new(allowed))
                 && matches!(owner, "p" | "q");
             #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
@@ -1658,19 +1674,32 @@ mod p3 {
             let secret = if derived {
                 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
                 {
-                    super::w03_fixture::with_selected(
-                        root,
-                        usize::from(owner == "q"),
-                        false,
-                        |_, account| {
-                            account.with_financial_leaf(|leaf| {
+                    if super::w03_fixture::staged_root(root) {
+                        super::w03_fixture::with_public_leaf(
+                            root,
+                            usize::from(owner == "q"),
+                            |leaf| {
                                 ck(
                                     crate::nam_spending_secret(leaf.borrow_for_nam()),
                                     "W03_GENESIS_OWNER_SECRET",
                                 )
-                            })
-                        },
-                    )?
+                            },
+                        )?
+                    } else {
+                        super::w03_fixture::with_selected(
+                            root,
+                            usize::from(owner == "q"),
+                            false,
+                            |_, account| {
+                                account.with_financial_leaf(|leaf| {
+                                    ck(
+                                        crate::nam_spending_secret(leaf.borrow_for_nam()),
+                                        "W03_GENESIS_OWNER_SECRET",
+                                    )
+                                })
+                            },
+                        )?
+                    }
                 }
                 #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
                 {
@@ -1746,7 +1775,12 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0])
+            if let Some(root) = cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
+                .into_iter()
+                .find(|root| input.starts_with(root) || output.starts_with(root))
+            {
+                root
+            } else if input.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0])
                 || output.starts_with(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0])
             {
                 cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS[0]
@@ -1992,6 +2026,7 @@ mod p3 {
             for selected in cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS
                 .into_iter()
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S05_ROOTS)
+                .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS)
             {
                 let selected = Path::new(selected);
                 assert_eq!(

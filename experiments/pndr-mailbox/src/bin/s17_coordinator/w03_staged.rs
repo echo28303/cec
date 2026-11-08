@@ -1,0 +1,777 @@
+//! Finite W03 S07 provisioning. Original self-receive plans are per account;
+//! later peers add delivery routes without changing any original enrollment.
+use super::*;
+pub(super) const TAG: &[u8] = b"PNDRW03STAGE\x01";
+const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
+pub(super) fn is_root(root: &Path) -> bool {
+    pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+        .iter()
+        .any(|r| root == Path::new(r))
+}
+struct Selection {
+    mode: u8,
+    root: PathBuf,
+    clock: PathBuf,
+    worker: PathBuf,
+    hash: p::Id,
+    owners: Vec<usize>,
+}
+impl Selection {
+    fn parse(raw: &[u8]) -> Result<Self> {
+        let mut r = l::Cursor::new(raw);
+        r.tag(TAG)?;
+        let mode = r.byte()?;
+        let root = r.path()?;
+        let clock = r.path()?;
+        let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
+        let hash = r.array()?;
+        let count = r.byte()? as usize;
+        l::need(
+            matches!(mode, 1..=3)
+                && is_root(&root)
+                && clock == root.join("clock")
+                && worker.is_absolute()
+                && hash != [0; 32]
+                && (1..=2).contains(&count),
+        )?;
+        let mut owners = Vec::new();
+        for _ in 0..count {
+            owners.push(r.byte()? as usize);
+        }
+        r.end()?;
+        l::need(if mode == 3 {
+            owners.len() == 1 && owners[0] < 2
+        } else {
+            owners == [0] || owners == [0, 1]
+        })?;
+        Ok(Self {
+            mode,
+            root,
+            clock,
+            worker,
+            hash,
+            owners,
+        })
+    }
+    fn label(n: usize) -> &'static str {
+        ["p", "q"][n]
+    }
+    fn original_owner(&self, n: usize) -> Owner {
+        let p = self.root.join("w").join(Self::label(n));
+        Owner {
+            original: p.join("original"),
+            backend: p.join("recovery-backend"),
+            receive: p.join("receive-key.cipher"),
+            change: p.join("change-key.cipher"),
+        }
+    }
+    fn imported_owner(&self, n: usize) -> Owner {
+        let p = self
+            .root
+            .join("imports")
+            .join(Self::label(n))
+            .join("originals");
+        Owner {
+            original: p.join("original"),
+            backend: p.join("software-backend"),
+            receive: p.join("receive-key-cipher"),
+            change: p.join("change-key-cipher"),
+        }
+    }
+    fn plan(&self, n: usize) -> Result<Vec<u8>> {
+        let mut out = super::TAG.to_vec();
+        out.push(1);
+        for p in [&self.root, &self.clock, &self.worker] {
+            path_blob(&mut out, p)?;
+        }
+        out.extend(self.hash);
+        let owner = self.original_owner(n);
+        for p in [
+            &owner.original,
+            &owner.backend,
+            &owner.receive,
+            &owner.change,
+        ] {
+            path_blob(&mut out, p)?;
+        }
+        Ok(out)
+    }
+}
+const CATALOG_READY: &[u8] = b"PNDRW03CAT\x01";
+fn catalog_readiness_bytes(
+    pair: &w::Pair,
+    domain: usize,
+    catalog: &c::Enrollment,
+) -> Result<Vec<u8>> {
+    let mut out = CATALOG_READY.to_vec();
+    l::blob(&mut out, &checked(pair.encode())?)?;
+    out.push(domain as u8);
+    s19::save_catalog(&mut out, catalog);
+    Ok(out)
+}
+fn checked_catalog_readiness(raw: &[u8], domain: usize, config: &[u8]) -> Result<c::Enrollment> {
+    let mut r = l::Cursor::new(raw);
+    r.tag(CATALOG_READY)?;
+    let pair = checked(w::Pair::parse_for_capacity(
+        r.blob(4096)?,
+        w::Capacity::DposI5LocalV1,
+    ))?;
+    l::need(domain < 2 && r.byte()? as usize == domain)?;
+    let metrics = Metrics::default();
+    let catalog = s19::load_catalog(&mut r, &pair, domain, &metrics)?;
+    r.end()?;
+    l::need(p::hash(config, &metrics) == *catalog.config_digest())?;
+    Ok(catalog)
+}
+fn public_catalog_scopes(roots: &[PathBuf]) -> Result<Vec<(PathBuf, c::Enrollment)>> {
+    public_catalog_scopes_with(roots, |path, limit| Ok(l::read(path, limit)?.to_vec()))
+}
+fn public_catalog_scopes_with(
+    roots: &[PathBuf],
+    mut read: impl FnMut(&Path, usize) -> Result<Vec<u8>>,
+) -> Result<Vec<(PathBuf, c::Enrollment)>> {
+    roots
+        .iter()
+        .map(|root| {
+            let domain = match root.file_name().and_then(|n| n.to_str()) {
+                Some("sa" | "ra") => 0,
+                Some("sb" | "rb") => 1,
+                _ => return Err(Error::Denied),
+            };
+            let raw = read(&root.join("catalog-readiness"), 16384)?;
+            let config = read(&root.join("config"), j::MAX_CONFIG12)?;
+            Ok((
+                root.join("m.sock"),
+                checked_catalog_readiness(&raw, domain, &config)?,
+            ))
+        })
+        .collect()
+}
+fn route_bytes(d: &Driver) -> Result<Vec<u8>> {
+    let mut out = ROUTE.to_vec();
+    l::blob(&mut out, &checked(d.recipient.pair.encode())?)?;
+    for s in &d.recipient.services {
+        path_blob(&mut out, &s.endpoint)?;
+        s19::save_catalog(&mut out, &s.catalog);
+        out.extend(s.put.bytes());
+        out.extend(s.stage.bytes());
+        out.extend(s.sponsor.bytes());
+    }
+    Ok(out)
+}
+fn route(raw: &[u8], root: &Path, clock: &Path) -> Result<RecipientDelivery> {
+    let mut r = l::Cursor::new(raw);
+    r.tag(ROUTE)?;
+    let pair = checked(w::Pair::parse_for_capacity(
+        r.blob(4096)?,
+        w::Capacity::DposI5LocalV1,
+    ))?;
+    let m = Metrics::default();
+    let a = s19::load_recipient(&mut r, &pair, 0, &m)?;
+    let b = s19::load_recipient(&mut r, &pair, 1, &m)?;
+    r.end()?;
+    s26::directory(root)?;
+    RecipientDelivery::from_recovery(pair, [a, b], root.to_path_buf(), clock.to_path_buf(), true)
+}
+fn original_plan(s: &Selection, n: usize, owner: &Owner, imported: bool) -> Result<()> {
+    let raw = s.plan(n)?;
+    let label = Selection::label(n);
+    let path = s.root.join(format!("provider-setup-plan-{label}"));
+    let digest = s.root.join(format!("provider-setup-inputs-{label}"));
+    let inputs = setup_inputs(&raw, std::slice::from_ref(owner))?;
+    let hash = p::hash(&inputs, &Metrics::default());
+    if imported {
+        l::need(
+            l::read(&path, 16384)?.as_slice() == raw && l::read(&digest, 32)?.as_slice() == hash,
+        )?;
+    } else {
+        s26::stable(&path, &raw)?;
+        s26::stable(&digest, &hash)?;
+    }
+    Ok(())
+}
+fn initialize(
+    s: &Selection,
+    n: usize,
+    seeds: &[[u8; 32]; 2],
+    domains: [p::Id; 2],
+) -> Result<Driver> {
+    let label = Selection::label(n);
+    let endpoint = s.root.join(label);
+    s26::directory(&endpoint)?;
+    let owner = s.original_owner(n);
+    original_plan(s, n, &owner, false)?;
+    let original = l::read(&owner.original, 160)?.to_vec();
+    let network = original[..32].try_into().map_err(|_| Error::Invalid)?;
+    let session = *s26::retained_random(&s.root.join(format!("session-{}", ["a", "b"][n])))?;
+    let roots = ["sa", "sb", "ra", "rb"].map(|p| endpoint.join(p));
+    let domain = |i: usize, delivery| {
+        s26::domain(
+            &roots[i],
+            network,
+            session,
+            &s.clock,
+            &seeds[i % 2],
+            delivery,
+        )
+    };
+    let mut pin = Vec::new();
+    path_blob(&mut pin, &s.worker)?;
+    pin.extend(s.hash);
+    s26::stable(&endpoint.join("archive-worker-pin"), &pin)?;
+    let mut d = assemble_driver(
+        &endpoint,
+        owner.original.clone(),
+        s.clock.clone(),
+        owner.backend.clone(),
+        s.worker.clone(),
+        s.hash,
+        [original.clone(), original],
+        domain(0, false)?,
+        domain(2, true)?,
+        domain(1, false)?,
+        domain(3, true)?,
+        domains,
+    )?;
+    for domain in 0..2 {
+        for (pair, endpoint, catalog) in [
+            (
+                &d.sender.pair,
+                &d.sender.services[domain].endpoint,
+                &d.sender.services[domain].catalog,
+            ),
+            (
+                &d.recipient.pair,
+                &d.recipient.services[domain].endpoint,
+                &d.recipient.services[domain].catalog,
+            ),
+        ] {
+            let root = endpoint.parent().ok_or(Error::Denied)?;
+            s26::stable(
+                &root.join("catalog-readiness"),
+                &catalog_readiness_bytes(pair, domain, catalog)?,
+            )?;
+        }
+    }
+    // Self-receive is the original route forever, including P before Q exists.
+    let enrolled = l::read(&endpoint.join("enrollment"), 16384)?;
+    s26::stable(&endpoint.join("own-receive-enrollment"), &enrolled)?;
+    delivery::save_original(
+        &endpoint.join("own-receive-original"),
+        [
+            (
+                &d.recipient.services[0].endpoint,
+                &d.recipient.services[0].catalog,
+            ),
+            (
+                &d.recipient.services[1].endpoint,
+                &d.recipient.services[1].catalog,
+            ),
+        ],
+    )?;
+    let kit = s19::encode_original(&d)?;
+    s26::stable(&endpoint.join("original-recovery-kit"), &kit)?;
+    s26::stable(
+        &endpoint.join("original-kit-binding"),
+        &p::hash(&kit, &d.sender.m),
+    )?;
+    s26::stable(&endpoint.join("delivery-route"), &route_bytes(&d)?)?;
+    s26::stable(
+        &endpoint.join("delivery-key-cipher"),
+        &l::read(&owner.receive, 65536)?,
+    )?;
+    s26::directory(&endpoint.join("own-recv"))?;
+    d.own_receive = Some(RecipientDelivery::from_recovery(
+        d.recipient.pair.clone(),
+        [
+            d.recipient.services[0].clone(),
+            d.recipient.services[1].clone(),
+        ],
+        endpoint.join("own-recv"),
+        s.clock.clone(),
+        true,
+    )?);
+    Ok(d)
+}
+fn imported(s: &Selection, n: usize) -> Result<Driver> {
+    let owner = s.imported_owner(n);
+    original_plan(s, n, &owner, true)?;
+    let endpoint = s.root.join(Selection::label(n));
+    s26::directory(&endpoint)?;
+    let inputs = owner.original.parent().ok_or(Error::Denied)?;
+    let kit = l::read(&inputs.join("service-recovery"), 16384)?;
+    // On a new denied-device view these exact factor files are materialized
+    // from the selected package. No original service kit is opened as fallback.
+    s26::stable(&endpoint.join("original-recovery-kit"), &kit)?;
+    s26::stable(
+        &endpoint.join("original-kit-binding"),
+        &p::hash(&kit, &Metrics::default()),
+    )?;
+    for p in ["send", "recv", "own-recv"] {
+        s26::directory(&endpoint.join(p))?;
+    }
+    let mut d = s19::load_original_bytes(
+        &kit,
+        &endpoint,
+        owner.backend.clone(),
+        s.clock.clone(),
+        &s.worker,
+        s.hash,
+        true,
+    )?;
+    l::need(
+        l::read(&owner.original, 160)?.as_slice() == d.sender.pair.original
+            && d.sender.pair.original == d.recipient.pair.original,
+    )?;
+    d.sender.original = owner.original;
+    d.own_receive = Some(RecipientDelivery::from_recovery(
+        d.recipient.pair.clone(),
+        [
+            d.recipient.services[0].clone(),
+            d.recipient.services[1].clone(),
+        ],
+        endpoint.join("own-recv"),
+        s.clock.clone(),
+        true,
+    )?);
+    Ok(d)
+}
+fn restored_rebind_request_with(
+    s: &Selection,
+    n: usize,
+    mut read: impl FnMut(&Path, usize) -> Result<Zeroizing<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    l::need(s.mode == 3 && is_root(&s.root) && n < 2 && s.owners == [n])?;
+    let label = Selection::label(n);
+    let imported = s.root.join("imports").join(label).join("originals");
+    let restored = s.root.join("restored").join(label).join("original-inputs");
+    let mut request = Vec::new();
+    for (name, limit) in [
+        ("original", 160),
+        ("software-backend", 234),
+        ("service-recovery", 16384),
+    ] {
+        let destination = restored.join(name);
+        l::need(read(&imported.join(name), limit)? == read(&destination, limit)?)?;
+        path_blob(&mut request, &destination)?;
+    }
+    Ok(request)
+}
+fn normalize_restored_factors(s: &Selection, n: usize, d: &mut Driver) -> Result<()> {
+    l::need(s.mode == 3 && is_root(&s.root) && n < 2 && s.owners == [n])?;
+    let restored = s
+        .root
+        .join("restored")
+        .join(Selection::label(n))
+        .join("original-inputs");
+    if restored
+        .try_exists()
+        .map_err(|_| Error::StorageUnavailable)?
+    {
+        let request = restored_rebind_request_with(s, n, l::read)?;
+        // Restore already selected these exact package factors. Reopen a real
+        // protected control through the existing rebind before validating the
+        // retained byte-exact owner requests at their original restored paths.
+        s26::rebind(d, &request)?;
+    }
+    Ok(())
+}
+fn provider_paths(s: &Selection) -> (Vec<PathBuf>, Vec<(PathBuf, c::Enrollment)>) {
+    let mut paths = Vec::new();
+    for &n in &s.owners {
+        for p in ["sa", "sb", "ra", "rb"] {
+            paths.push(s.root.join(Selection::label(n)).join(p));
+        }
+    }
+    (paths, Vec::new())
+}
+pub(super) fn run(raw: &[u8]) -> Result<()> {
+    let s = Selection::parse(raw)?;
+    l::need(immutable_executable_hash(&s.worker)? == s.hash)?;
+    let (roots, mut scopes) = provider_paths(&s);
+    if s.mode == 2 {
+        // Dedicated service owner: opens no original wallet, kit, backend,
+        // setup input, service issuer seed, or host owner coordinator state.
+        // Complete signed scopes are retained at original provisioning. Their
+        // codec contains only DISCOVER/READ capabilities and no journal writer,
+        // recovery factor, issuer seed or mutable database state.
+        let scopes = public_catalog_scopes(&roots)?;
+        let mut providers = Providers::start(&s.root, &s.clock, &roots, &scopes)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for root in &roots {
+            while !root
+                .join("m.sock")
+                .try_exists()
+                .map_err(|_| Error::StorageUnavailable)?
+            {
+                providers.check()?;
+                l::need(Instant::now() < deadline)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // Socket existence is process readiness only. The imported owner then
+        // authenticates every signed head and complete object audit itself.
+        signals();
+        while !STOP.load(Ordering::SeqCst) {
+            providers.check()?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return providers.finish();
+    }
+    let mut drivers = Vec::new();
+    if s.mode == 1 {
+        let mut seeds = Zeroizing::new([
+            *s26::retained_random(&s.root.join("service-a"))?,
+            *s26::retained_random(&s.root.join("service-b"))?,
+        ]);
+        if ed25519_dalek::SigningKey::from_bytes(&seeds[0])
+            .verifying_key()
+            .to_bytes()
+            > ed25519_dalek::SigningKey::from_bytes(&seeds[1])
+                .verifying_key()
+                .to_bytes()
+        {
+            seeds.swap(0, 1);
+        }
+        let domains = [
+            *s26::retained_random(&s.root.join("domain-a"))?,
+            *s26::retained_random(&s.root.join("domain-b"))?,
+        ];
+        l::need(domains[0] != domains[1])?;
+        for &n in &s.owners {
+            drivers.push(initialize(&s, n, &seeds, domains)?);
+        }
+    } else {
+        drivers.push(imported(&s, s.owners[0])?);
+    }
+    for d in &drivers {
+        for service in &d.sender.services {
+            scopes.push((service.endpoint.clone(), service.catalog.clone()));
+        }
+        for service in &d.recipient.services {
+            scopes.push((service.endpoint.clone(), service.catalog.clone()));
+        }
+    }
+    let mut providers = if s.mode == 1 {
+        Some(Providers::start(&s.root, &s.clock, &roots, &scopes)?)
+    } else {
+        None
+    };
+    let mut peers = Vec::new();
+    for name in ["p", "q"] {
+        let endpoint = s.root.join(name);
+        let path = endpoint.join("delivery-route");
+        if !path.try_exists().map_err(|_| Error::StorageUnavailable)? {
+            continue;
+        }
+        peers.push((
+            route(
+                &l::read(&path, 16384)?,
+                &endpoint.join("route-view"),
+                &s.clock,
+            )?,
+            l::read(&endpoint.join("delivery-key-cipher"), 65536)?.to_vec(),
+        ));
+    }
+    let mut listeners = Vec::new();
+    for (i, d) in drivers.iter_mut().enumerate() {
+        let n = s.owners[i];
+        let owner = if s.mode == 1 {
+            s.original_owner(n)
+        } else {
+            s.imported_owner(n)
+        };
+        s30::install_original_admission(d)?;
+        if s.mode == 3 {
+            normalize_restored_factors(&s, n, d)?;
+        }
+        s26::restore_current_startup_inventory(d)?;
+        multi_routes::initialize_staged(d, &l::read(&owner.change, 65536)?, &peers)?;
+        if s.mode == 1 {
+            s26::protect_keys(
+                d,
+                Some(&l::read(&owner.receive, 65536)?),
+                Some(&l::read(&owner.change, 65536)?),
+            )?;
+        }
+        let endpoint = s.root.join(Selection::label(n));
+        listeners.push(s26::listener(&endpoint)?);
+        s26::stable(
+            &endpoint.join("bootstrap-ready"),
+            b"CURRENT_LOCAL_REAL_KEY_PROTECTION_READY_NOT_NATIVE_AUTHORITY\n",
+        )?;
+    }
+    signals();
+    let result = (|| {
+        while !STOP.load(Ordering::SeqCst) {
+            if let Some(p) = providers.as_mut() {
+                p.check()?;
+            }
+            for (d, l) in drivers.iter_mut().zip(&listeners) {
+                s18::serve_request(
+                    l.listener.as_ref().ok_or(Error::IntegrityFailure)?,
+                    d,
+                    true,
+                    false,
+                )?;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })();
+    let mut cleanup = Ok(());
+    for listener in listeners {
+        cleanup = cleanup.and(listener.close());
+    }
+    if let Some(mut p) = providers {
+        cleanup = cleanup.and(p.finish());
+    }
+    result.and(cleanup)
+}
+fn signals() {
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+    }
+}
+pub(super) fn recovery_inputs(d: &Driver) -> Result<[PathBuf; 3]> {
+    let root = l::current_local_root(&d.sender.work).ok_or(Error::Denied)?;
+    l::need(is_root(&root))?;
+    let endpoint = d.sender.work.parent().ok_or(Error::Denied)?;
+    let name = ["p", "q"]
+        .into_iter()
+        .find(|name| endpoint == root.join(name))
+        .ok_or(Error::Denied)?;
+    let source = d.sender.original.parent().ok_or(Error::Denied)?;
+    l::need(
+        source == root.join("imports").join(name).join("originals")
+            || source == root.join("restored").join(name).join("original-inputs")
+            || source == root.join("w").join(name),
+    )?;
+    let base = root.join("restored").join(name).join("original-inputs");
+    Ok([
+        base.join("original"),
+        base.join("software-backend"),
+        base.join("service-recovery"),
+    ])
+}
+#[test]
+fn restored_factor_normalization_requires_exact_selected_paths_and_all_three_bytes() {
+    use std::os::unix::fs::DirBuilderExt;
+    let fixture = std::env::temp_dir().join(format!(
+        "cec-w03-restored-factors-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&fixture)
+        .unwrap();
+    for root in pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS {
+        for n in 0..2 {
+            let root = Path::new(root);
+            let label = Selection::label(n);
+            let mut s = Selection {
+                mode: 3,
+                root: root.to_path_buf(),
+                clock: root.join("clock"),
+                worker: PathBuf::from("/immutable/worker"),
+                hash: [1; 32],
+                owners: vec![n],
+            };
+            let imported = PathBuf::from("imports").join(label).join("originals");
+            let restored = PathBuf::from("restored")
+                .join(label)
+                .join("original-inputs");
+            for base in [&imported, &restored] {
+                std::fs::create_dir_all(fixture.join(base)).unwrap();
+                for (name, bytes) in [
+                    ("original", vec![1; 160]),
+                    ("software-backend", vec![2; 234]),
+                    ("service-recovery", vec![3; 512]),
+                ] {
+                    std::fs::write(fixture.join(base).join(name), bytes).unwrap();
+                }
+            }
+            let read = |path: &Path, limit: usize| -> Result<Zeroizing<Vec<u8>>> {
+                let relative = path.strip_prefix(root).map_err(|_| Error::Denied)?;
+                let raw =
+                    std::fs::read(fixture.join(relative)).map_err(|_| Error::MissingObject)?;
+                l::need(raw.len() <= limit)?;
+                Ok(Zeroizing::new(raw))
+            };
+            let request = restored_rebind_request_with(&s, n, read).unwrap();
+            let mut cursor = l::Cursor::new(&request);
+            for name in ["original", "software-backend", "service-recovery"] {
+                assert_eq!(cursor.path().unwrap(), root.join(&restored).join(name));
+                let path = fixture.join(&restored).join(name);
+                let original = std::fs::read(&path).unwrap();
+                let mut changed = original.clone();
+                changed[0] ^= 1;
+                std::fs::write(&path, changed).unwrap();
+                assert!(restored_rebind_request_with(&s, n, read).is_err());
+                std::fs::write(&path, original).unwrap();
+            }
+            cursor.end().unwrap();
+            let path = fixture.join(&restored).join("service-recovery");
+            std::fs::remove_file(&path).unwrap();
+            assert!(restored_rebind_request_with(&s, n, read).is_err());
+            s.owners = vec![1 - n];
+            assert!(restored_rebind_request_with(&s, n, |_, _| panic!("UNSELECTED_READ")).is_err());
+            s.owners = vec![n];
+            s.mode = 1;
+            assert!(
+                restored_rebind_request_with(&s, n, |_, _| panic!("ORIGINAL_MODE_READ")).is_err()
+            );
+            s.mode = 3;
+            s.root = root.parent().unwrap().join("r3");
+            assert!(
+                restored_rebind_request_with(&s, n, |_, _| panic!("FOREIGN_ROOT_READ")).is_err()
+            );
+        }
+    }
+    std::fs::remove_dir_all(fixture).unwrap();
+}
+
+#[test]
+fn staged_envelope_refuses_foreign_root_extra_owner_or_crossed_clock() {
+    let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS[0]);
+    let build = |mode: u8, owners: &[u8], clock: &Path| {
+        let mut b = TAG.to_vec();
+        b.push(mode);
+        for p in [root, clock, Path::new("/immutable/worker")] {
+            path_blob(&mut b, p).unwrap();
+        }
+        b.extend([1; 32]);
+        b.push(owners.len() as u8);
+        b.extend(owners);
+        b
+    };
+    assert!(Selection::parse(&build(1, &[0], &root.join("clock"))).is_ok());
+    assert!(Selection::parse(&build(1, &[0, 1], &root.join("clock"))).is_ok());
+    assert!(Selection::parse(&build(3, &[1], &root.join("clock"))).is_ok());
+    for (mode, owners) in [
+        (1, &[1][..]),
+        (3, &[0, 1][..]),
+        (1, &[0, 0][..]),
+        (4, &[0][..]),
+    ] {
+        assert!(Selection::parse(&build(mode, owners, &root.join("clock"))).is_err());
+    }
+    assert!(Selection::parse(&build(1, &[0], &root.join("other-clock"))).is_err());
+}
+
+#[test]
+fn provider_only_readiness_authenticates_all_fixed_scopes_without_owner_or_issuer_inputs()
+-> Result<()> {
+    use ed25519_dalek::{Signer, SigningKey};
+    let metrics = Metrics::default();
+    let keys = [
+        SigningKey::from_bytes(&[21; 32]),
+        SigningKey::from_bytes(&[22; 32]),
+    ];
+    let pins = [
+        p::Pin::new([1; 32], keys[0].verifying_key().to_bytes(), &metrics)?,
+        p::Pin::new([1; 32], keys[1].verifying_key().to_bytes(), &metrics)?,
+    ];
+    let pair = w::Pair {
+        capacity: w::Capacity::DposI5LocalV1,
+        original: [1; 160],
+        domains: std::array::from_fn(|i| w::Domain {
+            service: *pins[i].service(),
+            key: *pins[i].public_key(),
+            enrollment: [31 + i as u8; 32],
+        }),
+    };
+    let sign = |domain: &[u8], mut body: Vec<u8>, i: usize| {
+        let mut msg = domain.to_vec();
+        msg.push(1);
+        msg.extend((body.len() as u32).to_be_bytes());
+        msg.extend(&body);
+        body.extend(keys[i].sign(&msg).to_bytes());
+        body
+    };
+    let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS[0]);
+    let roots = [
+        "p/sa", "p/sb", "p/ra", "p/rb", "q/sa", "q/sb", "q/ra", "q/rb",
+    ]
+    .map(|name| root.join(name));
+    let mut files = std::collections::BTreeMap::new();
+    for (index, namespace_root) in roots.iter().enumerate() {
+        let domain = index % 2;
+        let pin = &pins[domain];
+        let ns = [40 + index as u8; 32];
+        let catalog_id = [60 + index as u8; 32];
+        let config = format!("independent signed-config digest fixture {index}").into_bytes();
+        let mut read = b"PNDRS09C\x04".to_vec();
+        read.extend(pin.network());
+        read.extend(pin.service());
+        read.extend(ns);
+        read.extend([70; 32]);
+        read.push(2);
+        read.extend(65536u32.to_be_bytes());
+        read.extend(524288u64.to_be_bytes());
+        read.extend(8u32.to_be_bytes());
+        read.extend(1u64.to_be_bytes());
+        let read =
+            p::Capability::parse(&sign(b"CEC-PNDR-S09-AUTH\x01", read, domain), pin, &metrics)?;
+        let mut discover = b"PNDRS11C\x01".to_vec();
+        for id in [pin.network(), pin.service(), &ns, &catalog_id, &[71; 32]] {
+            discover.extend(id);
+        }
+        discover.extend(1u64.to_be_bytes());
+        discover.extend([1, 8]);
+        let discover = c::Discover::parse(
+            &sign(b"CEC-PNDR-S11-AUTH\x01", discover, domain),
+            pin,
+            &metrics,
+        )?;
+        let enrollment = c::Enrollment::new(
+            pin.clone(),
+            ns,
+            catalog_id,
+            p::hash(&config, &metrics),
+            10,
+            [72; 32],
+            [73; 32],
+            1,
+            discover,
+            read,
+            &metrics,
+        )?;
+        let bytes = catalog_readiness_bytes(&pair, domain, &enrollment)?;
+        assert!(checked_catalog_readiness(&bytes, 1 - domain, &config).is_err());
+        let mut changed = bytes.clone();
+        *changed.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(checked_catalog_readiness(&changed, domain, &config).is_err());
+        assert!(checked_catalog_readiness(&bytes, domain, b"foreign config").is_err());
+        files.insert(namespace_root.join("catalog-readiness"), bytes);
+        files.insert(namespace_root.join("config"), config);
+    }
+    let mut reads = Vec::new();
+    let scopes = public_catalog_scopes_with(&roots, |path, _| {
+        reads.push(path.to_path_buf());
+        files.get(path).cloned().ok_or(Error::MissingObject)
+    })?;
+    assert_eq!(scopes.len(), roots.len());
+    assert_eq!(reads.len(), 2 * roots.len());
+    for (root, (endpoint, _)) in roots.iter().zip(&scopes) {
+        assert_eq!(*endpoint, root.join("m.sock"));
+    }
+    assert!(reads.iter().all(|path| matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("config" | "catalog-readiness")
+    )));
+    files.remove(&roots[7].join("catalog-readiness"));
+    assert!(
+        public_catalog_scopes_with(&roots, |p, _| files
+            .get(p)
+            .cloned()
+            .ok_or(Error::MissingObject))
+        .is_err()
+    );
+    Ok(())
+}
