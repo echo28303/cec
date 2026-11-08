@@ -829,16 +829,19 @@ impl Run {
             .map_err(|_| "S04_OWNER")?;
         let name = std::env::var(self.swaps_env("LABEL")).map_err(|_| "S04_LABEL")?;
         need(selected < 3 && label(&name), "S04_SNAPSHOT_SCOPE")?;
-        // observe_named stops its actor and reopens the indexed store for the
-        // snapshot. Retain that checked result under the controller's final
-        // label instead of reopening and snapshotting the same cut twice.
-        self.observe_named(
-            selected,
-            target,
-            &format!("{}-{name}-owner-{selected}", self.swaps_slice()),
-            &format!("{}-{name}-reopened-owner-{selected}", self.swaps_slice()),
-        )?;
-        let mut state = self.published(selected, &self.config(selected, target, false)?)?;
+        let actor_label = format!("{}-{name}-owner-{selected}", self.swaps_slice());
+        let snapshot_label = format!("{}-{name}-reopened-owner-{selected}", self.swaps_slice());
+        let mut state = if self.s05_journey() {
+            // Stop the intake actor, then reuse one freshly reopened owner for
+            // both the exact-height snapshot and the closure/history audits.
+            self.observe_actor(selected, target, &actor_label)?;
+            let mut state = self.published(selected, &self.config(selected, target, false)?)?;
+            self.snapshot_with_owner(selected, target, &snapshot_label, &mut state)?;
+            state
+        } else {
+            self.observe_named(selected, target, &actor_label, &snapshot_label)?;
+            self.published(selected, &self.config(selected, target, false)?)?
+        };
         let actual = ck(
             crate::swap_owner::native_context(&state.view),
             "S04_SNAPSHOT_NATIVE_CONTEXT",

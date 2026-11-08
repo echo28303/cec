@@ -602,6 +602,9 @@ pub struct OwnerRuntimeConfig {
     /// Independently selected local S05 deployment, signer and fee reserve.
     #[serde(default)]
     pub swap_external: Option<PinnedFile>,
+    /// One exact owner-selected S05 original protected Claim continuation.
+    #[serde(default)]
+    pub swap_claim_continuation: Option<PinnedFile>,
     pub services: ServiceSettings,
     pub release: ReleaseSettings,
     pub requests: Option<RequestSettings>,
@@ -1161,6 +1164,15 @@ impl OwnerRuntimeHandle {
         identity: crate::pndr_owner_setup::SetupIdentity<'_>,
         restored: Option<&dyn RestoredIdentity>,
     ) -> Result<Self> {
+        let swap_claim_continuation =
+            crate::pndr_owner_backend::claim_continuation::ClaimContinuation::load(&config)
+                .map_err(|_| Error::Configuration)?;
+        let parent = match swap_claim_continuation.as_ref() {
+            Some(selected) => {
+                Some(parent.map_or(selected.deadline(), |old| old.min(selected.deadline())))
+            }
+            None => parent,
+        };
         if parent.is_some_and(|end| Instant::now() >= end) {
             return Err(Error::Configuration);
         }
@@ -1692,6 +1704,7 @@ impl OwnerRuntimeHandle {
                 requests,
                 escrow_worker,
                 swap_external: config.swap_external.clone(),
+                swap_claim_continuation,
                 owner_directory: config
                     .wallet_directory
                     .parent()

@@ -21,6 +21,66 @@ fn identity(root: &Path) -> Check {
 }
 
 impl Run {
+    fn s05_original_claim_query(&self, target: u64) -> Check {
+        let name = "native-claim-original-query";
+        let output = self.root.join("results").join(format!("{name}.json"));
+        need(
+            self.s05_journey() && !output.exists(),
+            "S05_ORIGINAL_QUERY_ONCE",
+        )?;
+        let command_id = "08f3f999ac683faf46af2490cac9571e";
+        need(
+            read(&self.root.join("requests/native-claim.retained"), 64)? == command_id.as_bytes(),
+            "S05_ORIGINAL_CLAIM_ID",
+        )?;
+        let original: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("requests/native-claim.json"), 65536)?),
+            "S05_ORIGINAL_CLAIM_REQUEST",
+        )?;
+        need(
+            original["owner"] == 1
+                && original["operation"]["op"] == "protective_claim"
+                && original["operation"]["command_id"] == command_id,
+            "S05_ORIGINAL_CLAIM_REQUEST",
+        )?;
+        let deadline = fees::phase_deadline()?;
+        let config = self.config(1, target, true)?;
+        {
+            let services = self.services(&config)?;
+            let mut state = self.published_until(1, &config, Some(deadline))?;
+            ck(
+                services.refresh_swaps_history(&mut state.wallet, &mut state.view, deadline),
+                "S05_ORIGINAL_QUERY_FRESH_HISTORY",
+            )?;
+        }
+        let actor_label = self.unused_label("s05-native-claim-original-query")?;
+        let response = self.actor_until(1, target, true, &actor_label, Some(deadline), None, |client, _| {
+            let retained = ck(client.load(command_id), "S05_ORIGINAL_QUERY_RETAINED")?;
+            need(retained.local_request_id() == command_id, "S05_ORIGINAL_QUERY_BINDING")?;
+            let response = ck(client.query_original(&retained), "S05_ORIGINAL_QUERY")?;
+            Ok(json!({"schema":"cec-swaps-s05-original-claim-query-v1",
+                "local_request_id": retained.local_request_id(), "request_sha256":retained.request_sha256_hex(),
+                "response":response}))
+        })?;
+        let report: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("{actor_label}-actor.json")),
+                16384,
+            )?),
+            "S05_ORIGINAL_QUERY_REPORT",
+        )?;
+        need(
+            report["outcome"] == "stopped"
+                && report["terminal_error"].is_null()
+                && report["proof_jobs_started"] == 0
+                && report["network_jobs_started"] == 0
+                && report["worker_failures"] == 0,
+            "S05_ORIGINAL_QUERY_HEALTHY_ZERO_JOBS",
+        )?;
+        save(&output, &response)?;
+        self.swaps_command_capture(1, target, name, command_id, None)
+    }
+
     fn s05_trade_requests(&self, target: u64) -> Check {
         use cec_swap_base::nam::SelectedLocalPolicy;
         use cec_swap_core::nam_terms::*;
@@ -287,6 +347,7 @@ fn native_swaps_s05_phase() {
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "trade-requests" => run.s05_trade_requests(target),
+            "query-original-claim" => run.s05_original_claim_query(target),
             "command" => run.swaps_command(target),
             "snapshot" => run.swaps_snapshot(target),
             "transfer" => run.swaps_transfer(target),

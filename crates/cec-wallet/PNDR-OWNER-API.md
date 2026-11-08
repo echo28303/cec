@@ -589,6 +589,20 @@ external funding writes. External intent, exact signed bytes, nonce/fee groups
 and exposure use the existing encrypted external journal, with aggregate signed
 fee limits and unresolved reservations preserved.
 
+The selected S05 original protected-Claim continuation uses the optional private
+`OwnerRuntimeConfig.swap_claim_continuation: PinnedFile`. It names only the
+retained Bob Claim in the selected r1, after a fresh authenticated original query
+and healthy query-actor exit. The selection binds the original request/receipt,
+native context, trade, candidate/proof/frames, failed readiness capture and
+original absolute parent. An exclusive durable marker is consumed before
+queueing that existing protected outbox into `RetainedReady`; missing outbox,
+proof or protection refuses. Fresh protection, original ESCAPE reconciliation,
+locks and native body-write guards remain required. This does not authorize a
+new proof or transaction, and ordinary protected Swap continuation stays guarded.
+Generic contact-payment continuation rejects Swap operations. Query and final
+actor reports must distinguish observation from completed release; missing replies
+or actor failure keep the original outcome uncertain.
+
 ## Shared fee offers and conditional additions
 
 `Estimate { legs, max_age_seconds }` provides ordinary Transfer advice: the current immutable policy ID,

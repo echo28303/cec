@@ -2,6 +2,7 @@
 """One current-NAM/local fixed-token exchange; no historical recovery campaign."""
 from __future__ import annotations
 import argparse
+import contextlib
 import os
 from pathlib import Path
 import signal
@@ -51,7 +52,7 @@ def phase(capture, roles, name, height=1, native_ready=None, completed_without_r
         original = capture.retained_native_ready_parent(label)
         if original is not None: deadline = min(deadline,original)
     need(time.monotonic_ns() < deadline, 'S05_ORIGINAL_PHASE_PARENT_EXPIRED')
-    env = {**os.environ,'RAYON_NUM_THREADS':'2','RUST_TEST_THREADS':'1',
+    env = {**{k:v for k,v in os.environ.items() if k != 'CEC_SWAPS_S05_CLAIM_CONTINUATION'},'RAYON_NUM_THREADS':'2','RUST_TEST_THREADS':'1',
         'CEC_SWAPS_S05_ROOT':str(ROOT),'CEC_SWAPS_S05_PHASE':name,'CEC_SWAPS_S05_HEIGHT':str(height),
         **extra,'CEC_NAM_PHASE_DEADLINE_NS':str(deadline)}
     if native_ready is not None: env['CEC_NAM_NATIVE_READY_NONCE'] = os.urandom(32).hex()
@@ -161,13 +162,14 @@ class Journey(native.Journey):
 
     def select_continuation(self,store,original_build,owner_build,path,expected,stage):
         """Select a compatible owner correction without changing enrolled roles."""
-        funding_resume = stage == 'resume-funding'
-        clocks = stage in ('resume-clocks','resume-funding')
-        need(stage in ('resume','resume-clocks','resume-funding') and path == ROOT/('continuation-funding.json' if funding_resume else 'continuation-clocks.json' if clocks else 'continuation.json')
+        claim_stage = stage in ('query-claim','resume-claim')
+        funding_resume = stage in ('resume-funding','query-claim','resume-claim')
+        clocks = stage in ('resume-clocks','resume-funding','query-claim','resume-claim')
+        need(stage in ('resume','resume-clocks','resume-funding','query-claim','resume-claim') and path == ROOT/('continuation-query-claim.json' if stage == 'query-claim' else 'continuation-claim.json' if stage == 'resume-claim' else 'continuation-funding.json' if funding_resume else 'continuation-clocks.json' if clocks else 'continuation.json')
              and path.is_file() and not path.is_symlink() and sha(path) == expected,
              'S05_EXACT_CONTINUATION_SUPPLEMENT')
         selected = read(path)
-        need(selected.get('schema') == ('cec-swaps-s05-original-funding-continuation-v1' if funding_resume else 'cec-swaps-s05-original-clock-continuation-v1' if clocks else 'cec-swaps-s05-original-continuation-v1')
+        need(selected.get('schema') == ('cec-swaps-s05-original-query-claim-v1' if stage == 'query-claim' else 'cec-swaps-s05-original-claim-continuation-v1' if stage == 'resume-claim' else 'cec-swaps-s05-original-funding-continuation-v1' if funding_resume else 'cec-swaps-s05-original-clock-continuation-v1' if clocks else 'cec-swaps-s05-original-continuation-v1')
              and selected.get('root') == str(ROOT)
              and selected.get('owner_build_id') == owner_build,'S05_CONTINUATION_SCHEMA')
         _,owner = base.validated_build_selection(store,owner_build)
@@ -179,12 +181,23 @@ class Journey(native.Journey):
         allowed = {'scripts/swaps-s05.py','crates/cec-wallet/src/pndr_owner_backend.rs',
                    'crates/cec-wallet/PNDR-OWNER-API.md'}
         if clocks: allowed |= {'scripts/cec-swap-base-local.py','contracts/base-usdc-swap/README.md'}
+        new_claim_codec = 'crates/cec-wallet/src/swap_claim_continuation.rs'
+        if claim_stage:
+            allowed |= {new_claim_codec,'crates/cec-wallet/src/pndr_owner_runtime.rs',
+                'crates/cec-wallet/src/nam_payments_native.rs','crates/cec-wallet/src/swaps_s04_native.rs',
+                'crates/cec-wallet/src/swaps_s05_native.rs','crates/cec-lab/src/dpos_p5.rs'}
         need(type(delta) is dict and {'scripts/swaps-s05.py','crates/cec-wallet/src/pndr_owner_backend.rs'} <= set(delta) <= allowed
              and owner['provenance'].get('source_delta') == delta,'S05_CONTINUATION_SOURCE_SCOPE')
         original = original_build['provenance']
         for name,row in delta.items():
             need(type(row) is dict and set(row) == {'before_sha256','after_sha256'},'S05_CONTINUATION_SOURCE_FIELDS')
             before = original['source_files'].get(name,{}).get('sha256')
+            if claim_stage and name == new_claim_codec:
+                need(before is None and row['before_sha256'] is None
+                     and subprocess.check_output(['git','ls-tree','-z',original['source_head'],'--',name],
+                         cwd=C,timeout=15) == b''
+                     and row['after_sha256'] == sha(C/name),'S05_CLAIM_CODEC_ORIGINAL_ABSENCE')
+                continue
             if before is None:
                 before = base.hashlib.sha256(subprocess.check_output(
                     ['git','show',original['source_head']+':'+name],cwd=C,timeout=15)).hexdigest()
@@ -226,6 +239,31 @@ class Journey(native.Journey):
                          for label in ('external-approve','external-fund')
                          for action in ('prepare','sign','submit','query')}
             required |= {'requests/external-fund-delivery.json','results/external-fund-delivery.json'}
+        if claim_stage:
+            required |= {'continuation-funding.json','continuation-funding-started.json',
+                'continuation-funding-native-advance.json','continuation-funding-observation.json',
+                'cleanup-1794178848513134234.json','external-interruption.json','failed-exposure.json',
+                'results/external-terminal-external-failed-claim.json','requests/native-claim.json','requests/native-claim.retained',
+                'w/q/client/08f3f999ac683faf46af2490cac9571e.request.json',
+                'w/q/client/08f3f999ac683faf46af2490cac9571e.receipt.json','s05-native-claim-config.json',
+                'fee-assemble-0-input.json','captures/fee-assemble/process.json','captures/fee-assemble/stdout',
+                'captures/fee-assemble/stderr','captures/fee-assemble/wait.json'}
+            required |= {f'captures/s05-command-native-claim/{name}' for name in
+                         ('process.json','stdout','stderr','wait.json','native-ready-parent.json')}
+            required |= {f'{folder}/{label}.json' for folder in ('requests','results') for label in
+                ('external-failed-claim-original-funding-prepare','external-failed-claim-sign',
+                 'external-failed-claim-submit','external-failed-claim-interruption-query','external-failed-claim-query',
+                 'alice-track-original-funding','bob-observe-public-preimage')}
+        if stage == 'resume-claim':
+            required |= {'continuation-query-claim.json','continuation-query-claim-started.json',
+                'continuation-query-claim-result.json','results/native-claim-original-query.json',
+                'results/native-claim-original-query-financial.json','s05-native-claim-original-query-actor.json',
+                'w/q/swap-claim-continuation.json'}
+            need(type(selected.get('query_cleanup_file')) is str
+                 and Path(selected['query_cleanup_file']).name == selected['query_cleanup_file']
+                 and selected['query_cleanup_file'].startswith('cleanup-') and selected['query_cleanup_file'].endswith('.json'),
+                 'S05_CLAIM_QUERY_CLEANUP_PATH')
+            required.add(selected['query_cleanup_file'])
         need(type(selected.get('retained_files')) is dict and set(selected['retained_files']) == required,
              'S05_CONTINUATION_RETAINED_FILES')
         for name,digest in selected['retained_files'].items():
@@ -284,13 +322,68 @@ class Journey(native.Journey):
             need(read(ROOT/'results/external-fund-delivery.json')['response']['status'] == 'observed'
                  and read(ROOT/'results/abort-both-funded.json')['response']['swap']['abort_observation']['decision']
                      == 'both_funded_without_locally_known_exposure','S05_RETAINED_BOTH_FUNDED_OBSERVATION')
-        return dict(value=selected,path=path,sha256=expected,owner_build_id=owner_build,clocks=clocks,funding_resume=funding_resume,
+        if claim_stage:
+            previous = read(ROOT/'continuation-funding-started.json')
+            parent = read(ROOT/'controller-parent.json')
+            packet = read(ROOT/'requests/native-claim.json')
+            claim_parent = read(ROOT/'captures/s05-command-native-claim/native-ready-parent.json')
+            need(previous['supplement_sha256'] == sha(ROOT/'continuation-funding.json')
+                 and previous['original_parent_sha256'] == sha(ROOT/'controller-parent.json')
+                 and previous['deadline_monotonic_ns'] == parent['deadline_monotonic_ns']
+                 and packet['owner'] == 1 and packet['operation'] == dict(op='protective_claim',
+                    command_id='08f3f999ac683faf46af2490cac9571e',trade_id_hex=funding['swap']['trade_id_hex'],fee=1)
+                 and (ROOT/'requests/native-claim.retained').read_text() == '08f3f999ac683faf46af2490cac9571e'
+                 and claim_parent['label'] == 's05-command-native-claim'
+                 and type(claim_parent['deadline_monotonic_ns']) is int,
+                 'S05_ORIGINAL_CLAIM_AND_PARENT')
+            stopped = read(ROOT/'cleanup-1794178848513134234.json')
+            exceptional = {r['label']:(r.get('actual_exit'),r.get('actual_signal')) for r in stopped['owned_children']
+                           if r.get('actual_exit') != 0 or r.get('actual_signal') is not None}
+            need(stopped['success'] is False and stopped['scope'] == 's05-continuation-funding'
+                 and exceptional == {'fee-assemble':(1,None),'s05-command-native-claim':(None,15)},
+                 'S05_ORIGINAL_CLAIM_COLLECTOR_FAILURE')
+            failed_external = read(ROOT/'results/external-terminal-external-failed-claim.json')
+            observed = read(ROOT/'results/bob-observe-public-preimage.json')['response']['swap']
+            need(failed_external['canonical_charge']['success'] is False and observed['possibly_exposed'] is True
+                 and observed['observed_preimage_transaction_id_hex'] == failed_external['transaction_id_hex'],
+                 'S05_ORIGINAL_PUBLIC_EXPOSURE_RETAINED')
+            need(selected.get('handover_build_id') == '966f168492c0659a5b1e02acf536aeb0a29e404c08a646a802588b3a396e6e86',
+                 'S05_EXACT_HANDOVER_ASSEMBLER_BUILD')
+            _,handover = base.validated_build_selection(store,selected['handover_build_id'])
+            need(set(handover['roles']) == {'generator'}
+                 and handover['roles']['generator']['sha256'] == 'b8c849c8dbdaf04ee1458027f67255e6b7ab1b1fe07d49b693eb57e2dd0a0f01'
+                 and handover['provenance']['original_runtime_sha256'] == sha(ROOT/'runtime.json')
+                 and handover['provenance']['native_manifest_sha256'] == sha(ROOT/'native/manifest.json'),
+                 'S05_EXACT_HANDOVER_ASSEMBLER_CONTEXT')
+            self.handover_assembler = str(store.object(handover['roles']['generator']['sha256']))
+        if stage == 'resume-claim':
+            query = read(ROOT/'results/native-claim-original-query.json')
+            metrics = read(ROOT/'s05-native-claim-original-query-actor.json')
+            query_stop = read(ROOT/selected['query_cleanup_file'])
+            query_parent = read(ROOT/'continuation-query-claim-started.json')
+            query_result = read(ROOT/'continuation-query-claim-result.json')
+            need(query_parent['original_parent_sha256'] == sha(ROOT/'controller-parent.json')
+                 and query_parent['original_claim_deadline_ns'] == read(ROOT/'captures/s05-command-native-claim/native-ready-parent.json')['deadline_monotonic_ns']
+                 and query_result['status'] == 'PASS' and query_result['query_only'] is True
+                 and query_result['query_sha256'] == sha(ROOT/'results/native-claim-original-query.json')
+                 and query_result['financial_sha256'] == sha(ROOT/'results/native-claim-original-query-financial.json'),
+                 'S05_ORIGINAL_QUERY_EVIDENCE_JOIN')
+            need(query['schema'] == 'cec-swaps-s05-original-claim-query-v1'
+                 and query['local_request_id'] == '08f3f999ac683faf46af2490cac9571e'
+                 and query['request_sha256'] == read(ROOT/'w/q/client/08f3f999ac683faf46af2490cac9571e.request.json')['request_sha256_hex']
+                 and metrics['outcome'] == 'stopped' and metrics['terminal_error'] is None
+                 and all(metrics[k] == 0 for k in ('proof_jobs_started','network_jobs_started','worker_failures'))
+                 and query_stop['success'] is True and query_stop['scope'] == 's05-query-claim'
+                 and all(r['actual_exit'] == 0 and r['actual_signal'] is None for r in query_stop['owned_children']),
+                 'S05_HEALTHY_ORIGINAL_CLAIM_QUERY_REQUIRED')
+        return dict(value=selected,path=path,sha256=expected,owner_build_id=owner_build,clocks=clocks,funding_resume=funding_resume,claim_stage=stage if claim_stage else None,
                     trade=funding['swap']['trade_id_hex'],funding=funding['swap']['transaction_id_hex'])
 
     def continue_original(self):
         """Finish the retained funded trade after a corrected read-only first gate."""
         selection = self.continuation
         need(selection is not None,'S05_CONTINUATION_SELECTED')
+        if selection['claim_stage'] is not None: return self.continue_claim()
         marker = ROOT/('continuation-funding-started.json' if selection['funding_resume'] else 'continuation-clocks-started.json' if selection['clocks'] else 'continuation-started.json')
         need(not os.path.lexists(marker),'S05_CONTINUATION_ALREADY_CONSUMED')
         need(time.monotonic_ns() < self.capture.deadline_ns,'S05_CONTINUATION_PARENT_EXPIRED')
@@ -363,17 +456,119 @@ class Journey(native.Journey):
             self.shutdown(success,'s05-continuation-funding' if selection['funding_resume'] else 's05-continuation-clocks' if selection['clocks'] else 's05-continuation')
         if success: self.verify_final()
 
-    def verify_original_external_transactions(self,chain,deployment):
-        for nonce,label in enumerate(('external-approve','external-fund')):
+    def continue_claim(self):
+        selection = self.continuation
+        query_only = selection['claim_stage'] == 'query-claim'
+        stem = 'continuation-query-claim' if query_only else 'continuation-claim'
+        marker = ROOT/f'{stem}-started.json'
+        need(not os.path.lexists(marker),'S05_CONTINUATION_ALREADY_CONSUMED')
+        original_phase = read(ROOT/'captures/s05-command-native-claim/native-ready-parent.json')['deadline_monotonic_ns']
+        self.capture.deadline_ns = min(self.capture.deadline_ns,original_phase)
+        self.recovery_deadline_ns = self.capture.deadline_ns
+        need(time.monotonic_ns() < self.capture.deadline_ns,'S05_ORIGINAL_CLAIM_PHASE_EXPIRED')
+        phase(self.capture,self.roles,'validate-profile')
+        need(not any(self.run.check_process(r) for r in self.run.processes()),'S05_CONTINUATION_SERVICES_MUST_BE_STOPPED')
+        save(marker,dict(schema='cec-swaps-s05-claim-controller-started-v1',
+            supplement_sha256=selection['sha256'],owner_build_id=selection['owner_build_id'],
+            original_parent_sha256=sha(ROOT/'controller-parent.json'),original_claim_deadline_ns=original_phase,
+            deadline_monotonic_ns=self.capture.deadline_ns,query_only=query_only))
+        success = False
+        evm = None
+        deployment = read(ROOT/'evm/deployment.json')
+        context = contextlib.nullcontext(None)
+        if not query_only:
+            evm = module('swaps_s05_claim_evm',C/'scripts/cec-swap-base-local.py')
+            rpc = read(ROOT/'w/p/swap-external-selection.json')['rpc']
+            need(read(ROOT/'w/q/swap-external-selection.json')['rpc'] == rpc,'S05_ORIGINAL_BOTH_RPC_PINS')
+            host,port = rpc.rsplit(':',1)
+            need(host == '127.0.0.1' and port.isdigit(),'S05_ORIGINAL_LOOPBACK_RPC')
+            context = evm.LocalChain(ROOT/'evm',port=int(port),block_time_seconds=deployment['block_time_seconds'])
+        try:
+            with context as chain:
+                if chain is not None:
+                    need(chain.config['genesis_hash'] == deployment['genesis_hash']
+                         and chain.config['genesis_timestamp'] == deployment['genesis_timestamp'],
+                         'S05_ORIGINAL_EVM_GENESIS_AND_ENDPOINT')
+                    for actor,nonce in (('alice',1),('bob',2)):
+                        need(all(int(chain.rpc.call('eth_getTransactionCount',[deployment['roles'][actor],tag]),16) == nonce
+                                 for tag in ('latest','pending')),'S05_ORIGINAL_CLAIM_EXTERNAL_NONCES')
+                    self.verify_original_external_transactions(chain,deployment,include_failed_claim=True)
+                self.clock()
+                self.lifecycle('s05-claim-native-start','start',deadline_ns=self.capture.deadline_ns)
+                before,after = self.fresh_restart_height()
+                save(ROOT/f'{stem}-native-advance.json',dict(height_after_start=before,height_after_fresh_blocks=after))
+                cut = max(2,self.height()-1)
+                self.history(cut); self.start_recovery_history(cut); self.start_providers()
+                if query_only:
+                    self.step('query-original-claim')
+                    query = read(ROOT/'results/native-claim-original-query.json')
+                    metrics = read(ROOT/'s05-native-claim-original-query-actor.json')
+                    need(query['local_request_id'] == '08f3f999ac683faf46af2490cac9571e'
+                         and query['request_sha256'] == read(ROOT/'w/q/client/08f3f999ac683faf46af2490cac9571e.request.json')['request_sha256_hex']
+                         and metrics['outcome'] == 'stopped' and metrics['terminal_error'] is None
+                         and all(metrics[k] == 0 for k in ('proof_jobs_started','network_jobs_started','worker_failures')),
+                         'S05_ORIGINAL_CLAIM_QUERY_ZERO_JOBS')
+                    save(ROOT/'continuation-query-claim-result.json',dict(status='PASS',query_only=True,
+                        query_sha256=sha(ROOT/'results/native-claim-original-query.json'),
+                        financial_sha256=sha(ROOT/'results/native-claim-original-query-financial.json'),
+                        actor_sha256=sha(ROOT/'s05-native-claim-original-query-actor.json'),
+                        original_claim_deadline_ns=original_phase,supplement_sha256=selection['sha256']))
+                else:
+                    original = read(ROOT/'results/native-claim-original-query-financial.json')
+                    claimed = self.command('native-claim-continue',1,
+                        dict(op='continue',command_id='08f3f999ac683faf46af2490cac9571e'),original_label='native-claim',
+                        claim_continuation=ROOT/'w/q/swap-claim-continuation.json')
+                    metrics = read(ROOT/'s05-native-claim-continue-actor.json')
+                    need(metrics['outcome'] == 'stopped' and metrics['terminal_error'] is None
+                         and metrics['proof_jobs_started'] == metrics['worker_failures'] == 0,
+                         'S05_ORIGINAL_CLAIM_CONTINUATION_ZERO_NEW_PROOFS')
+                    current = read(ROOT/'results/native-claim-continue-financial.json')
+                    for field in ('command_id','native_command','trade_id','branch','fee','transaction',
+                                  'candidate_sha256','proof_sha256','frames','inputs'):
+                        need(current[field] == original[field],'S05_ORIGINAL_CLAIM_CONTINUATION_'+field.upper())
+                    tx = claimed['transaction_id_hex']
+                    need(tx == original['transaction'],'S05_ORIGINAL_CLAIM_TRANSACTION')
+                    self.included(tx)
+                    self.complete_after_claim(evm,chain,deployment,selection['trade'],selection['funding'],tx)
+                success = True
+        finally:
+            self.capture.deadline_ns = self.total_deadline_ns
+            self.shutdown(success,'s05-query-claim' if query_only else 's05-resume-claim')
+        if success and not query_only: self.verify_final()
+
+    def fee_assemble(self,request):
+        helper = getattr(self,'handover_assembler',None)
+        if helper is None: return super().fee_assemble(request)
+        keys = self.financial_member_keys() if request['operation'] == 'manifest' else None
+        serial = 0
+        while (ROOT/f'claim-fee-assemble-{serial}-input.json').exists(): serial += 1
+        source,target = (ROOT/f'claim-fee-assemble-{serial}-{kind}.json' for kind in ('input','output'))
+        save(source,request)
+        self.capture.call('claim-fee-assemble',[helper,'__p5_assemble',self.native_directory,ROOT/'history',
+            self.fee_height,source,target],{**os.environ,'RAYON_NUM_THREADS':'4'},timeout=1800)
+        value = read(target)
+        if request['operation'] == 'manifest':
+            for side in ('old','target'):
+                need(len(value[side+'_members']) == 4 and {r['cec_key_hex'] for r in value[side+'_members']} == keys,
+                     'S05_HANDOVER_EXACT_ORIGINAL_FOUR')
+            reference = value['target_authority']['effective_height']-1
+            need(type(reference) is int and 0 < reference < 4096,'S05_HANDOVER_REFERENCE')
+            self.history(reference+1); self.fee_height = reference
+        return value
+
+    def verify_original_external_transactions(self,chain,deployment,include_failed_claim=False):
+        operations = [('external-approve',0,'bob','token',True),('external-fund',1,'bob','escrow',True)]
+        if include_failed_claim: operations.append(('external-failed-claim',0,'alice','escrow',False))
+        for label,nonce,actor,destination,succeeded in operations:
             original = read(ROOT/'results'/f'external-terminal-{label}.json')
             txid = '0x'+original['transaction_id_hex']
             receipt = chain.rpc.call('eth_getTransactionReceipt',[txid])
             tx = chain.rpc.call('eth_getTransactionByHash',[txid])
             charge = original['canonical_charge']
-            need(receipt is not None and tx is not None and receipt['status'] == '0x1'
+            need(receipt is not None and tx is not None and receipt['status'] == ('0x1' if succeeded else '0x0')
                  and receipt['transactionHash'].lower() == txid and tx['hash'].lower() == txid
-                 and int(tx['nonce'],16) == nonce and tx['from'].lower() == deployment['roles']['bob'].lower()
-                 and tx['to'].lower() == deployment['token' if nonce == 0 else 'escrow'].lower()
+                 and int(tx['nonce'],16) == nonce and tx['from'].lower() == deployment['roles'][actor].lower()
+                 and tx['to'].lower() == deployment[destination].lower()
                  and receipt['blockHash'] == tx['blockHash']
                  and int(receipt['blockNumber'],16) == charge['block']['number']
                  and list(bytes.fromhex(receipt['blockHash'][2:])) == charge['block']['hash']
@@ -420,14 +615,22 @@ class Journey(native.Journey):
     def command_id(self,label):
         return base.hashlib.sha256(b'CEC-SWAPS-S05-command-v1\0'+str(ROOT).encode()+b'\0'+label.encode()).digest()[:16].hex()
 
-    def command(self,label,owner,operation,original_label=None):
+    def command(self,label,owner,operation,original_label=None,claim_continuation=None):
         request = ROOT/'requests'/f'{label}.json'
         content = dict(schema='cec-swaps-s05-command-v1',label=label,owner=owner,operation=operation,drop_native_ack=False)
         if original_label: content['original_label'] = original_label
         exact(request,base.encoded(content))
         result = ROOT/'results'/f'{label}.json'
+        selected_cap = {}
+        if claim_continuation is not None:
+            need(self.continuation is not None and self.continuation['claim_stage'] == 'resume-claim'
+                 and claim_continuation == ROOT/'w/q/swap-claim-continuation.json'
+                 and sha(claim_continuation) == self.continuation['value']['retained_files']['w/q/swap-claim-continuation.json']
+                 and original_label == 'native-claim' and operation['op'] == 'continue',
+                 'S05_EXPLICIT_ORIGINAL_CLAIM_CAP')
+            selected_cap['CEC_SWAPS_S05_CLAIM_CONTINUATION'] = str(claim_continuation)
         if not result.exists(): self.step('command',release=operation['op'] in ('fund','claim','protective_claim','refund','continue'),
-            completed_without_ready=(ROOT/'requests'/f'{original_label or label}.retained').exists(),CEC_SWAPS_S05_REQUEST=str(request))
+            completed_without_ready=(ROOT/'requests'/f'{original_label or label}.retained').exists(),CEC_SWAPS_S05_REQUEST=str(request),**selected_cap)
         value = read(result)
         need(value['request_sha256'] == sha(request) and value['response']['status'] not in ('refused','deferred','stopped','unknown'),'S05_ACTUAL_COMMAND_COMPLETION')
         return value['response']['swap']
@@ -545,6 +748,10 @@ class Journey(native.Journey):
         observed = self.external('bob-observe-public-preimage',1,trade,dict(operation='observe'))
         claimed = self.command('native-claim',1,dict(op='protective_claim',command_id=self.command_id('native-claim'),trade_id_hex=trade,fee=1))
         claim_tx = claimed['transaction_id_hex']; self.included(claim_tx)
+        self.complete_after_claim(evm,chain,deployment,trade,fund_tx,claim_tx)
+
+    def complete_after_claim(self,evm,chain,deployment,trade,fund_tx,claim_tx):
+        secret = (ROOT/'w/p/swap-secret').read_bytes().hex()
         # Bob's real protective Claim follows the failed public disclosure.
         # Alice then completes the same external payout with its next nonce.
         self.transact('external-claim',0,trade,'Claim',secret)
@@ -645,7 +852,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare','run','phase','resume','resume-clocks','resume-funding'))
+    parser.add_argument('action',choices=('prepare','run','phase','resume','resume-clocks','resume-funding','query-claim','resume-claim'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path); parser.add_argument('--plan',type=Path)
     parser.add_argument('--engine-guard-candidate',type=Path); parser.add_argument('--phase'); parser.add_argument('--height',type=int,default=1)
@@ -655,7 +862,7 @@ def main():
     base.ROOT = ROOT
     if args.action == 'prepare': prepare(args)
     else:
-        stage = args.action if args.action in ('resume','resume-clocks','resume-funding') else None
+        stage = args.action if args.action in ('resume','resume-clocks','resume-funding','query-claim','resume-claim') else None
         journey = Journey(args.owner_build,args.supplement,args.supplement_sha256,stage)
         if stage is not None: journey.continue_original()
         elif args.action == 'phase': phase(journey.capture,journey.roles,args.phase,args.height)

@@ -55,6 +55,9 @@ use std::{
 };
 use zeroize::Zeroize;
 
+#[path = "swap_claim_continuation.rs"]
+pub(crate) mod claim_continuation;
+
 fn history_observation_deadline(parent: Option<Instant>, now: Instant) -> Result<Instant> {
     let deadline = match parent {
         Some(deadline) => deadline,
@@ -163,6 +166,7 @@ pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) seal_worker: Arc<PinnedSealWorker>,
     pub(crate) escrow_worker: Option<Arc<crate::pndr_request_worker::PinnedRequestWorker>>,
     pub(crate) swap_external: Option<crate::pndr_owner_runtime::PinnedFile>,
+    pub(crate) swap_claim_continuation: Option<claim_continuation::ClaimContinuation>,
     pub(crate) owner_directory: PathBuf,
     pub(crate) seal_timeout: Duration,
     pub(crate) proof_timeout: Duration,
@@ -2792,6 +2796,9 @@ impl PndrOwnerBackend {
                             &self.view,
                             &command_id,
                         )?;
+                        if operation.swap().is_some() {
+                            return Err(WalletError::Request);
+                        }
                         let status = self.queue_accepted_operation(&operation)?;
                         let item = self.activity(&operation)?;
                         self.response(
@@ -3809,12 +3816,15 @@ impl PndrOwnerBackend {
                 if operation.swap().is_none() {
                     return Err(WalletError::Request);
                 }
-                if self
+                let has_outbox = self
                     .wallet
                     .store
                     .pndr_outbox(&operation.native_command)?
-                    .is_some()
-                {
+                    .is_some();
+                if self.config.swap_claim_continuation.is_some() && !has_outbox {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                if has_outbox {
                     let deadline = history_observation_deadline(
                         self.config.observation_deadline,
                         Instant::now(),
@@ -3850,7 +3860,12 @@ impl PndrOwnerBackend {
                     // checks its proof, frames, locks and current publication
                     // before obtaining fresh protection and ordinary ESCAPE.
                     // Absence from history alone never authorizes a resend.
-                    if self
+                    if let Some(selected) = self.config.swap_claim_continuation.as_mut() {
+                        // A selected original release never falls back to Begin
+                        // or an unprotected stage. consume requires the exact
+                        // proved, initially protected outbox before its one use.
+                        selected.consume(&mut self.wallet, &mut self.view, &operation)?;
+                    } else if self
                         .wallet
                         .store
                         .pndr_workflow_initial_protection(&operation.native_command)?
@@ -4171,6 +4186,16 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        if self
+            .config
+            .swap_claim_continuation
+            .as_ref()
+            .is_some_and(|selected| !selected.allows(&request.command))
+        {
+            let mut response = RuntimeResponse::new(ResponseStatus::Refused);
+            response.error_code = Some(ResponseCode::AuthorityGuarded);
+            return Ok(response);
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         if let Some(response) =
             staking_status_deferral(&request.command, self.staking_inflight, self.inflight)
