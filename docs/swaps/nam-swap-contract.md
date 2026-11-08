@@ -412,7 +412,11 @@ as uncertain, without unlocking inputs or authorizing a resend.
 The selected loss case saves Bob's original kit and independently checked trust
 card before any swap, protects an original escrow, then makes his original device
 inaccessible. Restore uses that kit/card, generic pinned artifacts and the
-original funded services/history. Complete private/native closure audits, a
+original funded services/history. Private kit-check captures use the dedicated
+`recovery-checks/kit-check[-resume[-to-fence]]-N` directory, mounted writable by
+the S04 loss sandbox. They remain outside the sole `restored/bob` destination;
+the archive worker's restored-owner path restriction and lost-device exclusions
+remain unchanged. Complete private/native closure audits, a
 proper successor writer/FENCE, required delivery import and disk reopen precede
 the original mature refund and exact payout's onward spend. Decryption, provider
 ACK, an available-note count or a returned restore object alone does not establish

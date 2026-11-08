@@ -372,6 +372,16 @@ impl Run {
     fn recovery_restore(&self, resume: bool, fence: bool) -> Check {
         let parent = self.root.join("restored");
         new_dir(&parent)?;
+        // S04's archive worker admits only Bob's actual destination beneath
+        // restored/. Keep checking captures separate from that destination's
+        // exact retained-state shape, without widening the worker's scope.
+        let check_parent = if self.s04_journey() {
+            let path = self.root.join("recovery-checks");
+            new_dir(&path)?;
+            path
+        } else {
+            parent.clone()
+        };
         let role = |name| -> Check<_> {
             let p = self.role(name)?;
             Ok(ArchiveWorkerPin {
@@ -387,7 +397,7 @@ impl Run {
             "kit-check"
         };
         let workspace = (0..64)
-            .map(|n| parent.join(format!("{check_prefix}-{n}")))
+            .map(|n| check_parent.join(format!("{check_prefix}-{n}")))
             .find(|p| !p.exists())
             .ok_or("RECOVERY_RESTORE_CHECK_BOUND")?;
         let request = crate::pndr_owner_restore::OwnerRestoreRequest {

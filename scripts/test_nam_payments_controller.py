@@ -893,6 +893,74 @@ class FeeContinuationChecks(unittest.TestCase):
                 self.assertEqual(polls,[None])
 
 
+class S04RestoreSandboxChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.driver = controller.module('swaps_s04_sandbox_checks', Path(__file__).with_name('swaps-s04.py'))
+
+    def test_only_checking_workspace_is_added_to_loss_sandbox(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s04-boundary-') as temporary:
+            main, source = Path(temporary)/'main', Path(temporary)/'source'
+            root = source/'.local/CEC-SWAPS/S04/r10'
+            root.mkdir(parents=True, mode=0o700)
+            for directory in ('saved-recovery', 'native/profile', 'restored', 'w/q/wallet',
+                              'w/q/keyring', 'history', 'history-service', 'requests', 'results',
+                              'q/sa', 'q/sb', 'q/ra', 'q/rb'):
+                (root/directory).mkdir(parents=True, mode=0o700)
+            for name in ('runtime.json', 'clock', 'original-owner-offline.json',
+                         'saved-recovery/bob-original-kit', 'saved-recovery/bob-original-card.json',
+                         'native/manifest.json', 'native/engine-genesis.json', 'native/pndr-local-authorization.json',
+                         'q/c.sock', 'q/enrollment', 'q/own-receive-enrollment', 'q/original-recovery-kit',
+                         'q/sa/config', 'q/sb/config', 'q/ra/config', 'q/rb/config',
+                         'q/sa/m.sock', 'q/sb/m.sock', 'q/ra/m.sock', 'q/rb/m.sock'):
+                (root/name).write_bytes(b'synthetic allowed input')
+            forbidden = [root/name for name in ('w/q', 'w/q/wallet', 'w/q/keyring', 'w/q/recovery-backend',
+                'w/q/setup-secrets', 'history', 'history-service', 'requests', 'results', 'trade-refund.json',
+                'q/sa/private-database')]
+            for path in forbidden:
+                if not path.exists():path.write_bytes(b'synthetic denied input')
+            aliases = [Path('/proc')/str(os.getpid())/'root'/str(path).lstrip('/') for path in forbidden]
+            worker = main/'.local/artifact-store/objects/sha256'/('a'*64)
+            worker.parent.mkdir(parents=True)
+            worker.write_bytes(b'synthetic public artifact')
+            journey = self.driver.Journey.__new__(self.driver.Journey)
+            journey.roles = {'archive': {'path': str(worker), 'sha256_hex': 'a'*64}}
+            checks = root/'recovery-checks'
+            script = ('import os,sys\nfrom pathlib import Path\n'
+                      'checks=Path(sys.argv[1]); assert checks.stat().st_mode & 0o777 == 0o700\n'
+                      '(checks/"kit-check-0").mkdir(mode=0o700)\n'
+                      '(checks/"kit-check-0/probe").write_bytes(b"synthetic capture")\n'
+                      'assert Path(sys.argv[2]).read_bytes()==b"synthetic allowed input"\n'
+                      'try: fd=os.open(sys.argv[2],os.O_WRONLY)\n'
+                      'except OSError as error: assert error.errno in (13,30)\n'
+                      'else: os.close(fd); raise AssertionError("original kit mount writable")\n'
+                      'for path in sys.argv[3:]:\n'
+                      ' try: fd=os.open(path,os.O_RDONLY)\n'
+                      ' except (PermissionError,FileNotFoundError): continue\n'
+                      ' os.close(fd); raise AssertionError("lost-device input exposed")\n')
+            with patch.object(self.driver.base, 'MAIN', main), patch.object(self.driver.base, 'ROOT', root), \
+                 patch.object(self.driver.history_helpers, 'C', source):
+                argv = journey.restore_sandbox([sys.executable, '-c', script, checks,
+                    root/'saved-recovery/bob-original-kit', *forbidden, *aliases])
+                result = subprocess.run(argv, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual((checks/'kit-check-0/probe').read_bytes(), b'synthetic capture')
+            self.assertEqual(list((root/'restored').iterdir()), [])
+
+    def test_checking_workspace_alias_is_refused_before_sandbox(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'unrelated').mkdir(mode=0o700)
+            (root/'recovery-checks').symlink_to(root/'unrelated')
+            journey = self.driver.Journey.__new__(self.driver.Journey)
+            with patch.object(self.driver.base, 'ROOT', root), \
+                 patch.object(self.driver.history_helpers.Journey, 'restore_sandbox') as inherited:
+                with self.assertRaisesRegex(RuntimeError, 'CANONICAL_PRIVATE_DIRECTORY'):
+                    journey.restore_sandbox(['/must-not-execute'])
+                inherited.assert_not_called()
+            self.assertEqual(list((root/'unrelated').iterdir()), [])
+
+
 class S04SnapshotChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -838,6 +838,25 @@ mod tests {
         }
     }
 
+    /// Exercise the actual S04 checking-capture path with disposable factors;
+    /// the overlay hides all retained S04 runs and never contacts a provider.
+    #[test]
+    #[ignore = "requires CEC_SWAPS_S04_ARCHIVE_WORKER, CEC_SWAPS_S04_ARCHIVE_WORKER_SHA256 and bubblewrap"]
+    fn swaps_s04_frozen_binary_checks_kit_workspace_and_refuses_foreign_restores() {
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_SWAPS_S04_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected =
+            std::env::var("CEC_SWAPS_S04_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        let root = Path::new(SWAPS_S04_ROOT).parent().unwrap().join("r10");
+        assert!(
+            pndr_private::s28_grant::SWAPS_S04_ROOTS
+                .into_iter()
+                .any(|selected| root == Path::new(selected)),
+            "S04_CURRENT_CHECK_NAMESPACE_REQUIRED"
+        );
+        frozen_archive_namespaces(&root, &worker, &expected);
+    }
+
     fn frozen_archive_namespaces(root: &Path, worker: &Path, expected: &str) {
         use sha2::{Digest, Sha256};
         use std::{os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
@@ -889,18 +908,27 @@ mod tests {
             &owned.join("ARCHIVE-NAMESPACE-PREFLIGHT"),
             b"disposable synthetic backend only\n",
         );
-        let namespaces = if root == Path::new(DPOS_P11_ROOT) {
-            [
+        let swaps_s04 = pndr_private::s28_grant::SWAPS_S04_ROOTS
+            .into_iter()
+            .any(|selected| root == Path::new(selected));
+        let namespaces: &[(&str, &str)] = if root == Path::new(DPOS_P11_ROOT) {
+            &[
                 ("original", "w/operator"),
                 ("imported", "restored/operator/original-inputs"),
             ]
+        } else if swaps_s04 {
+            &[
+                ("original", "w/p"),
+                ("imported", "restored/bob/original-inputs"),
+                ("checking", "recovery-checks/kit-check-0"),
+            ]
         } else {
-            [
+            &[
                 ("original", "w/p"),
                 ("imported", "restored/bob/original-inputs"),
             ]
         };
-        for (_, path) in namespaces {
+        for &(_, path) in namespaces {
             fs::DirBuilder::new()
                 .mode(0o700)
                 .recursive(true)
@@ -949,7 +977,7 @@ mod tests {
             output
         };
         let context = [1u8; 160];
-        for (name, relative) in namespaces {
+        for &(name, relative) in namespaces {
             let source = root.join(relative).join("original");
             let backend = root.join(relative).join("software-backend");
             let host_source = shadow.join(relative).join("original");
@@ -985,6 +1013,61 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+            if name == "checking" {
+                let capture = format!("{relative}/archive-owner-00000000000000000000000000000001");
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(shadow.join(&capture))
+                    .unwrap();
+                let capture_source = root.join(&capture).join("original");
+                write_private(&shadow.join(&capture).join("original"), &context);
+                let plain = b"disposable synthetic original-kit manifest";
+                let input = root.join(&capture).join("owner-plain");
+                write_private(&shadow.join(&capture).join("owner-plain"), plain);
+                let cipher = root.join(&capture).join("owner-cipher");
+                let sealed = invoke(
+                    &format!("{capture}/owner-role-4.request"),
+                    &encode(TAG, 4, &[&capture_source, &backend, &input, &cipher]),
+                );
+                assert!(sealed.status.success(), "S04_CHECK_WORKSPACE_SEAL_REFUSED");
+                assert_eq!(sealed.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=4\n");
+                let recovered = root.join(&capture).join("owner-recovered");
+                let opened = invoke(
+                    &format!("{capture}/owner-role-5.request"),
+                    &encode(TAG, 5, &[&capture_source, &backend, &cipher, &recovered]),
+                );
+                assert!(opened.status.success(), "S04_CHECK_WORKSPACE_OPEN_REFUSED");
+                assert_eq!(opened.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=5\n");
+                assert_eq!(
+                    fs::read(shadow.join(&capture).join("owner-recovered")).unwrap(),
+                    plain
+                );
+                // The failing R9 namespace and a foreign restored owner remain
+                // refused even for otherwise valid role-5 request bytes.
+                for (index, denied) in ["restored/kit-check-0", "restored/alice"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    fs::DirBuilder::new()
+                        .mode(0o700)
+                        .recursive(true)
+                        .create(shadow.join(denied))
+                        .unwrap();
+                    let unexpected = root.join(&capture).join(format!("denied-output-{index}"));
+                    let refused = invoke(
+                        &format!("{denied}/owner-role-5.request"),
+                        &encode(TAG, 5, &[&capture_source, &backend, &cipher, &unexpected]),
+                    );
+                    assert_eq!(refused.status.code(), Some(10));
+                    assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+                    assert!(
+                        !shadow
+                            .join(&capture)
+                            .join(format!("denied-output-{index}"))
+                            .exists()
+                    );
+                }
+            }
             let wrong_source = root.join(relative).join("wrong-original");
             let mut wrong = context;
             wrong[0] ^= 1;
@@ -1007,7 +1090,9 @@ mod tests {
             );
             assert_eq!(codec.status.code(), Some(10));
             assert_eq!(codec.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
-            let foreign_runs = if root == Path::new(DPOS_P11_ROOT) {
+            let foreign_runs = if swaps_s04 {
+                vec![("r13", ""), ("r10", "-other")]
+            } else if root == Path::new(DPOS_P11_ROOT) {
                 vec![("run-02", ""), ("run-03", ""), ("run-01", "-other")]
             } else {
                 vec![

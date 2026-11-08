@@ -193,7 +193,14 @@ class Journey(base.Journey):
     history = history_helpers.Journey.history
     start_recovery_history = history_helpers.Journey.start_recovery_history
     clock = history_helpers.Journey.clock
-    restore_sandbox = history_helpers.Journey.restore_sandbox
+
+    def restore_sandbox(self,argv):
+        checks = base.ROOT/'recovery-checks'
+        private_dir(checks)
+        # Retain the existing input and lost-device boundary. Only the S04
+        # checking captures get this additional private writable mount.
+        args = history_helpers.Journey.restore_sandbox(self,[])
+        return args+['--bind',str(checks),str(checks),*map(str,argv)]
 
     def __init__(self):
         root = base.ROOT
