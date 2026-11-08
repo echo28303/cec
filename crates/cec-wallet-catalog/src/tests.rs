@@ -645,6 +645,150 @@ fn authenticated_malformed_schema_refuses_without_reinitialization() {
 }
 
 #[test]
+fn byte_checkpoint_import_matches_file_and_retains_exact_allocation_without_writes() {
+    let t = Temp::new();
+    let mut c = Catalog::create_new(&t.live(), key(), scope()).unwrap();
+    let original = allocate(&c, 1, 77);
+    let allocation = c.execute(&original).unwrap();
+    c.execute(&command(
+        &c,
+        2,
+        Action::Rename {
+            path: allocation.path,
+            label: "captured later label".into(),
+        },
+    ))
+    .unwrap();
+    c.execute(&command(
+        &c,
+        3,
+        Action::SetArchived {
+            path: allocation.path,
+            archived: true,
+        },
+    ))
+    .unwrap();
+    c.checkpoint(&t.checkpoint()).unwrap();
+    let expected = c.identity().unwrap();
+    let selected = fs::read(t.live().join(SELECTED)).unwrap();
+    let checkpoint = fs::read(t.checkpoint()).unwrap();
+    let from_file =
+        ImportedSnapshot::read(&t.checkpoint(), &key(), scope(), Some(&expected)).unwrap();
+    let from_bytes =
+        ImportedSnapshot::from_bytes(&checkpoint, &key(), scope(), Some(&expected)).unwrap();
+    assert!(from_file.accounts() == from_bytes.accounts());
+    assert!(from_file.identity().unwrap() == from_bytes.identity().unwrap());
+    for imported in [&from_file, &from_bytes] {
+        assert!(imported.identity().unwrap() == expected);
+        assert!(imported.allocation_receipt(allocation.path) == Some(&allocation));
+        let mut absent = allocation.path;
+        absent.account_index += 1;
+        assert!(imported.allocation_receipt(absent).is_none());
+        assert_eq!(imported.accounts()[0].label, "captured later label");
+        assert!(imported.accounts()[0].archived);
+        assert!(imported.accounts()[0].enrollment == Enrollment::Unenrolled);
+        assert!(imported.accounts()[0].independent_material == MaterialStatus::Pending);
+        assert_eq!(imported.later_accounts(), LaterAccounts::Unknown);
+        assert_eq!(imported.later_account_count(), None);
+    }
+    // Import neither changes live selection/coverage nor needs the writer lease.
+    assert_eq!(fs::read(t.live().join(SELECTED)).unwrap(), selected);
+    assert_eq!(fs::read(t.checkpoint()).unwrap(), checkpoint);
+    assert!(c.identity().unwrap() == expected);
+    error(Catalog::open(&t.live(), key(), scope(), None), Error::Busy);
+    error(
+        ImportedSnapshot::from_bytes(&selected, &key(), scope(), None),
+        Error::Invalid,
+    );
+}
+
+#[test]
+fn byte_checkpoint_import_shares_authentication_replay_expectation_and_bounds() {
+    let t = Temp::new();
+    let mut c = Catalog::create_new(&t.live(), key(), scope()).unwrap();
+    c.execute(&allocate(&c, 1, 77)).unwrap();
+    c.checkpoint(&t.checkpoint()).unwrap();
+    let bytes = fs::read(t.checkpoint()).unwrap();
+    let expected = c.identity().unwrap();
+    error(
+        ImportedSnapshot::from_bytes(&bytes, &StorageKey::from_bytes([9; 32]), scope(), None),
+        Error::Authentication,
+    );
+    for wrong in [
+        Scope {
+            wallet_id: [1; 32],
+            ..scope()
+        },
+        Scope {
+            root_ref: [2; 32],
+            ..scope()
+        },
+    ] {
+        error(
+            ImportedSnapshot::from_bytes(&bytes, &key(), wrong, None),
+            Error::Authentication,
+        );
+    }
+    let mut conflict = expected.clone();
+    conflict.digest[0] ^= 1;
+    let mut stale = expected.clone();
+    stale.generation += 1;
+    let mut foreign = expected.clone();
+    foreign.scope.root_ref[0] ^= 1;
+    for (floor, failure) in [
+        (conflict, Error::Conflict),
+        (stale, Error::Stale),
+        (foreign, Error::Invalid),
+    ] {
+        error(
+            ImportedSnapshot::from_bytes(&bytes, &key(), scope(), Some(&floor)),
+            failure,
+        );
+        error(
+            ImportedSnapshot::read(&t.checkpoint(), &key(), scope(), Some(&floor)),
+            failure,
+        );
+    }
+    let mut older_floor = expected.clone();
+    older_floor.generation -= 1;
+    ImportedSnapshot::from_bytes(&bytes, &key(), scope(), Some(&older_floor)).unwrap();
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    for (bad, failure) in [
+        (tampered, Error::Authentication),
+        (bytes[..bytes.len() - 1].to_vec(), Error::Invalid),
+        (trailing, Error::Invalid),
+        (vec![0; MAX_CHECKPOINT_CIPHERTEXT_BYTES + 1], Error::Limit),
+    ] {
+        error(
+            ImportedSnapshot::from_bytes(&bad, &key(), scope(), None),
+            failure,
+        );
+    }
+    let raw = envelope::open(&key(), scope(), Kind::Checkpoint, &bytes).unwrap();
+    let text = String::from_utf8(raw.to_vec()).unwrap();
+    for bad in [
+        format!("{text} "), // authenticated but not canonical
+        text.replacen("\"next_index\":1", "\"next_index\":0", 1), // replay mismatch
+    ] {
+        assert_ne!(bad, text);
+        let cipher = envelope::seal(&key(), scope(), Kind::Checkpoint, bad.as_bytes()).unwrap();
+        error(
+            ImportedSnapshot::from_bytes(&cipher, &key(), scope(), None),
+            Error::Invalid,
+        );
+        fs::write(t.checkpoint(), &cipher).unwrap();
+        error(
+            ImportedSnapshot::read(&t.checkpoint(), &key(), scope(), None),
+            Error::Invalid,
+        );
+    }
+    assert_eq!(MAX_CHECKPOINT_CIPHERTEXT_BYTES, 8_388_663);
+}
+
+#[test]
 fn empty_import_never_promotes_and_whole_directory_replay_needs_external_floor() {
     let t = Temp::new();
     let mut c = Catalog::create_new(&t.live(), key(), scope()).unwrap();

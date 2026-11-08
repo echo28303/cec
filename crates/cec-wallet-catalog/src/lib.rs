@@ -13,6 +13,11 @@ mod store;
 pub use model::*;
 pub use store::{Catalog, ImportedSnapshot, LaterAccounts};
 
+/// Maximum complete encrypted metadata-checkpoint size, including its envelope
+/// and authentication tag. Aggregate readers can reject a nested length before
+/// allocating its buffer; authentication and model validation remain mandatory.
+pub const MAX_CHECKPOINT_CIPHERTEXT_BYTES: usize = envelope::MAX_CIPHERTEXT;
+
 /// Independent caller-supplied developer storage key. Not a financial root/leaf.
 /// No Debug, serialization, cloning or key-file API is provided. The owned array
 /// zeroizes on drop; caller/compiler/cipher-internal copies are not all covered.

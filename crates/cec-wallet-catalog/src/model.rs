@@ -203,6 +203,12 @@ impl Body {
         self.requests.iter().find(|r| &r.command.request_id == id)
     }
 
+    pub(crate) fn allocation_receipt(&self, path: DerivationPath) -> Option<&Receipt> {
+        self.requests
+            .iter()
+            .find(|r| r.path == path && matches!(r.command.action, Action::Allocate { .. }))
+    }
+
     /// Replay is validation, never a repair of the selected bytes.
     pub(crate) fn validate(&self) -> Result<()> {
         if self.schema != 1 {

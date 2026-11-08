@@ -35,7 +35,11 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 24] = [
+// Offline original-factor checking only; no enrollment, sealing or archives.
+const WALLET_W03_S06_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
+const ROOTS: [&str; 25] = [
+    WALLET_W03_S06_ROOT,
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
@@ -100,6 +104,8 @@ fn need(ok: bool, error: Error) -> Result<()> {
 struct Request<'a> {
     bytes: &'a [u8],
     at: usize,
+    offline_root: Option<&'static str>,
+    paths_read: usize,
 }
 impl<'a> Request<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -113,6 +119,12 @@ impl<'a> Request<'a> {
         need(n > 0 && n <= 1000, Error::Bounds)?;
         let path = PathBuf::from(std::str::from_utf8(self.take(n)?).map_err(|_| Error::Encoding)?);
         inside(&path)?;
+        if let Some(root) = self.offline_root {
+            need(path.starts_with(root), Error::Permission)?;
+        } else if self.paths_read >= 2 {
+            need(!path.starts_with(WALLET_W03_S06_ROOT), Error::Permission)?;
+        }
+        self.paths_read += 1;
         Ok(path)
     }
     fn end(&self) -> Result<()> {
@@ -268,8 +280,29 @@ fn delivery_record(raw: &[u8], e: &Enrollment) -> Result<Vec<u8>> {
     let key = pndr_private::nd1::DeliveryKey::from_seed(seed).map_err(|_| Error::Key)?;
     Ok(key.public_key().to_vec())
 }
+fn offline_scope(
+    tag: &[u8],
+    role: u8,
+    original: &Path,
+    backend: &Path,
+) -> Result<Option<&'static str>> {
+    let selected = original.starts_with(WALLET_W03_S06_ROOT);
+    let backend_selected = backend.starts_with(WALLET_W03_S06_ROOT);
+    if selected || backend_selected {
+        need(selected && backend_selected, Error::Permission)?;
+        need(tag == TAG && matches!(role, 5 | 6 | 8), Error::Permission)?;
+        Ok(Some(WALLET_W03_S06_ROOT))
+    } else {
+        Ok(None)
+    }
+}
 fn run(raw: &[u8]) -> Result<u8> {
-    let mut r = Request { bytes: raw, at: 0 };
+    let mut r = Request {
+        bytes: raw,
+        at: 0,
+        offline_root: None,
+        paths_read: 0,
+    };
     let tag = r.take(TAG.len())?;
     need(
         tag == TAG || tag == S28_LOCAL_TAG || tag == DPOS_I5_TAG,
@@ -293,6 +326,7 @@ fn run(raw: &[u8]) -> Result<u8> {
     )?;
     let original_path = r.path()?;
     let backend_path = r.path()?;
+    r.offline_root = offline_scope(tag, role, &original_path, &backend_path)?;
     if local {
         need(
             i5 == (original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
@@ -560,6 +594,45 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w03_s06_offline_route_only_opens_original_factors_within_one_root() {
+        let root = Path::new(WALLET_W03_S06_ROOT);
+        let original = root.join("check/original");
+        let backend = root.join("check/software-backend");
+        assert!(inside(&original).is_ok());
+        assert!(inside(&root.with_file_name("w03-s06-other").join("original")).is_err());
+        for tag in [TAG, S28_LOCAL_TAG, DPOS_I5_TAG] {
+            for role in 1..=8 {
+                assert_eq!(
+                    offline_scope(tag, role, &original, &backend).is_ok(),
+                    tag == TAG && matches!(role, 5 | 6 | 8)
+                );
+            }
+        }
+        let foreign = Path::new(NAM_S12_ROOT).join("check/input");
+        assert!(offline_scope(TAG, 5, &original, &foreign).is_err());
+        assert!(offline_scope(TAG, 5, &foreign, &backend).is_err());
+        let encode_path = |path: &Path| {
+            let raw = path.to_str().unwrap().as_bytes();
+            let mut bytes = (raw.len() as u32).to_be_bytes().to_vec();
+            bytes.extend(raw);
+            bytes
+        };
+        for (selected, candidate, allowed) in [
+            (Some(WALLET_W03_S06_ROOT), root.join("check/output"), true),
+            (Some(WALLET_W03_S06_ROOT), foreign, false),
+            (None, root.join("check/output"), false),
+        ] {
+            let bytes = encode_path(&candidate);
+            let mut request = Request {
+                bytes: &bytes,
+                at: 0,
+                offline_root: selected,
+                paths_read: 2,
+            };
+            assert_eq!(request.path().is_ok(), allowed);
+        }
+    }
     #[test]
     fn swaps_s04_archive_requires_exact_fresh_fixture_and_original_pair_framing() {
         for selected in pndr_private::s28_grant::SWAPS_S04_ROOTS {

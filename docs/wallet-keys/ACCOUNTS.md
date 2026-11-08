@@ -132,12 +132,15 @@ reference without an actual grant and preserves unrelated declared dependencies.
 Adding real references makes an older metadata checkpoint incomplete; a later
 checked metadata capture covers those known declarations. Catalog rows still say
 Unenrolled/Pending, independent custody stays Unknown, and complete wallet recovery
-remains unimplemented. Runtime setup readiness is a separate fact.
+is not asserted by catalog metadata. The separate [S06 composition](RECOVERY-PACKAGE.md)
+checks captured original factors; runtime setup readiness remains a separate fact.
 
 The software setup secret file and whole software kit are spending-equivalent.
 The kit is not encrypted as a whole by its encrypted internal manifest. This
 development path chooses no W04 password/passkey/keychain/hardware policy and
-provides no protected common-root custody or S06 aggregate recovery.
+does not choose consumer common-root custody. The separate S06 composition wraps
+the original root/catalog/kit factors in age protection and requires independent
+intended-account trust; its imported package remains inactive.
 
 ## Account-bound operations and portable account viewing
 

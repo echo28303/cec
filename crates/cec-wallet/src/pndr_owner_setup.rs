@@ -409,6 +409,12 @@ fn absent(path: &Path) -> Result<bool> {
 fn lock(root: &Path) -> Result<File> {
     lock_inner(root, true)
 }
+/// Offline recovery capture keeps the original setup guard without creating a
+/// missing lock, opening financial state, or reconciling services.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn recovery_capture_lease(root: &Path) -> Result<File> {
+    lock_inner(root, false)
+}
 fn lock_inner(root: &Path, create: bool) -> Result<File> {
     private_directory(root)?;
     let f = OpenOptions::new()

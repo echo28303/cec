@@ -233,7 +233,21 @@ impl ImportedSnapshot {
     ) -> Result<Self> {
         files::private_dir(path.parent().ok_or(Error::Permissions)?)?;
         let bytes = files::read(path)?;
-        let raw = envelope::open(key, scope, Kind::Checkpoint, &bytes)?;
+        Self::from_bytes(&bytes, key, scope, expected)
+    }
+
+    /// Authenticate an exact encrypted checkpoint already held by a trusted
+    /// caller, using the same bounded envelope, canonical model, accepted-history
+    /// replay and independent expectation checks as `read`. This performs no
+    /// filesystem access and grants no writable catalog or allocation authority.
+    /// The caller supplies scope/freshness independently of these bytes.
+    pub fn from_bytes(
+        bytes: &[u8],
+        key: &StorageKey,
+        scope: Scope,
+        expected: Option<&Expectation>,
+    ) -> Result<Self> {
+        let raw = envelope::open(key, scope, Kind::Checkpoint, bytes)?;
         let body: Body = model::decode(&raw)?;
         body.validate()?;
         check_scope(&body, scope, expected)?;
@@ -242,6 +256,12 @@ impl ImportedSnapshot {
 
     pub fn accounts(&self) -> &[Account] {
         self.body.accounts()
+    }
+    /// Exact original Allocate command/result authenticated by full checkpoint
+    /// replay. Later labels, lifecycle or declarations do not change this receipt.
+    /// It authenticates metadata association, not custody of supplied root bytes.
+    pub fn allocation_receipt(&self, path: cec_wallet_keys::DerivationPath) -> Option<&Receipt> {
+        self.body.allocation_receipt(path)
     }
     pub fn identity(&self) -> Result<Expectation> {
         self.body.identity()

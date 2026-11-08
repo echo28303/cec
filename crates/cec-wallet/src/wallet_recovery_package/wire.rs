@@ -1,0 +1,151 @@
+//! Closed, bounded, big-endian recovery-purpose framing. Only original opaque
+//! checkpoint/kit/card blobs are nested. No paths, commands or executable pins.
+use super::*;
+use cec_wallet_keys::{DerivationVersion, Purpose};
+const MAGIC: &[u8; 10] = b"CECW03RC\x00\x01";
+pub(super) struct Payload {
+    pub root: Zeroizing<[u8; 32]>,
+    pub key: Zeroizing<[u8; 32]>,
+    pub catalog: Expectation,
+    pub recipient: [u8; 32],
+    pub checkpoint: Zeroizing<Vec<u8>>,
+    pub factors: Vec<Factor>,
+}
+pub(super) struct Factor {
+    pub path: DerivationPath,
+    pub association: [u8; 32],
+    pub kit: Zeroizing<Vec<u8>>,
+    pub card: Zeroizing<Vec<u8>>,
+}
+pub(super) fn path_bytes(path: DerivationPath) -> [u8; 40] {
+    let mut b = [0; 40];
+    b[..2].copy_from_slice(&path.version.as_u16().to_be_bytes());
+    b[2..34].copy_from_slice(&path.network_namespace);
+    b[34..38].copy_from_slice(&path.account_index.to_be_bytes());
+    b[38..].copy_from_slice(&path.purpose.as_u16().to_be_bytes());
+    b
+}
+fn blob(out: &mut Vec<u8>, bytes: &[u8], cap: usize) -> Result<()> {
+    require(!bytes.is_empty() && bytes.len() <= cap)?;
+    require(
+        out.len()
+            .checked_add(4)
+            .and_then(|n| n.checked_add(bytes.len()))
+            .is_some_and(|n| n <= MAX_PLAINTEXT),
+    )?;
+    out.extend((bytes.len() as u32).to_be_bytes());
+    out.extend(bytes);
+    Ok(())
+}
+pub(super) fn encode(p: &Payload) -> Result<Zeroizing<Vec<u8>>> {
+    require(!p.factors.is_empty() && p.factors.len() <= MAX_ACCOUNTS)?;
+    let mut out = Zeroizing::new(MAGIC.to_vec());
+    out.extend(p.recipient);
+    out.extend(p.catalog.scope.wallet_id);
+    out.extend(p.catalog.scope.root_ref);
+    out.extend(p.catalog.generation.to_be_bytes());
+    out.extend(p.catalog.digest);
+    out.extend(p.root.iter());
+    out.extend(p.key.iter());
+    blob(
+        &mut out,
+        &p.checkpoint,
+        cec_wallet_catalog::MAX_CHECKPOINT_CIPHERTEXT_BYTES,
+    )?;
+    out.extend((p.factors.len() as u16).to_be_bytes());
+    let mut previous = None;
+    for f in &p.factors {
+        let path = path_bytes(f.path);
+        require(previous.as_ref().is_none_or(|p| p < &path))?;
+        previous = Some(path);
+        out.extend(path);
+        out.extend(f.association);
+        blob(&mut out, &f.kit, MAX_KIT)?;
+        blob(&mut out, &f.card, MAX_CARD)?;
+    }
+    require(out.len() <= MAX_PLAINTEXT)?;
+    Ok(out)
+}
+struct Reader<'a> {
+    raw: &'a [u8],
+    at: usize,
+}
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .at
+            .checked_add(n)
+            .filter(|&end| end <= self.raw.len())
+            .ok_or(WalletError::Artifact)?;
+        let bytes = &self.raw[self.at..end];
+        self.at = end;
+        Ok(bytes)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| WalletError::Artifact)
+    }
+    fn blob(&mut self, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
+        let n = u32::from_be_bytes(self.array()?) as usize;
+        require(n > 0 && n <= cap)?;
+        // Bounds checked against remaining input before allocation.
+        Ok(Zeroizing::new(self.take(n)?.to_vec()))
+    }
+}
+pub(super) fn decode(raw: &[u8]) -> Result<Payload> {
+    require(raw.len() <= MAX_PLAINTEXT)?;
+    let mut r = Reader { raw, at: 0 };
+    require(r.take(MAGIC.len())? == MAGIC)?;
+    let recipient = r.array()?;
+    let scope = cec_wallet_catalog::Scope {
+        wallet_id: r.array()?,
+        root_ref: r.array()?,
+    };
+    let catalog = Expectation {
+        scope,
+        generation: u64::from_be_bytes(r.array()?),
+        digest: r.array()?,
+    };
+    let root = Zeroizing::new(r.array()?);
+    let key = Zeroizing::new(r.array()?);
+    let checkpoint = r.blob(cec_wallet_catalog::MAX_CHECKPOINT_CIPHERTEXT_BYTES)?;
+    let count = u16::from_be_bytes(r.array()?) as usize;
+    require(count > 0 && count <= MAX_ACCOUNTS)?;
+    require(count.checked_mul(82).is_some_and(|n| n <= raw.len() - r.at))?;
+    let mut factors = Vec::with_capacity(count);
+    let mut previous = None;
+    for _ in 0..count {
+        let version = DerivationVersion::try_from(u16::from_be_bytes(r.array()?))
+            .map_err(|_| WalletError::Artifact)?;
+        let network_namespace = r.array()?;
+        let account_index = u32::from_be_bytes(r.array()?);
+        require(u16::from_be_bytes(r.array()?) == Purpose::FinancialSeed.as_u16())?;
+        let path = DerivationPath {
+            version,
+            network_namespace,
+            account_index,
+            purpose: Purpose::FinancialSeed,
+        };
+        let order = path_bytes(path);
+        require(previous.as_ref().is_none_or(|p| p < &order))?;
+        previous = Some(order);
+        let association = r.array()?;
+        require(association != [0; 32])?;
+        let kit = r.blob(MAX_KIT)?;
+        let card = r.blob(MAX_CARD)?;
+        factors.push(Factor {
+            path,
+            association,
+            kit,
+            card,
+        });
+    }
+    require(r.at == raw.len())?;
+    Ok(Payload {
+        root,
+        key,
+        catalog,
+        recipient,
+        checkpoint,
+        factors,
+    })
+}

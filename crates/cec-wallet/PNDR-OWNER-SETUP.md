@@ -249,3 +249,16 @@ Later ordinary NAM advancement retrieves public suffix data from the original
 kit's history endpoint into the bound restored cache under the existing phase
 deadline. Retained transcripts remain exact; the normal native verifier must
 authenticate the requested prefix before inclusion, change or lock reconciliation.
+
+## W03 S06 offline composition
+
+`SoftwareRecoveryKitV1::self_check_expected` adds independent expected NAM owner,
+native context and original setup association to the unchanged original-kit
+checks. Both recovered delivery roles must match; the returned nonsecret material
+hashes use the existing W03 dependency domain and include original provider refs.
+It opens no wallet and contacts no provider. The [S06 outer package](../../docs/wallet-keys/RECOVERY-PACKAGE.md)
+preserves exact v2 kit/card bytes, protects the whole embedded backend credential,
+and validates actual saved ciphertext before exposing checked factor coverage.
+Original enrollment/history/software pins remain unchanged; the new offline
+checker executable is a separate independently selected pin. S06 import is not
+materialization, restore, FENCE or current writer authorization.

@@ -39,6 +39,17 @@ The main calls are:
 - `ImportedSnapshot::read(path, &key, scope, expected)`: read-only checkpoint
   enumeration, identity and explicit later-account uncertainty. No mutation,
   promotion, backend attachment or namespace-allocation API exists.
+- `ImportedSnapshot::from_bytes(bytes, &key, scope, expected)`: the same bounded
+  checkpoint authentication, canonical decoding, exact accepted-history replay
+  and independent expectation checks for a nested recovery-package checkpoint.
+  It returns the same inactive read-only type and performs no filesystem access.
+  `read` retains its private-file checks and delegates to this validation path.
+  Aggregate readers can use `MAX_CHECKPOINT_CIPHERTEXT_BYTES` (8,388,663) to reject
+  a nested length before allocating; the constant does not replace validation.
+- `ImportedSnapshot::allocation_receipt(path)`: the exact original accepted
+  Allocate command/result from the fully replay-validated checkpoint. This
+  supports offline joins to intended account paths without opening a live catalog.
+  It proves the metadata association, not the identity of supplied root bytes.
 
 Private structs have no `Debug`/`Display`; errors are content-free codes. Public
 metadata fields/Serde are intended for authorized internal callers, who can copy
