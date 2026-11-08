@@ -397,7 +397,7 @@ workers/services and exact `CEC-SWAPS/S04/r1`, optional `p1`, or owner-authorize
 `r2` through `r16` in the retained swaps worktree. Earlier runs and their guarded
 state remain retained; the owner authorized conditional fresh `r9` through `r16` after
 an identified cause or correction, never automatic retries. This interface is
-implemented; full same-run native/recovery acceptance remains incomplete.
+implemented, and R15 passed the selected same-run native wallet/recovery acceptance.
 It grants no external-chain or public authority.
 
 The original S04 binding requires eight pinned worker roles: provider, archive,

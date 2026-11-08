@@ -4,13 +4,14 @@ S01 supplies bilateral signed terms and independent trade approval. S03 connects
 protected native escrow proofs to common monetary verification, certificates,
 fees and guarded application. S04 extends the existing wallet owner, encrypted
 store, exact outbox, private delivery and original-kit recovery with typed swap
-state. R14 demonstrated the native Claim, real lost acknowledgement, exact
-Continue, original payout onward and same-FENCE original-kit restoration with
-disk reopen and provider restart. Its stale-writer check stopped before the
-service probe because it compared a pre-swap publication directly with the later
-FENCE predecessor. S04 now authenticates the intervening signed publication chain
-through the existing ancestry verifier. The actual stale-writer refusal,
-same-run mature Refund tail and full S04 acceptance remain incomplete.
+state. Fresh local R15 completed the native Claim, real lost acknowledgement,
+exact Continue, original payout reopen/onward spend, and original-kit funder-loss
+recovery through one successor FENCE. Guarded startup refused; exact same-FENCE
+resume reopened the store, and the original service refused the saved stale
+writer. The restored owner refunded the original token escrow at authenticated
+native maturity and onward-spent its exact original payout. All three reopened
+wallets and one independent full signed replay agree at cut 1174 with signed
+successor 1175: exactly eight original monetary effects and eight CEC fees.
 
 The cumulative `codex/swaps-s01` lane retains the common ordinary/staking proof
 prefix and reviewed DPoS safeguards. VIEW remains separate; its ordinary-Transfer
@@ -455,9 +456,10 @@ the original mature refund and exact payout's onward spend. Decryption, provider
 ACK, an available-note count or a returned restore object alone does not establish
 that journey. Maturity/FENCE cannot override retained claim/exposure conflicts.
 
-Full S04 acceptance remains incomplete. Full network qualification, claimant
-device-loss recovery, provider replacement, viewing-key swap disclosure,
-external-chain execution, bounded crosschain liveness and public qualification
-are separate NOT_RUN scopes. The current financial handover can pause signing
-indefinitely; partial retained reservations can prevent a competing refund.
+The selected S04 local wallet and original-kit acceptance passed in R15.
+Full network qualification, claimant device-loss recovery, provider replacement,
+viewing-key swap disclosure, external-chain execution, bounded crosschain
+liveness and public qualification are separate NOT_RUN scopes. The current
+financial handover can pause signing indefinitely; partial retained reservations
+can prevent a competing refund.
 Stop before S05; no external adapter or public activation is supplied here.

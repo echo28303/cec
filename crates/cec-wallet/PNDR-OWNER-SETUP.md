@@ -102,8 +102,9 @@ resolution with no ordinary inputs; C is never an ordinary spendable note. A
 refund payout becomes ordinary only through actual native association/import,
 then the normal owner may spend that exact original payout.
 
-These are implemented recovery contracts. S04's original-kit mature-refund and
-onward-spend acceptance journey remains incomplete. Claimant device-loss,
+S04 R15 demonstrated original-kit restoration, guarded same-FENCE resume, actual
+stale-service-writer refusal, the original mature refund, and its exact payout's
+disk reopen and onward spend in one fresh local run. Claimant device-loss,
 provider replacement, external-chain execution and viewing-key swap disclosure
 remain outside the selected journey. See the [swap contract](../../docs/swaps/nam-swap-contract.md)
 and [owner commands](PNDR-OWNER-API.md#native-swap-owner-operations).
