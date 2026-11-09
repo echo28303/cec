@@ -43,7 +43,7 @@ pub use rewards::{
 };
 pub use scheduler::{
     BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitDimension, ExitResult,
-    ObservedEvidence, PoolAccrual as PoolFunding,
+    ObservedEvidence, PoolAccrual as PoolFunding, TerminalHalt, TerminalHaltReason,
 };
 use std::collections::{BTreeMap, BTreeSet};
 pub use target::{TargetSelection, select_target_units};
@@ -194,6 +194,9 @@ pub struct State {
     evidence: Vec<ObservedEvidence>,
     evidence_verdicts: Vec<FinalizedEvidenceVerdict>,
     serious_events: BTreeMap<Id, SeriousEventReference>,
+    // The terminal identity reuses the last authenticated BlockRecord. Only the
+    // reason tag is additional state; it is not a second journal or ledger.
+    halted_no_eligible: bool,
     // S07's actual net economic partition. Pool totals remain checked sums;
     // no gross balance or uncollected-debt receivable is a monetary asset.
     monetary: Option<monetary::MonetaryBook>,
@@ -415,6 +418,7 @@ impl State {
             evidence: vec![],
             evidence_verdicts: vec![],
             serious_events: BTreeMap::new(),
+            halted_no_eligible: false,
             monetary: None,
             monetary_debits: Vec::new(),
             in_progress: None,
@@ -752,8 +756,15 @@ impl State {
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
         self.validate_completion_counters()?;
-        if self.in_progress.is_none() {
+        if self.in_progress.is_none() && !self.halted_no_eligible {
             self.check_completion_horizon(0)?;
+        }
+        if self.halted_no_eligible
+            && (self.config.local_profile != s07_profile()
+                || self.in_progress.is_some()
+                || !self.blocks.contains_key(&self.height))
+        {
+            return Err(Reject::State);
         }
         if self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()
             > MAX_CLAIMS

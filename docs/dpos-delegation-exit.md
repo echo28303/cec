@@ -675,8 +675,9 @@ original source and component scope.
 `RequestMove` consumes the original action-independent claim nullifier. Its proof
 binds the exact source metadata, units, destination and full NAM/profile context.
 It produces a `MoveReserved` owner claim and, for a partial request, a productive
-source remainder. Destination and source must be distinct funded active pools;
-only Delegation is supported. `RealizeMove` later consumes the reserved claim.
+source remainder. Destination and source must be distinct funded pools; the
+destination must be active. S07 also permits a tombstoned source retaining owner
+backing. Only Delegation is supported. `RealizeMove` later consumes the reserved claim.
 It materializes the already effective destination shares and optional residual,
 or returns productive source ownership after a terminal NO_MOVE. There is no
 liquid withdrawal, deposit fee, principal commission or automatic retry.
@@ -684,10 +685,11 @@ liquid withdrawal, deposit fee, principal commission or automatic retry.
 At snapshot H, after ordinary operations and funded rewards, requests are visited
 in nullifier order. Safe moves are projected first, then ordinary exits, and one
 immutable update is emitted for E=H+2. Actual E applies that same order before E
-rewards. H+1 retains the prior authority. E prices need not equal H prices and do
-not cause the emitted vector to be recomputed.
+rewards or new evidence. H+1 uses its already emitted authority, including a
+security correction emitted at H-1. E prices need not equal H prices and do not
+cause the emitted vector to be recomputed.
 
-For actual pre-reward source/destination books, checked `Pool::exit` and
+For pre-M01 pre-reward source/destination books, checked `Pool::exit` and
 `Pool::deposit_units` implement:
 
 ```
@@ -697,33 +699,46 @@ source:      backing -= X; supply/delegation -= u; held += R
 destination: backing += C; supply/delegation += v
 ```
 
+S07 instead computes X from the original source's net economic portion and
+extracts it with `economic_take`; private u is not its economic supply debit.
+The destination v/C and owned residual R equations remain the same.
+
 Each pool's audited equation is `initial + funded + transfer_in = backing +
 commission_reserve + held + historical_paid + transfer_out`. Transfer flows use
 C, not X; they cancel globally. R is held exactly once at the source. Different
 pools' share counts are not an asset-conservation equation. Destination shares
 earn E rewards even while their owner is offline. Realization changes no book,
 price, effective time, ordinary note tree or already earned reward.
+S07 additionally accounts for actual penalty outflows and matching locked
+Treasury; liabilities themselves are not cash and cumulative flows are not
+additional current stock.
 
-### Why emitted moves remain representable
+### Representability guard and its S07 limit
 
 Scheduling and durable replay share `redelegation::projection`. In this bounded
-CORE domain H+1 is not another snapshot. Its new exit requests cannot change
-books before E. Emitted source and destination sets are disjoint: repeated
+CORE domain H+1 is not another snapshot. Its new active-pool exit requests cannot
+change books before E; inactive-source exits retain their existing immediate
+settlement rule. Emitted source and destination sets are disjoint: repeated
 outgoing moves from one source and repeated incoming moves into a destination
 are supported; an optional request that would make a pool serve both roles is
 returned NO_MOVE before emission. Moves precede already due ordinary exits.
 
-Let T be total initial staking assets plus all already funded staking rewards.
+Let T be the current pool backing, commission reserves, held and pending stock,
+plus locked Treasury in S07; cumulative paid or transferred flows are not added.
 The existing finite accountant accepts at most `G=floor((MAX-T)/Q)` further gross
-atoms. For destination power p and total old power P, any H+1 Hamilton allocation
+atoms. For destination power p and total power P in the **already promised H+1
+authority**, any H+1 Hamilton allocation
 is at most `ceil(G*p/P)` atoms (using a ceiling bound, not assuming monotonicity of
 largest-remainder allocations). Define `K=ceil((Bd+Q*ceil(G*p/P))/Sd)` from H.
-A request is emitted only if `floor(Bs*u/Ss) >= K`. This conservative rule derives
+A request is emitted only if its source lower bound is at least K. Before M01
+that bound is `floor(Bs*u/Ss)`; S07 uses `economic_lower_assets`, with nested
+origin/branch/private-portion floors against the current net economic book.
+This conservative rule derives
 from remaining global headroom; it is not a new economic minimum or fee policy.
 Small requests may return NO_MOVE even when one particular future quote would
 have succeeded. Mandatory funded rewards are never refused to preserve a move.
 
-Source price cannot decrease under funded rewards, ceiling-priced commission
+In the pre-M01 reward-only argument, source price cannot decrease under funded rewards, ceiling-priced commission
 entry or earlier source exits. Thus actual X is at least its H floor. On the
 destination, `B<=K*S` survives commission minting and every prior incoming move:
 `ceil(B*v/S)<=K*v`. Consequently actual `X*Sd>=Bd`, so v is positive and C<=X.
@@ -733,6 +748,123 @@ operator exits using the conservative H price; scheduling cannot rely on an exit
 rounding windfall for continued eligibility. Unsafe requests become immutable
 NO_MOVE outcomes at H, before emission, preserving the same owner's source units
 through a new protected successor without an exit clock or resurrected input.
+
+S07 also collects historical liabilities and rebases economic weights. The
+reward-only argument does **not** prove its general emitted-move predicate.
+S07-P4 corrects one reachable ordering defect: a queued H-1 removal can redistribute
+H+1 rewards even while H still uses the old powers. Using H's powers understated
+the destination ceiling and could emit a move that bought zero units at E.
+Projection now reads the chronological pending schedule through H+1, both in
+execution and durable reconstruction. It keeps H eligibility rules and never
+rewrites an already emitted E vector; no post-emission cancellation or result
+rewrite is authorized.
+
+The general S07 emitted-move guarantee is **refuted by the reachable P4 follow-on
+02 witness below**. The queued-authority correction remains necessary, but its
+reward ceiling does not bound subsequent source assessments. Zero source value,
+zero destination backing/economic supply and positive value buying zero units
+are separate cases. An actual H01 terminal state preserves pending rights; it
+does not repair a conversion on a nonempty chain.
+
+The bounded P4 follow-on establishes a positive conversion bound for two fixed
+reducer histories: a prior due move, and a funded entry followed by a due move
+into a pool already repriced by ordinary rewards and commission. In each, the
+smallest admitted second request actually emits before a first source event at
+H+1. Every prior attribution height is covered (10 and 15, respectively); exact
+net source value and destination backing/supply give at least 949 and 19 units.
+For each fixed prefix and attribution, reserving a larger request does not change
+the pre-E economic book, so conversion value is monotone in its selected shares.
+This covers larger admitted amounts in those histories, not arbitrary prior
+histories, outstanding debts, other intervening operations or insolvent/lag
+pools. The regression is `s07_p4_prior_inflow_then_first_source_event`; funding,
+owner appends and evidence ingress are explicitly reducer DATA. No policy or
+trust boundary changed, and the prior genuine queued-authority evidence remains
+unchanged rather than rerun.
+
+### S07 emitted-move obstruction (P4 follow-on 02)
+
+The required obligation for an actually emitted move is, immediately before its
+E execution, `B>0`, `S>0`, `X*S>=B`, hence `v=floor(X*S/B)>=1`,
+`C=ceil(B*v/S)<=X` and `R=X-C>=0`. Successful completion also needs checked
+output bounds, the same owner, inherited source obligations exactly once,
+owned residual, unchanged emitted authority and reserved completion resources.
+An H01 empty-eligible-set terminal state is a different permitted outcome.
+
+The current authenticated S07 configuration admits the following short prefix:
+four initial members, five-block epochs, self-bonds of six atoms, one atom of
+initial delegation, immutable commission rates 0/0/50%/100%, ordinary 4,000,000
+atom subsidies, Q=4096 and unchanged MAX/clocks/capacity. An existing unlocked
+PublicRecipient note of 149,999,599,999,999 atoms funds a 49T-atom entry at H2
+and a 100T-atom ordinary fee from its change at H6. No supply or lock changes.
+The entry projects at H5 and activates at H7 in the 100% commission source.
+H6 fees reprice a zero-commission destination while H7 still installs H5's
+projected powers. Owner RealizeEntry at H8 and partial RequestMove at H9 leave
+the selected origin economically untouched until conversion.
+
+At H10, `L=u=4,100,000,000,000 >= K=4,000,014,853,890` passes the actual guard.
+The stored positive projection is `v=1, C=4,000,000,960,001,
+R=99,999,039,999`, effective at E12. H11 accepts the source's first lifetime
+DuplicateVote, genuinely attributed to H8, and collects its historical
+assessment. Its removal becomes effective at H13, preserving the E12 vector.
+The destination remains eligible; H01 does not apply.
+
+`monetary_state::{economic_reward,economic_lower_assets,economic_source_assets}`
+and `monetary::{assess_batch_with_lag,collect_inner}` give a particularly simple exact source
+argument here. The funded origin has `U=A=200,704,000,000,000,000` quanta from
+H7 through H10: 100% commission sends subsequent rewards to distinct commission
+origins at unit price one. There are no earlier events or inherited debts in
+this actual prefix. H8's historical origin basis is U, not an enlarged basis.
+The total assessment basis is divisible by 20, and this origin's Hamilton
+quota `U/20=10,035,200,000,000,000` is integral, so it receives no rounding
+extra. Collection leaves `19U/20`; reserving a private portion has not split
+that public branch. Thus **for this prefix only**, `X_E(u)=floor(19u/20)`.
+This is not a 95% bound on arbitrary current collateral or an indebted lineage.
+
+For the actual authorized u, E12 has `X=3,895,000,000,000`,
+`B=98,304,023,592,984,576`, `S=24,576`, and
+`X*S=95,723,520,000,000,000 < B`. One unit costs `4,000,000,960,001`, exceeding
+X by `105,000,960,001`. Both books are positive; neither source exhaustion nor
+destination insolvency is needed. Products fit u128 and `B+X<MAX`; overflow,
+output capacity and rounding up C are not the failing conditions. `v=0` is.
+`economic_move` produces a quote-less result, which `codec::replay_durable`
+rejects because the retained projection promised positive conversion. The
+signed E12 input therefore fails the common evaluator with `Staking(State)`;
+H11 and the pending owner's rights remain the last durable state.
+
+This is minimal in economic actions for this composition: one funded entry,
+one fee, one realization, one request and one event; H10 is the first snapshot after
+E7 at which this move can emit. No earlier E requests or additional H+1 owner
+actions are required; their absence is permitted, not a universal exclusion.
+Arithmetic further minimizes the amount without another payment: in this fixed
+prefix all `K<=u<=4,210,527,326,316` pass the value guard and fail at E. At the
+minimum K, `X_E=3,800,014,111,195`. The source's unit-price floors are exact,
+the H11 authority is unchanged by u, every H projection has v=1 and positive
+residual, and the same partial-move reservations suffice throughout that range.
+The signed transaction remains the original 4.1T-quanta request.
+
+`economic_reservation_count` reserves four economic branches for this single
+partial-source move; `accountant`, the horizon check and `monetary_capacity`
+remain enabled. The accepted H10/H11 state retains 121 completion slots. Every
+successful prefix block checks conservation, Treasury and durable/paged joins.
+The failed E input is empty and never commits a replacement result or authority.
+The tests distinguish reducer DATA from funded proofs and pinned signed ingress:
+`s07_p4_fee_repricing_post_emission_diagnostic`,
+`genuine_fee_repricing_emitted_move_obstruction`, and its retained observation
+test. Epochs are five blocks; offline timestamps retain the existing scripted
+one-second increments. These are component results, not a live cadence run.
+
+**REACHABLE_POLICY_REQUIRED.** A proven stricter pre-emission guard can remain
+same-policy for future requests, but cannot complete this existing promise.
+No approved post-emission construction represents its positive value as a
+positive integral destination unit while preserving the quoted accounting.
+The owner decision is which contract may change for such an already emitted
+obligation: permit finer destination ownership representation (with its pricing,
+authority and capacity rules), or authorize an explicit terminal source-retention
+outcome and define its authority treatment. Neither alternative is implemented
+or selected. A generic halt, refund, fabricated share or silent NO_MOVE is not
+an existing repair. General old-debt/extinction, correlated source/destination
+events and multiple-E-request preservation remain unproved; the positive-source
+witness already disproves the current general implication `L_H>=K_H => X_E*S_E>=B_E`.
 
 ### One source obligation, distinct destination entry
 

@@ -10,6 +10,7 @@ fn record(height: u64, tree_size: u64) -> cec_store::CheckpointRecord {
     cec_store::CheckpointRecord {
         native_input: None,
         validator_update: None,
+        terminal_halt: None,
         height,
         time: None,
         input_hash: [1; 32],

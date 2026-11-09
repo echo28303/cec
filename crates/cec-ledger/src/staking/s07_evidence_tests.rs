@@ -94,6 +94,226 @@ fn apply(
     Ok(())
 }
 
+// UNIT DATA for scheduler preservation. The native continuation supplies real
+// signatures and the common evaluator/writer tests own financial authorization.
+fn pending_terminal_exit(state: &mut State) -> Id {
+    let source = state
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.role == Role::Delegation)
+        .unwrap()
+        .identity;
+    let metadata = state.initial_metadata(source).unwrap();
+    let id = [211; 32];
+    let pending = state
+        .requested_metadata(&metadata, metadata.units, id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    state.commitments.extend([scalar(210), scalar(211)]);
+    state.spent.insert(id);
+    state.requests.insert(
+        id,
+        scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
+            statement: [212; 32],
+            pending,
+            requested_height: state.height,
+            requested_seconds: state.seconds,
+            effective_height: None,
+            result: None,
+            realized: false,
+        },
+    );
+    id
+}
+
+#[test]
+fn s07_h01_terminal_economics_pending_promises_and_restart_refusal() {
+    // H2: ordinary security correction. H5: epoch composition. H6: preserve
+    // H5's already-emitted H7 promise without a virtual activation after halt.
+    for terminal_height in [2, 5, 6] {
+        let mut state = initial(3);
+        let mut pending = None;
+        for height in 1..terminal_height {
+            state
+                .begin_finalized(height, height, 0, [height as u8; 32], [99; 32], &[])
+                .unwrap();
+            state.finish_finalized(0, 0).unwrap();
+            if height == 4 {
+                pending = Some(pending_terminal_exit(&mut state));
+            }
+        }
+        let prior_blocks = state.blocks.clone();
+        let prior_schedules = state.schedules.clone();
+        let prior_request = pending.map(|id| state.requests[&id].clone());
+        let prior_consumed = state.consumed.clone();
+        let prior_spent = state.spent.clone();
+        let powers = state.current();
+        let mut evidence = Vec::new();
+        let mut verdicts = Vec::new();
+        for index in 0..powers.len() {
+            let mut observed = observation(220 + index as u8, terminal_height, terminal_height, 0);
+            observed.offense_nanos = 0;
+            verdicts.push(verdict(&state, &observed, index));
+            evidence.push(observed);
+        }
+        let block = [terminal_height as u8; 32];
+        let token = CheckedEvidenceBatch::from_test_records(
+            terminal_height,
+            terminal_height,
+            0,
+            block,
+            [99; 32],
+            &evidence,
+            verdicts,
+        );
+        state
+            .begin_finalized_checked(
+                terminal_height,
+                terminal_height,
+                0,
+                block,
+                [99; 32],
+                &evidence,
+                Some(&token),
+            )
+            .unwrap();
+        let after_penalties = state.locked_treasury();
+        let effects = state.finish_finalized(4_000_000, 7).unwrap();
+        assert_eq!(effects.validator_update, None);
+        assert_eq!(effects.effective, powers);
+        assert_eq!(
+            state.terminal_halt(),
+            Some(TerminalHalt {
+                height: terminal_height,
+                block,
+                reason: TerminalHaltReason::NoEligibleValidators,
+            })
+        );
+        assert_eq!(
+            TerminalHaltReason::NoEligibleValidators.as_str(),
+            "HALTED_NO_ELIGIBLE_VALIDATORS"
+        );
+        assert_eq!(state.serious_events.len(), powers.len());
+        let collected = powers
+            .iter()
+            .try_fold(Units::ZERO, |sum, power| {
+                let assessment = state.monetary_assessment(power.pool).unwrap();
+                assert_eq!(assessment.collected, assessment.nominal);
+                assert_eq!(assessment.debt, Units::ZERO);
+                assert!(state.is_tombstoned(power.pool));
+                sum.checked_add(assessment.collected)
+            })
+            .unwrap();
+        assert_eq!(state.locked_treasury(), collected);
+        assert_eq!(state.locked_treasury(), after_penalties);
+        assert_eq!(state.funded_subsidy_atoms(), 4_000_000);
+        assert_eq!(state.funded_fee_atoms(), 7);
+        let initial_assets = state
+            .pools
+            .values()
+            .map(|p| u128::from(p.initial_assets.get()))
+            .sum::<u128>();
+        let remaining_assets = state
+            .pools
+            .values()
+            .map(|p| {
+                u128::from(p.pool.backing.get())
+                    + u128::from(p.commission.reserve.get())
+                    + u128::from(p.held.get())
+                    + u128::from(p.unbonded.get())
+                    + p.paid_native
+            })
+            .sum::<u128>();
+        assert_eq!(
+            remaining_assets + u128::from(state.locked_treasury().get()),
+            initial_assets + u128::from(Units::from_atoms(4_000_007).unwrap().get())
+        );
+        assert_eq!(
+            state
+                .funding_record(terminal_height)
+                .unwrap()
+                .allocations
+                .values()
+                .map(|record| record.allocation_atoms)
+                .sum::<u64>(),
+            4_000_007
+        );
+        assert!(state.schedules == prior_schedules);
+        assert!(
+            prior_blocks
+                .iter()
+                .all(|(h, block)| state.blocks.get(h) == Some(block))
+        );
+        assert!(state.consumed == prior_consumed && state.spent == prior_spent);
+        if let Some(id) = pending {
+            assert!(Some(&state.requests[&id]) == prior_request.as_ref());
+            assert_eq!(
+                state.requests[&id].effective_height,
+                (terminal_height == 6).then_some(7)
+            );
+            assert!(state.requests[&id].result.is_none());
+        }
+        let bytes = state.encode().unwrap();
+        assert_eq!(&bytes[..8], b"CECSTK\x0e\x00");
+        let mut reopened = State::decode(
+            &state.genesis,
+            &shared_fixture(3).trust,
+            state.config,
+            &bytes,
+        )
+        .unwrap();
+        assert!(state == reopened);
+        assert_eq!(
+            reopened.begin_finalized(
+                terminal_height + 1,
+                terminal_height + 1,
+                0,
+                [250; 32],
+                [99; 32],
+                &[]
+            ),
+            Err(Reject::Authorization)
+        );
+        assert!(
+            reopened
+                .begin_commission_proposal(terminal_height + 1)
+                .is_err()
+        );
+        assert_eq!(reopened.encode().unwrap(), bytes);
+        // Removing or inventing the authenticated tag cannot silently restore
+        // ordinary execution or fabricate finalized authority.
+        reopened.halted_no_eligible = false;
+        assert!(reopened.encode().is_err());
+    }
+    let mut ordinary = initial(3);
+    first_block(&mut ordinary);
+    ordinary.halted_no_eligible = true;
+    assert!(ordinary.encode().is_err());
+}
+
+#[test]
+fn s07_h01_online_absence_and_time_do_not_manufacture_halt() {
+    let mut state = initial(3);
+    first_block(&mut state);
+    let bytes = state.encode().unwrap();
+    // No finalized input means no state transition: absent online quorum and
+    // a controller timeout cannot insert evidence or a terminal record.
+    assert_eq!(state.terminal_halt(), None);
+    assert_eq!(state.encode().unwrap(), bytes);
+    state
+        .begin_finalized(2, EVIDENCE_SECONDS + 10, 0, [2; 32], [99; 32], &[])
+        .unwrap();
+    state.finish_finalized(4, 0).unwrap();
+    assert_eq!(state.terminal_halt(), None);
+    assert!(state.serious_events.is_empty());
+    assert_eq!(state.current.len(), 4);
+    assert_eq!(state.funded_subsidy_atoms(), 4);
+}
+
 #[test]
 fn s07_tombstone_preserves_emitted_h_plus_one_and_removes_at_h_plus_two() {
     let mut state = initial(3);

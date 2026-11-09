@@ -1480,6 +1480,7 @@ impl JointRecoveryFailure {
                 ReplayError::ProtectedState => 2,
                 ReplayError::Evidence => 3,
                 ReplayError::PagedAttempt { .. } => 4,
+                ReplayError::Halted => 5,
             }
         }
         class(&self.source)

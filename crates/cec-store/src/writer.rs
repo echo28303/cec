@@ -104,6 +104,8 @@ pub struct CheckpointRecord {
     pub engine_block_hash: Id,
     pub native_input: Option<cec_ledger::NativeBlockInput>,
     pub validator_update: Option<Vec<cec_ledger::staking::Power>>,
+    /// Derived from the verified Stage result; never a second halt journal.
+    pub terminal_halt: Option<cec_ledger::staking::TerminalHalt>,
     pub entries: Vec<Vec<u8>>,
     pub committed: bool,
 }
@@ -767,6 +769,17 @@ fn initialization(genesis: &Ledger, signer: u32, nonce: Id) -> Result<Vec<u8>, S
 }
 
 impl State {
+    /// A verified, durable terminal Stage closes financial signing while H is
+    /// completed. Only the activated ledger claims that H has committed.
+    pub(super) fn terminal_fenced(&self) -> bool {
+        self.ledger
+            .staking()
+            .is_some_and(|s| s.terminal_halt().is_some())
+            || self
+                .staged
+                .values()
+                .any(|p| p.staking().is_some_and(|s| s.terminal_halt().is_some()))
+    }
     fn new(genesis: Ledger, key: Id, nonce: Id) -> Result<Self, StoreError> {
         if genesis.height() != 0 {
             return Err(StoreError::Configuration);
@@ -1243,6 +1256,7 @@ impl State {
                         engine_block_hash: *engine_block_hash,
                         native_input: native_input.clone(),
                         validator_update: validator_update.clone(),
+                        terminal_halt: prepared.staking().and_then(|s| s.terminal_halt()),
                         entries: entries.clone(),
                         committed: false,
                     }),
@@ -1262,7 +1276,11 @@ impl State {
                 }
                 let previous = self.ledger.clone();
                 Arc::make_mut(&mut self.ledger).activate(&prepared)?;
-                if self.ledger.staking().is_some() {
+                if self
+                    .ledger
+                    .staking()
+                    .is_some_and(|s| s.terminal_halt().is_none())
+                {
                     let next = self.ledger.cec_roster_at(
                         self.ledger
                             .height()
@@ -1414,6 +1432,7 @@ fn record_for(
         engine_block_hash,
         native_input: prepared.native_block_input()?,
         validator_update: prepared.validator_update(),
+        terminal_halt: prepared.staking().and_then(|s| s.terminal_halt()),
         entries: prepared.entries().to_vec(),
         committed: false,
     })
@@ -1538,7 +1557,11 @@ impl Inner {
         validated: Validated,
     ) -> Result<(), StoreError> {
         self.state.require_handover()?;
-        if self.failed || self.state.integrity_halt || self.state.local.halted() {
+        if self.failed
+            || self.state.integrity_halt
+            || self.state.local.halted()
+            || self.state.terminal_fenced()
+        {
             return Err(StoreError::SigningHalted);
         }
         validated.check_current(&self.state.ledger, &event)?;
@@ -1612,6 +1635,9 @@ impl Inner {
         result
     }
     fn check_new_intent(&self) -> Result<(), StoreError> {
+        if self.state.terminal_fenced() {
+            return Err(StoreError::SigningHalted);
+        }
         let pending = self.state.pending_intent_count;
         if self.guard.len()? >= self.resources.max_journal_bytes
             || pending >= self.resources.max_pending_votes
@@ -1730,6 +1756,9 @@ impl Inner {
         phase: Phase,
         tx: Id,
     ) -> Result<VoteOutcome, StoreError> {
+        if self.state.terminal_fenced() {
+            return Ok(VoteOutcome::SafetyHalt);
+        }
         if !self.state.ledger.descriptor().network_admission_allowed()
             && !self.state.ledger.descriptor().financial_handover_enabled()
         {
@@ -2145,7 +2174,10 @@ impl DurableWriter {
         Ok(WriterStatus {
             reserve_count: g.state.local.reserve_count(),
             reserve_budget: g.state.local.budget(),
-            signing_halted: g.failed || g.state.integrity_halt || g.state.local.halted(),
+            signing_halted: g.failed
+                || g.state.integrity_halt
+                || g.state.local.halted()
+                || g.state.terminal_fenced(),
             durable_sequence: g.guard.committed_seq,
             resources: self.resources,
             active_verifications,
@@ -2184,6 +2216,9 @@ impl DurableWriter {
     /// Offline evaluation does not authorize reservation, signing or relaying.
     fn require_network_admission(&self) -> Result<(), StoreError> {
         let g = self.lock()?;
+        if g.state.terminal_fenced() {
+            return Err(StoreError::SigningHalted);
+        }
         if !g.state.ledger.descriptor().network_admission_allowed()
             && !g.state.ledger.descriptor().financial_handover_enabled()
         {
@@ -2427,7 +2462,8 @@ impl DurableWriter {
     }
     pub fn pending_votes(&self) -> Result<Vec<PendingVote>, StoreError> {
         let g = self.lock()?;
-        if g.failed || g.state.integrity_halt || g.state.local.halted() {
+        if g.failed || g.state.integrity_halt || g.state.local.halted() || g.state.terminal_fenced()
+        {
             return Err(StoreError::SigningHalted);
         }
         let mut votes = g
@@ -2453,7 +2489,8 @@ impl DurableWriter {
     pub fn resume_pending_votes(&self) -> Result<Vec<PendingVote>, StoreError> {
         self.require_network_admission()?;
         let mut g = self.lock()?;
-        if g.failed || g.state.integrity_halt || g.state.local.halted() {
+        if g.failed || g.state.integrity_halt || g.state.local.halted() || g.state.terminal_fenced()
+        {
             return Err(StoreError::SigningHalted);
         }
         let todo = g.state.unsigned_intents.iter().copied().collect::<Vec<_>>();

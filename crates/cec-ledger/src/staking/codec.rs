@@ -4,7 +4,7 @@ use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
 const MAGIC: &[u8; 8] = b"CECSTK\x0a\x00";
-const S07_MAGIC: &[u8; 8] = b"CECSTK\x0d\x00";
+const S07_MAGIC: &[u8; 8] = b"CECSTK\x0e\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims, D accepted deposits and R all exit/move requests. Each
@@ -476,6 +476,7 @@ impl State {
             b.push(u8::from(assessed.timely));
         }
         if self.config.local_profile == s07_profile() {
+            b.push(u8::from(self.halted_no_eligible));
             count(&mut b, self.evidence_verdicts.len())?;
             for row in &self.evidence_verdicts {
                 u64b(&mut b, row.finalized_height);
@@ -881,6 +882,7 @@ impl State {
             s.evidence.push(observed);
         }
         if config.local_profile == s07_profile() {
+            s.halted_no_eligible = r.boolean()?;
             let n = r.count(MAX_CLAIMS)?;
             for _ in 0..n {
                 s.evidence_verdicts.push(FinalizedEvidenceVerdict {
@@ -1393,8 +1395,10 @@ impl State {
         let mut assigned = BTreeMap::new();
         let mut time = (0, 0);
         let mut funded = 0u128;
+        let mut halted_no_eligible = false;
         for (index, (h, b)) in self.blocks.iter().enumerate() {
-            if *h != self.config.initial_height + index as u64
+            if halted_no_eligible
+                || *h != self.config.initial_height + index as u64
                 || b.nanos >= 1_000_000_000
                 || (b.seconds, b.nanos) < time
                 || b.block == [0; 32]
@@ -1832,22 +1836,6 @@ impl State {
                     &ids,
                     *h,
                 )?;
-                for id in &entries.refused {
-                    let r = &self.entries[id];
-                    let expected =
-                        entry::make_result(*id, r, *h, b.seconds, b.nanos, b.block, None);
-                    if r.result.as_ref() != Some(&expected) {
-                        return Err(Reject::State);
-                    }
-                    if let Some(book) = monetary.as_mut() {
-                        self.economic_activate_entry(book, &expected)?;
-                        self.economic_sync(book, &mut accounts)?;
-                    }
-                    entry_assigned.insert(*id, *h);
-                }
-                for id in &entries.scheduled {
-                    entry_assigned.insert(*id, effective);
-                }
                 if entries.monetary.is_some() {
                     projection_state.monetary = entries.monetary.clone();
                     projection_state.pools = entries.accounts.clone();
@@ -1859,53 +1847,73 @@ impl State {
                     &ids,
                     *h,
                 )?;
-                for id in &projection.no_moves {
-                    let request = &self.requests[id];
-                    let RequestMode::Move(m) = &request.mode else {
-                        return Err(Reject::State);
-                    };
-                    let expected = redelegation::make_result(
-                        *id,
-                        request,
-                        *h,
-                        b.seconds,
-                        b.nanos,
-                        b.block,
-                        None,
-                        self.config,
-                    )?;
-                    if m.projection.is_some() || m.result.as_ref() != Some(&expected) {
+                if projection.powers.is_empty() {
+                    halted_no_eligible = true;
+                } else {
+                    for id in &entries.refused {
+                        let r = &self.entries[id];
+                        let expected =
+                            entry::make_result(*id, r, *h, b.seconds, b.nanos, b.block, None);
+                        if r.result.as_ref() != Some(&expected) {
+                            return Err(Reject::State);
+                        }
+                        if let Some(book) = monetary.as_mut() {
+                            self.economic_activate_entry(book, &expected)?;
+                            self.economic_sync(book, &mut accounts)?;
+                        }
+                        entry_assigned.insert(*id, *h);
+                    }
+                    for id in &entries.scheduled {
+                        entry_assigned.insert(*id, effective);
+                    }
+                    for id in &projection.no_moves {
+                        let request = &self.requests[id];
+                        let RequestMode::Move(m) = &request.mode else {
+                            return Err(Reject::State);
+                        };
+                        let expected = redelegation::make_result(
+                            *id,
+                            request,
+                            *h,
+                            b.seconds,
+                            b.nanos,
+                            b.block,
+                            None,
+                            self.config,
+                        )?;
+                        if m.projection.is_some() || m.result.as_ref() != Some(&expected) {
+                            return Err(Reject::State);
+                        }
+                        assigned.insert(*id, *h);
+                        if let Some(book) = monetary.as_mut() {
+                            book.release_branches(2)?;
+                        }
+                    }
+                    for (id, quote) in &projection.moves {
+                        let RequestMode::Move(m) = &self.requests[id].mode else {
+                            return Err(Reject::State);
+                        };
+                        if m.projection.as_ref() != Some(quote) {
+                            return Err(Reject::State);
+                        }
+                    }
+                    for id in &projection.scheduled {
+                        assigned.insert(*id, effective);
+                    }
+                    let powers = projection.powers;
+                    if schedules
+                        .insert(
+                            effective,
+                            Scheduled {
+                                emitted_height: *h,
+                                powers,
+                                requests: projection.scheduled,
+                            },
+                        )
+                        .is_some()
+                    {
                         return Err(Reject::State);
                     }
-                    assigned.insert(*id, *h);
-                    if let Some(book) = monetary.as_mut() {
-                        book.release_branches(2)?;
-                    }
-                }
-                for (id, quote) in &projection.moves {
-                    let RequestMode::Move(m) = &self.requests[id].mode else {
-                        return Err(Reject::State);
-                    };
-                    if m.projection.as_ref() != Some(quote) {
-                        return Err(Reject::State);
-                    }
-                }
-                for id in &projection.scheduled {
-                    assigned.insert(*id, effective);
-                }
-                let powers = projection.powers;
-                if schedules
-                    .insert(
-                        effective,
-                        Scheduled {
-                            emitted_height: *h,
-                            powers,
-                            requests: projection.scheduled,
-                        },
-                    )
-                    .is_some()
-                {
-                    return Err(Reject::State);
                 }
             }
             if !self.is_snapshot(*h)
@@ -1919,19 +1927,23 @@ impl State {
                     .next_back()
                     .map_or_else(|| current.clone(), |schedule| schedule.powers.clone());
                 self.exclude_tombstones(&mut powers, *h);
-                registry::validate(&powers)?;
-                if schedules
-                    .insert(
-                        h.checked_add(2).ok_or(Reject::Bounds)?,
-                        Scheduled {
-                            emitted_height: *h,
-                            powers,
-                            requests: Vec::new(),
-                        },
-                    )
-                    .is_some()
-                {
-                    return Err(Reject::State);
+                if powers.is_empty() {
+                    halted_no_eligible = true;
+                } else {
+                    registry::validate(&powers)?;
+                    if schedules
+                        .insert(
+                            h.checked_add(2).ok_or(Reject::Bounds)?,
+                            Scheduled {
+                                emitted_height: *h,
+                                powers,
+                                requests: Vec::new(),
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Reject::State);
+                    }
                 }
             }
             for (id, p) in &mut accounts {
@@ -1953,7 +1965,8 @@ impl State {
                 .checked_add(u128::from(Units::from_atoms(gross_atoms)?.get()))
                 .ok_or(Reject::Bounds)?;
         }
-        if current != self.current
+        if halted_no_eligible != self.halted_no_eligible
+            || current != self.current
             || history != self.history
             || schedules != self.schedules
             || time != (self.seconds, self.nanos)

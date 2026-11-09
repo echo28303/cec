@@ -38,7 +38,7 @@ const maxFileBytes int64 = 64 * 1024 * 1024
 const maxReplayBatch int64 = 2048
 const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
-const s07KnownSubsetProfile = "4a02a0b817bd913c73f78ea3a91bbe8529368d5dd7876eddd4d126b996dbc229"
+const s07KnownSubsetProfile = "33179f94119c324234d91e64f1ff12428e82c229ce14c7c8ed3b9c04c4ae77c7"
 const s06KnownSubsetProfile = "7a2ae76220e95f0ca91ad3cd6234b697ed0b53a5502e4dc3704ba5e6bdabffde"
 
 // The reviewed execution capability is explicit, and the frozen public

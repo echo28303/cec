@@ -1,5 +1,17 @@
 # Guarded native launcher — source candidate
 
+S07-H01's separate closed DEVELOPMENT profile uses the pinned engine unchanged.
+Its ABCI client intercepts `cec.terminal`, binds height/block/result/context, and
+fsyncs `TERMINAL_FENCE` in the existing private signing journal before returning
+FinalizeBlock. No later vote or proposal may be signed. The fence is completion
+guarding only: authenticated application Stage/Activate and independently verified
+signed terminal history establish the application result. Ordinary restart can
+reconcile the same H across the application/engine persistence gap; it cannot
+clear the fence or resume signing. Frozen engine rosters grant no post-H authority.
+The exact H01 descriptor and genesis possession selector support fresh synthetic
+tests only; public activation and automatic recovery remain closed. See the
+[maintained contract](../../docs/dpos-native-exit.md#s07-h01-terminal-commit-and-halt).
+
 S04 selects the distinct `cec-network-swaps-s04-local-v1` descriptor and
 `cec-swaps-s04-genesis-pop-v1` possession statement. It requires the complete
 original four-key roster and retained original possession records. It keeps the

@@ -425,6 +425,57 @@ impl Core {
             false,
             Some(later),
             10_000_000,
+            100_000_000,
+        )
+    }
+    /// P4 isolates reward redistribution from a dominant removed source to
+    /// small surviving pools. These are genuine genesis funding parameters.
+    pub fn new_s07_p4(
+        root: &Path,
+        old: FieldBytes,
+        later: FieldBytes,
+        operator: FieldBytes,
+    ) -> Self {
+        assert!(cfg!(feature = "local-fault-tests"));
+        assert!(old != later && old != operator && later != operator);
+        Self::new_mode_with_s07_principal(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            1_000_000_000_000,
+            6,
+        )
+    }
+    /// P4 follow-on: tiny initial pools, with the existing liquid PublicRecipient
+    /// allocation funding a later entry and fee. No allocation/lock rule changes.
+    pub fn new_s07_p4_fee(
+        root: &Path,
+        old: FieldBytes,
+        later: FieldBytes,
+        operator: FieldBytes,
+    ) -> Self {
+        assert!(cfg!(feature = "local-fault-tests"));
+        assert!(old != later && old != operator && later != operator);
+        Self::new_mode_with_s07_principal(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            1,
+            6,
         )
     }
     fn new_mode(
@@ -451,6 +502,7 @@ impl Core {
             entry,
             s07,
             1_200_000_000,
+            100_000_000,
         )
     }
     fn new_mode_with_s07_principal(
@@ -465,6 +517,7 @@ impl Core {
         entry: bool,
         s07: Option<FieldBytes>,
         s07_principal: u64,
+        s07_self_bond: u64,
     ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
@@ -710,6 +763,8 @@ impl Core {
                                 1
                             } else if !delegation && r.registration.pool == own_pool {
                                 1_000_000_000
+                            } else if s07.is_some() {
+                                s07_self_bond
                             } else {
                                 100_000_000
                             },
@@ -900,7 +955,18 @@ impl Core {
     /// signed closure into fresh pages; never open a writer or signing driver.
     #[cfg(feature = "local-fault-tests")]
     pub fn observe_s07_retained(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 33, 33)
+    }
+    /// Reuse only the public prefix of the failed P4 component, including the
+    /// retained E12 signed input. No signer, writer or private owner is opened.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_p4_obstruction(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 11, 12)
+    }
+    #[cfg(feature = "local-fault-tests")]
+    fn observe_s07_prefix(source: &Path, root: &Path, height: u64, files_height: u64) -> Self {
         use sha2::{Digest, Sha256};
+        assert!(matches!((height, files_height), (33, 33) | (11, 12)));
         for name in ["descriptor.json", "genesis.bin", "pins.json"] {
             std::fs::write(
                 root.join(name),
@@ -920,7 +986,7 @@ impl Core {
         };
         let helper = PathBuf::from(std::env::var("CEC_S07_OBSERVER").expect("pinned S07 observer"));
         let public_root = source.join("signed-public");
-        let files = signed_public_files(&public_root, 33).unwrap();
+        let files = signed_public_files(&public_root, files_height).unwrap();
         let engine_sha = Sha256::digest(&files["engine-genesis.json"]).into();
         let crypto = NativeCrypto::new();
         let artifacts = Arc::new(Artifacts::derive().unwrap());
@@ -949,12 +1015,12 @@ impl Core {
             &helper,
             &public_root.join("engine-genesis.json"),
             &public_root.join("blocks"),
-            33,
+            height,
             Instant::now() + Duration::from_secs(120),
         )
         .unwrap();
         let ledger = replay.ledger().clone();
-        assert_eq!(ledger.height(), 33);
+        assert_eq!(ledger.height(), height);
         let mut pages = PagedLedger::import_genesis(&root.join("pages"), &initial).unwrap();
         let mut state_hashes = BTreeMap::new();
         for block in replay.blocks() {
@@ -1446,6 +1512,56 @@ impl Core {
             stage_started.elapsed().as_millis(),
             started.elapsed().as_millis()
         );
+    }
+
+    /// One signed empty suffix whose application is expected to fail. Keep the
+    /// authenticated prefix and all durable writers at their original height.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn refuse_signed_empty(&mut self) -> cec_abci::observer::ReplayError {
+        let height = self.ledger.height() + 1;
+        let mut original = self.initial.staking().unwrap().authority_at(1).unwrap();
+        original.sort_by_key(|p| p.consensus);
+        let powers = |at| {
+            let values = self.ledger.staking().unwrap().authority_at(at).unwrap();
+            original
+                .iter()
+                .map(|p| {
+                    values
+                        .iter()
+                        .find(|v| v.consensus == p.consensus)
+                        .map_or(0, |v| v.power)
+                })
+                .collect::<Vec<_>>()
+        };
+        let current = powers(height);
+        let next = powers(height + 1);
+        let time = self.ledger.block_context().time.unwrap();
+        let mut request = SignedBlockRequest::new(height, self.ledger.state_hash(), &[]);
+        request.current_powers = Some(&current);
+        request.next_powers = Some(&next);
+        request.time = Some((u64::try_from(time.seconds).unwrap() + 1, time.nanos));
+        let signed = self.signed.as_mut().expect("S07 signed mode");
+        signed.driver.as_mut().unwrap().block(request);
+        self.refused_signed_suffix()
+    }
+    /// Re-evaluate an already retained suffix without producing another block.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn refused_signed_suffix(&self) -> cec_abci::observer::ReplayError {
+        let signed = self.signed.as_ref().expect("S07 signed mode");
+        signed
+            .replay
+            .as_ref()
+            .unwrap()
+            .qualification_extend_until(
+                &signed.genesis,
+                &signed.helper,
+                &signed.public_root.join("engine-genesis.json"),
+                &signed.public_root.join("blocks"),
+                self.ledger.height() + 1,
+                Instant::now() + Duration::from_secs(120),
+            )
+            .err()
+            .expect("signed suffix must fail application")
     }
 
     /// Stop the owned fixture normally after the final signed block. Archive

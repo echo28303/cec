@@ -29,6 +29,8 @@ pub enum ReplayError {
     Evidence,
     #[error("PROTECTED_REPLAY_STATE_UNAVAILABLE")]
     ProtectedState,
+    #[error("HALTED_NO_ELIGIBLE_VALIDATORS")]
+    Halted,
     #[error("PAGED_CHECKPOINT_PREPARATION_FAILED")]
     PagedAttempt {
         #[source]
@@ -1130,6 +1132,48 @@ pub struct VerifiedReplay {
     prefix: NativePrefix,
     work: ReplayWork,
 }
+
+/// A signed terminal block and the application result derived by complete
+/// verified execution. H's header authenticates the ordinary H-1 application
+/// state. The terminal H result has no H+1 header and is never described as an
+/// ordinary follow-on-authenticated checkpoint.
+///
+/// There is no decoded-record or RPC-root constructor. The only constructor
+/// borrows an independently verified full replay whose final execution records
+/// the exact terminal block in authenticated application state.
+pub struct VerifiedTerminalReplay<'a> {
+    replay: &'a VerifiedReplay,
+    halt: cec_ledger::staking::TerminalHalt,
+    last_ordinary_height: u64,
+    last_ordinary_state_hash: Id,
+}
+impl VerifiedTerminalReplay<'_> {
+    pub fn halt(&self) -> cec_ledger::staking::TerminalHalt {
+        self.halt
+    }
+    /// State authenticated by the signed terminal header, separately from H's
+    /// derived result. At terminal H=1 this is the independently checked genesis.
+    pub fn last_ordinary_state(&self) -> (u64, Id) {
+        (self.last_ordinary_height, self.last_ordinary_state_hash)
+    }
+    /// The pinned native verifier authenticated this exact block and commit.
+    pub fn signed_terminal_block(&self) -> &BlockEvidence {
+        // The constructor requires the final signed block to exist.
+        self.replay.blocks.last().unwrap()
+    }
+    pub fn derived_ledger(&self) -> &Ledger {
+        &self.replay.ledger
+    }
+    pub fn blocks(&self) -> &[BlockEvidence] {
+        &self.replay.blocks
+    }
+    pub fn engine_genesis_sha256(&self) -> Id {
+        self.replay.engine_genesis_sha256
+    }
+    pub fn work(&self) -> &ReplayWork {
+        &self.replay.work
+    }
+}
 impl VerifiedReplay {
     /// Full oracle: genuine genesis and every native/CEC checkpoint. Each child
     /// performs a finite streamed turn; there is no arbitrary lifetime cap.
@@ -1233,6 +1277,49 @@ impl VerifiedReplay {
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }
+    /// Classify a completed full replay as terminal without another verifier
+    /// execution or an invented H+1 block. The halt record is authoritative only
+    /// because this replay reconstructed it from independently signed history.
+    pub fn terminal_history(&self) -> Result<VerifiedTerminalReplay<'_>, ReplayError> {
+        let halt = self
+            .ledger
+            .staking()
+            .and_then(|staking| staking.terminal_halt())
+            .ok_or(ReplayError::Evidence)?;
+        let signed = self.blocks.last().ok_or(ReplayError::Evidence)?;
+        if halt.height != self.ledger.height()
+            || halt.height != signed.height
+            || halt.block != signed.block_hash
+            || halt.block != self.native_tip
+            || self.ledger.block_context().engine_hash != Some(halt.block)
+            || signed.state_hash != self.ledger.state_hash()
+            || self.prefix.height != halt.height
+            || self.prefix.block_hash()? != halt.block
+        {
+            return Err(ReplayError::Evidence);
+        }
+        let last_ordinary_height = halt.height.checked_sub(1).ok_or(ReplayError::Evidence)?;
+        let last_ordinary_state_hash = if last_ordinary_height == 0 {
+            self.genesis_state_hash
+        } else {
+            let ordinary = self
+                .blocks
+                .iter()
+                .rev()
+                .nth(1)
+                .ok_or(ReplayError::Evidence)?;
+            if ordinary.height != last_ordinary_height {
+                return Err(ReplayError::Evidence);
+            }
+            ordinary.state_hash
+        };
+        Ok(VerifiedTerminalReplay {
+            replay: self,
+            halt,
+            last_ordinary_height,
+            last_ordinary_state_hash,
+        })
+    }
     /// Local qualification continuation from an already authenticated immutable
     /// prefix. The same native signature, identity, time and CEC evaluator gates
     /// apply to every new height; a caller supplies no ledger or prefix bytes.
@@ -1266,6 +1353,13 @@ impl VerifiedReplay {
         blocks_directory: &Path,
         deadline: Instant,
     ) -> Result<BlockEvidence, ReplayError> {
+        if self
+            .ledger
+            .staking()
+            .is_some_and(|staking| staking.terminal_halt().is_some())
+        {
+            return Err(ReplayError::Halted);
+        }
         let target = self
             .ledger
             .height()
@@ -1294,6 +1388,14 @@ impl VerifiedReplay {
         end_height: u64,
         deadline: Instant,
     ) -> Result<Self, ReplayError> {
+        if end_height > self.ledger.height()
+            && self
+                .ledger
+                .staking()
+                .is_some_and(|staking| staking.terminal_halt().is_some())
+        {
+            return Err(ReplayError::Halted);
+        }
         if self.engine_genesis_sha256 != genesis.engine_sha256()
             || self.genesis_state_hash != genesis.ledger().state_hash()
             || self.ledger.context() != genesis.ledger().context()

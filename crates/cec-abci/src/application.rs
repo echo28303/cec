@@ -619,6 +619,12 @@ impl Application for CecApplication {
     fn prepare_proposal(&self, request: RequestPrepareProposal) -> ResponsePrepareProposal {
         let _span = crate::callback_metrics::Span::new(2);
         let snapshot = self.snapshot();
+        if snapshot
+            .staking()
+            .is_some_and(|s| s.terminal_halt().is_some())
+        {
+            require::<()>(Err("HALTED_NO_ELIGIBLE_VALIDATORS"));
+        }
         if u64::try_from(request.height).ok() != snapshot.height().checked_add(1)
             || request.max_tx_bytes < 0
         {
@@ -834,6 +840,14 @@ impl Application for CecApplication {
     fn process_proposal(&self, request: RequestProcessProposal) -> ResponseProcessProposal {
         let _span = crate::callback_metrics::Span::new(3);
         let snapshot = self.snapshot();
+        if snapshot
+            .staking()
+            .is_some_and(|s| s.terminal_halt().is_some())
+        {
+            return ResponseProcessProposal {
+                status: response_process_proposal::ProposalStatus::Reject as i32,
+            };
+        }
         if (snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core())
             && !request.txs.is_empty()
         {
@@ -903,6 +917,13 @@ impl Application for CecApplication {
         let _span = crate::callback_metrics::Span::new(4);
         let height = require(u64::try_from(request.height));
         let snapshot = self.snapshot();
+        if snapshot
+            .staking()
+            .and_then(|s| s.terminal_halt())
+            .is_some_and(|halt| height > halt.height)
+        {
+            require::<()>(Err("HALTED_NO_ELIGIBLE_VALIDATORS"));
+        }
         if (snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core())
             && !request.txs.is_empty()
         {
@@ -999,6 +1020,37 @@ impl Application for CecApplication {
                     cec_core::conditional::FeeGroup::decode(body).is_ok_and(|g| g.publish.is_none())
                 }),
         ));
+        let events = if let Some(halt) = record.terminal_halt {
+            if halt.height != height
+                || halt.block != block_hash
+                || record.validator_update.is_some()
+            {
+                require::<()>(Err("INVALID_TERMINAL_TRANSITION"));
+            }
+            // The guarded engine durably fences its existing private signing
+            // journal before returning this FinalizeBlock response to Comet.
+            // This is completion fencing; authenticated application authority
+            // remains the exact Stage result, activated by Commit below.
+            vec![Event {
+                r#type: "cec.terminal".to_owned(),
+                attributes: [
+                    ("reason", "HALTED_NO_ELIGIBLE_VALIDATORS".to_owned()),
+                    ("height", height.to_string()),
+                    ("block_hash", hex::encode(block_hash)),
+                    ("app_hash", hex::encode(record.state_hash)),
+                    ("context", hex::encode(snapshot.context().config)),
+                ]
+                .into_iter()
+                .map(|(key, value)| EventAttribute {
+                    key: key.to_owned(),
+                    value,
+                    index: false,
+                })
+                .collect(),
+            }]
+        } else {
+            Vec::new()
+        };
         let validator_updates = if let Some(projected) = &record.validator_update {
             // H's response takes effect at H+2. H+1 is the previous native
             // authority even on a repeated FinalizeBlock after later commits.
@@ -1016,6 +1068,7 @@ impl Application for CecApplication {
         };
         ResponseFinalizeBlock {
             validator_updates,
+            events,
             tx_results: request
                 .txs
                 .iter()
@@ -1066,6 +1119,9 @@ impl Application for CecApplication {
             "state_hash":hex::encode(snapshot.state_hash()),"root":hex::encode(snapshot.root()),
             "tree_size":snapshot.tree_size(),"spent_count":snapshot.spends().len(),
             "issued_atomic":snapshot.issued().to_string(),"collected_fees_atomic":snapshot.collected_fees().to_string(),
+            "terminal":snapshot.staking().and_then(|s| s.terminal_halt()).map(|h| serde_json::json!({
+                "reason":"HALTED_NO_ELIGIBLE_VALIDATORS", "height":h.height,"block_hash":hex::encode(h.block)
+            })),
         })));
         ResponseQuery {
             value: value.into(),

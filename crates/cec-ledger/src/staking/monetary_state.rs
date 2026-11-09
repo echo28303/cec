@@ -49,6 +49,23 @@ pub(super) struct EconomicPortion {
 }
 
 impl State {
+    /// Read-only COMPONENT inspection of an actually emitted move, not an
+    /// admission/authorization bypass or a forecast of its effective result.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn s07_component_emitted_move(
+        &self,
+        request: Id,
+    ) -> Result<(u64, redelegation::MoveQuote)> {
+        let r = self.requests.get(&request).ok_or(Reject::Context)?;
+        let scheduler::RequestMode::Move(m) = &r.mode else {
+            return Err(Reject::Context);
+        };
+        Ok((
+            r.effective_height.ok_or(Reject::Context)?,
+            m.projection.clone().ok_or(Reject::Context)?,
+        ))
+    }
+
     /// Test-input selection DATA only: forecast one partial exit followed by
     /// empty economic heights, so its entire remaining Active claim can move.
     /// Placeholder blocks and the unproved request never leave this clone.

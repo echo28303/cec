@@ -25,16 +25,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn read(path: impl AsRef<Path>) -> Value {
+pub(super) fn read(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
-fn id(v: &Value) -> [u8; 32] {
+pub(super) fn id(v: &Value) -> [u8; 32] {
     hex::decode(v.as_str().unwrap())
         .unwrap()
         .try_into()
         .unwrap()
 }
-fn save(path: impl AsRef<Path>, value: &Value) {
+pub(super) fn save(path: impl AsRef<Path>, value: &Value) {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -47,14 +47,14 @@ fn save(path: impl AsRef<Path>, value: &Value) {
 }
 // Existing S07/P2 component envelope, selected at every create/reopen. The
 // general writer default remains16GiB; no production capacity is changed.
-fn limits() -> WriterResourceLimits {
+pub(super) fn limits() -> WriterResourceLimits {
     WriterResourceLimits {
         max_journal_bytes: 64 * 1024 * 1024 * 1024,
         ..Default::default()
     }
 }
 
-fn config(root: &Path, index: usize) -> WriterConfig {
+pub(super) fn config(root: &Path, index: usize) -> WriterConfig {
     WriterConfig {
         database: root.join(format!("v{index}/writer/db")),
         identity: root.join(format!("v{index}/writer/identity")),
@@ -88,7 +88,7 @@ fn fresh_key(path: &Path) -> SigningKey {
     value["priv_key"]["value"] = Value::Null;
     key
 }
-fn initialize(root: &Path) {
+pub(super) fn initialize(root: &Path) -> (cec_nam::genesis_partition::Plan, [u8; 32]) {
     assert!(!root.join("public.json").exists());
     let public: [_; 4] = std::array::from_fn(|i| {
         fs::create_dir(root.join(format!("v{i}/writer"))).unwrap();
@@ -100,7 +100,15 @@ fn initialize(root: &Path) {
         fresh_key(&root.join(format!("v{i}/engine/config/priv_validator_key.json")))
     });
     let artifacts = Arc::new(Artifacts::derive().unwrap());
-    let mut fixture = financial_handover::fixture_with_native_keys(&public, artifacts, &keys);
+    let (mut fixture, plan) =
+        financial_handover::fixture_with_native_keys_and_plan(&public, artifacts, &keys);
+    let registration_context = plan
+        .registration_context(
+            fixture.genesis.allocations(),
+            fixture.trust.genesis.proof,
+            fixture.trust.genesis.policy,
+        )
+        .unwrap();
     let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
     descriptor["schema_version"] = json!("cec-network-dpos-s07-core-v1");
     descriptor["staking"]["local_profile_hex"] =
@@ -128,6 +136,7 @@ fn initialize(root: &Path) {
         root.join("public.json"),
         &json!({"schema":"cec-s07-p3-native-public-v1","chain_id":ledger.chain_id(),"config_hash_hex":hex::encode(ledger.context().config),"app_hash_hex":hex::encode(ledger.state_hash()),"app_state":serde_json::from_slice::<Value>(&app.encode().unwrap()).unwrap(),"trust":{"artifact":hex::encode(fixture.trust.genesis.artifact),"proof":hex::encode(fixture.trust.genesis.proof),"policy":hex::encode(fixture.trust.genesis.policy),"descriptor":hex::encode(fixture.trust.descriptor)},"powers":powers.iter().map(|p|json!({"pool_hex":hex::encode(p.pool),"consensus_hex":hex::encode(p.consensus),"power":p.power})).collect::<Vec<_>>(),"offender_pool_hex":hex::encode(offender.pool),"offender_consensus_hex":hex::encode(offender.consensus)}),
     );
+    (plan, registration_context)
 }
 fn trust(public: &Value) -> InitializationTrust {
     let t = &public["trust"];
@@ -140,7 +149,12 @@ fn trust(public: &Value) -> InitializationTrust {
         descriptor: id(&t["descriptor"]),
     }
 }
-fn load(root: &Path, helper: &Path, live: Option<&str>, history: &Path) -> ApplicationGenesis {
+pub(super) fn load(
+    root: &Path,
+    helper: &Path,
+    live: Option<&str>,
+    history: &Path,
+) -> ApplicationGenesis {
     let public = read(root.join("public.json"));
     let sha = Sha256::digest(fs::read(root.join("engine-genesis.json")).unwrap()).into();
     let artifacts = Arc::new(Artifacts::derive().unwrap());
