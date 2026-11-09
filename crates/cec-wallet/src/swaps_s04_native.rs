@@ -328,7 +328,9 @@ impl Run {
         )
     }
     fn swaps_slice(&self) -> &'static str {
-        if self.swaps_s06_journey() {
+        if self.swaps_s07_journey() {
+            "s07"
+        } else if self.swaps_s06_journey() {
             "s06"
         } else if self.s05_journey() {
             "s05"
@@ -397,7 +399,7 @@ impl Run {
         );
         need(
             matches!(&request.operation, Swap::Status { .. })
-                || (self.s05_journey() || self.swaps_s06_journey())
+                || (self.s05_journey() || self.swaps_s06_journey() || self.swaps_s07_journey())
                     && self.root.join("setup-result.json").is_file()
                 || self.root.join("recovery-kit-check.json").is_file(),
             "S04_ORIGINAL_KIT_BEFORE_SWAPS",
@@ -601,7 +603,7 @@ impl Run {
             state.wallet.store.intent_data(&operation.native_command),
             "S04_CAPTURE_INTENT",
         )?;
-        if self.swaps_s06_journey() {
+        if self.swaps_s06_journey() || self.swaps_s07_journey() {
             let selection: Value = ck(
                 serde_json::from_slice(&read(&self.root.join("trade.json"), 32768)?),
                 "S06_ORIGINAL_INPUT_SELECTION",
@@ -724,7 +726,7 @@ impl Run {
         {
             return Ok(());
         }
-        if self.swaps_s06_journey() {
+        if self.swaps_s06_journey() || self.swaps_s07_journey() {
             need(
                 sender == 1
                     && recipient == 0
@@ -763,7 +765,8 @@ impl Run {
                     }
                     if note.nullifier == required {
                         need(
-                            !self.swaps_s06_journey() || opening.amount == 40,
+                            !(self.swaps_s06_journey() || self.swaps_s07_journey())
+                                || opening.amount == 40,
                             "S06_EXACT_40_PAYOUT",
                         )?;
                         found = true;
@@ -882,7 +885,7 @@ impl Run {
             required.is_none_or(|nf| intent.inputs.contains(&nf)),
             "S04_ORIGINAL_PAYOUT_NULLIFIER_CONSUMED",
         )?;
-        if self.swaps_s06_journey() {
+        if self.swaps_s06_journey() || self.swaps_s07_journey() {
             need(
                 required.is_some_and(|nf| intent.inputs == vec![nf]),
                 "S06_ORIGINAL_PAYOUT_SOLE_INPUT",
@@ -906,17 +909,18 @@ impl Run {
         need(selected < 3 && label(&name), "S04_SNAPSHOT_SCOPE")?;
         let actor_label = format!("{}-{name}-owner-{selected}", self.swaps_slice());
         let snapshot_label = format!("{}-{name}-reopened-owner-{selected}", self.swaps_slice());
-        let mut state = if self.s05_journey() || self.swaps_s06_journey() {
-            // Stop the intake actor, then reuse one freshly reopened owner for
-            // both the exact-height snapshot and the closure/history audits.
-            self.observe_actor(selected, target, &actor_label)?;
-            let mut state = self.published(selected, &self.config(selected, target, false)?)?;
-            self.snapshot_with_owner(selected, target, &snapshot_label, &mut state)?;
-            state
-        } else {
-            self.observe_named(selected, target, &actor_label, &snapshot_label)?;
-            self.published(selected, &self.config(selected, target, false)?)?
-        };
+        let mut state =
+            if self.s05_journey() || self.swaps_s06_journey() || self.swaps_s07_journey() {
+                // Stop the intake actor, then reuse one freshly reopened owner for
+                // both the exact-height snapshot and the closure/history audits.
+                self.observe_actor(selected, target, &actor_label)?;
+                let mut state = self.published(selected, &self.config(selected, target, false)?)?;
+                self.snapshot_with_owner(selected, target, &snapshot_label, &mut state)?;
+                state
+            } else {
+                self.observe_named(selected, target, &actor_label, &snapshot_label)?;
+                self.published(selected, &self.config(selected, target, false)?)?
+            };
         let actual = ck(
             crate::swap_owner::native_context(&state.view),
             "S04_SNAPSHOT_NATIVE_CONTEXT",

@@ -367,6 +367,31 @@ impl NativeExecutable {
             execution: ObserverExecution::SwapsS04FixedFour,
         })
     }
+    /// S07 selects its own reviewed executable while preserving the fixed-four
+    /// observer protocol. A historical helper cannot satisfy this build pin.
+    pub fn pin_swaps_s07_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        check_control(&cancel, deadline)?;
+        let lock: SwapsS04FixedFourLock = serde_json::from_slice(include_bytes!(
+            "../../../artifacts/abci-observer-swaps-s07-lock.json"
+        ))?;
+        lock.validate()?;
+        let mut work = VerifierPinWork::default();
+        let file = inspect_executable_controlled(
+            binary,
+            &lock.build.binary_sha256,
+            &mut work,
+            &cancel,
+            deadline,
+        )?;
+        Ok(Self {
+            file,
+            execution: ObserverExecution::SwapsS04FixedFour,
+        })
+    }
     pub fn s06_subset(&self) -> bool {
         matches!(self.execution, ObserverExecution::S06KnownSubset)
     }
@@ -779,6 +804,55 @@ impl Drop for NativeProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swaps_s07_observer_uses_distinct_build_pin_and_fixed_four_mode() {
+        let raw = include_bytes!("../../../artifacts/abci-observer-swaps-s07-lock.json");
+        let lock: SwapsS04FixedFourLock = serde_json::from_slice(raw).unwrap();
+        lock.validate().unwrap();
+        for historical in [
+            include_bytes!("../../../artifacts/abci-observer-swaps-s04-lock.json").as_slice(),
+            include_bytes!("../../../artifacts/abci-observer-swaps-s06-lock.json").as_slice(),
+        ] {
+            let old: SwapsS04FixedFourLock = serde_json::from_slice(historical).unwrap();
+            old.validate().unwrap();
+            assert_ne!(lock.build.binary_sha256, old.build.binary_sha256);
+        }
+        for change in 0..4 {
+            let mut wrong: SwapsS04FixedFourLock = serde_json::from_slice(raw).unwrap();
+            match change {
+                0 => wrong.build.replay_protocol = "unknown".into(),
+                1 => wrong.capability = "cec-dpos-s06-known-subset-v1".into(),
+                2 => wrong.build.engine_lock_sha256 = "00".repeat(32),
+                _ => wrong.build.status = "UNVERIFIED".into(),
+            }
+            assert!(wrong.validate().is_err());
+        }
+        assert!(matches!(
+            NativeExecutable::pin_swaps_s07_controlled(
+                Path::new("/bin/true"),
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(1),
+            ),
+            Err(NativeError::BinaryPin)
+        ));
+        // The shared fixed-four mode must still refuse subset replay.
+        let selected = NativeExecutable {
+            file: File::open("/dev/null").unwrap(),
+            execution: ObserverExecution::SwapsS04FixedFour,
+        };
+        assert!(!selected.s06_subset());
+        assert!(!selected.s07_evidence());
+        assert!(matches!(
+            NativeProcess::spawn_pinned(
+                &selected,
+                &[std::ffi::OsStr::new("--s06-known-subset")],
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(1),
+            ),
+            Err(NativeError::Protocol)
+        ));
+    }
     #[test]
     fn swaps_s04_observer_lock_refuses_wrong_mode_and_keeps_fixed_four() {
         let raw = include_bytes!("../../../artifacts/abci-observer-swaps-s04-lock.json");

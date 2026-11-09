@@ -261,7 +261,9 @@ impl Run {
                 "alice":self.root.join("restored/p"),"bob":self.root.join("restored/q")});
         }
         ck(
-            if self.swaps_s06_journey() {
+            if self.swaps_s07_journey() {
+                cec_core::pndr_swaps_s07_binding::verify(&binding)
+            } else if self.swaps_s06_journey() {
                 cec_core::pndr_swaps_s06_binding::verify(&binding)
             } else if self.s05_journey() {
                 cec_core::pndr_swaps_s05_binding::verify(&binding)
@@ -278,8 +280,8 @@ impl Run {
         )?;
         save(
             path,
-            &json!({"schema":if self.swaps_s06_journey() { crate::pndr_owner_restore::SWAPS_S06_HISTORY_SOURCE_SCHEMA } else if self.s05_journey() { crate::pndr_owner_restore::SWAPS_S05_HISTORY_SOURCE_SCHEMA } else if self.s04_journey() { crate::pndr_owner_restore::SWAPS_S04_HISTORY_SOURCE_SCHEMA } else if self.s06_journey() { crate::pndr_owner_restore::DPOS_S06_HISTORY_SOURCE_SCHEMA } else if self.s12_journey() { "cec-pndr-original-nam-s12-history-source-v1" } else { "cec-pndr-original-nam-history-source-v1" },
-            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.swaps_s06_journey() { "swaps-s06-local-v1" } else if self.s05_journey() { "swaps-s05-local-v1" } else if self.s04_journey() { "swaps-s04-local-v1" } else if self.s06_journey() { "dpos-s06-local-v3" } else if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
+            &json!({"schema":if self.swaps_s07_journey() { crate::pndr_owner_restore::SWAPS_S07_HISTORY_SOURCE_SCHEMA } else if self.swaps_s06_journey() { crate::pndr_owner_restore::SWAPS_S06_HISTORY_SOURCE_SCHEMA } else if self.s05_journey() { crate::pndr_owner_restore::SWAPS_S05_HISTORY_SOURCE_SCHEMA } else if self.s04_journey() { crate::pndr_owner_restore::SWAPS_S04_HISTORY_SOURCE_SCHEMA } else if self.s06_journey() { crate::pndr_owner_restore::DPOS_S06_HISTORY_SOURCE_SCHEMA } else if self.s12_journey() { "cec-pndr-original-nam-s12-history-source-v1" } else { "cec-pndr-original-nam-history-source-v1" },
+            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.swaps_s07_journey() { "swaps-s07-local-v1" } else if self.swaps_s06_journey() { "swaps-s06-local-v1" } else if self.s05_journey() { "swaps-s05-local-v1" } else if self.s04_journey() { "swaps-s04-local-v1" } else if self.s06_journey() { "dpos-s06-local-v3" } else if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
                 "source":source,"genesis_artifact_hex":hex::encode(trust.genesis.artifact),
                 "proof_hex":hex::encode(trust.genesis.proof),"policy_hex":hex::encode(trust.genesis.policy),
                 "descriptor_hex":hex::encode(trust.descriptor),

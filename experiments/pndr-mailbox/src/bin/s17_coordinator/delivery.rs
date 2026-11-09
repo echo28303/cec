@@ -810,6 +810,7 @@ fn s12_imported_discovery(kit: &Path) -> Option<(PathBuf, bool)> {
     .chain(l::PRIVATE_SWAPS_S04_ROOTS)
     .chain(l::PRIVATE_SWAPS_S05_ROOTS)
     .chain(l::PRIVATE_SWAPS_S06_ROOTS)
+    .chain(l::PRIVATE_SWAPS_S07_ROOTS)
     .find_map(|selected| {
         let run = Path::new(selected);
         let inputs = run.join("restored/bob/original-inputs");
@@ -1714,6 +1715,7 @@ mod original_scope_tests {
             .chain(l::PRIVATE_SWAPS_S04_ROOTS)
             .chain(l::PRIVATE_SWAPS_S05_ROOTS)
             .chain(l::PRIVATE_SWAPS_S06_ROOTS)
+            .chain(l::PRIVATE_SWAPS_S07_ROOTS)
         {
             let root = Path::new(selected);
             let inputs = root.join("restored/bob/original-inputs");

@@ -1163,6 +1163,132 @@ fn participant_handoff_is_required_and_retains_exact_funding_locator() {
 mod zero_fee;
 
 #[test]
+fn bitcoin_approval_and_input_reservations_survive_reopen_and_refuse_other_trades() {
+    fn approval(nonce: u8, separate: bool) -> ApprovalData {
+        let native = SigningKey::from_bytes(&[31; 32]);
+        let external = SigningKey::from_bytes(&[32; 32]);
+        let mut t = terms(&native, &external);
+        t.nonce = [nonce; 32];
+        if separate {
+            t.hashlock = Sha256::digest([nonce; 32]).into();
+            if let External::Bitcoin {
+                script_template, ..
+            } = &mut t.external
+            {
+                *script_template = [nonce; 32];
+            }
+        }
+        let ne = ExpectedTerms::new(
+            &t,
+            Role::NativeContributor,
+            native.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let ee = ExpectedTerms::new(
+            &t,
+            Role::ExternalContributor,
+            external.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let signed = SignedOffer::create(t.clone(), &native, &ne, NOW)
+            .unwrap()
+            .countersign(&external, &ee, NOW)
+            .unwrap();
+        ApprovalData::approved(
+            &signed,
+            &ne,
+            &t.context,
+            crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+            NOW,
+        )
+        .unwrap()
+    }
+    let trade = fixture(Role::NativeContributor);
+    let (path, mut store) = fresh(&trade);
+    let first = approval(91, false);
+    let alias = approval(92, false);
+    let separate = approval(93, true);
+    let scopes = vec![[61; 32], [62; 32], [63; 32]];
+    assert!(
+        store
+            .retain_bitcoin_approval(&first, [71; 32], scopes.clone())
+            .unwrap()
+    );
+    assert!(
+        !store
+            .retain_bitcoin_approval(&first, [71; 32], scopes.clone())
+            .unwrap()
+    );
+    // A new nonce cannot create native authority over an existing BTC script,
+    // secret or own fee reserve. Refusal leaves no second approval behind.
+    assert!(
+        store
+            .retain_bitcoin_approval(&alias, [71; 32], scopes.clone())
+            .is_err()
+    );
+    assert!(store.swap_approval(&alias.id).is_err());
+    assert!(
+        store
+            .retain_bitcoin_approval(&separate, [72; 32], vec![[64; 32], [65; 32], [63; 32]])
+            .is_err()
+    );
+    let independent = vec![[64; 32], [65; 32], [66; 32]];
+    store
+        .retain_bitcoin_approval(&separate, [72; 32], independent.clone())
+        .unwrap();
+    assert!(
+        store
+            .reserve_bitcoin_inputs(first.id, &[[81; 32], [63; 32]])
+            .unwrap()
+    );
+    assert!(
+        !store
+            .reserve_bitcoin_inputs(first.id, &[[81; 32], [63; 32]])
+            .unwrap()
+    );
+    assert!(
+        store
+            .reserve_bitcoin_inputs(separate.id, &[[81; 32]])
+            .is_err()
+    );
+    assert!(
+        store
+            .reserve_bitcoin_inputs(separate.id, &[[82; 32]])
+            .unwrap()
+    );
+    store.audit_swap_owner().unwrap();
+    drop(store);
+    let mut reopened =
+        from_engine(IndexedStore::component_reopen(&path, context(&trade), [51; 32]).unwrap());
+    reopened
+        .require_bitcoin_approval(&first, [71; 32], &scopes)
+        .unwrap();
+    assert!(
+        reopened
+            .require_bitcoin_approval(&first, [72; 32], &scopes)
+            .is_err()
+    );
+    assert!(
+        reopened
+            .retain_bitcoin_approval(&alias, [71; 32], scopes)
+            .is_err()
+    );
+    assert!(
+        reopened
+            .reserve_bitcoin_inputs(separate.id, &[[81; 32]])
+            .is_err()
+    );
+    assert!(
+        !reopened
+            .reserve_bitcoin_inputs(first.id, &[[81; 32], [63; 32]])
+            .unwrap()
+    );
+    reopened.audit_swap_owner().unwrap();
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn external_history_dependency_survives_reopen_and_refuses_missing_both_journals() {
     use std::os::unix::fs::DirBuilderExt;
     let trade = fixture(Role::NativeContributor);

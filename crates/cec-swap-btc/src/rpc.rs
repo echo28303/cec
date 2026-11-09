@@ -6,41 +6,46 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CoreRpc {
     pub bitcoin_cli: PathBuf,
     pub datadir: PathBuf,
     pub port: u16,
 }
 impl CoreRpc {
+    /// Read-only public transport. Financial and secret-bearing writes are engine guarded.
     pub fn call(&self, method: &str, args: &[String], wallet: Option<&str>) -> Result<Value> {
-        self.call_inner(method, args, wallet, None, None)
+        if !matches!(
+            method,
+            "getblockchaininfo"
+                | "getblockhash"
+                | "getindexinfo"
+                | "getnetworkinfo"
+                | "getrpcinfo"
+                | "getwalletinfo"
+                | "listdescriptors"
+                | "getblockcount"
+                | "getbestblockhash"
+                | "getblockheader"
+                | "getblock"
+                | "getrawtransaction"
+                | "gettxout"
+                | "getrawmempool"
+                | "getmempoolentry"
+                | "gettxspendingprevout"
+                | "getmempoolinfo"
+        ) {
+            return Err(Error::Intent);
+        }
+        self.call_guarded(method, args, wallet, || Ok(()))
     }
-    pub fn call_secret(
+    pub(crate) fn call_guarded(
         &self,
         method: &str,
         args: &[String],
         wallet: Option<&str>,
-        permit: &cec_swap_core::adapter::ExposurePermit<'_>,
-    ) -> Result<Value> {
-        self.call_inner(method, args, wallet, Some(permit), None)
-    }
-    pub fn call_funding(
-        &self,
-        method: &str,
-        args: &[String],
-        wallet: Option<&str>,
-        permit: &cec_swap_core::adapter::FundingPermit,
-    ) -> Result<Value> {
-        self.call_inner(method, args, wallet, None, Some(permit))
-    }
-    fn call_inner(
-        &self,
-        method: &str,
-        args: &[String],
-        wallet: Option<&str>,
-        permit: Option<&cec_swap_core::adapter::ExposurePermit<'_>>,
-        funding: Option<&cec_swap_core::adapter::FundingPermit>,
+        mut guard: impl FnMut() -> Result<()>,
     ) -> Result<Value> {
         if !method.bytes().all(|b| b.is_ascii_alphanumeric())
             || args.iter().any(|a| a.contains('\n') || a.contains('\r'))
@@ -73,12 +78,7 @@ impl CoreRpc {
                 .take()
                 .ok_or_else(|| std::io::Error::other("stdin"))?;
             for arg in args {
-                if funding.is_some_and(|p| p.check_funding_time().is_err()) {
-                    return Err(std::io::Error::other("funding cutoff"));
-                };
-                if permit.is_some_and(|p| p.check_disclosure_time().is_err()) {
-                    return Err(std::io::Error::other("disclosure cutoff"));
-                };
+                guard().map_err(|_| std::io::Error::other("current guard"))?;
                 writeln!(input, "{arg}")?;
             }
             Ok(())

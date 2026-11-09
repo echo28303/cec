@@ -600,6 +600,37 @@ external funding writes. External intent, exact signed bytes, nonce/fee groups
 and exposure use the existing encrypted external journal, with aggregate signed
 fee limits and unresolved reservations preserved.
 
+The S07 Bitcoin backend uses the same owner commands and external-history
+registration. Its closed selection is
+`{"backend":"bitcoin","policy":SelectedLocalPolicy,"signer_key":PinnedFile}`,
+where policy is `cec_swap_btc::nam::SelectedLocalPolicy`. Core paths, version,
+hashes, loopback port, original wallet/datadir/anchor, canonical script, branch
+keys and separate branch fee reserves are independently selected. Existing EVM
+selection JSON and action tags retain their existing meaning.
+
+| Bitcoin `operation` tag | Exact inputs and behavior |
+| --- | --- |
+| `prepare_bitcoin` | Typed `action`: `Fund { inputs, change_script, fee_sats }`, `Claim { fee_coin, fee_sats }` or `Refund { fee_coin, fee_sats }`; a coin contains full parent transaction and vout. Returns durable original `attempt_id_hex`. |
+| `sign_bitcoin` | Original `attempt_id_hex` and optional Claim-only `preimage_hex`; independently validates the owner's branch signer and both SIGHASH_ALL signatures. |
+| `replace_bitcoin` | Original `attempt_id_hex`, greater `fee_sats`; same two inputs, branch, principal and destinations. Funding replacement refuses. |
+| Shared operations | `submit`, `query`, `continue_original`, `track_funding`, `verify_delivery` (`Fund`, `Claim`, `Refund`), `observe`, `abort`, `status` retain original-attempt semantics. Bitcoin refuses EVM `prepare`/`sign`, allowance actions and Withdraw. |
+
+Approval atomically reserves the complete script, hashlock and own fee coin
+against a second approval. Every exact BTC input remains assigned to its original
+approval before signature or transmission, including through reorg/UNKNOWN and
+RBF. Missing original scope/history dependencies refuse native funding or new
+external risk. A retained Bitcoin journal can be observed without its missing
+signing key; further signatures still require that exact independently pinned
+key. No timeout releases reservations or selects other inputs.
+
+Bitcoin Claim/Refund input zero is the principal HTLC, input one the acting
+owner's confirmed P2WPKH fee coin. Output zero delivers the entire principal;
+optional output one returns nondust fee change, even when both output scripts or
+amounts match. Delivery identifies exact txid:vout and wtxid with checked block
+evidence. `possibly_exposed` and observed preimages never rewind. Every actual
+secret-bearing write still checks the signed reveal cutoff; read-only query and
+protective native Claim remain separate. Abort is diagnostic and never refunds.
+
 The selected S05 original protected-Claim continuation uses the optional private
 `OwnerRuntimeConfig.swap_claim_continuation: PinnedFile`. It names only the
 retained Bob Claim in the selected r1, after a fresh authenticated original query

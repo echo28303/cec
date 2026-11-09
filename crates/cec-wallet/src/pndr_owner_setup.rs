@@ -479,7 +479,9 @@ fn request_bytes_with_archive(
             .descriptor()
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if env.genesis.ledger().descriptor().swaps_s06_local() {
+        let binding = if env.genesis.ledger().descriptor().swaps_s07_local() {
+            cec_core::pndr_swaps_s07_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if env.genesis.ledger().descriptor().swaps_s06_local() {
             cec_core::pndr_swaps_s06_binding::verify(&permit.manifest()["pndr_binding"])
         } else if env.genesis.ledger().descriptor().swaps_s05_local() {
             cec_core::pndr_swaps_s05_binding::verify(&permit.manifest()["pndr_binding"])

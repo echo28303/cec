@@ -14,6 +14,8 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+const swapsS07Profile = "d628f4560eb3a8e7a7b58b1f917ec23c96f5775f86f87b1bd6fbef79fd1d24ee"
+
 const swapsS06Profile = "344dc8d471487a508df1fb98355dd1c8fc5779611635ef60c959b5a1d1e03fec"
 
 const swapsS05Profile = "f1253eb652a52ef1e12afb6814c128e57644c63220436240d4692c53fc2b5815"
@@ -91,6 +93,9 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	if json.Unmarshal(raw, &selector) != nil {
 		return nil, errors.New("frozen descriptor selector encoding")
 	}
+	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s07-") && selector.Schema != "cec-network-swaps-s07-local-v1" {
+		return nil, errors.New("unsupported swaps S07 descriptor refused")
+	}
 	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s06-") && selector.Schema != "cec-network-swaps-s06-local-v1" {
 		return nil, errors.New("unsupported S06 descriptor refused")
 	}
@@ -106,12 +111,14 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	if strings.HasPrefix(selector.Schema, "cec-network-dpos-s07-") && selector.Schema != "cec-network-dpos-s07-core-v1" {
 		return nil, errors.New("unsupported S07 descriptor refused")
 	}
-	if selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1" && selector.Schema != "cec-network-dpos-s05-p10-local-v1" && selector.Schema != "cec-network-dpos-s05-p11-local-v1" && selector.Schema != "cec-network-nam-s10-local-v1" && selector.Schema != "cec-network-nam-s12-local-v1" && selector.Schema != "cec-network-dpos-s06-local-v3" && selector.Schema != "cec-network-swaps-s04-local-v1" && selector.Schema != "cec-network-dpos-s07-core-v1" && selector.Schema != "cec-network-swaps-s05-local-v1" && selector.Schema != "cec-network-swaps-s06-local-v1" {
+	if selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1" && selector.Schema != "cec-network-dpos-s05-p10-local-v1" && selector.Schema != "cec-network-dpos-s05-p11-local-v1" && selector.Schema != "cec-network-nam-s10-local-v1" && selector.Schema != "cec-network-nam-s12-local-v1" && selector.Schema != "cec-network-dpos-s06-local-v3" && selector.Schema != "cec-network-swaps-s04-local-v1" && selector.Schema != "cec-network-dpos-s07-core-v1" && selector.Schema != "cec-network-swaps-s05-local-v1" && selector.Schema != "cec-network-swaps-s06-local-v1" && selector.Schema != "cec-network-swaps-s07-local-v1" {
 		return nil, nil
 	}
 	profile := dposP3Profile
 	if selector.Schema == "cec-network-dpos-s07-core-v1" {
 		profile = dposS07Profile
+	} else if selector.Schema == "cec-network-swaps-s07-local-v1" {
+		profile = swapsS07Profile
 	} else if selector.Schema == "cec-network-swaps-s06-local-v1" {
 		profile = swapsS06Profile
 	} else if selector.Schema == "cec-network-swaps-s05-local-v1" {
@@ -185,7 +192,7 @@ func dposP3Descriptor(genesis *types.GenesisDoc, config string) (bool, error) {
 func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, possession *genesisPopRequest, result *genesisPopResult) (map[string]bool, error) {
 	descriptor, err := readDposP3Descriptor(genesis, bound.CECConfigHash)
 	if err != nil || descriptor == nil {
-		if err == nil && possession != nil && (possession.Schema == "cec-swaps-s04-genesis-pop-v1" || possession.Schema == "cec-swaps-s05-genesis-pop-v1" || possession.Schema == "cec-swaps-s06-genesis-pop-v1") {
+		if err == nil && possession != nil && (possession.Schema == "cec-swaps-s04-genesis-pop-v1" || possession.Schema == "cec-swaps-s05-genesis-pop-v1" || possession.Schema == "cec-swaps-s06-genesis-pop-v1" || possession.Schema == "cec-swaps-s07-genesis-pop-v1") {
 			return nil, errors.New("swaps possession requires its exact descriptor")
 		}
 		return nil, err
@@ -193,6 +200,8 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
 	if descriptor.Schema == "cec-network-dpos-s07-core-v1" {
 		schema = "cec-s07-h01-genesis-pop-v1"
+	} else if descriptor.Schema == "cec-network-swaps-s07-local-v1" {
+		schema = "cec-swaps-s07-genesis-pop-v1"
 	} else if descriptor.Schema == "cec-network-swaps-s06-local-v1" {
 		schema = "cec-swaps-s06-genesis-pop-v1"
 	} else if descriptor.Schema == "cec-network-swaps-s05-local-v1" {

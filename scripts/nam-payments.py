@@ -41,6 +41,7 @@ SWAPS_S04_PREFLIGHT_ROOT = SWAPS_S04_ROOT.parent / 'p1'
 SWAPS_S04_ROOTS = tuple(SWAPS_S04_ROOT.parent / name for name in ('r1','p1','r2','r3','r4','r5','r6','r7','r8','r9','r10','r11','r12','r13','r14','r15','r16'))
 SWAPS_S05_ROOTS = (C/'.local/CEC-SWAPS/S05/r1',)
 SWAPS_S06_ROOTS = (C/'.local/CEC-SWAPS/S06/r3',)
+SWAPS_S07_ROOTS = (C/'.local/CEC-SWAPS/S07/r1',)
 FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT, *S12_ROOTS)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
@@ -366,12 +367,16 @@ class Capture:
         if swaps_s06:
             need(launch_env['CEC_SWAPS_S06_ROOT'] == str(ROOT) and ROOT in SWAPS_S06_ROOTS,
                  'NATIVE_READY_ROOT_MISMATCH')
-        need(sum((s06, s04, s05, swaps_s06)) <= 1, 'NATIVE_READY_ROOT_MISMATCH')
-        repeated_ready = s06 or s04 or s05 or swaps_s06
-        parent_seconds = 7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS) else 1800
+        swaps_s07 = 'CEC_SWAPS_S07_ROOT' in launch_env
+        if swaps_s07:
+            need(launch_env['CEC_SWAPS_S07_ROOT'] == str(ROOT) and ROOT in SWAPS_S07_ROOTS,
+                 'NATIVE_READY_ROOT_MISMATCH')
+        need(sum((s06, s04, s05, swaps_s06, swaps_s07)) <= 1, 'NATIVE_READY_ROOT_MISMATCH')
+        repeated_ready = s06 or s04 or s05 or swaps_s06 or swaps_s07
+        parent_seconds = 7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS) else 1800
         if native_ready and native_ready_deadline_ns is None and ROOT != RECOVERY_ROOT:
             native_ready_deadline_ns = self.retained_native_ready_parent(label)
-        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS) and hasattr(self, 'deadline_ns'):
+        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS) and hasattr(self, 'deadline_ns'):
             remaining = (self.deadline_ns-time.monotonic_ns())/1_000_000_000
             need(remaining > 0, 'ORIGINAL_RECOVERY_CONTROLLER_PARENT_EXPIRED')
             timeout = min(timeout, remaining)
@@ -399,7 +404,7 @@ class Capture:
             launch_env['CEC_NAM_NATIVE_READY_FD'] = str(child.fileno())
             launch_env['CEC_NAM_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
             launch_env['CEC_NAM_NATIVE_READY_CONTROLLER_PID'] = str(os.getpid())
-            s09_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in (*S12_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS)) and str(argv[0]) == '/usr/bin/bwrap'
+            s09_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in (*S12_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS)) and str(argv[0]) == '/usr/bin/bwrap'
             if s09_bwrap:
                 launch_env['CEC_NAM_NATIVE_READY_LAUNCHER'] = 'bwrap'
         try:

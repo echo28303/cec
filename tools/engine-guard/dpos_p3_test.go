@@ -311,7 +311,7 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		request.Schema = "cec-nam-" + slice + "-genesis-pop-v1"
 		request.Registration.Metadata = "CEC NAM " + strings.ToUpper(slice) + " isolated development"
 	}
-	if slice == "s04" || slice == "s05" || slice == "swaps-s06" {
+	if slice == "s04" || slice == "s05" || slice == "swaps-s06" || slice == "swaps-s07" {
 		request.Schema = "cec-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-genesis-pop-v1"
 		request.Registration.Metadata = "CEC SWAPS " + strings.ToUpper(strings.TrimPrefix(slice, "swaps-")) + " isolated development"
 	}
@@ -344,7 +344,7 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 	if slice == "s10" || slice == "s12" {
 		descriptor["schema_version"] = "cec-network-nam-" + slice + "-local-v1"
 	}
-	if slice == "s04" || slice == "s05" || slice == "swaps-s06" {
+	if slice == "s04" || slice == "s05" || slice == "swaps-s06" || slice == "swaps-s07" {
 		descriptor["schema_version"] = "cec-network-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-local-v1"
 	}
 	if slice == "s06" {
@@ -389,7 +389,7 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		staking["evidence_seconds"] = 600
 		setApp()
 	}
-	if slice == "s04" || slice == "s05" || slice == "swaps-s06" {
+	if slice == "s04" || slice == "s05" || slice == "swaps-s06" || slice == "swaps-s07" {
 		request.Schema = "cec-dpos-s06-genesis-pop-v1"
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 			t.Fatal("S06 possession opened S04")
@@ -437,11 +437,25 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 				t.Fatal("retired 240-block swaps profile entered static fallback")
 			}
 		}
+		if slice == "swaps-s07" {
+			staking["local_profile_hex"] = swapsS06Profile
+			setApp()
+			if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
+				t.Fatal("historical swaps S06 profile opened S07 descriptor")
+			}
+			staking["local_profile_hex"] = profile
+			descriptor["schema_version"] = "cec-network-swaps-s06-local-v1"
+			setApp()
+			if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
+				t.Fatal("swaps S07 profile opened historical S06 descriptor")
+			}
+			descriptor["schema_version"] = "cec-network-swaps-s07-local-v1"
+		}
 		staking["local_profile_hex"] = profile
 		setApp()
 	}
 	request.Schema = "cec-dpos-s05-p7-genesis-pop-v1"
-	if slice == "p9" || slice == "p10" || slice == "p11" || slice == "s10" || slice == "s12" || slice == "s06" || slice == "s04" || slice == "s05" || slice == "swaps-s06" {
+	if slice == "p9" || slice == "p10" || slice == "p11" || slice == "s10" || slice == "s12" || slice == "s06" || slice == "s04" || slice == "s05" || slice == "swaps-s06" || slice == "swaps-s07" {
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 			t.Fatal("P7 possession opened later profile")
 		}
@@ -470,7 +484,7 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 	if slice == "s10" || slice == "s12" {
 		request.Schema = "cec-nam-" + slice + "-genesis-pop-v1"
 	}
-	if slice == "s04" || slice == "s05" || slice == "swaps-s06" {
+	if slice == "s04" || slice == "s05" || slice == "swaps-s06" || slice == "swaps-s07" {
 		request.Schema = "cec-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-genesis-pop-v1"
 		request.Registration.Metadata = "CEC SWAPS " + strings.ToUpper(strings.TrimPrefix(slice, "swaps-")) + " isolated development"
 	}
@@ -604,4 +618,55 @@ func TestSwapsS05FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testin
 
 func TestSwapsS06FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
 	testDposLaterFrozenDescriptor(t, "swaps-s06", swapsS06Profile)
+}
+
+func TestSwapsS07FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	testDposLaterFrozenDescriptor(t, "swaps-s07", swapsS07Profile)
+}
+
+func TestSwapsS07PossessionRetainsJournalAndDynamicIndex(t *testing.T) {
+	options, request := genesisPopFixture(t)
+	request.Schema = "cec-swaps-s07-genesis-pop-v1"
+	request.Registration.Metadata = "CEC SWAPS S07 isolated development"
+	result, err := signGenesisPop(options.Home, options.GuardDirectory, request)
+	if err != nil || result.Schema != "cec-swaps-s07-genesis-pop-result-v1" {
+		t.Fatal("S07 possession refused", err)
+	}
+	retry, err := signGenesisPop(options.Home, options.GuardDirectory, request)
+	if err != nil || retry != result {
+		t.Fatal("S07 exact retry lost retained result", err)
+	}
+	g, err := openGuard(options.Home, options.GuardDirectory, true)
+	if err != nil {
+		t.Fatal("S07 retained journal reopen refused", err)
+	}
+	if g.genesisPopResult == nil || *g.genesisPopResult != result || g.journal.sequence != 3 {
+		t.Fatal("S07 possession journal changed on reopen")
+	}
+	g.bound = &binding{ValidatorIndex: 0}
+	for _, index := range []int32{0, 1, 2, 3} {
+		if !g.validVoteIndex(index) {
+			t.Fatal("S07 reweighted index refused")
+		}
+	}
+	for _, index := range []int32{-1, 4} {
+		if g.validVoteIndex(index) {
+			t.Fatal("S07 out-of-set index accepted")
+		}
+	}
+	g.Close()
+	crossed := request
+	crossed.Registration.Metadata = "CEC SWAPS S06 isolated development"
+	if _, err := genesisPopMessage(crossed, crossed.Registration.Consensus); err == nil {
+		t.Fatal("S06 metadata opened S07 possession")
+	}
+	crossed.Schema = "cec-swaps-s06-genesis-pop-v1"
+	if _, err := signGenesisPop(options.Home, options.GuardDirectory, crossed); err == nil {
+		t.Fatal("S07 signing history reused for S06 possession")
+	}
+	crossed = request
+	crossed.Context = strings.Repeat("13", 32)
+	if _, err := signGenesisPop(options.Home, options.GuardDirectory, crossed); err == nil {
+		t.Fatal("S07 conflicting context signed")
+	}
 }

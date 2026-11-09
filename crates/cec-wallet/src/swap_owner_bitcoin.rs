@@ -1,0 +1,553 @@
+//! Closed Bitcoin route inside the existing resident owner. This module shares
+//! native approval and external-history registration with the EVM route.
+use super::*;
+use crate::wallet_store::swap_owner_store::{ExternalHistoryData, TradeData};
+use cec_swap_core::{nam_intent::ApprovedNativeIntent, nam_terms};
+
+pub(super) struct ExternalOwnerInputs {
+    pub(super) actual: nam_terms::NativeContext,
+    pub(super) approved: ApprovedNativeIntent,
+    pub(super) signed: nam_terms::SignedTerms,
+    pub(super) expected: nam_terms::ExpectedTerms,
+    pub(super) selection: crate::swap_owner::ExternalSelection,
+    pub(super) selection_pin: crate::pndr_owner_runtime::PinnedFile,
+}
+
+impl PndrOwnerBackend {
+    fn selected_external(
+        &self,
+    ) -> Result<(
+        crate::swap_owner::ExternalSelection,
+        crate::pndr_owner_runtime::PinnedFile,
+    )> {
+        let pin = self
+            .config
+            .swap_external
+            .as_ref()
+            .ok_or(WalletError::Network)?;
+        if pin.path
+            != self
+                .config
+                .owner_directory
+                .join("swap-external-selection.json")
+        {
+            return Err(WalletError::Network);
+        }
+        let selection = serde_json::from_slice(
+            &pin.private_bytes(32768)
+                .map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        Ok((selection, pin.clone()))
+    }
+
+    pub(super) fn external_signing_key(
+        &self,
+        pin: &crate::pndr_owner_runtime::PinnedFile,
+        required: bool,
+    ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        if pin.path != self.config.owner_directory.join("swap-external-key") {
+            return Err(WalletError::Network);
+        }
+        if !required && !pin.path.exists() {
+            return Ok(None);
+        }
+        let bytes = pin.private_bytes(32).map_err(|_| WalletError::Artifact)?;
+        let key = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| WalletError::Artifact)?;
+        Ok(Some(zeroize::Zeroizing::new(key)))
+    }
+
+    pub(super) fn external_owner_inputs(
+        &mut self,
+        trade: &TradeData,
+    ) -> Result<ExternalOwnerInputs> {
+        let actual = crate::swap_owner::native_context(&self.view)?;
+        let (approved, _) = trade.restore(&actual, self.wallet.nam_owner()?.bytes())?;
+        let signed = nam_terms::SignedTerms::from_canonical(
+            &cec_api::decode(&trade.agreement, 32768).map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::History)?;
+        let expected = nam_terms::ExpectedTerms::decode_private(
+            &cec_api::decode(&trade.expected, 256).map_err(|_| WalletError::History)?,
+            trade.role,
+            trade.identity,
+        )
+        .map_err(|_| WalletError::History)?;
+        let (selection, selection_pin) = self.selected_external()?;
+        if let crate::swap_owner::ExternalSelection::Bitcoin(selected) = &selection {
+            let scopes = bitcoin_approval_scopes(&signed, selected, trade.role)?;
+            self.wallet.store.require_bitcoin_approval(
+                &trade.approval_data(),
+                full_id(&selection_pin.sha256_hex)?,
+                &scopes,
+            )?;
+        }
+        Ok(ExternalOwnerInputs {
+            actual,
+            approved,
+            signed,
+            expected,
+            selection,
+            selection_pin,
+        })
+    }
+
+    pub(super) fn external_history(
+        &mut self,
+        trade: &TradeData,
+        signer: &crate::pndr_owner_runtime::PinnedFile,
+        selection: &crate::pndr_owner_runtime::PinnedFile,
+    ) -> Result<(PathBuf, PathBuf, ExternalHistoryData, bool)> {
+        let parent = self.config.owner_directory.join("swap-external");
+        if !parent.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&parent)
+                .map_err(|_| WalletError::Io)?;
+        }
+        let metadata = std::fs::symlink_metadata(&parent).map_err(|_| WalletError::Io)?;
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+            || parent.canonicalize().map_err(|_| WalletError::Io)? != parent
+        {
+            return Err(WalletError::Permissions);
+        }
+        let directory = parent.join(hex::encode(trade.id));
+        let keyring = parent.join(format!("{}-keyring", hex::encode(trade.id)));
+        let dependency = ExternalHistoryData {
+            schema: "cec-swap-external-history-dependency-v1".into(),
+            trade: trade.id,
+            approval: trade.approval,
+            owner: trade.owner,
+            role: trade.role,
+            selection: full_id(&selection.sha256_hex)?,
+            selection_path: selection.path.clone(),
+            signer_key_path: signer.path.clone(),
+            directory: directory.clone(),
+            keyring: keyring.clone(),
+        };
+        let registered = self.wallet.store.swap_external_history(&dependency)?;
+        Ok((directory, keyring, dependency, registered))
+    }
+
+    pub(super) fn bitcoin_trade(trade: &TradeData) -> Result<bool> {
+        let signed = nam_terms::SignedTerms::from_canonical(
+            &cec_api::decode(&trade.agreement, 32768).map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::History)?;
+        Ok(matches!(
+            signed.offer.terms.external,
+            nam_terms::External::Bitcoin { .. }
+        ))
+    }
+
+    /// The independently pinned local signer and policy are checked before
+    /// retaining either participant's approval. An offer cannot choose them.
+    pub(super) fn check_bitcoin_approval(
+        &self,
+        signed: &nam_terms::SignedTerms,
+        role: nam_terms::Role,
+    ) -> Result<Option<(Id, Vec<Id>)>> {
+        if !matches!(
+            signed.offer.terms.external,
+            nam_terms::External::Bitcoin { .. }
+        ) {
+            return Ok(None);
+        }
+        // The retained S04 native-only fixture has no external signer route.
+        // Its historical native approval/refund contract remains separate.
+        if self.view.network_descriptor().swaps_s04_local() {
+            return Ok(None);
+        }
+        if !self.view.network_descriptor().swaps_s07_local() {
+            return Err(WalletError::Network);
+        }
+        let (selection, selection_pin) = self.selected_external()?;
+        let crate::swap_owner::ExternalSelection::Bitcoin(selection) = selection else {
+            return Err(WalletError::Network);
+        };
+        let _ = &selection.backend;
+        selection
+            .policy
+            .check(&signed.offer.terms)
+            .map_err(external_boundary_error)?;
+        let key = self
+            .external_signing_key(&selection.signer_key, true)?
+            .ok_or(WalletError::Artifact)?;
+        let signer = bitcoin_signer(&key)?;
+        let expected = match role {
+            nam_terms::Role::NativeContributor => selection.policy.escrow.claim_key,
+            nam_terms::Role::ExternalContributor => selection.policy.escrow.refund_key,
+        };
+        if signer.public_key() != expected {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(Some((
+            full_id(&selection_pin.sha256_hex)?,
+            bitcoin_approval_scopes(signed, &selection, role)?,
+        )))
+    }
+
+    fn bitcoin_external_adapter(
+        &mut self,
+        trade: &TradeData,
+    ) -> Result<(cec_swap_btc::nam::LocalNamAdapter, ApprovedNativeIntent)> {
+        if !self.view.network_descriptor().swaps_s07_local() {
+            return Err(WalletError::Network);
+        }
+        let inputs = self.external_owner_inputs(trade)?;
+        let crate::swap_owner::ExternalSelection::Bitcoin(selection) = inputs.selection else {
+            return Err(WalletError::Network);
+        };
+        let (directory, keyring, dependency, registered) =
+            self.external_history(trade, &selection.signer_key, &inputs.selection_pin)?;
+        let key = self.external_signing_key(&selection.signer_key, !registered)?;
+        let signer = key.as_deref().map(bitcoin_signer).transpose()?;
+        let rpc = cec_swap_btc::rpc::CoreRpc {
+            bitcoin_cli: selection.policy.bitcoin_cli.clone(),
+            datadir: selection.policy.datadir.clone(),
+            port: selection.policy.port,
+        };
+        let adapter = if registered || directory.exists() || keyring.exists() {
+            cec_swap_btc::nam::LocalNamAdapter::open_retained(
+                rpc,
+                &inputs.signed,
+                &inputs.expected,
+                &inputs.actual,
+                selection.policy,
+                signer,
+                &directory,
+                &keyring,
+            )
+        } else {
+            cec_swap_btc::nam::LocalNamAdapter::create(
+                rpc,
+                &inputs.signed,
+                &inputs.expected,
+                &inputs.actual,
+                selection.policy,
+                signer,
+                &directory,
+                &keyring,
+            )
+        }
+        .map_err(external_boundary_error)?;
+        if self
+            .wallet
+            .store
+            .retain_swap_external_history(&dependency)?
+        {
+            self.wallet.refresh_view(&mut self.view)?;
+        }
+        Ok((adapter, inputs.approved))
+    }
+
+    pub(super) fn observed_external_preimage(&mut self, trade: &TradeData) -> Result<Id> {
+        if Self::bitcoin_trade(trade)? {
+            let (mut adapter, _) = self.bitcoin_external_adapter(trade)?;
+            if adapter.observed_preimage().is_none() {
+                adapter.scan_preimages().map_err(external_boundary_error)?;
+            }
+            return adapter
+                .observed_preimage()
+                .map(|p| *p.secret())
+                .ok_or(WalletError::RecoveryGuarded);
+        }
+        let (mut adapter, _, _) = self.external_adapter(trade)?;
+        if adapter.observed_preimage().is_none() {
+            adapter.scan_preimages().map_err(external_boundary_error)?;
+        }
+        adapter
+            .observed_preimage()
+            .map(|p| *p.secret())
+            .ok_or(WalletError::RecoveryGuarded)
+    }
+
+    pub(super) fn bitcoin_swap_command(
+        &mut self,
+        trade: &TradeData,
+        operation: crate::swap_owner::ExternalCommand,
+    ) -> Result<RuntimeResponse> {
+        use crate::swap_owner::ExternalCommand as External;
+        let (mut adapter, approved) = self.bitcoin_external_adapter(trade)?;
+        let original_attempt = match &operation {
+            External::SignBitcoin { attempt_id_hex, .. }
+            | External::Submit { attempt_id_hex }
+            | External::ContinueOriginal { attempt_id_hex }
+            | External::ReplaceBitcoin { attempt_id_hex, .. } => Some(full_id(attempt_id_hex)?),
+            _ => None,
+        };
+        if let Some(id) = original_attempt {
+            if reserve_bitcoin_attempt(&mut self.wallet.store, &adapter, trade.approval, id)? {
+                self.wallet.refresh_view(&mut self.view)?;
+            }
+        }
+        let mut prepared_attempt = None;
+        let needs_native = match &operation {
+            External::Abort => true,
+            External::PrepareBitcoin { action } => action.needs_native(),
+            External::SignBitcoin { attempt_id_hex, .. }
+            | External::Submit { attempt_id_hex }
+            | External::ContinueOriginal { attempt_id_hex }
+            | External::ReplaceBitcoin { attempt_id_hex, .. } => adapter
+                .requires_native(full_id(attempt_id_hex)?)
+                .map_err(external_boundary_error)?,
+            _ => false,
+        };
+        if needs_native {
+            let deadline =
+                history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+            self.services
+                .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
+        }
+        let funding = needs_native
+            .then(|| self.original_swap_funding(trade))
+            .transpose()?;
+        let native_height = self.view.height();
+        let native = funding
+            .map(|transaction| {
+                cec_swap_btc::nam::NativeFunding::verify(
+                    &mut self.view,
+                    &approved,
+                    transaction,
+                    cec_nam::note::FieldBytes::new(trade.escrow)
+                        .map_err(|_| WalletError::History)?,
+                    cec_nam::note::FieldBytes::new(trade.consumption)
+                        .map_err(|_| WalletError::History)?,
+                )
+                .map_err(external_boundary_error)
+            })
+            .transpose()?;
+        let mut response =
+            serde_json::json!({"trade_id_hex":hex::encode(trade.id),"backend":"bitcoin"});
+        match operation {
+            External::PrepareBitcoin { action } => {
+                if matches!(action, cec_swap_btc::nam::ExternalAction::Claim { .. }) {
+                    adapter
+                        .discover_funding()
+                        .map_err(external_boundary_error)?;
+                }
+                let id = adapter
+                    .prepare(action, native.as_ref())
+                    .map_err(external_boundary_error)?;
+                prepared_attempt = Some(id);
+                response["attempt_id_hex"] = hex::encode(id).into();
+            }
+            External::ReplaceBitcoin {
+                attempt_id_hex,
+                fee_sats,
+            } => {
+                let id = adapter
+                    .prepare_replacement(full_id(&attempt_id_hex)?, fee_sats, native.as_ref())
+                    .map_err(external_boundary_error)?;
+                prepared_attempt = Some(id);
+                response["attempt_id_hex"] = hex::encode(id).into();
+            }
+            External::SignBitcoin {
+                attempt_id_hex,
+                preimage_hex,
+            } => {
+                let preimage = preimage_hex
+                    .as_deref()
+                    .map(full_id)
+                    .transpose()?
+                    .map(zeroize::Zeroizing::new);
+                let transaction = adapter
+                    .sign_original(
+                        full_id(&attempt_id_hex)?,
+                        preimage.as_deref(),
+                        native.as_ref(),
+                    )
+                    .map_err(external_boundary_error)?;
+                response["transaction_id_hex"] = hex::encode(transaction).into();
+            }
+            External::Submit { attempt_id_hex } => {
+                let transaction = adapter
+                    .submit_original(full_id(&attempt_id_hex)?, native.as_ref())
+                    .map_err(external_boundary_error)?;
+                response["transaction_id_hex"] = hex::encode(transaction).into();
+            }
+            External::Query { attempt_id_hex } => {
+                response["canonical_charge"] = serde_json::to_value(
+                    adapter
+                        .query_original(full_id(&attempt_id_hex)?)
+                        .map_err(external_boundary_error)?,
+                )
+                .map_err(|_| WalletError::Artifact)?;
+            }
+            External::ContinueOriginal { attempt_id_hex } => {
+                let transaction = adapter
+                    .continue_original(full_id(&attempt_id_hex)?, native.as_ref())
+                    .map_err(external_boundary_error)?;
+                response["transaction_id_hex"] = hex::encode(transaction).into();
+            }
+            External::VerifyDelivery {
+                transaction_id_hex,
+                action,
+            } => {
+                let class = match action {
+                    cec_swap_base::nam::ExternalAction::Fund => {
+                        cec_swap_btc::nam::FeeClass::Funding
+                    }
+                    cec_swap_base::nam::ExternalAction::Claim => cec_swap_btc::nam::FeeClass::Claim,
+                    cec_swap_base::nam::ExternalAction::Refund => {
+                        cec_swap_btc::nam::FeeClass::Refund
+                    }
+                    _ => return Err(WalletError::Request),
+                };
+                response["checked_delivery"] = serde_json::to_value(
+                    adapter
+                        .verify_delivery(full_id(&transaction_id_hex)?, class)
+                        .map_err(external_boundary_error)?,
+                )
+                .map_err(|_| WalletError::Artifact)?;
+            }
+            External::TrackFunding { transaction_id_hex } => {
+                adapter
+                    .track_funding(full_id(&transaction_id_hex)?)
+                    .map_err(external_boundary_error)?;
+                response["external_funding_checked"] = true.into();
+            }
+            External::Observe => {
+                if let Some(observed) = adapter.scan_preimages().map_err(external_boundary_error)? {
+                    use cec_swap_btc::bitcoin::hashes::Hash;
+                    response["observed_preimage_transaction_id_hex"] =
+                        hex::encode(observed.transaction.compute_txid().to_byte_array()).into();
+                }
+            }
+            External::Abort => {
+                let native = native.as_ref().ok_or(WalletError::History)?;
+                let external = adapter.observe_abort().map_err(external_boundary_error)?;
+                native
+                    .check_observation(approved.intent().terms)
+                    .map_err(external_boundary_error)?;
+                let consumed = native
+                    .current_consumption()
+                    .map_err(external_boundary_error)?;
+                let decision = bitcoin_abort_decision(consumed.is_some(), &external);
+                response["abort_observation"] = serde_json::json!({
+                    "decision":decision,
+                    "native_funding_transaction_id_hex":hex::encode(native.transaction()),
+                    "native_escrow_commitment_hex":hex::encode(trade.escrow),
+                    "native_consumption_hex":hex::encode(trade.consumption),
+                    "native_verified_height":native_height,"native_consensus_time":native.native_time(),
+                    "native_refund_after":approved.intent().refund_after,
+                    "native_refund_mature":native.native_time()>=approved.intent().refund_after,
+                    "native_consumed_by_transaction_id_hex":consumed.map(hex::encode),
+                    "external":external,"financial_effects":false
+                });
+            }
+            External::Status => {
+                adapter.reconcile().map_err(external_boundary_error)?;
+            }
+            External::Prepare { .. } | External::Sign { .. } => return Err(WalletError::Request),
+        }
+        drop(native);
+        if let Some(id) = prepared_attempt {
+            if reserve_bitcoin_attempt(&mut self.wallet.store, &adapter, trade.approval, id)? {
+                self.wallet.refresh_view(&mut self.view)?;
+            }
+        }
+        response["attempt_ids_hex"] = serde_json::to_value(
+            adapter
+                .attempt_ids()
+                .into_iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        response["possibly_exposed"] = adapter.possibly_exposed().into();
+        response["accounting"] = serde_json::to_value(
+            [
+                cec_swap_btc::nam::FeeClass::Funding,
+                cec_swap_btc::nam::FeeClass::Claim,
+                cec_swap_btc::nam::FeeClass::Refund,
+            ]
+            .into_iter()
+            .map(|class| adapter.accounting(class))
+            .collect::<cec_swap_core::Result<Vec<_>>>()
+            .map_err(external_boundary_error)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        let mut result = RuntimeResponse::new(ResponseStatus::Observed);
+        result.swap = Some(response);
+        Ok(result)
+    }
+}
+
+fn bitcoin_abort_decision(
+    native_consumed: bool,
+    external: &cec_swap_btc::nam::ExternalAbortObservation,
+) -> Option<crate::swap_owner::AbortDecision> {
+    use crate::swap_owner::AbortDecision as Decision;
+    use cec_swap_btc::nam::ExternalAbortState as State;
+    if native_consumed {
+        return Some(Decision::NativeResolved);
+    }
+    if external.possibly_exposed || matches!(external.state, State::Claimed) {
+        return Some(Decision::ProtectiveResolutionRequired);
+    }
+    match external.state {
+        State::NoFunding => Some(Decision::NativeOnlyFunded),
+        State::Unspent | State::Pending => Some(Decision::BothFundedWithoutLocallyKnownExposure),
+        State::Refunded => Some(Decision::ExternalRefundedNativeRefundPending),
+        State::Claimed => Some(Decision::ProtectiveResolutionRequired),
+        State::Unknown => None,
+    }
+}
+
+fn bitcoin_signer(key: &[u8; 32]) -> Result<cec_swap_btc::SoftwareSigner> {
+    Ok(cec_swap_btc::SoftwareSigner::new(
+        cec_swap_btc::bitcoin::secp256k1::SecretKey::from_slice(key)
+            .map_err(|_| WalletError::Artifact)?,
+    ))
+}
+
+fn bitcoin_outpoint_scope(outpoint: &cec_swap_btc::bitcoin::OutPoint) -> Id {
+    cec_nam::digest(
+        b"CEC/SWAP/bitcoin-outpoint/v1",
+        &[&cec_swap_btc::bitcoin::consensus::serialize(outpoint)],
+    )
+}
+fn bitcoin_approval_scopes(
+    signed: &nam_terms::SignedTerms,
+    selected: &crate::swap_owner::BitcoinSelection,
+    role: nam_terms::Role,
+) -> Result<Vec<Id>> {
+    selected
+        .policy
+        .check(&signed.offer.terms)
+        .map_err(external_boundary_error)?;
+    let script = selected
+        .policy
+        .script_template()
+        .map_err(external_boundary_error)?;
+    let fee = match role {
+        nam_terms::Role::NativeContributor => selected.policy.claim_fee_reserve,
+        nam_terms::Role::ExternalContributor => selected.policy.refund_fee_reserve,
+    };
+    Ok(vec![
+        cec_nam::digest(b"CEC/SWAP/bitcoin-script/v1", &[&script]),
+        cec_nam::digest(
+            b"CEC/SWAP/bitcoin-secret/v1",
+            &[&signed.offer.terms.hashlock],
+        ),
+        bitcoin_outpoint_scope(&fee),
+    ])
+}
+fn reserve_bitcoin_attempt(
+    store: &mut crate::wallet_store::WalletStore,
+    adapter: &cec_swap_btc::nam::LocalNamAdapter,
+    approval: Id,
+    attempt: Id,
+) -> Result<bool> {
+    let scopes = adapter
+        .attempt_outpoints(attempt)
+        .map_err(external_boundary_error)?
+        .iter()
+        .map(bitcoin_outpoint_scope)
+        .collect::<Vec<_>>();
+    store.reserve_bitcoin_inputs(approval, &scopes)
+}

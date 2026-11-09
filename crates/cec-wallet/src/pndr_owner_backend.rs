@@ -55,6 +55,8 @@ use std::{
 };
 use zeroize::Zeroize;
 
+#[path = "swap_owner_bitcoin.rs"]
+mod bitcoin;
 #[path = "swap_claim_continuation.rs"]
 pub(crate) mod claim_continuation;
 
@@ -3233,85 +3235,24 @@ impl PndrOwnerBackend {
         {
             return Err(WalletError::Network);
         }
-        let actual = crate::swap_owner::native_context(&self.view)?;
-        let (approved, _) = trade.restore(&actual, self.wallet.nam_owner()?.bytes())?;
-        let pin = self
-            .config
-            .swap_external
-            .as_ref()
-            .ok_or(WalletError::Network)?;
-        if pin.path
-            != self
-                .config
-                .owner_directory
-                .join("swap-external-selection.json")
-        {
+        let inputs = self.external_owner_inputs(trade)?;
+        let crate::swap_owner::ExternalSelection::Evm(selected) = inputs.selection else {
+            return Err(WalletError::Network);
+        };
+        if !selected.rpc.ip().is_loopback() || selected.rpc.port() == 0 {
             return Err(WalletError::Network);
         }
-        let selected: crate::swap_owner::ExternalSelection = serde_json::from_slice(
-            &pin.private_bytes(32768)
-                .map_err(|_| WalletError::Artifact)?,
-        )
-        .map_err(|_| WalletError::Artifact)?;
-        if !selected.rpc.ip().is_loopback()
-            || selected.rpc.port() == 0
-            || selected.signer_key.path != self.config.owner_directory.join("swap-external-key")
-        {
-            return Err(WalletError::Network);
-        }
-        let secret = selected
-            .signer_key
-            .private_bytes(32)
-            .map_err(|_| WalletError::Artifact)?;
-        let secret = zeroize::Zeroizing::new(
-            <[u8; 32]>::try_from(secret.as_slice()).map_err(|_| WalletError::Artifact)?,
-        );
+        let secret = self
+            .external_signing_key(&selected.signer_key, true)?
+            .ok_or(WalletError::Artifact)?;
         let signer = cec_swap_base::transaction::address_for_key(&secret)
             .map_err(|_| WalletError::Artifact)?;
-        let signed = cec_swap_core::nam_terms::SignedTerms::from_canonical(
-            &cec_api::decode(&trade.agreement, 32768).map_err(|_| WalletError::History)?,
-        )
-        .map_err(|_| WalletError::History)?;
-        let expected = cec_swap_core::nam_terms::ExpectedTerms::decode_private(
-            &cec_api::decode(&trade.expected, 256).map_err(|_| WalletError::History)?,
-            trade.role,
-            trade.identity,
-        )
-        .map_err(|_| WalletError::History)?;
-        let parent = self.config.owner_directory.join("swap-external");
-        if !parent.exists() {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&parent)
-                .map_err(|_| WalletError::Io)?;
-        }
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = std::fs::symlink_metadata(&parent).map_err(|_| WalletError::Io)?;
-            if !metadata.is_dir()
-                || metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.mode() & 0o077 != 0
-                || parent.canonicalize().map_err(|_| WalletError::Io)? != parent
-            {
-                return Err(WalletError::Permissions);
-            }
-        }
-        let directory = parent.join(hex::encode(trade.id));
-        let keyring = parent.join(format!("{}-keyring", hex::encode(trade.id)));
-        let dependency = crate::wallet_store::swap_owner_store::ExternalHistoryData {
-            schema: "cec-swap-external-history-dependency-v1".into(),
-            trade: trade.id,
-            approval: trade.approval,
-            owner: trade.owner,
-            role: trade.role,
-            selection: full_id(&pin.sha256_hex)?,
-            selection_path: pin.path.clone(),
-            signer_key_path: selected.signer_key.path.clone(),
-            directory: directory.clone(),
-            keyring: keyring.clone(),
-        };
-        let registered = self.wallet.store.swap_external_history(&dependency)?;
+        let (directory, keyring, dependency, registered) =
+            self.external_history(trade, &selected.signer_key, &inputs.selection_pin)?;
+        let signed = inputs.signed;
+        let expected = inputs.expected;
+        let actual = inputs.actual;
+        let approved = inputs.approved;
         let rpc = cec_swap_base::local_rpc::LocalRpc::retained(selected.rpc)
             .map_err(|_| WalletError::Network)?;
         // An incomplete retained journal refuses; it is never reset/replaced.
@@ -3397,6 +3338,9 @@ impl PndrOwnerBackend {
         }
         self.wallet.store.check_native_writable()?;
         let trade = self.wallet.store.swap_trade(&trade_id)?;
+        if Self::bitcoin_trade(&trade)? {
+            return self.bitcoin_swap_command(&trade, operation);
+        }
         let (mut adapter, key, approved) = self.external_adapter(&trade)?;
         if !matches!(operation, External::Observe | External::Abort) {
             adapter.reconcile().map_err(external_boundary_error)?;
@@ -3451,6 +3395,9 @@ impl PndrOwnerBackend {
             None
         };
         match operation {
+            External::PrepareBitcoin { .. }
+            | External::SignBitcoin { .. }
+            | External::ReplaceBitcoin { .. } => return Err(WalletError::Request),
             External::Prepare {
                 action,
                 gas_limit,
@@ -3675,6 +3622,7 @@ impl PndrOwnerBackend {
                     full_id(&identity_hex)?,
                 )
                 .map_err(|_| WalletError::Request)?;
+                let bitcoin = self.check_bitcoin_approval(&signed, role)?;
                 let actual = crate::swap_owner::native_context(&self.view)?;
                 let approval = crate::wallet_store::swap_owner_store::ApprovalData::approved(
                     &signed,
@@ -3683,7 +3631,13 @@ impl PndrOwnerBackend {
                     self.wallet.nam_owner()?.bytes(),
                     self.services.trusted_now()?,
                 )?;
-                self.wallet.store.retain_swap_approval(&approval)?;
+                if let Some((selection, scopes)) = bitcoin {
+                    self.wallet
+                        .store
+                        .retain_bitcoin_approval(&approval, selection, scopes)?;
+                } else {
+                    self.wallet.store.retain_swap_approval(&approval)?;
+                }
                 self.wallet.refresh_view(&mut self.view)?;
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
                 response.swap = Some(
@@ -3712,6 +3666,18 @@ impl PndrOwnerBackend {
                     .wallet
                     .store
                     .swap_approval(&full_id(&approval_id_hex)?)?;
+                let signed = cec_swap_core::nam_terms::SignedTerms::from_canonical(
+                    &cec_api::decode(&approval.agreement, 32768)
+                        .map_err(|_| WalletError::History)?,
+                )
+                .map_err(|_| WalletError::History)?;
+                if let Some((selection, scopes)) =
+                    self.check_bitcoin_approval(&signed, approval.role)?
+                {
+                    self.wallet
+                        .store
+                        .require_bitcoin_approval(&approval, selection, &scopes)?;
+                }
                 if self
                     .wallet
                     .store
@@ -3749,20 +3715,13 @@ impl PndrOwnerBackend {
                 let preimage = full_id(&preimage_hex)?;
                 if self.view.network_descriptor().swaps_s05_local()
                     || self.view.network_descriptor().swaps_s06_local()
+                    || self.view.network_descriptor().swaps_s07_local()
                 {
                     if native_only_test {
                         return Err(WalletError::Request);
                     }
                     let trade = self.wallet.store.swap_trade(&trade_id)?;
-                    let (mut adapter, _, _) = self.external_adapter(&trade)?;
-                    // Public knowledge remains protective after quote expiry,
-                    // reverted payout or a changed external token assumption.
-                    if adapter.observed_preimage().is_none() {
-                        adapter
-                            .scan_preimages()
-                            .map_err(|_| WalletError::RecoveryGuarded)?;
-                    }
-                    if adapter.observed_preimage().map(|p| p.secret()) != Some(&preimage) {
+                    if self.observed_external_preimage(&trade)? != preimage {
                         return Err(WalletError::RecoveryGuarded);
                     }
                 } else if !native_only_test {
@@ -3783,23 +3742,14 @@ impl PndrOwnerBackend {
                 fee,
             } => {
                 if !(self.view.network_descriptor().swaps_s05_local()
-                    || self.view.network_descriptor().swaps_s06_local())
+                    || self.view.network_descriptor().swaps_s06_local()
+                    || self.view.network_descriptor().swaps_s07_local())
                 {
                     return Err(WalletError::Network);
                 }
                 let trade_id = full_id(&trade_id_hex)?;
                 let trade = self.wallet.store.swap_trade(&trade_id)?;
-                let (mut adapter, _, _) = self.external_adapter(&trade)?;
-                if adapter.observed_preimage().is_none() {
-                    adapter
-                        .scan_preimages()
-                        .map_err(|_| WalletError::RecoveryGuarded)?;
-                }
-                let preimage = *adapter
-                    .observed_preimage()
-                    .ok_or(WalletError::RecoveryGuarded)?
-                    .secret();
-                drop(adapter);
+                let preimage = self.observed_external_preimage(&trade)?;
                 self.accept_swap(
                     command_id,
                     trade_id,

@@ -540,6 +540,21 @@ pub fn assemble_s06_pair(run: &Path, fd: i32, timeout_ms: u64) -> Result<Value> 
 
 // Routing only. The admitted genesis and signed codecs below authenticate all
 // authority; this selects the one S05 fixture before any private file is read.
+fn swaps_s07_assembly_scope(run: &Path, blocks: &Path, input: &Path, output: &Path) -> bool {
+    let Some(root) = run.parent() else {
+        return false;
+    };
+    cec_core::pndr_swaps_s07_binding::is_fixture_root(root)
+        && run.as_os_str() == root.join("native").as_os_str()
+        && [blocks, input, output].into_iter().all(|path| {
+            path.starts_with(root)
+                && path.to_str().is_some_and(|text| {
+                    text.split('/')
+                        .skip(1)
+                        .all(|part| !matches!(part, "" | "." | ".."))
+                })
+        })
+}
 fn swaps_s06_assembly_scope(run: &Path, blocks: &Path, input: &Path, output: &Path) -> bool {
     let Some(root) = run.parent() else {
         return false;
@@ -592,6 +607,7 @@ pub fn assemble(
     let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
     let s04 = cec_core::pndr_swaps_s04_binding::is_fixture_root(root);
     let s05 = swaps_s05_assembly_scope(run, blocks, input, output);
+    let swaps_s07 = swaps_s07_assembly_scope(run, blocks, input, output);
     let swaps_s06 = swaps_s06_assembly_scope(run, blocks, input, output);
     if (!p6
         && !p7
@@ -603,6 +619,7 @@ pub fn assemble(
         && !s06
         && !s04
         && !s05
+        && !swaps_s07
         && !swaps_s06
         && root
             != Path::new(
@@ -641,9 +658,11 @@ pub fn assemble(
         .as_str()
         .ok_or("P5_ASSEMBLY_OPERATION")?;
     // P6 and P7 relay handover data only. Its payments use normal owner submission.
-    if p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 || s05 || swaps_s06 {
+    if p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 || s05 || swaps_s06 || swaps_s07 {
         if !matches!(operation, "manifest" | "completion") || {
-            !(if swaps_s06 {
+            !(if swaps_s07 {
+                descriptor.swaps_s07_local()
+            } else if swaps_s06 {
                 descriptor.swaps_s06_local()
             } else if s05 {
                 descriptor.swaps_s05_local()
@@ -752,6 +771,41 @@ pub fn assemble(
 mod tests {
     use super::*;
 
+    #[test]
+    fn swaps_s07_assembly_selects_only_exact_native_scope_before_io() {
+        let root = Path::new(cec_core::pndr_swaps_s07_binding::RUN_ROOT);
+        let run = root.join("native");
+        let blocks = root.join("history");
+        let input = root.join("fee-assemble-input.json");
+        let output = root.join("fee-assemble-output.json");
+        assert!(swaps_s07_assembly_scope(&run, &blocks, &input, &output));
+        for other_run in [
+            root.join("other"),
+            root.join("native/child"),
+            root.parent().unwrap().join("r3/native"),
+            Path::new(cec_core::pndr_swaps_s04_binding::RUN_ROOT).join("native"),
+        ] {
+            assert!(!swaps_s07_assembly_scope(
+                &other_run, &blocks, &input, &output
+            ));
+        }
+        let other = root.parent().unwrap().join("r3/crossed.json");
+        for crossed in [
+            &other,
+            &root.join("../r3/crossed.json"),
+            &root.join("./input.json"),
+        ] {
+            assert!(!swaps_s07_assembly_scope(&run, crossed, &input, &output));
+            assert!(!swaps_s07_assembly_scope(&run, &blocks, crossed, &output));
+            assert!(!swaps_s07_assembly_scope(&run, &blocks, &input, crossed));
+        }
+        assert!(!swaps_s07_assembly_scope(
+            &Path::new(&format!("{}/native/", root.display())),
+            &blocks,
+            &input,
+            &output
+        ));
+    }
     #[test]
     fn swaps_s06_assembly_selects_only_exact_native_scope_before_io() {
         let root = Path::new(cec_core::pndr_swaps_s06_binding::RUN_ROOT);

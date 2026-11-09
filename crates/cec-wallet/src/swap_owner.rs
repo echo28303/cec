@@ -131,6 +131,17 @@ pub enum ExternalCommand {
         max_priority_fee_per_gas: u128,
         preimage_hex: Option<String>,
     },
+    PrepareBitcoin {
+        action: cec_swap_btc::nam::ExternalAction,
+    },
+    SignBitcoin {
+        attempt_id_hex: String,
+        preimage_hex: Option<String>,
+    },
+    ReplaceBitcoin {
+        attempt_id_hex: String,
+        fee_sats: u64,
+    },
     Sign {
         attempt_id_hex: String,
     },
@@ -175,6 +186,15 @@ impl ExternalCommand {
             | Self::Submit { attempt_id_hex }
             | Self::Query { attempt_id_hex }
             | Self::ContinueOriginal { attempt_id_hex } => hex_id(attempt_id_hex, 64),
+            Self::PrepareBitcoin { .. } => true,
+            Self::SignBitcoin {
+                attempt_id_hex,
+                preimage_hex,
+            } => hex_id(attempt_id_hex, 64) && preimage_hex.as_ref().is_none_or(|s| hex_id(s, 64)),
+            Self::ReplaceBitcoin {
+                attempt_id_hex,
+                fee_sats,
+            } => hex_id(attempt_id_hex, 64) && *fee_sats > 0,
             Self::TrackFunding { transaction_id_hex } => hex_id(transaction_id_hex, 64),
             Self::VerifyDelivery {
                 transaction_id_hex,
@@ -210,11 +230,32 @@ pub(crate) enum AbortDecision {
 /// incoming terms or command may appoint its RPC, code pins or signing key.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ExternalSelection {
+pub(crate) struct EvmSelection {
     pub rpc: std::net::SocketAddr,
     pub policy: cec_swap_base::nam::SelectedLocalPolicy,
     pub signer_key: crate::pndr_owner_runtime::PinnedFile,
     pub emergency_reserve: u128,
+}
+
+/// Preserve the existing EVM selection bytes while admitting one explicit
+/// Bitcoin backend. Unknown backend tags and cross-family fields refuse.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ExternalSelection {
+    Bitcoin(BitcoinSelection),
+    Evm(EvmSelection),
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BitcoinBackend {
+    Bitcoin,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BitcoinSelection {
+    pub backend: BitcoinBackend,
+    pub policy: cec_swap_btc::nam::SelectedLocalPolicy,
+    pub signer_key: crate::pndr_owner_runtime::PinnedFile,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

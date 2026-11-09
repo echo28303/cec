@@ -489,7 +489,8 @@ scripts explicitly label synthetic-native setup. Build closure is
 wallet dependency). The older send-only combination's reported S05 failure is
 not a passing baseline and is not advertised by S06. The support S06 report
 separates the actual full pair, second-token component, focused build results,
-reused S04/S05 evidence and unrun scopes. Stop before S07.
+reused S04/S05 evidence and unrun scopes. S07's separately selected Bitcoin lane
+is described below; it does not expand the EVM qualification.
 
 The interrupted r2 Fund has a separate selected controller,
 `scripts/swaps-s06-continue.py`. Its original-query phase authenticates fresh
@@ -514,6 +515,59 @@ funding-time checks remain required. The original node artifact and manifest,
 signing state, deadlines and both consumed handovers remain retained. Three
 further selected handovers cover this original Fund, Claim and onward payment;
 private peer diagnostics are captured before guarded cleanup even on failure.
+
+## S07 current local Bitcoin profile
+
+`cec-swap-btc::nam::LocalNamAdapter` accepts current `SignedTerms`, independent
+`ExpectedTerms` and `ApprovedNativeIntent` directly. It reuses the same opaque
+`cec-swap-base::nam::NativeFunding` verifier and the resident owner's protected
+native commands; the historical BTC Agreement/NativeCecLeg adapter is removed.
+Full 32-byte native asset identities and separate CEC fees remain unchanged.
+
+The independently pinned Bitcoin selection binds Core regtest's executable
+hashes/version, loopback endpoint, original datadir/wallet descriptor, non-genesis
+anchor, complete canonical witness script, distinct branch keys, fee reserves
+and implemented relay/finality policy. The owner's local signer must match its
+branch before approval. Payouts are P2WPKH of those selected keys. The native
+owner atomically binds the script, hashlock and its fee reserve to one approval
+before native funding, preventing another nonce from sharing the same backing
+or secret. Exact BTC input reservations also survive owner reopen, uncertainty
+and reorgs. New trades need independent unreserved scopes and inputs.
+
+Claim and Refund have exactly two inputs: the original principal HTLC and one
+distinct confirmed actor-owned P2WPKH fee coin. Output zero pays the full signed
+BTC principal; optional output one returns nondust actor change. Both SegWit-v0
+signatures use SIGHASH_ALL. Strict PSBT maps, full parents, finalized witnesses,
+transaction fields and actual vsize/fees are checked before release. Claim fees
+belong to the native contributor; funding/refund fees to the external contributor.
+Withdrawal is absent and its ceiling is zero. Same-branch RBF retains both
+inputs, full principal and destinations, reducing only actor change. Funding RBF,
+additional fee inputs and CPFP refuse.
+
+Unsigned intent/PSBT and reservations precede signatures; signed bytes and
+txid/wtxid precede attempted dispatch. Possible secret exposure precedes signing
+or secret-bearing transport. Every Claim write, including original retransmission
+and replacement, still requires the exclusive signed reveal cutoff. Query and
+canonical acknowledgement remain read-only after it. Retained public preimage
+knowledge survives RPC failure and reorgs and can authorize protective native
+Claim under current native authority even if BTC delivery failed. Pair success
+still requires canonical exact-principal delivery.
+
+Canonical observation verifies raw transactions, witnesses, blocks, ancestry and
+confirmations around one coherent fresh tip. Chain-only UTXOs and pending spends
+remain separate. Reorgs remove settled charges and restore unresolved obligations;
+one canonical winner pays once. Refund inclusion requires previous-block MTP
+strictly greater than timestamp locktime; equality is nonfinal. Claim has no
+on-chain expiry, so a mature or pending Refund does not settle branch competition.
+
+The fresh `SwapsS07Local` profile admits exactly S07/r1 with four validators,
+authenticated 12-second blocks and five-block epochs. The controller is
+`scripts/swaps-s07.py`; Core setup/preflight is `scripts/cec-swap-btc-local.py`.
+Builds and Core/fee/maturity components precede native funding. S04 native
+refund/recovery and S05 nonzero-NAM settlement retain their historical evidence.
+The S07 support report records actual A01–A04 outcomes, accounting and unrun
+scopes. No background coordinator, portable device-loss framework, public route
+activation or bounded crosschain-liveness claim is selected. Stop before S08.
 
 ## Selected S04 local scope and evidence boundary
 

@@ -811,6 +811,7 @@ name = "cec-swap-btc"
 version = "0.1.0"
 dependencies = [
  "bitcoin",
+ "cec-swap-base",
  "cec-swap-core",
  "ed25519-dalek",
  "hex",
@@ -869,6 +870,7 @@ dependencies = [
  "cec-nam",
  "cec-store",
  "cec-swap-base",
+ "cec-swap-btc",
  "cec-swap-core",
  "cec-wallet-catalog",
  "cec-wallet-keys",

@@ -83,6 +83,7 @@ enum ObserverProfile {
     S06,
     S07,
     SwapsS04,
+    SwapsS07,
 }
 
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
@@ -326,8 +327,30 @@ impl ApplicationGenesis {
             5,
         )
     }
-    /// A separate, descriptor-bound local permit selects S06 swaps native financial admission. An
+    /// A separate, descriptor-bound local permit selects S07 swaps native financial admission. An
     /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_swaps_s07_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_swaps_s07_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
     #[cfg(feature = "pndr-local-network-candidate")]
     pub fn load_swaps_s06_local(
         helper: &Path,
@@ -370,6 +393,31 @@ impl ApplicationGenesis {
             authorization,
             Arc::new(AtomicBool::new(false)),
             Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_swaps_s07_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            18,
         )
     }
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -887,7 +935,9 @@ impl ApplicationGenesis {
             deadline,
             // Selected swaps profiles use the same complete fixed-four observer capability.
             // Their descriptor, root, authorization schema and profile stay distinct.
-            if matches!(profile, 15 | 16 | 17) {
+            if profile == 18 {
+                ObserverProfile::SwapsS07
+            } else if matches!(profile, 15 | 16 | 17) {
                 ObserverProfile::SwapsS04
             } else if profile == 14 {
                 ObserverProfile::S06
@@ -899,6 +949,14 @@ impl ApplicationGenesis {
         if genesis.ledger.staking().is_none() {
             return Err(BootstrapError::Contract);
         }
+        if profile == 18
+            && genesis.ledger.staking().is_none_or(|staking| {
+                staking.config().epoch_blocks()
+                    != cec_core::pndr_s28_capacity::SwapsS07Local::EPOCH_BLOCKS
+            })
+        {
+            return Err(BootstrapError::Contract);
+        }
         if profile == 17
             && genesis.ledger.staking().is_none_or(|staking| {
                 staking.config().epoch_blocks()
@@ -908,6 +966,9 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         match profile {
+            18 => genesis
+                .ledger
+                .authorize_swaps_s07_local(authorization, expected_engine_sha256)?,
             17 => genesis
                 .ledger
                 .authorize_swaps_s06_local(authorization, expected_engine_sha256)?,
@@ -948,7 +1009,9 @@ impl ApplicationGenesis {
         }
         // NativeExecutable has already pinned the actual open observer against
         // this immutable build lock; bind that same identity to the selected exact permit.
-        let observer_lock: serde_json::Value = serde_json::from_slice(if profile == 17 {
+        let observer_lock: serde_json::Value = serde_json::from_slice(if profile == 18 {
+            include_bytes!("../../../artifacts/abci-observer-swaps-s07-lock.json").as_slice()
+        } else if profile == 17 {
             include_bytes!("../../../artifacts/abci-observer-swaps-s06-lock.json").as_slice()
         } else if matches!(profile, 15 | 16) {
             include_bytes!("../../../artifacts/abci-observer-swaps-s04-lock.json").as_slice()
@@ -1160,6 +1223,9 @@ impl ApplicationGenesis {
             ObserverProfile::SwapsS04 => {
                 NativeExecutable::pin_swaps_s04_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::SwapsS07 => {
+                NativeExecutable::pin_swaps_s07_controlled(helper, cancel.clone(), deadline)?
+            }
             ObserverProfile::S07 => {
                 NativeExecutable::pin_s07_controlled(helper, cancel.clone(), deadline)?
             }
@@ -1200,7 +1266,12 @@ impl ApplicationGenesis {
             trusted,
         )?;
         check_control(&cancel, deadline)?;
-        if matches!(observer, ObserverProfile::SwapsS04) != ledger.descriptor().swaps_local()
+        if matches!(
+            observer,
+            ObserverProfile::SwapsS04 | ObserverProfile::SwapsS07
+        ) != ledger.descriptor().swaps_local()
+            || matches!(observer, ObserverProfile::SwapsS07)
+                != ledger.descriptor().swaps_s07_local()
             || matches!(observer, ObserverProfile::S07) != ledger.descriptor().dpos_s07_core()
         {
             return Err(BootstrapError::Contract);

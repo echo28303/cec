@@ -20,6 +20,8 @@ const RESERVATION: &[u8] = b"p/swap-consumption/";
 const LOCK: &[u8] = b"swap-consumption-lock/";
 const EXPOSURE: &[u8] = b"p/swap-exposure/";
 const EXTERNAL_HISTORY: &[u8] = b"p/swap-external-history/";
+const BITCOIN_APPROVAL: &[u8] = b"p/swap-bitcoin-approval/";
+const BITCOIN_RESERVATION: &[u8] = b"p/swap-bitcoin-reservation/";
 const MAX_TRADES: usize = 64;
 
 fn bytes(s: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -658,6 +660,22 @@ struct ExposureData {
     preimage_digest: Id,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BitcoinApprovalData {
+    approval: Id,
+    owner: Id,
+    selection: Id,
+    scopes: Vec<Id>,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BitcoinReservationData {
+    approval: Id,
+    owner: Id,
+    scope: Id,
+}
+
 impl WalletStore {
     /// Registered history cannot silently become a fresh journal, even when
     /// both original directory trees are missing. Journal contents and retained
@@ -897,14 +915,52 @@ impl WalletStore {
         Ok(row)
     }
     pub(crate) fn retain_swap_approval(&mut self, row: &ApprovalData) -> Result<bool> {
+        self.retain_swap_approval_scoped(row, None)
+    }
+    /// The Bitcoin owner claims its script, hashlock and own fee reserve before
+    /// native funding can create another obligation against those same bytes.
+    pub(crate) fn retain_bitcoin_approval(
+        &mut self,
+        row: &ApprovalData,
+        selection: Id,
+        scopes: Vec<Id>,
+    ) -> Result<bool> {
+        if selection == [0; 32]
+            || scopes.len() != 3
+            || scopes.iter().any(|id| *id == [0; 32])
+            || scopes.iter().collect::<BTreeSet<_>>().len() != scopes.len()
+        {
+            return Err(WalletError::Request);
+        }
+        self.retain_swap_approval_scoped(
+            row,
+            Some(BitcoinApprovalData {
+                approval: row.id,
+                owner: row.owner,
+                selection,
+                scopes,
+            }),
+        )
+    }
+    fn retain_swap_approval_scoped(
+        &mut self,
+        row: &ApprovalData,
+        bitcoin: Option<BitcoinApprovalData>,
+    ) -> Result<bool> {
         self.check_native_writable()?;
         self.check_swap_approval(row)?;
-        if let Some(old) = self.optional::<ApprovalData>(&key(APPROVAL, &row.id))? {
-            return if old == *row {
-                Ok(false)
-            } else {
-                Err(WalletError::History)
-            };
+        let old = self.optional::<ApprovalData>(&key(APPROVAL, &row.id))?;
+        if old.as_ref().is_some_and(|old| old != row) {
+            return Err(WalletError::History);
+        }
+        if let Some(bitcoin) = &bitcoin {
+            self.check_bitcoin_scope_rows(bitcoin)?;
+            if old.is_some() {
+                self.require_bitcoin_approval(row, bitcoin.selection, &bitcoin.scopes)?;
+                return Ok(false);
+            }
+        } else if old.is_some() {
+            return Ok(false);
         }
         let rows = self.engine.prefix(
             APPROVAL,
@@ -917,6 +973,106 @@ impl WalletStore {
         }
         let mut batch = self.batch();
         batch.retained(key(APPROVAL, &row.id), row)?;
+        if let Some(bitcoin) = bitcoin {
+            batch.retained(key(BITCOIN_APPROVAL, &row.id), &bitcoin)?;
+            for scope in bitcoin.scopes {
+                batch.retained(
+                    key(BITCOIN_RESERVATION, &scope),
+                    &BitcoinReservationData {
+                        approval: row.id,
+                        owner: row.owner,
+                        scope,
+                    },
+                )?;
+            }
+        }
+        self.commit(batch)?;
+        Ok(true)
+    }
+    fn check_bitcoin_scope_rows(&mut self, row: &BitcoinApprovalData) -> Result<()> {
+        for scope in &row.scopes {
+            if let Some(old) =
+                self.optional::<BitcoinReservationData>(&key(BITCOIN_RESERVATION, scope))?
+            {
+                if old
+                    != (BitcoinReservationData {
+                        approval: row.approval,
+                        owner: row.owner,
+                        scope: *scope,
+                    })
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn require_bitcoin_approval(
+        &mut self,
+        approval: &ApprovalData,
+        selection: Id,
+        scopes: &[Id],
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        self.check_swap_approval(approval)?;
+        let row: BitcoinApprovalData = self.required(&key(BITCOIN_APPROVAL, &approval.id))?;
+        if row
+            != (BitcoinApprovalData {
+                approval: approval.id,
+                owner: approval.owner,
+                selection,
+                scopes: scopes.to_vec(),
+            })
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for scope in &row.scopes {
+            let actual: BitcoinReservationData = self.required(&key(BITCOIN_RESERVATION, scope))?;
+            if actual
+                != (BitcoinReservationData {
+                    approval: row.approval,
+                    owner: row.owner,
+                    scope: *scope,
+                })
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
+    }
+    /// Exact original and replacement inputs stay assigned to one approval.
+    /// Canonical consumption, UNKNOWN and reorgs never free them for a new trade.
+    pub(crate) fn reserve_bitcoin_inputs(&mut self, approval: Id, scopes: &[Id]) -> Result<bool> {
+        self.check_native_writable()?;
+        let binding: BitcoinApprovalData = self.required(&key(BITCOIN_APPROVAL, &approval))?;
+        let original = self.swap_approval(&approval)?;
+        self.require_bitcoin_approval(&original, binding.selection, &binding.scopes)?;
+        if scopes.is_empty()
+            || scopes.len() > 16
+            || scopes.iter().collect::<BTreeSet<_>>().len() != scopes.len()
+        {
+            return Err(WalletError::Request);
+        }
+        let mut missing = Vec::new();
+        for scope in scopes {
+            let row = BitcoinReservationData {
+                approval,
+                owner: original.owner,
+                scope: *scope,
+            };
+            match self.optional::<BitcoinReservationData>(&key(BITCOIN_RESERVATION, scope))? {
+                Some(old) if old != row => return Err(WalletError::RecoveryGuarded),
+                Some(_) => (),
+                None => missing.push(row),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let mut batch = self.batch();
+        for row in missing {
+            batch.retained(key(BITCOIN_RESERVATION, &row.scope), &row)?;
+        }
         self.commit(batch)?;
         Ok(true)
     }
@@ -1316,6 +1472,53 @@ impl WalletStore {
                 return Err(WalletError::Artifact);
             }
             self.check_swap_approval(&row)?;
+        }
+        let bitcoin = self.engine.prefix(
+            BITCOIN_APPROVAL,
+            None,
+            MAX_TRADES + 1,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if bitcoin.next.is_some() || bitcoin.rows.len() > MAX_TRADES {
+            return Err(WalletError::Limit);
+        }
+        for (k, raw) in bitcoin.rows {
+            let row: BitcoinApprovalData = decode(&raw)?;
+            if k != key(BITCOIN_APPROVAL, &row.approval)
+                || row.selection == [0; 32]
+                || row.scopes.len() != 3
+                || row.scopes.iter().collect::<BTreeSet<_>>().len() != 3
+            {
+                return Err(WalletError::History);
+            }
+            let approval = self.swap_approval(&row.approval)?;
+            self.require_bitcoin_approval(&approval, row.selection, &row.scopes)?;
+        }
+        let mut cursor = None;
+        let mut bitcoin_input_count = 0usize;
+        loop {
+            let page = self.engine.prefix(
+                BITCOIN_RESERVATION,
+                cursor.as_ref(),
+                indexed_store::MAX_PAGE_ROWS,
+                indexed_store::MAX_PAGE_BYTES,
+            )?;
+            bitcoin_input_count += page.rows.len();
+            if bitcoin_input_count > MAX_TRADES * 20 {
+                return Err(WalletError::Limit);
+            }
+            for (k, raw) in page.rows {
+                let row: BitcoinReservationData = decode(&raw)?;
+                let binding: BitcoinApprovalData =
+                    self.required(&key(BITCOIN_APPROVAL, &row.approval))?;
+                if k != key(BITCOIN_RESERVATION, &row.scope) || row.owner != binding.owner {
+                    return Err(WalletError::History);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
         }
         let rows =
             self.engine
