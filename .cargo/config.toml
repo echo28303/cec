@@ -1,7 +1,7 @@
 [build]
-# Conservative direct-Cargo fallback. Cargo cannot read the JSON policy; named
-# launchers override this through CARGO_BUILD_JOBS after resolving that policy.
-jobs = 6
+# Standing owner default for direct Cargo builds. Named launchers resolve the
+# shared resource policy and reduce this budget for actual resource constraints.
+jobs = 16
 
 [env]
 # The named launchers set this from ../cec-support/config/resource-policy.json.

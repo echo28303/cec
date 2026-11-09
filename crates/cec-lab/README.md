@@ -52,6 +52,37 @@ aggregate budgets. The pinned Rust generator validates the current plan before
 run creation or key provisioning; the removed predecessor receiver schema and
 indexed-wallet initialization are not used.
 
+## Fresh local timing
+
+Ordinary new isolated chains default to **12,000 ms per block**. For new
+epoch-capable journeys compatible with the existing authenticated `DposS06Local`
+contract, select its **five-block epochs** through the maintained
+[`scripts/dpos-s06.py`](../../scripts/dpos-s06.py) constructor or its existing
+View/W03 wrappers, such as [`scripts/view-s03.py`](../../scripts/view-s03.py).
+Reuse this selection instead of adding another profile or shortening retained
+run timers. At this cadence, five blocks have a nominal duration of 60 seconds;
+proofs, startup and recovery still need their own measured budgets.
+
+The [`local-plan.json`](examples/local-plan.json) template supplies the 12,000 ms
+operational interval only. It has no staking/profile selection and therefore
+does not define an epoch length. Copying it or changing its interval does not
+select five-block epochs. The S06 constructor also supplies `dpos_s06`, the
+compiled `dpos_s06_local_profile_hex`, exact owner/worker bindings, resource
+policy and optional-selection budget before initialization. The Rust generator
+validates these together and emits `cec-network-dpos-s06-local-v3` with its
+authenticated staking selection. View additionally checks the authenticated
+genesis profile's five-block epoch result before starting native signing.
+
+Existing exact fresh-root selectors and reviewed guard/artifact requirements
+still apply. These constructors support their named compatible scopes; this
+default does not make arbitrary new roots valid. A new scope must have its own
+compatible binding before it can use the profile. Preserve signed historical
+runs and their original clocks, genesis, keys and state. Intentional specialized
+S07 one-second fixtures retain their selected cadence. `SwapsS04Local` retains
+its distinct fixed-four profile and 240-block epochs, even though its block
+interval is also 12,000 ms. Current S12 preparation explicitly selects its own
+60,000 ms interval and remains separate from the ordinary fresh-chain default.
+
 ## Controller procedures
 
 These are **source-checked forms for separately authorized development**, not

@@ -14,7 +14,7 @@
     "max_checkpoint_transactions": 1024
   },
   "local": {
-    "checkpoint_interval_ms": 15000,
+    "checkpoint_interval_ms": 12000,
     "proof_workers": 2,
     "verification_workers": 1,
     "node_proof_threads": 1,
