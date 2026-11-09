@@ -80,6 +80,14 @@ def select(args):
          and cleanup['native_stop_complete'] and not cleanup['success']
          and cleanup['cleanup_overrun_seconds'] == 0,'R3_ORIGINAL_GUARDED_FAILURE')
     need(not (ROOT/(stem+'-started.json')).exists(),'R3_SELECTED_ONE_USE')
+    if args.action == 'continue':
+        name = 'cleanup-1794199722695340105.json'
+        need(name in value['retained_files'],'R3_SUCCESSFUL_QUERY_CLEANUP_PIN')
+        query_cleanup = read(ROOT/name)
+        need(query_cleanup['scope'] == 'r3-original-fund-query' and query_cleanup['success']
+             and query_cleanup['native_stop_complete'] and query_cleanup['cleanup_overrun_seconds'] == 0
+             and query_cleanup['original_parent_deadline_ns'] == CONTROLLER_END,
+             'R3_QUERY_GUARDED_STOP')
     return value
 
 def journey_class(original):
@@ -124,6 +132,8 @@ def journey_class(original):
                  and actor['outcome'] == 'stopped' and actor['terminal_error'] is None
                  and all(actor[k] == 0 for k in ('proof_jobs_started','network_jobs_started','worker_failures')),
                  'R3_EXACT_HEALTHY_ORIGINAL_QUERY')
+            expected_owner = self.selection.get('prior_query_owner_sha256',self.roles['wallet_test']['sha256_hex'])
+            need(query['owner_executable']['sha256_hex'] == expected_owner,'R3_QUERY_EXECUTABLE_BINDING')
             need(financial['command_id'] == COMMAND and financial['branch'] == 1 and financial['fee'] == 1
                  and financial['proof_dispatched'] and not financial['possibly_exposed'],'R3_ORIGINAL_FINANCIAL_CAPTURE')
             return financial

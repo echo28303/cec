@@ -31,8 +31,8 @@ const R3_FUND_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r3";
 const R3_FUND_COMMAND: &str = "01fa01c769217ce8c5fd1c87f61dcba1";
 const R3_FUND_NATIVE: &str = "1b3af3729c47e5e3498060750ccbb0a42714218f55cb10e953ae6f832a560d4f";
-// Filled only from the authenticated original query capture before selection.
-const R3_FUND_TRADE: &str = "PENDING_AUTHENTICATED_ORIGINAL_QUERY";
+// Exact authenticated original r3 query capture; no retained payment is replaced.
+const R3_FUND_TRADE: &str = "5feb9fad58bc3f6b1dc5f7f1e0a252cef826fbd8f378b8fbe357e34f574bbbc8";
 const R3_FUND_APPROVAL: &str = "ed33fb7d528d62f94e163b60e5c54172120360c97646c8c028f466e34f53bad5";
 const R3_FUND_CLAIMANT: &str = "4d2adccdd8d2fbf86693bc5fe4e14b9482fc1e07e72b47aa0fabc4dac80d6d35";
 const R3_FUND_PHASE_DEADLINE: u64 = 494562879543840;
