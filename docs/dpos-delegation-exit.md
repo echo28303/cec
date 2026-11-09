@@ -1046,6 +1046,26 @@ replays the original H15 history with no new proof/signature/writer and checks
 the incumbent archive. The complete moved-owner archive remains an explicit
 fixture gate; neither missing rows nor an opening are fabricated. Exact results
 and timings belong to the appended P4 report.
+
+The subsequently authorized fresh archive component stopped **before signing**
+at the maintained sender boundary. The existing `dpos_redeem_spend` component
+helper uses the real reserve/retain store methods, but supplies synthetic delivery
+DATA and constructs accepted import associations itself. It therefore cannot
+satisfy the new requirement to confirm through the maintained sender without
+hand-inserted acceptance. Production `pndr_inspect_inclusion` and
+`pndr_complete_nam_changes` require a protected `VerifiedIncremental` selection,
+exact private generation, authenticated frames and note eligibility. The fixture's
+`component_create` store has no native joint head; its genuine `VerifiedReplay`
+cannot supply that protected capability. The lower-level store methods do not
+replace these checks. The one-output self-payment also requires its real recipient
+intake: the closed component inventory currently accepts owned sender change,
+not a self-recipient leg. No output, fee or funding was changed to evade either
+boundary. A maintained in-process path preserving those checks is the missing
+prerequisite; no new economic decision is needed. The fixture correction and
+fresh full-archive endpoint remain unimplemented/unrun, and the one fresh signed
+history allowance is unused. The original financial success, full-test FAIL and
+incumbent observation retain their original identities and scope.
+
 These checks support the source argument; they are not exhaustive histories or
 formal verification. True zero source, destination insolvency/zero supply,
 eligibility and H01 remain separate. QN01 does not prove universal emitted-move
