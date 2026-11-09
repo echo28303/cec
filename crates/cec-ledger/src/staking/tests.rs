@@ -1836,8 +1836,17 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
         assert_eq!(s.diagnostics_for(id).unwrap().funded_rewards, 0);
     }
     let lifetime_bound = codec::capacity_bytes(32, 32, 32, EPOCH).unwrap();
-    assert_eq!(lifetime_bound, 16_615_704);
+    // The pre-entry layout was 16_615_704 bytes. Each of 32 pools now also
+    // encodes a u32 payout-row count, u128 funded deposits and u64 unbonded
+    // units (28 bytes); at most 4096 claim-occupied payout rows each encode
+    // a u16 height offset and u64 atoms (10 bytes). This expectation comes
+    // from those wire fields, independently of capacity_bytes' formula.
+    assert_eq!(lifetime_bound, 16_657_560);
     assert!(lifetime_bound <= MAX_STATE_BYTES);
+    assert_eq!(MAX_STATE_BYTES - lifetime_bound, 119_656);
+    // The same 32-member envelope with five-block epochs exceeds the cap:
+    // the extra retained authority vectors must refuse, not raise the cap.
+    assert_eq!(codec::capacity_bytes(32, 32, 32, 5), Err(Reject::Bounds));
     assert!(codec::capacity_bytes(0, 0, 0, EPOCH).is_err());
     let id = s.pool_ids()[1];
     for field in [0, 1] {
