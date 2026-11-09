@@ -200,6 +200,8 @@ class Journey(native.Journey):
         controller,recovery = self.capture.deadline_ns,self.recovery_deadline_ns
         self.capture.deadline_ns = min(controller,int(deadline*10**9))
         self.recovery_deadline_ns = min(recovery,self.capture.deadline_ns)
+        started = time.monotonic_ns()
+        trace = dict(started_monotonic_ns=started,history=[])
         nodes = self.run.manifest['validators']
         def statuses():
             return [self.fee_control(node,'status') for node in nodes]
@@ -207,12 +209,29 @@ class Journey(native.Journey):
             return len(rows) == 4 and all(r['consensus_ready'] and not r['sealed']
                 and r['pending_transition_id_hex'] is None and r['pending_transition_b64'] is None
                 and not r.get('halted',False) for r in rows)
+        def capture_history(through):
+            before = time.monotonic_ns()
+            try:
+                self.history(through)
+            finally:
+                trace['history'].append(dict(through=through,elapsed_ms=(time.monotonic_ns()-before)//10**6))
+        def record_status(label,rows):
+            trace[label] = [{k:r.get(k) for k in ('consensus_ready','financial_ready','sealed',
+                'effective_authority_hex','financial_authority_hex','installed_root_hex','pending_transition_id_hex')} for r in rows]
         try:
             need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
             rows = self.until(statuses,clean,'S06_CLEAN_BEFORE_HANDOVER',seconds=120)
             if all(r['financial_ready'] for r in rows):
                 need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
                 return
+            # Catch up the old proof/protection interval before selecting a
+            # window; history waits for a signed successor on uncached prefixes.
+            self.fee_height = max(1,self.height()-1)
+            capture_history(self.fee_height+1)
+            rows = self.until(statuses,clean,'S06_CLEAN_AFTER_HISTORY',seconds=120)
+            record_status('baseline_statuses',rows)
+            need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
+            if all(r['financial_ready'] for r in rows): return
             baseline = {r['effective_authority_hex'] for r in rows}
             need(len(baseline) == 1,'S06_COMMON_AUTHORITY')
             def observe():
@@ -223,16 +242,27 @@ class Journey(native.Journey):
                 and values[0]['effective_authority_hex'] not in baseline,
                 'S06_NEW_COMMON_AUTHORITY_WINDOW',seconds=90)
             window = rows[0]['effective_authority_hex']
-            self.fee_height = max(1,self.height()-1)
-            self.history(self.fee_height+1)
+            trace['window'] = window
+            record_status('window_statuses',rows)
+            authority = bytes.fromhex(window)
+            need(len(authority) == 40,'S06_WINDOW_AUTHORITY_TAG')
+            self.fee_height = int.from_bytes(authority[:8],'little')-1
+            need(0 < self.fee_height < 4096,'S06_WINDOW_REFERENCE')
+            capture_history(self.fee_height+1)
             before = statuses()
+            record_status('before_handover_statuses',before)
             need(clean(before) and all(r['effective_authority_hex'] == window for r in before),
                  'S06_WINDOW_STILL_CURRENT')
             self.fee_ready()
             after = statuses()
+            record_status('after_handover_statuses',after)
             need(clean(after) and all(r['financial_ready'] for r in after),
                  'S06_HANDOVER_READY')
             need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
+        except BaseException as error:
+            trace.update(failure=str(error),elapsed_ms=(time.monotonic_ns()-started)//10**6)
+            self.fee_record('s06-readiness-failure',trace)
+            raise
         finally:
             self.capture.deadline_ns,self.recovery_deadline_ns = controller,recovery
 
@@ -439,6 +469,37 @@ class Journey(native.Journey):
             head={k:head[k] for k in ('number','hash','timestamp')},operator_setup_transactions=deployment['setup_transactions'],
             operator_setup_gas_paid_wei=operator_paid,operator_eth_after=operator_after))
 
+    def complete_after_fund(self,evm,chain,deployment,trade,fund_tx):
+        timing = read(ROOT/'trade.json')['terms']['timing']
+        approval = read(ROOT/'results/approve-bob.json')['response']['swap']['approval_id_hex']
+        self.snapshot('native-funded',(2,1))
+        imported = self.command('native-import',1,dict(op='import_escrow',approval_id_hex=approval,
+            funder_root_hex=self.root_id(2),funding_tx_hex=fund_tx,frame_b64=''))
+        need(imported['trade_id_hex'] == trade,'S06_ORIGINAL_IMPORTED_TRADE')
+        external_fund,_ = self.transact('external-fund',1,trade,'Fund')
+        self.external('carol-track-original-funding',2,trade,dict(operation='track_funding',transaction_id_hex=external_fund['transaction_id_hex']))
+        self.require_tail_budget(timing,disclosure=True)
+        secret = (ROOT/'w/r/swap-secret').read_bytes().hex()
+        self.transact('external-claim',2,trade,'Claim',secret)
+        self.external('bob-observe-public-preimage',1,trade,dict(operation='observe'))
+        # Protection follows valid observed exposure before withdrawal;
+        # complete-pair delivery still requires the actual withdrawal.
+        claimed = self.command('native-claim',1,dict(op='protective_claim',command_id=self.command_id('native-claim'),trade_id_hex=trade,fee=1))
+        claim_tx = claimed['transaction_id_hex']; self.included(claim_tx)
+        self.transact('external-withdraw',2,trade,'Withdraw',interrupt=True)
+        payout = self.payout('native-payout',1,claim_tx,CEC,40)
+        onward,rows = self.transfer(payout)
+        carol = self.snapshot('final-carol',(2,),height=rows[0]['height'])[0]
+        final = [rows[1],rows[0],carol]
+        need([int(r['balances'].get(CEC,0)) for r in final] == [1039,29,29],'S06_FINAL_PRINCIPAL_AND_THREE_FEES')
+        external = {actor:self.external('final-external-'+actor,owner,trade,dict(operation='status')) for owner,actor in ((2,'carol'),(1,'bob'))}
+        self.check_external_accounting(evm,chain,deployment,external)
+        cut = final[0]['height']; self.history(cut+1)
+        save(ROOT/'journey-completion.json',dict(status='COMPLETE_PENDING_REPLAY',scope='S06 selected local CEC/native ETH implementation',asset_hex=CEC,
+            checked_height=cut,signed_successor=cut+1,native_transactions=[fund_tx,claim_tx,onward],native_fees=3,
+            original_payout=payout,external=external,final_snapshots=['s06-native-onward-received-reopened-owner-0-snapshot.json',
+            's06-native-onward-received-reopened-owner-1-snapshot.json','s06-final-carol-reopened-owner-2-snapshot.json']))
+
     def execute(self):
         # Mandatory actual-profile/engine-genesis/observer-lock check before
         # clocks, EVM or native services, repeated after immutable selection.
@@ -486,33 +547,8 @@ class Journey(native.Journey):
                 funding = self.command('native-fund',2,dict(op='fund',command_id=self.command_id('native-fund'),
                     approval_id_hex=approvals['carol'],claimant_root_hex=self.root_id(1),fee=1))
                 trade,fund_tx = funding['trade_id_hex'],funding['transaction_id_hex']
-                self.included(fund_tx); self.snapshot('native-funded',(2,1))
-                imported = self.command('native-import',1,dict(op='import_escrow',approval_id_hex=approvals['bob'],
-                    funder_root_hex=self.root_id(2),funding_tx_hex=fund_tx,frame_b64=''))
-                need(imported['trade_id_hex'] == trade,'S06_ORIGINAL_IMPORTED_TRADE')
-                external_fund,_ = self.transact('external-fund',1,trade,'Fund')
-                self.external('carol-track-original-funding',2,trade,dict(operation='track_funding',transaction_id_hex=external_fund['transaction_id_hex']))
-                self.require_tail_budget(timing,disclosure=True)
-                secret = (ROOT/'w/r/swap-secret').read_bytes().hex()
-                self.transact('external-claim',2,trade,'Claim',secret)
-                self.external('bob-observe-public-preimage',1,trade,dict(operation='observe'))
-                # Protection follows valid observed exposure before withdrawal;
-                # complete-pair delivery still requires the actual withdrawal.
-                claimed = self.command('native-claim',1,dict(op='protective_claim',command_id=self.command_id('native-claim'),trade_id_hex=trade,fee=1))
-                claim_tx = claimed['transaction_id_hex']; self.included(claim_tx)
-                self.transact('external-withdraw',2,trade,'Withdraw',interrupt=True)
-                payout = self.payout('native-payout',1,claim_tx,CEC,40)
-                onward,rows = self.transfer(payout)
-                carol = self.snapshot('final-carol',(2,),height=rows[0]['height'])[0]
-                final = [rows[1],rows[0],carol]
-                need([int(r['balances'].get(CEC,0)) for r in final] == [1039,29,29],'S06_FINAL_PRINCIPAL_AND_THREE_FEES')
-                external = {actor:self.external('final-external-'+actor,owner,trade,dict(operation='status')) for owner,actor in ((2,'carol'),(1,'bob'))}
-                self.check_external_accounting(evm,chain,deployment,external)
-                cut = final[0]['height']; self.history(cut+1)
-                save(ROOT/'journey-completion.json',dict(status='COMPLETE_PENDING_REPLAY',scope='S06 selected local CEC/native ETH implementation',asset_hex=CEC,
-                    checked_height=cut,signed_successor=cut+1,native_transactions=[fund_tx,claim_tx,onward],native_fees=3,
-                    original_payout=payout,external=external,final_snapshots=['s06-native-onward-received-reopened-owner-0-snapshot.json',
-                    's06-native-onward-received-reopened-owner-1-snapshot.json','s06-final-carol-reopened-owner-2-snapshot.json']))
+                self.included(fund_tx)
+                self.complete_after_fund(evm,chain,deployment,trade,fund_tx)
                 success = True
         finally:
             self.capture.deadline_ns = self.total_deadline_ns

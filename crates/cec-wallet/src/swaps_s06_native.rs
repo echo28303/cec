@@ -21,6 +21,176 @@ fn identity(root: &Path) -> Check {
 }
 
 impl Run {
+    /// Fresh-history observation of the original r3 Fund after its pre-write
+    /// handover refusal. It can only query the retained SDK request.
+    fn s06_r3_original_fund_query(&self, target: u64) -> Check {
+        const COMMAND: &str = "01fa01c769217ce8c5fd1c87f61dcba1";
+        const REQUEST_HASH: &str =
+            "4384dd348799e3273b0d84b663f544982ae1c12417c6003fae052e438de235a6";
+        const FUND_END: u64 = 494562879543840;
+        const CONTROLLER_END: u64 = 501227469520553;
+        let name = "native-fund-original-query";
+        let actor_label = "s06-native-fund-original-query";
+        let output = self.root.join("results/native-fund-original-query.json");
+        let financial = self
+            .root
+            .join("results/native-fund-original-query-financial.json");
+        let started = self
+            .root
+            .join("results/native-fund-original-query-started.json");
+        need(
+            self.root
+                == Path::new(
+                    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r3",
+                )
+                && self.swaps_s06_journey()
+                && !output.exists()
+                && !financial.exists()
+                && !started.exists()
+                && std::env::var_os("CEC_SWAPS_S06_FUND_CONTINUATION").is_none(),
+            "S06_R3_QUERY_EXACT_ONCE_WITHOUT_FINANCIAL_CAPABILITY",
+        )?;
+        need(
+            read(&self.root.join("requests/native-fund.retained"), 64)? == COMMAND.as_bytes(),
+            "S06_R3_QUERY_RETAINED_ID",
+        )?;
+        let request: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("requests/native-fund.json"), 65536)?),
+            "S06_R3_QUERY_REQUEST",
+        )?;
+        need(
+            request["owner"] == 2
+                && request["operation"]["op"] == "fund"
+                && request["operation"]["command_id"] == COMMAND
+                && request["operation"]["approval_id_hex"]
+                    == "ed33fb7d528d62f94e163b60e5c54172120360c97646c8c028f466e34f53bad5"
+                && request["operation"]["claimant_root_hex"]
+                    == "4d2adccdd8d2fbf86693bc5fe4e14b9482fc1e07e72b47aa0fabc4dac80d6d35"
+                && request["operation"]["fee"] == 1,
+            "S06_R3_QUERY_ORIGINAL_FUND",
+        )?;
+        let parent: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("controller-parent.json"), 4096)?),
+            "S06_R3_QUERY_PARENT",
+        )?;
+        let phase_parent: Value = ck(
+            serde_json::from_slice(&read(
+                &self
+                    .root
+                    .join("captures/s06-command-native-fund/native-ready-parent.json"),
+                4096,
+            )?),
+            "S06_R3_QUERY_PHASE_PARENT",
+        )?;
+        let boot = ck(
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+            "S06_R3_QUERY_BOOT",
+        )?;
+        need(
+            parent["schema"] == "cec-swaps-s06-parent-v1"
+                && parent["boot_id"] == boot.trim()
+                && parent["deadline_monotonic_ns"] == CONTROLLER_END
+                && parent["cleanup_reserve_seconds"] == 480
+                && phase_parent["boot_id"] == boot.trim()
+                && phase_parent["capture"] == "s06-command-native-fund"
+                && phase_parent["deadline_monotonic_ns"] == FUND_END,
+            "S06_R3_QUERY_UNCHANGED_PARENTS",
+        )?;
+        let wait: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("captures/s06-command-native-fund/wait.json"),
+                4096,
+            )?),
+            "S06_R3_QUERY_FAILED_WAIT",
+        )?;
+        let stderr = read(
+            &self.root.join("captures/s06-command-native-fund/stderr"),
+            262144,
+        )?;
+        need(
+            wait["actual_exit"] == -15
+                && wait["timed_out"] == false
+                && wait["native_ready_handoff"] == true
+                && stderr
+                    .windows(b"write_guard_count=0".len())
+                    .any(|v| v == b"write_guard_count=0"),
+            "S06_R3_QUERY_RETAINED_PREWRITE_FAILURE",
+        )?;
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                && clock.tv_sec >= 0
+                && clock.tv_nsec >= 0,
+            "S06_R3_QUERY_CLOCK",
+        )?;
+        let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+        let remaining = u128::from(FUND_END)
+            .checked_sub(now)
+            .filter(|n| *n > 0)
+            .ok_or("S06_R3_QUERY_ORIGINAL_PARENT_EXPIRED")?;
+        let deadline = fees::phase_deadline()?.min(
+            Instant::now()
+                + Duration::from_nanos(
+                    u64::try_from(remaining).map_err(|_| "S06_R3_QUERY_ORIGINAL_PARENT_EXPIRED")?,
+                ),
+        );
+        let executable = pin(&ck(std::env::current_exe(), "S06_R3_QUERY_EXECUTABLE")?)?;
+        save(
+            &started,
+            &json!({"schema":"cec-swaps-s06-r3-original-fund-query-started-v1","command_id":COMMAND,
+            "owner":2,"target":target,"controller_deadline_monotonic_ns":CONTROLLER_END,
+            "original_phase_deadline_monotonic_ns":FUND_END,"owner_executable":executable}),
+        )?;
+        let config = self.config(2, target, true)?;
+        {
+            let services = self.services(&config)?;
+            let mut state = self.published_until(2, &config, Some(deadline))?;
+            ck(
+                services.refresh_swaps_history(&mut state.wallet, &mut state.view, deadline),
+                "S06_R3_QUERY_FRESH_HISTORY",
+            )?;
+        }
+        let response = self.actor_until(2,target,true,actor_label,Some(deadline),None,|client,_| {
+            let retained = ck(client.load(COMMAND),"S06_R3_QUERY_LOAD_ORIGINAL")?;
+            need(retained.local_request_id() == COMMAND && retained.request_sha256_hex() == REQUEST_HASH,
+                "S06_R3_QUERY_EXACT_SDK_REQUEST")?;
+            let response = ck(client.query_original(&retained),"S06_R3_QUERY_ORIGINAL_ONLY")?;
+            Ok(json!({"schema":"cec-swaps-s06-r3-original-fund-query-v1","observation_only":true,
+                "local_request_id":COMMAND,"request_sha256":REQUEST_HASH,"owner_executable":executable,
+                "response":response}))
+        })?;
+        let report: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("{actor_label}-actor.json")),
+                16384,
+            )?),
+            "S06_R3_QUERY_REPORT",
+        )?;
+        need(
+            report["outcome"] == "stopped"
+                && report["terminal_error"].is_null()
+                && report["proof_jobs_started"] == 0
+                && report["network_jobs_started"] == 0
+                && report["worker_failures"] == 0,
+            "S06_R3_QUERY_HEALTHY_ZERO_JOBS",
+        )?;
+        self.swaps_command_capture(2, target, name, COMMAND, None)?;
+        let capture: Value = ck(
+            serde_json::from_slice(&read(&financial, 262144)?),
+            "S06_R3_QUERY_FINANCIAL",
+        )?;
+        need(
+            capture["command_id"] == COMMAND
+                && capture["branch"] == 1
+                && capture["fee"] == 1
+                && capture["proof_dispatched"] == true
+                && capture["possibly_exposed"] == false
+                && Instant::now() < deadline,
+            "S06_R3_QUERY_RETAINED_ORIGINAL_CAPTURE",
+        )?;
+        save(&output, &response)
+    }
+
     /// Observe only the original interrupted r2 Fund. The retained SDK request
     /// selects CommandStatus; this path never delivers or continues a command.
     fn s06_original_fund_query(&self, target: u64, attempt: u8) -> Check {
@@ -988,6 +1158,7 @@ fn native_swaps_s06_phase() {
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "trade-requests" => run.s06_trade_requests(target),
+            "query-original-fund-r3" => run.s06_r3_original_fund_query(target),
             "query-original-fund" => run.s06_original_fund_query(target, 0),
             "query-original-fund-socket-corrected" => run.s06_original_fund_query(target, 1),
             "query-original-fund-after-admission" => run.s06_fund_post_admission_query(target),

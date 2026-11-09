@@ -77,6 +77,58 @@ class DriverChecks(unittest.TestCase):
             # the real adapter still owns signed reveal/backing-time checks.
             journey.require_tail_budget(timing,disclosure=True)
 
+    def test_readiness_catches_up_before_window_and_refuses_races(self):
+        def tag(height): return (height.to_bytes(8,'little')+bytes([height])*32).hex()
+        def statuses(height,ready=False):
+            return [dict(consensus_ready=True,financial_ready=ready,sealed=False,
+                pending_transition_id_hex=None,pending_transition_b64=None,
+                effective_authority_hex=tag(height),financial_authority_hex=tag(height if ready else 1)) for _ in range(4)]
+        for case in ('success','history-race','final-race','expired-before-work','expires-during-status'):
+            with self.subTest(case=case):
+                journey = driver.Journey.__new__(driver.Journey)
+                journey.capture = SimpleNamespace(deadline_ns=300*10**9)
+                journey.recovery_deadline_ns = 250*10**9
+                journey.run = SimpleNamespace(manifest={'validators':list(range(4))})
+                clock = [200*10**9 if case == 'expired-before-work' else 1]
+                banks = [statuses(72,case == 'expires-during-status'),statuses(77),statuses(77),statuses(82),
+                         statuses(87 if case == 'history-race' else 82),
+                         statuses(87 if case == 'final-race' else 82,case != 'final-race')]
+                events,failures,calls = [],[],[0]
+                def control(node,kind):
+                    self.assertEqual(kind,'status')
+                    row = banks[calls[0]//4][node]
+                    calls[0] += 1
+                    if case == 'expires-during-status' and node == 3: clock[0] = 200*10**9
+                    return row
+                def until(action,predicate,code,seconds):
+                    events.append(code)
+                    for _ in range(3):
+                        value = action()
+                        if predicate(value): return value
+                    self.fail(code)
+                journey.fee_control,journey.until = control,until
+                journey.height = lambda:76
+                journey.history = lambda through:events.append(('history',through))
+                journey.fee_ready = lambda:events.append('handover')
+                journey.fee_record = lambda label,value:failures.append((label,value))
+                expected = {'history-race':'S06_WINDOW_STILL_CURRENT','final-race':'S06_HANDOVER_READY',
+                    'expired-before-work':'S06_ORIGINAL_READY_PARENT_EXPIRED',
+                    'expires-during-status':'S06_ORIGINAL_READY_PARENT_EXPIRED'}.get(case)
+                with mock.patch.object(driver.time,'monotonic_ns',side_effect=lambda:clock[0]):
+                    if expected:
+                        with self.assertRaisesRegex(RuntimeError,expected): journey.financial_ready(200)
+                    else: journey.financial_ready(200)
+                self.assertEqual((journey.capture.deadline_ns,journey.recovery_deadline_ns),(300*10**9,250*10**9))
+                if case in ('success','history-race','final-race'):
+                    self.assertLess(events.index(('history',76)),events.index('S06_NEW_COMMON_AUTHORITY_WINDOW'))
+                    self.assertIn(('history',82),events)
+                self.assertEqual(events.count('handover'),int(case in ('success','final-race')))
+                self.assertEqual(len(failures),int(expected is not None))
+                if case == 'history-race':
+                    self.assertEqual(failures[0][1]['window'],tag(82))
+                    self.assertEqual(failures[0][1]['before_handover_statuses'][0]['effective_authority_hex'],tag(87))
+                if case == 'expired-before-work': self.assertEqual(calls[0],0)
+
     def withdrawal(self,delivered=True,substituted=False):
         journey = driver.Journey.__new__(driver.Journey)
         journey.plan = driver.default_plan()

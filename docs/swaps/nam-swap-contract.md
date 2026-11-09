@@ -469,6 +469,15 @@ original 30 note, receives 40 and consumes that payout alone for 39 to Alice
 history, exact original input identities and snapshots must establish final
 1039/29/29 CEC plus three fees; these expectations are not evidence themselves.
 
+The r3 pre-write refusal exposed a signed-successor wait inside that short
+window. Bulk current-history catch-up now precedes window selection; inside the
+window the controller requests only the authenticated authority's reference tail,
+then retains all fresh readiness checks. A separately pinned r3 query observes
+the exact retained original Fund with zero proof/network jobs. Its one-use Fund
+continuation binds that query, the original protected candidate and failed actor,
+and the unchanged original phase/controller deadlines. It cannot create a new
+Fund, proof, terms or clock. The remaining pair uses the same maintained tail.
+
 `scripts/swaps-s06.py` owns the bounded full pair; the ETH and token component
 scripts explicitly label synthetic-native setup. Build closure is
 `cec-wallet/pndr-local-network-candidate` plus Base's `engine-boundary` (the
