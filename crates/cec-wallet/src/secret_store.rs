@@ -1,6 +1,7 @@
 //! Established age encryption and conservative, synchronized local persistence.
-//! The separate wrapping identity is plaintext; this is not protection against
-//! a compromised host, copied keyring, or process-memory/swap access.
+//! Development wrappers retain a plaintext wrapping identity. The explicit
+//! supplied-material initialization route never loads that file. Neither route
+//! establishes consumer protection against host or process-memory/swap access.
 use crate::{Result, WalletError};
 use age::{secrecy::ExposeSecret, x25519};
 use rand_core::{OsRng, RngCore};
@@ -48,6 +49,26 @@ fn supported_initial_head(keyring: &Path) -> Result<()> {
 /// This record is not a serialized wallet or public replay authority. Re-entry
 /// requires the original plaintext, including its context and seed identity.
 pub(crate) fn prepare_initial(wallet: &Path, keyring: &Path, plaintext: &[u8]) -> Result<()> {
+    prepare_initial_material(wallet, keyring, plaintext, None)
+}
+
+/// Caller must durably custody this independent wrapping identity before use.
+/// This explicit path never reads, writes or falls back to identity.txt.
+pub(crate) fn prepare_initial_with_identity(
+    wallet: &Path,
+    keyring: &Path,
+    plaintext: &[u8],
+    identity: &x25519::Identity,
+) -> Result<()> {
+    prepare_initial_material(wallet, keyring, plaintext, Some(identity))
+}
+
+fn prepare_initial_material(
+    wallet: &Path,
+    keyring: &Path,
+    plaintext: &[u8],
+    supplied: Option<&x25519::Identity>,
+) -> Result<()> {
     if plaintext.len() > MAX_SECRET_BYTES - INITIAL_PURPOSE.len() {
         return Err(WalletError::Limit);
     }
@@ -128,7 +149,9 @@ pub(crate) fn prepare_initial(wallet: &Path, keyring: &Path, plaintext: &[u8]) -
                     // any record can be created. Nonempty private state is loss,
                     // never a fresh-start opportunity.
                     open_private(&wallet.join("enrollment.age"))?;
-                    open_private(&keyring.join("identity.txt"))?;
+                    if supplied.is_none() {
+                        open_private(&keyring.join("identity.txt"))?;
+                    }
                     private_dir(&entry.path())?;
                     for child in fs::read_dir(entry.path()).map_err(|_| WalletError::Io)? {
                         let child = child.map_err(|_| WalletError::Io)?;
@@ -149,40 +172,48 @@ pub(crate) fn prepare_initial(wallet: &Path, keyring: &Path, plaintext: &[u8]) -
                 if !allowed.contains(&name) && !name.starts_with(".initial-") {
                     return Err(WalletError::JournalRollback);
                 }
-                open_private(&entry.path())?;
+                if supplied.is_none() || name != "identity.txt" {
+                    open_private(&entry.path())?;
+                }
             }
         }
     }
     let cipher_path = wallet.join("enrollment.age");
-    let identity = match fs::symlink_metadata(keyring.join("identity.txt")) {
-        Ok(_) => read_identity(keyring)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(&cipher_path).is_ok()
-                || fs::symlink_metadata(keyring.join("current-head")).is_ok()
-                || fs::symlink_metadata(keyring.join("llwr-wallet-id")).is_ok()
-            {
-                return Err(WalletError::JournalRollback);
+    let disk_identity;
+    let identity = if let Some(identity) = supplied {
+        identity
+    } else {
+        disk_identity = match fs::symlink_metadata(keyring.join("identity.txt")) {
+            Ok(_) => read_identity(keyring)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&cipher_path).is_ok()
+                    || fs::symlink_metadata(keyring.join("current-head")).is_ok()
+                    || fs::symlink_metadata(keyring.join("llwr-wallet-id")).is_ok()
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+                #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+                crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WrappingAttempt);
+                let identity = x25519::Identity::generate();
+                #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+                crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WrappingSuccess);
+                let encoded = identity.to_string();
+                write_new_atomic(
+                    &keyring.join("identity.txt"),
+                    encoded.expose_secret().as_bytes(),
+                )?;
+                identity
             }
-            #[cfg(all(test, feature = "pndr-recovery-candidate"))]
-            crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WrappingAttempt);
-            let identity = x25519::Identity::generate();
-            #[cfg(all(test, feature = "pndr-recovery-candidate"))]
-            crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WrappingSuccess);
-            let encoded = identity.to_string();
-            write_new_atomic(
-                &keyring.join("identity.txt"),
-                encoded.expose_secret().as_bytes(),
-            )?;
-            identity
-        }
-        Err(_) => return Err(WalletError::Io),
+            Err(_) => return Err(WalletError::Io),
+        };
+        &disk_identity
     };
     let mut expected = Zeroizing::new(INITIAL_PURPOSE.to_vec());
     expected.extend_from_slice(plaintext);
     match fs::symlink_metadata(&cipher_path) {
         Ok(_) => {
             let cipher = read_private(&cipher_path, MAX_CIPHERTEXT_BYTES)?;
-            if *decrypt(&identity, &cipher)? != *expected {
+            if *decrypt(identity, &cipher)? != *expected {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
@@ -236,8 +267,18 @@ pub(crate) fn initial_plaintext(wallet: &Path, keyring: &Path) -> Result<Zeroizi
     let _lock = acquire_lock(keyring, false)?;
     supported_initial_head(keyring)?;
     let identity = read_identity(keyring)?;
+    initial_plaintext_with_identity(wallet, &identity)
+}
+
+/// DATA authentication only. Caller owns the joint/setup writer lease and must
+/// check the selected context; this helper neither locks nor creates anything.
+pub(crate) fn initial_plaintext_with_identity(
+    wallet: &Path,
+    identity: &x25519::Identity,
+) -> Result<Zeroizing<Vec<u8>>> {
+    private_dir(wallet)?;
     let cipher = read_private(&wallet.join("enrollment.age"), MAX_CIPHERTEXT_BYTES)?;
-    let plaintext = decrypt(&identity, &cipher)?;
+    let plaintext = decrypt(identity, &cipher)?;
     let payload = plaintext
         .strip_prefix(INITIAL_PURPOSE)
         .ok_or(WalletError::Artifact)?;
@@ -524,7 +565,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn separate_locations(wallet: &Path, keyring: &Path) -> Result<()> {
+pub(crate) fn separate_locations(wallet: &Path, keyring: &Path) -> Result<()> {
     let wallet = wallet.canonicalize().map_err(|_| WalletError::Io)?;
     let keyring = keyring.canonicalize().map_err(|_| WalletError::Io)?;
     if wallet.starts_with(&keyring) || keyring.starts_with(&wallet) {

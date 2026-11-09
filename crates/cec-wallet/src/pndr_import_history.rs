@@ -13,7 +13,6 @@ use cec_abci::{
     joint_head::{Context, OpenedJointHead},
 };
 use cec_core::Id;
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -29,17 +28,6 @@ pub(crate) struct HistoryPaths<'a> {
     pub engine_genesis: &'a Path,
     pub blocks: &'a Path,
     pub pages: &'a Path,
-}
-
-#[derive(Serialize)]
-struct FreshInitialization<'a> {
-    schema: &'static str,
-    seed: &'a [u8; 32],
-    network: Id,
-    config: Id,
-    genesis: Id,
-    profile: Id,
-    engine_genesis: Id,
 }
 
 // The current note importer is a compile-time capability. Missing it cannot
@@ -76,6 +64,48 @@ pub(crate) fn create_or_resume_fresh_enrollment(
     paths: &HistoryPaths<'_>,
     end_height: u64,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
+    create_or_resume_fresh_enrollment_material(
+        wallet_dir,
+        keyring_dir,
+        seed,
+        genesis,
+        paths,
+        end_height,
+        None,
+    )
+}
+
+/// S01 trusted custody adapter over the same actual enrollment/replay engine.
+#[allow(dead_code)]
+pub(crate) fn create_or_resume_fresh_enrollment_with_identity(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    seed: Zeroizing<[u8; 32]>,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+    identity: &age::x25519::Identity,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    create_or_resume_fresh_enrollment_material(
+        wallet_dir,
+        keyring_dir,
+        seed,
+        genesis,
+        paths,
+        end_height,
+        Some(identity),
+    )
+}
+
+fn create_or_resume_fresh_enrollment_material(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    seed: Zeroizing<[u8; 32]>,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+    identity: Option<&age::x25519::Identity>,
+) -> Result<(WalletV2, VerifiedIncremental)> {
     require_nam_import()?;
     if end_height > i64::MAX as u64 {
         return Err(WalletError::Limit);
@@ -92,51 +122,68 @@ pub(crate) fn create_or_resume_fresh_enrollment(
         genesis: genesis.ledger().genesis_hash(),
         profile: context.profile,
     };
-    let raw = Zeroizing::new(
-        serde_json::to_vec(&FreshInitialization {
-            schema: "cec-pndr-offline-fresh-receiver-v1",
-            seed: &seed,
-            network: binding.network,
-            config: binding.config,
-            genesis: binding.genesis,
-            profile: binding.profile,
-            engine_genesis: genesis.engine_sha256(),
-        })
-        .map_err(|_| WalletError::Artifact)?,
-    );
-    preflight_existing_initial_context(wallet_dir, keyring_dir, &binding, true)?;
-    crate::secret_store::prepare_initial(wallet_dir, keyring_dir, &raw)?;
+    let raw =
+        crate::financial_custody::initialization_bytes(&seed, &binding, genesis.engine_sha256())?;
+    if let Some(identity) = identity {
+        crate::secret_store::prepare_initial_with_identity(
+            wallet_dir,
+            keyring_dir,
+            &raw,
+            identity,
+        )?;
+    } else {
+        preflight_existing_initial_context(wallet_dir, keyring_dir, &binding, true)?;
+        crate::secret_store::prepare_initial(wallet_dir, keyring_dir, &raw)?;
+    }
     let wallet_identity = crate::secret_store::initial_wallet_identity(keyring_dir)?;
     let indexed = wallet_dir.join("indexed-objects-v2");
+    let retained_selection = fs::symlink_metadata(keyring_dir.join("current-head")).is_ok();
     for dir in [indexed.clone(), indexed.join("objects")] {
         match fs::symlink_metadata(&dir) {
             Ok(_) => crate::secret_store::private_dir(&dir)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Both directories precede the first selector. Their later loss
+                // cannot be repaired by creating an empty financial allocation.
+                if retained_selection {
+                    return Err(WalletError::JournalRollback);
+                }
                 crate::secret_store::create_private_dir(&dir)?;
             }
             Err(_) => return Err(WalletError::Io),
         }
     }
     let current = crate::secret_store::read_private(&keyring_dir.join("current-head"), 4096);
-    let head = if current
+    let create_initial = !current
         .as_ref()
-        .is_ok_and(|bytes| bytes.starts_with(b"CEC-WALLET-JOINT-HEAD-v2\n"))
-    {
-        OpenedJointHead::open(
+        .is_ok_and(|bytes| bytes.starts_with(b"CEC-WALLET-JOINT-HEAD-v2\n"));
+    let head = if let Some(identity) = identity {
+        crate::financial_custody::open_joint_head(
+            wallet_dir,
             keyring_dir,
-            &indexed.join("objects"),
             binding,
             wallet_identity,
-        )
+            identity,
+            create_initial,
+            None,
+        )?
     } else {
-        OpenedJointHead::create_fresh(
-            keyring_dir,
-            &indexed.join("objects"),
-            binding,
-            wallet_identity,
-        )
-    }
-    .map_err(|_| WalletError::JournalRollback)?;
+        if !create_initial {
+            OpenedJointHead::open(
+                keyring_dir,
+                &indexed.join("objects"),
+                binding,
+                wallet_identity,
+            )
+        } else {
+            OpenedJointHead::create_fresh(
+                keyring_dir,
+                &indexed.join("objects"),
+                binding,
+                wallet_identity,
+            )
+        }
+        .map_err(|_| WalletError::JournalRollback)?
+    };
     match head.private_selection() {
         Ok(_) => {
             let mut store = WalletStore::open_joint(&indexed, head)?;
@@ -287,18 +334,8 @@ fn create_fresh_inner_with_control(
         genesis: genesis.ledger().genesis_hash(),
         profile: context.profile,
     };
-    let raw = Zeroizing::new(
-        serde_json::to_vec(&FreshInitialization {
-            schema: "cec-pndr-offline-fresh-receiver-v1",
-            seed: &seed,
-            network: binding.network,
-            config: binding.config,
-            genesis: binding.genesis,
-            profile: binding.profile,
-            engine_genesis: genesis.engine_sha256(),
-        })
-        .map_err(|_| WalletError::Artifact)?,
-    );
+    let raw =
+        crate::financial_custody::initialization_bytes(&seed, &binding, genesis.engine_sha256())?;
     preflight_existing_initial_context(wallet_dir, keyring_dir, &binding, false)?;
     crate::secret_store::prepare_initial(wallet_dir, keyring_dir, &raw)?;
     let wallet_identity = crate::secret_store::initial_wallet_identity(keyring_dir)?;

@@ -150,7 +150,7 @@ impl OpenedHistoryRecovery {
     }
     pub fn with_identity_reader<T>(
         &self,
-        operation: impl FnOnce(&mut File) -> Result<T>,
+        operation: impl FnOnce(&mut dyn Read) -> Result<T>,
     ) -> Result<T> {
         self.scope.check()?;
         let result = self.inner.with_retained_identity_reader(operation)?;

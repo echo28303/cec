@@ -590,6 +590,7 @@ dependencies = [
 name = "cec-abci"
 version = "0.1.0"
 dependencies = [
+ "age",
  "cec-core",
  "cec-crypto",
  "cec-ledger",

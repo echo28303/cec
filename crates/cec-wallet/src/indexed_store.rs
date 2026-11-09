@@ -1051,6 +1051,67 @@ pub struct Transaction<'a> {
 }
 
 impl IndexedStore {
+    /// Authenticate selected DATA before the joint opener may produce effects.
+    /// No financial store, replay capability or writer is constructed here.
+    pub(crate) fn authenticate_opening(
+        selection: &cec_abci::joint_head::OpeningSelection<'_>,
+        identity: &x25519::Identity,
+    ) -> Result<()> {
+        selection.check_current().map_err(joint_error)?;
+        let mut anchor = Anchor {
+            schema: SCHEMA.into(),
+            wallet: selection.wallet_identity(),
+            context: context_digest(selection.expected_context())?,
+            generation: 0,
+            manifest: [0; 32],
+        };
+        let expected_len = match selection.private_selection() {
+            Ok(selected) => {
+                anchor.generation = selected.generation;
+                anchor.manifest = selected.manifest_cipher_sha;
+                if selected.rooted_manifest_commitment != digest(&encode_anchor(&anchor)?) {
+                    return Err(WalletError::JournalRollback);
+                }
+                Some(selected.manifest_cipher_len)
+            }
+            Err(cec_abci::joint_head::Error::InitializationRequired) => {
+                let path = selection.keyring_directory().join(format!(
+                    "llwr-initialization-stage-{}.json",
+                    hex::encode(selection.selection_hash())
+                ));
+                match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Ok(_) => (),
+                    Err(_) => return Err(WalletError::Io),
+                }
+                let bytes = read_private(&path, 4096)?;
+                let stage: InitializationStage =
+                    serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+                validate_initialization_stage(&stage, selection.selection_hash(), &anchor)?;
+                anchor = stage.anchor;
+                None
+            }
+            Err(e) => return Err(joint_error(e)),
+        };
+        let cipher = read_private(
+            &selection
+                .objects_directory()
+                .join(hex::encode(anchor.manifest)),
+            MAX_CIPHER,
+        )?;
+        if digest(&cipher) != anchor.manifest
+            || expected_len.is_some_and(|len| len != cipher.len() as u64)
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let (object, _) = decode_envelope(identity, &anchor, &cipher)?;
+        let (root, metadata) = manifest_parts(object, anchor.generation)?;
+        let _metadata = Zeroizing::new(metadata);
+        if let Some(root) = root {
+            check_reference(&root)?;
+        }
+        selection.check_current().map_err(joint_error)
+    }
     /// Restore only from the directly opened, exclusively owned protected head.
     /// The head supplies authority; ciphertext decoding alone supplies none.
     pub(crate) fn open_joint(directory: &Path, head: OpenedJointHead) -> Result<Self> {
@@ -1272,16 +1333,11 @@ impl IndexedStore {
         };
         let stage: InitializationStage =
             serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
-        if stage.version != 1
-            || Some(stage.source_selection) != self.staging_source
-            || stage.anchor.schema != SCHEMA
-            || stage.anchor.wallet != self.anchor.wallet
-            || stage.anchor.context != self.anchor.context
-            || stage.anchor.generation != 0
-            || stage.anchor.manifest == [0; 32]
-        {
-            return Err(WalletError::JournalRollback);
-        }
+        validate_initialization_stage(
+            &stage,
+            self.staging_source.ok_or(WalletError::Artifact)?,
+            &self.anchor,
+        )?;
         self.anchor = stage.anchor;
         self.load_joint_manifest()?;
         self.check_current()
@@ -1605,26 +1661,15 @@ impl IndexedStore {
         Ok(())
     }
     fn load_joint_manifest(&mut self) -> Result<()> {
-        match self.read_object(self.anchor.manifest)? {
-            Object::Manifest {
-                generation,
-                previous,
-                root,
-                metadata,
-            } if generation == self.anchor.generation
-                && (generation == 0) == previous.is_none()
-                && metadata.len() <= MAX_METADATA =>
-            {
-                if let Some(reference) = &root {
-                    check_reference(reference)?;
-                    self.load_page(reference)?;
-                }
-                self.root = root;
-                self.metadata = Zeroizing::new(metadata);
-                Ok(())
-            }
-            _ => Err(WalletError::Artifact),
+        let object = self.read_object(self.anchor.manifest)?;
+        let (root, metadata) = manifest_parts(object, self.anchor.generation)?;
+        if let Some(reference) = &root {
+            check_reference(reference)?;
+            self.load_page(reference)?;
         }
+        self.root = root;
+        self.metadata = Zeroizing::new(metadata);
+        Ok(())
     }
     pub fn generation(&self) -> u64 {
         self.anchor.generation
@@ -3703,32 +3748,12 @@ impl IndexedStore {
         Ok(())
     }
     fn decode_object(&mut self, ciphertext: &[u8]) -> Result<Object> {
-        let decryptor =
-            age::Decryptor::new_buffered(ciphertext).map_err(|_| WalletError::Encryption)?;
-        let mut reader = decryptor
-            .decrypt(std::iter::once(&self.identity as &dyn age::Identity))
-            .map_err(|_| WalletError::Encryption)?;
-        let mut raw = Zeroizing::new(Vec::new());
-        (&mut reader)
-            .take((MAX_OBJECT + 1) as u64)
-            .read_to_end(&mut raw)
-            .map_err(|_| WalletError::Encryption)?;
-        drop(reader);
+        let (object, plaintext_bytes) = decode_envelope(&self.identity, &self.anchor, ciphertext)?;
         self.work.plaintext_decrypted = self
             .work
             .plaintext_decrypted
-            .saturating_add(raw.len() as u64);
-        if raw.len() > MAX_OBJECT {
-            return Err(WalletError::Limit);
-        }
-        let envelope: Envelope = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
-        if envelope.schema != SCHEMA
-            || envelope.wallet != self.anchor.wallet
-            || envelope.context != self.anchor.context
-        {
-            return Err(WalletError::Artifact);
-        }
-        match &envelope.object {
+            .saturating_add(plaintext_bytes);
+        match &object {
             Object::Leaf { .. } | Object::Branch { .. } => {
                 self.work.index_pages_decoded = self.work.index_pages_decoded.saturating_add(1)
             }
@@ -3739,7 +3764,7 @@ impl IndexedStore {
                 self.work.manifests_decoded = self.work.manifests_decoded.saturating_add(1)
             }
         }
-        Ok(envelope.object)
+        Ok(object)
     }
     fn read_object(&mut self, hash: Hash) -> Result<Object> {
         let bytes = self.read_cipher(hash)?;
@@ -6818,6 +6843,73 @@ pub(crate) fn joint_error(error: cec_abci::joint_head::Error) -> WalletError {
         _ => WalletError::Artifact,
     }
 }
+fn validate_initialization_stage(
+    stage: &InitializationStage,
+    source: Hash,
+    anchor: &Anchor,
+) -> Result<()> {
+    if stage.version != 1
+        || stage.source_selection != source
+        || stage.anchor.schema != SCHEMA
+        || stage.anchor.wallet != anchor.wallet
+        || stage.anchor.context != anchor.context
+        || stage.anchor.generation != 0
+        || stage.anchor.manifest == [0; 32]
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(())
+}
+
+fn manifest_parts(
+    object: Object,
+    expected_generation: u64,
+) -> Result<(Option<Reference>, Vec<u8>)> {
+    match object {
+        Object::Manifest {
+            generation,
+            previous,
+            root,
+            metadata,
+        } if generation == expected_generation
+            && (generation == 0) == previous.is_none()
+            && metadata.len() <= MAX_METADATA =>
+        {
+            Ok((root, metadata))
+        }
+        _ => Err(WalletError::Artifact),
+    }
+}
+
+fn decode_envelope(
+    identity: &x25519::Identity,
+    anchor: &Anchor,
+    ciphertext: &[u8],
+) -> Result<(Object, u64)> {
+    let decryptor =
+        age::Decryptor::new_buffered(ciphertext).map_err(|_| WalletError::Encryption)?;
+    let mut reader = decryptor
+        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .map_err(|_| WalletError::Encryption)?;
+    let mut raw = Zeroizing::new(Vec::new());
+    (&mut reader)
+        .take((MAX_OBJECT + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| WalletError::Encryption)?;
+    drop(reader);
+    if raw.len() > MAX_OBJECT {
+        return Err(WalletError::Limit);
+    }
+    let envelope: Envelope = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+    if envelope.schema != SCHEMA
+        || envelope.wallet != anchor.wallet
+        || envelope.context != anchor.context
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok((envelope.object, raw.len() as u64))
+}
+
 fn context_digest(context: &JointContext) -> Result<Hash> {
     let raw = serde_json::to_vec(context).map_err(|_| WalletError::Artifact)?;
     Ok(digest(&raw))
@@ -6826,7 +6918,7 @@ fn established_identity(head: &OpenedJointHead) -> Result<x25519::Identity> {
     head.with_identity_reader(parse_identity_reader)
         .map_err(joint_error)
 }
-fn parse_identity_reader(file: &mut File) -> cec_abci::joint_head::Result<x25519::Identity> {
+fn parse_identity_reader(file: &mut dyn Read) -> cec_abci::joint_head::Result<x25519::Identity> {
     let mut raw = Zeroizing::new(Vec::new());
     file.take(257)
         .read_to_end(&mut raw)

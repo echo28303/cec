@@ -10,6 +10,7 @@ local-fault-tests = []
 pndr-ledger-candidate = ["cec-core/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate", "cec-ledger/pndr-ledger-candidate"]
 
 [dependencies]
+age = { version = "=0.12.1", default-features = false }
 cec-core = { path = "../cec-core", version = "=0.1.0" }
 cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }
 cec-nam = { path = "../cec-nam", version = "=0.1.0" }

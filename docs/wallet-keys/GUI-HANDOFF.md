@@ -13,6 +13,11 @@ guards. A UI mode (Simple/Advanced/Expert), catalog row, imported package, displ
 balance or cached response confers no authority. W03 supplies no second financial
 engine, generic wallet facade, Tauri command or HTTP/JSON bridge for its libraries.
 
+W04/W05 S00 adds a trusted Rust [financial custody seam](LOCAL-CUSTODY.md)
+for existing age wrapping material. Its focused evidence is unselected financial
+staging/reopen, not consumer unlock or an activated wallet. Owner setup/startup
+still needs the explicit S01 custody integration described there.
+
 ## Callable surfaces and build boundaries
 
 The names below are actual Rust methods/types, not proposed transport endpoints.

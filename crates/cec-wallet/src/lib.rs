@@ -21,6 +21,7 @@ pub mod dpos_p6_journey;
 pub mod dpos_p7_journey;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod fee_estimator;
+pub mod financial_custody;
 mod indexed_store;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_checks;
