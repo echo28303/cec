@@ -446,7 +446,10 @@ mod native_identity_tests {
         );
         assert_ne!(SwapsS06Local::identity(), SwapsS05Local::identity());
         assert_eq!(
-            hex::encode(SwapsS06Local::identity()),
+            SwapsS06Local::identity()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
             "9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1"
         );
         assert_eq!(SwapsS06Local::MEMBERS, 4);
