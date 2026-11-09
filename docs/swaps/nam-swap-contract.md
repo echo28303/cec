@@ -450,9 +450,11 @@ The selected direct token must return a canonical boolean true and emit exact
 Transfer logs with exact balance/liability effects. No-return tokens, taxed or
 rebasing tokens, arbitrary proxies and all-contract compatibility are unsupported.
 
-The fresh `swaps-s06-local-v1` route selects only S06/r1, four validators,
-12-second blocks and 240-block epochs. It validates actual genesis/profile/locks
-before clocks/services. Carol (owner 2) contributes her original 40-CEC note and
+The fresh `swaps-s06-local-v1` route selects only S06/r2, four validators,
+12-second blocks and five-block epochs. This owner-selected fast profile
+supersedes the supplied S06 package's 240-block setting; the unused S06/r1
+offline initialization and its frozen artifacts remain retained. The route
+validates actual genesis/profile/locks before clocks/services. Carol (owner 2) contributes her original 40-CEC note and
 pays fee 1 from her distinct 30 note. Bob (owner 1) pays Claim fee 1 from his
 original 30 note, receives 40 and consumes that payout alone for 39 to Alice
 (owner 0) plus fee 1. No setup transfer is permitted. Actual complete signed
@@ -533,8 +535,8 @@ result, both success flags, matching height and expected snapshot owner. Multipl
 owners must share the same height/state hash. Missing, partial or mismatched pairs
 stop before another observation; retained files are not replaced or repaired.
 
-The fixed committee retains the authenticated 240-block epoch schedule. Epoch
-authority changes still require financial handover. Before release, the S04
+S04/S05 retain the authenticated 240-block epoch schedule; current S06 uses
+five-block epochs. Epoch authority changes still require financial handover. Before release, the S04
 controller uses the existing authenticated seal, manifest, install and completion
 procedure with all four original operators. Live writers check their retained
 signing history and current authority; neither a height check nor a caller's

@@ -23,7 +23,7 @@ use serde_json::Value;
 
 pub use crate::pndr_s28_grant::SWAPS_S06_ROOTS as ROOTS;
 pub const RUN_ROOT: &str = ROOTS[0];
-pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r1/restored/bob";
+pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r2/restored/bob";
 pub const RUN_RESTORED_OWNER_ROOT: &str = RESTORED_OWNER_ROOT;
 pub const RESTORED_ROOTS: [&str; 1] = [RESTORED_OWNER_ROOT];
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
@@ -151,9 +151,10 @@ mod tests {
         assert!(verify(&binding(crate::pndr_nam_s10_binding::RUN_ROOT)).is_err());
         assert!(verify(&binding(crate::pndr_dpos_s06_binding::RUN_ROOT)).is_err());
         for refused in [
-            "r2",
+            "r1",
+            "r3",
             "p1",
-            "r1-copy",
+            "r2-copy",
             "preflight-02",
             "preflight-03",
             "preflight-04",

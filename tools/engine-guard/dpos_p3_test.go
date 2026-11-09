@@ -430,6 +430,13 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
 			t.Fatal("crossed S04 descriptor entered static fallback")
 		}
+		if slice == "swaps-s06" {
+			staking["local_profile_hex"] = "9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1"
+			setApp()
+			if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
+				t.Fatal("retired 240-block swaps profile entered static fallback")
+			}
+		}
 		staking["local_profile_hex"] = profile
 		setApp()
 	}

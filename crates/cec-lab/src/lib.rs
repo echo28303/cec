@@ -1771,6 +1771,14 @@ fn initialize_swaps_writers(run: &Path, slice: u8) -> Result<Value> {
     }
     let genesis = load_genesis(run)?;
     let ledger = genesis.ledger();
+    if slice == 6
+        && ledger.staking().is_none_or(|staking| {
+            staking.config().epoch_blocks()
+                != cec_core::pndr_s28_capacity::SwapsS06Local::EPOCH_BLOCKS
+        })
+    {
+        return Err("LAB_SWAPS_S06_EPOCH_BLOCKS".into());
+    }
     if !(if slice == 6 {
         ledger.descriptor().swaps_s06_local()
     } else if slice == 5 {
@@ -2500,6 +2508,10 @@ mod tests {
             let mut bad = plan.clone();
             bad.swaps_s06.as_mut().unwrap().local_profile_hex =
                 hex::encode(cec_core::pndr_s28_capacity::SwapsS04Local::identity());
+            assert!(bad.validate().is_err());
+            let mut bad = plan.clone();
+            bad.swaps_s06.as_mut().unwrap().local_profile_hex =
+                "9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1".into();
             assert!(bad.validate().is_err());
             let mut bad = plan.clone();
             bad.swaps_s06_binding.as_mut().unwrap()["restored_owner_root"] =

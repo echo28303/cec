@@ -1620,12 +1620,12 @@ class SwapsS06LauncherSelectionTests(unittest.TestCase):
 
     def test_only_explicit_s05_root_and_four_validators_are_admitted(self):
         admitted = self.scope['swaps_s06_run_path']
-        self.assertTrue(admitted(self.base/'S06/r1/native'))
-        for path in ('S06/r2/native', 'S06/p1/native', 'S06/r1/native-copy',
-                     'S06/r1/../r1/native', 'S04/r1/native', 'S04/r15/native'):
+        self.assertTrue(admitted(self.base/'S06/r2/native'))
+        for path in ('S06/r1/native', 'S06/r3/native', 'S06/p1/native', 'S06/r2/native-copy',
+                     'S06/r2/../r2/native', 'S04/r1/native', 'S04/r15/native'):
             self.assertFalse(admitted(self.base/path), path)
         self.assertTrue(self.scope['swaps_s04_run_path'](self.base/'S04/r15/native'))
-        self.assertFalse(self.scope['swaps_s04_run_path'](self.base/'S06/r1/native'))
+        self.assertFalse(self.scope['swaps_s04_run_path'](self.base/'S06/r2/native'))
         topology = self.scope['_current_local_topology']
         self.assertTrue(topology(dict(validator_count=4, swaps_s06={})))
         for plan in (dict(validator_count=9, swaps_s06={}),
@@ -1638,7 +1638,7 @@ class SwapsS06LauncherSelectionTests(unittest.TestCase):
         identity = dict(profile_id_hex='1'*64, artifact_sha256={'fixture':'2'*64},
                         swaps_s06_local_profile_hex='3'*64, nam_s12_service_capacity_hex='4'*64,
                         swaps_s04_local_profile_hex='5'*64)
-        staking = dict(local_profile_hex=identity['swaps_s06_local_profile_hex'], epoch_blocks=240)
+        staking = dict(local_profile_hex=identity['swaps_s06_local_profile_hex'], epoch_blocks=5)
         policy = dict(selected='fixture')
         plan = dict(swaps_s06=staking, swaps_s06_binding=dict(capacity_id_hex='4'*64),
                     resource_policy=policy, pndr_local_authorization=True)

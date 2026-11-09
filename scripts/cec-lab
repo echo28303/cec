@@ -92,8 +92,8 @@ DPOS_I5_GUARD_BINARY_SHA256 = "9b33a1e61a2c7231083f088e6adee829f5463c9b2689b22d4
 # Filled only from the reviewed S06 build before fresh enrollment.
 # Populated only from an actually built and reviewed S04 guard.
 # Filled after the selected S06 guard is built and reviewed; unset refuses startup.
-SWAPS_S06_GUARD_CANDIDATE_SHA256 = "683bba62f991a3a7c0080ebf79ca065e985808a31c4ec122611dd6b6b4cf7509"
-SWAPS_S06_GUARD_BINARY_SHA256 = "ea28ac28c8400a577c488d91b365d17c0e60221891c0554299327fdac1c4495e"
+SWAPS_S06_GUARD_CANDIDATE_SHA256 = "7f6a7db9e81bb9b1f60cc6ce509b34dbb51c9ee6cf190f3a1ca076d26942bfdc"
+SWAPS_S06_GUARD_BINARY_SHA256 = "a76f9688b2f6baaa147155e41f2dc7e00fe3cd48f6bf81405fb13f07a4e243c9"
 # Retained S05 identity.
 SWAPS_S05_GUARD_CANDIDATE_SHA256 = "82245e13cef39f856134ccfecd58bff7bb3f8de27bdc9cd87687b7d9ed7ff16a"
 SWAPS_S05_GUARD_BINARY_SHA256 = "aa9bda8e8ef171094a13e54a807e472b2abe14dafab27ca9d5af240052de18c3"
@@ -2870,7 +2870,7 @@ def nam_s12_run_path(path):
 
 def swaps_s06_run_path(path):
     # One currently selected fresh attempt; no speculative retry roots.
-    return Path(path) == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r1/native")
+    return Path(path) == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r2/native")
 
 
 def swaps_s05_run_path(path):

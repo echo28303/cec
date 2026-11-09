@@ -34,13 +34,19 @@ class DriverChecks(unittest.TestCase):
     def test_finite_plan_and_exact_u128_refusals(self):
         self.plan(driver.default_plan())
         for field,value in (('external_atoms',str(2**128)),('external_atoms','1e17'),
-                            ('external_atoms','01'),('external_atoms',100),('epoch_blocks',5)):
+                            ('external_atoms','01'),('external_atoms',100),('epoch_blocks',240)):
             selected = driver.default_plan()
             selected[field] = value
             with self.assertRaises(RuntimeError): self.plan(selected)
         selected = driver.default_plan()
         selected['prospective_budget']['cleanup'] += 1
         with self.assertRaises(RuntimeError): self.plan(selected)
+
+    def test_current_route_is_fresh_r2_and_fast_five(self):
+        self.assertEqual(self.previous_root,driver.C/'.local/CEC-SWAPS/S06/r2')
+        self.assertEqual(driver.default_plan()['epoch_blocks'],5)
+        self.assertEqual(driver.default_plan()['controller_seconds'],14400)
+        self.assertEqual(driver.default_plan()['cleanup_reserve_seconds'],480)
 
     def test_parent_cannot_be_reenrolled(self):
         journey = driver.Journey.__new__(driver.Journey)

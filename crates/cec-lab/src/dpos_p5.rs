@@ -763,17 +763,17 @@ mod tests {
         for other_run in [
             root.join("other"),
             root.join("native/child"),
-            root.parent().unwrap().join("r2/native"),
+            root.parent().unwrap().join("r1/native"),
             Path::new(cec_core::pndr_swaps_s04_binding::RUN_ROOT).join("native"),
         ] {
             assert!(!swaps_s06_assembly_scope(
                 &other_run, &blocks, &input, &output
             ));
         }
-        let other = root.parent().unwrap().join("r2/crossed.json");
+        let other = root.parent().unwrap().join("r1/crossed.json");
         for crossed in [
             &other,
-            &root.join("../r2/crossed.json"),
+            &root.join("../r1/crossed.json"),
             &root.join("./input.json"),
         ] {
             assert!(!swaps_s06_assembly_scope(&run, crossed, &input, &output));

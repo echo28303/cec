@@ -14,7 +14,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
-const swapsS06Profile = "9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1"
+const swapsS06Profile = "344dc8d471487a508df1fb98355dd1c8fc5779611635ef60c959b5a1d1e03fec"
 
 const swapsS05Profile = "f1253eb652a52ef1e12afb6814c128e57644c63220436240d4692c53fc2b5815"
 

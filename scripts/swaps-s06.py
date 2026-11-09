@@ -21,7 +21,7 @@ def module(name, path):
 native = module('swaps_s06_native_helpers', C/'scripts/swaps-s04.py')
 base = native.base
 need, read, save, exact, sha, private_dir = base.need, base.read, base.save, base.exact, base.sha, base.private_dir
-ROOT = C/'.local/CEC-SWAPS/S06/r1'
+ROOT = C/'.local/CEC-SWAPS/S06/r2'
 SELECTOR = 'nam_payments_native::swaps_s06::native_swaps_s06_phase'
 RUNTIME, WORKERS = native.RUNTIME, native.WORKERS
 ROLES, DEVICES, CEC, TOKEN = native.ROLES, native.DEVICES, native.CEC, native.TOKEN
@@ -31,7 +31,7 @@ def default_plan():
     # Prospective allowances use S05/S04 wall observations; they are not claims
     # that the new ETH route has already run, nor renewable stage deadlines.
     return dict(schema='cec-swaps-s06-reviewed-plan-v1',checkpoint_interval_ms=12000,
-        epoch_blocks=240,maximum_height=4096,controller_seconds=14400,cleanup_reserve_seconds=480,
+        epoch_blocks=5,maximum_height=4096,controller_seconds=14400,cleanup_reserve_seconds=480,
         offered_fee_atoms=1,principal_atoms=40,external_atoms=str(10**17),external_fee_ceiling=str(10**16),
         history_address='127.0.0.1:19436',clock=dict(trust_seconds=86400,evidence_seconds=103680,unbonding_seconds=120960),
         optional_selection=dict(max_public_bytes=131072,max_work='20000000'),
@@ -40,6 +40,7 @@ def default_plan():
             fund_and_intakes=2100,claim_reconciliation_payout=2700,onward_and_intakes=3000,
             final_cut_accounting_replay=600,cleanup=480,contingency=4020),
         basis=dict(source='retained S05 summary and S04 R15 timings selected by S05',
+            epoch_selection='owner correction: fresh S06/r2, five-block epochs; offline-only r1 retained unchanged',
             native_start_seconds=74.316,setup_kit_check_seconds=426.154,
             fund_with_intakes_seconds=1489.292,claim_continue_payout_seconds=1580.257,
             onward_with_intakes_seconds=2101.066,final_replay_seconds=13.591,
@@ -50,7 +51,7 @@ def default_plan():
 def policy(path):
     plan = read(path)
     need(plan.get('schema') == 'cec-swaps-s06-reviewed-plan-v1','S06_REVIEWED_PLAN')
-    need(plan['checkpoint_interval_ms'] == 12000 and plan['epoch_blocks'] == 240
+    need(plan['checkpoint_interval_ms'] == 12000 and plan['epoch_blocks'] == 5
          and plan['maximum_height'] == 4096 and type(plan['controller_seconds']) is int
          and 7200 <= plan['controller_seconds'] <= 21600
          and type(plan['cleanup_reserve_seconds']) is int
@@ -151,7 +152,8 @@ def prepare(args):
         capture.call('s06-initialize',[os.sys.executable,'-B',C/'scripts/cec-lab','init','--artifact-build',runtime_id,'--input',ROOT/'plan.json',
             '--run',ROOT/'native','--engine-guard-candidate',args.engine_guard_candidate],{**os.environ,'CEC_LAB_REPOSITORY':str(C)},timeout=1800)
         phase(capture,roles,'validate-profile')
-        save(ROOT/'offline-validation.json',dict(status='PASS',clocks_started=False,native_services_started=False))
+        save(ROOT/'offline-validation.json',dict(status='PASS',clocks_started=False,native_services_started=False,
+            actual_epoch_blocks=5,local_profile_hex=profile['swaps_s06_local_profile_hex']))
     finally: save(ROOT/'prepare-cleanup.json',capture.stop())
 
 
@@ -387,7 +389,8 @@ class Journey(native.Journey):
         phase(self.capture,self.roles,'validate-profile')
         offline = read(ROOT/'offline-validation.json')
         need(offline['status'] == 'PASS' and offline['clocks_started'] is False
-             and offline['native_services_started'] is False,'S06_OFFLINE_GATE')
+             and offline['native_services_started'] is False and offline['actual_epoch_blocks'] == 5,
+             'S06_OFFLINE_GATE')
         self.enroll_parent()
         success = False
         evm = module('swaps_s06_evm',C/'scripts/cec-swap-base-local.py')

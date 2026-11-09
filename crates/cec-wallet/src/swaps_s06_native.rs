@@ -314,8 +314,8 @@ fn native_swaps_s06_phase() {
                     .ok_or("S06_STAKING")?
                     .config()
                     .epoch_blocks()
-                    == 240,
-            "S06_ACTUAL_PROFILE_AND_240_BLOCK_EPOCH",
+                    == 5,
+            "S06_ACTUAL_PROFILE_AND_FIVE_BLOCK_EPOCH",
         )?;
         if phase == "validate-profile" {
             return Ok(());

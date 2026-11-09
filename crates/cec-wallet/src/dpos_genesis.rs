@@ -1993,7 +1993,8 @@ mod p3 {
             let root = Path::new(cec_core::pndr_swaps_s06_binding::RUN_ROOT);
             assert!(swaps_s06(root));
             assert!(!s04(root));
-            assert!(!swaps_s06(&root.parent().unwrap().join("r2")));
+            assert!(!swaps_s06(&root.parent().unwrap().join("r1")));
+            assert!(!swaps_s06(&root.parent().unwrap().join("r3")));
             assert_eq!(
                 schema(root, "genesis-pop-result"),
                 "cec-swaps-s06-genesis-pop-result-v1"

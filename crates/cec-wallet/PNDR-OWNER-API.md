@@ -515,8 +515,10 @@ future integration seam, not an authorization granted by this owner API.
 
 ### Selected local current-NAM external connection
 
-The distinct `swaps-s06-local-v1` profile admits only the selected S06/r1 root,
-original worker pins and four-validator native context. The completed S05 route
+The distinct `swaps-s06-local-v1` profile admits only the selected S06/r2 root,
+original worker pins and four-validator native context with 12-second blocks
+and five-block epochs. The unused 240-block S06/r1 initialization remains frozen.
+The completed S05 route
 and its frozen executable/history remain retained at their original pins. Shared native funding,
 participant import, proof, reservations, protection and exact continuation keep
 using the existing owner journal. S04's `native_only_test: true` Claim remains

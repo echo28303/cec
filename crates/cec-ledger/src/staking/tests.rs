@@ -2674,6 +2674,30 @@ pub(super) fn redelegation_fixture() -> State {
 mod entry_tests;
 
 #[test]
+fn swaps_s06_fast_epoch_snapshot_and_retained_state() {
+    let f = build_fixture_count(100_000, true, 4);
+    let mut config = f.state.config;
+    config.local_profile = cec_core::pndr_s28_capacity::SwapsS06Local::identity();
+    let swaps = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    assert_eq!(swaps.config().epoch_blocks(), 5);
+    assert!(swaps.is_snapshot(5));
+    assert!(swaps.is_snapshot(10));
+    assert!(!swaps.is_snapshot(6));
+    assert_eq!((1..=4096).filter(|h| swaps.is_snapshot(*h)).count(), 819);
+    let restored =
+        State::decode(&swaps.genesis, &f.trust, config, &swaps.encode().unwrap()).unwrap();
+    assert_eq!(restored.config().epoch_blocks(), 5);
+    assert_eq!(restored.is_snapshot(5), swaps.is_snapshot(5));
+    config.local_profile =
+        hex::decode("9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    assert_eq!(config.epoch_blocks(), 240);
+    assert!(!config.native_financial());
+}
+
+#[test]
 fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
     let f = build_fixture_count(100_000, true, 4);
     let mut config = f.state.config;
@@ -2685,7 +2709,6 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
         cec_core::pndr_s28_capacity::NamS12Local::identity(),
         cec_core::pndr_s28_capacity::SwapsS04Local::identity(),
         cec_core::pndr_s28_capacity::SwapsS05Local::identity(),
-        cec_core::pndr_s28_capacity::SwapsS06Local::identity(),
     ] {
         config.local_profile = profile;
         assert_eq!(config.epoch_blocks(), 240);

@@ -383,7 +383,7 @@ impl SwapsS06Local {
     pub const MEMBERS: usize = 4;
     pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
     pub const BLOCK_INTERVAL_MS: u64 = 12_000;
-    pub const EPOCH_BLOCKS: u64 = 240;
+    pub const EPOCH_BLOCKS: u64 = 5;
     pub fn identity() -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"CEC-SWAPS-S06-LOCAL-FIXED4-12S-NAM-ETH-EVM-v1\0");
@@ -450,11 +450,11 @@ mod native_identity_tests {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>(),
-            "9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1"
+            "344dc8d471487a508df1fb98355dd1c8fc5779611635ef60c959b5a1d1e03fec"
         );
         assert_eq!(SwapsS06Local::MEMBERS, 4);
         assert_eq!(SwapsS06Local::BLOCK_INTERVAL_MS, 12_000);
-        assert_eq!(SwapsS06Local::EPOCH_BLOCKS, 240);
+        assert_eq!(SwapsS06Local::EPOCH_BLOCKS, 5);
         assert_ne!(SwapsS05Local::identity(), SwapsS04Local::identity());
         assert_ne!(SwapsS05Local::identity(), DposS06Local::identity());
         assert_eq!(SwapsS05Local::MEMBERS, 4);

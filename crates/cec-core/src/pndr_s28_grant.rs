@@ -69,7 +69,7 @@ pub const SWAPS_S05_ROOTS: [&str; 1] =
     ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S05/r1"];
 /// One fresh S06 ETH pair; no old retry or supplement is admitted.
 pub const SWAPS_S06_ROOTS: [&str; 1] =
-    ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r1"];
+    ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r2"];
 pub const SWAPS_S04_ROOTS: [&str; 17] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/r1",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S04/p1",

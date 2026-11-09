@@ -899,6 +899,14 @@ impl ApplicationGenesis {
         if genesis.ledger.staking().is_none() {
             return Err(BootstrapError::Contract);
         }
+        if profile == 17
+            && genesis.ledger.staking().is_none_or(|staking| {
+                staking.config().epoch_blocks()
+                    != cec_core::pndr_s28_capacity::SwapsS06Local::EPOCH_BLOCKS
+            })
+        {
+            return Err(BootstrapError::Contract);
+        }
         match profile {
             17 => genesis
                 .ledger

@@ -15,6 +15,11 @@ The launcher freezes the exact binaries, driver, configuration and public proof
 material before starting services. No public activation is enabled by compiling
 this feature.
 
+The current S06 ETH selection admits only fresh `CEC-SWAPS/S06/r2`, four
+validators, 12-second blocks and five-block epochs. Its profile identity binds
+the epoch cadence; the initialized ledger is checked before writer binding.
+Superseded S06/r1 offline artifacts remain retained and are not current admission.
+
 The current development generator accepts an explicitly selected local NAM plan
 (`pndr_local_authorization: true`) with four or nine validators. It preserves the
 actual roster/quorum and uses the common S05 initializer. Other generation modes
