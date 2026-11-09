@@ -1988,11 +1988,13 @@ impl PndrOwnerServices {
         let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
         let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
         let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
+        let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
+        let swaps_s06 = value["schema_version"] == "cec-network-swaps-s06-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
         let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-        let recovery = p10 || p11 || s12 || s06 || swaps_s04;
+        let recovery = p10 || p11 || s12 || s06 || swaps_s04 || swaps_s05 || swaps_s06;
         if !s10
             && !p7
             && !p9
@@ -2012,7 +2014,11 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if swaps_s04 {
+        let binding = if swaps_s06 {
+            cec_core::pndr_swaps_s06_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if swaps_s05 {
+            cec_core::pndr_swaps_s05_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if swaps_s04 {
             cec_core::pndr_swaps_s04_binding::verify(&permit.manifest()["pndr_binding"])
         } else if s06 {
             cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
@@ -2038,7 +2044,17 @@ impl PndrOwnerServices {
             .and_then(|o| o.endpoint_root.parent())
             .and_then(Path::to_str)
             .ok_or(WalletError::Network)?;
-        let run_root = if swaps_s04 {
+        let run_root = if swaps_s06 {
+            if !cec_core::pndr_swaps_s06_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if swaps_s05 {
+            if !cec_core::pndr_swaps_s05_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if swaps_s04 {
             if !cec_core::pndr_swaps_s04_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
@@ -2698,7 +2714,7 @@ impl PndrOwnerServices {
                 || descriptor.dpos_share_recovery()
                 || descriptor.nam_s12_local()
                 || descriptor.dpos_s06_local()
-                || descriptor.swaps_s04_local();
+                || descriptor.swaps_local();
             if !recovery {
                 self.check_dpos_i5_profile()?;
             }
@@ -4891,33 +4907,39 @@ impl PndrOwnerServices {
         self.advance_history_input(wallet, view, height, deadline, true)
     }
 
-    /// Resolve an uncertain S04 candidate from independently authenticated
+    /// Resolve an uncertain selected local Swap candidate from independently authenticated
     /// original history before considering another outward release. The source
     /// tip selects bounded DATA; exact native replay and normal outbox joins
     /// establish inclusion and retire only its original owned inputs.
-    pub(crate) fn refresh_swaps_s04_history(
+    pub(crate) fn refresh_swaps_history(
         &self,
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
         deadline: Instant,
     ) -> Result<u64> {
         let descriptor = self.genesis.ledger().descriptor();
-        if !descriptor.swaps_s04_local() || !self.check_selected_original_services()? {
+        if !descriptor.swaps_local() || !self.check_selected_original_services()? {
             return Err(WalletError::Network);
         }
         let original = self.original()?;
-        let source = crate::pndr_owner_restore::SwapsS04HistorySourceV1::decode(
-            &read(
-                &self
-                    .config
-                    .original
-                    .parent()
-                    .ok_or(WalletError::Network)?
-                    .join("history-trust"),
-                crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
-            )?,
-            &original.0,
+        let raw = read(
+            &self
+                .config
+                .original
+                .parent()
+                .ok_or(WalletError::Network)?
+                .join("history-trust"),
+            crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
         )?;
+        let source: crate::pndr_owner_restore::NamS12HistorySourceV1 = if descriptor
+            .swaps_s06_local()
+        {
+            crate::pndr_owner_restore::SwapsS06HistorySourceV1::decode(&raw, &original.0)?.into()
+        } else if descriptor.swaps_s05_local() {
+            crate::pndr_owner_restore::SwapsS05HistorySourceV1::decode(&raw, &original.0)?.into()
+        } else {
+            crate::pndr_owner_restore::SwapsS04HistorySourceV1::decode(&raw, &original.0)?.into()
+        };
         let trust = source.history.initialization_trust()?;
         let permit = descriptor
             .local_pndr_authorization()
@@ -5007,7 +5029,7 @@ impl PndrOwnerServices {
                 }
                 if self.genesis.ledger().descriptor().nam_s12_local()
                     || self.genesis.ledger().descriptor().dpos_s06_local()
-                    || self.genesis.ledger().descriptor().swaps_s04_local()
+                    || self.genesis.ledger().descriptor().swaps_local()
                 {
                     let restored = recovery_same_pair_restore_layout(
                         &self.config.original,
@@ -5261,7 +5283,7 @@ impl PndrOwnerServices {
         wallet: &mut WalletV2,
         own_contact_root: Id,
     ) -> Result<cec_crypto::pndr_contacts::OwnerRecoveryMaterial> {
-        if !self.genesis.ledger().descriptor().swaps_s04_local()
+        if !self.genesis.ledger().descriptor().swaps_local()
             || !self.check_selected_original_services()?
         {
             return Err(WalletError::Network);
@@ -5312,7 +5334,7 @@ impl PndrOwnerServices {
         &self,
         deadline: Option<Instant>,
     ) -> Result<(pndr_envelope::DeliveryGrant, Vec<Vec<u8>>)> {
-        if !self.genesis.ledger().descriptor().swaps_s04_local()
+        if !self.genesis.ledger().descriptor().swaps_local()
             || !self.check_selected_original_services()?
         {
             return Err(WalletError::Network);
@@ -6354,6 +6376,10 @@ pub(crate) fn recovery_same_pair_restore_layout(
         .or_else(|| {
             crate::pndr_owner_restore::RecoveryProfile::SWAPS_S04_PROFILES
                 .into_iter()
+                .chain([
+                    crate::pndr_owner_restore::RecoveryProfile::SwapsS05,
+                    crate::pndr_owner_restore::RecoveryProfile::SwapsS06,
+                ])
                 .find_map(|profile| {
                     selected_recovery_layout(profile, original, endpoint, writer, owner_root)
                 })

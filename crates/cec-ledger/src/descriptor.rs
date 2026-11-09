@@ -91,9 +91,11 @@ impl NetworkDescriptor {
         }
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
+        let swaps_s05 = v["schema_version"] == "cec-network-swaps-s05-local-v1";
+        let swaps_s06 = v["schema_version"] == "cec-network-swaps-s06-local-v1";
         let swaps_s04 = v["schema_version"] == "cec-network-swaps-s04-local-v1";
         let swap_core = v["schema_version"] == "cec-network-swaps-s03-core-v1";
-        let swap_settlement = swap_core || swaps_s04;
+        let swap_settlement = swap_core || swaps_s04 || swaps_s05 || swaps_s06;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
@@ -109,7 +111,7 @@ impl NetworkDescriptor {
         let nam_s10 = v["schema_version"] == "cec-network-nam-s10-local-v1";
         let nam_s12 = v["schema_version"] == "cec-network-nam-s12-local-v1";
         let s06 = v["schema_version"] == "cec-network-dpos-s06-local-v3";
-        let nam_fee = nam_s10 || nam_s12 || s06 || swaps_s04;
+        let nam_fee = nam_s10 || nam_s12 || s06 || swaps_s04 || swaps_s05 || swaps_s06;
         let native_financial = nam_fee
             || owner_transfer
             || commission_share
@@ -174,7 +176,11 @@ impl NetworkDescriptor {
                 || !genesis.partition().is_dpos()
                 || config.initial_height != 1
                 || config.local_profile
-                    != if swaps_s04 {
+                    != if swaps_s06 {
+                        cec_core::pndr_s28_capacity::SwapsS06Local::identity()
+                    } else if swaps_s05 {
+                        cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+                    } else if swaps_s04 {
                         cec_core::pndr_s28_capacity::SwapsS04Local::identity()
                     } else if s06 {
                         cec_core::pndr_s28_capacity::DposS06Local::identity()
@@ -500,6 +506,19 @@ impl NetworkDescriptor {
     pub fn dpos_native_financial(&self) -> bool {
         self.staking.is_some_and(|c| c.native_financial())
     }
+    pub fn swaps_s06_local(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
+        })
+    }
+    pub fn swaps_s05_local(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+        })
+    }
+    pub fn swaps_local(&self) -> bool {
+        self.swaps_s04_local() || self.swaps_s05_local() || self.swaps_s06_local()
+    }
     pub fn swaps_s04_local(&self) -> bool {
         self.staking.is_some_and(|c| {
             c.local_profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
@@ -520,6 +539,8 @@ impl NetworkDescriptor {
         self.nam_s10_local()
             || self.nam_s12_local()
             || self.dpos_s06_local()
+            || self.swaps_s05_local()
+            || self.swaps_s06_local()
             || self.swaps_s04_local()
     }
     pub fn nam_s10_local(&self) -> bool {
@@ -646,7 +667,7 @@ impl NetworkDescriptor {
             }
         }
         if self.dpos_native_financial() {
-            let allowed = if self.swaps_s04_local() {
+            let allowed = if self.swaps_local() {
                 matches!(
                     &candidate.body.kind,
                     cec_nam::operation::Kind::Transfer
@@ -817,7 +838,7 @@ impl NetworkDescriptor {
         if self.dpos_s07_core() {
             return false;
         }
-        if self.swap_settlement && !self.swaps_s04_local() {
+        if self.swap_settlement && !self.swaps_local() {
             return false;
         }
         if self.financial_handover_enabled() && !self.dpos_native_financial() {

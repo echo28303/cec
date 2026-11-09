@@ -1161,3 +1161,87 @@ fn participant_handoff_is_required_and_retains_exact_funding_locator() {
 
 #[path = "swap_owner_zero_fee.rs"]
 mod zero_fee;
+
+#[test]
+fn external_history_dependency_survives_reopen_and_refuses_missing_both_journals() {
+    use std::os::unix::fs::DirBuilderExt;
+    let trade = fixture(Role::NativeContributor);
+    let (path, mut store) = fresh(&trade);
+    store.retain_swap_approval(&trade.approval_data()).unwrap();
+    store.retain_swap_trade(&trade).unwrap();
+    let owner = path.with_extension("external-owner");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&owner)
+        .unwrap();
+    let parent = owner.join("swap-external");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    let row = ExternalHistoryData {
+        schema: "cec-swap-external-history-dependency-v1".into(),
+        trade: trade.id,
+        approval: trade.approval,
+        owner: trade.owner,
+        role: trade.role,
+        selection: [61; 32],
+        selection_path: owner.join("swap-external-selection.json"),
+        signer_key_path: owner.join("swap-external-key"),
+        directory: parent.join(hex::encode(trade.id)),
+        keyring: parent.join(format!("{}-keyring", hex::encode(trade.id))),
+    };
+    assert!(!store.swap_external_history(&row).unwrap());
+    // Genuine encrypted filesystem journal; no monetary proof is changed here.
+    let journal = cec_swap_core::store::EncryptedJournal::create(
+        &row.directory,
+        &row.keyring,
+        b"original-external-state",
+    )
+    .unwrap();
+    assert!(store.retain_swap_external_history(&row).unwrap());
+    assert!(!store.retain_swap_external_history(&row).unwrap());
+    store.audit_swap_owner().unwrap();
+    drop(journal);
+    drop(store);
+    let mut store =
+        from_engine(IndexedStore::component_reopen(&path, context(&trade), [51; 32]).unwrap());
+    assert!(store.swap_external_history(&row).unwrap());
+    let (journal, original) =
+        cec_swap_core::store::EncryptedJournal::open(&row.directory, &row.keyring).unwrap();
+    assert_eq!(original.as_slice(), b"original-external-state");
+    drop(journal);
+    let mut changed = row.clone();
+    changed.selection[0] ^= 1;
+    assert!(matches!(
+        store.swap_external_history(&changed),
+        Err(WalletError::History)
+    ));
+    let mut changed = row.clone();
+    changed.role = Role::ExternalContributor;
+    assert!(matches!(
+        store.swap_external_history(&changed),
+        Err(WalletError::History)
+    ));
+    std::fs::remove_dir_all(&row.directory).unwrap();
+    std::fs::remove_dir_all(&row.keyring).unwrap();
+    assert!(matches!(
+        store.swap_external_history(&row),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    assert!(!row.directory.exists() && !row.keyring.exists());
+    drop(store);
+    let mut store =
+        from_engine(IndexedStore::component_reopen(&path, context(&trade), [51; 32]).unwrap());
+    assert!(matches!(
+        store.swap_external_history(&row),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    assert!(!row.directory.exists() && !row.keyring.exists());
+    // Missing external history guards external action; native restoration keeps
+    // its original independent audit and does not invent external recovery.
+    store.audit_swap_owner().unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&owner).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
+}

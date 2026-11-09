@@ -76,6 +76,8 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
     let selected = ROOTS
         .into_iter()
         .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
+        .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
+        .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
         .find(|root| paths.first().is_some_and(|path| path.starts_with(root)))
         .ok_or(Error::Permission)?;
     for path in paths {
@@ -136,7 +138,11 @@ impl<'a> Request<'a> {
 }
 fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Error::Storage)?;
-    for root in pndr_private::s28_grant::SWAPS_S04_ROOTS {
+    for root in pndr_private::s28_grant::SWAPS_S04_ROOTS
+        .into_iter()
+        .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
+        .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
+    {
         let root = Path::new(root);
         if path.starts_with(root.join("restored")) && !path.starts_with(root.join("restored/bob")) {
             return Err(Error::Storage);
@@ -147,6 +153,8 @@ fn inside(path: &Path) -> Result<()> {
             && ROOTS
                 .into_iter()
                 .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
+                .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
+                .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
                 .any(|root| path.starts_with(root))
             && text.len() <= 1000
             && text
@@ -168,6 +176,8 @@ fn parent(path: &Path) -> Result<()> {
         if ROOTS
             .into_iter()
             .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
+            .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
+            .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
             .any(|root| part.starts_with(root))
         {
             need(
@@ -342,6 +352,8 @@ fn run(raw: &[u8]) -> Result<u8> {
                     .iter()
                     .chain(pndr_private::s28_grant::VIEW_S07_ROOTS.iter())
                     .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S07_ROOTS.iter())

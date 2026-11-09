@@ -143,7 +143,11 @@ pub(crate) async fn control_nam_s10(
     action: cec_api::dpos_p6::Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
-    let profile = if node.descriptor.swaps_s04_local() {
+    let profile = if node.descriptor.swaps_s06_local() {
+        cec_core::pndr_s28_capacity::SwapsS06Local::identity()
+    } else if node.descriptor.swaps_s05_local() {
+        cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+    } else if node.descriptor.swaps_s04_local() {
         cec_core::pndr_s28_capacity::SwapsS04Local::identity()
     } else if node.descriptor.dpos_s06_local() {
         cec_core::pndr_s28_capacity::DposS06Local::identity()
@@ -247,7 +251,7 @@ async fn control_for_profile(
     // S04 keeps the original fixed committee, but each epoch still changes its
     // authenticated financial authority. Complete the existing all-old/all-target
     // handover before new votes; callers cannot choose a transition or membership.
-    if node.descriptor.swaps_s04_local() && !swaps_s04_action_allowed(&action) {
+    if node.descriptor.swaps_local() && !swaps_s04_action_allowed(&action) {
         return Err(Code::WrongProfile);
     }
     // The loaded descriptor has passed admission and the exact profile check.
@@ -414,7 +418,9 @@ mod tests {
             r#"{"kind":"release","sha256_hex":"00"}"#,
             r#"{"kind":"vote","phase":"reserve","payment_b64":"AA==","reservation_b64":null,"continuation":false}"#,
         ] {
-            assert!(swaps_s04_action_allowed(&serde_json::from_str(raw).unwrap()));
+            assert!(swaps_s04_action_allowed(
+                &serde_json::from_str(raw).unwrap()
+            ));
         }
         for raw in [
             r#"{"kind":"transition"}"#,
@@ -422,7 +428,9 @@ mod tests {
             r#"{"kind":"learn_receipt","receipt_b64":"AA=="}"#,
             r#"{"kind":"learn_reservation","payment_b64":"AA==","reservation_b64":"AA=="}"#,
         ] {
-            assert!(!swaps_s04_action_allowed(&serde_json::from_str(raw).unwrap()));
+            assert!(!swaps_s04_action_allowed(
+                &serde_json::from_str(raw).unwrap()
+            ));
         }
         for raw in [
             r#"{"kind":"set_members","members":[]}"#,

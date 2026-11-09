@@ -2,16 +2,14 @@
 pragma solidity 0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 /// Fixed-token, fixed-payee escrow. Donations are permanently unallocated.
 contract BaseUsdcSwap is ReentrancyGuard {
-    using SafeERC20 for IERC20;
-
-    bytes32 public constant DOMAIN = keccak256("CEC-BASE-USDC-SWAP-V1");
-    uint256 public constant VERSION = 1;
+    bytes32 public constant DOMAIN = keccak256("CEC-FIXED-TOKEN-SWAP-V2");
+    uint256 public constant VERSION = 2;
     IERC20 public immutable token;
+    uint8 public immutable expectedDecimals;
     uint256 public liabilities;
 
     enum State {
@@ -53,11 +51,13 @@ contract BaseUsdcSwap is ReentrancyGuard {
     event Claimed(bytes32 indexed id, bytes32 secret);
     event Refunded(bytes32 indexed id);
 
-    constructor(address token_) {
+    constructor(address token_, uint8 expectedDecimals_) {
+        if (expectedDecimals_ != 6 && expectedDecimals_ != 18) revert InvalidTerms();
         if (token_.code.length == 0) revert InvalidTerms();
         (bool ok, bytes memory data) = token_.staticcall(abi.encodeWithSignature("decimals()"));
-        if (!ok || data.length != 32 || abi.decode(data, (uint256)) != 6) revert InvalidTerms();
+        if (!ok || data.length != 32 || abi.decode(data, (uint256)) != expectedDecimals_) revert InvalidTerms();
         token = IERC20(token_);
+        expectedDecimals = expectedDecimals_;
     }
 
     function idFor(
@@ -76,6 +76,7 @@ contract BaseUsdcSwap is ReentrancyGuard {
                 block.chainid,
                 address(this),
                 address(token),
+                expectedDecimals,
                 funder,
                 recipient,
                 amount,
@@ -104,7 +105,7 @@ contract BaseUsdcSwap is ReentrancyGuard {
         if (beforeEscrow < liabilities) revert Accounting();
         swaps[id] = Swap(msg.sender, recipient, amount, hashlock, refundAt, nonce, offer, State.Active);
         liabilities += amount;
-        token.safeTransferFrom(msg.sender, address(this), amount);
+        if (!token.transferFrom(msg.sender, address(this), amount)) revert Accounting();
         uint256 afterEscrow = token.balanceOf(address(this));
         uint256 afterFunder = token.balanceOf(msg.sender);
         if (
@@ -139,7 +140,7 @@ contract BaseUsdcSwap is ReentrancyGuard {
         uint256 beforeEscrow = token.balanceOf(address(this));
         uint256 beforeRecipient = token.balanceOf(recipient);
         if (beforeEscrow < liabilities + amount) revert Accounting();
-        token.safeTransfer(recipient, amount);
+        if (!token.transfer(recipient, amount)) revert Accounting();
         uint256 afterEscrow = token.balanceOf(address(this));
         uint256 afterRecipient = token.balanceOf(recipient);
         if (

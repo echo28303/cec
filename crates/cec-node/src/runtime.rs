@@ -449,6 +449,14 @@ where
     {
         cec_nam::dpos::Artifacts::shared().map_err(|_| Code::SafetyHalt)?;
     }
+    // Prepare the same compiled swap verifier before serving the five-block
+    // S06 profile. Cold key setup must not consume the short handover window
+    // in admission and every peer's first Reserve; all ordinary per-request
+    // proof and authenticated-context checks still run.
+    if genesis.ledger().descriptor().swaps_s06_local() {
+        cec_nam::swap::Artifacts::shared(genesis.ledger().descriptor().nam_artifacts())
+            .map_err(|_| Code::SafetyHalt)?;
+    }
     // Select the finite guard-aware HTTP window only after the existing local
     // authorization and pinned configuration have passed admission. Merely
     // setting an option in untrusted config cannot widen the server window.

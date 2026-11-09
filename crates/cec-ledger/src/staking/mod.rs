@@ -67,10 +67,12 @@ pub struct Config {
 }
 impl Config {
     /// Epoch cadence is authenticated by the selected local profile identity.
-    /// Other profiles retain their established 240-block schedule.
+    /// Selected fast profiles use five blocks; others retain 240 blocks.
     pub fn epoch_blocks(self) -> u64 {
         if self.local_profile == s07_profile() {
             5
+        } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity() {
+            cec_core::pndr_s28_capacity::SwapsS06Local::EPOCH_BLOCKS
         } else if self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity() {
             cec_core::pndr_s28_capacity::DposS06Local::EPOCH_BLOCKS
         } else {
@@ -95,7 +97,9 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
     }
     pub fn native_financial(self) -> bool {
-        self.local_profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
+        self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()

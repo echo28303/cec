@@ -311,9 +311,9 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		request.Schema = "cec-nam-" + slice + "-genesis-pop-v1"
 		request.Registration.Metadata = "CEC NAM " + strings.ToUpper(slice) + " isolated development"
 	}
-	if slice == "s04" {
-		request.Schema = "cec-swaps-s04-genesis-pop-v1"
-		request.Registration.Metadata = "CEC SWAPS S04 isolated development"
+	if slice == "s04" || slice == "s05" || slice == "swaps-s06" {
+		request.Schema = "cec-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-genesis-pop-v1"
+		request.Registration.Metadata = "CEC SWAPS " + strings.ToUpper(strings.TrimPrefix(slice, "swaps-")) + " isolated development"
 	}
 	if slice == "s06" {
 		request.Schema = "cec-dpos-s06-genesis-pop-v1"
@@ -344,8 +344,8 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 	if slice == "s10" || slice == "s12" {
 		descriptor["schema_version"] = "cec-network-nam-" + slice + "-local-v1"
 	}
-	if slice == "s04" {
-		descriptor["schema_version"] = "cec-network-swaps-s04-local-v1"
+	if slice == "s04" || slice == "s05" || slice == "swaps-s06" {
+		descriptor["schema_version"] = "cec-network-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-local-v1"
 	}
 	if slice == "s06" {
 		descriptor["schema_version"] = "cec-network-dpos-s06-local-v3"
@@ -389,16 +389,24 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		staking["evidence_seconds"] = 600
 		setApp()
 	}
-	if slice == "s04" {
+	if slice == "s04" || slice == "s05" || slice == "swaps-s06" {
 		request.Schema = "cec-dpos-s06-genesis-pop-v1"
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 			t.Fatal("S06 possession opened S04")
 		}
-		request.Schema = "cec-swaps-s04-genesis-pop-v1"
+		other := "s04"
+		if slice == "s04" {
+			other = "s05"
+		}
+		request.Schema = "cec-swaps-" + other + "-genesis-pop-v1"
+		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+			t.Fatal("crossed swaps possession opened another profile")
+		}
+		request.Schema = "cec-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-genesis-pop-v1"
 		rawDescriptor, _ := json.Marshal(descriptor)
 		for _, appState := range []json.RawMessage{
 			syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(rawDescriptor), "nam_genesis_hex": 123, "config_hash_hex": config}),
-			syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString([]byte(`{"schema_version":"cec-network-swaps-s04-local-v1",`)), "nam_genesis_hex": "00", "config_hash_hex": config}),
+			syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString([]byte(`{"schema_version":"cec-network-swaps-` + strings.TrimPrefix(slice, "swaps-") + `-local-v1",`)), "nam_genesis_hex": "00", "config_hash_hex": config}),
 			syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": "not-hex", "nam_genesis_hex": "00", "config_hash_hex": config}),
 			json.RawMessage(`{}`),
 		} {
@@ -408,25 +416,32 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 			}
 		}
 		setApp()
-		for _, schema := range []string{"cec-network-swaps-s04-local-v0", "cec-network-swaps-s04-local-v2"} {
+		for _, schema := range []string{"cec-network-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-local-v0", "cec-network-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-local-v2"} {
 			descriptor["schema_version"] = schema
 			setApp()
 			if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
 				t.Fatal("unsupported S04 version entered static fallback", schema)
 			}
 		}
-		descriptor["schema_version"] = "cec-network-swaps-s04-local-v1"
+		descriptor["schema_version"] = "cec-network-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-local-v1"
 		staking := descriptor["staking"].(map[string]interface{})
 		staking["local_profile_hex"] = dposS06Profile
 		setApp()
 		if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
 			t.Fatal("crossed S04 descriptor entered static fallback")
 		}
+		if slice == "swaps-s06" {
+			staking["local_profile_hex"] = "9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1"
+			setApp()
+			if value, err := readDposP3Descriptor(&genesis, config); err == nil || value != nil {
+				t.Fatal("retired 240-block swaps profile entered static fallback")
+			}
+		}
 		staking["local_profile_hex"] = profile
 		setApp()
 	}
 	request.Schema = "cec-dpos-s05-p7-genesis-pop-v1"
-	if slice == "p9" || slice == "p10" || slice == "p11" || slice == "s10" || slice == "s12" || slice == "s06" || slice == "s04" {
+	if slice == "p9" || slice == "p10" || slice == "p11" || slice == "s10" || slice == "s12" || slice == "s06" || slice == "s04" || slice == "s05" || slice == "swaps-s06" {
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 			t.Fatal("P7 possession opened later profile")
 		}
@@ -455,9 +470,9 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 	if slice == "s10" || slice == "s12" {
 		request.Schema = "cec-nam-" + slice + "-genesis-pop-v1"
 	}
-	if slice == "s04" {
-		request.Schema = "cec-swaps-s04-genesis-pop-v1"
-		request.Registration.Metadata = "CEC SWAPS S04 isolated development"
+	if slice == "s04" || slice == "s05" || slice == "swaps-s06" {
+		request.Schema = "cec-swaps-" + strings.TrimPrefix(slice, "swaps-") + "-genesis-pop-v1"
+		request.Registration.Metadata = "CEC SWAPS " + strings.ToUpper(strings.TrimPrefix(slice, "swaps-")) + " isolated development"
 	}
 	if slice == "s06" {
 		request.Schema = "cec-dpos-s06-genesis-pop-v1"
@@ -581,4 +596,12 @@ func TestDposS06PossessionAndDynamicIndexAreDistinct(t *testing.T) {
 
 func TestSwapsS04FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
 	testDposLaterFrozenDescriptor(t, "s04", swapsS04Profile)
+}
+
+func TestSwapsS05FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	testDposLaterFrozenDescriptor(t, "s05", swapsS05Profile)
+}
+
+func TestSwapsS06FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	testDposLaterFrozenDescriptor(t, "swaps-s06", swapsS06Profile)
 }

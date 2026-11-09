@@ -1,7 +1,7 @@
 //! Bounded loopback-only JSON-RPC observer for the actual local Anvil integration.
 //! Synthetic `latest` assurance is explicit and cannot be used on public profiles.
 use crate::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -12,6 +12,14 @@ pub struct LocalRpc {
     endpoint: SocketAddr,
 }
 impl LocalRpc {
+    /// Restores a retained local observer without network access. This confers
+    /// no write authority; adapters must independently verify chain and genesis.
+    pub fn retained(endpoint: SocketAddr) -> Result<Self, Error> {
+        if !endpoint.ip().is_loopback() {
+            return Err(Error::Identity);
+        }
+        Ok(Self { endpoint })
+    }
     pub fn new(endpoint: SocketAddr) -> Result<Self, Error> {
         if !endpoint.ip().is_loopback() {
             return Err(Error::Identity);
@@ -80,7 +88,12 @@ impl LocalRpc {
         }
         value.get("result").cloned().ok_or(Error::Rpc)
     }
-    pub fn identity(&self, token: Address, escrow: Address) -> Result<Identity, Error> {
+    pub fn identity(
+        &self,
+        token: Address,
+        escrow: Address,
+        expected_decimals: u8,
+    ) -> Result<Identity, Error> {
         let at = self.finalized()?.hash;
         Ok(Identity {
             chain: LOCAL_CHAIN,
@@ -90,6 +103,7 @@ impl LocalRpc {
             escrow_code_hash: code_hash(&self.code(escrow, at)?),
             implementation: None,
             local_fixture: true,
+            expected_decimals,
         })
     }
 }

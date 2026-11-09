@@ -538,6 +538,39 @@ pub fn assemble_s06_pair(run: &Path, fd: i32, timeout_ms: u64) -> Result<Value> 
     preloaded::run(run, fd, timeout_ms)
 }
 
+// Routing only. The admitted genesis and signed codecs below authenticate all
+// authority; this selects the one S05 fixture before any private file is read.
+fn swaps_s06_assembly_scope(run: &Path, blocks: &Path, input: &Path, output: &Path) -> bool {
+    let Some(root) = run.parent() else {
+        return false;
+    };
+    cec_core::pndr_swaps_s06_binding::is_fixture_root(root)
+        && run.as_os_str() == root.join("native").as_os_str()
+        && [blocks, input, output].into_iter().all(|path| {
+            path.starts_with(root)
+                && path.to_str().is_some_and(|text| {
+                    text.split('/')
+                        .skip(1)
+                        .all(|part| !matches!(part, "" | "." | ".."))
+                })
+        })
+}
+fn swaps_s05_assembly_scope(run: &Path, blocks: &Path, input: &Path, output: &Path) -> bool {
+    let Some(root) = run.parent() else {
+        return false;
+    };
+    cec_core::pndr_swaps_s05_binding::is_fixture_root(root)
+        && run.as_os_str() == root.join("native").as_os_str()
+        && [blocks, input, output].into_iter().all(|path| {
+            path.starts_with(root)
+                && path.to_str().is_some_and(|text| {
+                    text.split('/')
+                        .skip(1)
+                        .all(|part| !matches!(part, "" | "." | ".."))
+                })
+        })
+}
+
 pub fn assemble(
     run: &Path,
     blocks: &Path,
@@ -558,6 +591,8 @@ pub fn assemble(
     let s12 = cec_core::pndr_nam_s12_binding::is_fixture_root(root);
     let s06 = cec_core::pndr_dpos_s06_binding::is_fixture_root(root);
     let s04 = cec_core::pndr_swaps_s04_binding::is_fixture_root(root);
+    let s05 = swaps_s05_assembly_scope(run, blocks, input, output);
+    let swaps_s06 = swaps_s06_assembly_scope(run, blocks, input, output);
     if (!p6
         && !p7
         && !p9
@@ -567,6 +602,8 @@ pub fn assemble(
         && !s12
         && !s06
         && !s04
+        && !s05
+        && !swaps_s06
         && root
             != Path::new(
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01",
@@ -604,9 +641,13 @@ pub fn assemble(
         .as_str()
         .ok_or("P5_ASSEMBLY_OPERATION")?;
     // P6 and P7 relay handover data only. Its payments use normal owner submission.
-    if p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 {
+    if p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 || s05 || swaps_s06 {
         if !matches!(operation, "manifest" | "completion") || {
-            !(if s04 {
+            !(if swaps_s06 {
+                descriptor.swaps_s06_local()
+            } else if s05 {
+                descriptor.swaps_s05_local()
+            } else if s04 {
                 descriptor.swaps_s04_local()
             } else if s06 {
                 genesis.ledger().descriptor().dpos_s06_local()
@@ -634,7 +675,11 @@ pub fn assemble(
             genesis.ledger().context(),
             capacity,
             &request,
-            if s04 { Some(&original_keys) } else { None },
+            if s04 || s05 {
+                Some(&original_keys)
+            } else {
+                None
+            },
         )?,
         "certificate" | "receipt" => {
             if !genesis.ledger().descriptor().dpos_native_financial() {
@@ -699,13 +744,84 @@ pub fn assemble(
     }
     write_new(output, &encoded)?;
     Ok(
-        json!({"status":if s04 { "S04_HANDOVER_DATA_ASSEMBLED" } else if s06 { "S06_HANDOVER_DATA_ASSEMBLED" } else if s12 { "S12_HANDOVER_DATA_ASSEMBLED" } else if s10 { "S10_HANDOVER_DATA_ASSEMBLED" } else if p9 { "P9_HANDOVER_DATA_ASSEMBLED" } else if p7 { "P7_HANDOVER_DATA_ASSEMBLED" } else if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
+        json!({"status":if s05 { "S05_HANDOVER_DATA_ASSEMBLED" } else if s04 { "S04_HANDOVER_DATA_ASSEMBLED" } else if s06 { "S06_HANDOVER_DATA_ASSEMBLED" } else if s12 { "S12_HANDOVER_DATA_ASSEMBLED" } else if s10 { "S10_HANDOVER_DATA_ASSEMBLED" } else if p9 { "P9_HANDOVER_DATA_ASSEMBLED" } else if p7 { "P7_HANDOVER_DATA_ASSEMBLED" } else if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swaps_s06_assembly_selects_only_exact_native_scope_before_io() {
+        let root = Path::new(cec_core::pndr_swaps_s06_binding::RUN_ROOT);
+        let run = root.join("native");
+        let blocks = root.join("history");
+        let input = root.join("fee-assemble-input.json");
+        let output = root.join("fee-assemble-output.json");
+        assert!(swaps_s06_assembly_scope(&run, &blocks, &input, &output));
+        for other_run in [
+            root.join("other"),
+            root.join("native/child"),
+            root.parent().unwrap().join("r1/native"),
+            Path::new(cec_core::pndr_swaps_s04_binding::RUN_ROOT).join("native"),
+        ] {
+            assert!(!swaps_s06_assembly_scope(
+                &other_run, &blocks, &input, &output
+            ));
+        }
+        let other = root.parent().unwrap().join("r1/crossed.json");
+        for crossed in [
+            &other,
+            &root.join("../r1/crossed.json"),
+            &root.join("./input.json"),
+        ] {
+            assert!(!swaps_s06_assembly_scope(&run, crossed, &input, &output));
+            assert!(!swaps_s06_assembly_scope(&run, &blocks, crossed, &output));
+            assert!(!swaps_s06_assembly_scope(&run, &blocks, &input, crossed));
+        }
+        assert!(!swaps_s06_assembly_scope(
+            &Path::new(&format!("{}/native/", root.display())),
+            &blocks,
+            &input,
+            &output
+        ));
+    }
+    #[test]
+    fn swaps_s05_assembly_selects_only_exact_native_scope_before_io() {
+        let root = Path::new(cec_core::pndr_swaps_s05_binding::RUN_ROOT);
+        let run = root.join("native");
+        let blocks = root.join("history");
+        let input = root.join("fee-assemble-input.json");
+        let output = root.join("fee-assemble-output.json");
+        assert!(swaps_s05_assembly_scope(&run, &blocks, &input, &output));
+        for other_run in [
+            root.join("other"),
+            root.join("native/child"),
+            root.parent().unwrap().join("r2/native"),
+            Path::new(cec_core::pndr_swaps_s04_binding::RUN_ROOT).join("native"),
+        ] {
+            assert!(!swaps_s05_assembly_scope(
+                &other_run, &blocks, &input, &output
+            ));
+        }
+        let other = root.parent().unwrap().join("r2/crossed.json");
+        for crossed in [
+            &other,
+            &root.join("../r2/crossed.json"),
+            &root.join("./input.json"),
+        ] {
+            assert!(!swaps_s05_assembly_scope(&run, crossed, &input, &output));
+            assert!(!swaps_s05_assembly_scope(&run, &blocks, crossed, &output));
+            assert!(!swaps_s05_assembly_scope(&run, &blocks, &input, crossed));
+        }
+        assert!(!swaps_s05_assembly_scope(
+            &Path::new(&format!("{}/native/", root.display())),
+            &blocks,
+            &input,
+            &output
+        ));
+    }
 
     #[test]
     fn swaps_s04_handover_keeps_original_slots_without_freezing_reward_powers() {

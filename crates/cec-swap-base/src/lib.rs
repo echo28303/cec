@@ -1,10 +1,12 @@
-//! Base USDC escrow v1 verification and bounded transaction planning.
+//! Fixed-token escrow verification and bounded transaction planning.
 //! RPC transport/signing is deliberately supplied by the wallet. No production defaults.
-pub mod local_rpc;
 #[cfg(feature = "engine-boundary")]
 pub mod evm_guards;
+pub mod local_rpc;
 #[cfg(feature = "engine-boundary")]
-pub mod pair;
+pub mod nam;
+#[cfg(feature = "engine-boundary")]
+pub mod native_eth;
 #[cfg(feature = "engine-boundary")]
 pub mod transaction;
 use serde::{Deserialize, Serialize};
@@ -125,7 +127,8 @@ impl Terms {
         }
         Ok(())
     }
-    /// Exactly matches Solidity's abi.encode(DOMAIN, VERSION, chain, contract, token, ...).
+    /// Frozen S05 V1 ID derivation retained for historical readers only.
+    /// Current profiles use `id_for_precision`; never reinterpret old IDs.
     pub fn id(&self, chain: u64, escrow: Address, token: Address) -> Hash {
         let words = [
             code_hash(b"CEC-BASE-USDC-SWAP-V1"),
@@ -133,6 +136,31 @@ impl Terms {
             word(chain as u128),
             addr(escrow),
             addr(token),
+            addr(self.funder),
+            addr(self.recipient),
+            word(self.amount),
+            self.hashlock,
+            word(self.refund_at as u128),
+            self.nonce,
+            self.offer,
+        ];
+        code_hash(&words.concat())
+    }
+    /// Current V2 exact-token ID, matching Solidity including selected precision.
+    pub fn id_for_precision(
+        &self,
+        chain: u64,
+        escrow: Address,
+        token: Address,
+        expected_decimals: u8,
+    ) -> Hash {
+        let words = [
+            code_hash(b"CEC-FIXED-TOKEN-SWAP-V2"),
+            word(2),
+            word(chain as u128),
+            addr(escrow),
+            addr(token),
+            word(expected_decimals as u128),
             addr(self.funder),
             addr(self.recipient),
             word(self.amount),
@@ -182,6 +210,8 @@ pub struct Identity {
     pub escrow_code_hash: Hash,
     pub implementation: Option<(Address, Hash)>,
     pub local_fixture: bool,
+    /// Required independent selection. Metadata never rescales approved atoms.
+    pub expected_decimals: u8,
 }
 impl Identity {
     pub fn validate(&self) -> Result<(), Error> {
@@ -191,7 +221,9 @@ impl Identity {
             LOCAL_CHAIN => self.local_fixture,
             _ => false,
         };
-        if !canonical
+        if !matches!(self.expected_decimals, 6 | 18)
+            || (self.chain != LOCAL_CHAIN && self.expected_decimals != 6)
+            || !canonical
             || self.escrow == [0; 20]
             || self.token == [0; 20]
             || self.token == self.escrow
@@ -252,7 +284,7 @@ pub trait BaseRpc {
 }
 pub fn verify_identity(rpc: &impl BaseRpc, id: &Identity, at: Hash) -> Result<(), Error> {
     id.validate()?;
-    if rpc.chain_id()? != id.chain || rpc.decimals(id.token, at)? != 6 {
+    if rpc.chain_id()? != id.chain || rpc.decimals(id.token, at)? != id.expected_decimals {
         return Err(Error::Identity);
     }
     let tc = rpc.code(id.token, at)?;
@@ -342,7 +374,7 @@ pub(crate) fn verify_funding_at(
     }
     verify_identity(rpc, id, head.hash)?;
     let receipt = rpc.receipt(tx)?;
-    let swap = terms.id(id.chain, id.escrow, id.token);
+    let swap = terms.id_for_precision(id.chain, id.escrow, id.token, id.expected_decimals);
     if !receipt.success || receipt.transaction != tx || receipt.block.number > head.number {
         return Err(Error::Funding);
     }
@@ -565,27 +597,6 @@ impl NonceBook {
     }
 }
 
-/// Engine-gated first disclosure. Primitive encoding above never sends bytes;
-/// every remote integration must use this entrypoint before signing/exporting.
-#[cfg(feature = "engine-boundary")]
-pub fn claim_for_permit(
-    id: Hash,
-    terms: &Terms,
-    agreement_digest: Hash,
-    permit: &cec_swap_core::adapter::ExposurePermit<'_>,
-) -> Result<Vec<u8>, Error> {
-    permit
-        .check_disclosure_time()
-        .map_err(|_| Error::DisclosureDeadline)?;
-    if permit.agreement_digest() != agreement_digest
-        || permit.journal_sequence() == 0
-        || hash_secret(permit.secret())? != terms.hashlock
-    {
-        return Err(Error::Terms);
-    }
-    claim_calldata(id, permit.secret())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +620,7 @@ mod tests {
             escrow_code_hash: code_hash(b"escrow"),
             implementation: None,
             local_fixture: true,
+            expected_decimals: 6,
         }
     }
     struct Fixture {
@@ -637,7 +649,7 @@ mod tests {
                 parent: first.hash,
                 timestamp: 101,
             };
-            let swap = t.id(id.chain, id.escrow, id.token);
+            let swap = t.id_for_precision(id.chain, id.escrow, id.token, id.expected_decimals);
             let log = Log {
                 address: id.escrow,
                 topics: vec![
@@ -884,6 +896,36 @@ mod tests {
         let mut changed = t.clone();
         changed.funder = [9; 20];
         assert_ne!(id, changed.id(31337, [6; 20], [5; 20]));
+    }
+    #[test]
+    fn explicit_precision_binds_v2_id_and_large_atoms_round_trip() {
+        let mut t = terms();
+        t.amount = 100_000_000_000_000_000_000;
+        let encoded = serde_json::to_vec(&t).unwrap();
+        assert_eq!(serde_json::from_slice::<Terms>(&encoded).unwrap(), t);
+        let six = t.id_for_precision(LOCAL_CHAIN, [6; 20], [5; 20], 6);
+        let eighteen = t.id_for_precision(LOCAL_CHAIN, [6; 20], [5; 20], 18);
+        assert_ne!(six, eighteen);
+        assert_ne!(six, t.id(LOCAL_CHAIN, [6; 20], [5; 20]));
+        let oversized = String::from_utf8(encoded).unwrap().replace(
+            "100000000000000000000",
+            "340282366920938463463374607431768211456",
+        );
+        assert!(serde_json::from_str::<Terms>(&oversized).is_err());
+        let mut fixture = Fixture::new();
+        fixture.id.expected_decimals = 18;
+        fixture.decimals = 18;
+        fixture.terms = t.clone();
+        fixture.record.terms = t.clone();
+        fixture.receipt.logs[0].topics[1] =
+            t.id_for_precision(fixture.id.chain, fixture.id.escrow, fixture.id.token, 18);
+        fixture.receipt.logs[0].data[..32].copy_from_slice(&word(t.amount));
+        assert!(fixture.verify().is_ok());
+        fixture.id.expected_decimals = 6;
+        assert_eq!(fixture.verify().unwrap_err(), Error::Identity);
+        let mut missing = serde_json::to_value(identity()).unwrap();
+        missing.as_object_mut().unwrap().remove("expected_decimals");
+        assert!(serde_json::from_value::<Identity>(missing).is_err());
     }
     #[test]
     fn canonical_funding_requires_ancestry_record_and_log() {

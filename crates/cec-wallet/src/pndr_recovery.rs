@@ -4705,6 +4705,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
     ]
     .into_iter().chain(cec_core::pndr_swaps_s04_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
     .map(std::path::PathBuf::from)
     .find(|root| path.starts_with(root))
     .ok_or(WalletError::Permissions)
@@ -4723,6 +4725,8 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || cec_core::pndr_nam_s12_binding::is_fixture_root(&run)
             || cec_core::pndr_dpos_s06_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s04_binding::is_fixture_root(&run)
+            || cec_core::pndr_swaps_s05_binding::is_fixture_root(&run)
+            || cec_core::pndr_swaps_s06_binding::is_fixture_root(&run)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -4937,6 +4941,8 @@ mod archive_reader_codec_tests {
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
         {
             let root = Path::new(selected);
             for child in [
@@ -4955,7 +4961,17 @@ mod archive_reader_codec_tests {
             }
             assert_eq!(s28_archive_roles(root, false), &["p", "q", "r"]);
             assert!(!replacement_archive_projection(root));
-            assert!(s28_archive_run(&root.parent().unwrap().join("r3/p/c.sock")).is_err());
+            // Run numbers can be explicitly admitted later; this sibling stays
+            // outside every selected fixture while preserving the refusal check.
+            assert!(
+                s28_archive_run(
+                    &root
+                        .parent()
+                        .unwrap()
+                        .join("unselected-current-run/p/c.sock")
+                )
+                .is_err()
+            );
             for invalid in [
                 std::path::PathBuf::from(format!("{selected}-other/p/c.sock")),
                 root.join("../foreign/p/c.sock"),

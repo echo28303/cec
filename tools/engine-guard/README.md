@@ -12,6 +12,19 @@ The exact H01 descriptor and genesis possession selector support fresh synthetic
 tests only; public activation and automatic recovery remain closed. See the
 [maintained contract](../../docs/dpos-native-exit.md#s07-h01-terminal-commit-and-halt).
 
+S06 selects `cec-network-swaps-s06-local-v1` and
+`cec-swaps-s06-genesis-pop-v1`, with a distinct profile and fresh exact S06/r3
+application permit and authenticated five-block epochs at 12-second cadence.
+The superseded 240-block S06 identity refuses; its offline r1 evidence remains
+retained without conversion. The complete original four-key roster and retained PoP
+journal remain required. S04/S05 profiles and retained records remain distinct.
+
+S05 separately selects `cec-network-swaps-s05-local-v1` and
+`cec-swaps-s05-genesis-pop-v1` with its own profile and retained possession
+records. It shares the unchanged complete fixed-four verifier and refuses
+crossed S04 or unsupported S05 selectors. S04 pins and retained runs remain
+unchanged.
+
 S04 selects the distinct `cec-network-swaps-s04-local-v1` descriptor and
 `cec-swaps-s04-genesis-pop-v1` possession statement. It requires the complete
 original four-key roster and retained original possession records. It keeps the

@@ -401,7 +401,8 @@ impl Node {
             // financial authority awaits the authenticated epoch handover.
             // Checkpointed retries above remain read-only observations; exact
             // retained complete receipts retain their historical relay route.
-            self.require_submission_ready(&payment, id).map_err(|code| (code, Origin::OtherFixed))?;
+            self.require_submission_ready(&payment, id)
+                .map_err(|code| (code, Origin::OtherFixed))?;
             self.validate_observed_for(payment.clone()).await?;
             #[cfg(test)]
             crate::low_disk_tests::readiness_handoff_tests::after_submit_validation(self, id).await;
@@ -411,7 +412,8 @@ impl Node {
                 .map_err(|_| (Code::SafetyHalt, Origin::PendingLock))?;
             // Proof verification can cross an epoch boundary. Recheck at the
             // actual queue boundary without creating DATA or a collector job.
-            self.require_submission_ready(&payment, id).map_err(|code| (code, Origin::OtherFixed))?;
+            self.require_submission_ready(&payment, id)
+                .map_err(|code| (code, Origin::OtherFixed))?;
             if pending.insert(id) {
                 let mut queued = Diagnostic::new(
                     Some(id),
@@ -555,7 +557,11 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.swaps_s04_local() {
+        let expected_profile = if descriptor.swaps_s06_local() {
+            cec_core::pndr_s28_capacity::SwapsS06Local::identity()
+        } else if descriptor.swaps_s05_local() {
+            cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+        } else if descriptor.swaps_s04_local() {
             cec_core::pndr_s28_capacity::SwapsS04Local::identity()
         } else if descriptor.dpos_s06_local() {
             cec_core::pndr_s28_capacity::DposS06Local::identity()
@@ -614,7 +620,11 @@ impl Node {
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if descriptor.swaps_s04_local() {
+                if descriptor.swaps_s06_local() {
+                    "cec-swaps-s06-local-network-authorization-v1"
+                } else if descriptor.swaps_s05_local() {
+                    "cec-swaps-s05-local-network-authorization-v1"
+                } else if descriptor.swaps_s04_local() {
                     "cec-swaps-s04-local-network-authorization-v1"
                 } else if descriptor.dpos_s06_local() {
                     "cec-dpos-s06-local-network-authorization-v3"
