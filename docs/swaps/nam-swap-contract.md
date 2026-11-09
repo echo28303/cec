@@ -480,6 +480,19 @@ waits for a new common epoch authority before handover and checks all four
 validators' current readiness afterward. Failed attempts and consumed handovers
 remain retained; neither an absent reply nor a stale socket authorizes a new Fund.
 
+After the admitted collector returned `UNAVAILABLE`, a separate zero-job query
+at authenticated height 131 retained the same uncertain Fund and locked inputs.
+The explicitly selected collection supplement binds that query, its healthy
+cleanup, the consumed prior capability, failed collector and completed handover.
+It uses a distinct one-use marker and the existing lookup-first original Continue;
+it cannot create another proof or candidate. Its matched immutable node role
+prepares the unchanged swap verifier during startup, removing measured cold
+setup from the five-block release window. Per-request proof, authority and
+funding-time checks remain required. The original node artifact and manifest,
+signing state, deadlines and both consumed handovers remain retained. Three
+further selected handovers cover this original Fund, Claim and onward payment;
+private peer diagnostics are captured before guarded cleanup even on failure.
+
 ## Selected S04 local scope and evidence boundary
 
 S04 selects only these exact roots beneath the retained swaps worktree:

@@ -1076,7 +1076,8 @@ impl Run {
                 need(
                     self.swaps_s06_journey()
                         && n == 2
-                        && selected == owner.join("swap-fund-continuation.json"),
+                        && (selected == owner.join("swap-fund-continuation.json")
+                            || selected == owner.join("swap-fund-collection-continuation.json")),
                     "S06_EXACT_FUND_CONTINUATION_SELECTION",
                 )?;
                 Some(pin(&selected)?)
@@ -5565,7 +5566,7 @@ fn native_ready_root_scope_and_prospective_parent() {
     .into_iter()
     .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
     .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
-        .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
+    .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
     {
         assert!(native_ready_repeats(Path::new(root)));
         assert!(!native_ready_repeats(Path::new(&format!("{root}/other"))));
@@ -5585,7 +5586,7 @@ fn native_ready_root_scope_and_prospective_parent() {
     .into_iter()
     .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
     .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
-        .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
+    .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
     {
         assert!(native_ready_bwrap_root(Path::new(root)));
         assert_eq!(

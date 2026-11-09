@@ -26,6 +26,7 @@ SCRIPT = 'scripts/swaps-s06-continue.py'
 DELTA = {SCRIPT,'crates/cec-wallet/src/swaps_s06_native.rs',
     'crates/cec-wallet/src/nam_payments_native.rs','crates/cec-wallet/src/pndr_owner_runtime.rs',
     'crates/cec-wallet/src/pndr_owner_backend.rs','crates/cec-wallet/src/swap_claim_continuation.rs'}
+COLLECTION_DELTA = DELTA | {'crates/cec-node/src/runtime.rs'}
 RETAINED = {'runtime.json','artifact-bindings.json','native/manifest.json','native/engine-genesis.json',
     'native/pndr-local-authorization.json','controller-parent.json','reviewed-plan.json','clock-origin.json',
     'trade.json','original-note-selection.json','setup-result.json','contacts-result.json','provider-plan',
@@ -96,19 +97,20 @@ def module(name,path):
 
 
 def select(args):
+    collection = args.action == 'continue-after-admission'
     post_admission = args.action == 'query-after-admission'
     socket_correction = args.action == 'query' and args.supplement == ROOT/'continuation-original-fund-query-socket-correction.json'
     correction = args.action == 'query' and args.supplement == ROOT/'continuation-original-fund-query-startup-correction.json'
-    expected = ROOT/('continuation-original-fund-post-admission-query.json' if post_admission else 'continuation-original-fund-query-socket-correction.json' if socket_correction else 'continuation-original-fund-query-startup-correction.json' if correction else 'continuation-original-fund-query.json' if args.action == 'query' else 'continuation-original-fund.json')
+    expected = ROOT/('continuation-original-fund-collection.json' if collection else 'continuation-original-fund-post-admission-query.json' if post_admission else 'continuation-original-fund-query-socket-correction.json' if socket_correction else 'continuation-original-fund-query-startup-correction.json' if correction else 'continuation-original-fund-query.json' if args.action == 'query' else 'continuation-original-fund.json')
     need(args.root == ROOT and not ROOT.is_symlink() and args.supplement == expected
          and expected.is_file() and not expected.is_symlink() and sha(expected) == args.supplement_sha256,
          'S06_CONTINUATION_EXACT_SUPPLEMENT')
     value = read(expected)
-    schema = 'cec-swaps-s06-original-fund-post-admission-query-controller-v1' if post_admission else 'cec-swaps-s06-original-fund-query-socket-correction-v1' if socket_correction else 'cec-swaps-s06-original-fund-query-startup-correction-v1' if correction else 'cec-swaps-s06-original-fund-query-controller-v1' if args.action == 'query' else 'cec-swaps-s06-original-fund-controller-v1'
+    schema = 'cec-swaps-s06-original-fund-collection-controller-v1' if collection else 'cec-swaps-s06-original-fund-post-admission-query-controller-v1' if post_admission else 'cec-swaps-s06-original-fund-query-socket-correction-v1' if socket_correction else 'cec-swaps-s06-original-fund-query-startup-correction-v1' if correction else 'cec-swaps-s06-original-fund-query-controller-v1' if args.action == 'query' else 'cec-swaps-s06-original-fund-controller-v1'
     need(value.get('schema') == schema and value.get('root') == str(ROOT)
          and value.get('owner_build_id') == args.owner_build,'S06_CONTINUATION_SCHEMA')
     delta = value['source_delta']
-    need(set(delta) == DELTA,'S06_CONTINUATION_EXACT_SOURCE_SCOPE')
+    need(set(delta) == (COLLECTION_DELTA if collection else DELTA),'S06_CONTINUATION_EXACT_SOURCE_SCOPE')
     for name,row in delta.items():
         need(set(row) == {'before_sha256','after_sha256'} and sha(C/name) == row['after_sha256'],
              'S06_CONTINUATION_SOURCE_AFTER')
@@ -120,6 +122,21 @@ def select(args):
             need(hashlib.sha256(old).hexdigest() == row['before_sha256'],'S06_CONTINUATION_SOURCE_BEFORE')
     required = RETAINED | (QUERY|{'w/r/swap-fund-continuation.json'} if args.action == 'continue' else set())
     if post_admission: required |= POST_ADMISSION
+    if collection:
+        required |= POST_ADMISSION | {
+            'w/r/swap-fund-collection-continuation.json',
+            'results/native-fund-post-admission-query.json',
+            'results/native-fund-post-admission-query-financial.json',
+            's06-native-fund-post-admission-query-actor.json',
+            'continuation-original-fund-post-admission-query.json',
+            'continuation-original-fund-post-admission-query-started.json',
+            'continuation-original-fund-post-admission-query-result.json',
+            'cleanup-1794194060075972206.json'}
+        need(value.get('node_events_directory') == str(ROOT/'native/evidence/fund-collection-events')
+             and value.get('original_consumed_handovers') == 2
+             and value.get('remaining_selected_handovers') == 3
+             and not (ROOT/'w/r/swap-fund-collection-continuation.used').exists(),
+             'S06_COLLECTION_EXACT_UNUSED_SELECTION')
     files = value['retained_files']
     need(required <= set(files),'S06_CONTINUATION_COMPLETE_RETAINED_BINDINGS')
     if post_admission:
@@ -211,10 +228,16 @@ def select(args):
          and request['operation']['command_id'] == COMMAND
          and (ROOT/'requests/native-fund.retained').read_text() == COMMAND,'S06_CONTINUATION_ORIGINAL_FUND')
     need(not (ROOT/'journey-completion.json').exists(),'S06_CONTINUATION_ALREADY_FINISHED')
-    if args.action == 'continue':
+    if args.action in ('continue','continue-after-admission'):
         timing = read(ROOT/'trade.json')['terms']['timing']
         need(int(time.time()) < min(timing['quote_expiry'],timing['last_new_exposure']),
              'S06_CONTINUATION_ORIGINAL_TERMS_NO_NEW_FUNDING_EXPIRED')
+        if collection:
+            # Measured startup, one release window and the original Fund plus
+            # external-funding preparation must fit before either old parent.
+            need(min((FUND_END-time.monotonic_ns())/1e9,
+                     min(timing['quote_expiry'],timing['last_new_exposure'])-time.time()) > 600,
+                 'S06_COLLECTION_REMAINING_STARTUP_AND_FUNDING_BUDGET')
     return value
 
 
@@ -224,6 +247,7 @@ def journey_class(original):
     class Continued(original.Journey):
         def __init__(self,args,selected):
             self.action,self.selection,self.supplement_sha256 = args.action,selected,args.supplement_sha256
+            self.collection = args.action == 'continue-after-admission'
             self.plan = original.policy(ROOT/'reviewed-plan.json')
             runtime = read(ROOT/'runtime.json')
             artifacts = original.module('s06_continuation_artifacts',C/'scripts/cec_artifacts.py')
@@ -242,13 +266,33 @@ def journey_class(original):
             expected['helper'] = dict(path=str(store.object(runtime_build['roles']['helper']['sha256'])),sha256_hex=runtime_build['roles']['helper']['sha256'])
             need(runtime['roles'] == expected,'S06_CONTINUATION_ORIGINAL_WORKERS')
             base.Journey.__init__(self,owner_build=args.owner_build)
+            if self.collection:
+                _,node_build = base.validated_build_selection(store,selected['node_build_id'])
+                need(set(node_build['roles']) == {'node'}
+                     and node_build['provenance'] == owner['provenance']
+                     and not self.run._runtime_binaries
+                     and self.run.runtime_selection is None,'S06_COLLECTION_COMPATIBLE_NODE_BUILD')
+                row = node_build['roles']['node']
+                path = ROOT/'native/bin'/('cec-node-s06-warm-'+row['sha256'])
+                need(selected['node'] == dict(path=str(path),sha256=row['sha256'],bytes=row['bytes'])
+                     and selected['original_node_sha256'] == self.run.manifest['binaries']['node']['sha256'],
+                     'S06_COLLECTION_EXPLICIT_NODE_ROLE')
+                if not path.exists(): store.materialize(row['sha256'],path,row['bytes'])
+                need(path.resolve(strict=True) == path and path.is_file()
+                     and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o222 == 0
+                     and path.stat().st_size == row['bytes'] and sha(path) == row['sha256'],
+                     'S06_COLLECTION_IMMUTABLE_NODE')
+                # The existing managed role override preserves the original
+                # manifest, executable and signing state. All four launches
+                # use this explicitly selected immutable object.
+                self.run._runtime_binaries['node'] = selected['node']
             self.total_deadline_ns = CONTROLLER_END
             end = min(CONTROLLER_END-480*10**9,FUND_END)
             self.query_correction = selected['schema'] == 'cec-swaps-s06-original-fund-query-startup-correction-v1'
             self.query_socket_correction = selected['schema'] == 'cec-swaps-s06-original-fund-query-socket-correction-v1'
             self.query_post_admission = args.action == 'query-after-admission'
             self.observation_started_ns = time.monotonic_ns()
-            if args.action != 'continue':
+            if args.action not in ('continue','continue-after-admission'):
                 end = min(end,self.observation_started_ns+600*10**9 if self.query_socket_correction or self.query_post_admission else
                           read(ROOT/'continuation-original-fund-query-started.json')['work_deadline_ns']
                           if self.query_correction else time.monotonic_ns()+900*10**9)
@@ -271,7 +315,7 @@ def journey_class(original):
                               'S06_CONTINUATION_ALL_CONSENSUS_READY',seconds=120)
             label = self.action+'-socket-corrected' if self.query_socket_correction else self.action+'-startup-corrected' if self.query_correction else self.action
             base.save(ROOT/f'continuation-{label}-original-handover-observation.json',dict(statuses=rows))
-            expected = read(ROOT/'continuation-handover-after-native-fund-continue.json')['statuses'][0] if self.query_post_admission else dict(financial_authority_hex=OLD_FINANCIAL,installed_root_hex=OLD_ROOT)
+            expected = read(ROOT/'continuation-handover-after-native-fund-continue.json')['statuses'][0] if self.query_post_admission or self.collection else dict(financial_authority_hex=OLD_FINANCIAL,installed_root_hex=OLD_ROOT)
             need(self.clean_statuses(rows) and all(r['financial_authority_hex'] == expected['financial_authority_hex']
                  and r['installed_root_hex'] == expected['installed_root_hex'] for r in rows),'S06_CONTINUATION_ORIGINAL_HANDOVER_RECONCILED')
 
@@ -282,11 +326,17 @@ def journey_class(original):
                 rows = self.until(self.statuses,lambda rows:self.clean_statuses(rows),
                                   'S06_CONTINUATION_CLEAN_BEFORE_HANDOVER',seconds=120)
                 if all(r['financial_ready'] for r in rows): return
-                need(self.release_label in ('native-fund-continue','native-claim','native-onward'),
+                labels = ('native-fund-collection-continue','native-claim','native-onward') if self.collection else ('native-fund-continue','native-claim','native-onward')
+                need(self.release_label in labels,
                      'S06_CONTINUATION_SELECTED_RELEASE_ONLY')
                 uses = list(ROOT.glob('continuation-handover-use-*.json'))
                 marker = ROOT/f'continuation-handover-use-{self.release_label}.json'
-                need(len(uses) < 3 and not marker.exists(),'S06_CONTINUATION_THREE_NEW_HANDOVERS_NO_RETRY')
+                need(len(uses) < (4 if self.collection else 3) and not marker.exists(),
+                     'S06_CONTINUATION_THREE_NEW_HANDOVERS_NO_RETRY')
+                if self.collection:
+                    need(all(p.name in {f'continuation-handover-use-{label}.json' for label in
+                         ('native-fund-continue',*labels)} for p in uses),
+                         'S06_COLLECTION_PRESERVED_HANDOVER_LEDGER')
                 baseline = {r['effective_authority_hex'] for r in rows}
                 need(len(baseline) == 1,'S06_CONTINUATION_COMMON_AUTHORITY')
                 def observe():
@@ -325,13 +375,14 @@ def journey_class(original):
                 self.release_label = previous
 
         def run_original(self):
-            stem = 'continuation-original-fund-post-admission-query' if self.query_post_admission else 'continuation-original-fund-query-socket-correction' if self.query_socket_correction else 'continuation-original-fund-query-startup-correction' if self.query_correction else 'continuation-original-fund-query' if self.action == 'query' else 'continuation-original-fund'
+            stem = 'continuation-original-fund-collection' if self.collection else 'continuation-original-fund-post-admission-query' if self.query_post_admission else 'continuation-original-fund-query-socket-correction' if self.query_socket_correction else 'continuation-original-fund-query-startup-correction' if self.query_correction else 'continuation-original-fund-query' if self.action == 'query' else 'continuation-original-fund'
             marker = ROOT/f'{stem}-started.json'
             need(not marker.exists(),'S06_CONTINUATION_ONE_USE')
             # Current compiled profile/genesis check is offline, before services.
             original.phase(self.capture,self.roles,'validate-profile')
             need(not any(self.run.check_process(row) for row in self.run.processes()),'S06_CONTINUATION_SERVICES_STOPPED')
             if self.action == 'continue': self.check_query()
+            if self.collection: self.check_post_query()
             base.save(marker,dict(schema='cec-swaps-s06-original-fund-post-admission-query-started-v1' if self.query_post_admission else 'cec-swaps-s06-original-fund-controller-started-v1',action='query' if self.query_post_admission else self.action,command_id=COMMAND,
                 supplement_sha256=self.supplement_sha256,owner_build_id=self.owner_build,
                 original_controller_deadline_ns=CONTROLLER_END,original_fund_deadline_ns=FUND_END,
@@ -345,7 +396,7 @@ def journey_class(original):
             host,port = rpc.rsplit(':',1)
             need(host == '127.0.0.1' and port.isdigit(),'S06_CONTINUATION_LOOPBACK_RPC')
             success = False
-            if self.query_post_admission:
+            if self.query_post_admission or self.collection:
                 events = Path(self.selection['node_events_directory'])
                 events.mkdir(mode=0o700)
                 os.environ['CEC_NSR_NODE_EVENTS_DIRECTORY'] = str(events)
@@ -357,6 +408,14 @@ def journey_class(original):
                          for actor in ('alice','bob') for tag in ('latest','pending')),'S06_CONTINUATION_NO_PRIOR_EXTERNAL_ATTEMPT')
                     self.clock(resume=True)
                     self.lifecycle('s06-continued-native-start','start',deadline_ns=self.capture.deadline_ns)
+                    if self.collection:
+                        records = [self.run.latest(self.run.processes(),n['operator_id'],'node')
+                                   for n in self.run.manifest['validators']]
+                        need(all(r and self.run.check_process(r) and r['executable'] == self.selection['node']['path']
+                                 for r in records),'S06_COLLECTION_FOUR_SELECTED_NODES')
+                        base.save(ROOT/'fund-collection-selected-node-processes.json',dict(
+                            supplement_sha256=self.supplement_sha256,node_build_id=self.selection['node_build_id'],
+                            node=self.selection['node'],processes=records))
                     before = self.height()
                     after = self.until(self.height,lambda h:h >= before+3,'S06_CONTINUATION_FRESH_THREE_BLOCKS',seconds=240)
                     self.reconcile_old_handover()
@@ -396,9 +455,34 @@ def journey_class(original):
                         self.complete_original(evm,chain,deployment)
                     success = True
             finally:
+                if self.collection:
+                    metrics = []
+                    for node in self.run.manifest['validators']:
+                        try:
+                            token = (self.native_directory/'validators'/node['operator_id']/'metrics-token').read_text().strip()
+                            metrics.append(dict(node=node['operator_id'],metrics=self.run._local_public_request(
+                                node['api_address'],dict(operation='get_metrics'),token=token,timeout=3)))
+                        except Exception as error:
+                            metrics.append(dict(node=node['operator_id'],unavailable=type(error).__name__))
+                    base.save(ROOT/'fund-collection-final-metrics.json',dict(nodes=metrics))
                 self.capture.deadline_ns = self.total_deadline_ns
                 self.shutdown(success,stem)
-            if success and self.action == 'continue': self.verify_final()
+            if success and self.action in ('continue','continue-after-admission'): self.verify_final()
+
+        def check_post_query(self):
+            query = read(ROOT/'results/native-fund-post-admission-query.json')
+            actor = read(ROOT/'s06-native-fund-post-admission-query-actor.json')
+            prior = read(ROOT/'results/native-fund-post-admission-query-financial.json')
+            need(query['schema'] == 'cec-swaps-s06-native-fund-post-admission-query-v1'
+                 and query['observation_only'] and query['local_request_id'] == COMMAND
+                 and query['transaction'] == prior['transaction']
+                 and query['request_sha256'] == read(ROOT/f'w/r/client/{COMMAND}.request.json')['request_sha256_hex']
+                 and query['owner_executable']['sha256_hex'] == 'af8457be13e8625f62cf7df1c56b57e13b4ded673e71bd55b616ae0f1f406951'
+                 and query['verified_history_height'] == 131
+                 and actor['outcome'] == 'stopped' and actor['terminal_error'] is None
+                 and all(actor[k] == 0 for k in ('proof_jobs_started','network_jobs_started','worker_failures')),
+                 'S06_COLLECTION_EXACT_HEALTHY_POST_ADMISSION_QUERY')
+            return prior
 
         def check_query(self):
             query = read(ROOT/'results/native-fund-original-query.json')
@@ -422,16 +506,17 @@ def journey_class(original):
             return financial
 
         def complete_original(self,evm,chain,deployment):
-            prior = self.check_query()
-            cap = ROOT/'w/r/swap-fund-continuation.json'
+            prior = self.check_post_query() if self.collection else self.check_query()
+            cap = ROOT/'w/r'/('swap-fund-collection-continuation.json' if self.collection else 'swap-fund-continuation.json')
             need(sha(cap) == self.selection['fund_cap_sha256'],'S06_CONTINUATION_EXPLICIT_FUND_CAP')
-            request = ROOT/'requests/native-fund-continue.json'
-            base.exact(request,base.encoded(dict(schema='cec-swaps-s06-command-v1',label='native-fund-continue',
+            label = 'native-fund-collection-continue' if self.collection else 'native-fund-continue'
+            request = ROOT/'requests'/f'{label}.json'
+            base.exact(request,base.encoded(dict(schema='cec-swaps-s06-command-v1',label=label,
                 owner=2,operation=dict(op='continue',command_id=COMMAND),drop_native_ack=False,original_label='native-fund')))
             self.step('command',release=True,CEC_SWAPS_S06_REQUEST=str(request),CEC_SWAPS_S06_FUND_CONTINUATION=str(cap))
-            response = read(ROOT/'results/native-fund-continue.json')
-            result = read(ROOT/'results/native-fund-continue-financial.json')
-            actor = read(ROOT/'s06-native-fund-continue-actor.json')
+            response = read(ROOT/'results'/f'{label}.json')
+            result = read(ROOT/'results'/f'{label}-financial.json')
+            actor = read(ROOT/f's06-{label}-actor.json')
             need(response['request_sha256'] == sha(request)
                  and response['response']['status'] not in ('refused','deferred','stopped','unknown'),
                  'S06_CONTINUATION_ORIGINAL_FUND_COMPLETED')
@@ -476,7 +561,7 @@ def journey_class(original):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('query','query-after-admission','continue'))
+    parser.add_argument('action',choices=('query','query-after-admission','continue','continue-after-admission'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--owner-build',required=True)
     parser.add_argument('--supplement',type=Path,required=True)
