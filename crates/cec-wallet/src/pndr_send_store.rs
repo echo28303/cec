@@ -226,6 +226,15 @@ const REQUEST: &[u8] = b"p/nam-send-request/";
 const OUTBOX: &[u8] = b"p/nam-send-outbox/";
 const FRAMES: &[u8] = b"p/nam-send-frames/";
 
+pub(crate) fn frame_key(command: &Id, output: usize, purpose: nd1::Purpose) -> Result<Vec<u8>> {
+    if output >= cec_nam::note::OUTPUTS {
+        return Err(WalletError::Artifact);
+    }
+    let mut k = key(FRAMES, command);
+    k.extend([output as u8, purpose as u8]);
+    Ok(k)
+}
+
 impl WalletStore {
     pub(crate) fn pndr_check_swap_workflow(&mut self, request: &SendRequestData) -> Result<()> {
         use crate::pndr_send_contact::CheckedReceivingPolicy;
@@ -702,16 +711,7 @@ impl WalletStore {
         purpose: nd1::Purpose,
     ) -> Result<Option<Vec<u8>>> {
         self.ensure_committed()?;
-        if output >= cec_nam::note::OUTPUTS {
-            return Err(WalletError::Artifact);
-        }
-        let mut k = key(FRAMES, command);
-        k.push(output as u8);
-        k.push(if purpose == nd1::Purpose::Delivery {
-            1
-        } else {
-            2
-        });
+        let k = frame_key(command, output, purpose)?;
         let frame: Option<Vec<u8>> = self.optional(&k)?;
         if let Some(frame) = &frame {
             self.pndr_check_frame_shape(command, output, purpose, frame)?;
@@ -769,13 +769,7 @@ impl WalletStore {
                 Err(WalletError::Artifact)
             };
         }
-        let mut k = key(FRAMES, &command);
-        k.push(output as u8);
-        k.push(if purpose == nd1::Purpose::Delivery {
-            1
-        } else {
-            2
-        });
+        let k = frame_key(&command, output, purpose)?;
         let mut batch = self.batch();
         batch.retained(k, &frame)?;
         self.commit(batch)

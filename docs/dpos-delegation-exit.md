@@ -932,8 +932,10 @@ historical evidence. This is a fresh-format cutover, not an upgrade or restart o
 those stores. The owner explicitly approved changing future fractional reward
 participation: this rule is **quantized, not lossless**.
 
-Current disposition is **REPAIRED_AT_SCOPE**, with full component verification
-incomplete at the maintained sender release and moved-owner archive gates below.
+Current disposition is **PASS in the approved positive-backed closed CORE,
+genuine cryptographic and guarded-archive development scope**. The maintained
+release, self-payment/intake and complete moved-owner archive gates below pass.
+This does not close general emitted-move safety or whole-S07 acceptance.
 
 For an actual funded issuance, `MonetaryBook::issuance_quote` reads bonded net
 backing B (excluding incoming X) and economic supply S from the candidate book.
@@ -1088,8 +1090,12 @@ replacement. Both passed the real protected H5 advancement and saved its selecte
 head/input checkpoint. The initial attempt refused capacity before proving: its
 1,200-second protection term was below the existing authenticated 3,600-second
 completion window. Fresh terms now use `S28Local::COMPLETION_SECONDS`; a zero-block
-check shares the actual sender reservation/capacity path and passes without proof
-or release. Provider policy and scripted consensus timing are unchanged.
+check originally shared sender reservation/capacity only. The renewed completion
+now extends it through genuine proof, retained candidate/opening/frame, two-copy
+protection, fresh coverage, durable scalar ESCAPE and exact wallet release. Its
+original-record reopen passes at height zero: **RELEASED/UNCONFIRMED**, with no
+blockchain inclusion or settlement claim. Provider policy and scripted consensus
+timing are unchanged.
 
 The replacement retained the genuine candidate, opening, frame and two-copy
 protection, then refused ESCAPE before H6 signing. I5 capacity had incorrectly
@@ -1098,18 +1104,44 @@ register routes. The correction selects the existing scalar `coverage_digest`
 inside the authenticated component scope; fresh evidence and signed ESCAPE checks
 remain mandatory. Routed callers still require exact aggregate registration,
 with no missing-registration fallback. Focused selector/strict-registration
-checks pass; the corrected full release is **not yet demonstrated**.
+checks remain valid, and the corrected scalar release is now genuinely exercised.
 
 The ordinary inventory audit also removes its contradictory empty-delivery
 assertion after validating the complete self-recipient delivery set. Exact
 frame/key/inclusion/intake joins and all other inventory refusals remain.
 
-**The maintained self-payment/confirmation/intake and complete moved-owner archive
-endpoints remain unverified.** Both new full tests remain FAIL, both allowances
-are consumed, and no third history or payment retry is permitted. The stopped
-fixtures cannot resume native signing; their private records and uncertain locks
-remain intact. Exact identities, timings and remaining gates are in the appended
-P4 continuation. QN01 remains REPAIRED_AT_SCOPE.
+The renewed diagnosis-driven continuation preserves the exhausted earlier
+allowance and failures. Its first new history reached genuine H7 inclusion and
+self-intake, then exposed a fixture assertion using the late-spent importer
+namespace for ordinary sender consumption. The correct contract is exact retained
+intent/operation inputs, authenticated spend to the original candidate,
+`Checkpointed` sender state and retirement of that input lock, checked again on
+protected reopen. No missing financial row is fabricated.
+
+An observation-only import of that retained H7 publication archive then found a
+separate accounting defect: frame keys contain command, output index and purpose,
+not command alone. The inventory now shares the maintained sender's frame-key
+codec and validates each existing typed frame against its outbox. Unknown
+commands, invalid indices/purposes and orphan keys still refuse; required
+self-delivery, missing dependency and complete delivery-set checks remain. The
+same H7 archive passes guarded history/inventory verification and orphan-frame
+refusal without reopening its enrolled writer or changing any retained file.
+
+One corrected fresh history passes H5 protected selection, the exact 100T-atom
+H6 self-payment, H7 authenticated intake/protected reopen/exact retry, H10 move
+emission, H11 evidence, E12 normalization with its representative Stage/reopen
+retry, H13 owner realization, incumbent claim compatibility and H15 rewards.
+Stale generation, wrong/missing frame and duplicate-intake checks pass. The
+financial result is saved before observation. Complete ordinary and staking
+inventory then exports, independently imports and reopens at H15 with the same
+selected financial data and persistent non-writable guard. Missing archive
+closure refuses; the incumbent archive also passes. No record filtering or
+source-wallet/keyring/cache borrowing establishes this final acceptance.
+
+All earlier failures and uncertain obligations remain intact. Five-block epochs
+and the existing scripted component timestamps are unchanged. Exact artifacts,
+authenticated cuts, timings and separate capacity status are recorded in the P4
+continuation. No further history or successor starts after this scoped PASS.
 
 These checks support the source argument; they are not exhaustive histories or
 formal verification. True zero source, destination insolvency/zero supply,

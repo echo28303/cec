@@ -2727,9 +2727,16 @@ impl Driver {
                     eprintln!("S17_ESCAPE_STAGE=1");
                     Error::Invalid
                 })?;
+                let started = Instant::now();
                 let coverage =
                     multi_routes::coverage(self, intent.obligation, intent.command, intent.until)
                         .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=2"))?;
+                if pndr_mailbox::in_process::component_binding().is_some() {
+                    eprintln!(
+                        "S07_QN01_STAGE fresh_coverage_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                }
                 if coverage != intent.coverage {
                     eprintln!("S17_ESCAPE_STAGE=3");
                     return Err(Error::ImmutableConflict);
@@ -2738,6 +2745,7 @@ impl Driver {
                     .writer
                     .as_ref()
                     .ok_or(Error::Denied)?;
+                let started = Instant::now();
                 let response = self
                     .sender
                     .call(
@@ -2748,6 +2756,12 @@ impl Driver {
                         body,
                     )
                     .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=4"))?;
+                if pndr_mailbox::in_process::component_binding().is_some() {
+                    eprintln!(
+                        "S07_QN01_STAGE durable_escape_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                }
                 if self.lose_escape_ack {
                     self.lose_escape_ack = false;
                     self.omit_reply = true;

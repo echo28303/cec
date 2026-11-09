@@ -1132,11 +1132,15 @@ impl Core {
         Self::observe_s07_prefix(source, root, 5, 5)
     }
     #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_qn01_sender_confirmation(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 7, 7)
+    }
+    #[cfg(feature = "local-fault-tests")]
     fn observe_s07_prefix(source: &Path, root: &Path, height: u64, files_height: u64) -> Self {
         use sha2::{Digest, Sha256};
         assert!(matches!(
             (height, files_height),
-            (33, 33) | (11, 12) | (15, 15) | (5, 5)
+            (33, 33) | (11, 12) | (15, 15) | (5, 5) | (7, 7)
         ));
         for name in ["descriptor.json", "genesis.bin", "pins.json"] {
             std::fs::write(

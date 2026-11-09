@@ -2093,15 +2093,7 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
     const FEE: u64 = 100_000_000_000_000;
     const SELECTED: u64 = 4_100_000_000_000;
     let started = Instant::now();
-    let root = std::path::PathBuf::from(
-        std::env::var_os("CEC_QN01_COMPONENT_ROOT").expect("explicit authorized absent root"),
-    );
-    assert!(root.is_absolute());
-    assert_eq!(
-        root.parent().unwrap().canonicalize().unwrap(),
-        root.parent().unwrap()
-    );
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = qn_sender::fresh_root();
     eprintln!(
         "S07_QN01 retained COMPONENT root={} budget_seconds=600",
         root.display()
@@ -2576,29 +2568,17 @@ fn qn01_retained_financial_and_archive_observation_only() {
 #[path = "dpos_qn01_sender.rs"]
 mod qn_sender;
 
-/// No signed block or monetary operation. This checks the real protected
+/// No signed block or included transaction. This checks the real protected
 /// initialization, keys, provider handlers and archive/publication capability
-/// before the sole full-history allowance can be consumed.
+/// through real scalar release before starting a full signed history.
 #[cfg(all(
     feature = "local-fault-tests",
     feature = "pndr-local-network-candidate"
 ))]
 #[test]
-#[ignore = "QN01 prerequisite only; zero signed history"]
+#[ignore = "QN01 explicit fresh release-only component; retains unconfirmed obligations"]
 fn qn01_protected_sender_setup_before_signing() {
-    let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/s07-qn01-integration")
-        .canonicalize()
-        .unwrap();
-    let root = parent.join(format!(
-        "setup-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = qn_sender::fresh_root();
     eprintln!("S07_QN01_SETUP root={} signed_blocks=0", root.display());
     let mut seeds = [[0; 32]; 3];
     for seed in &mut seeds {
@@ -2610,12 +2590,17 @@ fn qn01_protected_sender_setup_before_signing() {
     sender.bootstrap(&core);
     assert_eq!(core.ledger.height(), 0);
     assert_eq!(sender.wallet.store.nam_notes(None, 16).unwrap().len(), 1);
-    // Capacity admission only: reserve the genesis note through the same
-    // sender path, without proving, releasing or signing a block.
+    // Genuinely funded genesis note; no blockchain transaction is included.
     let input = sender.wallet.store.nam_notes(None, 16).unwrap().remove(0);
-    let _intent = sender.preflight_payment(&core, &input, 100_000_000_000_000);
+    let (_, output) = sender.release(&core, &input, 100_000_000_000_000);
+    assert_eq!(
+        output.amount,
+        input.opening().unwrap().amount - 100_000_000_000_000
+    );
+    let sender = sender.reopen_released(&core);
+    assert_eq!(sender.view.height(), 0);
     qn_sender::private(
         &root.join("setup-result.json"),
-        b"{\"protected_initialization_and_publication\":true,\"sender_capacity_preflight\":true,\"signed_blocks\":0}",
+        b"{\"status\":\"RELEASED_UNCONFIRMED\",\"real_scalar_escape\":true,\"exact_candidate\":true,\"protected_reopen\":true,\"signed_blocks\":0}",
     );
 }

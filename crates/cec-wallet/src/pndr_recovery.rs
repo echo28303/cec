@@ -9,6 +9,8 @@ mod archive_order;
 #[cfg(feature = "pndr-local-network-candidate")]
 #[path = "dpos_inventory.rs"]
 mod dpos_inventory;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) use dpos_inventory::audit_sender_frame_inventory;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub(crate) use dpos_inventory::{InventoryCompletion, audit_commission_inventory};
 pub(crate) const DESCRIPTOR_CAP: usize = 4096;

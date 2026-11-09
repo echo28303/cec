@@ -29,6 +29,7 @@ use cec_nam::{
     operation::Candidate,
 };
 use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -72,6 +73,45 @@ pub fn private(path: &Path, bytes: &[u8]) {
 }
 fn directory(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+pub fn fresh_root() -> PathBuf {
+    let root = PathBuf::from(
+        std::env::var_os("CEC_QN01_COMPONENT_ROOT").expect("explicit authorized absent root"),
+    );
+    assert!(root.is_absolute());
+    assert_eq!(
+        root.parent().unwrap().canonicalize().unwrap(),
+        root.parent().unwrap()
+    );
+    directory(&root);
+    root
+}
+fn confirmed_input(wallet: &mut WalletV2, view: &mut VerifiedIncremental, command: Id, input: Id) {
+    let tx = confirmed_sender_records(&mut wallet.store, command, input);
+    assert_eq!(view.spend(&input).unwrap(), Some(tx));
+}
+fn confirmed_sender_records(
+    store: &mut crate::wallet_store::WalletStore,
+    command: Id,
+    input: Id,
+) -> Id {
+    let outbox = store.pndr_outbox(&command).unwrap().unwrap();
+    assert_eq!(store.intent_data(&command).unwrap().inputs, vec![input]);
+    assert_eq!(
+        store
+            .operation(&outbox.tx)
+            .unwrap()
+            .unwrap()
+            .owned_real_inputs,
+        vec![input]
+    );
+    assert!(matches!(
+        store.state_data(&outbox.tx).unwrap().unwrap().state,
+        crate::wallet_store::CurrentState::Checkpointed
+    ));
+    assert!(store.lock_data(&input).unwrap().is_none());
+    assert!(store.nam_note(&input).unwrap().is_some());
+    outbox.tx
 }
 
 pub struct Sender {
@@ -378,6 +418,7 @@ impl Sender {
         fee: u64,
     ) -> crate::wallet_v2::pndr_send::PndrProofIntent {
         let _route = self.coordinator.route().unwrap();
+        let started = Instant::now();
         let amount = input.opening().unwrap().amount.checked_sub(fee).unwrap();
         let request = NamPaymentRequest {
             network: core.initial.context().network,
@@ -407,6 +448,11 @@ impl Sender {
             self.wallet.store.intent_data(&self.command).unwrap().inputs,
             vec![input.nullifier]
         );
+        eprintln!(
+            "S07_QN01_STAGE intent_reservation_ms={}",
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
         let root = self.scope.root();
         crate::pndr_owner_services::preflight_scalar_capacity(
             &mut self.wallet,
@@ -428,6 +474,10 @@ impl Sender {
             },
         )
         .unwrap();
+        eprintln!(
+            "S07_QN01_STAGE capacity_ms={}",
+            started.elapsed().as_millis()
+        );
         intent
     }
     pub fn payment(&mut self, core: &Core, input: &NamNoteData, fee: u64) -> (Candidate, Opening) {
@@ -436,9 +486,14 @@ impl Sender {
             input.opening().unwrap().amount.checked_sub(fee),
             Some(999_599_999_999)
         );
+        self.release(core, input, fee)
+    }
+    pub fn release(&mut self, core: &Core, input: &NamNoteData, fee: u64) -> (Candidate, Opening) {
+        let amount = input.opening().unwrap().amount.checked_sub(fee).unwrap();
         let mut intent = self.preflight_payment(core, input, fee);
         let _route = self.coordinator.route().unwrap();
         let crypto = NativeCrypto::new();
+        let started = Instant::now();
         self.wallet.refresh_view(&mut self.view).unwrap();
         self.wallet
             .pndr_prepare_current_proof(
@@ -448,7 +503,14 @@ impl Sender {
                 Instant::now() + Duration::from_secs(120),
             )
             .unwrap();
+        eprintln!(
+            "S07_QN01_STAGE proof_preparation_ms={}",
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
         let result = intent.prove_current(&crypto).unwrap();
+        eprintln!("S07_QN01_STAGE proof_ms={}", started.elapsed().as_millis());
+        let started = Instant::now();
         self.wallet
             .pndr_commit_signed(&mut self.view, &crypto, result)
             .unwrap();
@@ -461,7 +523,7 @@ impl Sender {
         assert_eq!(outbox.outputs.len(), 1);
         assert_eq!(outbox.outputs[0].role, 1);
         let payload = cec_nam::private::Payload::decode(&outbox.outputs[0].payload).unwrap();
-        assert_eq!(payload.opening.amount, 999_599_999_999);
+        assert_eq!(payload.opening.amount, amount);
         let retained = self
             .wallet
             .store
@@ -483,7 +545,17 @@ impl Sender {
             .pndr_retain_frame(self.command, 0, Purpose::Delivery, frame.frame())
             .unwrap();
         self.wallet.refresh_view(&mut self.view).unwrap();
+        eprintln!(
+            "S07_QN01_STAGE candidate_frame_retention_ms={}",
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
         let (archive, protection) = self.protect(core);
+        eprintln!(
+            "S07_QN01_STAGE protection_ms={}",
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
         let mut bytes = Vec::new();
         self.wallet
             .pndr_release_to(
@@ -500,10 +572,80 @@ impl Sender {
                 &|| Ok(self.now),
             )
             .unwrap();
+        eprintln!(
+            "S07_QN01_STAGE wallet_release_ms={}",
+            started.elapsed().as_millis()
+        );
         assert_eq!(bytes, outbox.bytes);
         let candidate = Candidate::decode(&bytes).unwrap();
         assert_eq!(candidate.body.fee, fee);
+        let candidate_digest: Id = Sha256::digest(&bytes).into();
+        let decisions = self
+            .authority
+            .lookup_escapes(self.command, candidate_digest)
+            .unwrap();
+        assert_eq!(decisions.len(), 1);
+        let (publication, generation, session) = self
+            .authority
+            .escape_context(self.view.selection_hash())
+            .unwrap();
+        let expected = protection
+            .escape_intent(self.view.selection_hash(), publication, generation, session)
+            .unwrap();
+        assert!(decisions[0].intent() == &expected);
+        assert!(self.view.applied(&outbox.tx).unwrap().is_none());
+        assert!(self.view.spend(&input.nullifier).unwrap().is_none());
+        // Save release evidence before any subsequent observation/reopen. It is
+        // an external obligation, not inclusion, settlement or a spendable output.
+        private(&self.root.join("release-result.json"), &serde_json::to_vec(&serde_json::json!({
+            "status":"RELEASED_UNCONFIRMED","height":self.view.height(),
+            "command":hex::encode(self.command),"candidate_sha256":hex::encode(candidate_digest),
+            "transaction":hex::encode(outbox.tx),"escape":hex::encode(expected.identity().unwrap()),
+            "fee":fee,"self_output":amount,"required_until":self.until,
+            "exact_released_candidate":true,"authenticated_escape_lookup":true
+        })).unwrap());
         (candidate, payload.opening.clone())
+    }
+    pub fn reopen_released(mut self, core: &Core) -> Self {
+        let _route = self.coordinator.route().unwrap();
+        let before = pndr_recovery::selected_financial_data(&mut self.wallet.store).unwrap();
+        let outbox = self
+            .wallet
+            .store
+            .pndr_outbox(&self.command)
+            .unwrap()
+            .unwrap();
+        let identity: Id = self.original.0[128..].try_into().unwrap();
+        let started = Instant::now();
+        drop(self.view);
+        drop(self.wallet);
+        let (mut wallet, mut view) =
+            core.reopen_published_owner(&self.root, identity, self.authority.clone());
+        assert!(before == pndr_recovery::selected_financial_data(&mut wallet.store).unwrap());
+        assert_eq!(
+            wallet
+                .store
+                .pndr_outbox(&self.command)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            outbox.bytes
+        );
+        assert!(view.applied(&outbox.tx).unwrap().is_none());
+        assert_eq!(
+            self.authority
+                .lookup_escapes(self.command, Sha256::digest(&outbox.bytes).into())
+                .unwrap()
+                .len(),
+            1
+        );
+        eprintln!(
+            "S07_QN01_STAGE released_reopen_ms={}",
+            started.elapsed().as_millis()
+        );
+        self.wallet = wallet;
+        self.view = view;
+        self
     }
     pub fn confirm_and_reopen(
         mut self,
@@ -512,11 +654,21 @@ impl Sender {
         expected: &Opening,
     ) -> Self {
         let _route = self.coordinator.route().unwrap();
+        let started = Instant::now();
         self.view = core.advance_protected_owner(&self.root, &mut self.wallet);
+        eprintln!(
+            "S07_QN01_STAGE confirmation_history_ms={}",
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
         let stale_inclusion = self
             .wallet
             .pndr_inspect_inclusion(&mut self.view, &NativeCrypto::new(), self.command)
             .unwrap();
+        eprintln!(
+            "S07_QN01_STAGE inclusion_check_ms={}",
+            started.elapsed().as_millis()
+        );
         let missing = self
             .wallet
             .pndr_inspect_inclusion(&mut self.view, &NativeCrypto::new(), self.command)
@@ -538,6 +690,7 @@ impl Sender {
             before_refusal
                 == pndr_recovery::selected_financial_data(&mut self.wallet.store).unwrap()
         );
+        let started = Instant::now();
         let notes = self
             .wallet
             .pndr_complete_with_self_recipients(
@@ -547,6 +700,10 @@ impl Sender {
                 &self.open,
             )
             .unwrap();
+        eprintln!(
+            "S07_QN01_STAGE confirmation_self_intake_ms={}",
+            started.elapsed().as_millis()
+        );
         assert_eq!(notes.len(), 1);
         assert!(matches!(
             self.wallet.pndr_complete_nam_changes(
@@ -582,12 +739,13 @@ impl Sender {
                 == pndr_recovery::selected_financial_data(&mut self.wallet.store).unwrap()
         );
         assert!(core.ledger.spends().contains_key(&input.nullifier));
-        assert!(
-            self.wallet
-                .store
-                .pndr_spent_association(&input.nullifier)
-                .unwrap()
-                .is_some()
+        // Ordinary sender completion records Checkpointed plus the exact owned
+        // inputs; p/nam-note-spent is the distinct already-spent intake path.
+        confirmed_input(
+            &mut self.wallet,
+            &mut self.view,
+            self.command,
+            input.nullifier,
         );
         // Exact retry must neither consume the input twice nor credit a second note.
         let before = pndr_recovery::selected_financial_data(&mut self.wallet.store).unwrap();
@@ -605,7 +763,8 @@ impl Sender {
         let identity: Id = self.original.0[128..].try_into().unwrap();
         drop(self.view);
         drop(self.wallet);
-        let (mut wallet, view) =
+        let started = Instant::now();
+        let (mut wallet, mut view) =
             core.reopen_published_owner(&self.root, identity, self.authority.clone());
         assert!(before == pndr_recovery::selected_financial_data(&mut wallet.store).unwrap());
         assert!(
@@ -646,6 +805,11 @@ impl Sender {
                 .fee,
             100_000_000_000_000
         );
+        confirmed_input(&mut wallet, &mut view, self.command, input.nullifier);
+        eprintln!(
+            "S07_QN01_STAGE confirmed_reopen_ms={}",
+            started.elapsed().as_millis()
+        );
         private(
             &self.root.join("h6-durable.json"),
             &serde_json::to_vec(&serde_json::json!({
@@ -661,16 +825,27 @@ impl Sender {
     }
     pub fn complete_archive(&mut self, core: &Core) {
         let _route = self.coordinator.route().unwrap();
+        let started = Instant::now();
         self.view = core.advance_protected_owner(&self.root, &mut self.wallet);
+        eprintln!(
+            "S07_QN01_STAGE archive_history_ms={}",
+            started.elapsed().as_millis()
+        );
         let before = pndr_recovery::selected_financial_data(&mut self.wallet.store).unwrap();
         let root = self.root.join("complete-archive");
         directory(&root);
         let path = root.join("inventory");
+        let started = Instant::now();
         let descriptor = pndr_recovery::export_joint(&mut self.wallet.store, &self.original, &path)
             .unwrap()
             .encode()
             .unwrap();
         private(&root.join("descriptor"), &descriptor);
+        eprintln!(
+            "S07_QN01_STAGE archive_export_ms={}",
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
         let guarded = pndr_recovery::import_joint(
             &self.original,
             &descriptor,
@@ -693,6 +868,10 @@ impl Sender {
                 .check_native_writable()
                 .is_err()
         );
+        eprintln!(
+            "S07_QN01_STAGE independent_import_audit_ms={}",
+            started.elapsed().as_millis()
+        );
         let missing = verified
             .missing_dependency_data(&self.original, &descriptor, &fs::read(&path).unwrap())
             .unwrap();
@@ -709,6 +888,7 @@ impl Sender {
             .is_err()
         );
         drop(verified);
+        let started = Instant::now();
         let reopened = pndr_recovery::reopen_guarded_joint(
             &self.original,
             &descriptor,
@@ -729,8 +909,113 @@ impl Sender {
                 .check_native_writable()
                 .is_err()
         );
+        eprintln!(
+            "S07_QN01_STAGE independent_reopen_audit_ms={}",
+            started.elapsed().as_millis()
+        );
         private(&root.join("result.json"),br#"{"complete_ordinary_and_staking_inventory":true,"independent_archive_history":true,"reopened_guarded":true,"missing_dependency_refused":true}"#);
     }
+}
+
+/// Read only the exact completed H7 sender/intake records. Public replay does
+/// not supply private authority, and no writer/proof/payment is resumed.
+#[test]
+#[ignore = "explicit retained H7 observation only"]
+fn retained_h7_sender_intake_observation() {
+    let source = PathBuf::from(std::env::var("CEC_QN01_OBSERVATION_SOURCE").unwrap());
+    let output = PathBuf::from(std::env::var("CEC_QN01_OBSERVATION_ROOT").unwrap());
+    directory(&output);
+    let core = Core::observe_s07_qn01_sender_confirmation(&source, &output);
+    // Observe the already materialized publication verifier archive. Its exact
+    // retained descriptor is DATA, never current authority. Ordinary import
+    // and independent history verification authenticate it again below.
+    // The source wallet remains unopened and its enrolled marker unchanged.
+    let retained = PathBuf::from(std::env::var("CEC_QN01_OBSERVATION_ARCHIVE").unwrap());
+    assert!(retained.starts_with(source.join("later/protection/verifier")));
+    let receipt = PathBuf::from(std::env::var("CEC_QN01_OBSERVATION_RECEIPT").unwrap());
+    assert!(receipt.starts_with(source.join("later/protection/verifier")));
+    let raw = zeroize::Zeroizing::new(fs::read(&receipt).unwrap());
+    let raw = raw
+        .strip_prefix(b"PNDR-NATIVE-ARCHIVE-VERIFIED-v1\n")
+        .unwrap();
+    let original = Original(
+        fs::read(source.join("later/protection/original"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let nc = core.initial.context();
+    let context = cec_abci::joint_head::Context {
+        network: nc.network,
+        config: nc.config,
+        profile: nc.profile,
+        genesis: core.initial.genesis_hash(),
+    };
+    assert_eq!(&original.0[..32], context.network);
+    assert_eq!(&original.0[32..64], context.config);
+    assert_eq!(&original.0[64..96], context.profile);
+    assert_eq!(&original.0[96..128], context.genesis);
+    assert_eq!(&raw[..160], original.0);
+    let length = u32::from_be_bytes(raw[361..365].try_into().unwrap()) as usize;
+    assert_eq!(raw.len(), 365 + length);
+    let descriptor = &raw[365..];
+    let decoded = pndr_recovery::JointDescriptor::decode(descriptor, &original).unwrap();
+    assert_eq!(
+        decoded.selected_head_data(),
+        fs::read(source.join("later/keyring/current-head")).unwrap()
+    );
+    assert_eq!(
+        &raw[192..224],
+        &Sha256::digest(decoded.selected_head_data())[..]
+    );
+    let archive = retained.join("input.native");
+    let guarded = pndr_recovery::import_joint(
+        &original,
+        &descriptor,
+        &archive,
+        &output.join("imported"),
+        None,
+    )
+    .unwrap();
+    let mut verified = core.verify_guarded_owner(guarded, &output.join("audit"));
+    assert_eq!(verified.height(), 7);
+    let store = verified.guarded_data().unwrap();
+    assert!(store.check_native_writable().is_err());
+    let before = pndr_recovery::selected_financial_data(store).unwrap();
+    let release: serde_json::Value =
+        serde_json::from_slice(&fs::read(source.join("later/release-result.json")).unwrap())
+            .unwrap();
+    let command: Id = hex::decode(release["command"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let intent = store.intent_data(&command).unwrap();
+    assert_eq!(intent.inputs.len(), 1);
+    let tx = confirmed_sender_records(store, command, intent.inputs[0]);
+    assert_eq!(core.ledger.spends().get(&intent.inputs[0]), Some(&tx));
+    let outbox = store.pndr_outbox(&command).unwrap().unwrap();
+    assert_eq!(outbox.outputs.len(), 1);
+    assert_eq!(outbox.outputs[0].role, 1);
+    let payload = cec_nam::private::Payload::decode(&outbox.outputs[0].payload).unwrap();
+    assert_eq!(payload.opening.amount, 999_599_999_999);
+    let frames = store.pndr_frames(&command).unwrap().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(store.pndr_find_delivery(&frames[0].note).unwrap().is_some());
+    let notes = store.nam_notes(None, 32).unwrap();
+    let matching: Vec<_> = notes
+        .iter()
+        .filter(|note| note.origin == outbox.tx && note.opening().unwrap() == payload.opening)
+        .collect();
+    assert_eq!(matching.len(), 1);
+    let note = matching[0];
+    assert!(
+        !note.internal && note.origin == outbox.tx && note.opening().unwrap() == payload.opening
+    );
+    assert!(store.pndr_association(&note.nullifier).unwrap().is_some());
+    pndr_recovery::audit_sender_frame_inventory(store, &[command].into()).unwrap();
+    assert!(pndr_recovery::audit_sender_frame_inventory(store, &Default::default()).is_err());
+    assert!(before == pndr_recovery::selected_financial_data(store).unwrap());
+    private(&output.join("result.json"), br#"{"height":7,"sender_checkpointed":true,"exact_input_consumed":true,"self_output_authenticated":true,"original_opening":true,"private_state_unchanged":true,"new_proofs":0,"new_signatures":0,"new_payments":0}"#);
 }
 
 #[test]

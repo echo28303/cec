@@ -2342,15 +2342,14 @@ fn audit_ordinary_inventory(
         CurrentIndexKey::new(b"lock/")?.as_bytes(),
         &expected_ids,
     )?;
-    for suffix in [b"p/nam-send-outbox/".as_slice(), b"p/nam-send-frames/"] {
-        let mut keys = BTreeMap::new();
-        for command in &commands {
-            keys.insert(key(suffix, command), ());
-        }
-        // An uncertain request may have no outbox/frames. Their validators own
-        // required rows; this enumeration refuses extra unreferenced rows.
-        known_keys(store, suffix, &keys)?;
+    let mut outboxes = BTreeMap::new();
+    for command in &commands {
+        outboxes.insert(key(b"p/nam-send-outbox/", command), ());
     }
+    // An uncertain request may not yet have an outbox or frames. Required
+    // completed self-delivery joins were checked above; refuse orphan rows too.
+    known_keys(store, b"p/nam-send-outbox/", &outboxes)?;
+    audit_sender_frame_inventory(store, &commands)?;
     for prefix in [
         b"p/note".as_slice(),
         b"p/swap-",
@@ -2362,6 +2361,28 @@ fn audit_ordinary_inventory(
     ] {
         exact_keys(store, prefix, &BTreeMap::new())?;
     }
+    Ok(())
+}
+
+pub(crate) fn audit_sender_frame_inventory(
+    store: &mut WalletStore,
+    commands: &BTreeSet<Id>,
+) -> Result<()> {
+    use cec_crypto::pndr_nd1::Purpose;
+    let mut frames = BTreeMap::new();
+    for command in commands {
+        if let Some(outbox) = store.pndr_outbox(command)? {
+            for output in 0..outbox.outputs.len() {
+                for purpose in [Purpose::Delivery, Purpose::Recovery] {
+                    // Use the maintained codec and validate every existing
+                    // frame; absence during preparation remains permitted.
+                    store.pndr_frame(command, output, purpose)?;
+                    frames.insert(pndr_send_store::frame_key(command, output, purpose)?, ());
+                }
+            }
+        }
+    }
+    known_keys(store, b"p/nam-send-frames/", &frames)?;
     Ok(())
 }
 
