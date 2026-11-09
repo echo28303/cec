@@ -79,6 +79,108 @@ mod tests {
         }
     }
 
+    /// Falsify only the proposed S<2B preservation lemma using the maintained
+    /// book. This is arithmetic DATA, not a signed/admitted scheduler history.
+    /// Canonical scaling is applied on a clone because no production change is
+    /// justified until its future representation envelope is established.
+    #[test]
+    fn rs01_local_weight_envelope_is_not_closed_under_full_departures() {
+        use cec_nam::dpos::{MAX, Pool, Q};
+        let mut book = book();
+        for n in 1..=3 {
+            add(
+                &mut book,
+                n,
+                n + 10,
+                8 * Q,
+                BranchKind::Bonded(Role::Delegation),
+            );
+        }
+        book.reward(id(90), u(Q)).unwrap();
+        let b = book.pool_assets(id(90), None).unwrap();
+        let s = book.pool_economic_shares(id(90)).unwrap();
+        assert_eq!((b.get(), s.get()), (25 * Q, 24 * Q));
+        assert!(u128::from(s.get()) < u128::from(b.get())); // trigger X=1
+        let k = b.get().div_ceil(s.get());
+        assert_eq!(k, 2);
+        let before = book.clone();
+        for branch in book.branches.values_mut() {
+            branch.economic_shares = branch.economic_shares.mul_small(k).unwrap();
+        }
+        for (key, branch) in &before.branches {
+            let mut expected = branch.clone();
+            expected.economic_shares = expected.economic_shares.mul_small(k).unwrap();
+            assert_eq!(book.branches[key], expected);
+        }
+        book.validate().unwrap();
+        let enter = |book: &mut MonetaryBook, n: u8, x: u64| {
+            let p = Pool::new(
+                book.pool_assets(id(90), None).unwrap(),
+                book.pool_economic_shares(id(90)).unwrap(),
+            )
+            .unwrap();
+            let v = u64::try_from(
+                u128::from(x) * u128::from(p.supply.get()) / u128::from(p.backing.get()),
+            )
+            .unwrap();
+            let (_, q) = p.deposit_units(u(v), u(x)).unwrap();
+            assert_eq!(q.cost, u(x));
+            assert_eq!(q.carry, Units::ZERO);
+            book.add_origin(
+                id(n),
+                Origin {
+                    kind: OriginKind::Funding,
+                    accepted_height: 2,
+                },
+                id(n + 10),
+                Branch {
+                    parent: None,
+                    domain: id(n),
+                    origin: id(n),
+                    pool: id(90),
+                    kind: BranchKind::Bonded(Role::Delegation),
+                    shares: u(v),
+                    economic_shares: u(v),
+                    lag_reward_weight: Units::ZERO,
+                    assets: q.cost,
+                },
+            )
+            .unwrap();
+            book.revalue(id(90)).unwrap();
+            v
+        };
+        assert_eq!(enter(&mut book, 4, 1), 1);
+        assert_eq!(enter(&mut book, 5, 2), 3);
+        assert_eq!(book.pool_assets(id(90), None).unwrap(), u(25 * Q + 3));
+        assert_eq!(book.pool_economic_shares(id(90)).unwrap(), u(48 * Q + 4));
+        for n in 1..=3 {
+            assert_eq!(book.branches[&id(n + 10)].assets, u(34_134));
+        }
+        assert_eq!(book.branches[&id(14)].assets, Units::ZERO);
+        assert_eq!(book.branches[&id(15)].assets, u(1));
+        assert_eq!(book.branches[&id(15)].economic_shares, u(3));
+        let stock = book.stock().unwrap();
+        // Same full-branch relocation used by economic_take: no public partial
+        // split, so its approved rounded-asset rebase is not invoked.
+        for n in 1..=4 {
+            let shares = book.branches[&id(n + 10)].shares;
+            book.relocate(id(n + 10), id(90), id(n + 30), BranchKind::Held, shares)
+                .unwrap();
+        }
+        assert_eq!(book.stock().unwrap(), stock);
+        assert_eq!(book.pool_assets(id(90), None).unwrap(), u(1));
+        assert_eq!(book.pool_economic_shares(id(90)).unwrap(), u(3));
+        // Even positive B does not preserve the local 2B invariant. A hypothetical further
+        // entry within asset-cap arithmetic can exceed the proposed 2M range.
+        let x = MAX - stock.get();
+        let v = u128::from(x) * 3;
+        assert!(v > 2 * u128::from(MAX));
+        assert!(u128::from(stock.get()) + u128::from(x) <= u128::from(MAX));
+        eprintln!(
+            "RS01_DATA full-departure B=1 S=3; asset-cap-arithmetic X={x} would issue v={v}>2M; funding/scheduler reachability NOT_ESTABLISHED"
+        );
+    }
+
     #[test]
     fn zero_net_lag_reward_preserves_origin_weights_debt_priority_and_stock() {
         let mut b = book();
