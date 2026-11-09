@@ -43,6 +43,13 @@ QUERY = {'results/native-fund-original-query.json','results/native-fund-original
     'results/native-fund-original-query-started.json','s06-native-fund-original-query-actor.json',
     'continuation-original-fund-query-result.json','continuation-original-fund-query.json',
     'continuation-original-fund-query-started.json'}
+QUERY_CORRECTION = {'continuation-original-fund-query.json',
+    'continuation-original-fund-query-started.json',
+    'continuation-query-original-handover-observation.json',
+    'captures/s06-native-stop-02/lifecycle.json'}
+QUERY |= QUERY_CORRECTION | {'continuation-original-fund-query-startup-correction.json',
+    'continuation-original-fund-query-startup-correction-started.json',
+    'continuation-query-startup-corrected-original-handover-observation.json'}
 
 
 def need(value,code):
@@ -63,12 +70,13 @@ def module(name,path):
 
 
 def select(args):
-    expected = ROOT/('continuation-original-fund-query.json' if args.action == 'query' else 'continuation-original-fund.json')
+    correction = args.action == 'query' and args.supplement == ROOT/'continuation-original-fund-query-startup-correction.json'
+    expected = ROOT/('continuation-original-fund-query-startup-correction.json' if correction else 'continuation-original-fund-query.json' if args.action == 'query' else 'continuation-original-fund.json')
     need(args.root == ROOT and not ROOT.is_symlink() and args.supplement == expected
          and expected.is_file() and not expected.is_symlink() and sha(expected) == args.supplement_sha256,
          'S06_CONTINUATION_EXACT_SUPPLEMENT')
     value = read(expected)
-    schema = 'cec-swaps-s06-original-fund-query-controller-v1' if args.action == 'query' else 'cec-swaps-s06-original-fund-controller-v1'
+    schema = 'cec-swaps-s06-original-fund-query-startup-correction-v1' if correction else 'cec-swaps-s06-original-fund-query-controller-v1' if args.action == 'query' else 'cec-swaps-s06-original-fund-controller-v1'
     need(value.get('schema') == schema and value.get('root') == str(ROOT)
          and value.get('owner_build_id') == args.owner_build,'S06_CONTINUATION_SCHEMA')
     delta = value['source_delta']
@@ -85,6 +93,21 @@ def select(args):
     required = RETAINED | (QUERY|{'w/r/swap-fund-continuation.json'} if args.action == 'continue' else set())
     files = value['retained_files']
     need(required <= set(files),'S06_CONTINUATION_COMPLETE_RETAINED_BINDINGS')
+    if correction:
+        need(QUERY_CORRECTION <= set(files) and not (ROOT/'results/native-fund-original-query-started.json').exists(),
+             'S06_QUERY_STARTUP_FAILED_BEFORE_OWNER')
+        old = read(ROOT/'continuation-original-fund-query-started.json')
+        need(old['action'] == 'query' and old['original_controller_deadline_ns'] == CONTROLLER_END
+             and old['original_fund_deadline_ns'] == FUND_END
+             and time.monotonic_ns() < old['work_deadline_ns'], 'S06_QUERY_ORIGINAL_ALLOWANCE')
+        rows = read(ROOT/'continuation-query-original-handover-observation.json')['statuses']
+        need(len(rows) == 4 and all(r['financial_authority_hex'] == OLD_FINANCIAL
+             and r['installed_root_hex'] == OLD_ROOT and not r['sealed']
+             and r['pending_transition_id_hex'] is None and r['pending_transition_b64'] is None for r in rows)
+             and not all(r['consensus_ready'] for r in rows), 'S06_QUERY_TRANSIENT_STARTUP_OBSERVATION')
+        stop = read(ROOT/'captures/s06-native-stop-02/lifecycle.json')
+        need(stop['success'] and stop['result']['status'] == 'STOPPED'
+             and stop['result']['history_preserved'], 'S06_QUERY_STARTUP_GUARDED_STOP')
     for name,digest in files.items():
         path = ROOT/name
         need(isinstance(name,str) and not Path(name).is_absolute() and '..' not in Path(name).parts
@@ -144,7 +167,10 @@ def journey_class(original):
             base.Journey.__init__(self,owner_build=args.owner_build)
             self.total_deadline_ns = CONTROLLER_END
             end = min(CONTROLLER_END-480*10**9,FUND_END)
-            if args.action == 'query': end = min(end,time.monotonic_ns()+900*10**9)
+            self.query_correction = selected['schema'] == 'cec-swaps-s06-original-fund-query-startup-correction-v1'
+            if args.action == 'query':
+                end = min(end,read(ROOT/'continuation-original-fund-query-started.json')['work_deadline_ns']
+                          if self.query_correction else time.monotonic_ns()+900*10**9)
             self.capture.deadline_ns = self.recovery_deadline_ns = end
             self.active_indices = [0,1,2,3]
             self.owner_build = args.owner_build
@@ -160,8 +186,10 @@ def journey_class(original):
                 and not r.get('halted',False) for r in rows)
 
         def reconcile_old_handover(self):
-            rows = self.statuses()
-            base.save(ROOT/f'continuation-{self.action}-original-handover-observation.json',dict(statuses=rows))
+            rows = self.until(self.statuses,lambda rows:self.clean_statuses(rows),
+                              'S06_CONTINUATION_ALL_CONSENSUS_READY',seconds=120)
+            label = self.action+'-startup-corrected' if self.query_correction else self.action
+            base.save(ROOT/f'continuation-{label}-original-handover-observation.json',dict(statuses=rows))
             need(self.clean_statuses(rows) and all(r['financial_authority_hex'] == OLD_FINANCIAL
                  and r['installed_root_hex'] == OLD_ROOT for r in rows),'S06_CONTINUATION_ORIGINAL_HANDOVER_RECONCILED')
 
@@ -215,7 +243,7 @@ def journey_class(original):
                 self.release_label = previous
 
         def run_original(self):
-            stem = 'continuation-original-fund-query' if self.action == 'query' else 'continuation-original-fund'
+            stem = 'continuation-original-fund-query-startup-correction' if self.query_correction else 'continuation-original-fund-query' if self.action == 'query' else 'continuation-original-fund'
             marker = ROOT/f'{stem}-started.json'
             need(not marker.exists(),'S06_CONTINUATION_ONE_USE')
             # Current compiled profile/genesis check is offline, before services.
@@ -249,7 +277,8 @@ def journey_class(original):
                     if self.action == 'query':
                         self.step('query-original-fund')
                         self.check_query()
-                        base.save(ROOT/f'{stem}-result.json',dict(status='PASS',query_only=True,
+                        base.save(ROOT/'continuation-original-fund-query-result.json',dict(status='PASS',query_only=True,
+                            supplement_sha256=self.supplement_sha256,
                             query_sha256=sha(ROOT/'results/native-fund-original-query.json'),
                             financial_sha256=sha(ROOT/'results/native-fund-original-query-financial.json'),
                             actor_sha256=sha(ROOT/'s06-native-fund-original-query-actor.json'),
