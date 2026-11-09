@@ -469,6 +469,17 @@ not a passing baseline and is not advertised by S06. The support S06 report
 separates the actual full pair, second-token component, focused build results,
 reused S04/S05 evidence and unrun scopes. Stop before S07.
 
+The interrupted r2 Fund has a separate selected controller,
+`scripts/swaps-s06-continue.py`. Its original-query phase authenticates fresh
+history and requires a healthy actor exit with zero proof or network jobs.
+An explicitly pinned, one-use Fund continuation binds that query, the original
+request, candidate, proof, frames, inputs, locks and failed captures. It permits
+only the original Continue within the original Fund deadline and signed funding
+cutoffs; ordinary protected Continue remains guarded. The selected continuation
+waits for a new common epoch authority before handover and checks all four
+validators' current readiness afterward. Failed attempts and consumed handovers
+remain retained; neither an absent reply nor a stale socket authorizes a new Fund.
+
 ## Selected S04 local scope and evidence boundary
 
 S04 selects only these exact roots beneath the retained swaps worktree:

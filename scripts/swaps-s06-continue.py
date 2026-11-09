@@ -64,6 +64,18 @@ QUERY |= SOCKET_CORRECTION | {'results/native-fund-original-query-attempt-1-star
     'continuation-original-fund-query-socket-correction.json',
     'continuation-original-fund-query-socket-correction-started.json',
     'continuation-query-socket-corrected-original-handover-observation.json'}
+POST_ADMISSION = QUERY | {'w/r/swap-fund-continuation.json','w/r/swap-fund-continuation.used',
+    'continuation-original-fund.json','continuation-original-fund-started.json',
+    's06-native-fund-continue-config.json','s06-native-fund-continue-actor.json',
+    'results/native-fund-continue-financial.json','cleanup-1794192925955194623.json',
+    'captures/s06-command-native-fund-continue/process.json',
+    'captures/s06-command-native-fund-continue/wait.json',
+    'captures/s06-command-native-fund-continue/stderr',
+    'captures/s06-native-stop-05/lifecycle.json',
+    'continuation-handover-use-native-fund-continue.json',
+    'continuation-handover-after-native-fund-continue.json',
+    'fee-assemble-2-input.json','fee-assemble-2-output.json',
+    'fee-assemble-3-input.json','fee-assemble-3-output.json'}
 
 
 def need(value,code):
@@ -84,14 +96,15 @@ def module(name,path):
 
 
 def select(args):
+    post_admission = args.action == 'query-after-admission'
     socket_correction = args.action == 'query' and args.supplement == ROOT/'continuation-original-fund-query-socket-correction.json'
     correction = args.action == 'query' and args.supplement == ROOT/'continuation-original-fund-query-startup-correction.json'
-    expected = ROOT/('continuation-original-fund-query-socket-correction.json' if socket_correction else 'continuation-original-fund-query-startup-correction.json' if correction else 'continuation-original-fund-query.json' if args.action == 'query' else 'continuation-original-fund.json')
+    expected = ROOT/('continuation-original-fund-post-admission-query.json' if post_admission else 'continuation-original-fund-query-socket-correction.json' if socket_correction else 'continuation-original-fund-query-startup-correction.json' if correction else 'continuation-original-fund-query.json' if args.action == 'query' else 'continuation-original-fund.json')
     need(args.root == ROOT and not ROOT.is_symlink() and args.supplement == expected
          and expected.is_file() and not expected.is_symlink() and sha(expected) == args.supplement_sha256,
          'S06_CONTINUATION_EXACT_SUPPLEMENT')
     value = read(expected)
-    schema = 'cec-swaps-s06-original-fund-query-socket-correction-v1' if socket_correction else 'cec-swaps-s06-original-fund-query-startup-correction-v1' if correction else 'cec-swaps-s06-original-fund-query-controller-v1' if args.action == 'query' else 'cec-swaps-s06-original-fund-controller-v1'
+    schema = 'cec-swaps-s06-original-fund-post-admission-query-controller-v1' if post_admission else 'cec-swaps-s06-original-fund-query-socket-correction-v1' if socket_correction else 'cec-swaps-s06-original-fund-query-startup-correction-v1' if correction else 'cec-swaps-s06-original-fund-query-controller-v1' if args.action == 'query' else 'cec-swaps-s06-original-fund-controller-v1'
     need(value.get('schema') == schema and value.get('root') == str(ROOT)
          and value.get('owner_build_id') == args.owner_build,'S06_CONTINUATION_SCHEMA')
     delta = value['source_delta']
@@ -106,8 +119,34 @@ def select(args):
             old = subprocess.check_output(['git','show',ORIGINAL_SOURCE+':'+name],cwd=C,timeout=15)
             need(hashlib.sha256(old).hexdigest() == row['before_sha256'],'S06_CONTINUATION_SOURCE_BEFORE')
     required = RETAINED | (QUERY|{'w/r/swap-fund-continuation.json'} if args.action == 'continue' else set())
+    if post_admission: required |= POST_ADMISSION
     files = value['retained_files']
     need(required <= set(files),'S06_CONTINUATION_COMPLETE_RETAINED_BINDINGS')
+    if post_admission:
+        need(value.get('observation_seconds') == 600
+             and value.get('node_events_directory') == str(ROOT/'native/evidence/fund-post-admission-query-events')
+             and not any((ROOT/name).exists() for name in (
+                 'continuation-original-fund-post-admission-query-started.json',
+                 'results/native-fund-post-admission-query.json')),'S06_POST_ADMISSION_QUERY_ONCE')
+        actor = read(ROOT/'s06-native-fund-continue-actor.json')
+        need(actor['outcome'] == 'stopped' and actor['terminal_error'] is None
+             and actor['proof_jobs_started'] == actor['worker_failures'] == 0
+             and actor['network_jobs_started'] == 2,'S06_POST_ADMISSION_PRIOR_ACTOR')
+        before = read(ROOT/'results/native-fund-original-query-financial.json')
+        after = read(ROOT/'results/native-fund-continue-financial.json')
+        need(all(before[k] == after[k] for k in ('transaction','candidate_sha256','proof_sha256','frames','inputs','locks'))
+             and after['native_observation']['status'] == 'PENDING_UNKNOWN'
+             and after['native_observation']['last_error'] == 'UNAVAILABLE'
+             and (ROOT/'w/r/swap-fund-continuation.used').read_text() == sha(ROOT/'w/r/swap-fund-continuation.json'),
+             'S06_POST_ADMISSION_ORIGINAL_UNCERTAINTY')
+        rows = read(ROOT/'continuation-handover-after-native-fund-continue.json')['statuses']
+        need(len(rows) == 4 and all(r['consensus_ready'] and r['financial_ready'] and not r['sealed']
+             and r['financial_authority_hex'] == r['effective_authority_hex'] == rows[0]['financial_authority_hex']
+             and r['installed_root_hex'] == rows[0]['installed_root_hex'] for r in rows),
+             'S06_POST_ADMISSION_COMPLETED_HANDOVER')
+        cleanup = read(ROOT/'cleanup-1794192925955194623.json')
+        need(cleanup['native_stop_complete'] and not cleanup['success']
+             and cleanup['cleanup_overrun_seconds'] == 0,'S06_POST_ADMISSION_GUARDED_STOP')
     if socket_correction:
         need(value.get('observation_seconds') == 600 and SOCKET_CORRECTION <= set(files),
              'S06_QUERY_EXACT_SOCKET_CORRECTION_ALLOWANCE')
@@ -207,9 +246,10 @@ def journey_class(original):
             end = min(CONTROLLER_END-480*10**9,FUND_END)
             self.query_correction = selected['schema'] == 'cec-swaps-s06-original-fund-query-startup-correction-v1'
             self.query_socket_correction = selected['schema'] == 'cec-swaps-s06-original-fund-query-socket-correction-v1'
+            self.query_post_admission = args.action == 'query-after-admission'
             self.observation_started_ns = time.monotonic_ns()
-            if args.action == 'query':
-                end = min(end,self.observation_started_ns+600*10**9 if self.query_socket_correction else
+            if args.action != 'continue':
+                end = min(end,self.observation_started_ns+600*10**9 if self.query_socket_correction or self.query_post_admission else
                           read(ROOT/'continuation-original-fund-query-started.json')['work_deadline_ns']
                           if self.query_correction else time.monotonic_ns()+900*10**9)
             self.capture.deadline_ns = self.recovery_deadline_ns = end
@@ -231,8 +271,9 @@ def journey_class(original):
                               'S06_CONTINUATION_ALL_CONSENSUS_READY',seconds=120)
             label = self.action+'-socket-corrected' if self.query_socket_correction else self.action+'-startup-corrected' if self.query_correction else self.action
             base.save(ROOT/f'continuation-{label}-original-handover-observation.json',dict(statuses=rows))
-            need(self.clean_statuses(rows) and all(r['financial_authority_hex'] == OLD_FINANCIAL
-                 and r['installed_root_hex'] == OLD_ROOT for r in rows),'S06_CONTINUATION_ORIGINAL_HANDOVER_RECONCILED')
+            expected = read(ROOT/'continuation-handover-after-native-fund-continue.json')['statuses'][0] if self.query_post_admission else dict(financial_authority_hex=OLD_FINANCIAL,installed_root_hex=OLD_ROOT)
+            need(self.clean_statuses(rows) and all(r['financial_authority_hex'] == expected['financial_authority_hex']
+                 and r['installed_root_hex'] == expected['installed_root_hex'] for r in rows),'S06_CONTINUATION_ORIGINAL_HANDOVER_RECONCILED')
 
         def financial_ready(self,deadline):
             controller,recovery = self.capture.deadline_ns,self.recovery_deadline_ns
@@ -284,18 +325,18 @@ def journey_class(original):
                 self.release_label = previous
 
         def run_original(self):
-            stem = 'continuation-original-fund-query-socket-correction' if self.query_socket_correction else 'continuation-original-fund-query-startup-correction' if self.query_correction else 'continuation-original-fund-query' if self.action == 'query' else 'continuation-original-fund'
+            stem = 'continuation-original-fund-post-admission-query' if self.query_post_admission else 'continuation-original-fund-query-socket-correction' if self.query_socket_correction else 'continuation-original-fund-query-startup-correction' if self.query_correction else 'continuation-original-fund-query' if self.action == 'query' else 'continuation-original-fund'
             marker = ROOT/f'{stem}-started.json'
             need(not marker.exists(),'S06_CONTINUATION_ONE_USE')
             # Current compiled profile/genesis check is offline, before services.
             original.phase(self.capture,self.roles,'validate-profile')
             need(not any(self.run.check_process(row) for row in self.run.processes()),'S06_CONTINUATION_SERVICES_STOPPED')
             if self.action == 'continue': self.check_query()
-            base.save(marker,dict(schema='cec-swaps-s06-original-fund-controller-started-v1',action=self.action,
+            base.save(marker,dict(schema='cec-swaps-s06-original-fund-post-admission-query-started-v1' if self.query_post_admission else 'cec-swaps-s06-original-fund-controller-started-v1',action='query' if self.query_post_admission else self.action,command_id=COMMAND,
                 supplement_sha256=self.supplement_sha256,owner_build_id=self.owner_build,
                 original_controller_deadline_ns=CONTROLLER_END,original_fund_deadline_ns=FUND_END,
                 observation_started_ns=self.observation_started_ns,
-                observation_seconds=600 if self.query_socket_correction else None,
+                observation_seconds=600 if self.query_socket_correction or self.query_post_admission else None,
                 work_deadline_ns=self.capture.deadline_ns))
             evm = original.module('s06_continuation_evm',C/'scripts/cec-swap-base-local.py')
             deployment = read(ROOT/'evm/deployment.json')
@@ -304,6 +345,10 @@ def journey_class(original):
             host,port = rpc.rsplit(':',1)
             need(host == '127.0.0.1' and port.isdigit(),'S06_CONTINUATION_LOOPBACK_RPC')
             success = False
+            if self.query_post_admission:
+                events = Path(self.selection['node_events_directory'])
+                events.mkdir(mode=0o700)
+                os.environ['CEC_NSR_NODE_EVENTS_DIRECTORY'] = str(events)
             try:
                 with evm.LocalChain(ROOT/'evm',port=int(port),block_time_seconds=deployment['block_time_seconds']) as chain:
                     need(chain.endpoint == 'http://'+rpc and chain.config['genesis_hash'] == deployment['genesis_hash']
@@ -317,7 +362,27 @@ def journey_class(original):
                     self.reconcile_old_handover()
                     cut = max(1,after-1)
                     self.history(cut+1); self.start_recovery_history(cut+1); self.start_providers()
-                    if self.action == 'query':
+                    if self.query_post_admission:
+                        self.step('query-original-fund-after-admission')
+                        query = read(ROOT/'results/native-fund-post-admission-query.json')
+                        actor = read(ROOT/'s06-native-fund-post-admission-query-actor.json')
+                        need(query['observation_only'] and query['local_request_id'] == COMMAND
+                             and query['owner_executable'] == self.owner_pin
+                             and actor['outcome'] == 'stopped' and actor['terminal_error'] is None
+                             and all(actor[k] == 0 for k in ('proof_jobs_started','network_jobs_started','worker_failures')),
+                             'S06_POST_ADMISSION_HEALTHY_QUERY_ONLY')
+                        metrics = []
+                        for node in self.run.manifest['validators']:
+                            token = (self.native_directory/'validators'/node['operator_id']/'metrics-token').read_text().strip()
+                            metrics.append(dict(node=node['operator_id'],metrics=self.run._local_public_request(
+                                node['api_address'],dict(operation='get_metrics'),token=token,timeout=5)))
+                        base.save(ROOT/'fund-post-admission-query-metrics.json',dict(nodes=metrics))
+                        base.save(ROOT/(stem+'-result.json'),dict(status='PASS',observation_only=True,
+                            query_sha256=sha(ROOT/'results/native-fund-post-admission-query.json'),
+                            actor_sha256=sha(ROOT/'s06-native-fund-post-admission-query-actor.json'),
+                            supplement_sha256=self.supplement_sha256,owner_build_id=self.owner_build,
+                            work_deadline_ns=self.capture.deadline_ns))
+                    elif self.action == 'query':
                         self.step('query-original-fund-socket-corrected' if self.query_socket_correction else 'query-original-fund')
                         self.check_query()
                         base.save(ROOT/'continuation-original-fund-query-result.json',dict(status='PASS',query_only=True,
@@ -411,7 +476,7 @@ def journey_class(original):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('query','continue'))
+    parser.add_argument('action',choices=('query','query-after-admission','continue'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--owner-build',required=True)
     parser.add_argument('--supplement',type=Path,required=True)
