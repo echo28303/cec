@@ -107,7 +107,7 @@ impl Scope {
     fn query_actor(self) -> &'static str {
         match self {
             Self::S05Claim => "s05-native-claim-original-query-attempt-1-actor.json",
-            Self::S06Fund => "s06-native-fund-original-query-actor.json",
+            Self::S06Fund => "s06-native-fund-original-query-attempt-1-actor.json",
         }
     }
     fn exact_original(self, command: &TypedRuntimeCommand) -> bool {
@@ -259,6 +259,116 @@ struct OriginalRequest<'a> {
     #[serde(borrow)]
     request: &'a serde_json::value::RawValue,
 }
+/// The first read-only query never started its actor. Bind that failed read
+/// separately from the selected successful retry; it grants no financial use.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FundQueryFailure {
+    config: PinnedFile,
+    process: PinnedFile,
+    wait: PinnedFile,
+    started: PinnedFile,
+    stderr: PinnedFile,
+    native_stop: PinnedFile,
+    cleanup: PinnedFile,
+}
+impl FundQueryFailure {
+    fn check(&self, root: &Path) -> Result<()> {
+        for (pin, path) in [
+            (
+                &self.config,
+                root.join("s06-native-fund-original-query-config.json"),
+            ),
+            (
+                &self.process,
+                root.join("captures/s06-query-original-fund/process.json"),
+            ),
+            (
+                &self.wait,
+                root.join("captures/s06-query-original-fund/wait.json"),
+            ),
+            (
+                &self.started,
+                root.join("results/native-fund-original-query-started.json"),
+            ),
+            (
+                &self.stderr,
+                root.join("captures/s06-query-original-fund/stderr"),
+            ),
+            (
+                &self.native_stop,
+                root.join("captures/s06-native-stop-03/lifecycle.json"),
+            ),
+            (&self.cleanup, root.join("cleanup-1794191181159196281.json")),
+        ] {
+            require(pin.path == path)?;
+        }
+        require(
+            matches!(std::fs::symlink_metadata(root.join("s06-native-fund-original-query-actor.json")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        )?;
+        let bytes = self
+            .config
+            .private_bytes(262144)
+            .map_err(|_| WalletError::Artifact)?;
+        let config: OwnerRuntimeConfig =
+            serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+        require(
+            config.schema == crate::pndr_owner_runtime::SCHEMA
+                && config.owner_root == root
+                && config.wallet_directory == root.join("w/r/wallet")
+                && config.keyring_directory == root.join("w/r/keyring")
+                && config.socket == root.join("owner-2.sock")
+                && config.swap_claim_continuation.is_none()
+                && config.swap_fund_continuation.is_none()
+                && local_release(&config.release),
+        )?;
+        let process = json(&self.process)?;
+        let wait = json(&self.wait)?;
+        let started = json(&self.started)?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|_| WalletError::Io)?;
+        require(
+            process["capture"] == "s06-query-original-fund"
+                && process["boot_id"] == boot.trim()
+                && wait["actual_exit"] == 101
+                && wait["timed_out"] == false
+                && started["schema"] == "cec-swaps-s06-original-fund-query-started-v1"
+                && started["command_id"] == FUND_COMMAND
+                && started["owner"] == 2
+                && started["controller_deadline_monotonic_ns"] == FUND_CONTROLLER_DEADLINE
+                && started["original_phase_deadline_monotonic_ns"] == FUND_PHASE_DEADLINE,
+        )?;
+        let stderr = self
+            .stderr
+            .private_bytes(262144)
+            .map_err(|_| WalletError::Artifact)?;
+        require(
+            stderr
+                .windows(b"SWAPS_S06_PHASE_FAIL class=ACTOR_START".len())
+                .any(|v| v == b"SWAPS_S06_PHASE_FAIL class=ACTOR_START"),
+        )?;
+        let stop = json(&self.native_stop)?;
+        let cleanup = json(&self.cleanup)?;
+        require(
+            stop["success"] == true
+                && stop["same_validated_run"] == true
+                && stop["operation"] == "stop"
+                && stop["result"]["status"] == "STOPPED"
+                && stop["result"]["history_preserved"] == true
+                && cleanup["scope"] == "continuation-original-fund-query-startup-correction"
+                && cleanup["success"] == false
+                && cleanup["native_stop_complete"] == true
+                && cleanup["original_parent_deadline_ns"] == FUND_CONTROLLER_DEADLINE
+                && cleanup["owned_children"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|r| {
+                        r["label"] == "s06-query-original-fund"
+                            && r["actual_exit"] == 101
+                            && r["actual_signal"].is_null()
+                    })
+                }),
+        )
+    }
+}
 impl Selection {
     fn evidence(&self, scope: Scope) -> Result<()> {
         let root = scope.root();
@@ -374,6 +484,13 @@ impl Selection {
                 && query["response"]["contact_payment"]["operation"]["financial"]
                     == "outcome_uncertain",
         )?;
+        if scope == Scope::S06Fund {
+            require(query["attempt"] == 1)?;
+            let prior: FundQueryFailure =
+                serde_json::from_value(query["prior_query_failure"].clone())
+                    .map_err(|_| WalletError::Artifact)?;
+            prior.check(root)?;
+        }
         let actor = json(&self.query_actor)?;
         require(
             actor["outcome"] == "stopped"
@@ -975,7 +1092,10 @@ mod tests {
                 .expect("explicit exact private continuation config"),
         );
         let root = Scope::S06Fund.root();
-        assert_eq!(path, root.join("s06-native-fund-continue-config.json"));
+        assert_eq!(
+            path,
+            root.join("s06-native-fund-continuation-preflight-config.json")
+        );
         let marker = root.join("w/r/swap-fund-continuation.used");
         let absent = || matches!(std::fs::symlink_metadata(&marker),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
         assert!(absent());

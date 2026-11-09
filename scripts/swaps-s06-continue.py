@@ -40,7 +40,7 @@ RETAINED = {'runtime.json','artifact-bindings.json','native/manifest.json','nati
     'fee-assemble-0-input.json','fee-assemble-0-output.json','fee-assemble-1-input.json','fee-assemble-1-output.json'}
 RETAINED |= {f'fee-control-v00{n}-{kind}-0.json' for n in range(4) for kind in ('seal','install','release')}
 QUERY = {'results/native-fund-original-query.json','results/native-fund-original-query-financial.json',
-    'results/native-fund-original-query-started.json','s06-native-fund-original-query-actor.json',
+    'results/native-fund-original-query-started.json','s06-native-fund-original-query-attempt-1-actor.json',
     'continuation-original-fund-query-result.json','continuation-original-fund-query.json',
     'continuation-original-fund-query-started.json'}
 QUERY_CORRECTION = {'continuation-original-fund-query.json',
@@ -50,6 +50,20 @@ QUERY_CORRECTION = {'continuation-original-fund-query.json',
 QUERY |= QUERY_CORRECTION | {'continuation-original-fund-query-startup-correction.json',
     'continuation-original-fund-query-startup-correction-started.json',
     'continuation-query-startup-corrected-original-handover-observation.json'}
+PRIOR_FAILURE = dict(config='s06-native-fund-original-query-config.json',
+    process='captures/s06-query-original-fund/process.json',wait='captures/s06-query-original-fund/wait.json',
+    started='results/native-fund-original-query-started.json',stderr='captures/s06-query-original-fund/stderr',
+    native_stop='captures/s06-native-stop-03/lifecycle.json',cleanup='cleanup-1794191181159196281.json')
+SOCKET_CORRECTION = QUERY_CORRECTION | set(PRIOR_FAILURE.values()) | {
+    'continuation-original-fund-query-startup-correction.json',
+    'continuation-original-fund-query-startup-correction-started.json',
+    'continuation-query-startup-corrected-original-handover-observation.json',
+    'cleanup-1794190782519909436.json','original-fund-stale-socket.json',
+    'original-fund-stale-control-socket.json'}
+QUERY |= SOCKET_CORRECTION | {'results/native-fund-original-query-attempt-1-started.json',
+    'continuation-original-fund-query-socket-correction.json',
+    'continuation-original-fund-query-socket-correction-started.json',
+    'continuation-query-socket-corrected-original-handover-observation.json'}
 
 
 def need(value,code):
@@ -70,13 +84,14 @@ def module(name,path):
 
 
 def select(args):
+    socket_correction = args.action == 'query' and args.supplement == ROOT/'continuation-original-fund-query-socket-correction.json'
     correction = args.action == 'query' and args.supplement == ROOT/'continuation-original-fund-query-startup-correction.json'
-    expected = ROOT/('continuation-original-fund-query-startup-correction.json' if correction else 'continuation-original-fund-query.json' if args.action == 'query' else 'continuation-original-fund.json')
+    expected = ROOT/('continuation-original-fund-query-socket-correction.json' if socket_correction else 'continuation-original-fund-query-startup-correction.json' if correction else 'continuation-original-fund-query.json' if args.action == 'query' else 'continuation-original-fund.json')
     need(args.root == ROOT and not ROOT.is_symlink() and args.supplement == expected
          and expected.is_file() and not expected.is_symlink() and sha(expected) == args.supplement_sha256,
          'S06_CONTINUATION_EXACT_SUPPLEMENT')
     value = read(expected)
-    schema = 'cec-swaps-s06-original-fund-query-startup-correction-v1' if correction else 'cec-swaps-s06-original-fund-query-controller-v1' if args.action == 'query' else 'cec-swaps-s06-original-fund-controller-v1'
+    schema = 'cec-swaps-s06-original-fund-query-socket-correction-v1' if socket_correction else 'cec-swaps-s06-original-fund-query-startup-correction-v1' if correction else 'cec-swaps-s06-original-fund-query-controller-v1' if args.action == 'query' else 'cec-swaps-s06-original-fund-controller-v1'
     need(value.get('schema') == schema and value.get('root') == str(ROOT)
          and value.get('owner_build_id') == args.owner_build,'S06_CONTINUATION_SCHEMA')
     delta = value['source_delta']
@@ -93,6 +108,29 @@ def select(args):
     required = RETAINED | (QUERY|{'w/r/swap-fund-continuation.json'} if args.action == 'continue' else set())
     files = value['retained_files']
     need(required <= set(files),'S06_CONTINUATION_COMPLETE_RETAINED_BINDINGS')
+    if socket_correction:
+        need(value.get('observation_seconds') == 600 and SOCKET_CORRECTION <= set(files),
+             'S06_QUERY_EXACT_SOCKET_CORRECTION_ALLOWANCE')
+        old = read(ROOT/'results/native-fund-original-query-started.json')
+        wait = read(ROOT/'captures/s06-query-original-fund/wait.json')
+        need(sha(ROOT/'results/native-fund-original-query-started.json')
+             == '9b5af1a5a9ab99671791503bc38f892f0c92e578ee449fbbde2a2463d8830dbf'
+             and old['command_id'] == COMMAND and old['owner'] == 2
+             and wait['actual_exit'] == 101 and not wait['timed_out']
+             and 'SWAPS_S06_PHASE_FAIL class=ACTOR_START' in (ROOT/'captures/s06-query-original-fund/stderr').read_text()
+             and not any((ROOT/name).exists() for name in ('s06-native-fund-original-query-actor.json',
+                 'results/native-fund-original-query.json','results/native-fund-original-query-financial.json')),
+             'S06_QUERY_EXACT_PRE_ACTOR_SOCKET_FAILURE')
+        for name in ('continuation-original-fund-query-started.json','continuation-original-fund-query-startup-correction-started.json'):
+            old = read(ROOT/name)
+            need(old['action'] == 'query' and old['original_controller_deadline_ns'] == CONTROLLER_END
+                 and old['original_fund_deadline_ns'] == FUND_END and old['work_deadline_ns'] == 480527813595277,
+                 'S06_QUERY_OLD_ALLOWANCE_PRESERVED')
+        stop = read(ROOT/'captures/s06-native-stop-03/lifecycle.json')
+        cleanup = read(ROOT/'cleanup-1794191181159196281.json')
+        need(stop['success'] and stop['result']['status'] == 'STOPPED' and stop['result']['history_preserved']
+             and cleanup['native_stop_complete'] and not cleanup['success']
+             and cleanup['cleanup_overrun_seconds'] == 0,'S06_QUERY_SOCKET_FAILURE_GUARDED_STOP')
     if correction:
         need(QUERY_CORRECTION <= set(files) and not (ROOT/'results/native-fund-original-query-started.json').exists(),
              'S06_QUERY_STARTUP_FAILED_BEFORE_OWNER')
@@ -168,8 +206,11 @@ def journey_class(original):
             self.total_deadline_ns = CONTROLLER_END
             end = min(CONTROLLER_END-480*10**9,FUND_END)
             self.query_correction = selected['schema'] == 'cec-swaps-s06-original-fund-query-startup-correction-v1'
+            self.query_socket_correction = selected['schema'] == 'cec-swaps-s06-original-fund-query-socket-correction-v1'
+            self.observation_started_ns = time.monotonic_ns()
             if args.action == 'query':
-                end = min(end,read(ROOT/'continuation-original-fund-query-started.json')['work_deadline_ns']
+                end = min(end,self.observation_started_ns+600*10**9 if self.query_socket_correction else
+                          read(ROOT/'continuation-original-fund-query-started.json')['work_deadline_ns']
                           if self.query_correction else time.monotonic_ns()+900*10**9)
             self.capture.deadline_ns = self.recovery_deadline_ns = end
             self.active_indices = [0,1,2,3]
@@ -188,7 +229,7 @@ def journey_class(original):
         def reconcile_old_handover(self):
             rows = self.until(self.statuses,lambda rows:self.clean_statuses(rows),
                               'S06_CONTINUATION_ALL_CONSENSUS_READY',seconds=120)
-            label = self.action+'-startup-corrected' if self.query_correction else self.action
+            label = self.action+'-socket-corrected' if self.query_socket_correction else self.action+'-startup-corrected' if self.query_correction else self.action
             base.save(ROOT/f'continuation-{label}-original-handover-observation.json',dict(statuses=rows))
             need(self.clean_statuses(rows) and all(r['financial_authority_hex'] == OLD_FINANCIAL
                  and r['installed_root_hex'] == OLD_ROOT for r in rows),'S06_CONTINUATION_ORIGINAL_HANDOVER_RECONCILED')
@@ -197,8 +238,8 @@ def journey_class(original):
             controller,recovery = self.capture.deadline_ns,self.recovery_deadline_ns
             self.capture.deadline_ns = self.recovery_deadline_ns = min(controller,int(deadline*10**9))
             try:
-                rows = self.statuses()
-                need(self.clean_statuses(rows),'S06_CONTINUATION_CLEAN_BEFORE_HANDOVER')
+                rows = self.until(self.statuses,lambda rows:self.clean_statuses(rows),
+                                  'S06_CONTINUATION_CLEAN_BEFORE_HANDOVER',seconds=120)
                 if all(r['financial_ready'] for r in rows): return
                 need(self.release_label in ('native-fund-continue','native-claim','native-onward'),
                      'S06_CONTINUATION_SELECTED_RELEASE_ONLY')
@@ -243,7 +284,7 @@ def journey_class(original):
                 self.release_label = previous
 
         def run_original(self):
-            stem = 'continuation-original-fund-query-startup-correction' if self.query_correction else 'continuation-original-fund-query' if self.action == 'query' else 'continuation-original-fund'
+            stem = 'continuation-original-fund-query-socket-correction' if self.query_socket_correction else 'continuation-original-fund-query-startup-correction' if self.query_correction else 'continuation-original-fund-query' if self.action == 'query' else 'continuation-original-fund'
             marker = ROOT/f'{stem}-started.json'
             need(not marker.exists(),'S06_CONTINUATION_ONE_USE')
             # Current compiled profile/genesis check is offline, before services.
@@ -253,6 +294,8 @@ def journey_class(original):
             base.save(marker,dict(schema='cec-swaps-s06-original-fund-controller-started-v1',action=self.action,
                 supplement_sha256=self.supplement_sha256,owner_build_id=self.owner_build,
                 original_controller_deadline_ns=CONTROLLER_END,original_fund_deadline_ns=FUND_END,
+                observation_started_ns=self.observation_started_ns,
+                observation_seconds=600 if self.query_socket_correction else None,
                 work_deadline_ns=self.capture.deadline_ns))
             evm = original.module('s06_continuation_evm',C/'scripts/cec-swap-base-local.py')
             deployment = read(ROOT/'evm/deployment.json')
@@ -275,13 +318,13 @@ def journey_class(original):
                     cut = max(1,after-1)
                     self.history(cut+1); self.start_recovery_history(cut+1); self.start_providers()
                     if self.action == 'query':
-                        self.step('query-original-fund')
+                        self.step('query-original-fund-socket-corrected' if self.query_socket_correction else 'query-original-fund')
                         self.check_query()
                         base.save(ROOT/'continuation-original-fund-query-result.json',dict(status='PASS',query_only=True,
                             supplement_sha256=self.supplement_sha256,
                             query_sha256=sha(ROOT/'results/native-fund-original-query.json'),
                             financial_sha256=sha(ROOT/'results/native-fund-original-query-financial.json'),
-                            actor_sha256=sha(ROOT/'s06-native-fund-original-query-actor.json'),
+                            actor_sha256=sha(ROOT/'s06-native-fund-original-query-attempt-1-actor.json'),
                             original_controller_deadline_ns=CONTROLLER_END,original_fund_deadline_ns=FUND_END,
                             work_deadline_ns=self.capture.deadline_ns,owner_build_id=self.owner_build))
                     else:
@@ -295,12 +338,15 @@ def journey_class(original):
         def check_query(self):
             query = read(ROOT/'results/native-fund-original-query.json')
             financial = read(ROOT/'results/native-fund-original-query-financial.json')
-            actor = read(ROOT/'s06-native-fund-original-query-actor.json')
+            actor = read(ROOT/'s06-native-fund-original-query-attempt-1-actor.json')
             need(query['schema'] == 'cec-swaps-s06-original-fund-query-v1'
                  and query['local_request_id'] == COMMAND
                  and query['request_sha256'] == read(ROOT/f'w/r/client/{COMMAND}.request.json')['request_sha256_hex'],
                  'S06_CONTINUATION_EXACT_QUERY')
             need(query['owner_executable'] == self.owner_pin,'S06_CONTINUATION_QUERY_EXECUTABLE')
+            need(query['attempt'] == 1 and query['prior_query_failure'] == {
+                key:dict(path=str(ROOT/name),sha256_hex=sha(ROOT/name)) for key,name in PRIOR_FAILURE.items()},
+                'S06_CONTINUATION_QUERY_EXACT_PRIOR_FAILURE')
             need(actor['outcome'] == 'stopped' and actor['terminal_error'] is None
                  and all(actor[k] == 0 for k in ('proof_jobs_started','network_jobs_started','worker_failures')),
                  'S06_CONTINUATION_QUERY_HEALTHY_ZERO_JOBS')

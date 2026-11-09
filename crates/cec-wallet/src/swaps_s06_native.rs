@@ -23,13 +23,19 @@ fn identity(root: &Path) -> Check {
 impl Run {
     /// Observe only the original interrupted r2 Fund. The retained SDK request
     /// selects CommandStatus; this path never delivers or continues a command.
-    fn s06_original_fund_query(&self, target: u64) -> Check {
+    fn s06_original_fund_query(&self, target: u64, attempt: u8) -> Check {
+        need(attempt <= 1, "S06_ORIGINAL_FUND_QUERY_SELECTED_ATTEMPT")?;
         let name = "native-fund-original-query";
         let output = self.root.join("results").join(format!("{name}.json"));
+        let started_name = if attempt == 1 {
+            "native-fund-original-query-attempt-1"
+        } else {
+            name
+        };
         let started = self
             .root
             .join("results")
-            .join(format!("{name}-started.json"));
+            .join(format!("{started_name}-started.json"));
         let financial = self
             .root
             .join("results")
@@ -46,6 +52,102 @@ impl Run {
             std::env::var_os("CEC_SWAPS_S06_FUND_CONTINUATION").is_none(),
             "S06_ORIGINAL_FUND_QUERY_NO_FINANCIAL_CAPABILITY",
         )?;
+        let prior_failure = if attempt == 1 {
+            for (name, digest) in [
+                (
+                    "continuation-original-fund-query.json",
+                    "ce7c45f5c19ad9441091ceb2f374d6a883413961eef7df43865423aff529c6cf",
+                ),
+                (
+                    "continuation-original-fund-query-started.json",
+                    "e6725efd9401f96574efc3d830ca17c68223c2d431c95781f617cab0f5108b29",
+                ),
+                (
+                    "continuation-original-fund-query-startup-correction.json",
+                    "012a3f4143bf44168267225bbb1486e0c1c7e8d4d5dc994f5bc7dc7f0ea43e06",
+                ),
+                (
+                    "continuation-original-fund-query-startup-correction-started.json",
+                    "981173ddc25bce0e96ac5c677d4946d3643485ade012004d2446f460be9616b1",
+                ),
+                (
+                    "results/native-fund-original-query-started.json",
+                    "9b5af1a5a9ab99671791503bc38f892f0c92e578ee449fbbde2a2463d8830dbf",
+                ),
+                (
+                    "s06-native-fund-original-query-config.json",
+                    "1ab8bd04a421688b5230a72205c489560763ac5a726c059df4188362085dd0ae",
+                ),
+                (
+                    "captures/s06-query-original-fund/process.json",
+                    "54f3115c42604900909405d52c1b3782d459930d7e213a1d9d41cef32b2c707f",
+                ),
+                (
+                    "captures/s06-query-original-fund/wait.json",
+                    "393afb45d852a871730d4b9e659e42c8ee21c13152fe00db61c3a8bf9eed3e3b",
+                ),
+                (
+                    "captures/s06-query-original-fund/stderr",
+                    "43d5c188e1ba9c441751562dcd4462e4891968719d7cbcbc6c15ebb5384ea65f",
+                ),
+                (
+                    "captures/s06-native-stop-03/lifecycle.json",
+                    "78045fefc6e8fbdd2419c39eeaf2bff88ed3492c2722daddb4931c4830edee78",
+                ),
+                (
+                    "cleanup-1794191181159196281.json",
+                    "e5c28e2984dfd57f2b2f3e9fcf5afbbe239669171069ec60cf843292baedc1ce",
+                ),
+            ] {
+                need(
+                    hex::encode(Sha256::digest(read(&self.root.join(name), 65536)?)) == digest,
+                    "S06_ORIGINAL_FUND_QUERY_PRIOR_FAILURE_PIN",
+                )?;
+            }
+            let old: Value = ck(
+                serde_json::from_slice(&read(
+                    &self
+                        .root
+                        .join("results/native-fund-original-query-started.json"),
+                    4096,
+                )?),
+                "S06_ORIGINAL_FUND_QUERY_PRIOR_START",
+            )?;
+            let wait: Value = ck(
+                serde_json::from_slice(&read(
+                    &self.root.join("captures/s06-query-original-fund/wait.json"),
+                    4096,
+                )?),
+                "S06_ORIGINAL_FUND_QUERY_PRIOR_WAIT",
+            )?;
+            let stderr = read(
+                &self.root.join("captures/s06-query-original-fund/stderr"),
+                65536,
+            )?;
+            need(
+                old["command_id"] == command_id
+                    && old["owner"] == 2
+                    && wait["actual_exit"] == 101
+                    && wait["timed_out"] == false
+                    && stderr
+                        .windows(b"SWAPS_S06_PHASE_FAIL class=ACTOR_START".len())
+                        .any(|v| v == b"SWAPS_S06_PHASE_FAIL class=ACTOR_START")
+                    && !self
+                        .root
+                        .join("s06-native-fund-original-query-actor.json")
+                        .exists(),
+                "S06_ORIGINAL_FUND_QUERY_PRIOR_STARTUP_FAILURE",
+            )?;
+            json!({"config":pin(&self.root.join("s06-native-fund-original-query-config.json"))?,
+                "process":pin(&self.root.join("captures/s06-query-original-fund/process.json"))?,
+                "wait":pin(&self.root.join("captures/s06-query-original-fund/wait.json"))?,
+                "started":pin(&self.root.join("results/native-fund-original-query-started.json"))?,
+                "stderr":pin(&self.root.join("captures/s06-query-original-fund/stderr"))?,
+                "native_stop":pin(&self.root.join("captures/s06-native-stop-03/lifecycle.json"))?,
+                "cleanup":pin(&self.root.join("cleanup-1794191181159196281.json"))?})
+        } else {
+            Value::Null
+        };
         need(
             read(&self.root.join("requests/native-fund.retained"), 64)? == command_id.as_bytes(),
             "S06_ORIGINAL_FUND_QUERY_ID",
@@ -102,7 +204,41 @@ impl Run {
             "S06_ORIGINAL_FUND_QUERY_CLOCK",
         )?;
         let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+        let attempt_end = if attempt == 1 {
+            let selected: Value = ck(
+                serde_json::from_slice(&read(
+                    &self
+                        .root
+                        .join("continuation-original-fund-query-socket-correction-started.json"),
+                    4096,
+                )?),
+                "S06_ORIGINAL_FUND_QUERY_SOCKET_ATTEMPT_PARENT",
+            )?;
+            let start = selected["observation_started_ns"]
+                .as_u64()
+                .ok_or("S06_ORIGINAL_FUND_QUERY_SOCKET_ATTEMPT_START")?;
+            let end = selected["work_deadline_ns"]
+                .as_u64()
+                .ok_or("S06_ORIGINAL_FUND_QUERY_SOCKET_ATTEMPT_END")?;
+            need(
+                selected["action"] == "query"
+                    && selected["observation_seconds"] == 600
+                    && selected["original_controller_deadline_ns"] == 492176680851346u64
+                    && selected["original_fund_deadline_ns"] == 485497690678974u64
+                    && u128::from(start) <= now
+                    && now < u128::from(end)
+                    && end
+                        <= start
+                            .checked_add(600_000_000_000)
+                            .ok_or("S06_ORIGINAL_FUND_QUERY_SOCKET_ATTEMPT_RANGE")?,
+                "S06_ORIGINAL_FUND_QUERY_SOCKET_ATTEMPT_BOUND",
+            )?;
+            u128::from(end)
+        } else {
+            485497690678974u128
+        };
         let remaining = 485497690678974u128
+            .min(attempt_end)
             .checked_sub(now)
             .filter(|n| *n > 0)
             .ok_or("S06_ORIGINAL_FUND_QUERY_PARENT_EXPIRED")?;
@@ -120,9 +256,10 @@ impl Run {
         save(
             &started,
             &json!({"schema":"cec-swaps-s06-original-fund-query-started-v1",
-            "command_id":command_id,"owner":2,"target":target,
+            "command_id":command_id,"owner":2,"target":target,"attempt":attempt,
             "controller_deadline_monotonic_ns":492176680851346u64,
-            "original_phase_deadline_monotonic_ns":485497690678974u64,"owner_executable":executable}),
+            "original_phase_deadline_monotonic_ns":485497690678974u64,"owner_executable":executable,
+            "prior_query_failure":prior_failure}),
         )?;
         let config = self.config(2, target, true)?;
         {
@@ -133,7 +270,11 @@ impl Run {
                 "S06_ORIGINAL_FUND_QUERY_FRESH_HISTORY",
             )?;
         }
-        let actor_label = self.unused_label("s06-native-fund-original-query")?;
+        let actor_label = self.unused_label(if attempt == 1 {
+            "s06-native-fund-original-query-attempt-1"
+        } else {
+            "s06-native-fund-original-query"
+        })?;
         let response = self.actor_until(2, target, true, &actor_label, Some(deadline), None, |client, _| {
             let retained = ck(client.load(command_id), "S06_ORIGINAL_FUND_QUERY_RETAINED")?;
             need(retained.local_request_id() == command_id
@@ -142,7 +283,8 @@ impl Run {
             let response = ck(client.query_original(&retained), "S06_ORIGINAL_FUND_QUERY")?;
             Ok(json!({"schema":"cec-swaps-s06-original-fund-query-v1",
                 "local_request_id":retained.local_request_id(),"request_sha256":retained.request_sha256_hex(),
-                "owner_executable":executable,"response":response}))
+                "owner_executable":executable,"attempt":attempt,
+                "prior_query_failure":prior_failure,"response":response}))
         })?;
         let report: Value = ck(
             serde_json::from_slice(&read(
@@ -485,7 +627,8 @@ fn native_swaps_s06_phase() {
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "trade-requests" => run.s06_trade_requests(target),
-            "query-original-fund" => run.s06_original_fund_query(target),
+            "query-original-fund" => run.s06_original_fund_query(target, 0),
+            "query-original-fund-socket-corrected" => run.s06_original_fund_query(target, 1),
             "command" => run.swaps_command(target),
             "snapshot" => run.swaps_snapshot(target),
             "transfer" => run.swaps_transfer(target),
