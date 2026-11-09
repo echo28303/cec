@@ -27,6 +27,8 @@ const FUND_TRADE: &str = "4e3f995c08caa0f9d3bec4cf0a37aaf0c3fb55a5f0c165218f8263
 const FUND_APPROVAL: &str = "a77aecc3b863a8aca1ccb08b3d87d5c578a2d2c6afdf2e445f17b7d7ef046db9";
 const FUND_CLAIMANT: &str = "2e79690d4395d904d41252c92e3647a8fb260f815473851ccacab4c4d3c0dc2e";
 const R3_FUND_SCHEMA: &str = "cec-swaps-s06-r3-original-protected-fund-continuation-v1";
+const R3_READINESS_SCHEMA: &str =
+    "cec-swaps-s06-r3-original-protected-fund-readiness-continuation-v1";
 const R3_FUND_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r3";
 const R3_FUND_COMMAND: &str = "01fa01c769217ce8c5fd1c87f61dcba1";
@@ -45,6 +47,7 @@ enum Scope {
     S06Fund,
     S06FundCollection,
     S06R3Fund,
+    S06R3Readiness,
 }
 impl Scope {
     fn schema(self) -> &'static str {
@@ -53,38 +56,41 @@ impl Scope {
             Self::S06Fund => FUND_SCHEMA,
             Self::S06FundCollection => FUND_COLLECTION_SCHEMA,
             Self::S06R3Fund => R3_FUND_SCHEMA,
+            Self::S06R3Readiness => R3_READINESS_SCHEMA,
         }
     }
     fn root(self) -> &'static Path {
         Path::new(match self {
             Self::S05Claim => cec_core::pndr_swaps_s05_binding::RUN_ROOT,
             Self::S06Fund | Self::S06FundCollection => FUND_ROOT,
-            Self::S06R3Fund => R3_FUND_ROOT,
+            Self::S06R3Fund | Self::S06R3Readiness => R3_FUND_ROOT,
         })
     }
     fn owner(self) -> &'static str {
         match self {
             Self::S05Claim => "w/q",
-            Self::S06Fund | Self::S06FundCollection | Self::S06R3Fund => "w/r",
+            Self::S06Fund | Self::S06FundCollection | Self::S06R3Fund | Self::S06R3Readiness => {
+                "w/r"
+            }
         }
     }
     fn command(self) -> &'static str {
         match self {
-            Self::S06R3Fund => R3_FUND_COMMAND,
+            Self::S06R3Fund | Self::S06R3Readiness => R3_FUND_COMMAND,
             Self::S05Claim => COMMAND,
             Self::S06Fund | Self::S06FundCollection => FUND_COMMAND,
         }
     }
     fn native(self) -> &'static str {
         match self {
-            Self::S06R3Fund => R3_FUND_NATIVE,
+            Self::S06R3Fund | Self::S06R3Readiness => R3_FUND_NATIVE,
             Self::S05Claim => NATIVE,
             Self::S06Fund | Self::S06FundCollection => FUND_NATIVE,
         }
     }
     fn trade(self) -> &'static str {
         match self {
-            Self::S06R3Fund => R3_FUND_TRADE,
+            Self::S06R3Fund | Self::S06R3Readiness => R3_FUND_TRADE,
             Self::S05Claim => TRADE,
             Self::S06Fund | Self::S06FundCollection => FUND_TRADE,
         }
@@ -92,19 +98,22 @@ impl Scope {
     fn branch(self) -> u64 {
         match self {
             Self::S05Claim => 2,
-            Self::S06Fund | Self::S06FundCollection | Self::S06R3Fund => 1,
+            Self::S06Fund | Self::S06FundCollection | Self::S06R3Fund | Self::S06R3Readiness => 1,
         }
     }
     fn name(self) -> &'static str {
         match self {
             Self::S05Claim => "claim",
-            Self::S06Fund | Self::S06FundCollection | Self::S06R3Fund => "fund",
+            Self::S06Fund | Self::S06FundCollection | Self::S06R3Fund | Self::S06R3Readiness => {
+                "fund"
+            }
         }
     }
     fn pin_name(self) -> &'static str {
         match self {
             Self::S05Claim => "swap-claim-continuation.json",
             Self::S06Fund | Self::S06R3Fund => "swap-fund-continuation.json",
+            Self::S06R3Readiness => "swap-fund-readiness-continuation.json",
             Self::S06FundCollection => "swap-fund-collection-continuation.json",
         }
     }
@@ -112,45 +121,48 @@ impl Scope {
         match self {
             Self::S05Claim => "swap-claim-continuation.used",
             Self::S06Fund | Self::S06R3Fund => "swap-fund-continuation.used",
+            Self::S06R3Readiness => "swap-fund-readiness-continuation.used",
             Self::S06FundCollection => "swap-fund-collection-continuation.used",
         }
     }
     fn capture(self) -> &'static str {
         match self {
             Self::S05Claim => "s05-command-native-claim",
-            Self::S06Fund | Self::S06FundCollection | Self::S06R3Fund => "s06-command-native-fund",
+            Self::S06Fund | Self::S06FundCollection | Self::S06R3Fund | Self::S06R3Readiness => {
+                "s06-command-native-fund"
+            }
         }
     }
     fn query_schema(self) -> &'static str {
         match self {
             Self::S05Claim => "cec-swaps-s05-original-claim-query-v1",
             Self::S06Fund | Self::S06FundCollection => "cec-swaps-s06-original-fund-query-v1",
-            Self::S06R3Fund => "cec-swaps-s06-r3-original-fund-query-v1",
+            Self::S06R3Fund | Self::S06R3Readiness => "cec-swaps-s06-r3-original-fund-query-v1",
         }
     }
     fn phase_deadline(self) -> u64 {
-        if self == Self::S06R3Fund {
+        if matches!(self, Self::S06R3Fund | Self::S06R3Readiness) {
             R3_FUND_PHASE_DEADLINE
         } else {
             FUND_PHASE_DEADLINE
         }
     }
     fn controller_deadline(self) -> u64 {
-        if self == Self::S06R3Fund {
+        if matches!(self, Self::S06R3Fund | Self::S06R3Readiness) {
             R3_FUND_CONTROLLER_DEADLINE
         } else {
             FUND_CONTROLLER_DEADLINE
         }
     }
     fn cleanup(self) -> &'static str {
-        if self == Self::S06R3Fund {
+        if matches!(self, Self::S06R3Fund | Self::S06R3Readiness) {
             "cleanup-1794198773440752346.json"
         } else {
             "cleanup-1794189699895057303.json"
         }
     }
     fn readiness(self) -> &'static str {
-        if self == Self::S06R3Fund {
+        if matches!(self, Self::S06R3Fund | Self::S06R3Readiness) {
             "captures/s06-command-native-fund/stderr"
         } else {
             "captures/fee-assemble/stderr"
@@ -158,7 +170,7 @@ impl Scope {
     }
     fn query_actor(self) -> &'static str {
         match self {
-            Self::S06R3Fund => "s06-native-fund-original-query-actor.json",
+            Self::S06R3Fund | Self::S06R3Readiness => "s06-native-fund-original-query-actor.json",
             Self::S05Claim => "s05-native-claim-original-query-attempt-1-actor.json",
             Self::S06Fund | Self::S06FundCollection => {
                 "s06-native-fund-original-query-attempt-1-actor.json"
@@ -195,7 +207,7 @@ impl Scope {
                     && claimant_root_hex == FUND_CLAIMANT
             }
             (
-                Self::S06R3Fund,
+                Self::S06R3Fund | Self::S06R3Readiness,
                 TypedRuntimeCommand::Swap {
                     operation:
                         crate::swap_owner::Command::Fund {
@@ -260,6 +272,7 @@ struct Selection {
     failed_cleanup: Option<PinnedFile>,
     collection_evidence: Option<CollectionEvidence>,
     failed_native_stop: Option<PinnedFile>,
+    readiness_evidence: Option<ReadinessEvidence>,
 }
 pub(crate) struct OriginalContinuation {
     scope: Scope,
@@ -332,6 +345,130 @@ struct OriginalRequest<'a> {
     #[serde(borrow)]
     request: &'a serde_json::value::RawValue,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadinessEvidence {
+    prior_cap: PinnedFile,
+    prior_used: PinnedFile,
+    failed_process: PinnedFile,
+    failed_wait: PinnedFile,
+    failed_stderr: PinnedFile,
+    readiness_trace: PinnedFile,
+    native_stop: PinnedFile,
+    cleanup: PinnedFile,
+}
+impl ReadinessEvidence {
+    fn check(&self, root: &Path) -> Result<()> {
+        for (pin, name) in [
+            (&self.prior_cap, "w/r/swap-fund-continuation.json"),
+            (&self.prior_used, "w/r/swap-fund-continuation.used"),
+            (
+                &self.failed_process,
+                "captures/s06-command-native-fund-continue/process.json",
+            ),
+            (
+                &self.failed_wait,
+                "captures/s06-command-native-fund-continue/wait.json",
+            ),
+            (
+                &self.failed_stderr,
+                "captures/s06-command-native-fund-continue/stderr",
+            ),
+            (&self.readiness_trace, "fee-s06-readiness-failure-0.json"),
+            (
+                &self.native_stop,
+                "captures/s06-native-stop-03/lifecycle.json",
+            ),
+            (&self.cleanup, "cleanup-1794200649818533079.json"),
+        ] {
+            require(pin.path == root.join(name))?;
+        }
+        let cap = self
+            .prior_cap
+            .private_bytes(32768)
+            .map_err(|_| WalletError::Artifact)?;
+        require(
+            digest(&cap) == "6af6a079ecdaeda83b7f698ebb49954d296529ba13e4ac6f2f3cce1d532c7f3b"
+                && self
+                    .prior_used
+                    .private_bytes(64)
+                    .map_err(|_| WalletError::Artifact)?
+                    .as_slice()
+                    == b"6af6a079ecdaeda83b7f698ebb49954d296529ba13e4ac6f2f3cce1d532c7f3b",
+        )?;
+        let process = json(&self.failed_process)?;
+        let wait = json(&self.failed_wait)?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|_| WalletError::Io)?;
+        require(
+            process["capture"] == "s06-command-native-fund-continue"
+                && process["boot_id"] == boot.trim()
+                && wait["actual_exit"] == -15
+                && wait["timed_out"] == false
+                && wait["native_ready_handoff"] == true,
+        )?;
+        let stderr = self
+            .failed_stderr
+            .private_bytes(262144)
+            .map_err(|_| WalletError::Artifact)?;
+        require(
+            stderr
+                .windows(b"write_guard_count=0".len())
+                .any(|s| s == b"write_guard_count=0"),
+        )?;
+        let trace = json(&self.readiness_trace)?;
+        const WINDOW: &str =
+            "7000000000000000b9ba04a12364a4faf4c01b449edafec23acf90618d809e961f23a8d4f2e38d11";
+        require(trace["failure"] == "S06_WINDOW_STILL_CURRENT" && trace["window"] == WINDOW)?;
+        let before = trace["before_handover_statuses"]
+            .as_array()
+            .ok_or(WalletError::Artifact)?;
+        let window = trace["window_statuses"]
+            .as_array()
+            .ok_or(WalletError::Artifact)?;
+        let baseline = trace["baseline_statuses"]
+            .as_array()
+            .ok_or(WalletError::Artifact)?;
+        require(baseline.len() == 4)?;
+        require(before.len() == 4 && window.len() == 4)?;
+        for (i, (before, window)) in before.iter().zip(window).enumerate() {
+            require(
+                before["effective_authority_hex"] == WINDOW
+                    && window["effective_authority_hex"] == WINDOW
+                    && before["financial_authority_hex"] == window["financial_authority_hex"]
+                    && window["financial_authority_hex"] == baseline[i]["financial_authority_hex"]
+                    && window["consensus_ready"] == true
+                    && before["consensus_ready"] == (i != 0)
+                    && [before, window].iter().all(|s| {
+                        s["financial_ready"] == false
+                            && s["sealed"] == false
+                            && s["installed_root_hex"].is_null()
+                            && s["pending_transition_id_hex"].is_null()
+                    }),
+            )?;
+        }
+        let stop = json(&self.native_stop)?;
+        let cleanup = json(&self.cleanup)?;
+        require(
+            stop["success"] == true
+                && stop["same_validated_run"] == true
+                && stop["operation"] == "stop"
+                && stop["result"]["status"] == "STOPPED"
+                && stop["result"]["history_preserved"] == true
+                && cleanup["scope"] == "r3-original-fund-continue"
+                && cleanup["success"] == false
+                && cleanup["native_stop_complete"] == true
+                && cleanup["cleanup_overrun_seconds"] == 0
+                && cleanup["original_parent_deadline_ns"] == R3_FUND_CONTROLLER_DEADLINE
+                && cleanup["owned_children"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|r| {
+                        r["label"] == "s06-command-native-fund-continue" && r["actual_signal"] == 15
+                    })
+                }),
+        )
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CollectionEvidence {
@@ -678,7 +815,7 @@ impl Selection {
                 request_hash == "f0238e1f070b0c6833f23e6eab2ca0dc6de7d2cd40b9f23521b382071ea4bcdc",
             )?;
         }
-        if scope == Scope::S06R3Fund {
+        if matches!(scope, Scope::S06R3Fund | Scope::S06R3Readiness) {
             require(
                 request_hash == "4384dd348799e3273b0d84b663f544982ae1c12417c6003fae052e438de235a6",
             )?;
@@ -743,7 +880,7 @@ impl Selection {
         } else {
             require(self.collection_evidence.is_none())?;
         }
-        if scope == Scope::S06R3Fund {
+        if matches!(scope, Scope::S06R3Fund | Scope::S06R3Readiness) {
             require(
                 query
                     .get("prior_query_failure")
@@ -764,6 +901,14 @@ impl Selection {
             )?;
         } else {
             require(self.failed_native_stop.is_none())?;
+        }
+        if scope == Scope::S06R3Readiness {
+            self.readiness_evidence
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .check(root)?;
+        } else {
+            require(self.readiness_evidence.is_none())?;
         }
         let failed = json(&self.failed_wait)?;
         require(
@@ -799,7 +944,7 @@ impl Selection {
             // successful assembler's empty stderr and the original failed run;
             // neither this fact nor a missing inclusion grants release authority.
             require(
-                (if scope == Scope::S06R3Fund {
+                (if matches!(scope, Scope::S06R3Fund | Scope::S06R3Readiness) {
                     failed_readiness
                         .windows(b"write_guard_count=0".len())
                         .any(|v| v == b"write_guard_count=0")
@@ -879,6 +1024,12 @@ fn selected_pin<'a>(
             if pin.path == Path::new(R3_FUND_ROOT).join("w/r/swap-fund-continuation.json") =>
         {
             Ok(Some((Scope::S06R3Fund, pin)))
+        }
+        (None, Some(pin))
+            if pin.path
+                == Path::new(R3_FUND_ROOT).join("w/r/swap-fund-readiness-continuation.json") =>
+        {
+            Ok(Some((Scope::S06R3Readiness, pin)))
         }
         (None, Some(pin)) => Ok(Some((Scope::S06Fund, pin))),
         (Some(_), Some(_)) => Err(WalletError::RecoveryGuarded),
@@ -966,9 +1117,10 @@ impl OriginalContinuation {
         require(
             (match self.scope {
                 Scope::S05Claim => view.network_descriptor().swaps_s05_local(),
-                Scope::S06Fund | Scope::S06FundCollection | Scope::S06R3Fund => {
-                    view.network_descriptor().swaps_s06_local()
-                }
+                Scope::S06Fund
+                | Scope::S06FundCollection
+                | Scope::S06R3Fund
+                | Scope::S06R3Readiness => view.network_descriptor().swaps_s06_local(),
             }) && actual == self.selected.native_context
                 && wallet.nam_owner()?.bytes() == full_id(&self.selected.owner_hex)?
                 && hex::encode(operation.command) == self.scope.command()
@@ -987,7 +1139,10 @@ impl OriginalContinuation {
                 trade.role == Role::ExternalContributor
                     && approved.intent().claim_owner.bytes() == trade.owner,
             )?,
-            Scope::S06Fund | Scope::S06FundCollection | Scope::S06R3Fund => {
+            Scope::S06Fund
+            | Scope::S06FundCollection
+            | Scope::S06R3Fund
+            | Scope::S06R3Readiness => {
                 require(
                     trade.role == Role::NativeContributor
                         && approved.intent().refund_owner.bytes() == trade.owner,
@@ -1495,5 +1650,34 @@ mod tests {
             },
         };
         assert!(!scope.exact_original(&wrong));
+    }
+    #[test]
+    #[ignore = "explicit r3 readiness continuation config-only check; no wallet/services/jobs/consumption"]
+    fn retained_r3_fund_readiness_config_loads_without_wallet_or_consumption() {
+        let root = Scope::S06R3Readiness.root();
+        let path = PathBuf::from(
+            std::env::var_os("CEC_SWAPS_S06_R3_FUND_READINESS_CONFIG_TEST")
+                .expect("explicit readiness config"),
+        );
+        assert_eq!(
+            path,
+            root.join("s06-native-fund-readiness-preflight-config.json")
+        );
+        let marker = root.join("w/r/swap-fund-readiness-continuation.used");
+        let absent = || matches!(std::fs::symlink_metadata(&marker),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+        assert!(absent());
+        let config: OwnerRuntimeConfig =
+            serde_json::from_slice(&crate::secret_store::read_private(&path, 262144).unwrap())
+                .unwrap();
+        assert!(config.swap_claim_continuation.is_none());
+        let selected = OriginalContinuation::load(&config)
+            .expect("exact consumed cap and readiness failure evidence")
+            .expect("explicit readiness selection");
+        assert_eq!(selected.scope, Scope::S06R3Readiness);
+        assert_eq!(
+            selected.selected.parent_deadline_monotonic_ns,
+            R3_FUND_PHASE_DEADLINE
+        );
+        assert!(selected.deadline() > Instant::now() && !selected.used && absent());
     }
 }

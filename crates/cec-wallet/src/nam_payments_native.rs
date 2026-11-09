@@ -1070,20 +1070,26 @@ impl Run {
             } else {
                 None
             };
-        let swap_fund_continuation =
-            if let Some(selected) = std::env::var_os("CEC_SWAPS_S06_FUND_CONTINUATION") {
-                let selected = PathBuf::from(selected);
-                need(
-                    self.swaps_s06_journey()
-                        && n == 2
-                        && (selected == owner.join("swap-fund-continuation.json")
-                            || selected == owner.join("swap-fund-collection-continuation.json")),
-                    "S06_EXACT_FUND_CONTINUATION_SELECTION",
-                )?;
-                Some(pin(&selected)?)
-            } else {
-                None
-            };
+        let swap_fund_continuation = if let Some(selected) =
+            std::env::var_os("CEC_SWAPS_S06_FUND_CONTINUATION")
+        {
+            let selected = PathBuf::from(selected);
+            need(
+                self.swaps_s06_journey()
+                    && n == 2
+                    && (selected == owner.join("swap-fund-continuation.json")
+                        || selected == owner.join("swap-fund-collection-continuation.json")
+                        || self.root
+                            == Path::new(
+                                "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r3",
+                            )
+                            && selected == owner.join("swap-fund-readiness-continuation.json")),
+                "S06_EXACT_FUND_CONTINUATION_SELECTION",
+            )?;
+            Some(pin(&selected)?)
+        } else {
+            None
+        };
         Ok(
             json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),"socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},

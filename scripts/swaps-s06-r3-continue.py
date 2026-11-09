@@ -19,7 +19,7 @@ FUND_END = 494562879543840
 CONTROLLER_END = 501227469520553
 SCRIPT = 'scripts/swaps-s06-r3-continue.py'
 DELTA = {SCRIPT,'scripts/swaps-s06.py','crates/cec-wallet/src/swaps_s06_native.rs',
-         'crates/cec-wallet/src/swap_claim_continuation.rs'}
+         'crates/cec-wallet/src/swap_claim_continuation.rs','crates/cec-wallet/src/nam_payments_native.rs'}
 RETAINED = {'runtime.json','artifact-bindings.json','native/manifest.json','native/engine-genesis.json',
     'native/pndr-local-authorization.json','reviewed-plan.json','controller-parent.json','clock-origin.json',
     'trade.json','original-note-selection.json','setup-result.json','contacts-result.json',
@@ -61,7 +61,15 @@ def select(args):
         else:
             before = subprocess.check_output(['git','show',ORIGINAL+':'+name],cwd=C)
             need(hashlib.sha256(before).hexdigest() == row['before_sha256'],'R3_SELECTED_SOURCE_BEFORE')
-    required = RETAINED | (QUERY|{'w/r/swap-fund-continuation.json'} if args.action == 'continue' else set())
+    required = RETAINED | (QUERY|{'w/r/swap-fund-continuation.json'} if args.action != 'query' else set())
+    if args.action == 'continue-readiness':
+        required |= {'w/r/swap-fund-continuation.used','w/r/swap-fund-readiness-continuation.json',
+            'r3-original-fund-continue.json','r3-original-fund-continue-started.json',
+            'captures/s06-command-native-fund-continue/process.json',
+            'captures/s06-command-native-fund-continue/wait.json',
+            'captures/s06-command-native-fund-continue/stderr',
+            'fee-s06-readiness-failure-0.json','captures/s06-native-stop-03/lifecycle.json',
+            'cleanup-1794200649818533079.json'}
     need(required <= set(value['retained_files']),'R3_COMPLETE_ORIGINAL_BINDINGS')
     for name,digest in value['retained_files'].items():
         p = ROOT/name
@@ -80,7 +88,7 @@ def select(args):
          and cleanup['native_stop_complete'] and not cleanup['success']
          and cleanup['cleanup_overrun_seconds'] == 0,'R3_ORIGINAL_GUARDED_FAILURE')
     need(not (ROOT/(stem+'-started.json')).exists(),'R3_SELECTED_ONE_USE')
-    if args.action == 'continue':
+    if args.action != 'query':
         name = 'cleanup-1794199722695340105.json'
         need(name in value['retained_files'],'R3_SUCCESSFUL_QUERY_CLEANUP_PIN')
         query_cleanup = read(ROOT/name)
@@ -88,6 +96,10 @@ def select(args):
              and query_cleanup['native_stop_complete'] and query_cleanup['cleanup_overrun_seconds'] == 0
              and query_cleanup['original_parent_deadline_ns'] == CONTROLLER_END,
              'R3_QUERY_GUARDED_STOP')
+    if args.action == 'continue-readiness':
+        need((ROOT/'w/r/swap-fund-continuation.used').read_text() == sha(ROOT/'w/r/swap-fund-continuation.json')
+             and not (ROOT/'w/r/swap-fund-readiness-continuation.used').exists(),
+             'R3_DISTINCT_READINESS_CAP_PRESERVES_CONSUMED_ORIGINAL')
     return value
 
 def journey_class(original):
@@ -142,7 +154,7 @@ def journey_class(original):
             stem = 'r3-original-fund-'+self.action
             original.phase(self.capture,self.roles,'validate-profile')
             need(not any(self.run.check_process(p) for p in self.run.processes()),'R3_STOPPED_BEFORE_STARTUP')
-            if self.action == 'continue': self.query_result()
+            if self.action != 'query': self.query_result()
             base.save(ROOT/(stem+'-started.json'),dict(schema='cec-swaps-s06-r3-original-fund-controller-started-v1',
                 action=self.action,owner_build_id=self.owner_build,supplement_sha256=self.supplement_sha,
                 original_controller_deadline_ns=CONTROLLER_END,original_fund_deadline_ns=FUND_END,
@@ -181,15 +193,17 @@ def journey_class(original):
                         prior = self.query_result()
                         timing = read(ROOT/'trade.json')['terms']['timing']
                         self.require_tail_budget(timing)
-                        cap = ROOT/'w/r/swap-fund-continuation.json'
+                        readiness = self.action == 'continue-readiness'
+                        cap = ROOT/'w/r'/('swap-fund-readiness-continuation.json' if readiness else 'swap-fund-continuation.json')
                         need(sha(cap) == self.selection['fund_cap_sha256'],'R3_EXACT_UNUSED_FUND_CAP')
-                        request = ROOT/'requests/native-fund-continue.json'
-                        base.exact(request,base.encoded(dict(schema='cec-swaps-s06-command-v1',label='native-fund-continue',
+                        label = 'native-fund-readiness-continue' if readiness else 'native-fund-continue'
+                        request = ROOT/'requests'/f'{label}.json'
+                        base.exact(request,base.encoded(dict(schema='cec-swaps-s06-command-v1',label=label,
                             owner=2,operation=dict(op='continue',command_id=COMMAND),drop_native_ack=False,original_label='native-fund')))
                         self.step('command',release=True,CEC_SWAPS_S06_REQUEST=str(request),CEC_SWAPS_S06_FUND_CONTINUATION=str(cap))
-                        result = read(ROOT/'results/native-fund-continue.json')
-                        actual = read(ROOT/'results/native-fund-continue-financial.json')
-                        actor = read(ROOT/'s06-native-fund-continue-actor.json')
+                        result = read(ROOT/'results'/f'{label}.json')
+                        actual = read(ROOT/'results'/f'{label}-financial.json')
+                        actor = read(ROOT/f's06-{label}-actor.json')
                         need(result['request_sha256'] == sha(request) and result['response']['status'] not in ('refused','deferred','stopped','unknown')
                              and actor['outcome'] == 'stopped' and actor['terminal_error'] is None
                              and actor['proof_jobs_started'] == actor['worker_failures'] == 0,'R3_ORIGINAL_FUND_CONTINUED_HEALTHILY')
@@ -202,12 +216,12 @@ def journey_class(original):
             finally:
                 self.capture.deadline_ns = self.total_deadline_ns
                 self.shutdown(success,stem)
-            if success and self.action == 'continue': self.verify_final()
+            if success and self.action != 'query': self.verify_final()
     return Continued
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('query','continue'))
+    p.add_argument('action',choices=('query','continue','continue-readiness'))
     p.add_argument('--root',type=Path,required=True)
     p.add_argument('--owner-build',required=True)
     p.add_argument('--supplement',type=Path,required=True)

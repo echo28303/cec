@@ -242,22 +242,41 @@ class Journey(native.Journey):
                 and values[0]['effective_authority_hex'] not in baseline,
                 'S06_NEW_COMMON_AUTHORITY_WINDOW',seconds=90)
             window = rows[0]['effective_authority_hex']
-            trace['window'] = window
+            window_opened = time.monotonic_ns()
+            trace.update(window=window,window_observed_monotonic_ns=window_opened)
             record_status('window_statuses',rows)
             authority = bytes.fromhex(window)
             need(len(authority) == 40,'S06_WINDOW_AUTHORITY_TAG')
             self.fee_height = int.from_bytes(authority[:8],'little')-1
             need(0 < self.fee_height < 4096,'S06_WINDOW_REFERENCE')
             capture_history(self.fee_height+1)
-            before = statuses()
-            record_status('before_handover_statuses',before)
-            need(clean(before) and all(r['effective_authority_hex'] == window for r in before),
-                 'S06_WINDOW_STILL_CURRENT')
+            def wait_current(label,financial):
+                # The node's 250-ms synchronization monitor can briefly clear
+                # readiness across commit. Require a fresh positive observation;
+                # any authority change invalidates this exact window at once.
+                left = min((self.capture.deadline_ns-time.monotonic_ns())/10**9,
+                    (window_opened+60*10**9-time.monotonic_ns())/10**9)
+                need(left > 0,'S06_ORIGINAL_READY_PARENT_EXPIRED')
+                poll_seconds = min(20,left)
+                poll_end = min(self.capture.deadline_ns,window_opened+60*10**9,
+                    time.monotonic_ns()+int(poll_seconds*10**9))
+                code = 'S06_HANDOVER_READY' if financial else 'S06_WINDOW_CONSENSUS_READY'
+                def observe_current():
+                    values = statuses()
+                    record_status(label,values)
+                    need(len(values) == 4 and all(r['effective_authority_hex'] == window for r in values),
+                         'S06_WINDOW_STILL_CURRENT')
+                    need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
+                    need(time.monotonic_ns() < poll_end,code)
+                    return values
+                values = self.until(observe_current,
+                    lambda values:clean(values) and (not financial or all(r['financial_ready'] for r in values)),
+                    code,seconds=poll_seconds)
+                need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
+                return values
+            wait_current('before_handover_statuses',False)
             self.fee_ready()
-            after = statuses()
-            record_status('after_handover_statuses',after)
-            need(clean(after) and all(r['financial_ready'] for r in after),
-                 'S06_HANDOVER_READY')
+            wait_current('after_handover_statuses',True)
             need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
         except BaseException as error:
             trace.update(failure=str(error),elapsed_ms=(time.monotonic_ns()-started)//10**6)

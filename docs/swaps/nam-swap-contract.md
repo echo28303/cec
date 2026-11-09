@@ -477,6 +477,11 @@ the exact retained original Fund with zero proof/network jobs. Its one-use Fund
 continuation binds that query, the original protected candidate and failed actor,
 and the unchanged original phase/controller deadlines. It cannot create a new
 Fund, proof, terms or clock. The remaining pair uses the same maintained tail.
+Readiness can briefly clear across a commit while the authority stays current.
+Before and after the one handover, bounded polling requires a fresh positive
+observation from all four nodes and refuses any authority change. A separate r3
+readiness continuation retains the consumed earlier permit and exact failed
+trace, uses a new one-use marker, and keeps the original candidate and deadlines.
 
 `scripts/swaps-s06.py` owns the bounded full pair; the ETH and token component
 scripts explicitly label synthetic-native setup. Build closure is
