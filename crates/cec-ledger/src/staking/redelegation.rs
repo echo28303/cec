@@ -66,7 +66,7 @@ impl MoveResult {
             pool: self.destination,
             role: Role::Delegation,
             class: Class::Active,
-            units: q.destination_units,
+            units: q.destination_units.into(),
             effective_height: self.effective_height,
             maturity_seconds: 0,
             reservation: [0; 32],
@@ -90,7 +90,7 @@ impl MoveResult {
             pool: self.source.pool,
             role: Role::Delegation,
             class: Class::Exit,
-            units: q.residual,
+            units: q.residual.into(),
             effective_height: self.effective_height,
             maturity_seconds: self.maturity_seconds,
             reservation: [0; 32],
@@ -195,10 +195,11 @@ impl State {
     pub fn requested_move_metadata(
         &self,
         input: &Metadata,
-        units: Units,
+        units: impl Into<Shares>,
         destination: Id,
         request: Id,
     ) -> Result<Vec<Metadata>> {
+        let units = units.into().units()?;
         if !self.config.reserve_withdrawal()
             || input.class != Class::Active
             || input.role != Role::Delegation
@@ -526,8 +527,6 @@ pub(super) fn projection(
                     &mut candidate,
                     *id,
                     r,
-                    candidate_accounts[&r.pending.pool].pool,
-                    candidate_accounts[&m.destination].pool,
                     effective,
                     context.seconds,
                     context.nanos,
@@ -659,7 +658,7 @@ pub(super) fn apply_move(
     }
     let source = accounts.get(&pending.pool).ok_or(Reject::State)?.pool;
     let target = accounts.get(&destination).ok_or(Reject::State)?.pool;
-    let (source_after, destination_after, q) = convert(source, target, pending.units)?;
+    let (source_after, destination_after, q) = convert(source, target, pending.units.units()?)?;
     let p = accounts.get_mut(&pending.pool).ok_or(Reject::State)?;
     p.pool = source_after;
     p.delegation = p.delegation.checked_sub(pending.units)?;
@@ -765,8 +764,6 @@ impl State {
                 &mut book,
                 id,
                 &r,
-                self.account(r.pending.pool)?.pool,
-                self.account(m.destination)?.pool,
                 self.height,
                 self.seconds,
                 self.nanos,

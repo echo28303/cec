@@ -12,7 +12,7 @@ fn metadata(class: Class, units: u64) -> Metadata {
         pool: [1; 32],
         role: Role::Delegation,
         class,
-        units: Units::new(units).unwrap(),
+        units: Units::new(units).unwrap().into(),
         effective_height: 1,
         maturity_seconds: if matches!(class, Class::Exit | Class::Resolved) {
             9
@@ -24,6 +24,66 @@ fn metadata(class: Class, units: u64) -> Metadata {
         move_lineage: [0; 32],
         exposures: vec![],
     }
+}
+
+/// Checks the new nonasset encoding/proof boundary, not a fabricated ledger
+/// entitlement: authenticated issuance/prefix selection remains the reducer's job.
+#[test]
+#[ignore = "QN01 genuine wide private claim proof; primary owns execution"]
+fn qn01_wide_private_claim_proof_and_asset_refusal() {
+    let total = Shares::new(super::claim::MAX_CLAIM_SHARES);
+    assert!(total.get() > u128::from(u64::MAX));
+    let mut input = metadata(Class::Active, 1);
+    input.units = total;
+    input.exposures = vec![Exposure::new([12; 32], total)];
+    let encoded = input.encode().unwrap();
+    assert!(Metadata::decode(&encoded).unwrap() == input);
+    let mut old = encoded;
+    old[4] = 5;
+    assert!(Metadata::decode(&old).is_err());
+    let mut over = input.clone();
+    over.units = Shares::new(total.get() + 1);
+    assert!(over.encode().is_err());
+    let mut asset = input.clone();
+    asset.class = Class::Resolved;
+    asset.maturity_seconds = 1;
+    assert!(asset.encode().is_err());
+    let outputs = split_metadata(&input, Shares::new(total.get() / 2)).unwrap();
+    assert_eq!(
+        outputs[0].units.checked_add(outputs[1].units).unwrap(),
+        total
+    );
+    assert_eq!(
+        outputs[0].exposures[0]
+            .basis
+            .checked_add(outputs[1].exposures[0].basis)
+            .unwrap(),
+        total
+    );
+    let secret = Fp::from(7);
+    let binding = [3; 32];
+    let claim = Claim::new(secret, [4; 32], input).unwrap();
+    let tree = NoteTree::new(&[claim.commitment(binding, Artifacts::profile()).unwrap()]).unwrap();
+    let witness = Witness::continuation(
+        binding,
+        [8; 32],
+        tree.root(),
+        &[claim],
+        vec![tree.membership(0).unwrap()],
+        secret,
+        outputs,
+        Action::Split,
+        None,
+        [9; 32],
+        FieldBytes::from_field(Fp::from(9)),
+    )
+    .unwrap();
+    let artifacts = Artifacts::shared().unwrap();
+    let evidence = artifacts.prove(&witness).unwrap();
+    artifacts.verify(&evidence).unwrap();
+    let mut substituted = evidence;
+    substituted.statement.outputs[0].1.units = Shares::new(total.get() / 2 + 1);
+    assert!(artifacts.verify(&substituted).is_err());
 }
 fn payout_witness() -> Witness {
     let secret = Fp::from(7);
@@ -120,7 +180,7 @@ fn maximal_bounded_merge_statement_and_exposure_split() {
         assert_eq!(a.basis.checked_add(b.basis).unwrap(), old.basis);
     }
     assert!(split_metadata(&input, Units::new(1).unwrap()).is_ok());
-    input.exposures[0].basis = Units::new(1).unwrap();
+    input.exposures[0].basis = Units::new(1).unwrap().into();
     assert!(split_metadata(&input, Units::new(2).unwrap()).is_err());
     let mut s = payout_witness().statement.clone();
     s.action = Action::Merge;
@@ -128,7 +188,7 @@ fn maximal_bounded_merge_statement_and_exposure_split() {
     s.inputs = vec![input.clone(), input.clone()];
     s.outputs[0].1 = input;
     let encoded = s.encode().unwrap();
-    assert_eq!(encoded.len(), 1105);
+    assert_eq!(encoded.len(), 1105 + 3 * (8 + 2 * 8));
     assert!(encoded.len() <= MAX_STATEMENT_BYTES);
     assert!(Statement::decode(&encoded).unwrap() == s);
 }
@@ -518,7 +578,7 @@ fn genuine_reserve_owner_capture_realization_and_public_substitution_refusal() {
     bad.statement.entitlement[0] ^= 1;
     assert!(artifacts.verify(&bad).is_err());
     let mut bad = evidence.clone();
-    bad.statement.outputs[0].1.units = Units::new(18).unwrap();
+    bad.statement.outputs[0].1.units = Units::new(18).unwrap().into();
     assert!(artifacts.verify(&bad).is_err());
     let mut bad = evidence.clone();
     bad.statement.outputs[0].1.pool = [2; 32];
@@ -527,7 +587,7 @@ fn genuine_reserve_owner_capture_realization_and_public_substitution_refusal() {
     bad.statement.action = Action::Adopt;
     assert!(artifacts.verify(&bad).is_err());
     let mut zero = reserve.clone();
-    zero.units = Units::ZERO;
+    zero.units = Units::ZERO.into();
     assert!(
         Witness::reserve_realization(
             [3; 32],
@@ -588,7 +648,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     assert_eq!(statement.target_atoms, Some(2));
     assert_eq!(statement.inputs[0].units, statement.outputs[0].1.units);
     let bytes = statement.encode().unwrap();
-    assert_eq!(&bytes[..6], b"DPCS\x07\x00");
+    assert_eq!(&bytes[..6], b"DPCS\x08\x00");
     assert!(Statement::decode(&bytes).unwrap() == *statement);
     for end in 0..bytes.len() {
         assert!(Statement::decode(&bytes[..end]).is_err());
@@ -616,7 +676,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     reserved.target_lineage = [31; 32];
     let lineage_bytes = reserved.encode().unwrap();
     assert_eq!(lineage_bytes.len(), ordinary_size + 32);
-    assert_eq!(&lineage_bytes[..6], b"DPCM\x05\x01");
+    assert_eq!(&lineage_bytes[..6], b"DPCM\x06\x01");
     assert!(Metadata::decode(&lineage_bytes).unwrap() == reserved);
     let mut noncanonical = lineage_bytes.clone();
     noncanonical[ordinary_size..].fill(0);
@@ -635,7 +695,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     reserved.reservation = [0; 32];
     assert!(reserved.encode().is_err());
     reserved.reservation = [6; 32];
-    reserved.units = Units::ZERO;
+    reserved.units = Units::ZERO.into();
     assert!(reserved.encode().is_err());
 }
 
@@ -737,7 +797,7 @@ fn reserve_current_codec_asset_dimension_and_completion_budget() {
     for n in 0..4 {
         let mut malformed = lock.clone();
         match n {
-            0 => malformed.units = Units::ZERO,
+            0 => malformed.units = Units::ZERO.into(),
             1 => malformed.role = Role::Delegation,
             2 => malformed.maturity_seconds = 1,
             _ => malformed.target_lineage = [8; 32],
@@ -790,9 +850,9 @@ fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
         assert_eq!(lock.class, Class::MoveReserved);
         assert!(lock.class.is_reserved());
         assert_eq!(lock.reserved_slots(), 11);
-        assert_eq!(lock.units.get(), if partial { 2 * Q } else { 6 * Q });
+        assert_eq!(lock.units.get(), if partial { 2 * Q } else { 6 * Q }.into());
         let encoded = statement.encode().unwrap();
-        assert_eq!(&encoded[..6], b"DPCS\x07\x00");
+        assert_eq!(&encoded[..6], b"DPCS\x08\x00");
         assert!(Statement::decode(&encoded).unwrap() == *statement);
         for end in 0..encoded.len() {
             assert!(Statement::decode(&encoded[..end]).is_err());
@@ -825,8 +885,8 @@ fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
     ];
     let encoded = full.encode().unwrap();
     assert_eq!(encoded.len(), MAX_METADATA_BYTES);
-    assert_eq!(MAX_METADATA_BYTES, 297);
-    assert_eq!(&encoded[..6], b"DPCM\x05\x03");
+    assert_eq!(MAX_METADATA_BYTES, 321);
+    assert_eq!(&encoded[..6], b"DPCM\x06\x03");
     assert!(Metadata::decode(&encoded).unwrap() == full);
     let split = split_metadata(&full, Units::new(2 * Q).unwrap()).unwrap();
     for output in split {
@@ -851,7 +911,7 @@ fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
     largest.outputs[1].1 = full;
     let largest_bytes = largest.encode().unwrap();
     assert_eq!(largest_bytes.len(), MAX_STATEMENT_BYTES);
-    assert_eq!(MAX_STATEMENT_BYTES, 1329);
+    assert_eq!(MAX_STATEMENT_BYTES, 1329 + 3 * (8 + 2 * 8));
     assert!(Statement::decode(&largest_bytes).unwrap() == largest);
 }
 
@@ -909,7 +969,7 @@ fn genuine_move_owner_proof_binds_destination_units_and_scope() {
     destination.statement.encode().unwrap();
     assert_eq!(artifacts.verify(&destination).err(), Some(Reject::Proof));
     let mut quantity = evidence.clone();
-    quantity.statement.outputs[1].1.units = Units::new(Q).unwrap();
+    quantity.statement.outputs[1].1.units = Units::new(Q).unwrap().into();
     assert_eq!(artifacts.verify(&quantity).err(), Some(Reject::Proof));
     let mut lineage = evidence.clone();
     lineage.statement.outputs[0].1.move_lineage = [23; 32];
@@ -960,7 +1020,7 @@ fn pending_entry_claim_binds_owned_principal_and_refuses_old_formats() {
             .is_err()
     );
     let mut changed = witness.statement.clone();
-    changed.outputs[0].1.units = Units::new(16 * Q).unwrap();
+    changed.outputs[0].1.units = Units::new(16 * Q).unwrap().into();
     changed.outputs[0].1.exposures[0].basis = changed.outputs[0].1.units;
     let changed_fields = changed.fields().unwrap();
     assert!(
@@ -969,7 +1029,7 @@ fn pending_entry_claim_binds_owned_principal_and_refuses_old_formats() {
             .verify()
             .is_err()
     );
-    pending.units = Units::new(17 * Q + 1).unwrap();
+    pending.units = Units::new(17 * Q + 1).unwrap().into();
     pending.exposures[0].basis = pending.units;
     assert!(
         Witness::deposit(

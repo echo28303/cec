@@ -1198,3 +1198,34 @@ func TestS07DynamicSubsetFinishPreservesFullAndSuffix(t *testing.T) {
 		t.Logf("expected finish refusal: %v", err)
 	}
 }
+
+// The profile change is a fresh-state cutover, never permission to reinterpret
+// an old signed history with the new quantized arithmetic.
+func TestS07QN01ProfileCutoverRefusesOldBinding(t *testing.T) {
+	f := s07FreshFixture(t)
+	s07SelectProfile(t, f)
+	if err := checkKnownSubsetGenesis(f.genesis); err != nil {
+		t.Fatal(err)
+	}
+	var wrapper map[string]string
+	if err := json.Unmarshal(f.genesis.AppState, &wrapper); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := hex.DecodeString(wrapper["network_descriptor_hex"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := "33179f94119c324234d91e64f1ff12428e82c229ce14c7c8ed3b9c04c4ae77c7"
+	if old == s07KnownSubsetProfile {
+		t.Fatal("old binding retained")
+	}
+	descriptor = bytes.ReplaceAll(descriptor, []byte(s07KnownSubsetProfile), []byte(old))
+	wrapper["network_descriptor_hex"] = hex.EncodeToString(descriptor)
+	f.genesis.AppState, err = json.Marshal(wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkKnownSubsetGenesis(f.genesis) == nil {
+		t.Fatal("old policy accepted")
+	}
+}

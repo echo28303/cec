@@ -790,7 +790,7 @@ fn check_share_only_profile(schema: &str, profile: Id) {
         pool,
         role: Role::SelfBond,
         class: Class::Active,
-        units,
+        units: units.into(),
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],

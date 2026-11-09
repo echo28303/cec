@@ -924,6 +924,134 @@ establish the missing general finite bound. This is an incomplete construction,
 not PASS_POSITIVE_REPRESENTABILITY, a new policy-impossibility claim or whole-S07
 acceptance. The accepted positive-value witness remains unrepaired in code.
 
+### S07-QN01 quantized issuance and finite representation
+
+QN01 supersedes the **unimplemented** RS01 proposal for the new closed S07
+profile. The RS01 gate/regression and failed old-profile signed witness remain
+historical evidence. This is a fresh-format cutover, not an upgrade or restart of
+those stores. The owner explicitly approved changing future fractional reward
+participation: this rule is **quantized, not lossless**.
+
+Current disposition is **REPAIRED_AT_SCOPE**, with full component verification
+incomplete at the moved-owner archive fixture gate described below.
+
+For an actual funded issuance, `MonetaryBook::issuance_quote` reads bonded net
+backing B (excluding incoming X) and economic supply S from the candidate book.
+With X,B,S>0 it normalizes exactly when S>B or XS<B. `rebase_inner` changes only
+each Bonded branch's economic weight to its current asset quanta. Thus S'=B;
+private shares, origin/domain/parent IDs, assets, liabilities, lag weights,
+Treasury, liquid supply, fees and already-emitted authority do not change.
+The immediately paired normal issuance gives v=C=X and R=0. The subsequent
+origin/branch valuation is exact: every old weight equals its old assets and the
+new weight equals X. No old recorded asset is transferred by normalization.
+A zero-asset interest can lose ordinary reward weight; its private claim,
+historical obligations and separately authorized lag rights remain intact.
+
+**Supported domain and inductive bound.** This argument uses the authenticated
+QN01 S07 profile, existing funded global envelope, Q4096/MAX, at most 4096 blocks
+and claims, the actual selected population, unchanged event/descendant scopes,
+eligibility, scheduler and resource admission. It proves each pool's S<=M,
+not S<=B after every operation and not a bound on the sum of all pools' weights.
+It covers all maintained producers as follows:
+
+- Genesis starts with economic weights equal to funded assets. Empty-book entry
+  retains its existing at-par rule and yields S=X<=M; insolvent/unsupported empty
+  cases retain their separate refusal/eligibility rules.
+- For positive issuance without normalization, S<=B and v=floor(XS/B)>=1 imply
+  v<=X, C=ceil(Bv/S)<=X, C>=v and R=X-C>=0. Hence S+v<=B+C<=M. Normalized issuance
+  has S_after=B+X<=M. Assets/economic factors are <=M<2^62, so products are <2^124;
+  integer quotient/remainder ceiling avoids an overflowing add-before-divide.
+- Ordinary `reward` leaves economic weights unchanged. Historical collection
+  and the existing public partial-departure rebase set weights to actual assets,
+  whose sum is <=M. Partial branches partition a weight by floor and complement;
+  full departures remove it. Neither can increase surviving S. Moving into a
+  destination passes through the same issuance rule. Captured/Held/Pending and
+  terminal branches do not enter bonded S. No other maintained writer increases
+  bonded economic weight without these operations.
+- The existing removal-lag path uses its separate authenticated beneficiary
+  weights, collects debt from new reward and rebases the surviving funded estate.
+  Its S is therefore its net asset sum <=M. Those lag weights are preserved by
+  QN01, partitioned on departure and never reconstructed from private counters.
+  No new zero-book commission policy is introduced.
+
+`entry::apply_entry`, `economic_move` and `economic_accrue` share this quote.
+A move first collects, values and extracts its actual selected source, then reads
+D's price; source splitting/collection cannot intervene after the quote. Every
+earlier request at E executes in canonical order on the updated book. Commission
+first allocates the ordinary net reward and collects debt; X is old reserve plus
+new commission, excluded from B and funded once. Zero quota/zero available amount
+and the established lag path do not invoke normalization. Other unsupported
+post-collection zero books refuse. Proposal, actual execution and canonical
+historical replay call the same transitions. H+1 reward still uses the retained
+chronological queued authority. No emitted authority is rewritten.
+
+**Private quantities are a different dimension.** A single genesis, funded
+entry or move issuance is <=M. One commission origin is <=M per pool/block;
+`minted_through` and `credit_at` retain at most 4096 such rows, giving a per-claim
+and exposure-prefix bound of 4096M<2^74. Supported share claims have one selected
+history; splits partition it, moves issue a new <=M basis while retaining the
+old source via immutable lineage, and the only merge is asset-bounded Mature
+carry. Thus private claim units/bases need sixteen bytes, not an enlarged asset
+constructor. Live role aggregates sum at most floor(16MiB/162) monetary branches,
+each private branch <=M, giving <2^79. Commission minted/materialized counters
+and cumulative captured-reserve totals each use their separate count-times-M
+bound; they are not current assets. State replay recomputes these quantities
+from authenticated rows; untrusted serialized totals cannot confer ownership.
+
+`Shares(u128)` is separate from the unchanged eight-byte `Units`/asset MAX.
+Private claims, role aggregates, commission prefixes and private target/exit
+quotes use Shares; asset-valued classes explicitly narrow back to Units. Exact
+private exposure selection cancels gcd(left,total), requires the remaining
+denominator to divide the basis, then multiplies a result bounded by that basis.
+Rounded target selection uses bounded binary quotient/remainder reduction with
+part<=total and quotient<=input; it never forms a potentially >u128 product.
+Nonasset JSON keeps numbers through u64 and uses canonical decimal strings above
+that range, preserving exact retained-command comparison and inventory exports.
+
+Metadata v6, statement v8, current state formats and the QN01 profile move
+together. The existing owner proof binds the complete canonical metadata hash
+as two 128-bit limbs, plus owner/nullifier/membership; it does not truncate a
+private quantity to a field element or a 64-bit hidden amount. Public canonical
+validation enforces each dimension before proof verification and the ledger
+still checks issuance/cohort authority. Genuine wide-quantity proof and tamper
+refusal exercise this boundary; old formats fail rather than convert/reset.
+The exact new S07 profile is
+`0a9eba0c778daede235681cb10439fbe4a9167146fd83c8444c5354fe5b6f2cb`.
+The observer and guard recognize that current binding; the separate S07
+development observer lock pins the matching helper. This is not native-engine
+qualification or authorization to reopen an old writer.
+
+**Atomicity and resources.** Candidate book/state clones contain normalization
+and its funded issuance together; a failed quote/admission does not retain the
+normalization. Existing reserved completion claims/branches and replay/horizon
+checks remain in force. Target serialization removes duplicate original and
+withdrawn quantities: decode derives them from original metadata and retained
+units, then replay checks the selection. This offsets part of the wider fields.
+Five private pool counters add 40 bytes/pool; the conservative shared slot grows
+704->720. A one-history metadata is <=249 bytes, target record<=1108 and credit
+<=319. The enforced 2R+D<=C occupancy gives
+1108R+319(C-R)<=713.5C<=720C. The independent 32-member/240-epoch envelope becomes
+16,657,560+32*40+4096*16=16,724,376 bytes, leaving 52,840 under the unchanged
+16,777,216 cap. Its 32-member/five-epoch over-cap refusal remains. S07's monetary
+reservations and smaller selected population retain their own existing checks.
+This accounting maintenance is separate from the economic-supply argument.
+
+The fresh component completed H10 emission, H11 genuine evidence, E12
+normalization with Stage interruption/exact retry, owner RealizeMove, an
+incumbent's unchanged claim and subsequent rewards/commission through H15.
+Its moved-owner archive audit then refused: the direct-proof H6 test fee had
+never retained a wallet sender operation or its random remaining-output opening.
+Those records cannot be reconstructed from signed history. A separate observation
+replays the original H15 history with no new proof/signature/writer and checks
+the incumbent archive. The complete moved-owner archive remains an explicit
+fixture gate; neither missing rows nor an opening are fabricated. Exact results
+and timings belong to the appended P4 report.
+These checks support the source argument; they are not exhaustive histories or
+formal verification. True zero source, destination insolvency/zero supply,
+eligibility and H01 remain separate. QN01 does not prove universal emitted-move
+completion or authorize downtime/censorship policy, native activation or whole-S07
+acceptance. The previous failure and original private writer remain untouched.
+
 ### One source obligation, distinct destination entry
 
 The immutable `MoveResult` stores source metadata/basis once, actual X/C/R,
@@ -956,8 +1084,8 @@ zero-residual branches. Unknown private plans, candidates and writer outcomes
 retain their original debt and locks; proof observation cannot release them.
 The existing 32-plan, 4096-claim/block, writer journal and 16 MiB state limits stay
 unchanged. The shared request/claim occupancy proof bounds the conservative
-32-authority lifetime encoding at 16,615,704 bytes; four-member P9 uses a smaller
-envelope. The additional record does not get an independent maximum occupancy.
+32-authority lifetime encoding at 16,724,376 bytes under the current QN01 layout; four-member P9 uses a smaller
+envelope. Earlier layout results remain in the P4 historical report. The additional record does not get an independent maximum occupancy.
 
 Canonical pages contain both pool changes and the immutable result in one staged
 writer transition. Exact retry/replay cannot debit or credit twice. Encrypted

@@ -29,7 +29,7 @@ fn initial() -> State {
     .unwrap()
 }
 
-fn u(value: u64) -> Units {
+fn u(value: impl TryInto<u64>) -> Units {
     Units::new(value).unwrap()
 }
 
@@ -179,7 +179,7 @@ fn state_before_seventh_block() -> (State, Metadata, Metadata) {
 fn stage_exit(
     state: &mut State,
     input: &Metadata,
-    units: Units,
+    units: impl Into<Shares>,
     tag: u8,
     operation: u32,
 ) -> Metadata {
@@ -334,7 +334,7 @@ fn s07_state_scheduled_positive_partial_and_full_moves_replay_original_source() 
             let move_units = if partial {
                 u(active.units.get() / 2 + 1)
             } else {
-                active.units
+                active.units.units().unwrap()
             };
             let assets = u(
                 (u128::from(remaining_assets.get()) * u128::from(move_units.get())
@@ -491,7 +491,7 @@ fn evidence_with_reference(state: &mut State, pool: Id, identity: u8, reward: u6
 #[test]
 fn s07_p4_queued_security_reward_bound() {
     const REWARD: u64 = 4_000_000;
-    for (amount, positive) in [(1053, false), (1_000_000_000_000_000, true)] {
+    for (amount, positive) in [(1053, false), (1_000_000_000_000_000u64, true)] {
         let mut state = initial();
         let old = state
             .initial_metadata(monetary_fixture().delegator)
@@ -554,8 +554,8 @@ fn s07_p4_queued_security_reward_bound() {
                 u(1000)
             );
             let mut predecessor = pending.clone();
-            predecessor.units = u(1052);
-            predecessor.exposures[0].basis = u(1052);
+            predecessor.units = u(1052).into();
+            predecessor.exposures[0].basis = u(1052).into();
             assert_eq!(
                 state.economic_lower_assets(book, &predecessor).unwrap(),
                 u(999)
@@ -632,11 +632,11 @@ fn s07_state_old_later_funding_fractional_reward_commission_and_replay() {
     begin(&mut state, 7, 7);
     finish(&mut state, 0);
     let later = state.realized_entry_metadata(&pending).unwrap().remove(0);
-    assert_eq!(state.owned_assets(&old), Ok(old.units));
-    assert_eq!(state.owned_assets(&later), Ok(old.units));
+    assert_eq!(state.owned_assets(&old), Ok(old.units.units().unwrap()));
+    assert_eq!(state.owned_assets(&later), Ok(old.units.units().unwrap()));
     evidence_at_next_block(&mut state, old.pool, 71);
     assert_eq!(state.owned_assets(&old), Ok(u(old.units.get() / 20 * 19)));
-    assert_eq!(state.owned_assets(&later), Ok(old.units));
+    assert_eq!(state.owned_assets(&later), Ok(old.units.units().unwrap()));
     let assessed = state.monetary_assessment(old.pool).unwrap();
     assert_eq!(assessed.collected, assessed.nominal);
     assert_eq!(assessed.debt, Units::ZERO);
@@ -728,7 +728,7 @@ fn s07_state_pending_partial_exit_survives_penalty_with_later_owner_intact() {
     finish(&mut state, 0);
     evidence_at_next_block(&mut state, old.pool, 72);
     let remaining_old = state.owned_assets(&old).unwrap();
-    assert_eq!(state.owned_assets(&later), Ok(later.units));
+    assert_eq!(state.owned_assets(&later), Ok(later.units.units().unwrap()));
     for height in 9..=12 {
         begin(&mut state, height, height);
         finish(&mut state, 0);
@@ -742,10 +742,10 @@ fn s07_state_pending_partial_exit_survives_penalty_with_later_owner_intact() {
                 / u128::from(old.units.get())) as u64
         )
     );
-    assert_eq!(state.owned_assets(&later), Ok(later.units));
+    assert_eq!(state.owned_assets(&later), Ok(later.units.units().unwrap()));
     assert_eq!(
         state.owned_assets(&result.metadata),
-        Ok(result.metadata.units)
+        Ok(result.metadata.units.units().unwrap())
     );
     assert_eq!(
         result.metadata.maturity_seconds,
@@ -826,7 +826,7 @@ fn s07_state_current_redeem_reduces_retained_gross_candidate_and_clearance_is_sc
         Units::from_atoms(atoms).unwrap().checked_add(carry.units),
         state.owned_assets(&exit)
     );
-    assert!(atoms < old.units.atoms_and_carry().0);
+    assert!(atoms < old.units.units().unwrap().atoms_and_carry().0);
     let mut fresh = statement(
         &state,
         Action::Redeem,
@@ -838,8 +838,8 @@ fn s07_state_current_redeem_reduces_retained_gross_candidate_and_clearance_is_sc
     fresh.payout_commitment = Some(scalar(222));
     state.check(&fresh).unwrap();
     let mut stale = fresh.clone();
-    stale.payout_atoms = retained.units.atoms_and_carry().0;
-    stale.outputs[0].1.units = retained.units.atoms_and_carry().1;
+    stale.payout_atoms = retained.units.units().unwrap().atoms_and_carry().0;
+    stale.outputs[0].1.units = retained.units.units().unwrap().atoms_and_carry().1.into();
     assert!(state.check(&stale).is_err());
     assert_eq!(state.claim_evidence_clear(&exit, state.height), Ok(true));
     let other_pool = state
@@ -977,7 +977,7 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
                 },
                 validator: old.pool,
                 reference_height: 1,
-                basis: BTreeMap::from([(origin, old.units.mul_small(20)?)]),
+                basis: BTreeMap::from([(origin, old.units.units()?.mul_small(20)?)]),
                 scopes: BTreeMap::from([(origin, BTreeSet::from([origin]))]),
             }])?;
             Ok(())
@@ -993,17 +993,7 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
     let destination_before = state.pool_for(destination).unwrap();
     let (source_after, destination_after, no_move) = state
         .update_economic(|current, book| {
-            current.economic_move(
-                book,
-                move_id,
-                &request,
-                source_before,
-                destination_before,
-                2,
-                2,
-                0,
-                [3; 32],
-            )
+            current.economic_move(book, move_id, &request, 2, 2, 0, [3; 32])
         })
         .unwrap();
     assert_eq!(source_after, source_before);
@@ -1270,7 +1260,7 @@ fn s07_p4_prior_inflow_then_first_source_event() {
             // allotment, not minted or injected into a bonded book. Funding/proof
             // ingress remains COMPONENT DATA at this existing reducer seam.
             let mut terms = old.clone();
-            terms.units = Units::from_atoms(49_000_000_000_000).unwrap();
+            terms.units = Units::from_atoms(49_000_000_000_000).unwrap().into();
             let pending = accept_later_entry(&mut state, &terms);
             finish(&mut state, REWARD);
             for height in 2..=7 {
@@ -1480,6 +1470,7 @@ fn s07_p4_prior_inflow_then_first_source_event() {
 /// can separate current destination price from the still-emitted authority.
 /// Does the unmodified H10 guard survive one valid H11 source assessment?
 #[test]
+#[ignore = "Historical pre-QN01 failure assertion; current completion is qn01_emitted_move_chronological_preflight"]
 fn s07_p4_fee_repricing_post_emission_diagnostic() {
     const REWARD: u64 = 4_000_000;
     const FEE: u64 = 100_000_000_000_000;
@@ -1504,7 +1495,7 @@ fn s07_p4_fee_repricing_post_emission_diagnostic() {
     // PublicRecipient allocation and proves both spends; no subsidy is enlarged.
     let mut terms = original;
     terms.pool = source;
-    terms.units = Units::from_atoms(49_000_000_000_000).unwrap();
+    terms.units = Units::from_atoms(49_000_000_000_000).unwrap().into();
     let entry = accept_later_entry(&mut state, &terms);
     finish(&mut state, REWARD);
     for height in 2..=7 {
@@ -1563,7 +1554,7 @@ fn s07_p4_fee_repricing_post_emission_diagnostic() {
     let p_dest = u128::from(powers.iter().find(|p| p.pool == destination).unwrap().power);
     let k = (u128::from(target.backing.get()) + (gross * p_dest).div_ceil(p_sum) * u128::from(Q))
         .div_ceil(u128::from(target.supply.get()));
-    let amount = u(k.try_into().unwrap());
+    let amount = u(k);
     let pending = stage_move_data(&mut state, &input, amount, destination, 46)
         .pop()
         .unwrap();
@@ -1617,4 +1608,148 @@ fn s07_p4_fee_repricing_post_emission_diagnostic() {
             .is_none()
     );
     assert_eq!(state.encode().err(), Some(Reject::State));
+}
+
+/// QN01 DATA preflight: the accepted chronology must still reach the positive
+/// zero-unit trigger, then reprice once and survive canonical replay.
+#[test]
+fn qn01_emitted_move_chronological_preflight() {
+    const REWARD: u64 = 4_000_000;
+    const FEE: u64 = 100_000_000_000_000;
+    let fixture = build_fixture_count(0, true, 4);
+    let mut state =
+        State::initialize(&fixture.state.genesis, &fixture.trust, initial().config).unwrap();
+    assert_eq!(state.config.epoch_blocks(), 5);
+    let original = state.initial_metadata(fixture.delegator).unwrap();
+    let source = state
+        .pool_ids()
+        .into_iter()
+        .find(|p| state.commission_rate(*p).unwrap() == 1_000_000)
+        .unwrap();
+    let destination = state
+        .pool_ids()
+        .into_iter()
+        .find(|p| *p != original.pool && state.commission_rate(*p).unwrap() == 0)
+        .unwrap();
+    begin(&mut state, 1, 1);
+    // Funding DATA only: this fixture's PeerLync owner cannot fund 49T from
+    // its initial liquid note. The separate signed test uses an actually liquid
+    // PublicRecipient allocation and proves both spends; no subsidy is enlarged.
+    let mut terms = original;
+    terms.pool = source;
+    terms.units = Units::from_atoms(49_000_000_000_000).unwrap().into();
+    let entry = accept_later_entry(&mut state, &terms);
+    finish(&mut state, REWARD);
+    for height in 2..=7 {
+        begin(&mut state, height, height);
+        state
+            .finish_finalized(REWARD, if height == 6 { FEE } else { 0 })
+            .unwrap();
+    }
+    reopen_with_trust(&state, &fixture.trust);
+    begin(&mut state, 8, 8);
+    let outputs = state.realized_entry_metadata(&entry).unwrap();
+    let claim = statement(
+        &state,
+        Action::RealizeEntry,
+        44,
+        vec![entry.clone()],
+        outputs.clone(),
+    );
+    state.check(&claim).unwrap();
+    let before = state.clone();
+    state
+        .entries
+        .get_mut(&entry.reservation)
+        .unwrap()
+        .realized_height = Some(8);
+    apply_claim_data(&mut state, &before, &claim);
+    let input = outputs
+        .into_iter()
+        .find(|m| m.class == Class::Active)
+        .unwrap();
+    let mut pricing = state.clone();
+    finish(&mut pricing, REWARD);
+    for height in 9..=10 {
+        begin(&mut pricing, height, height);
+        finish(&mut pricing, REWARD);
+    }
+    let target = pricing.pool_for(destination).unwrap();
+    let stock = pricing
+        .pools
+        .values()
+        .map(|p| {
+            [p.pool.backing, p.commission.reserve, p.held, p.unbonded]
+                .into_iter()
+                .map(|u| u128::from(u.get()))
+                .sum::<u128>()
+        })
+        .sum::<u128>()
+        + u128::from(pricing.locked_treasury().get());
+    let gross = (u128::from(cec_nam::dpos::MAX) - stock) / u128::from(Q);
+    let powers = pricing
+        .schedules
+        .range(..=11)
+        .next_back()
+        .map_or(pricing.current.as_slice(), |(_, s)| s.powers.as_slice());
+    let p_sum: u128 = powers.iter().map(|p| u128::from(p.power)).sum();
+    let p_dest = u128::from(powers.iter().find(|p| p.pool == destination).unwrap().power);
+    let k = (u128::from(target.backing.get()) + (gross * p_dest).div_ceil(p_sum) * u128::from(Q))
+        .div_ceil(u128::from(target.supply.get()));
+    let amount = u(k);
+    let pending = stage_move_data(&mut state, &input, amount, destination, 46)
+        .pop()
+        .unwrap();
+    finish(&mut state, REWARD);
+    for height in 9..=10 {
+        begin(&mut state, height, height);
+        finish(&mut state, REWARD);
+    }
+    let RequestMode::Move(record) = &state.requests[&scalar(46).bytes()].mode else {
+        unreachable!()
+    };
+    eprintln!(
+        "QN01_PREFLIGHT H=10 u={} K={k} X_H={} B_H={} S_H={} projection={:?}",
+        amount.get(),
+        state.owned_assets(&pending).unwrap().get(),
+        target.backing.get(),
+        target.supply.get(),
+        record.projection
+    );
+    assert!(record.projection.is_some());
+    let promised = state.authority_at(12).unwrap();
+    reopen_with_trust(&state, &fixture.trust);
+    evidence_with_reference(&mut state, source, 89, REWARD, 8);
+    let x = state.owned_assets(&pending).unwrap();
+    let target = state.pool_for(destination).unwrap();
+    let v =
+        u128::from(x.get()) * u128::from(target.supply.get()) / u128::from(target.backing.get());
+    let assessment = state.monetary_assessment(source).unwrap();
+    eprintln!(
+        "QN01_PREFLIGHT E_X={} E_B={} E_S={} E_v={v} basis={} nominal={} collected={} debt={}",
+        x.get(),
+        target.backing.get(),
+        target.supply.get(),
+        assessment.basis.get(),
+        assessment.nominal.get(),
+        assessment.collected.get(),
+        assessment.debt.get()
+    );
+    assert!(state.authority_at(12).unwrap() == promised);
+    assert_eq!(
+        v, 0,
+        "hypothesis: first post-emission source event consumes guard margin"
+    );
+    begin(&mut state, 12, 12);
+    finish(&mut state, REWARD);
+    let result = state.move_result(scalar(46).bytes()).unwrap();
+    let q = result.quote.as_ref().unwrap();
+    assert_eq!(
+        (q.assets, q.destination_units, q.cost, q.residual),
+        (x, x, x, Units::ZERO)
+    );
+    assert_eq!(q.destination_supply, q.destination_backing);
+    assert!(state.authority_at(12).unwrap() == promised);
+    reopen_with_trust(&state, &fixture.trust);
+    assert!(state.terminal_halt().is_none());
 }

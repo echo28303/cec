@@ -3,21 +3,21 @@ use monetary_state::{EconomicDebit, EconomicDebitKind};
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
-const MAGIC: &[u8; 8] = b"CECSTK\x0a\x00";
-const S07_MAGIC: &[u8; 8] = b"CECSTK\x0e\x00";
+const MAGIC: &[u8; 8] = b"CECSTK\x10\x00";
+const S07_MAGIC: &[u8; 8] = b"CECSTK\x0f\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims, D accepted deposits and R all exit/move requests. Each
 /// request consumes a distinct earlier claim and appends its typed lock, so
 /// 2R + D <= C; durable replay also checks source/history occupancy.
-/// With both authenticated lineage references, metadata is at most 233 bytes.
-/// A target request is at most 1044 bytes, fixed/Reserve at most 815, and a move
-/// at most 774 (its source metadata is the pending claim, not a second copy).
-/// Credits are at most 303 bytes. Thus records cost at most
-/// 1044R + 303(C-R) <= 674C; 704 is a conservative rounded shared-slot bound.
+/// With both authenticated lineage references, metadata is at most 249 bytes.
+/// A target request is at most 1108 bytes, fixed/Reserve at most 863, and a move
+/// at most 790 (its source metadata is the pending claim, not a second copy).
+/// Credits are at most 319 bytes. Thus records cost at most
+/// 1108R + 319(C-R) <= 714C; 720 is a conservative rounded shared-slot bound.
 /// Reserve captures cost 277 bytes and share C + captures <= MAX_CLAIMS. No
 /// additional independent entry/move budget or larger state/count cap exists.
-/// An entry record is below the shared 704-byte slot bound. Dated native payout
+/// An entry record is below the shared 720-byte slot bound. Dated native payout
 /// rows share claim occupancy and use ten bytes (u16 height offset/u64 atoms).
 pub(super) fn capacity_bytes(
     pool_count: usize,
@@ -37,9 +37,9 @@ pub(super) fn capacity_bytes(
     }
     let terms = [
         1024usize, // All scalar fields, framing and count prefixes.
-        pool_count.checked_mul(268).ok_or(Reject::Bounds)?,
+        pool_count.checked_mul(308).ok_or(Reject::Bounds)?,
         MAX_CLAIMS
-            .checked_mul(3 * 32 + 704 + 130 + 32 + 10)
+            .checked_mul(3 * 32 + 720 + 130 + 32 + 10)
             .ok_or(Reject::Bounds)?,
         MAX_BLOCKS
             .checked_mul(136 + 92 * members)
@@ -113,9 +113,9 @@ fn result(b: &mut Vec<u8>, r: &ExitResult) -> Result<()> {
     u64b(b, r.effective_seconds);
     b.extend(r.effective_nanos.to_le_bytes());
     b.extend(r.block);
-    for u in [r.quote_backing, r.quote_supply, r.requested_units] {
-        b.extend(u.encode());
-    }
+    b.extend(r.quote_backing.encode());
+    b.extend(r.quote_supply.encode());
+    b.extend(r.requested_units.encode());
     bytes(b, &r.metadata.encode()?)?;
     u64b(b, r.liability_deadline);
     Ok(())
@@ -225,16 +225,11 @@ impl State {
             b.extend(p.cohort);
             b.extend(p.consensus);
             u64b(&mut b, p.minimum);
-            for u in [
-                p.initial_assets,
-                p.pool.backing,
-                p.pool.supply,
-                p.operator,
-                p.delegation,
-                p.held,
-            ] {
+            for u in [p.initial_assets, p.pool.backing, p.pool.supply, p.held] {
                 b.extend(u.encode());
             }
+            b.extend(p.operator.encode());
+            b.extend(p.delegation.encode());
             b.extend(p.paid_native.to_le_bytes());
             count(&mut b, p.paid_by_height.len())?;
             for (height, paid) in &p.paid_by_height {
@@ -267,12 +262,12 @@ impl State {
             }
             for u in [
                 p.commission.minted,
-                p.commission.reserve,
                 p.commission.claimed_units,
                 p.commission.claimed_reserve,
             ] {
                 b.extend(u.encode());
             }
+            b.extend(p.commission.reserve.encode());
             b.extend(p.commission.rate_carry.to_le_bytes());
             u64b(&mut b, p.commission.reserve_predecessor);
             count(&mut b, p.commission.reserve_results.len())?;
@@ -342,15 +337,11 @@ impl State {
                     b.push(1);
                     u64b(&mut b, t.height);
                     b.extend(t.operation_index.to_le_bytes());
-                    for units in [
-                        t.quote_backing,
-                        t.quote_supply,
-                        t.original_units,
-                        t.retained_units,
-                        t.withdrawn_units,
-                    ] {
-                        b.extend(units.encode());
-                    }
+                    b.extend(t.quote_backing.encode());
+                    b.extend(t.quote_supply.encode());
+                    b.extend(t.retained_units.encode());
+                    // original_units and withdrawn_units are derived from the
+                    // authenticated original and retained units, never extra authority.
                     u64b(&mut b, t.target_atoms);
                     b.extend(t.source);
                     bytes(&mut b, &t.original.encode()?)?;
@@ -547,9 +538,9 @@ impl State {
                 return Err(Reject::Context);
             }
             p.pool = Pool::new(r.units()?, r.units()?)?;
-            p.operator = r.units()?;
-            p.delegation = r.units()?;
             p.held = r.units()?;
+            p.operator = r.shares()?;
+            p.delegation = r.shares()?;
             p.paid_native = r.u128()?;
             let rows = r.count(MAX_CLAIMS)?;
             for _ in 0..rows {
@@ -571,10 +562,10 @@ impl State {
             for count in &mut p.completion_carries {
                 *count = u32::from(u16::from_le_bytes(r.take(2)?.try_into().unwrap()));
             }
-            p.commission.minted = r.units()?;
+            p.commission.minted = r.shares()?;
+            p.commission.claimed_units = r.shares()?;
+            p.commission.claimed_reserve = r.shares()?;
             p.commission.reserve = r.units()?;
-            p.commission.claimed_units = r.units()?;
-            p.commission.claimed_reserve = r.units()?;
             p.commission.rate_carry = r.u32()?;
             p.commission.reserve_predecessor = r.u64()?;
             let results = r.count(MAX_CLAIMS)?;
@@ -664,18 +655,28 @@ impl State {
                     result: None,
                 }),
                 2 => RequestMode::Reserve { result: r.id()? },
-                1 => RequestMode::Target(TargetSelection {
-                    height: r.u64()?,
-                    operation_index: r.u32()?,
-                    quote_backing: r.units()?,
-                    quote_supply: r.units()?,
-                    original_units: r.units()?,
-                    retained_units: r.units()?,
-                    withdrawn_units: r.units()?,
-                    target_atoms: r.u64()?,
-                    source: r.id()?,
-                    original: r.metadata()?,
-                }),
+                1 => {
+                    let height = r.u64()?;
+                    let operation_index = r.u32()?;
+                    let quote_backing = r.units()?;
+                    let quote_supply = r.shares()?;
+                    let retained_units = r.shares()?;
+                    let target_atoms = r.u64()?;
+                    let source = r.id()?;
+                    let original = r.metadata()?;
+                    RequestMode::Target(TargetSelection {
+                        height,
+                        operation_index,
+                        quote_backing,
+                        quote_supply,
+                        original_units: original.units,
+                        withdrawn_units: original.units.checked_sub(retained_units)?,
+                        retained_units,
+                        target_atoms,
+                        source,
+                        original,
+                    })
+                }
                 _ => return Err(Reject::Encoding),
             };
             let encoded_pending = r.metadata()?;
@@ -1129,8 +1130,8 @@ impl State {
                     minimum,
                     initial_assets,
                     pool: Pool::new(initial_assets, initial_assets)?,
-                    operator,
-                    delegation,
+                    operator: operator.into(),
+                    delegation: delegation.into(),
                     commission: rewards::Commission::default(),
                     held: Units::ZERO,
                     paid_native: 0,
@@ -1424,7 +1425,7 @@ impl State {
                 .iter()
                 .filter(|(id, _)| entry_assigned.get(*id) == Some(h))
             {
-                let q = entry::apply_entry(&mut accounts, &r.pending)?;
+                let q = entry::apply_entry(&mut accounts, &r.pending, monetary.as_mut())?;
                 let expected = entry::make_result(*id, r, *h, b.seconds, b.nanos, b.block, Some(q));
                 if r.result.as_ref() != Some(&expected) {
                     return Err(Reject::State);
@@ -1444,15 +1445,7 @@ impl State {
                         }
                         let expected = if let Some(book) = monetary.as_mut() {
                             let (source, destination, result) = self.economic_move(
-                                book,
-                                *id,
-                                request,
-                                accounts[&request.pending.pool].pool,
-                                accounts[&m.destination].pool,
-                                *h,
-                                b.seconds,
-                                b.nanos,
-                                b.block,
+                                book, *id, request, *h, b.seconds, b.nanos, b.block,
                             )?;
                             accounts
                                 .get_mut(&request.pending.pool)
@@ -1504,6 +1497,7 @@ impl State {
                             b.nanos,
                             b.block,
                             self.config,
+                            None,
                         )?
                     };
                     if request.result.as_ref() != Some(&expected) {
@@ -1595,12 +1589,13 @@ impl State {
                     if !positions.insert(t.operation_index) {
                         return Err(Reject::State);
                     }
-                    let quote = if let Some(book) = monetary.as_ref() {
-                        Pool::new(self.economic_assets(book, &t.original)?, t.original.units)?
+                    let (backing, supply) = if let Some(book) = monetary.as_ref() {
+                        (self.economic_assets(book, &t.original)?, t.original.units)
                     } else {
-                        accounts.get(&t.original.pool).ok_or(Reject::State)?.pool
+                        let q = accounts.get(&t.original.pool).ok_or(Reject::State)?.pool;
+                        (q.backing, q.supply.into())
                     };
-                    t.validate_quote(quote)?;
+                    t.validate_quote(backing, supply)?;
                     self.check_target_horizon_at(t.height, t.retained_units, t.withdrawn_units)?;
                 }
             }
@@ -1654,6 +1649,7 @@ impl State {
                         b.nanos,
                         b.block,
                         self.config,
+                        None,
                     )?
                 };
                 if request.result.as_ref() != Some(&expected) {
@@ -1687,7 +1683,7 @@ impl State {
                         .residual_metadata()?
                         .ok_or(Reject::State)?
                         .units;
-                    let (atoms, carry) = residual.atoms_and_carry();
+                    let (atoms, carry) = residual.units()?.atoms_and_carry();
                     p.unbonded = p.unbonded.checked_sub(residual)?;
                     p.held = p.held.checked_add(carry)?;
                     entry_paid = entry_paid.checked_add(Units::from_atoms(atoms)?)?;
@@ -1735,7 +1731,18 @@ impl State {
                 let p = accounts.get_mut(&id).ok_or(Reject::State)?;
                 let recorded = b.allocations.get(&id).ok_or(Reject::State)?;
                 // A zero quota is provenance, not an opportunity to convert an old reserve.
-                let accrual = if atoms == 0 {
+                let accrual = if let Some(book) = monetary.as_mut() {
+                    self.economic_accrue(
+                        book,
+                        id,
+                        *h,
+                        b.block,
+                        p.commission.reserve,
+                        Units::from_atoms(atoms)?,
+                        self.commission_rate(id)?,
+                        p.commission.rate_carry,
+                    )?
+                } else if atoms == 0 {
                     rewards::Accrual {
                         pool: p.pool,
                         reserve: p.commission.reserve,
@@ -1745,33 +1752,13 @@ impl State {
                         rate_carry: p.commission.rate_carry,
                     }
                 } else {
-                    if self.config.local_profile == s07_profile() {
-                        (if p.pool.backing == Units::ZERO
-                            && p.pool.supply == Units::ZERO
-                            && monetary
-                                .as_ref()
-                                .ok_or(Reject::State)?
-                                .has_lag_reward_beneficiaries(id)?
-                        {
-                            rewards::accrue_lag
-                        } else {
-                            rewards::accrue_net
-                        })(
-                            p.pool,
-                            p.commission.reserve,
-                            Units::from_atoms(atoms)?,
-                            self.commission_rate(id)?,
-                            p.commission.rate_carry,
-                        )?
-                    } else {
-                        rewards::accrue(
-                            p.pool,
-                            p.commission.reserve,
-                            Units::from_atoms(atoms)?,
-                            self.commission_rate(id)?,
-                            p.commission.rate_carry,
-                        )?
-                    }
+                    rewards::accrue(
+                        p.pool,
+                        p.commission.reserve,
+                        Units::from_atoms(atoms)?,
+                        self.commission_rate(id)?,
+                        p.commission.rate_carry,
+                    )?
                 };
                 let expected = PoolAccrual {
                     allocation_atoms: atoms,
@@ -1796,7 +1783,6 @@ impl State {
                     .checked_add(u128::from(Units::from_atoms(atoms)?.get()))
                     .ok_or(Reject::Bounds)?;
                 if let Some(book) = monetary.as_mut() {
-                    self.economic_reward(book, id, *h, b.block, recorded)?;
                     self.economic_sync(book, &mut accounts)?;
                 }
             }
@@ -2046,7 +2032,7 @@ impl State {
         Ok((monetary, monetary_snapshots))
     }
 }
-fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit, selected_minted: Units) -> Result<()> {
+fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit, selected_minted: Shares) -> Result<()> {
     match c.kind {
         CommissionKind::Shares => {
             if selected_minted > p.commission.minted
@@ -2275,6 +2261,9 @@ impl<'a> Reader<'a> {
     fn units(&mut self) -> Result<Units> {
         Units::decode(self.take(8)?)
     }
+    fn shares(&mut self) -> Result<Shares> {
+        Shares::decode(self.take(16)?)
+    }
     fn metadata(&mut self) -> Result<Metadata> {
         let n = self.count(4096)?;
         Metadata::decode(self.take(n)?)
@@ -2343,8 +2332,8 @@ impl<'a> Reader<'a> {
             effective_nanos: self.u32()?,
             block: self.id()?,
             quote_backing: self.units()?,
-            quote_supply: self.units()?,
-            requested_units: self.units()?,
+            quote_supply: self.shares()?,
+            requested_units: self.shares()?,
             metadata: self.metadata()?,
             liability_deadline: self.u64()?,
         })

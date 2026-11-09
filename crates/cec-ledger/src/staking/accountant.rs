@@ -12,9 +12,10 @@ impl State {
     pub fn requested_metadata(
         &self,
         input: &Metadata,
-        units: Units,
+        units: impl Into<Shares>,
         request: Id,
     ) -> Result<Vec<Metadata>> {
+        let units = units.into();
         if !input.class.is_shares()
             || !self.pools.contains_key(&input.pool)
             || (input.role == Role::SelfBond && !self.config.operator_share_exits())
@@ -292,7 +293,9 @@ impl State {
             let debit = self.monetary_debits.iter().find(|debit| debit.height == height && matches!(debit.kind, monetary_state::EconomicDebitKind::Redeem { domain: recorded } if recorded == domain)
                 && debit.input_units == input.units).ok_or(Reject::Context)?;
             let mut output = input.clone();
-            output.units = Units::from_atoms(debit.payout_atoms)?.checked_add(debit.carry)?;
+            output.units = Units::from_atoms(debit.payout_atoms)?
+                .checked_add(debit.carry)?
+                .into();
             return Self::redemption_output(&output);
         }
         let exit = Self::redemption_exit(input)?;
@@ -310,13 +313,13 @@ impl State {
         Ok(exit)
     }
     fn redemption_output(input: &Metadata) -> Result<(Metadata, u64)> {
-        let (atoms, carry) = input.units.atoms_and_carry();
+        let (atoms, carry) = input.units.units()?.atoms_and_carry();
         Ok((
             Metadata {
                 pool: input.pool,
                 role: input.role,
                 class: Class::Mature,
-                units: carry,
+                units: carry.into(),
                 effective_height: input.effective_height,
                 maturity_seconds: 0,
                 reservation: [0; 32],
@@ -338,9 +341,9 @@ impl State {
         }
         a.encode()?;
         b.encode()?;
-        let (atoms, carry) = a.units.checked_add(b.units)?.atoms_and_carry();
+        let (atoms, carry) = a.units.checked_add(b.units)?.units()?.atoms_and_carry();
         let mut output = a.clone();
-        output.units = carry;
+        output.units = carry.into();
         output.effective_height = a.effective_height.max(b.effective_height);
         Ok((output, atoms))
     }
@@ -919,7 +922,7 @@ impl State {
                     carry: if reservation {
                         Units::ZERO
                     } else {
-                        s.outputs[0].1.units
+                        s.outputs[0].1.units.units()?
                     },
                 };
                 if next.monetary_debits.last().is_some_and(|old| {

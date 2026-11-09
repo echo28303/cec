@@ -41,8 +41,8 @@ pub struct ExitResult {
     pub dimension: ExitDimension,
     /// Zero for the asset-valued Reserve dimension.
     pub quote_backing: Units,
-    pub quote_supply: Units,
-    pub requested_units: Units,
+    pub quote_supply: Shares,
+    pub requested_units: Shares,
     pub metadata: Metadata,
     pub liability_deadline: u64,
 }
@@ -384,7 +384,7 @@ impl State {
             .collect::<Vec<_>>();
         for id in entry_ids {
             let pending = next.entries[&id].pending.clone();
-            let q = entry::apply_entry(&mut next.pools, &pending)?;
+            let q = entry::apply_entry(&mut next.pools, &pending, monetary.as_mut())?;
             if let Some(book) = monetary.as_mut() {
                 let result = entry::make_result(
                     id,
@@ -417,8 +417,6 @@ impl State {
                             book,
                             id,
                             &r,
-                            next.account(r.pending.pool)?.pool,
-                            next.account(m.destination)?.pool,
                             height,
                             next.seconds,
                             next.nanos,
@@ -642,6 +640,7 @@ impl State {
                 self.nanos,
                 self.blocks.get(&self.height).ok_or(Reject::State)?.block,
                 self.config,
+                None,
             )?
         };
         if !matches!(r.mode, RequestMode::Reserve { .. }) {
@@ -697,13 +696,19 @@ impl State {
         let mut monetary = next.monetary.clone();
         for (id, atoms) in allocations {
             let rate = next.commission_rate(id)?;
-            let net_partition = next.config.local_profile == s07_profile();
-            let lag_reward = monetary
-                .as_ref()
-                .map_or(Ok(false), |book| book.has_lag_reward_beneficiaries(id))?;
-            let p = next.account_mut(id)?;
-            // A zero allocation is a validated source row, never another conversion event.
-            let accrual = if atoms == 0 {
+            let p = next.account(id)?;
+            let accrual = if let Some(book) = monetary.as_mut() {
+                next.economic_accrue(
+                    book,
+                    id,
+                    height,
+                    next.blocks[&height].block,
+                    p.commission.reserve,
+                    Units::from_atoms(atoms)?,
+                    rate,
+                    p.commission.rate_carry,
+                )?
+            } else if atoms == 0 {
                 rewards::Accrual {
                     pool: p.pool,
                     commission: Units::ZERO,
@@ -713,17 +718,7 @@ impl State {
                     rate_carry: p.commission.rate_carry,
                 }
             } else {
-                (if net_partition
-                    && p.pool.backing == Units::ZERO
-                    && p.pool.supply == Units::ZERO
-                    && lag_reward
-                {
-                    rewards::accrue_lag
-                } else if net_partition {
-                    rewards::accrue_net
-                } else {
-                    rewards::accrue
-                })(
+                rewards::accrue(
                     p.pool,
                     p.commission.reserve,
                     Units::from_atoms(atoms)?,
@@ -744,6 +739,7 @@ impl State {
                     rate_carry: accrual.rate_carry,
                 },
             );
+            let p = next.account_mut(id)?;
             p.pool = accrual.pool;
             p.operator = p.operator.checked_add(accrual.minted)?;
             p.commission.minted = p.commission.minted.checked_add(accrual.minted)?;
@@ -753,14 +749,10 @@ impl State {
                 .funded_rewards
                 .checked_add(u128::from(Units::from_atoms(atoms)?.get()))
                 .ok_or(Reject::Bounds)?;
-            if let Some(book) = monetary.as_mut() {
-                next.economic_reward(
-                    book,
-                    id,
-                    height,
-                    next.blocks[&height].block,
-                    records.get(&id).ok_or(Reject::State)?,
-                )?;
+            if let Some(book) = monetary.as_ref() {
+                let mut accounts = next.pools.clone();
+                next.economic_sync(book, &mut accounts)?;
+                next.pools = accounts;
             }
         }
         if let Some(book) = monetary {
@@ -1030,23 +1022,32 @@ pub(super) fn exit_result(
     nanos: u32,
     block: Id,
     config: Config,
+    owned: Option<Units>,
 ) -> Result<(Pool, Units, ExitResult)> {
     let (pool, assets, dimension, quote_backing, quote_supply) = match r.mode {
         RequestMode::Reserve { result } => (
             quote,
-            r.pending.units,
+            r.pending.units.units()?,
             ExitDimension::Reserve { result },
             Units::ZERO,
-            Units::ZERO,
+            Shares::ZERO,
         ),
         _ => {
-            let (pool, assets) = quote.exit(r.pending.units)?;
+            let (pool, assets) = if let Some(assets) = owned {
+                (quote, assets)
+            } else {
+                quote.exit(r.pending.units.units()?)?
+            };
             (
                 pool,
                 assets,
                 ExitDimension::Shares,
-                quote.backing,
-                quote.supply,
+                owned.unwrap_or(quote.backing),
+                if owned.is_some() {
+                    r.pending.units
+                } else {
+                    quote.supply.into()
+                },
             )
         }
     };
@@ -1058,7 +1059,7 @@ pub(super) fn exit_result(
         // same-origin exits; its earlier lineage remains in request.pending.
         metadata.target_lineage = id;
     }
-    metadata.units = assets;
+    metadata.units = assets.into();
     metadata.effective_height = height;
     metadata.maturity_seconds = u128::from(
         seconds

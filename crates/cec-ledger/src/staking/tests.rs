@@ -321,7 +321,7 @@ fn exact_fraction_p01_and_production_windows() {
     let mut s = f.state.clone();
     let id = staged(&mut s);
     let r = &s.requests[&id];
-    assert_eq!(r.pending.units.get(), 500_000_000_000 * Q + 1);
+    assert_eq!(r.pending.units.get(), u128::from(500_000_000_000 * Q + 1));
     assert_eq!(r.pending.exposures[0].basis, r.pending.units);
     let full = Units::from_atoms(1_000_000_000_000).unwrap();
     assert_eq!(
@@ -416,7 +416,7 @@ fn native_funded_order_immutable_result_repeat_and_codec() {
             .unwrap(),
         result.metadata.units
     );
-    assert!(carry.units.get() < Q);
+    assert!(carry.units.get() < u128::from(Q));
     let e = ObservedEvidence {
         identity: [91; 32],
         validator: None,
@@ -607,7 +607,7 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
     wrong.genesis_owner = scalar(1);
     assert!(s.check(&wrong).is_err());
     wrong = e.statement.clone();
-    wrong.outputs[0].1.units = Units::new(1).unwrap();
+    wrong.outputs[0].1.units = Units::new(1).unwrap().into();
     assert!(s.check(&wrong).is_err());
     let before = s.encode().unwrap();
     assert_eq!(s.encode().unwrap(), before);
@@ -941,7 +941,7 @@ fn s06_p3_redemption_rechecks_exact_result_and_preserves_historical_audit() {
             .unwrap(),
         resolved.units
     );
-    assert!(expected.0.units.get() < Q);
+    assert!(expected.0.units.get() < u128::from(Q));
     assert!(state.historical_redeemed_metadata(&resolved, 250).unwrap() == expected);
     assert!(state.historical_redeemed_metadata(&resolved, 248).is_err());
     assert!(state.historical_redeemed_metadata(&resolved, 251).is_err());
@@ -951,7 +951,7 @@ fn s06_p3_redemption_rechecks_exact_result_and_preserves_historical_audit() {
             0 => changed.units = changed.units.checked_add(Units::new(1).unwrap()).unwrap(),
             1 => changed.maturity_seconds -= 1,
             2 => changed.effective_height -= 1,
-            3 => changed.exposures[0].basis = Units::new(1).unwrap(),
+            3 => changed.exposures[0].basis = Units::new(1).unwrap().into(),
             4 => changed.reservation = [75; 32],
             5 => changed.role = Role::SelfBond,
             _ => changed.pool = [76; 32],
@@ -1036,7 +1036,7 @@ fn s06_p3_redemption_rechecks_exact_result_and_preserves_historical_audit() {
         assert!(carry.get() < Q);
         assert_eq!(atoms > 0, quanta >= Q);
         let mut metadata = expected.0.clone();
-        metadata.units = carry;
+        metadata.units = carry.into();
         assert!(Metadata::decode(&metadata.encode().unwrap()).unwrap() == metadata);
     }
 }
@@ -1836,14 +1836,15 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
         assert_eq!(s.diagnostics_for(id).unwrap().funded_rewards, 0);
     }
     let lifetime_bound = codec::capacity_bytes(32, 32, 32, EPOCH).unwrap();
-    // The pre-entry layout was 16_615_704 bytes. Each of 32 pools now also
-    // encodes a u32 payout-row count, u128 funded deposits and u64 unbonded
-    // units (28 bytes); at most 4096 claim-occupied payout rows each encode
-    // a u16 height offset and u64 atoms (10 bytes). This expectation comes
-    // from those wire fields, independently of capacity_bytes' formula.
-    assert_eq!(lifetime_bound, 16_657_560);
-    assert!(lifetime_bound <= MAX_STATE_BYTES);
-    assert_eq!(MAX_STATE_BYTES - lifetime_bound, 119_656);
+    // The previously corrected entry layout was 16_657_560 bytes. QN01
+    // adds five private-counter widths per pool (5*8 bytes), and widens the
+    // conservative shared claim slot from 704 to 720 bytes. Target encoding
+    // derives original/withdrawn quantities instead of serializing duplicates:
+    // target<=1108, credit<=319, (1108+319)/2<=714<=720 bytes per occupied slot.
+    // This layout expectation is independent of capacity_bytes itself.
+    assert_eq!(lifetime_bound, 16_657_560 + 32 * 40 + 4096 * 16);
+    assert_eq!(MAX_STATE_BYTES, 16_777_216);
+    assert_eq!(MAX_STATE_BYTES - lifetime_bound, 52_840);
     // The same 32-member envelope with five-block epochs exceeds the cap:
     // the extra retained authority vectors must refuse, not raise the cap.
     assert_eq!(codec::capacity_bytes(32, 32, 32, 5), Err(Reject::Bounds));
@@ -2037,7 +2038,7 @@ fn s05_p7_prefix_selection_is_bounded_and_live_cursor_checked() {
             2 => bad.profile = [9; 32],
             3 => bad.commission_selection.as_mut().unwrap().predecessor = 1,
             4 => bad.commission_selection.as_mut().unwrap().through_height = 3,
-            5 => bad.outputs[0].1.units = Units::ZERO,
+            5 => bad.outputs[0].1.units = Units::ZERO.into(),
             6 => {
                 bad.outputs[0].1.units = bad.outputs[0]
                     .1
@@ -2060,7 +2061,7 @@ fn s05_p7_prefix_selection_is_bounded_and_live_cursor_checked() {
         .get_mut(&pool)
         .unwrap()
         .commission
-        .claimed_units = Units::new(1).unwrap();
+        .claimed_units = Units::new(1).unwrap().into();
     assert!(cursor.commission_credit_through(pool, 1).is_err());
     // Structural capacity seam: these canonical unique public commitments do
     // not assert valid private openings. Genuine all-pool terminal installation
@@ -2116,13 +2117,16 @@ fn s06_p4_mature_merge_arithmetic_keeps_successor_headroom() {
         (1, Q - 1, 1, 0),
         (Q - 1, Q - 1, 1, Q - 2),
     ] {
-        a.units = Units::new(left).unwrap();
-        b.units = Units::new(right).unwrap();
+        a.units = Units::new(left).unwrap().into();
+        b.units = Units::new(right).unwrap().into();
         let (successor, payout) = state.merged_metadata(&a, &b).unwrap();
         assert_eq!(payout, atoms);
-        assert_eq!(successor.units.get(), carry);
+        assert_eq!(successor.units.get(), u128::from(carry));
         assert_eq!(successor.effective_height, 7);
-        assert_eq!(left + right, payout * Q + successor.units.get());
+        assert_eq!(
+            left + right,
+            payout * Q + successor.units.units().unwrap().get()
+        );
         // Both inputs release only their own reservations. Appending the
         // successor consumes one, and its future carry slot remains reserved.
         assert_eq!(a.reserved_slots() + b.reserved_slots(), 2);
@@ -2135,7 +2139,7 @@ fn s06_p4_mature_merge_arithmetic_keeps_successor_headroom() {
             0 => invalid.pool = [99; 32],
             1 => invalid.role = Role::SelfBond,
             2 => invalid.class = Class::Resolved,
-            3 => invalid.units = Units::new(Q).unwrap(),
+            3 => invalid.units = Units::new(Q).unwrap().into(),
             _ => unreachable!(),
         }
         assert!(state.merged_metadata(&a, &invalid).is_err());
@@ -2303,8 +2307,8 @@ fn genuine_shortfall_reducer(fast: bool) {
         .clone();
     let m = s.initial_metadata(initial.identity).unwrap();
     let account = s.pools[&pool].clone();
-    assert_eq!(account.operator.get(), 3 * Q);
-    assert_eq!(account.delegation.get(), Q);
+    assert_eq!(account.operator.get(), u128::from(3 * Q));
+    assert_eq!(account.delegation.get(), u128::from(Q));
     assert_eq!(s.commission_rate(pool).unwrap(), 0);
     let equality = Units::new(Q).unwrap();
     let shortfall = Units::new(Q + 1).unwrap();
@@ -2725,8 +2729,15 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
     config.local_profile = cec_core::pndr_s28_capacity::DposS06Local::identity();
     assert_eq!(config.epoch_blocks(), 5);
     let mut state = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
-    assert_eq!(state.maximum_encoded_bytes().unwrap(), 6_295_008);
-    assert_eq!(codec::capacity_bytes(4, 5, 4, EPOCH).unwrap(), 6_054_408);
+    // Same independently counted QN01 layout delta: 4*40 + 4096*16.
+    assert_eq!(
+        state.maximum_encoded_bytes().unwrap(),
+        6_295_008 + 4 * 40 + 4096 * 16
+    );
+    assert_eq!(
+        codec::capacity_bytes(4, 5, 4, EPOCH).unwrap(),
+        6_054_408 + 4 * 40 + 4096 * 16
+    );
     assert!(codec::capacity_bytes(4, 5, 4, 0).is_err());
     assert!(state.is_snapshot(5));
     assert!(!state.is_snapshot(6));

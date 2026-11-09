@@ -90,10 +90,10 @@ pub(super) fn run(
     for mutation in 0..8 {
         let mut s = witness.statement.clone();
         match mutation {
-            0 => s.outputs[0].1.units = Units::new(amount.get() + 1).unwrap(),
+            0 => s.outputs[0].1.units = Units::new(amount.get() + 1).unwrap().into(),
             1 => s.outputs[0].1.maturity_seconds += 1,
             2 => s.outputs[0].1.effective_height += 1,
-            3 => s.outputs[0].1.exposures[0].basis = Units::ZERO,
+            3 => s.outputs[0].1.exposures[0].basis = Units::ZERO.into(),
             4 => s.outputs[0].1.pool = core.foreign_pool,
             5 => s.inputs[0].role = Role::SelfBond,
             6 => s.root = fixture::field(99),

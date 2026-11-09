@@ -4,7 +4,7 @@
 use super::*;
 use cec_nam::dpos::{Action, Artifacts, Statement};
 
-fn u(value: u64) -> Units {
+fn u(value: impl TryInto<u64>) -> Units {
     Units::new(value).unwrap()
 }
 
@@ -39,8 +39,8 @@ fn component(headroom_atoms: u64) -> (State, [Id; 4]) {
             4 * Q
         };
         p.pool = Pool::new(u(backing), u(4 * Q)).unwrap();
-        p.operator = u(2 * Q);
-        p.delegation = u(2 * Q);
+        p.operator = u(2 * Q).into();
+        p.delegation = u(2 * Q).into();
         p.minimum = 2;
         p.initial_assets = u(backing);
         p.funded_rewards = 0;
@@ -61,7 +61,7 @@ fn active(state: &State, pool: Id, units: u64) -> Metadata {
         pool,
         role: Role::Delegation,
         class: Class::Active,
-        units: u(units),
+        units: u(units).into(),
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
@@ -505,8 +505,8 @@ fn s06_p9_exact_tail_headroom_and_unknown_destination_refusal() {
     let (mut missing, ids) = component(4);
     let pending = stage(&mut missing, [75; 32], ids[0], ids[1], 2);
     let mut wrong = pending.clone();
-    wrong.units = u(3);
-    wrong.exposures[0].basis = u(3);
+    wrong.units = u(3).into();
+    wrong.exposures[0].basis = u(3).into();
     let bad = transition(&missing, Action::RealizeMove, vec![wrong], vec![]);
     assert_eq!(trade(&mut missing, &bad), Err(Reject::Context));
     let RequestMode::Move(m) = &mut missing.requests.get_mut(&[75; 32]).unwrap().mode else {

@@ -41,7 +41,7 @@ fn linked_exits_capacity(role: Role) {
         pool: [9; 32],
         role,
         class: dpos::Class::Active,
-        units: Units::new(5000).unwrap(),
+        units: Units::new(5000).unwrap().into(),
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
@@ -245,7 +245,7 @@ fn linked_exits_capacity(role: Role) {
     // Reserve chain, and any later same-role Merge still exactly fill 32.
     assert_eq!(store.dpos_plans().unwrap().len() + 6 + reserve_merge, 32);
     let mut successor = carries[1].metadata.clone();
-    successor.units = Units::new(5000 % dpos::Q).unwrap();
+    successor.units = Units::new(5000 % dpos::Q).unwrap().into();
     assert_eq!(successor.reserved_slots(), 1);
     assert_eq!(
         carries
@@ -450,7 +450,7 @@ fn mixed_role_exits_reserve_each_chain_without_cross_role_merge_promise() {
                 pool: [9; 32],
                 role,
                 class: dpos::Class::Active,
-                units: Units::new(17).unwrap(),
+                units: Units::new(17).unwrap().into(),
                 effective_height: 1,
                 maturity_seconds: 0,
                 reservation: [0; 32],

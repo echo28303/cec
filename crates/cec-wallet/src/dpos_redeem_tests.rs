@@ -61,8 +61,8 @@ pub(super) fn run(
     let crypto = cec_crypto::NativeCrypto::new();
     let genesis = core.initial.clone();
     let seconds = u64::try_from(resolved.metadata.maturity_seconds).unwrap() + 1;
-    let amount = resolved.metadata.units.get();
-    let (atoms, carry) = resolved.metadata.units.atoms_and_carry();
+    let amount = resolved.metadata.units.units().unwrap().get();
+    let (atoms, carry) = resolved.metadata.units.units().unwrap().atoms_and_carry();
     assert_eq!((atoms, carry.get()), (569_766_323, 3877));
     assert_eq!(amount, atoms * dpos::Q + carry.get());
     assert!(store.nam_notes(None, 128).unwrap().is_empty());
@@ -92,7 +92,7 @@ pub(super) fn run(
         let mut s = witness.statement.clone();
         match mutation {
             0 => s.payout_atoms += 1,
-            1 => s.outputs[0].1.units = Units::ZERO,
+            1 => s.outputs[0].1.units = Units::ZERO.into(),
             2 => s.inputs[0].maturity_seconds += 1,
             3 => s.inputs[0].effective_height += 1,
             4 => s.inputs[0].pool = core.foreign_pool,

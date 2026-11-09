@@ -126,13 +126,13 @@ fn finish_exit(
     let (plan, payout) = commit(core, store, secret, &witness);
     assert_eq!(
         witness.statement.payout_atoms,
-        result.metadata.units.get() / dpos::Q
+        result.metadata.units.units().unwrap().get() / dpos::Q
     );
     let mature = claim(store, &plan, 0);
     assert!(mature.metadata.class == dpos::Class::Mature);
     assert_eq!(
-        mature.metadata.units.get(),
-        result.metadata.units.get() % dpos::Q
+        mature.metadata.units.units().unwrap().get(),
+        result.metadata.units.units().unwrap().get() % dpos::Q
     );
     assert!(mature.metadata.exposures.is_empty());
     assert_eq!(mature.metadata.maturity_seconds, 0);
@@ -331,7 +331,7 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
             .unwrap();
         projected.activate(&p).unwrap();
     }
-    let requested = Units::new(original.metadata.units.get() / 3 + 1).unwrap();
+    let requested = Units::new(original.metadata.units.units().unwrap().get() / 3 + 1).unwrap();
     let prospective = projected
         .staking()
         .unwrap()
@@ -344,7 +344,7 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
     // Bounded prospective reward/accountant calculation selected this partial
     // request before admission: E242 -> 3877 carry; full remainder at E482 ->
     // 3056 carry. These are predictions, checked against executed results below.
-    let predicted_second = Units::new(6_267_741_674_480).unwrap();
+    let predicted_second = Units::new(6_267_741_674_480u64).unwrap();
     assert_eq!(prospective.get() % dpos::Q, 3877);
     assert!(prospective.get() % dpos::Q + predicted_second.get() % dpos::Q >= dpos::Q);
     drop(projected);
@@ -379,7 +379,7 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
     assert_eq!(first_heights, [245, 247, 248]);
 
     // The second request consumes the entire remaining Active position, exactly.
-    for n in [0, active.metadata.units.get() + 1] {
+    for n in [0, active.metadata.units.units().unwrap().get() + 1] {
         assert!(
             core.ledger
                 .staking()
@@ -393,7 +393,7 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
         secret,
         active.clone(),
         Action::RequestExit,
-        Some(active.metadata.units.get()),
+        Some(active.metadata.units.units().unwrap().get()),
     );
     assert_eq!(full.statement.outputs.len(), 1);
     assert!(full.statement.outputs[0].1.class == dpos::Class::Reserved);
@@ -431,8 +431,9 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
     assert_eq!(second.metadata.units, predicted_second);
     assert_eq!(second.quote_backing, before_e.backing);
     assert_eq!(
-        second.metadata.units.get(),
-        (u128::from(second.quote_backing.get()) * u128::from(second_reserved.metadata.units.get())
+        second.metadata.units.units().unwrap().get(),
+        (u128::from(second.quote_backing.get())
+            * u128::from(second_reserved.metadata.units.units().unwrap().get())
             / u128::from(second.quote_supply.get())) as u64
     );
     assert_eq!(diagnostics(&core).delegator_units, Units::ZERO);
@@ -452,7 +453,7 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
             .find(|p| p.pool == core.own_pool)
             .unwrap()
             .power,
-        (before_e.backing.get() - second.metadata.units.get()) / dpos::Q
+        (before_e.backing.get() - second.metadata.units.units().unwrap().get()) / dpos::Q
     );
     assert!(second.metadata.maturity_seconds > first.metadata.maturity_seconds);
     assert!(second.liability_deadline > first.liability_deadline);
@@ -462,8 +463,8 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
     let (right, second_note, second_heights) =
         finish_exit(&mut core, &mut store, secret, second_reserved, &second);
     assert_eq!(second_heights, [485, 487, 488]);
-    let a = left.metadata.units.get();
-    let b = right.metadata.units.get();
+    let a = left.metadata.units.units().unwrap().get();
+    let b = right.metadata.units.units().unwrap().get();
     assert!(
         a > 0 && b > 0 && a < dpos::Q && b < dpos::Q && a + b >= dpos::Q,
         "actual carries {a}+{b}"
@@ -500,14 +501,17 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
     let alternate = merge(&core, vec![right.clone(), left.clone()]).unwrap();
     assert!(witness.statement.nullifiers == alternate.statement.nullifiers);
     assert_eq!(witness.statement.payout_atoms, 1);
-    assert_eq!(witness.statement.outputs[0].1.units.get(), a + b - dpos::Q);
+    assert_eq!(
+        witness.statement.outputs[0].1.units.units().unwrap().get(),
+        a + b - dpos::Q
+    );
     for mutation in 0..7 {
         let mut s = witness.statement.clone();
         match mutation {
             0 => s.inputs[1].pool = core.foreign_pool,
             1 => s.inputs[1].role = Role::SelfBond,
             2 => s.inputs[1].class = dpos::Class::Resolved,
-            3 => s.outputs[0].1.units = Units::new((a + b) % dpos::Q + 1).unwrap(),
+            3 => s.outputs[0].1.units = Units::new((a + b) % dpos::Q + 1).unwrap().into(),
             4 => s.payout_atoms = 0,
             5 => s.nam_context = [99; 32],
             _ => s.root = fixture::field(99),
@@ -600,7 +604,10 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
     assert_eq!(payout.opening().unwrap().amount, 1);
     assert!(payout.opening().unwrap().owner == owner);
     let successor = claim(&mut store, &plan, 0);
-    assert_eq!(successor.metadata.units.get(), a + b - dpos::Q);
+    assert_eq!(
+        successor.metadata.units.units().unwrap().get(),
+        a + b - dpos::Q
+    );
     let merged = import(&root, "merged-note-and-successor", &mut store, &mut core);
     missing_archive_page_refuses(&core, &merged, &root);
     drop(merged);
@@ -729,10 +736,10 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
         serde_json::json!({
             "first":{"request_height":239,"effective_height":242,"completion_heights":first_heights,
                 "effective_seconds":first.effective_seconds,"maturity":first.metadata.maturity_seconds.to_string(),
-                "deadline":first.liability_deadline,"asset_quanta":first.metadata.units.get(),"requested_units":requested.get(),"carry":a},
+                "deadline":first.liability_deadline,"asset_quanta":first.metadata.units.units().unwrap().get(),"requested_units":requested.get(),"carry":a},
             "second":{"request_height":249,"effective_height":482,"completion_heights":second_heights,
                 "effective_seconds":second.effective_seconds,"maturity":second.metadata.maturity_seconds.to_string(),
-                "deadline":second.liability_deadline,"asset_quanta":second.metadata.units.get(),"requested_units":full.statement.inputs[0].units.get(),"carry":b},
+                "deadline":second.liability_deadline,"asset_quanta":second.metadata.units.units().unwrap().get(),"requested_units":full.statement.inputs[0].units.get(),"carry":b},
             "merge":{"height":489,"seconds":next,"atoms":1,"remainder":a+b-dpos::Q,"candidate_bytes":bytes.len(),"proof_bytes":candidate.proof.len(),
                 "public_bytes":usage.public_bytes,"decode_items":usage.decode_items,"proofs":usage.monetary_proofs,"queries":usage.state_queries,"nullifiers":usage.nullifier_writes,"native_appends":usage.output_appends},
             "spend":{"height":core.ledger.height(),"seconds":spent.seconds,"recipient_atoms":1,"change_atoms":0,"fee_atoms":0,"genuine_proofs":spent.genuine_proofs},

@@ -79,6 +79,132 @@ mod tests {
         }
     }
 
+    #[test]
+    fn qn01_repeated_issuance_departure_and_private_split() {
+        use cec_nam::dpos::{Class, Exposure, Metadata, Shares, split_metadata};
+        let mut b = book();
+        add(&mut b, 1, 11, 8, BranchKind::Bonded(Role::Delegation));
+        let m = Metadata {
+            pool: id(90),
+            role: Role::Delegation,
+            class: Class::Active,
+            units: u(8).into(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new(id(1), u(8))],
+        };
+        let halves = split_metadata(&m, u(3)).unwrap();
+        assert_eq!(
+            halves[0].units.checked_add(halves[1].units).unwrap(),
+            m.units
+        );
+        for n in 2..=9 {
+            b.reward(id(90), u(10)).unwrap();
+            let before = b.clone();
+            let (price, q) = b.issuance_quote(id(90), u(1)).unwrap();
+            assert_eq!(price.backing, price.supply); // actual zero-unit trigger each time
+            assert_eq!((q.units, q.cost, q.carry), (u(1), u(1), u(0)));
+            assert_eq!(b.stock(), before.stock());
+            for (id, branch) in &before.branches {
+                let mut expected = branch.clone();
+                if matches!(branch.kind, BranchKind::Bonded(_)) {
+                    expected.economic_shares = branch.assets;
+                }
+                assert_eq!(b.branches[id], expected);
+            }
+            b.add_origin(
+                id(n),
+                Origin {
+                    kind: OriginKind::Funding,
+                    accepted_height: u64::from(n),
+                },
+                id(n + 10),
+                Branch {
+                    parent: None,
+                    domain: id(n),
+                    origin: id(n),
+                    pool: id(90),
+                    kind: BranchKind::Bonded(Role::Delegation),
+                    shares: q.units,
+                    economic_shares: q.units,
+                    lag_reward_weight: u(0),
+                    assets: q.cost,
+                },
+            )
+            .unwrap();
+            b.revalue(id(90)).unwrap();
+            let weight = b.pool_economic_shares(id(90)).unwrap();
+            assert!(weight <= b.pool_assets(id(90), None).unwrap());
+            b.relocate(id(n + 10), id(90), id(n), BranchKind::Held, q.units)
+                .unwrap();
+            assert!(b.pool_economic_shares(id(90)).unwrap() <= weight);
+            // Private partitioning changes neither public origins nor tie IDs.
+            let assets = b.branches[&id(11)].assets;
+            let left = Shares::from(assets)
+                .proportional(halves[0].units, m.units)
+                .unwrap()
+                .0;
+            let right = Shares::from(assets)
+                .proportional(halves[1].units, m.units)
+                .unwrap()
+                .0;
+            let selected = left.checked_add(right).unwrap();
+            assert!(selected <= assets && u128::from(assets.get()) - selected.get() <= 1);
+            assert_eq!(b.branches[&id(11)].shares, u(8));
+            assert_eq!(b.stock().unwrap(), u(8 + u64::from(n - 1) * 11));
+        }
+    }
+
+    #[test]
+    fn qn01_next_issuance_bounds_and_quantization() {
+        use cec_nam::dpos::{MAX, Shares};
+        let wide = Shares::new(u128::from(MAX) * 4096);
+        assert!(wide.get() > u128::from(u64::MAX));
+        assert_eq!(wide.exact_split(wide, wide), Ok(wide));
+        assert_eq!(
+            Shares::from(u(MAX))
+                .exact_split(wide, wide)
+                .unwrap()
+                .units(),
+            Ok(u(MAX))
+        );
+        assert_eq!(wide.proportional(wide, wide), Ok((wide, false)));
+        assert_eq!(wide.units(), Err(Reject::Bounds));
+        let mut b = book();
+        add(&mut b, 1, 11, 1, BranchKind::Bonded(Role::Delegation));
+        add(&mut b, 2, 12, 2, BranchKind::Bonded(Role::Delegation));
+        // Book DATA for the already retained full-departure ratio partition.
+        b.branches.get_mut(&id(11)).unwrap().assets = u(0);
+        b.branches.get_mut(&id(12)).unwrap().assets = u(1);
+        let before = b.clone();
+        assert_eq!(b.issuance_quote(id(90), u(0)), Err(Reject::State));
+        assert!(b == before);
+        assert_eq!(b.issuance_quote(id(90), u(MAX)), Err(Reject::Bounds));
+        assert!(b == before); // Rejected normalized issuance rolls back its weights.
+        let (p, entry) = b.issuance_quote(id(90), u(2)).unwrap();
+        assert_eq!(
+            (p.backing, p.supply, entry.units, entry.cost, entry.carry),
+            (u(1), u(1), u(2), u(2), u(0))
+        );
+        let mut expected = before;
+        expected.branches.get_mut(&id(11)).unwrap().economic_shares = u(0);
+        expected.branches.get_mut(&id(12)).unwrap().economic_shares = u(1);
+        assert!(b == expected); // Includes every asset/private/history/lag field.
+        assert_eq!(b.issuance_quote(id(90), u(MAX)), Err(Reject::Bounds));
+        assert!(b == expected); // Failed issuance commits no normalization.
+        add(&mut b, 3, 13, 2, BranchKind::Bonded(Role::Delegation));
+        b.revalue(id(90)).unwrap();
+        b.reward(id(90), u(3)).unwrap();
+        assert_eq!(b.branches[&id(11)].assets, u(0));
+        assert_eq!(b.branches[&id(11)].shares, u(1));
+        assert_eq!(b.branches[&id(12)].assets, u(2));
+        assert_eq!(b.branches[&id(13)].assets, u(4));
+        assert_eq!(b.stock().unwrap(), u(6)); // Approved zero-weight future participation.
+    }
+
     /// Falsify only the proposed S<2B preservation lemma using the maintained
     /// book. This is arithmetic DATA, not a signed/admitted scheduler history.
     /// Canonical scaling is applied on a clone because no production change is
@@ -273,7 +399,7 @@ mod tests {
         assert!(!b.has_lag_reward_beneficiaries(id(90)).unwrap());
         let before = b.clone();
         assert_eq!(b.reward(id(90), u(1)), Ok(u(1)));
-        assert_eq!(b, before);
+        assert!(b == before);
         let mut entitled = book();
         add(&mut entitled, 1, 11, 1, BranchKind::Bonded(Role::SelfBond));
         add(
@@ -337,7 +463,7 @@ mod tests {
             ),
             Err(Reject::Bounds)
         );
-        assert_eq!(b, before); // optional fractional split cannot shed its remainder
+        assert!(b == before); // optional fractional split cannot shed its remainder
         b.reserve_branches(2).unwrap();
         assert_eq!(
             b.split_branch(
@@ -596,7 +722,7 @@ mod tests {
         assert_eq!(b.stock(), Ok(u(maximum)));
         let before = b.clone();
         assert_eq!(b.reward(id(90), u(1)), Err(Reject::Bounds));
-        assert_eq!(b, before);
+        assert!(b == before);
 
         let mut capped = MonetaryBook::new(Limits {
             pools: 2,
@@ -778,19 +904,19 @@ mod tests {
             b.debit_carry(id(90), Role::Delegation, u(8)),
             Err(Reject::Bounds)
         );
-        assert_eq!(b, before);
+        assert!(b == before);
         assert_eq!(
             b.credit_carry(id(90), Role::Delegation, u(cec_nam::dpos::MAX)),
             Err(Reject::Bounds)
         );
-        assert_eq!(b, before);
+        assert!(b == before);
         b.credit_carry(id(90), Role::SelfBond, u(1)).unwrap();
         let before = b.clone();
         assert_eq!(
             b.credit_carry(id(91), Role::SelfBond, u(1)),
             Err(Reject::Bounds)
         );
-        assert_eq!(b, before);
+        assert!(b == before);
         b.debit_carry(id(90), Role::Delegation, u(7)).unwrap();
         assert!(!b.released_carries.contains_key(&(id(90), 2)));
         assert_eq!(b.pay(id(11)), Ok(u(21)));
@@ -813,7 +939,7 @@ mod tests {
         assert_eq!(b.partitioned_pools, BTreeSet::from([id(90)]));
         let before = b.clone();
         b.revalue(id(90)).unwrap();
-        assert_eq!(b, before);
+        assert!(b == before);
         b.reward(id(90), u(4)).unwrap();
         assert_eq!(b.branches[&id(11)].assets, u(2));
         assert_eq!(b.branches[&id(12)].assets, u(6));
@@ -832,7 +958,7 @@ mod tests {
         assert_eq!(b.branches[&id(11)].economic_shares, u(1));
         assert_eq!(b.branches[&id(12)].economic_shares, u(3));
         assert_eq!(b.pool_economic_shares(id(90)), Ok(u(4)));
-        assert_eq!(b.pool_shares(id(90), None), Ok(u(3)));
+        assert_eq!(b.pool_shares(id(90), None).unwrap(), u(3));
         b.reward(id(90), u(1)).unwrap();
         b.reward(id(90), u(1)).unwrap();
         assert_eq!(b.branches[&id(11)].assets, u(2));
@@ -1892,9 +2018,8 @@ impl MonetaryBook {
             .map(|b| b.assets))
     }
 
-    pub fn pool_shares(&self, pool: Id, role: Option<Role>) -> Result<Units> {
-        sum(self
-            .branches
+    pub fn pool_shares(&self, pool: Id, role: Option<Role>) -> Result<cec_nam::dpos::Shares> {
+        self.branches
             .values()
             .filter(|branch| {
                 branch.pool == pool
@@ -1903,7 +2028,9 @@ impl MonetaryBook {
                         _ => false,
                     }
             })
-            .map(|b| b.shares))
+            .try_fold(cec_nam::dpos::Shares::ZERO, |sum, b| {
+                sum.checked_add(b.shares)
+            })
     }
 
     pub fn pool_economic_shares(&self, pool: Id) -> Result<Units> {
@@ -2179,6 +2306,41 @@ impl MonetaryBook {
         self.transaction(|book| {
             book.rebase_inner(pool);
             Ok(())
+        })
+    }
+
+    /// QN01: quote an actual funded positive-backed issuance on a candidate
+    /// book. Quantization preserves recorded assets/private claims/lag rights,
+    /// but deliberately changes future fractional reward participation. The
+    /// enclosing entry/move/reward transaction commits this with issuance.
+    pub(super) fn issuance_quote(
+        &mut self,
+        pool: Id,
+        incoming: Units,
+    ) -> Result<(cec_nam::dpos::Pool, cec_nam::dpos::Entry)> {
+        self.transaction(|book| {
+            let backing = book.pool_assets(pool, None)?;
+            let mut supply = book.pool_economic_shares(pool)?;
+            if incoming == Units::ZERO || backing == Units::ZERO || supply == Units::ZERO {
+                return Err(Reject::State);
+            }
+            // Both factors are <=M<2^62. Check S>B before multiplication.
+            if supply > backing
+                || u128::from(incoming.get()) * u128::from(supply.get()) < u128::from(backing.get())
+            {
+                book.rebase_inner(pool);
+                supply = backing;
+            }
+            let units = Units::new(
+                u64::try_from(
+                    u128::from(incoming.get()) * u128::from(supply.get())
+                        / u128::from(backing.get()),
+                )
+                .map_err(|_| Reject::Bounds)?,
+            )?;
+            let quote = cec_nam::dpos::Pool::new(backing, supply)?;
+            let (_, entry) = quote.deposit_units(units, incoming)?;
+            Ok((quote, entry))
         })
     }
 

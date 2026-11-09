@@ -437,7 +437,7 @@ pub struct Artifacts {
 impl Artifacts {
     pub fn profile() -> Id {
         digest(b"CEC/DPoS/maintained-private-claim/v1", &[
-            b"Q4096:metadata-v5:move-reserved11:target-lineage256:move-lineage256:statement-v7:deposit18:realize-entry19:refund-entry20:pending-asset12:entry-residual13:private-native-owner-rho-blinded-join:selfbond-public-owner-mode:request-move16:realize-move17:target64:move-destination256:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action5:valid-actions1-20:full-operation-intent256-transcript:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
+            b"Q4096:metadata-v6:private-quantity-u128:public-canonical-meta-binding:move-reserved11:target-lineage256:move-lineage256:statement-v8:deposit18:realize-entry19:refund-entry20:pending-asset12:entry-residual13:private-native-owner-rho-blinded-join:selfbond-public-owner-mode:request-move16:realize-move17:target64:move-destination256:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action5:valid-actions1-20:full-operation-intent256-transcript:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
             include_bytes!("mod.rs"), include_bytes!("claim.rs"), include_bytes!("units.rs"),
             include_bytes!("proof.rs"), include_bytes!("gadget.rs"), include_bytes!("../note.rs"),
             include_bytes!("../supply.rs"), include_bytes!("../genesis_partition.rs"),
@@ -613,7 +613,7 @@ fn keygen_witness<const INPUTS: usize, const OUTPUTS: usize>(
         pool: [1; 32],
         role: crate::genesis_partition::Role::Delegation,
         class: i2::Class::Pending,
-        units: super::units::Units::from_atoms(1)?,
+        units: super::units::Units::from_atoms(1)?.into(),
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],

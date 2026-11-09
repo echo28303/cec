@@ -1089,8 +1089,8 @@ fn genuine_mixed_inventory_archive_import_and_recovered_continuation() {
     eprintln!(
         "P12_PUBLIC_RESULT {}",
         serde_json::json!({
-            "c1":{"through_height":c1_statement.commission_selection.unwrap().through_height,"units":c1_statement.outputs[0].1.units.get()},
-            "c2":{"predecessor":c2_statement.commission_selection.unwrap().predecessor,"through_height":c2_statement.commission_selection.unwrap().through_height,"units":c2_statement.outputs[0].1.units.get()},
+            "c1":{"through_height":c1_statement.commission_selection.unwrap().through_height,"units":c1_statement.outputs[0].1.units.units().unwrap().get()},
+            "c2":{"predecessor":c2_statement.commission_selection.unwrap().predecessor,"through_height":c2_statement.commission_selection.unwrap().through_height,"units":c2_statement.outputs[0].1.units.units().unwrap().get()},
             "r1_quanta":r1_result_before.amount,"r2_quanta":pending_result.amount,"held_before_realization_quanta":held_before_realization.get(),"held_after_realization_quanta":held_after_realization.get(),"accounting":core.public_accounting(),"writer_reopen_count":4,"full_component_replay":true
         })
     );

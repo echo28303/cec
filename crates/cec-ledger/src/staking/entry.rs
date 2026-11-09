@@ -77,7 +77,7 @@ impl EntryResult {
         };
         let mut m = self.pending.clone();
         m.class = Class::Active;
-        m.units = q.units;
+        m.units = q.units.into();
         m.effective_height = self.effective_height;
         m.reservation = [0; 32];
         m.exposures = vec![Exposure::new(self.identity()?, q.units)];
@@ -88,7 +88,7 @@ impl EntryResult {
         let amount = self
             .quote
             .as_ref()
-            .map_or(self.pending.units, |q| q.residual);
+            .map_or(self.pending.units, |q| q.residual.into());
         if amount == Units::ZERO {
             return Ok(None);
         }
@@ -118,9 +118,10 @@ impl State {
         &self,
         pool: Id,
         role: Role,
-        principal: Units,
+        principal: impl Into<Shares>,
         source: Id,
     ) -> Result<Metadata> {
+        let principal = principal.into().units()?;
         let p = self.account(pool)?;
         if self.is_tombstoned(pool)
             || self.consensus_key_tombstoned(p.consensus)
@@ -136,9 +137,10 @@ impl State {
         &self,
         pool: Id,
         role: Role,
-        principal: Units,
+        principal: impl Into<Shares>,
         source: Id,
     ) -> Result<Metadata> {
+        let principal = principal.into().units()?;
         if !self.config.funded_entry()
             || source == [0; 32]
             || principal == Units::ZERO
@@ -162,7 +164,7 @@ impl State {
             pool,
             role,
             class: Class::PendingEntry,
-            units: principal,
+            units: principal.into(),
             effective_height: self.config.initial_height,
             maturity_seconds: 0,
             reservation: source,
@@ -254,10 +256,10 @@ impl State {
         Self::refund_output(input)
     }
     fn refund_output(input: &Metadata) -> Result<(Metadata, u64)> {
-        let (atoms, carry) = input.units.atoms_and_carry();
+        let (atoms, carry) = input.units.units()?.atoms_and_carry();
         let mut m = input.clone();
         m.class = Class::Mature;
-        m.units = carry;
+        m.units = carry.into();
         m.exposures.clear();
         m.encode()?;
         Ok((m, atoms))
@@ -372,7 +374,7 @@ impl State {
             .collect::<Vec<_>>();
         for id in ids {
             let r = self.entries[&id].clone();
-            let quote = apply_entry(&mut self.pools, &r.pending)?;
+            let quote = apply_entry(&mut self.pools, &r.pending, self.monetary.as_mut())?;
             self.entries.get_mut(&id).ok_or(Reject::State)?.result = Some(make_result(
                 id,
                 &r,
@@ -424,9 +426,29 @@ pub(super) fn quote(pool: Pool, assets: Units) -> Result<(Pool, EntryQuote)> {
 pub(super) fn apply_entry(
     accounts: &mut BTreeMap<Id, PoolAccount>,
     pending: &Metadata,
+    book: Option<&mut monetary::MonetaryBook>,
 ) -> Result<EntryQuote> {
     let p = accounts.get_mut(&pending.pool).ok_or(Reject::State)?;
-    let (next, q) = quote(p.pool, pending.units)?;
+    let (next, q) = if let Some(book) =
+        book.filter(|_| p.pool.backing != Units::ZERO && p.pool.supply != Units::ZERO)
+    {
+        let (price, entry) = book.issuance_quote(pending.pool, pending.units.units()?)?;
+        (
+            Pool::new(
+                price.backing.checked_add(entry.cost)?,
+                price.supply.checked_add(entry.units)?,
+            )?,
+            EntryQuote {
+                backing: price.backing,
+                supply: price.supply,
+                units: entry.units,
+                cost: entry.cost,
+                residual: entry.carry,
+            },
+        )
+    } else {
+        quote(p.pool, pending.units.units()?)?
+    };
     p.pool = next;
     match pending.role {
         Role::SelfBond => p.operator = p.operator.checked_add(q.units)?,
@@ -584,7 +606,8 @@ pub(super) fn projection(
             let mut candidate_accounts = out.accounts.clone();
             let mut candidate_book = out.monetary.clone();
             let applied = (|| -> Result<()> {
-                let quote = apply_entry(&mut candidate_accounts, &r.pending)?;
+                let quote =
+                    apply_entry(&mut candidate_accounts, &r.pending, candidate_book.as_mut())?;
                 if let Some(book) = candidate_book.as_mut() {
                     let context = state.blocks.get(&height).ok_or(Reject::Context)?;
                     // Ephemeral projected identity only. No future timestamp,

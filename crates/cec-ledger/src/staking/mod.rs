@@ -21,7 +21,7 @@ mod tests;
 pub use accountant::ClaimEffects;
 use cec_nam::{
     Id, digest,
-    dpos::{Class, Metadata, Pool, Reject, Result, Units},
+    dpos::{Class, Metadata, Pool, Reject, Result, Shares, Units},
     genesis::{Genesis, Trust},
     genesis_partition::{Entitlement, Role},
     note::FieldBytes,
@@ -50,6 +50,7 @@ pub use target::{TargetSelection, select_target_units};
 
 pub const MAX_CLAIMS: usize = 4096;
 pub const MAX_BLOCKS: usize = cec_core::pndr_s28_capacity::DposI5Local::MAX_NATIVE_HEIGHT as usize;
+const _: () = assert!(MAX_BLOCKS <= cec_nam::dpos::MAX_CLAIMS);
 pub const EPOCH: u64 = 240;
 pub const TRUST_SECONDS: u64 = 432000;
 pub const EVIDENCE_SECONDS: u64 = 518400;
@@ -220,8 +221,8 @@ struct PoolAccount {
     minimum: u64,
     initial_assets: Units,
     pool: Pool,
-    operator: Units,
-    delegation: Units,
+    operator: Shares,
+    delegation: Shares,
     commission: rewards::Commission,
     held: Units,
     paid_native: u128,
@@ -232,14 +233,14 @@ struct PoolAccount {
     completion_carries: [u32; 2],
 }
 impl PoolAccount {
-    fn role_units(&self, role: Role) -> Units {
+    fn role_units(&self, role: Role) -> Shares {
         match role {
             Role::SelfBond => self.operator,
             Role::Delegation => self.delegation,
         }
     }
     /// One role debit for projection, effective execution and durable replay.
-    fn debit_role(&mut self, role: Role, units: Units) -> Result<()> {
+    fn debit_role(&mut self, role: Role, units: impl Into<Shares>) -> Result<()> {
         let current = match role {
             Role::SelfBond => &mut self.operator,
             Role::Delegation => &mut self.delegation,
@@ -258,16 +259,16 @@ pub struct Diagnostics {
     pub unbonded: Units,
     pub pending_principal: Units,
     pub effective_deposits: u128,
-    pub operator_units: Units,
+    pub operator_units: Shares,
     /// Historical share-unit flow, derived from immutable effective exit results.
     pub effective_operator_exited_units: u128,
-    pub delegator_units: Units,
+    pub delegator_units: Shares,
     pub transfer_in: u128,
     pub transfer_out: u128,
-    pub commission_units: Units,
+    pub commission_units: Shares,
     pub commission_reserve: Units,
-    pub commission_materialized_units: Units,
-    pub commission_materialized_reserve: Units,
+    pub commission_materialized_units: Shares,
+    pub commission_materialized_reserve: Shares,
     pub commission_pending_reserve: Units,
     pub reserve_predecessor: u64,
     pub commission_rate_carry: u32,
@@ -366,8 +367,8 @@ impl State {
                     minimum: config.protocol_minimum.max(r.self_bond_minimum),
                     initial_assets: total,
                     pool: Pool::new(total, total)?,
-                    operator,
-                    delegation,
+                    operator: operator.into(),
+                    delegation: delegation.into(),
                     commission: rewards::Commission::default(),
                     held: Units::ZERO,
                     paid_native: 0,
@@ -578,7 +579,7 @@ impl State {
             pool: e.pool,
             role: e.role,
             class: Class::Active,
-            units: Units::from_atoms(e.amount)?,
+            units: Units::from_atoms(e.amount)?.into(),
             effective_height: self.config.initial_height,
             maturity_seconds: 0,
             reservation: [0; 32],
@@ -874,7 +875,7 @@ impl State {
                             && r.pending.pool == *id
                             && r.pending.role == role
                     })
-                    .try_fold(Units::ZERO, |u, r| u.checked_add(r.pending.units))?;
+                    .try_fold(Shares::ZERO, |u, r| u.checked_add(r.pending.units))?;
                 if reserved > p.role_units(role) {
                     return Err(Reject::State);
                 }

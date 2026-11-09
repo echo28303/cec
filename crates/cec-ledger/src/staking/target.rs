@@ -8,42 +8,48 @@ pub struct TargetSelection {
     pub height: u64,
     pub operation_index: u32,
     pub quote_backing: Units,
-    pub quote_supply: Units,
-    pub original_units: Units,
+    pub quote_supply: Shares,
+    pub original_units: Shares,
     pub target_atoms: u64,
-    pub retained_units: Units,
-    pub withdrawn_units: Units,
+    pub retained_units: Shares,
+    pub withdrawn_units: Shares,
     pub source: Id,
     pub original: Metadata,
 }
 
 /// Checked S06-T01 integer selector. This is a quote, never payout authority.
 pub fn select_target_units(quote: Pool, units: Units, target_atoms: u64) -> Result<(Units, Units)> {
-    Pool::new(quote.backing, quote.supply)?;
-    if units == Units::ZERO || units > quote.supply {
+    let (retained, withdrawn) = select_private_target(
+        quote.backing,
+        quote.supply.into(),
+        units.into(),
+        target_atoms,
+    )?;
+    Ok((retained.units()?, withdrawn.units()?))
+}
+
+pub(super) fn select_private_target(
+    backing: Units,
+    supply: Shares,
+    units: Shares,
+    target_atoms: u64,
+) -> Result<(Shares, Shares)> {
+    if units == Shares::ZERO || units > supply {
         return Err(Reject::Bounds);
     }
     let target = Units::from_atoms(target_atoms)?;
     if target_atoms == 0 {
-        return Ok((Units::ZERO, units));
+        return Ok((Shares::ZERO, units));
     }
-    let b = u128::from(quote.backing.get());
-    let s = u128::from(quote.supply.get());
-    let current = b
-        .checked_mul(u128::from(units.get()))
-        .ok_or(Reject::Bounds)?
-        / s;
-    if b == 0 || current <= u128::from(target.get()) {
-        return Ok((units, Units::ZERO));
+    let current = Shares::from(backing).proportional(units, supply)?.0;
+    if backing == Units::ZERO || current <= target {
+        return Ok((units, Shares::ZERO));
     }
-    let product = u128::from(target_atoms)
-        .checked_mul(u128::from(Q))
-        .and_then(|v| v.checked_mul(s))
-        .ok_or(Reject::Bounds)?;
-    let k = product / b + u128::from(product % b != 0);
-    let retained = Units::new(u64::try_from(k).map_err(|_| Reject::Bounds)?)?;
+    // target<current<=backing, hence the wide result is <=supply.
+    let (floor, remainder) = supply.proportional(target.into(), backing.into())?;
+    let retained = floor.checked_add(Shares::new(u128::from(remainder)))?;
     if retained >= units {
-        return Ok((units, Units::ZERO));
+        return Ok((units, Shares::ZERO));
     }
     Ok((retained, units.checked_sub(retained)?))
 }
@@ -54,7 +60,7 @@ impl TargetSelection {
             // No encoded zero Reserved note is ever created. This internal
             // economic placeholder is skipped by every exit phase.
             let mut m = self.original.clone();
-            m.units = Units::ZERO;
+            m.units = Shares::ZERO;
             m.exposures.clear();
             m
         } else if self.retained_units == Units::ZERO {
@@ -74,13 +80,13 @@ impl TargetSelection {
         m.reservation = self.source;
         m
     }
-    pub(super) fn validate_quote(&self, quote: Pool) -> Result<()> {
+    pub(super) fn validate_quote(&self, backing: Units, supply: Shares) -> Result<()> {
         if self.source == [0; 32]
             || self.original.class != Class::Active
             || self.original.units != self.original_units
-            || self.quote_backing != quote.backing
-            || self.quote_supply != quote.supply
-            || select_target_units(quote, self.original_units, self.target_atoms)?
+            || self.quote_backing != backing
+            || self.quote_supply != supply
+            || select_private_target(backing, supply, self.original_units, self.target_atoms)?
                 != (self.retained_units, self.withdrawn_units)
         {
             return Err(Reject::State);
@@ -113,18 +119,19 @@ impl State {
             return Err(Reject::Authorization);
         }
         self.check_cohort(input)?;
-        let quote = if self.config.local_profile == s07_profile() {
-            self.economic_quote(input)?
+        let (backing, supply) = if self.config.local_profile == s07_profile() {
+            (self.owned_assets(input)?, input.units)
         } else {
-            self.account(input.pool)?.pool
+            let p = self.account(input.pool)?.pool;
+            (p.backing, p.supply.into())
         };
         let (retained_units, withdrawn_units) =
-            select_target_units(quote, input.units, target_atoms)?;
+            select_private_target(backing, supply, input.units, target_atoms)?;
         let selected = TargetSelection {
             height: self.height,
             operation_index,
-            quote_backing: quote.backing,
-            quote_supply: quote.supply,
+            quote_backing: backing,
+            quote_supply: supply,
             original_units: input.units,
             target_atoms,
             retained_units,
@@ -132,7 +139,7 @@ impl State {
             source: request,
             original: input.clone(),
         };
-        selected.validate_quote(quote)?;
+        selected.validate_quote(backing, supply)?;
         self.check_target_horizon_at(self.height, retained_units, withdrawn_units)?;
         if withdrawn_units != Units::ZERO {
             self.requested_metadata(input, withdrawn_units, request)?;
@@ -142,9 +149,11 @@ impl State {
     pub(super) fn check_target_horizon_at(
         &self,
         height: u64,
-        retained: Units,
-        withdrawn: Units,
+        retained: impl Into<Shares>,
+        withdrawn: impl Into<Shares>,
     ) -> Result<()> {
+        let retained = retained.into();
+        let withdrawn = withdrawn.into();
         let terminal = self
             .config
             .initial_height

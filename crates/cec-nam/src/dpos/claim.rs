@@ -3,7 +3,7 @@
 use super::{
     Reject, Result,
     proof::Artifacts,
-    units::{Q, Units, exact_basis_split},
+    units::{Q, Shares, Units},
 };
 use crate::{
     Id, digest,
@@ -17,8 +17,13 @@ use std::collections::BTreeSet;
 use zeroize::{Zeroize, Zeroizing};
 pub const MAX_HISTORIES: usize = 2;
 pub const MAX_CLAIMS: usize = 4096;
+/// One private claim may name an entire retained commission prefix. The ledger
+/// statically joins its lifetime block limit to this same 4096-record ceiling;
+/// single genesis/funding/move issuances remain <=MAX. Private splitting only
+/// partitions these quantities; Mature merging remains asset bounded.
+pub const MAX_CLAIM_SHARES: u128 = MAX_CLAIMS as u128 * super::units::MAX as u128;
 /// Two histories plus the two independent authenticated lineage IDs.
-pub const MAX_METADATA_BYTES: usize = 105 + 64 * MAX_HISTORIES + 32 * 2;
+pub const MAX_METADATA_BYTES: usize = 113 + 72 * MAX_HISTORIES + 32 * 2;
 pub const MAX_CLAIM_BYTES: usize = 102 + MAX_METADATA_BYTES;
 /// Largest shape: RequestMove, one input and two outputs, all full metadata.
 pub const MAX_STATEMENT_BYTES: usize =
@@ -74,16 +79,16 @@ impl Class {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exposure {
     pub history: Id,
-    pub basis: Units,
+    pub basis: Shares,
     pub accounted: Units,
     pub paid: Units,
     pub debt: Units,
 }
 impl Exposure {
-    pub fn new(history: Id, basis: Units) -> Self {
+    pub fn new(history: Id, basis: impl Into<Shares>) -> Self {
         Self {
             history,
-            basis,
+            basis: basis.into(),
             accounted: Units::ZERO,
             paid: Units::ZERO,
             debt: Units::ZERO,
@@ -100,7 +105,7 @@ pub struct Metadata {
     pub pool: Id,
     pub role: Role,
     pub class: Class,
-    pub units: Units,
+    pub units: Shares,
     pub effective_height: u64,
     pub maturity_seconds: u128,
     pub reservation: Id,
@@ -116,6 +121,7 @@ impl Metadata {
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.pool == [0; 32]
             || self.effective_height == 0
+            || self.units.get() > MAX_CLAIM_SHARES
             || self.exposures.len() > MAX_HISTORIES
             || ((self.class.is_shares() || self.class.is_reserved())
                 && (self.units == Units::ZERO || self.maturity_seconds != 0))
@@ -128,7 +134,7 @@ impl Metadata {
                     || self.target_lineage != [0; 32]
                     || self.move_lineage != [0; 32]))
             || (self.class == Class::Mature
-                && (self.units.get() >= Q
+                && (self.units.get() >= u128::from(Q)
                     || self.maturity_seconds != 0
                     || !self.exposures.is_empty()))
             || self.maturity_seconds > u128::from(u64::MAX) + u128::from(EXIT_SECONDS)
@@ -147,7 +153,18 @@ impl Metadata {
         {
             return Err(Reject::Bounds);
         }
-        let mut b = b"DPCM\x05\x00".to_vec();
+        if !matches!(
+            self.class,
+            Class::Pending
+                | Class::Committed
+                | Class::Active
+                | Class::Reserved
+                | Class::TargetReserved
+                | Class::MoveReserved
+        ) {
+            self.units.units()?;
+        }
+        let mut b = b"DPCM\x06\x00".to_vec();
         b[5] = u8::from(self.target_lineage != [0; 32])
             | (u8::from(self.move_lineage != [0; 32]) << 1);
         b.extend(self.pool);
@@ -165,6 +182,7 @@ impl Metadata {
         for e in &self.exposures {
             if e.history == [0; 32]
                 || e.basis == Units::ZERO
+                || e.basis.get() > MAX_CLAIM_SHARES
                 || previous.is_some_and(|p| p >= e.history)
                 || (self.class != Class::Resolved
                     && (e.accounted != Units::ZERO
@@ -189,22 +207,22 @@ impl Metadata {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 105 || b.len() > MAX_METADATA_BYTES || &b[..5] != b"DPCM\x05" || b[5] > 3 {
+        if b.len() < 113 || b.len() > MAX_METADATA_BYTES || &b[..5] != b"DPCM\x06" || b[5] > 3 {
             return Err(Reject::Encoding);
         }
-        let count = b[104] as usize;
-        if count > MAX_HISTORIES || b.len() != 105 + 64 * count + 32 * b[5].count_ones() as usize {
+        let count = b[112] as usize;
+        if count > MAX_HISTORIES || b.len() != 113 + 72 * count + 32 * b[5].count_ones() as usize {
             return Err(Reject::Encoding);
         }
-        let exposures = b[105..105 + 64 * count]
-            .chunks_exact(64)
+        let exposures = b[113..113 + 72 * count]
+            .chunks_exact(72)
             .map(|e| {
                 Ok(Exposure {
                     history: e[..32].try_into().unwrap(),
-                    basis: Units::decode(&e[32..40])?,
-                    accounted: Units::decode(&e[40..48])?,
-                    paid: Units::decode(&e[48..56])?,
-                    debt: Units::decode(&e[56..64])?,
+                    basis: Shares::decode(&e[32..48])?,
+                    accounted: Units::decode(&e[48..56])?,
+                    paid: Units::decode(&e[56..64])?,
+                    debt: Units::decode(&e[64..72])?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -231,12 +249,12 @@ impl Metadata {
                 13 => Class::EntryResidual,
                 _ => return Err(Reject::Encoding),
             },
-            units: Units::decode(&b[40..48])?,
-            effective_height: u64::from_le_bytes(b[48..56].try_into().unwrap()),
-            maturity_seconds: u128::from_le_bytes(b[56..72].try_into().unwrap()),
-            reservation: b[72..104].try_into().unwrap(),
+            units: Shares::decode(&b[40..56])?,
+            effective_height: u64::from_le_bytes(b[56..64].try_into().unwrap()),
+            maturity_seconds: u128::from_le_bytes(b[64..80].try_into().unwrap()),
+            reservation: b[80..112].try_into().unwrap(),
             target_lineage: if b[5] & 1 != 0 {
-                b[105 + 64 * count..137 + 64 * count].try_into().unwrap()
+                b[113 + 72 * count..145 + 72 * count].try_into().unwrap()
             } else {
                 [0; 32]
             },
@@ -546,7 +564,7 @@ impl Statement {
             let metadata = &self.outputs[0].1;
             if metadata.class != Class::PendingEntry
                 || metadata.reservation != self.entitlement
-                || metadata.units.get() % Q != 0
+                || metadata.units.get() % u128::from(Q) != 0
                 || self.principal_atoms()? == 0
             {
                 return Err(Reject::Encoding);
@@ -636,14 +654,14 @@ impl Statement {
             return Ok(0);
         }
         let metadata = &self.outputs.first().ok_or(Reject::Encoding)?.1;
-        if metadata.class != Class::PendingEntry || metadata.units.get() % Q != 0 {
+        if metadata.class != Class::PendingEntry || metadata.units.get() % u128::from(Q) != 0 {
             return Err(Reject::Encoding);
         }
-        Ok(metadata.units.get() / Q)
+        Ok(metadata.units.units()?.get() / Q)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPCS\x07\x00".to_vec();
+        let mut b = b"DPCS\x08\x00".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -704,7 +722,7 @@ impl Statement {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x07\x00" {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x08\x00" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {
@@ -1386,7 +1404,8 @@ impl Drop for Witness {
 
 /// Exact proportional split preserves each exposure in its historical basis.
 /// It selects no native request or settlement authority.
-pub fn split_metadata(input: &Metadata, left: Units) -> Result<Vec<Metadata>> {
+pub fn split_metadata(input: &Metadata, left: impl Into<Shares>) -> Result<Vec<Metadata>> {
+    let left = left.into();
     if !input.class.is_shares() || left == Units::ZERO || left >= input.units {
         return Err(Reject::Bounds);
     }
@@ -1400,7 +1419,7 @@ pub fn split_metadata(input: &Metadata, left: Units) -> Result<Vec<Metadata>> {
         .zip(&mut a.exposures)
         .zip(&mut b.exposures)
     {
-        x.basis = exact_basis_split(old.basis, left, input.units)?;
+        x.basis = old.basis.exact_split(left, input.units)?;
         y.basis = old.basis.checked_sub(x.basis)?;
     }
     a.encode()?;
