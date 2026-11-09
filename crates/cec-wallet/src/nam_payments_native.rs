@@ -1070,13 +1070,26 @@ impl Run {
             } else {
                 None
             };
+        let swap_fund_continuation =
+            if let Some(selected) = std::env::var_os("CEC_SWAPS_S06_FUND_CONTINUATION") {
+                let selected = PathBuf::from(selected);
+                need(
+                    self.swaps_s06_journey()
+                        && n == 2
+                        && selected == owner.join("swap-fund-continuation.json"),
+                    "S06_EXACT_FUND_CONTINUATION_SELECTION",
+                )?;
+                Some(pin(&selected)?)
+            } else {
+                None
+            };
         Ok(
             json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),"socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][if self.s06_journey() {1} else {n}]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"swap_claim_continuation":swap_claim_continuation,"swap_external":if (self.s05_journey() || self.swaps_s06_journey()) && self.owner(n).join("swap-external-selection.json").exists(){Some(pin(&self.owner(n).join("swap-external-selection.json"))?)}else{None},"escrow_worker":if self.swaps_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
+            "requests":null,"swap_claim_continuation":swap_claim_continuation,"swap_fund_continuation":swap_fund_continuation,"swap_external":if (self.s05_journey() || self.swaps_s06_journey()) && self.owner(n).join("swap-external-selection.json").exists(){Some(pin(&self.owner(n).join("swap-external-selection.json"))?)}else{None},"escrow_worker":if self.swaps_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
         )
     }
     pub(super) fn services(&self, config: &Value) -> Check<PndrOwnerServices> {

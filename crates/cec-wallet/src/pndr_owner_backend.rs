@@ -166,7 +166,7 @@ pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) seal_worker: Arc<PinnedSealWorker>,
     pub(crate) escrow_worker: Option<Arc<crate::pndr_request_worker::PinnedRequestWorker>>,
     pub(crate) swap_external: Option<crate::pndr_owner_runtime::PinnedFile>,
-    pub(crate) swap_claim_continuation: Option<claim_continuation::ClaimContinuation>,
+    pub(crate) swap_original_continuation: Option<claim_continuation::OriginalContinuation>,
     pub(crate) owner_directory: PathBuf,
     pub(crate) seal_timeout: Duration,
     pub(crate) proof_timeout: Duration,
@@ -3837,7 +3837,7 @@ impl PndrOwnerBackend {
                     .store
                     .pndr_outbox(&operation.native_command)?
                     .is_some();
-                if self.config.swap_claim_continuation.is_some() && !has_outbox {
+                if self.config.swap_original_continuation.is_some() && !has_outbox {
                     return Err(WalletError::RecoveryGuarded);
                 }
                 if has_outbox {
@@ -3876,11 +3876,16 @@ impl PndrOwnerBackend {
                     // checks its proof, frames, locks and current publication
                     // before obtaining fresh protection and ordinary ESCAPE.
                     // Absence from history alone never authorizes a resend.
-                    if let Some(selected) = self.config.swap_claim_continuation.as_mut() {
+                    if let Some(selected) = self.config.swap_original_continuation.as_mut() {
                         // A selected original release never falls back to Begin
                         // or an unprotected stage. consume requires the exact
                         // proved, initially protected outbox before its one use.
-                        selected.consume(&mut self.wallet, &mut self.view, &operation)?;
+                        selected.consume(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &operation,
+                            self.services.trusted_now()?,
+                        )?;
                     } else if self
                         .wallet
                         .store
@@ -4204,7 +4209,7 @@ impl Backend for PndrOwnerBackend {
     ) -> std::result::Result<RuntimeResponse, ActorError> {
         if self
             .config
-            .swap_claim_continuation
+            .swap_original_continuation
             .as_ref()
             .is_some_and(|selected| !selected.allows(&request.command))
         {
