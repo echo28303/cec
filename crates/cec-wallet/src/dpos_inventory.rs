@@ -1952,14 +1952,12 @@ fn audit_ordinary_inventory(
     if metadata.seed_only_guard || metadata.contradiction_guard {
         return Err(WalletError::RecoveryGuarded);
     }
+    // The ordinary importer owns sequence, key-ring and progress closure. A
+    // self-recipient is still a recipient: its accepted delivery must also join
+    // the retained sender frame below, independently of sender completion.
+    audit_joint_deliveries(store)?;
     let progress = store.pndr_progress()?;
-    if progress.delivered != 0
-        || progress.reconciled != 0
-        || progress.completed != 0
-        || !progress.cursor.is_empty()
-    {
-        return Err(WalletError::RecoveryGuarded);
-    }
+    let mut self_deliveries = BTreeSet::new();
     let secret = crate::nam_spending_secret(&*store.seed_copy()?)?;
     let owner = cec_nam::note::FieldBytes::from_field(
         cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Crypto)?,
@@ -2088,9 +2086,8 @@ fn audit_ordinary_inventory(
                 if payload.opening.owner != owner {
                     continue;
                 }
-                // Sender change is the supported local continuation. Recipient
-                // intake remains outside this closed component inventory.
-                if retained.role != 2 || payload.opening.asset != cec_nam::note::NATIVE {
+                if !matches!(retained.role, 1 | 2) || payload.opening.asset != cec_nam::note::NATIVE
+                {
                     return Err(WalletError::RecoveryGuarded);
                 }
                 let cm = payload
@@ -2118,7 +2115,7 @@ fn audit_ordinary_inventory(
                         .encode()
                         .map_err(|_| WalletError::Note)?
                         .to_vec(),
-                    internal: true,
+                    internal: retained.role == 2,
                     position: *position,
                 };
                 let association = pndr_import::ImportAssociation {
@@ -2133,6 +2130,46 @@ fn audit_ordinary_inventory(
                     accepted_height: at.0,
                     accepted_state: view.state_hash_at(at.0)?,
                 };
+                if retained.role == 1 {
+                    let leg = request
+                        .legs
+                        .get(retained.leg.ok_or(WalletError::Artifact)?)
+                        .ok_or(WalletError::Artifact)?;
+                    let frame = store
+                        .pndr_frame(
+                            &request.command,
+                            usize::from(payload.output_index),
+                            cec_crypto::pndr_nd1::Purpose::Delivery,
+                        )?
+                        .ok_or(WalletError::Artifact)?;
+                    let sequence = store
+                        .pndr_find_delivery(&frame)?
+                        .ok_or(WalletError::History)?;
+                    let delivered = store.pndr_delivery(sequence)?;
+                    let imported = store.pndr_delivery_state(sequence)?;
+                    let context = cec_crypto::pndr_nd1::Context::decode(&leg.recipient.context)
+                        .map_err(|_| WalletError::Artifact)?;
+                    if context.role() != 1
+                        || delivered.frame != frame
+                        || imported.disposition != pndr_import::ImportDisposition::Imported
+                        || imported.nullifier != Some(nf)
+                        || imported.next_payment
+                            != store
+                                .payment_position(&outbox.tx)?
+                                .ok_or(WalletError::History)?
+                                .global_index
+                        || !store.pndr_ring()?.iter().any(|grant| {
+                            grant.context == leg.recipient.context
+                                && grant.seed.is_some()
+                                && grant.recipient == owner.bytes()
+                                && grant.delivery_key == payload.association.delivery_key
+                                && grant.recovery_key == payload.association.recovery_key
+                        })
+                        || !self_deliveries.insert(sequence)
+                    {
+                        return Err(WalletError::History);
+                    }
+                }
                 if owned.insert(nf, (note, association)).is_some() {
                     return Err(WalletError::History);
                 }
@@ -2143,14 +2180,23 @@ fn audit_ordinary_inventory(
             break;
         }
     }
+    // This closed component admits only the fully joined self-recipient
+    // deliveries above. Unexplained, pending or extra delivery records do not
+    // become an archive success merely because an owned opening exists.
+    if progress.delivered != self_deliveries.len() as u64
+        || progress.completed != progress.delivered
+        || (1..=progress.delivered).any(|sequence| !self_deliveries.contains(&sequence))
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
     if metadata.intent_count != commands.len() as u64
         || metadata.operation_count != operations.len() as u64
         || u64::from(metadata.active_ordinary) != pending_count
     {
         return Err(WalletError::History);
     }
-    // Every retained note is either the exact confirmed payout or the normal
-    // sender's exact confirmed change. No foreign opening is required or added.
+    // Every retained note is an exact payout, sender change or authenticated
+    // self-recipient output. No foreign opening is required or added.
     let mut expected_rows = BTreeMap::new();
     for (nf, (note, association)) in owned.iter() {
         if view.commitment(note.position)? != note.commitment

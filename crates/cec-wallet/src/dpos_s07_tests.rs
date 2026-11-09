@@ -2082,16 +2082,18 @@ fn genuine_queued_security_move_admission_and_positive_completion() {
 }
 
 /// Fresh current-context QN01 join. The historical failed witness above stays retained.
-#[cfg(feature = "local-fault-tests")]
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
 #[test]
-#[ignore = "QN01 retained H15 success; full owner archive is blocked by direct-fee fixture history; no routine rerun"]
+#[ignore = "QN01 one-use signed component; latest allowance consumed at H5; no routine or replacement run"]
 fn qn01_genuine_emitted_completion_owner_and_archive() {
-    use cec_nam::proof::{NoteTree, SpendWitness, TransferKind};
     const PRINCIPAL: u64 = 49_000_000_000_000;
     const FEE: u64 = 100_000_000_000_000;
     const SELECTED: u64 = 4_100_000_000_000;
     let started = Instant::now();
-    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/s07-qn01");
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/s07-qn01-integration");
     let root = parent.canonicalize().unwrap().join(format!(
         "qn01-owner-{}-{}",
         std::process::id(),
@@ -2130,9 +2132,25 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
         .into_iter()
         .find(|p| *p != core.own_pool && state.commission_rate(*p).unwrap() == 0)
         .unwrap();
-    let mut store = fresh(&root.join("later"), &initial, seeds[1]);
+    let mut sender = qn_sender::Sender::new(&core, &root.join("later"), seeds[1]);
+    // First signed block consumes the sole full-history allowance. Never overwrite.
+    qn_sender::private(
+        &parent.canonicalize().unwrap().join("signing-allowance"),
+        root.to_str().unwrap().as_bytes(),
+    );
+    eprintln!(
+        "S07_QN01_SIGNING_BEGINS allowance=1/1 root={}",
+        root.display()
+    );
     core.apply(None); // H1 establishes the signed prefix for the funded proof.
-    let liquid = entry::append_genesis_note(&mut store, &initial, later);
+    let liquid = sender
+        .wallet
+        .store
+        .nam_notes(None, 16)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.opening().unwrap().amount == 149_999_599_999_999)
+        .unwrap();
     assert_eq!(
         liquid.opening().unwrap().amount,
         150_000_000_000_000 - 1 - 400_000_000
@@ -2153,23 +2171,34 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
         0,
         &change,
     );
-    store.dpos_reserve(&plan).unwrap();
+    sender.wallet.store.dpos_reserve(&plan).unwrap();
     let prover = Prover::new(initial.descriptor().nam_artifacts()).unwrap();
     let funded = prover
         .fund_claim(
             initial.descriptor().nam_context(),
             &core.proofs,
             &deposit,
-            store.dpos_funding_witnesses(&plan).unwrap(),
+            sender.wallet.store.dpos_funding_witnesses(&plan).unwrap(),
             std::slice::from_ref(&change),
             0,
         )
         .unwrap();
     core.proof_count += 1;
-    store.dpos_retain_candidate(&plan, &funded).unwrap();
+    sender
+        .wallet
+        .store
+        .dpos_retain_candidate(&plan, &funded)
+        .unwrap();
     core.apply(Some(&funded)); // H2; entry emits H5, takes effect E7.
-    let change_note = entry::confirm_funded(&mut core, &mut store, later, &plan, &funded, &change);
-    let pending_entry = claim(&mut store, &plan, 0);
+    let change_note = entry::confirm_funded(
+        &mut core,
+        &mut sender.wallet.store,
+        later,
+        &plan,
+        &funded,
+        &change,
+    );
+    let pending_entry = claim(&mut sender.wallet.store, &plan, 0);
     let mut incumbent_store = fresh(&root.join("incumbent"), &initial, seeds[2]);
     let entitlement = initial
         .descriptor()
@@ -2198,33 +2227,8 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
         core.apply(None);
     }
     let promised_entry = core.ledger.staking().unwrap().authority_at(7).unwrap();
-    let tree = NoteTree::new(
-        &core
-            .ledger
-            .commitments()
-            .iter()
-            .map(|c| FieldBytes::new(*c).unwrap())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let remaining = Opening::new(NATIVE, change.amount - FEE, owner(later)).unwrap();
-    let bytes = prover
-        .build(
-            initial.descriptor().nam_context(),
-            TransferKind::Payment,
-            vec![
-                SpendWitness::new(
-                    change,
-                    later.field(),
-                    tree.membership(change_note.position as u32).unwrap(),
-                )
-                .unwrap(),
-            ],
-            std::slice::from_ref(&remaining),
-            FEE,
-        )
-        .unwrap();
-    let fee_payment = Candidate::decode(&bytes).unwrap();
+    sender.bootstrap(&core);
+    let (fee_payment, remaining) = sender.payment(&core, &change_note, FEE);
     core.proof_count += 1;
     core.apply(Some(&fee_payment)); // H6: funded ordinary fee, old authority.
     assert!(core.ledger.spends().contains_key(&change_note.nullifier));
@@ -2234,9 +2238,10 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
     );
     core.apply(None); // E7 entry uses the already emitted H5 authority.
     assert!(core.ledger.staking().unwrap().authority_at(7).unwrap() == promised_entry);
+    sender = sender.confirm_and_reopen(&core, &change_note, &remaining);
     let realize = entry::entry_continuation(&core, later, pending_entry, Action::RealizeEntry);
-    let realized = commit(&mut core, &mut store, &realize); // H8
-    let active = claim(&mut store, &realized, 0);
+    let realized = commit(&mut core, &mut sender.wallet.store, &realize); // H8
+    let active = claim(&mut sender.wallet.store, &realized, 0);
     assert_eq!(assets(&core, &active.metadata), active.metadata.units);
     let movement = crate::dpos_move::prepare_dpos_move_request(
         core.ledger.staking().unwrap(),
@@ -2260,8 +2265,8 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
         )
         .is_err()
     );
-    let moved = commit(&mut core, &mut store, &movement); // H9; same owner proof.
-    let pending = claim(&mut store, &moved, 1);
+    let moved = commit(&mut core, &mut sender.wallet.store, &movement); // H9; same owner proof.
+    let pending = claim(&mut sender.wallet.store, &moved, 1);
     core.apply(None); // H10: the request actually emits for E12.
     let state = core.ledger.staking().unwrap();
     let (effective, quote) = state
@@ -2365,8 +2370,8 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
         core.ledger.root(),
     )
     .unwrap();
-    let realized = commit(&mut core, &mut store, &realization); // H13
-    let destination_claim = claim(&mut store, &realized, 0);
+    let realized = commit(&mut core, &mut sender.wallet.store, &realization); // H13
+    let destination_claim = claim(&mut sender.wallet.store, &realized, 0);
     assert!(destination_claim.owner() == owner(later));
     assert_eq!(destination_claim.metadata.pool, destination);
     assert_eq!(destination_claim.metadata.units, x);
@@ -2440,13 +2445,13 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
         "source_basis":assessment.basis.get(),"collected":assessment.collected.get(),"treasury":treasury.get(),
         "incumbent_whole":whole.get(),"incumbent_parts":parts.get(),"reward_commission":commission_rows
     })).unwrap()).unwrap();
-    public_positions(&mut store, &mut core);
+    public_positions(&mut sender.wallet.store, &mut core);
     public_positions(&mut incumbent_store, &mut core);
     let replay = Instant::now();
     core.replay_and_reopen();
     let replay_ms = replay.elapsed().as_millis();
     let archive = Instant::now();
-    let recovered = import(&root, "qn01-owner", &mut store, &mut core);
+    sender.complete_archive(&core);
     let incumbent_recovered = import(&root, "qn01-incumbent", &mut incumbent_store, &mut core);
     let archive_ms = archive.elapsed().as_millis();
     let report = serde_json::json!({"scope":"QN01 positive-backed component; quantized, not lossless", "H":10,"E":12,
@@ -2461,9 +2466,9 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
     .unwrap();
     eprintln!("S07_QN01_COMPONENT {report}");
     drop(incumbent_recovered);
-    drop(recovered);
+
     drop(incumbent_store);
-    drop(store);
+    drop(sender);
     drop(core);
     assert!(started.elapsed() < Duration::from_secs(600));
 }
@@ -2560,4 +2565,51 @@ fn qn01_retained_financial_and_archive_observation_only() {
     drop(later);
     drop(core);
     assert!(started.elapsed() < Duration::from_secs(600));
+}
+
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_qn01_sender.rs"]
+mod qn_sender;
+
+/// No signed block or monetary operation. This checks the real protected
+/// initialization, keys, provider handlers and archive/publication capability
+/// before the sole full-history allowance can be consumed.
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[test]
+#[ignore = "QN01 prerequisite only; zero signed history"]
+fn qn01_protected_sender_setup_before_signing() {
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.local/s07-qn01-integration")
+        .canonicalize()
+        .unwrap();
+    let root = parent.join(format!(
+        "setup-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    eprintln!("S07_QN01_SETUP root={} signed_blocks=0", root.display());
+    let mut seeds = [[0; 32]; 3];
+    for seed in &mut seeds {
+        rand_core::OsRng.fill_bytes(seed);
+    }
+    let [old, later, operator] = seeds.map(|s| crate::nam_spending_secret(&s).unwrap());
+    let core = Core::new_s07_p4_fee(&root, old, later, operator);
+    let mut sender = qn_sender::Sender::new(&core, &root.join("later"), seeds[1]);
+    sender.bootstrap(&core);
+    assert_eq!(core.ledger.height(), 0);
+    assert_eq!(sender.wallet.store.nam_notes(None, 16).unwrap().len(), 1);
+    qn_sender::private(
+        &root.join("setup-result.json"),
+        b"{\"protected_initialization_and_publication\":true,\"signed_blocks\":0}",
+    );
 }

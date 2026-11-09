@@ -152,6 +152,11 @@ pub(super) fn capacity(work: &Path) -> w::Capacity {
     }
 }
 pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
+    if pndr_mailbox::in_process::component_binding().is_some() {
+        return l::current_local_root(work).is_some()
+            && matches!(operation, 1 | 2 | 3 | 4 | 17 | 18 | 21 | 23 | 24 | 34 | 35);
+    }
+
     if l::current_local_root(work).is_some_and(|root| l::is_current_same_pair_recovery_root(&root))
     {
         // Selected same-pair fixtures permit original factor rebind and
@@ -1507,87 +1512,112 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         l::current_local_root(&driver.sender.work).ok_or(Error::Denied)
     })?;
     let (receive, change, selected_origin) = preflight::at(Stage::WorkflowOwnerKeyBinding, || {
-        Ok(if driver.replacement.is_some() {
-            let (receive, change, origin) = s30::workflow_keys(
-                driver,
-                completed.as_ref().and_then(|digests| digests[0].first()),
-            )?;
-            (receive, change, Some(origin))
-        } else if run == Path::new(l::PRIVATE_NAM_S09) || w03_staged::is_root(&run) {
-            let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
-            let change = l::read(&owner.join("original-change-key-cipher"), 65536)?.to_vec();
-            l::need(driver.route_sender_key == Some(p::hash(&change, &driver.sender.m)))?;
-            let receive = if sender_only {
-                Vec::new()
-            } else {
-                let route = driver.active_route.ok_or(Error::Denied)?;
-                let key = l::read(
-                    &owner
-                        .join("routes")
-                        .join(hex_id(&route))
-                        .join("original-receive-key-cipher"),
-                    65536,
-                )?
-                .to_vec();
-                l::need(p::hash(&key, &driver.sender.m) == route)?;
-                key
-            };
-            let origin = u64::from_be_bytes(
-                l::read(&run.join("funding-origin"), 8)?
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Invalid)?,
-            );
-            (receive, change, Some(origin))
-        } else {
-            let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
-            let owner = ["p", "q", "r"]
-                .iter()
-                .position(|name| driver.sender.work == run.join(name).join("send"))
-                .ok_or(Error::Denied)?;
-            let target = if sender_only {
-                owner
-            } else if driver.active_route.is_some() {
-                plan.owners
-                    .iter()
-                    .position(|candidate| {
-                        l::read(&candidate.original, 160).is_ok_and(|raw| {
-                            raw.as_slice() == driver.recipient.pair.original.as_slice()
-                        })
-                    })
-                    .ok_or(Error::Denied)?
-            } else if run == Path::new(l::PRIVATE_NAM_S09) && owner == 1 {
-                0
-            } else {
-                owner + 1
-            };
-            l::need(target < plan.owners.len())?;
-            let receive = if sender_only {
-                Vec::new()
-            } else {
-                l::read(&plan.owners[target].receive, 65536)?.to_vec()
-            };
-            let change = l::read(&plan.owners[owner].change, 65536)?.to_vec();
-            l::need(
-                driver.sender.pair.original.as_slice()
-                    == l::read(&plan.owners[owner].original, 160)?.as_slice(),
-            )?;
-            if completed.is_some() && !sender_only {
+        Ok(
+            if let Some((component_root, session)) = pndr_mailbox::in_process::component_binding() {
+                let scope =
+                    pndr_mailbox::pndr_in_process::ComponentScope::open(&component_root, session)
+                        .map_err(|_| Error::Denied)?;
                 l::need(
-                    driver.recipient.pair.original.as_slice()
-                        == l::read(&plan.owners[target].original, 160)?.as_slice(),
+                    scope.original() == driver.sender.pair.original
+                        && scope.original() == driver.recipient.pair.original
+                        && run == component_root
+                        && !sender_only,
                 )?;
-            }
-            let origin = {
-                Some(u64::from_be_bytes(
+                let receive = scope
+                    .read(&component_root.join("original-receive-key-cipher"), 65536)
+                    .map_err(|_| Error::IntegrityFailure)?;
+                let change = scope
+                    .read(&component_root.join("original-change-key-cipher"), 65536)
+                    .map_err(|_| Error::IntegrityFailure)?;
+                let origin = u64::from_be_bytes(
+                    l::read(&component_root.join("funding-origin"), 8)?
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Invalid)?,
+                );
+                (receive, change, Some(origin))
+            } else if driver.replacement.is_some() {
+                let (receive, change, origin) = s30::workflow_keys(
+                    driver,
+                    completed.as_ref().and_then(|digests| digests[0].first()),
+                )?;
+                (receive, change, Some(origin))
+            } else if run == Path::new(l::PRIVATE_NAM_S09) || w03_staged::is_root(&run) {
+                let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
+                let change = l::read(&owner.join("original-change-key-cipher"), 65536)?.to_vec();
+                l::need(driver.route_sender_key == Some(p::hash(&change, &driver.sender.m)))?;
+                let receive = if sender_only {
+                    Vec::new()
+                } else {
+                    let route = driver.active_route.ok_or(Error::Denied)?;
+                    let key = l::read(
+                        &owner
+                            .join("routes")
+                            .join(hex_id(&route))
+                            .join("original-receive-key-cipher"),
+                        65536,
+                    )?
+                    .to_vec();
+                    l::need(p::hash(&key, &driver.sender.m) == route)?;
+                    key
+                };
+                let origin = u64::from_be_bytes(
                     l::read(&run.join("funding-origin"), 8)?
                         .as_slice()
                         .try_into()
                         .map_err(|_| Error::Invalid)?,
-                ))
-            };
-            (receive, change, origin)
-        })
+                );
+                (receive, change, Some(origin))
+            } else {
+                let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
+                let owner = ["p", "q", "r"]
+                    .iter()
+                    .position(|name| driver.sender.work == run.join(name).join("send"))
+                    .ok_or(Error::Denied)?;
+                let target = if sender_only {
+                    owner
+                } else if driver.active_route.is_some() {
+                    plan.owners
+                        .iter()
+                        .position(|candidate| {
+                            l::read(&candidate.original, 160).is_ok_and(|raw| {
+                                raw.as_slice() == driver.recipient.pair.original.as_slice()
+                            })
+                        })
+                        .ok_or(Error::Denied)?
+                } else if run == Path::new(l::PRIVATE_NAM_S09) && owner == 1 {
+                    0
+                } else {
+                    owner + 1
+                };
+                l::need(target < plan.owners.len())?;
+                let receive = if sender_only {
+                    Vec::new()
+                } else {
+                    l::read(&plan.owners[target].receive, 65536)?.to_vec()
+                };
+                let change = l::read(&plan.owners[owner].change, 65536)?.to_vec();
+                l::need(
+                    driver.sender.pair.original.as_slice()
+                        == l::read(&plan.owners[owner].original, 160)?.as_slice(),
+                )?;
+                if completed.is_some() && !sender_only {
+                    l::need(
+                        driver.recipient.pair.original.as_slice()
+                            == l::read(&plan.owners[target].original, 160)?.as_slice(),
+                    )?;
+                }
+                let origin = {
+                    Some(u64::from_be_bytes(
+                        l::read(&run.join("funding-origin"), 8)?
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| Error::Invalid)?,
+                    ))
+                };
+                (receive, change, origin)
+            },
+        )
     })?;
     preflight::at(Stage::WorkflowOwnerKeyBinding, || {
         l::need(receive.len() == recipient_key as usize && change.len() == sender_key as usize)

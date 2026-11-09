@@ -1047,24 +1047,48 @@ the incumbent archive. The complete moved-owner archive remains an explicit
 fixture gate; neither missing rows nor an opening are fabricated. Exact results
 and timings belong to the appended P4 report.
 
-The subsequently authorized fresh archive component stopped **before signing**
-at the maintained sender boundary. The existing `dpos_redeem_spend` component
-helper uses the real reserve/retain store methods, but supplies synthetic delivery
-DATA and constructs accepted import associations itself. It therefore cannot
-satisfy the new requirement to confirm through the maintained sender without
-hand-inserted acceptance. Production `pndr_inspect_inclusion` and
-`pndr_complete_nam_changes` require a protected `VerifiedIncremental` selection,
-exact private generation, authenticated frames and note eligibility. The fixture's
-`component_create` store has no native joint head; its genuine `VerifiedReplay`
-cannot supply that protected capability. The lower-level store methods do not
-replace these checks. The one-output self-payment also requires its real recipient
-intake: the closed component inventory currently accepts owned sender change,
-not a self-recipient leg. No output, fee or funding was changed to evade either
-boundary. A maintained in-process path preserving those checks is the missing
-prerequisite; no new economic decision is needed. The fixture correction and
-fresh full-archive endpoint remain unimplemented/unrun, and the one fresh signed
-history allowance is unused. The original financial success, full-test FAIL and
-incumbent observation retain their original identities and scope.
+The first authorized archive continuation stopped **before signing** because the
+component store could not supply a protected private selection or authenticated
+self-recipient intake. That published refusal and the original financial success,
+full-test FAIL and incumbent observation retain their original identities.
+
+The maintained in-process join now initializes and advances a genuine protected
+joint head from independently authenticated genesis/history. Its byte transport
+runs the existing provider Store and coordinator Driver synchronously, including
+fresh audits, signed enrollments, two-copy protection, durable publication and
+ESCAPE. A pinned separate-library ABI bridges the existing dependency graphs;
+it creates no daemon, socket listener or provider-availability claim. Component
+filesystem selection is only a private path boundary, never monetary authority.
+The archive worker shares its normal enrollment and cryptographic validators.
+
+The fixture's direct H6 proof shortcut is removed. It calls ordinary sender
+preparation, capacity checks, proof retention, frame sealing, protected release
+and native confirmation for the exact self-payment. Sender completion and recipient
+intake remain distinct, use fresh private generations and reconcile the same
+candidate on retry. The ordinary inventory audit joins each self-recipient note
+to its real enrolled key, retained frame, authenticated inclusion and completed
+intake. It does not classify the recipient output as change. Scalar protection
+and capacity adapters reuse the maintained validators rather than introducing
+fixture-issued permits. The archive check is wired to export ordinary sender,
+recipient and staking history together, with independent initialization and no
+source wallet/keyring/cache access.
+
+The one authorized fresh history consumed its allowance at H1 and stopped after
+H5, before H6 payment preparation: protected incremental replay froze the source
+files while the S07 evidence verifier still selected the original directory.
+The correction binds both verifiers to one complete frozen closure under the
+same authenticated genesis and executable pin. Prior block/commit bytes must
+match retained hashes; validator semantics remain signature/hash verified and
+their selected originals remain retained. Existing height, byte, publication
+budget and deadline limits apply. Retained H5 observation and H15 protected
+suffix/selected-originals replay pass without new signatures or payments.
+
+The stopped fixture retained no native signing keys, so it cannot safely sign
+H6 onward. **The maintained self-payment/confirmation/intake and complete moved-owner
+archive endpoints remain unverified.** The zero-block protected setup passed;
+the fresh full component remains FAIL and its allowance is consumed (1/1).
+No replacement history was started. Exact identities, timings and remaining
+gates are in the appended P4 continuation. QN01 remains REPAIRED_AT_SCOPE.
 
 These checks support the source argument; they are not exhaustive histories or
 formal verification. True zero source, destination insolvency/zero supply,

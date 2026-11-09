@@ -1065,6 +1065,45 @@ impl ApplicationGenesis {
         Ok(genesis)
     }
 
+    /// Select one complete frozen replay source for both the native observer
+    /// and the ledger's evidence verifier. This changes no genesis or verdict:
+    /// both verifiers still authenticate the bytes against the original pin.
+    /// Only the incremental adapter calls this after capturing its input.
+    pub(crate) fn for_component_history(
+        &self,
+        engine_genesis: &Path,
+        blocks: &Path,
+    ) -> Result<(Self, Arc<cec_ledger::evidence_verifier::EvidenceVerifier>), BootstrapError> {
+        if !self.ledger.descriptor().dpos_s07_core()
+            || self.ledger.descriptor().network_admission_allowed()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        let verifier = Arc::new(
+            cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
+                self.native_executable().ok_or(BootstrapError::Contract)?,
+                engine_genesis,
+                blocks,
+                self.engine_sha256,
+            )?,
+        );
+        let mut ledger = self.ledger.clone();
+        ledger.bind_evidence_verifier(verifier.clone())?;
+        Ok((
+            Self {
+                ledger,
+                crypto: self.crypto.clone(),
+                expected: self.expected.clone(),
+                app_state: self.app_state.clone(),
+                engine_sha256: self.engine_sha256,
+                transport_frame_bytes: self.transport_frame_bytes,
+                initialization_trust: self.initialization_trust.clone(),
+                native_executable: self.native_executable.clone(),
+            },
+            verifier,
+        ))
+    }
+
     /// Test-only live evidence execution with the same checked genesis and
     /// verifier pin as independent replay. This does not enable client admission.
     #[cfg(test)]

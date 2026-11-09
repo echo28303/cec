@@ -11,6 +11,7 @@ use std::{
 mod controls;
 pub(super) mod current_local;
 pub(super) mod delivery;
+pub(crate) mod in_process;
 mod multi_routes;
 pub(super) mod preflight;
 mod publication;
@@ -1419,9 +1420,20 @@ impl Driver {
     }
     fn invoke_owner(&self, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
-        let mut plan = match self.sender.pair.capacity {
-            w::Capacity::DposI5LocalV1 => b"PNDRS17A\x07".to_vec(),
-            w::Capacity::S28LocalV1 => b"PNDRS17A\x06".to_vec(),
+        let mut plan = if let Some((root, session)) = pndr_mailbox::in_process::component_binding()
+        {
+            l::need(
+                self.sender.pair.capacity == w::Capacity::DposI5LocalV1 && (2..=5).contains(&role),
+            )?;
+            let mut plan = b"PNDRS17A\x08".to_vec();
+            path_blob(&mut plan, &root)?;
+            plan.extend(session);
+            plan
+        } else {
+            match self.sender.pair.capacity {
+                w::Capacity::DposI5LocalV1 => b"PNDRS17A\x07".to_vec(),
+                w::Capacity::S28LocalV1 => b"PNDRS17A\x06".to_vec(),
+            }
         };
         plan.push(role);
         path_blob(&mut plan, &self.sender.original)?;
@@ -1464,6 +1476,9 @@ impl Driver {
         };
         let fd = self.owner_worker.as_raw_fd();
         let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+        if let Some((root, session)) = pndr_mailbox::in_process::component_binding() {
+            command.arg("--in-process").arg(root).arg(hex_id(&session));
+        }
         command
             .arg(input)
             .env_clear()

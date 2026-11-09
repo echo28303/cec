@@ -40,6 +40,66 @@ struct OpenedDelivery {
 }
 
 impl WalletV2 {
+    /// Confirm a retained ordinary candidate, then intake its own recipient
+    /// outputs through the same authenticated delivery path as an external
+    /// recipient. Each commit refreshes the private selection. An interruption
+    /// resumes this exact command; it creates no payment or replacement frame.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn pndr_complete_with_self_recipients(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        command: Id,
+        worker: &PinnedWorker,
+    ) -> Result<Vec<Id>> {
+        let inclusion = self.pndr_inspect_inclusion(view, crypto, command)?;
+        let mut notes = self.pndr_complete_nam_changes(view, inclusion, command, worker)?;
+        let outbox = self
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let frames = self
+            .store
+            .pndr_frames(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let owner = self.nam_owner()?;
+        for (index, output) in outbox.outputs.iter().enumerate() {
+            if output.role != 1 {
+                continue;
+            }
+            let expected = Payload::decode(&output.payload).map_err(|_| WalletError::Artifact)?;
+            if expected.opening.owner != owner {
+                continue;
+            }
+            let frame = &frames.get(index).ok_or(WalletError::Artifact)?.note;
+            // Reusing an exact retained delivery is DATA lookup only. Prepare
+            // below opens the real frame and verifies inclusion again.
+            let sequence = if let Some(sequence) = self.store.pndr_find_delivery(frame)? {
+                sequence
+            } else {
+                let mut cursor = b"CEC-NAM-SELF-INTAKE\x01".to_vec();
+                cursor.extend(command);
+                cursor.extend((index as u16).to_be_bytes());
+                self.pndr_intake(view, &cursor, frame, worker)?
+            };
+            let prepared = self.pndr_prepare(view, sequence, worker, crypto)?;
+            let note = prepared.note.as_ref().ok_or(WalletError::NotSynchronized)?;
+            if prepared.state.disposition != ImportDisposition::Imported
+                || note.internal
+                || note.origin != outbox.tx
+                || usize::from(note.output_index) != index
+                || note.opening()? != expected.opening
+            {
+                return Err(WalletError::Note);
+            }
+            let nullifier = note.nullifier;
+            self.pndr_commit(prepared)?;
+            self.refresh_view(view)?;
+            notes.push(nullifier);
+        }
+        Ok(notes)
+    }
+
     pub(super) fn pndr_context(
         &mut self,
         view: &mut VerifiedIncremental,
@@ -62,7 +122,11 @@ impl WalletV2 {
         }
         let height = view.height();
         let floors = [meta.observed_floor.as_ref(), meta.private_floor.as_ref()];
-        if floors.into_iter().flatten().any(|floor| floor.height > height) {
+        if floors
+            .into_iter()
+            .flatten()
+            .any(|floor| floor.height > height)
+        {
             return Err(WalletError::History);
         }
         let hashes = view

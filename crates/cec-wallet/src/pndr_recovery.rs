@@ -3516,6 +3516,7 @@ impl CheckedSenderArchive {
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) struct PinnedArchiveWorker {
     executable: File,
+    component: Option<cec_core::pndr_in_process::ComponentScope>,
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl PinnedArchiveWorker {
@@ -3552,7 +3553,65 @@ impl PinnedArchiveWorker {
         if <Id>::from(hash.finalize()) != expected {
             return Err(WalletError::Artifact);
         }
-        Ok(Self { executable })
+        Ok(Self {
+            executable,
+            component: None,
+        })
+    }
+    pub(crate) fn pin_in_process(
+        path: &Path,
+        expected: Id,
+        scope: cec_core::pndr_in_process::ComponentScope,
+    ) -> Result<Self> {
+        scope
+            .check_current()
+            .map_err(|_| WalletError::Permissions)?;
+        let mut worker = Self::pin(path, expected)?;
+        worker.component = Some(scope);
+        Ok(worker)
+    }
+
+    fn archive_authority(
+        &self,
+        path: &Path,
+        original: &Original,
+        capacity: cec_core::pndr_publication::Capacity,
+    ) -> Result<[std::path::PathBuf; 4]> {
+        let Some(scope) = &self.component else {
+            if local_archive_capacity(path)? != capacity {
+                return Err(WalletError::Artifact);
+            }
+            return s28_archive_authority(path, original);
+        };
+        scope
+            .check_current()
+            .map_err(|_| WalletError::Permissions)?;
+        if !scope.contains(path)
+            || scope.original() != original.0
+            || capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let endpoint = scope.root().join("p");
+        let paths = [
+            endpoint.join("enrollment"),
+            endpoint.join("original-recovery-kit"),
+            endpoint.join("sa/config"),
+            endpoint.join("sb/config"),
+        ];
+        let data = paths
+            .iter()
+            .map(|p| scope.read(p, 16384).map_err(|_| WalletError::Permissions))
+            .collect::<Result<Vec<_>>>()?;
+        cec_core::pndr_s28_grant::verify_local_archive_authority(
+            &original.0,
+            &data[0],
+            &data[1],
+            [&data[2], &data[3]],
+            capacity.identity(),
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        Ok(paths)
     }
     fn invoke(&self, root: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         if !matches!(role, 1 | 4 | 5 | 6 | 7 | 8) {
@@ -3601,17 +3660,36 @@ impl PinnedArchiveWorker {
             } else {
                 cec_core::pndr_publication::Capacity::S28LocalV1
             };
-            if local_archive_capacity(root)? != expected {
-                return Err(WalletError::Artifact);
-            }
-            authority = s28_archive_authority(root, &original)?;
+            authority = self.archive_authority(root, &original, expected)?;
             selected_paths.extend_from_slice(&paths[..2]);
             selected_paths.extend(authority.iter().map(|p| p.as_path()));
             selected_paths.extend_from_slice(&paths[2..]);
         } else {
             selected_paths.extend_from_slice(paths);
         }
-        let mut request = tag.to_vec();
+        let mut request = if let Some(scope) = &self.component {
+            scope
+                .check_current()
+                .map_err(|_| WalletError::Permissions)?;
+            if !scope.contains(root)
+                || selected_paths.iter().any(|p| !scope.contains(p))
+                || matches!(role, 2..=5) && !matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07")
+            {
+                return Err(WalletError::Permissions);
+            }
+            let mut raw = b"PNDRS17A\x08".to_vec();
+            let path = scope
+                .root()
+                .to_str()
+                .ok_or(WalletError::Permissions)?
+                .as_bytes();
+            raw.extend((path.len() as u32).to_be_bytes());
+            raw.extend(path);
+            raw.extend(scope.session());
+            raw
+        } else {
+            tag.to_vec()
+        };
         request.push(role);
         for path in selected_paths {
             let raw = path.to_str().ok_or(WalletError::Permissions)?.as_bytes();
@@ -3643,6 +3721,12 @@ impl PinnedArchiveWorker {
         let stderr = new(&stderr_path)?;
         let fd = self.executable.as_raw_fd();
         let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+        if let Some(scope) = &self.component {
+            command
+                .arg("--in-process")
+                .arg(scope.root())
+                .arg(hex::encode(scope.session()));
+        }
         command
             .arg(&request_path)
             .env_clear()
@@ -3799,10 +3883,7 @@ impl PinnedArchiveWorker {
         let limit = match capacity {
             cec_core::pndr_publication::Capacity::S28LocalV1
             | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
-                if local_archive_capacity(private_root)? != capacity {
-                    return Err(WalletError::Artifact);
-                }
-                s28_archive_authority(private_root, original)?;
+                self.archive_authority(private_root, original, capacity)?;
                 cec_core::pndr_publication::S28Local::CONTROL_PLAINTEXT_BYTES
             }
         };
@@ -3864,10 +3945,7 @@ impl PinnedArchiveWorker {
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<Zeroizing<Vec<u8>>> {
         {
-            if local_archive_capacity(private_root)? != capacity {
-                return Err(WalletError::Artifact);
-            }
-            s28_archive_authority(private_root, original)?;
+            self.archive_authority(private_root, original, capacity)?;
         }
         if cipher.is_empty() || cipher.len() > capacity.max_object() {
             return Err(WalletError::Limit);
@@ -4007,6 +4085,14 @@ impl PinnedArchiveWorker {
     }
     fn write_private(&self, path: &Path, raw: &[u8]) -> Result<()> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        if let Some(scope) = &self.component {
+            scope
+                .check_current()
+                .map_err(|_| WalletError::Permissions)?;
+            if !scope.contains(path) {
+                return Err(WalletError::Permissions);
+            }
+        }
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -4023,6 +4109,14 @@ impl PinnedArchiveWorker {
     }
     fn new_root(&self, parent: &Path) -> Result<std::path::PathBuf> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        if let Some(scope) = &self.component {
+            scope
+                .check_current()
+                .map_err(|_| WalletError::Permissions)?;
+            if !scope.contains(parent) {
+                return Err(WalletError::Permissions);
+            }
+        }
         let m = std::fs::symlink_metadata(parent).map_err(|_| WalletError::Permissions)?;
         if !m.is_dir()
             || m.uid() != unsafe { libc::geteuid() }
@@ -4069,10 +4163,7 @@ impl PinnedArchiveWorker {
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
         {
-            if local_archive_capacity(private_root)? != capacity {
-                return Err(WalletError::Artifact);
-            }
-            s28_archive_authority(private_root, original)?;
+            self.archive_authority(private_root, original, capacity)?;
         }
         if selected.is_some_and(|native| {
             !matches!(native.command_kind, 1 | 2 | 3)
@@ -4201,10 +4292,7 @@ impl PinnedArchiveWorker {
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
         {
-            if local_archive_capacity(private_root)? != capacity {
-                return Err(WalletError::Artifact);
-            }
-            s28_archive_authority(private_root, original)?;
+            self.archive_authority(private_root, original, capacity)?;
         }
         if capsule.is_empty()
             || capsule.len() > 5623

@@ -954,11 +954,15 @@ fn complete(
     let mut previous_app_hash = retained_header_app_hash;
     // Freeze the complete input before native verification. The observer hashes
     // these exact immutable bytes; a moving RPC cache is never archived later.
-    let captured = if end_height > start {
+    // S07's evidence verifier requires the complete public closure, including
+    // historical offenses before this suffix. Capture it once and use that
+    // same frozen source for both verifiers; never fall back to the donor root.
+    let component = genesis.ledger().descriptor().dpos_s07_core();
+    let mut captured = if end_height > start {
         crate::recovery_history::Captured::freeze(
             directory,
             blocks_directory,
-            start + 1,
+            if component { 1 } else { start + 1 },
             end_height,
             &cancel,
             deadline,
@@ -972,8 +976,17 @@ fn complete(
         }
     };
     if end_height > start {
+        let rebound = if component {
+            let (rebound, verifier) = genesis
+                .for_component_history(engine_genesis_file, &captured.directory)
+                .map_err(|_| ReplayError::Evidence)?;
+            ledger.bind_evidence_verifier(verifier)?;
+            Some(rebound)
+        } else {
+            None
+        };
         let batch = observer::replay_batch_controlled(
-            genesis,
+            rebound.as_ref().unwrap_or(genesis),
             helper,
             engine_genesis_file,
             &captured.directory,
@@ -1017,9 +1030,25 @@ fn complete(
                 ))
             },
         )?;
-        captured
-            .check_observed(&batch.evidence)
-            .map_err(|_| ReplayError::ProtectedState)?;
+        if component {
+            let mut checked = (1..=start)
+                .map(|height| evidence_at(&mut evidence, &evidence_root, height))
+                .collect::<Result<Vec<_>, _>>()?;
+            checked.extend_from_slice(&batch.evidence);
+            captured
+                .check_observed(&checked)
+                .map_err(|_| ReplayError::ProtectedState)?;
+            // Prior sources remain selected under their original manifest.
+            // Publish each suffix source exactly once, with its original bytes.
+            captured.objects.retain(|(object, _)| match object.kind {
+                crate::recovery_history::Kind::Validators => object.height > start + 1,
+                _ => object.height > start,
+            });
+        } else {
+            captured
+                .check_observed(&batch.evidence)
+                .map_err(|_| ReplayError::ProtectedState)?;
+        }
         // Native Complete/EOF/exit succeeded before evidence root publication.
         // All roots remain unselected if any following write or head check fails.
         for chunk in batch.evidence.chunks(64) {

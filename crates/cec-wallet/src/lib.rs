@@ -41,6 +41,8 @@ mod pndr_envelope;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_escrow;
 mod pndr_import_history;
+#[cfg(feature = "pndr-local-network-candidate")]
+mod pndr_in_process;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_key_metrics;
 #[cfg(feature = "pndr-send-candidate")]

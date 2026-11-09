@@ -21,6 +21,123 @@ const MAX_RESPONSE: usize = 65536;
 const MAX_REQUEST: usize = 64 * 1024 * 1024 + 32768;
 thread_local! {
     static REQUEST_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static IN_PROCESS: std::cell::RefCell<Option<std::sync::Arc<InProcessEndpoint>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Untrusted coordinator bytes, exactly like the IPC response body. This seam
+/// supplies no checked authority: enrollment, archives, observations and every
+/// publication/ESCAPE signature are still verified by their maintained owners.
+pub trait InProcessExchange: Send + Sync {
+    fn exchange(&self, operation: u8, body: &[u8], maximum: usize) -> Result<Vec<u8>>;
+}
+struct InProcessEndpoint {
+    scope: cec_core::pndr_in_process::ComponentScope,
+    exchange: std::sync::Arc<dyn InProcessExchange>,
+}
+impl InProcessEndpoint {
+    fn check(&self) -> Result<()> {
+        self.scope.check_current().map_err(|_| Error::Permissions)?;
+        let root = self.scope.root().join("p");
+        let read = |name: &str| {
+            self.scope
+                .read(&root.join(name), 16384)
+                .map_err(|_| Error::Permissions)
+        };
+        let enrollment = read("enrollment")?;
+        let kit = read("original-recovery-kit")?;
+        let a = read("sa/config")?;
+        let b = read("sb/config")?;
+        cec_core::pndr_s28_grant::verify_local_archive_authority(
+            &self.scope.original(),
+            &enrollment,
+            &kit,
+            [&a, &b],
+            Capacity::DposI5LocalV1.identity(),
+        )
+        .map_err(|_| Error::Guarded)?;
+        Ok(())
+    }
+    fn request(
+        &self,
+        operation: u8,
+        body: &[u8],
+        maximum: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        if body.len() > MAX_REQUEST || Instant::now() >= deadline {
+            return Err(Error::Unavailable);
+        }
+        self.check()?;
+        let response = self.exchange.exchange(operation, body, maximum)?;
+        // No redispatch on a large response or an expired observation. A write
+        // may already be durable; its original identity remains uncertain.
+        if response.len() > maximum || Instant::now() >= deadline {
+            return Err(Error::UnknownDecision);
+        }
+        self.check()?;
+        Ok(response)
+    }
+}
+
+/// Lexical routing for existing wallet callers. Only this exact endpoint is
+/// routed in-process; unrelated endpoints cannot fall through to a socket.
+/// The returned guard is thread-affine and changes no enrollment or authority.
+pub struct InProcessScope {
+    previous: Option<std::sync::Arc<InProcessEndpoint>>,
+    _thread: PhantomData<Rc<()>>,
+}
+impl Drop for InProcessScope {
+    fn drop(&mut self) {
+        IN_PROCESS.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+pub fn in_process_scope(
+    scope: cec_core::pndr_in_process::ComponentScope,
+    exchange: std::sync::Arc<dyn InProcessExchange>,
+) -> Result<InProcessScope> {
+    let endpoint = std::sync::Arc::new(InProcessEndpoint { scope, exchange });
+    endpoint.check()?;
+    let previous = IN_PROCESS.with(|slot| slot.borrow_mut().replace(endpoint));
+    Ok(InProcessScope {
+        previous,
+        _thread: PhantomData,
+    })
+}
+fn selected_in_process(
+    endpoint: &Path,
+    capacity: Capacity,
+) -> Result<Option<std::sync::Arc<InProcessEndpoint>>> {
+    IN_PROCESS.with(|slot| {
+        let value = slot.borrow().clone();
+        if let Some(selected) = &value {
+            if capacity != Capacity::DposI5LocalV1
+                || endpoint != selected.scope.root().join("p/c.sock")
+            {
+                return Err(Error::Permissions);
+            }
+            selected.check()?;
+        }
+        Ok(value)
+    })
+}
+pub fn in_process_request(
+    endpoint: &Path,
+    operation: u8,
+    body: &[u8],
+    capacity: Capacity,
+    maximum: usize,
+    timeout: Duration,
+) -> Option<Result<Vec<u8>>> {
+    match selected_in_process(endpoint, capacity) {
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+        Ok(Some(selected)) => {
+            let deadline = Instant::now() + timeout;
+            let deadline =
+                current_request_deadline().map_or(deadline, |parent| parent.min(deadline));
+            Some(selected.request(operation, body, maximum, deadline))
+        }
+    }
 }
 
 /// A lexical, thread-local parent deadline. Nested scopes can only shorten it.
@@ -348,6 +465,7 @@ pub struct UnixTransport {
     endpoint: PathBuf,
     capacity: Capacity,
     archive_codec: ArchiveCodec,
+    in_process: Option<std::sync::Arc<InProcessEndpoint>>,
 }
 impl UnixTransport {
     pub fn new_for_capacity_with_archive_codec(
@@ -355,7 +473,10 @@ impl UnixTransport {
         capacity: Capacity,
         archive_codec: ArchiveCodec,
     ) -> Result<Self> {
-        validate_endpoint(endpoint)?;
+        let in_process = selected_in_process(endpoint, capacity)?;
+        if in_process.is_none() {
+            validate_endpoint(endpoint)?;
+        }
         let expected_local = match archive_codec {
             ArchiveCodec::S28LocalV1 => Capacity::S28LocalV1,
             ArchiveCodec::DposI5LocalV1 => Capacity::DposI5LocalV1,
@@ -363,15 +484,26 @@ impl UnixTransport {
         if expected_local != capacity {
             return Err(Error::Guarded);
         }
-        cec_core::pndr_s28_grant::verify_local_endpoint_files(endpoint, capacity.identity())
-            .map_err(|_| Error::Guarded)?;
+        if in_process.is_none() {
+            cec_core::pndr_s28_grant::verify_local_endpoint_files(endpoint, capacity.identity())
+                .map_err(|_| Error::Guarded)?;
+        }
         Ok(Self {
             endpoint: endpoint.to_path_buf(),
             capacity,
             archive_codec,
+            in_process,
         })
     }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        if let Some(endpoint) = &self.in_process {
+            let maximum = if op == 24 {
+                cec_core::pndr_publication::S28Local::MAX_INVENTORY_BYTES
+            } else {
+                self.capacity.max_body()
+            };
+            return endpoint.request(op, body, maximum, admitted_s28_deadline(op)?);
+        }
         validate_endpoint(&self.endpoint)?;
         if body.len() > MAX_REQUEST {
             return Err(Error::Protocol);

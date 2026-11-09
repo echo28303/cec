@@ -1,6 +1,16 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
 pub mod account_reader;
 pub mod account_view;
+pub mod in_process;
+#[path = "../../../crates/cec-core/src/pndr_in_process.rs"]
+pub mod pndr_in_process;
+#[cfg(feature = "s13-coordinator")]
+extern crate self as pndr_mailbox;
+#[cfg(feature = "s13-coordinator")]
+#[path = "bin/coordinator_common.rs"]
+pub mod coordinator_common;
+#[cfg(feature = "s13-coordinator")]
+mod in_process_abi;
 pub mod laboratory;
 #[path = "../../../crates/cec-core/src/local_socket.rs"]
 pub mod local_socket;
@@ -627,11 +637,10 @@ impl Node {
                                     if let Some(hook) = &store.hook {
                                         hook(Stage::BeforeWork)?;
                                     }
-                                    let pages = store.handle11_pages(capacity, &requests)?;
-                                    let queries = requests.iter()
-                                        .map(|(header, _)| header.query).collect::<Vec<_>>();
-                                    return Ok(catalog::page_batch_response(&queries, Ok(pages))?
-                                        .to_vec());
+                                    return in_process::execute(
+                                        &store,
+                                        in_process::Operation::CatalogPages(capacity, &requests),
+                                    );
                                 }
                                 let (capacity, count) = protocol::parse_get_batch_header(declared, &fixed)?;
                                 let mut requests = Vec::with_capacity(count);
@@ -664,10 +673,7 @@ impl Node {
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
                                 }
-                                let values = store.get_batch(&requests)?;
-                                let mut response =
-                                    protocol::get_batch_response(&requests, Ok(values))?;
-                                Ok(std::mem::take(&mut *response))
+                                in_process::execute(&store, in_process::Operation::Objects(&requests))
                             } else if s13 {
                                 if declared < migration::HEADER || declared > migration::MAX_FRAME {
                                     return Err(Error::Invalid);
@@ -760,8 +766,10 @@ impl Node {
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
                                 }
-                                let data = store.handle_publication(&h, &body)?;
-                                Ok(publication::response(op, &query, Ok(data)).to_vec())
+                                in_process::execute(
+                                    &store,
+                                    in_process::Operation::Publication(&h, &body),
+                                )
                             } else if s12e {
                                 if declared < journal::HEADER
                                     || declared
@@ -791,8 +799,10 @@ impl Node {
                                     deadline,
                                     &metrics,
                                 )?;
-                                let data = store.handle12(&h, &body[..h.length])?;
-                                Ok(journal::response(op, &query, Ok(data)).to_vec())
+                                in_process::execute(
+                                    &store,
+                                    in_process::Operation::Journal(&h, &body[..h.length]),
+                                )
                             } else if s11 {
                                 if declared > catalog::MAX_REQUEST11 {
                                     return Err(Error::Invalid);
@@ -824,8 +834,10 @@ impl Node {
                                         hook(Stage::BeforeWork)?;
                                     }
                                 }
-                                let data = store.handle11(&h, &body[..h.length])?;
-                                Ok(catalog::response(op, &query, Ok(data)).to_vec())
+                                in_process::execute(
+                                    &store,
+                                    in_process::Operation::Catalog(&h, &body[..h.length]),
+                                )
                             } else if s10 {
                                 if declared < admission::HEADER {
                                     return Err(Error::Invalid);
@@ -865,8 +877,7 @@ impl Node {
                                         Stage::BeforeWork
                                     })?;
                                 }
-                                let data = store.handle10(&h, &bytes)?;
-                                Ok(admission::response(op, &query, Ok(data)).to_vec())
+                                in_process::execute(&store, in_process::Operation::Admission(&h, &bytes))
                             } else {
                                 if !(REQUEST_FIXED..=MAX_REQUEST).contains(&declared) {
                                     return Err(Error::Invalid);
@@ -896,14 +907,7 @@ impl Node {
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
                                 }
-                                let value = match h.op {
-                                    1 => store
-                                        .put(&h.capability, h.request, h.object, &bytes)
-                                        .map(|r| (r, Vec::new())),
-                                    2 => store.get(&h.capability, h.object),
-                                    _ => Err(Error::Invalid),
-                                }?;
-                                Ok(protocol::response(op, &query, Ok(value)).to_vec())
+                                in_process::execute(&store, in_process::Operation::Object(&h, &bytes))
                             }
                         })();
                         let success = result.is_ok();

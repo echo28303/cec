@@ -70,9 +70,19 @@ const ROOTS: [&str; 28] = [
 ];
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
+const IN_PROCESS_TAG: &[u8] = b"PNDRS17A\x08";
+static COMPONENT: std::sync::OnceLock<pndr_private::in_process_scope::ComponentScope> =
+    std::sync::OnceLock::new();
 // Current enrollment and delivery-key services share no archive/control parser.
 const TAG: &[u8] = b"PNDRS17A\x01";
 fn s28_scope(paths: &[&Path]) -> Result<()> {
+    if let Some(scope) = COMPONENT.get() {
+        scope.check_current().map_err(|_| Error::Permission)?;
+        return need(
+            paths.iter().all(|path| scope.contains(path)),
+            Error::Permission,
+        );
+    }
     let selected = ROOTS
         .into_iter()
         .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
@@ -137,6 +147,10 @@ impl<'a> Request<'a> {
     }
 }
 fn inside(path: &Path) -> Result<()> {
+    if let Some(scope) = COMPONENT.get() {
+        scope.check_current().map_err(|_| Error::Permission)?;
+        return need(scope.contains(path), Error::Permission);
+    }
     let text = path.to_str().ok_or(Error::Storage)?;
     for root in pndr_private::s28_grant::SWAPS_S04_ROOTS
         .into_iter()
@@ -173,12 +187,13 @@ fn parent(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Error::Storage,
         )?;
-        if ROOTS
-            .into_iter()
-            .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
-            .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
-            .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
-            .any(|root| part.starts_with(root))
+        if COMPONENT.get().is_some_and(|scope| scope.contains(part))
+            || ROOTS
+                .into_iter()
+                .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
+                .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
+                .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
+                .any(|root| part.starts_with(root))
         {
             need(
                 meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
@@ -318,17 +333,29 @@ fn run(raw: &[u8]) -> Result<u8> {
     };
     let tag = r.take(TAG.len())?;
     need(
-        tag == TAG || tag == S28_LOCAL_TAG || tag == DPOS_I5_TAG,
+        tag == TAG || tag == S28_LOCAL_TAG || tag == DPOS_I5_TAG || tag == IN_PROCESS_TAG,
         Error::Encoding,
     )?;
-    let i5 = tag == DPOS_I5_TAG;
-    let local = tag != TAG;
+    if tag == IN_PROCESS_TAG {
+        let root = r.path()?;
+        let session: [u8; 32] = r.take(32)?.try_into().map_err(|_| Error::Encoding)?;
+        let scope = COMPONENT.get().ok_or(Error::Permission)?;
+        need(
+            scope.root() == root && scope.session() == session,
+            Error::Permission,
+        )?;
+        r.paths_read = 0;
+    } else {
+        need(COMPONENT.get().is_none(), Error::Permission)?;
+    }
+    let i5 = tag == DPOS_I5_TAG || tag == IN_PROCESS_TAG;
     let capacity = if i5 {
         pndr_private::s28_capacity::DposI5Local::identity()
     } else {
         pndr_private::s28_capacity::S28Local::identity()
     };
     let role = r.take(1)?[0];
+    let local = tag != TAG && (tag != IN_PROCESS_TAG || matches!(role, 2..=5));
     need(
         if local {
             matches!(role, 2 | 3 | 4 | 5)
@@ -340,7 +367,7 @@ fn run(raw: &[u8]) -> Result<u8> {
     let original_path = r.path()?;
     let backend_path = r.path()?;
     r.offline_root = offline_scope(tag, role, &original_path, &backend_path)?;
-    if local {
+    if local && tag != IN_PROCESS_TAG {
         need(
             i5 == (original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
@@ -387,7 +414,14 @@ fn run(raw: &[u8]) -> Result<u8> {
     } else {
         None
     };
-    let e = enrollment(&read(&original_path, 160)?)?;
+    let original_bytes = read(&original_path, 160)?;
+    if let Some(scope) = COMPONENT.get() {
+        need(
+            original_bytes.as_slice() == scope.original(),
+            Error::Context,
+        )?;
+    }
+    let e = enrollment(&original_bytes)?;
     if role == 1 {
         r.end()?;
         absent(&backend_path)?;
@@ -573,7 +607,27 @@ fn main() {
             )?;
         }
         let mut args = std::env::args_os().skip(1);
-        let request = PathBuf::from(args.next().ok_or(Error::Encoding)?);
+        let first = args.next().ok_or(Error::Encoding)?;
+        let request = if first == "--in-process" {
+            let root = PathBuf::from(args.next().ok_or(Error::Encoding)?);
+            let encoded = args.next().ok_or(Error::Encoding)?;
+            let encoded = encoded.to_str().ok_or(Error::Encoding)?;
+            need(
+                encoded.len() == 64 && encoded.bytes().all(|b| b.is_ascii_hexdigit()),
+                Error::Encoding,
+            )?;
+            let mut session = [0; 32];
+            for (i, out) in session.iter_mut().enumerate() {
+                *out = u8::from_str_radix(&encoded[i * 2..i * 2 + 2], 16)
+                    .map_err(|_| Error::Encoding)?;
+            }
+            let scope = pndr_private::in_process_scope::ComponentScope::open(&root, session)
+                .map_err(|_| Error::Permission)?;
+            COMPONENT.set(scope).map_err(|_| Error::Permission)?;
+            PathBuf::from(args.next().ok_or(Error::Encoding)?)
+        } else {
+            PathBuf::from(first)
+        };
         need(args.next().is_none(), Error::Encoding)?;
         run(&read(&request, REQUEST_CAP)?)
     })

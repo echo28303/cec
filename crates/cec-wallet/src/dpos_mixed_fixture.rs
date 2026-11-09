@@ -347,6 +347,163 @@ fn active_writer_count(roster: &Roster) -> usize {
 }
 
 impl Core {
+    /// Real protected owner initialization from this component's independently
+    /// authenticated genesis and signed public inputs. This never converts the
+    /// fixture's public replay into a private authority capability.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn protected_owner(
+        &self,
+        root: &Path,
+        seed: [u8; 32],
+    ) -> (
+        crate::wallet_v2::WalletV2,
+        cec_abci::incremental::VerifiedIncremental,
+    ) {
+        self.protected_owner_at(root, seed, self.ledger.height())
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn protected_owner_at(
+        &self,
+        root: &Path,
+        seed: [u8; 32],
+        height: u64,
+    ) -> (
+        crate::wallet_v2::WalletV2,
+        cec_abci::incremental::VerifiedIncremental,
+    ) {
+        assert!(height <= self.ledger.height());
+        let signed = self.signed.as_ref().expect("signed component");
+        let engine = signed.public_root.join("engine-genesis.json");
+        let blocks = signed.public_root.join("blocks");
+        let pages = root.join("public-pages");
+        crate::pndr_import_history::create_fresh_local_network_until(
+            &root.join("wallet"),
+            &root.join("keyring"),
+            zeroize::Zeroizing::new(seed),
+            &signed.genesis,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &signed.helper,
+                engine_genesis: &engine,
+                blocks: &blocks,
+                pages: &pages,
+            },
+            height,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(120),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn advance_protected_owner(
+        &self,
+        root: &Path,
+        wallet: &mut crate::wallet_v2::WalletV2,
+    ) -> cec_abci::incremental::VerifiedIncremental {
+        let signed = self.signed.as_ref().expect("signed component");
+        crate::pndr_import_history::advance_until(
+            wallet,
+            &signed.genesis,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &signed.helper,
+                engine_genesis: &signed.public_root.join("engine-genesis.json"),
+                blocks: &signed.public_root.join("blocks"),
+                pages: &root.join("public-pages"),
+            },
+            self.ledger.height(),
+            Instant::now() + Duration::from_secs(120),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn reopen_protected_owner(
+        &self,
+        root: &Path,
+    ) -> (
+        crate::wallet_v2::WalletV2,
+        cec_abci::incremental::VerifiedIncremental,
+    ) {
+        let signed = self.signed.as_ref().expect("signed component");
+        crate::pndr_import_history::reopen(
+            &root.join("wallet"),
+            &root.join("keyring"),
+            &signed.genesis,
+            &root.join("public-pages"),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn signed_genesis(&self) -> &ApplicationGenesis {
+        &self.signed.as_ref().expect("signed component").genesis
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn restore_protected_owner(
+        &self,
+        root: &Path,
+        wallet: &crate::wallet_v2::WalletV2,
+    ) -> cec_abci::incremental::VerifiedIncremental {
+        cec_abci::incremental::VerifiedIncremental::restore(
+            self.signed_genesis(),
+            wallet.store.joint_head().unwrap(),
+            &root.join("public-pages"),
+        )
+        .unwrap()
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn reopen_published_owner(
+        &self,
+        root: &Path,
+        identity: cec_core::Id,
+        authority: Arc<cec_abci::pndr_publication::Authority>,
+    ) -> (
+        crate::wallet_v2::WalletV2,
+        cec_abci::incremental::VerifiedIncremental,
+    ) {
+        let signed = self.signed.as_ref().unwrap();
+        crate::pndr_import_history::reopen_publication_with_history(
+            &root.join("wallet/indexed-objects-v2"),
+            &root.join("keyring"),
+            identity,
+            &signed.genesis,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &signed.helper,
+                engine_genesis: &signed.public_root.join("engine-genesis.json"),
+                blocks: &signed.public_root.join("blocks"),
+                pages: &root.join("public-pages"),
+            },
+            authority,
+        )
+        .unwrap()
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn verify_guarded_owner(
+        &self,
+        guarded: super::pndr_recovery::GuardedJointRecovery,
+        destination: &Path,
+    ) -> super::pndr_recovery::HistoryBoundJointRecovery {
+        let signed = self.signed.as_ref().unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(destination)
+            .unwrap();
+        // All monetary history comes from the archive's complete source closure.
+        // Genesis and the verifier are independently selected; no source cache,
+        // wallet or private opening is available to this importer.
+        guarded
+            .verify_history(
+                &signed.genesis,
+                &destination.join("public"),
+                &signed.helper,
+                &signed.public_root.join("engine-genesis.json"),
+                &destination.join("no-external-blocks"),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(120),
+            )
+            .unwrap()
+    }
+
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
         Self::new_mode(
             root, own, foreign, false, false, false, false, false, false, None,
@@ -969,12 +1126,17 @@ impl Core {
     pub fn observe_s07_qn01(source: &Path, root: &Path) -> Self {
         Self::observe_s07_prefix(source, root, 15, 15)
     }
+    /// Observe the failed sender-join prefix, without opening any signer.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_qn01_sender_prefix(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 5, 5)
+    }
     #[cfg(feature = "local-fault-tests")]
     fn observe_s07_prefix(source: &Path, root: &Path, height: u64, files_height: u64) -> Self {
         use sha2::{Digest, Sha256};
         assert!(matches!(
             (height, files_height),
-            (33, 33) | (11, 12) | (15, 15)
+            (33, 33) | (11, 12) | (15, 15) | (5, 5)
         ));
         for name in ["descriptor.json", "genesis.bin", "pins.json"] {
             std::fs::write(
