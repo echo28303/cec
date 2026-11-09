@@ -194,6 +194,48 @@ class Journey(native.Journey):
         self.capture.deadline_ns = self.total_deadline_ns-self.plan['cleanup_reserve_seconds']*10**9
         self.recovery_deadline_ns = self.capture.deadline_ns
 
+    def financial_ready(self,deadline):
+        # Start the one existing handover near a fresh five-block boundary.
+        # A completed cut can already be stale if sealed late in its epoch.
+        controller,recovery = self.capture.deadline_ns,self.recovery_deadline_ns
+        self.capture.deadline_ns = min(controller,int(deadline*10**9))
+        self.recovery_deadline_ns = min(recovery,self.capture.deadline_ns)
+        nodes = self.run.manifest['validators']
+        def statuses():
+            return [self.fee_control(node,'status') for node in nodes]
+        def clean(rows):
+            return len(rows) == 4 and all(r['consensus_ready'] and not r['sealed']
+                and r['pending_transition_id_hex'] is None and r['pending_transition_b64'] is None
+                and not r.get('halted',False) for r in rows)
+        try:
+            need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
+            rows = self.until(statuses,clean,'S06_CLEAN_BEFORE_HANDOVER',seconds=120)
+            if all(r['financial_ready'] for r in rows):
+                need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
+                return
+            baseline = {r['effective_authority_hex'] for r in rows}
+            need(len(baseline) == 1,'S06_COMMON_AUTHORITY')
+            def observe():
+                values = statuses()
+                return values if clean(values) else []
+            rows = self.until(observe,lambda values:len(values) == 4
+                and len({r['effective_authority_hex'] for r in values}) == 1
+                and values[0]['effective_authority_hex'] not in baseline,
+                'S06_NEW_COMMON_AUTHORITY_WINDOW',seconds=90)
+            window = rows[0]['effective_authority_hex']
+            self.fee_height = max(1,self.height()-1)
+            self.history(self.fee_height+1)
+            before = statuses()
+            need(clean(before) and all(r['effective_authority_hex'] == window for r in before),
+                 'S06_WINDOW_STILL_CURRENT')
+            self.fee_ready()
+            after = statuses()
+            need(clean(after) and all(r['financial_ready'] for r in after),
+                 'S06_HANDOVER_READY')
+            need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
+        finally:
+            self.capture.deadline_ns,self.recovery_deadline_ns = controller,recovery
+
     def step(self,name,height=None,release=False,completed_without_ready=False,**extra):
         target = max(1,self.height()-1) if height is None else height
         need(0 < target < 4095,'S06_FINITE_CUT')

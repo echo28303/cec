@@ -454,7 +454,11 @@ The fresh `swaps-s06-local-v1` route selects only S06/r2, four validators,
 12-second blocks and five-block epochs. This owner-selected fast profile
 supersedes the supplied S06 package's 240-block setting; the unused S06/r1
 offline initialization and its frozen artifacts remain retained. The route
-validates actual genesis/profile/locks before clocks/services. Carol (owner 2) contributes her original 40-CEC note and
+validates actual genesis/profile/locks before clocks/services. The fresh S06
+controller waits for the next common clean authority window before its single
+handover, rechecks that window after history export, and requires fresh readiness
+from all four nodes. It retains the same absolute parent and eight-cut limit;
+another epoch race refuses without an automatic handover retry. Carol (owner 2) contributes her original 40-CEC note and
 pays fee 1 from her distinct 30 note. Bob (owner 1) pays Claim fee 1 from his
 original 30 note, receives 40 and consumes that payout alone for 39 to Alice
 (owner 0) plus fee 1. No setup transfer is permitted. Actual complete signed
