@@ -767,6 +767,21 @@ insufficient. Zero source value, zero destination backing/economic supply and
 positive value buying zero units are separate cases. An actual H01 terminal state
 preserves pending rights; it does not repair a conversion on a nonempty chain.
 
+The bounded P4 follow-on establishes a positive conversion bound for two fixed
+reducer histories: a prior due move, and a funded entry followed by a due move
+into a pool already repriced by ordinary rewards and commission. In each, the
+smallest admitted second request actually emits before a first source event at
+H+1. Every prior attribution height is covered (10 and 15, respectively); exact
+net source value and destination backing/supply give at least 949 and 19 units.
+For each fixed prefix and attribution, reserving a larger request does not change
+the pre-E economic book, so conversion value is monotone in its selected shares.
+This covers larger admitted amounts in those histories, not arbitrary prior
+histories, outstanding debts, other intervening operations or insolvent/lag
+pools. The regression is `s07_p4_prior_inflow_then_first_source_event`; funding,
+owner appends and evidence ingress are explicitly reducer DATA. No policy or
+trust boundary changed, and the prior genuine queued-authority evidence remains
+unchanged rather than rerun.
+
 ### One source obligation, distinct destination entry
 
 The immutable `MoveResult` stores source metadata/basis once, actual X/C/R,
