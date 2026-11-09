@@ -51,6 +51,19 @@ pub enum Command {
     Continue {
         command_id: String,
     },
+    MonitorEnroll {
+        policy: crate::swap_monitor::Policy,
+    },
+    MonitorSet {
+        trade_id_hex: String,
+        mode: crate::swap_monitor::Mode,
+    },
+    MonitorTick {
+        trade_id_hex: String,
+    },
+    MonitorStatus {
+        trade_id_hex: String,
+    },
     Status {
         trade_id_hex: Option<String>,
     },
@@ -113,6 +126,10 @@ impl Command {
                 operation,
             } => hex_id(trade_id_hex, 64) && operation.valid(),
             Self::Continue { command_id } => hex_id(command_id, 32),
+            Self::MonitorEnroll { policy } => policy.valid(),
+            Self::MonitorSet { trade_id_hex, .. }
+            | Self::MonitorTick { trade_id_hex }
+            | Self::MonitorStatus { trade_id_hex } => hex_id(trade_id_hex, 64),
             Self::Status { trade_id_hex } => trade_id_hex.as_ref().is_none_or(|s| hex_id(s, 64)),
         }
     }
@@ -234,6 +251,7 @@ pub(crate) struct EvmSelection {
     pub rpc: std::net::SocketAddr,
     pub policy: cec_swap_base::nam::SelectedLocalPolicy,
     pub signer_key: crate::pndr_owner_runtime::PinnedFile,
+    #[serde(with = "cec_swap_base::nam::wei")]
     pub emergency_reserve: u128,
 }
 
@@ -314,4 +332,48 @@ pub(crate) fn native_context_for_descriptor(
         return Err(WalletError::Network);
     }
     Ok(context)
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn evm_selection_untagged_reserve_keeps_exact_u128_and_numeric_inputs() {
+        let policy = cec_swap_base::nam::SelectedLocalPolicy {
+            route: cec_swap_base::nam::LocalRoute::NativeEth,
+            genesis: [1; 32],
+            token: [0; 20],
+            token_code_hash: [0; 32],
+            escrow: [2; 20],
+            escrow_code_hash: [3; 32],
+            maximum_head_age: 300,
+            maximum_ancestry: 4096,
+        };
+        let mut selected = json!({"rpc":"127.0.0.1:1","policy":policy,
+            "signer_key":{"path":"/independent/swap-external-key","sha256_hex":hex::encode([4;32])},
+            "emergency_reserve":0});
+        for (value, expected) in [
+            (json!(0), 0),
+            (json!(u64::MAX), u128::from(u64::MAX)),
+            (json!("100000000000000000000"), 100_000_000_000_000_000_000),
+        ] {
+            selected["emergency_reserve"] = value;
+            let decoded: ExternalSelection = serde_json::from_value(selected.clone()).unwrap();
+            let ExternalSelection::Evm(decoded) = decoded else {
+                panic!("EVM selection")
+            };
+            assert_eq!(decoded.emergency_reserve, expected);
+        }
+        for invalid in [
+            json!(1.5),
+            json!(-1),
+            json!("01"),
+            json!("340282366920938463463374607431768211456"),
+        ] {
+            selected["emergency_reserve"] = invalid;
+            assert!(serde_json::from_value::<ExternalSelection>(selected.clone()).is_err());
+        }
+    }
 }

@@ -92,7 +92,11 @@ pub(super) fn phase_deadline() -> Check<Instant> {
     Ok(Instant::now() + Duration::from_nanos(u64::try_from(left).map_err(|_| "FEE_PARENT_RANGE")?))
 }
 
-fn checked_target_record(stage: &str, evidence: &Value, snapshots: &[Value]) -> Check<(Vec<u8>, Vec<u8>)> {
+fn checked_target_record(
+    stage: &str,
+    evidence: &Value,
+    snapshots: &[Value],
+) -> Check<(Vec<u8>, Vec<u8>)> {
     need(matches!(stage, "t" | "u"), "FEE_TARGET_STAGE")?;
     let transaction = evidence["evidence"]["transaction_id_hex"]
         .as_str()
@@ -103,42 +107,65 @@ fn checked_target_record(stage: &str, evidence: &Value, snapshots: &[Value]) -> 
         if snapshot["candidate_b64"].is_null() {
             continue;
         }
-        let bytes = ck(cec_api::decode(
-            snapshot["candidate_b64"].as_str().ok_or("FEE_TARGET_CANDIDATE")?,
-            cec_nam::operation::MAX_CANDIDATE,
-        ), "FEE_TARGET_CANDIDATE")?;
-        let candidate = ck(cec_nam::operation::Candidate::decode(&bytes), "FEE_TARGET_CANDIDATE")?;
-        need(snapshot["stage"] == stage
-            && snapshot["observation"]["transaction"] == transaction
-            && ck(candidate.identity(), "FEE_TARGET_ID")? == expected,
-            "FEE_TARGET_RESERVE_IDENTITY")?;
+        let bytes = ck(
+            cec_api::decode(
+                snapshot["candidate_b64"]
+                    .as_str()
+                    .ok_or("FEE_TARGET_CANDIDATE")?,
+                cec_nam::operation::MAX_CANDIDATE,
+            ),
+            "FEE_TARGET_CANDIDATE",
+        )?;
+        let candidate = ck(
+            cec_nam::operation::Candidate::decode(&bytes),
+            "FEE_TARGET_CANDIDATE",
+        )?;
+        need(
+            snapshot["stage"] == stage
+                && snapshot["observation"]["transaction"] == transaction
+                && ck(candidate.identity(), "FEE_TARGET_ID")? == expected,
+            "FEE_TARGET_RESERVE_IDENTITY",
+        )?;
         if let Some(previous) = &target {
             need(previous == &bytes, "FEE_EXACT_RETAINED_TARGET_BYTES")?;
         } else {
             target = Some(bytes);
         }
     }
-    let reserve = ck(cec_api::decode(
-        evidence["evidence"]["reserve_b64"].as_str().ok_or("FEE_TARGET_RESERVE")?,
-        cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES,
-    ), "FEE_TARGET_RESERVE")?;
+    let reserve = ck(
+        cec_api::decode(
+            evidence["evidence"]["reserve_b64"]
+                .as_str()
+                .ok_or("FEE_TARGET_RESERVE")?,
+            cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES,
+        ),
+        "FEE_TARGET_RESERVE",
+    )?;
     Ok((target.ok_or("FEE_RETAINED_TARGET_REQUIRED")?, reserve))
 }
 
 fn target_record(root: &Path, stage: &str) -> Check<(Vec<u8>, Vec<u8>)> {
     need(fixture_root(root), "FEE_EXACT_TARGET_ROOT")?;
     need(matches!(stage, "t" | "u"), "FEE_TARGET_STAGE")?;
-    let evidence: Value = ck(serde_json::from_slice(&read(
-        &root.join(format!("fee-{stage}-reserved.json")), 262144,
-    )?), "FEE_TARGET_EVIDENCE")?;
+    let evidence: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join(format!("fee-{stage}-reserved.json")),
+            262144,
+        )?),
+        "FEE_TARGET_EVIDENCE",
+    )?;
     let mut snapshots = Vec::new();
     for (index, entry) in ck(std::fs::read_dir(root), "FEE_TARGET_CAPTURES")?.enumerate() {
         need(index < 16384, "FEE_TARGET_CAPTURE_BOUND")?;
         let entry = ck(entry, "FEE_TARGET_CAPTURE")?;
         let name = entry.file_name();
-        if name.to_str().is_some_and(|name|
-            name.starts_with(&format!("fee-{stage}-")) && name.ends_with("-snapshot.json")) {
-            snapshots.push(ck(serde_json::from_slice(&read(&entry.path(), 1048576)?), "FEE_TARGET_SNAPSHOT")?);
+        if name.to_str().is_some_and(|name| {
+            name.starts_with(&format!("fee-{stage}-")) && name.ends_with("-snapshot.json")
+        }) {
+            snapshots.push(ck(
+                serde_json::from_slice(&read(&entry.path(), 1048576)?),
+                "FEE_TARGET_SNAPSHOT",
+            )?);
             need(snapshots.len() <= 2048, "FEE_TARGET_CAPTURE_BOUND")?;
         }
     }
@@ -791,18 +818,33 @@ mod tests {
     #[test]
     #[ignore = "requires retained S10 public target captures; read-only, no proof or signing"]
     fn retained_target_captures_bind_the_original_reserve() {
-        let root = PathBuf::from(std::env::var_os("CEC_NAM_S10_TARGET_RECORD_ROOT").expect("explicit retained root"));
+        let root = PathBuf::from(
+            std::env::var_os("CEC_NAM_S10_TARGET_RECORD_ROOT").expect("explicit retained root"),
+        );
         let (target, reserve) = target_record(&root, "t").unwrap();
-        let evidence: Value = serde_json::from_slice(&read(&root.join("fee-t-reserved.json"), 262144).unwrap()).unwrap();
-        let snapshot: Value = serde_json::from_slice(&read(&root.join("fee-t-continued-snapshot.json"), 1048576).unwrap()).unwrap();
-        assert!(checked_target_record("t", &evidence, &[snapshot.clone()]).unwrap() == (target.clone(), reserve.clone()));
+        let evidence: Value =
+            serde_json::from_slice(&read(&root.join("fee-t-reserved.json"), 262144).unwrap())
+                .unwrap();
+        let snapshot: Value = serde_json::from_slice(
+            &read(&root.join("fee-t-continued-snapshot.json"), 1048576).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            checked_target_record("t", &evidence, &[snapshot.clone()]).unwrap()
+                == (target.clone(), reserve.clone())
+        );
         let mut foreign = evidence.clone();
         foreign["evidence"]["transaction_id_hex"] = json!("00".repeat(32));
         assert!(checked_target_record("t", &foreign, &[snapshot.clone()]).is_err());
         let mut foreign = snapshot;
         foreign["observation"]["transaction"] = json!("00".repeat(32));
         assert!(checked_target_record("t", &evidence, &[foreign]).is_err());
-        let group = cec_core::conditional::FeeGroup { target, reserve, publish: None, additions: vec![] };
+        let group = cec_core::conditional::FeeGroup {
+            target,
+            reserve,
+            publish: None,
+            additions: vec![],
+        };
         assert!(group.encode().is_ok());
     }
 }

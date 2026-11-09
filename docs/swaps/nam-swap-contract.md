@@ -566,8 +566,42 @@ authenticated 12-second blocks and five-block epochs. The controller is
 Builds and Core/fee/maturity components precede native funding. S04 native
 refund/recovery and S05 nonzero-NAM settlement retain their historical evidence.
 The S07 support report records actual A01–A04 outcomes, accounting and unrun
-scopes. No background coordinator, portable device-loss framework, public route
-activation or bounded crosschain-liveness claim is selected. Stop before S08.
+scopes. That S07 result selects no portable device-loss recovery or bounded
+crosschain-liveness claim.
+
+## S08 current-owner monitoring and funded recovery
+
+S08 composes the original native software recovery factors with the complete
+current external history and signer, then explicitly recovers a funded trade
+on a distinct owner. The [setup contract](../../crates/cec-wallet/PNDR-OWNER-SETUP.md#s08-funded-swap-checkpoint)
+defines capture, independently selected latest receipt, inactive import and
+guarded activation. The [owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#bounded-current-owner-monitor)
+defines one enrolled native ProtectiveClaim under the existing sole-owner and
+original-command/reservation rules. It creates no second financial journal.
+
+The fixed-record portable journal preserves every required encrypted entry,
+the original chain/head and wrapping identity; a decoded latest payload cannot
+replace it. Relocation preserves original selection provenance and exact
+economics while independently authorizing current runtime paths. Imported
+active state remains disclosure-uncertain. An unavailable external signer does
+not erase authenticated public observations, and reorgs restore obligations
+without erasing known preimages. ETH unpaid credit and actual withdrawal
+delivery remain distinct; all token quantities retain exact u128 encoding.
+
+The fresh strict S08 profile authenticates four validators, 12,000ms blocks and
+five-block epochs. Its selected funded recovery requires the original 40-CEC and
+1,000,000-satoshi allocation, a public preimage published after capture, genuine
+native FENCE/reopen and explicit spending of the exact original native payout.
+Components share the production package and relocation APIs; synthetic native
+context never establishes actual native payment or recovery authority.
+
+The monitor automatically observes, queries originals and performs only its
+enrolled native protective Claim. External retransmission, new funding, RBF,
+refund broadcasts and onward spending remain explicit. Recovery does not renew
+signed cutoffs, fee ceilings, service capacity or run deadlines. The selected
+checkpoint assumes a separately current expectation and a quiesced original
+owner; it establishes neither always-current backup nor global clone prevention.
+Public activation, real funds and S09 remain outside this scope.
 
 ## Selected S04 local scope and evidence boundary
 

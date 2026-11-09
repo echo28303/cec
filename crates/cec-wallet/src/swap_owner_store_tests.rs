@@ -1371,3 +1371,240 @@ fn external_history_dependency_survives_reopen_and_refuses_missing_both_journals
     std::fs::remove_dir_all(&owner).unwrap();
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+#[test]
+fn s08_monitor_retains_one_enrollment_and_refuses_authority_or_progress_rollback() {
+    use crate::swap_monitor::{Bounds, Mode, MonitorData, Policy};
+    let trade = fixture(Role::ExternalContributor);
+    let (path, mut store) = fresh(&trade);
+    store.retain_swap_approval(&trade.approval_data()).unwrap();
+    retain_claimant_trade(&mut store, &trade);
+    let (approved, _) = trade.restore(&trade.native, trade.owner).unwrap();
+    let signed = SignedTerms::from_canonical(&bytes(&trade.agreement, 32768).unwrap()).unwrap();
+    let policy = Policy {
+        trade: trade.id,
+        approval: trade.approval,
+        owner: trade.owner,
+        role: trade.role,
+        native: trade.native.clone(),
+        terms: approved.intent().terms,
+        backend: signed.offer.terms.external,
+        beneficiary: trade.owner,
+        command: [71; 16],
+        fee: 1,
+        bounds: Bounds {
+            start_unix: NOW,
+            deadline_unix: NOW + 100,
+            max_height: 1000,
+            max_ticks: 20,
+            poll_seconds: 1,
+            max_backoff_seconds: 5,
+        },
+    };
+    let mut row = MonitorData::new(policy, [72; 32]).unwrap();
+    assert!(store.retain_swap_monitor(&row).unwrap());
+    let generation = store.generation();
+    assert!(!store.retain_swap_monitor(&row).unwrap());
+    assert_eq!(generation, store.generation());
+    let mut crossed = row.clone();
+    crossed.policy.command[0] ^= 1;
+    crossed.policy_digest = crossed.policy.digest().unwrap();
+    assert!(store.retain_swap_monitor(&crossed).is_err());
+    let mut expensive = row.clone();
+    expensive.policy.fee = approved.intent().claim_fee_cap + 1;
+    expensive.policy_digest = expensive.policy.digest().unwrap();
+    assert!(store.retain_swap_monitor(&expensive).is_err());
+    let original = row.clone();
+    row.begin_tick(NOW, 10).unwrap();
+    row.issued = true;
+    assert!(store.retain_swap_monitor(&row).unwrap());
+    assert!(store.retain_swap_monitor(&original).is_err());
+    row.set_mode(Mode::Paused).unwrap();
+    store.retain_swap_monitor(&row).unwrap();
+    drop(store);
+    let mut store =
+        from_engine(IndexedStore::component_reopen(&path, context(&trade), [51; 32]).unwrap());
+    let mut reopened = store.swap_monitor(&trade.id).unwrap().unwrap();
+    assert!(reopened.issued && reopened.mode == Mode::Paused);
+    reopened.set_mode(Mode::Revoked).unwrap();
+    store.retain_swap_monitor(&reopened).unwrap();
+    assert!(store.retain_swap_monitor(&row).is_err());
+    store.audit_swap_owner().unwrap();
+    let enrollment: MonitorData = store.required(&key(MONITOR, &trade.id)).unwrap();
+    assert!(enrollment == original);
+    // Removing just one side of the enrollment/current join is corruption,
+    // never permission to reenroll or erase an issued command.
+    let mut incomplete = store.batch();
+    incomplete
+        .removed
+        .push(current_key(MONITOR_STATE, &trade.id).unwrap());
+    store.commit(incomplete).unwrap();
+    assert!(store.swap_monitor(&trade.id).is_err());
+    assert!(store.audit_swap_owner().is_err());
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
+    use std::os::unix::fs::DirBuilderExt;
+    let trade = fixture(Role::NativeContributor);
+    let (path, mut store) = fresh(&trade);
+    store.retain_swap_approval(&trade.approval_data()).unwrap();
+    store.retain_swap_trade(&trade).unwrap();
+    let root = path.with_extension("s08-relocation");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let make = |name: &str, selection: Id, create: bool| {
+        let owner = root.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&owner)
+            .unwrap();
+        let parent = owner.join("swap-external");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let row = ExternalHistoryData {
+            schema: "cec-swap-external-history-dependency-v1".into(),
+            trade: trade.id,
+            approval: trade.approval,
+            owner: trade.owner,
+            role: trade.role,
+            selection,
+            selection_path: owner.join("swap-external-selection.json"),
+            signer_key_path: owner.join("swap-external-key"),
+            directory: parent.join(hex::encode(trade.id)),
+            keyring: parent.join(format!("{}-keyring", hex::encode(trade.id))),
+        };
+        if create {
+            let journal = cec_swap_core::store::EncryptedJournal::create(
+                &row.directory,
+                &row.keyring,
+                b"original-component-history",
+            )
+            .unwrap();
+            drop(journal);
+        }
+        row
+    };
+    let original = make("original", [81; 32], true);
+    let current = make("current", [82; 32], false);
+    let (mut original_journal, _) =
+        cec_swap_core::store::EncryptedJournal::open(&original.directory, &original.keyring)
+            .unwrap();
+    let older_head = std::fs::read(original.keyring.join("current-head")).unwrap();
+    original_journal
+        .append(1, b"later-original-signing-history")
+        .unwrap();
+    let portable = original_journal.capture_complete().unwrap();
+    let external_checkpoint = portable.checkpoint().unwrap();
+    drop(original_journal);
+    portable
+        .restore(&current.directory, &current.keyring)
+        .unwrap();
+    store.retain_swap_external_history(&original).unwrap();
+    // Synthetic native association component; no native FENCE or payment claim.
+    let snapshot = NativeRecoveryState {
+        schema: "cec-swap-native-recovery-state-v1".into(),
+        owner: trade.owner,
+        generation: store.generation(),
+        native_head: [83; 32],
+        observed_floor: None,
+        private_floor: None,
+        trade: trade.clone(),
+        approval: trade.approval_data(),
+        handoff: None,
+        external: original.clone(),
+        monitor_enrollment: None,
+        monitor: None,
+        bitcoin_approval: None,
+        bitcoin_reservations: vec![],
+        funding: vec![],
+        commands: vec![],
+    };
+    let raw = snapshot.canonical_bytes().unwrap();
+    let checked = NativeRecoveryState::from_canonical(&raw).unwrap();
+    let checkpoint = snapshot.checkpoint_identity().unwrap();
+    assert_eq!(checked.checkpoint_identity().unwrap(), checkpoint);
+    let receipt = crate::swap_recovery::Receipt {
+        preview: crate::swap_recovery::Preview {
+            owner: trade.owner,
+            trade: trade.id,
+            role: trade.role,
+            content_digest: [86; 32],
+            recipient_commitment: [87; 32],
+            journal: external_checkpoint,
+            native_checkpoint: checkpoint,
+        },
+        ciphertext_digest: [88; 32],
+    };
+    let relocation = ExternalRecoveryData {
+        schema: "cec-swap-external-relocation-v1".into(),
+        trade: trade.id,
+        original: original.clone(),
+        current: current.clone(),
+        receipt,
+        native_checkpoint: checkpoint,
+        external_checkpoint,
+    };
+    let mut crossed = relocation.clone();
+    crossed.current.trade[0] ^= 1;
+    assert!(store.activate_swap_recovery(&snapshot, &crossed).is_err());
+    assert!(
+        store
+            .activate_swap_recovery(&snapshot, &relocation)
+            .unwrap()
+    );
+    let generation = store.generation();
+    assert!(
+        !store
+            .activate_swap_recovery(&snapshot, &relocation)
+            .unwrap()
+    );
+    assert_eq!(generation, store.generation());
+    std::fs::remove_dir_all(&original.directory).unwrap();
+    std::fs::remove_dir_all(&original.keyring).unwrap();
+    assert!(store.swap_external_history(&original).is_err());
+    assert!(store.swap_external_history(&current).unwrap());
+    store.audit_swap_owner().unwrap();
+    // Normal cryptographic reopening can authenticate a complete older chain;
+    // the independently retained native relocation floor must still reject it.
+    let floor = store
+        .swap_external_recovery(&trade.id)
+        .unwrap()
+        .unwrap()
+        .external_checkpoint;
+    let latest_head = std::fs::read(current.keyring.join("current-head")).unwrap();
+    let open = || {
+        cec_swap_core::store::EncryptedJournal::open(&current.directory, &current.keyring)
+            .unwrap()
+            .0
+    };
+    let journal = open();
+    journal.require_recovery_checkpoint(&floor).unwrap();
+    drop(journal);
+    std::fs::remove_file(current.keyring.join("recovery-checkpoint")).unwrap();
+    let journal = open();
+    assert!(journal.require_recovery_checkpoint(&floor).is_err());
+    drop(journal);
+    crate::pndr_owner_setup::write_new(&current.keyring.join("recovery-checkpoint"), &floor.digest)
+        .unwrap();
+    // Retain the latest checkpoint marker while replacing only the chain head.
+    std::fs::write(current.keyring.join("current-head"), &older_head).unwrap();
+    let journal = open();
+    assert!(journal.require_recovery_checkpoint(&floor).is_err());
+    drop(journal);
+    std::fs::write(current.keyring.join("current-head"), &latest_head).unwrap();
+    let journal = open();
+    journal.require_recovery_checkpoint(&floor).unwrap();
+    drop(journal);
+    let retained: ExternalHistoryData = store.required(&key(EXTERNAL_HISTORY, &trade.id)).unwrap();
+    assert!(retained == original);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}

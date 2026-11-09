@@ -161,7 +161,9 @@ impl PndrOwnerBackend {
         if self.view.network_descriptor().swaps_s04_local() {
             return Ok(None);
         }
-        if !self.view.network_descriptor().swaps_s07_local() {
+        if !self.view.network_descriptor().swaps_s07_local()
+            && !self.view.network_descriptor().swaps_s08_local()
+        {
             return Err(WalletError::Network);
         }
         let (selection, selection_pin) = self.selected_external()?;
@@ -194,7 +196,9 @@ impl PndrOwnerBackend {
         &mut self,
         trade: &TradeData,
     ) -> Result<(cec_swap_btc::nam::LocalNamAdapter, ApprovedNativeIntent)> {
-        if !self.view.network_descriptor().swaps_s07_local() {
+        if !self.view.network_descriptor().swaps_s07_local()
+            && !self.view.network_descriptor().swaps_s08_local()
+        {
             return Err(WalletError::Network);
         }
         let inputs = self.external_owner_inputs(trade)?;
@@ -234,6 +238,11 @@ impl PndrOwnerBackend {
             )
         }
         .map_err(external_boundary_error)?;
+        if let Some(relocation) = self.wallet.store.swap_external_recovery(&trade.id)? {
+            adapter
+                .require_recovery_checkpoint(&relocation.external_checkpoint)
+                .map_err(external_boundary_error)?;
+        }
         if self
             .wallet
             .store
@@ -242,6 +251,33 @@ impl PndrOwnerBackend {
             self.wallet.refresh_view(&mut self.view)?;
         }
         Ok((adapter, inputs.approved))
+    }
+
+    /// One coherent due-tick observation under the existing sole writer.
+    /// Preserve valid monotonic preimage knowledge if a later exact-original
+    /// reconciliation fails; failures never create external signing authority.
+    pub(super) fn monitor_external_observation(&mut self, trade: &TradeData) -> Result<bool> {
+        if Self::bitcoin_trade(trade)? {
+            let (mut adapter, _) = self.bitcoin_external_adapter(trade)?;
+            let scan = adapter.scan_preimages();
+            let reconcile = adapter.reconcile();
+            if adapter.observed_preimage().is_some() {
+                return Ok(true);
+            }
+            scan.map_err(external_boundary_error)?;
+            reconcile.map_err(external_boundary_error)?;
+            Ok(false)
+        } else {
+            let (mut adapter, _, _) = self.external_adapter(trade, false)?;
+            let scan = adapter.scan_preimages();
+            let reconcile = adapter.reconcile();
+            if adapter.observed_preimage().is_some() {
+                return Ok(true);
+            }
+            scan.map_err(external_boundary_error)?;
+            reconcile.map_err(external_boundary_error)?;
+            Ok(false)
+        }
     }
 
     pub(super) fn observed_external_preimage(&mut self, trade: &TradeData) -> Result<Id> {
@@ -255,7 +291,7 @@ impl PndrOwnerBackend {
                 .map(|p| *p.secret())
                 .ok_or(WalletError::RecoveryGuarded);
         }
-        let (mut adapter, _, _) = self.external_adapter(trade)?;
+        let (mut adapter, _, _) = self.external_adapter(trade, false)?;
         if adapter.observed_preimage().is_none() {
             adapter.scan_preimages().map_err(external_boundary_error)?;
         }

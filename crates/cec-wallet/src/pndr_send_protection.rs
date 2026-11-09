@@ -1433,15 +1433,32 @@ impl std::io::Read for CoordinatorDeadlineStream {
         if let Some(remaining) = self.remaining()? {
             self.inner.set_read_timeout(Some(remaining))?;
         }
-        std::io::Read::read(&mut self.inner, bytes)
+        let result = std::io::Read::read(&mut self.inner, bytes);
+        #[cfg(any(
+            feature = "local-fault-tests",
+            feature = "pndr-local-network-candidate"
+        ))]
+        if let Ok(count) = &result {
+            cec_abci::pndr_call_metrics::coordinator_read(*count);
+        }
+        result
     }
 }
 impl std::io::Write for CoordinatorDeadlineStream {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if let Some(deadline) = self.write_deadline {
-            return cec_abci::pndr_transport::write_owner_before(&self.inner, bytes, deadline);
+        let result = if let Some(deadline) = self.write_deadline {
+            cec_abci::pndr_transport::write_owner_before(&self.inner, bytes, deadline)
+        } else {
+            std::io::Write::write(&mut self.inner, bytes)
+        };
+        #[cfg(any(
+            feature = "local-fault-tests",
+            feature = "pndr-local-network-candidate"
+        ))]
+        if let Ok(count) = &result {
+            cec_abci::pndr_call_metrics::coordinator_written(*count);
         }
-        std::io::Write::write(&mut self.inner, bytes)
+        result
     }
     fn flush(&mut self) -> std::io::Result<()> {
         std::io::Write::flush(&mut self.inner)
@@ -1548,6 +1565,11 @@ fn coordinator_exchange_with_deadline(
             );
         }
     };
+    #[cfg(any(
+        feature = "local-fault-tests",
+        feature = "pndr-local-network-candidate"
+    ))]
+    cec_abci::pndr_call_metrics::coordinator_started();
     stream
         .write_all(b"PNDR-NATIVE-COORD-v1\n")
         .and_then(|_| stream.write_all(&[op]))

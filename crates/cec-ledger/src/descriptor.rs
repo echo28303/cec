@@ -93,10 +93,12 @@ impl NetworkDescriptor {
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let swaps_s05 = v["schema_version"] == "cec-network-swaps-s05-local-v1";
         let swaps_s06 = v["schema_version"] == "cec-network-swaps-s06-local-v1";
+        let swaps_s08 = v["schema_version"] == "cec-network-swaps-s08-local-v1";
         let swaps_s07 = v["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s04 = v["schema_version"] == "cec-network-swaps-s04-local-v1";
         let swap_core = v["schema_version"] == "cec-network-swaps-s03-core-v1";
-        let swap_settlement = swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s07;
+        let swap_settlement =
+            swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
@@ -112,7 +114,14 @@ impl NetworkDescriptor {
         let nam_s10 = v["schema_version"] == "cec-network-nam-s10-local-v1";
         let nam_s12 = v["schema_version"] == "cec-network-nam-s12-local-v1";
         let s06 = v["schema_version"] == "cec-network-dpos-s06-local-v3";
-        let nam_fee = nam_s10 || nam_s12 || s06 || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s07;
+        let nam_fee = nam_s10
+            || nam_s12
+            || s06
+            || swaps_s04
+            || swaps_s05
+            || swaps_s06
+            || swaps_s08
+            || swaps_s07;
         let native_financial = nam_fee
             || owner_transfer
             || commission_share
@@ -177,7 +186,9 @@ impl NetworkDescriptor {
                 || !genesis.partition().is_dpos()
                 || config.initial_height != 1
                 || config.local_profile
-                    != if swaps_s07 {
+                    != if swaps_s08 {
+                        cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+                    } else if swaps_s07 {
                         cec_core::pndr_s28_capacity::SwapsS07Local::identity()
                     } else if swaps_s06 {
                         cec_core::pndr_s28_capacity::SwapsS06Local::identity()
@@ -509,6 +520,11 @@ impl NetworkDescriptor {
     pub fn dpos_native_financial(&self) -> bool {
         self.staking.is_some_and(|c| c.native_financial())
     }
+    pub fn swaps_s08_local(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+        })
+    }
     pub fn swaps_s07_local(&self) -> bool {
         self.staking.is_some_and(|c| {
             c.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
@@ -528,6 +544,7 @@ impl NetworkDescriptor {
         self.swaps_s04_local()
             || self.swaps_s05_local()
             || self.swaps_s06_local()
+            || self.swaps_s08_local()
             || self.swaps_s07_local()
     }
     pub fn swaps_s04_local(&self) -> bool {
@@ -552,6 +569,7 @@ impl NetworkDescriptor {
             || self.dpos_s06_local()
             || self.swaps_s05_local()
             || self.swaps_s06_local()
+            || self.swaps_s08_local()
             || self.swaps_s07_local()
             || self.swaps_s04_local()
     }

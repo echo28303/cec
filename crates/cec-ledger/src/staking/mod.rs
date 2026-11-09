@@ -71,6 +71,8 @@ impl Config {
     pub fn epoch_blocks(self) -> u64 {
         if self.local_profile == s07_profile() {
             5
+        } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity() {
+            cec_core::pndr_s28_capacity::SwapsS08Local::EPOCH_BLOCKS
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity() {
             cec_core::pndr_s28_capacity::SwapsS07Local::EPOCH_BLOCKS
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity() {
@@ -99,7 +101,8 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
     }
     pub fn native_financial(self) -> bool {
-        self.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
+        self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()

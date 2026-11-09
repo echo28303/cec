@@ -557,7 +557,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.swaps_s07_local() {
+        let expected_profile = if descriptor.swaps_s08_local() {
+            cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+        } else if descriptor.swaps_s07_local() {
             cec_core::pndr_s28_capacity::SwapsS07Local::identity()
         } else if descriptor.swaps_s06_local() {
             cec_core::pndr_s28_capacity::SwapsS06Local::identity()
@@ -622,7 +624,9 @@ impl Node {
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if descriptor.swaps_s07_local() {
+                if descriptor.swaps_s08_local() {
+                    "cec-swaps-s08-local-network-authorization-v1"
+                } else if descriptor.swaps_s07_local() {
                     "cec-swaps-s07-local-network-authorization-v1"
                 } else if descriptor.swaps_s06_local() {
                     "cec-swaps-s06-local-network-authorization-v1"

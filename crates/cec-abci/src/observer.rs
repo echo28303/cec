@@ -646,6 +646,7 @@ fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
     profile == cec_ledger::staking::s07_profile()
         || profile == cec_ledger::native_context::swap_core_profile()
         || profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+        || profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()

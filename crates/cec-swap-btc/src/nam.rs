@@ -6,7 +6,7 @@ use cec_swap_core::{
     Hash as Digest32,
     nam_intent::{ApprovedNativeIntent, native_intent},
     nam_terms::{self as terms, ExpectedTerms, NativeContext, SignedTerms},
-    store::EncryptedJournal,
+    store::{EncryptedJournal, JournalCheckpoint, PortableJournal},
 };
 use serde_json::Value;
 use std::{
@@ -290,6 +290,14 @@ struct Recovery {
     native_escrow: Option<Digest32>,
     native_consumption: Option<Digest32>,
     cursor: Cursor,
+    #[serde(default)]
+    runtime: Option<RuntimeAssociation>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeAssociation {
+    original_checkpoint: Digest32,
+    selected: SelectedLocalPolicy,
 }
 pub struct LocalNamAdapter {
     rpc: CoreRpc,
@@ -297,6 +305,7 @@ pub struct LocalNamAdapter {
     terms: terms::Terms,
     signer: Option<SoftwareSigner>,
     journal: EncryptedJournal,
+    committed_payload: [u8; 32],
     recovery: Recovery,
 }
 /// Stable descriptor identity excludes mutable derivation cursors and balances.
@@ -350,6 +359,7 @@ impl LocalNamAdapter {
             native_escrow: None,
             native_consumption: None,
             cursor: selected.anchor.clone(),
+            runtime: None,
         };
         let journal = EncryptedJournal::create(
             directory,
@@ -362,6 +372,9 @@ impl LocalNamAdapter {
             terms: signed.offer.terms.clone(),
             signer,
             journal,
+            committed_payload: hash(
+                &serde_json::to_vec(&recovery).map_err(|_| cec_swap_core::Error::State)?,
+            ),
             recovery,
         })
     }
@@ -384,15 +397,22 @@ impl LocalNamAdapter {
             return Err(cec_swap_core::Error::Signer);
         }
         let (journal, payload) = EncryptedJournal::open(directory, keyring)?;
-        let recovery: Recovery =
+        let mut recovery: Recovery =
             serde_json::from_slice(&payload).map_err(|_| cec_swap_core::Error::State)?;
         if recovery.version != 1
             || recovery.terms != intent.terms
-            || recovery.selected != selected
+            || recovery
+                .runtime
+                .as_ref()
+                .map_or(&recovery.selected, |r| &r.selected)
+                != &selected
             || recovery.role != expected.role()
             || recovery.signer != key
         {
             return Err(cec_swap_core::Error::Terms);
+        }
+        if journal.restored_checkpoint()?.is_some() {
+            recovery.possibly_exposed = true;
         }
         // Validate transport selection even while offline; observations may resume later.
         Self::check_transport(&rpc, &selected)?;
@@ -402,8 +422,114 @@ impl LocalNamAdapter {
             terms: signed.offer.terms.clone(),
             signer,
             journal,
+            committed_payload: hash(&payload),
             recovery,
         })
+    }
+    /// Validate the complete portable history and its original retained approval
+    /// without opening any file, actor, signer or RPC connection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_portable(
+        portable: &PortableJournal,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        original: &SelectedLocalPolicy,
+    ) -> EngineResult<JournalCheckpoint> {
+        let intent = native_intent(&signed.offer.terms)?;
+        ApprovedNativeIntent::restore(signed, expected, actual_native, &intent)?;
+        original.check(&signed.offer.terms)?;
+        let bytes = portable.latest_payload()?;
+        let recovery: Recovery =
+            serde_json::from_slice(&bytes).map_err(|_| cec_swap_core::Error::State)?;
+        if recovery.version != 1
+            || recovery.terms != intent.terms
+            || recovery.selected != *original
+            || recovery.role != expected.role()
+            || recovery.signer != Self::actor_key(original, expected.role())
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        portable.checkpoint()
+    }
+    pub fn capture_history(&self) -> EngineResult<PortableJournal> {
+        self.journal.capture_complete()
+    }
+    pub fn journal_checkpoint(&self) -> (u64, Digest32) {
+        (self.journal.sequence(), self.journal.head())
+    }
+    pub fn require_recovery_checkpoint(&self, expected: &JournalCheckpoint) -> EngineResult<()> {
+        self.journal.require_checkpoint(expected)?;
+        if self
+            .recovery
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.original_checkpoint)
+            != Some(expected.digest)
+        {
+            return Err(cec_swap_core::Error::Rollback);
+        }
+        Ok(())
+    }
+    /// Only independently selected service locations may change. Original
+    /// signed economics, wallet identity, reserves, anchors and attempts remain.
+    fn compatible_runtime(original: &SelectedLocalPolicy, runtime: &SelectedLocalPolicy) -> bool {
+        let mut p = runtime.clone();
+        p.bitcoind = original.bitcoind.clone();
+        p.bitcoin_cli = original.bitcoin_cli.clone();
+        p.datadir = original.datadir.clone();
+        p.port = original.port;
+        p == *original
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_relocated(
+        rpc: CoreRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        signer: Option<SoftwareSigner>,
+        directory: &FsPath,
+        keyring: &FsPath,
+    ) -> EngineResult<Self> {
+        let intent = native_intent(&signed.offer.terms)?;
+        let approval = ApprovedNativeIntent::restore(signed, expected, actual_native, &intent)?;
+        selected.check(&signed.offer.terms)?;
+        let key = Self::actor_key(&selected, expected.role());
+        if signer.as_ref().is_some_and(|s| s.public_key() != key) {
+            return Err(cec_swap_core::Error::Signer);
+        }
+        let (journal, bytes) = EncryptedJournal::open(directory, keyring)?;
+        let original_checkpoint = journal
+            .restored_checkpoint()?
+            .ok_or(cec_swap_core::Error::SigningHistory)?;
+        let mut recovery: Recovery =
+            serde_json::from_slice(&bytes).map_err(|_| cec_swap_core::Error::State)?;
+        if recovery.version != 1
+            || recovery.terms != intent.terms
+            || recovery.role != expected.role()
+            || recovery.signer != key
+            || !Self::compatible_runtime(&recovery.selected, &selected)
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        Self::check_identity(&rpc, &selected)?;
+        recovery.runtime = Some(RuntimeAssociation {
+            original_checkpoint,
+            selected,
+        });
+        recovery.possibly_exposed = true;
+        let mut adapter = Self {
+            rpc,
+            approval,
+            terms: signed.offer.terms.clone(),
+            signer,
+            journal,
+            committed_payload: hash(&bytes),
+            recovery,
+        };
+        adapter.commit()?;
+        Ok(adapter)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -436,10 +562,16 @@ impl LocalNamAdapter {
         }
     }
     fn commit(&mut self) -> EngineResult<()> {
-        self.journal.append(
-            self.journal.sequence(),
-            &serde_json::to_vec(&self.recovery).map_err(|_| cec_swap_core::Error::State)?,
-        )
+        self.journal.check_current()?;
+        let payload =
+            serde_json::to_vec(&self.recovery).map_err(|_| cec_swap_core::Error::State)?;
+        let digest = hash(&payload);
+        if digest == self.committed_payload {
+            return Ok(());
+        }
+        self.journal.append(self.journal.sequence(), &payload)?;
+        self.committed_payload = digest;
+        Ok(())
     }
     fn call(&self, m: &str, p: &[String]) -> EngineResult<Value> {
         self.rpc.call(m, p, None).map_err(error)
@@ -453,6 +585,14 @@ impl LocalNamAdapter {
             return Err(cec_swap_core::Error::Terms);
         }
         Ok(())
+    }
+    /// Read-only production identity checker for a separately selected local
+    /// service, including the process/config/descriptor provenance boundary.
+    pub fn verify_selected_service(
+        rpc: &CoreRpc,
+        selected: &SelectedLocalPolicy,
+    ) -> EngineResult<()> {
+        Self::check_identity(rpc, selected)
     }
     fn check_identity(rpc: &CoreRpc, p: &SelectedLocalPolicy) -> EngineResult<()> {
         Self::check_transport(rpc, p)?;
@@ -564,7 +704,13 @@ impl LocalNamAdapter {
         Ok(())
     }
     fn checked_tip(&self) -> EngineResult<(Cursor, u64, u64)> {
-        Self::check_identity(&self.rpc, &self.recovery.selected)?;
+        Self::check_identity(
+            &self.rpc,
+            self.recovery
+                .runtime
+                .as_ref()
+                .map_or(&self.recovery.selected, |r| &r.selected),
+        )?;
         let info = self.call("getblockchaininfo", &[])?;
         let tip = Cursor {
             height: info["blocks"]
@@ -2198,5 +2344,36 @@ mod tests {
         changed.escrow.claim_key =
             SoftwareSigner::new(SecretKey::from_slice(&[3; 32]).unwrap()).public_key();
         assert!(changed.check(&t).is_err());
+    }
+    #[test]
+    fn portable_runtime_relocation_preserves_original_policy_and_wallet_identity() {
+        let (original, _) = selected_terms();
+        let mut relocated = original.clone();
+        relocated.bitcoind = "/independently-selected/bin/bitcoind".into();
+        relocated.bitcoin_cli = "/independently-selected/bin/bitcoin-cli".into();
+        relocated.datadir = "/independently-selected/service".into();
+        relocated.port = 19444;
+        assert!(LocalNamAdapter::compatible_runtime(&original, &relocated));
+        let mut changed = relocated.clone();
+        changed.claim_fee_reserve.vout ^= 1;
+        assert!(!LocalNamAdapter::compatible_runtime(&original, &changed));
+        let mut changed = relocated.clone();
+        changed.refund_fee_reserve.vout ^= 1;
+        assert!(!LocalNamAdapter::compatible_runtime(&original, &changed));
+        let mut changed = relocated.clone();
+        changed.wallet.push_str("-other");
+        assert!(!LocalNamAdapter::compatible_runtime(&original, &changed));
+        let mut changed = relocated.clone();
+        changed.wallet_descriptor_sha256[0] ^= 1;
+        assert!(!LocalNamAdapter::compatible_runtime(&original, &changed));
+        let mut changed = relocated.clone();
+        changed.anchor.height += 1;
+        assert!(!LocalNamAdapter::compatible_runtime(&original, &changed));
+        let mut changed = relocated.clone();
+        changed.bitcoind_sha256[0] ^= 1;
+        assert!(!LocalNamAdapter::compatible_runtime(&original, &changed));
+        let mut changed = relocated;
+        changed.confirmations += 1;
+        assert!(!LocalNamAdapter::compatible_runtime(&original, &changed));
     }
 }

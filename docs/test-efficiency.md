@@ -102,3 +102,65 @@ Updating this repository does not update ChatGPT project settings.
 > reducing only for a concrete resource constraint. Follow the matching source
 > checkout's AGENTS.md and docs/test-efficiency.md for operational constraints;
 > retained S06 allowances do not authorize unrelated work.
+
+### CEC-SWAPS S08 selected fixture
+
+S08 selects `SwapsS08Local`, with four validators, authenticated 12,000 ms blocks
+and five-block epochs, only at
+`/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S08/r2`.
+The chosen replacement `r2` is the sole maintained S08 fixture root. The prior
+`r1` preparation failed before native services or funding because its generated
+Rust identity used the S07 domain while the Go guard correctly required S08.
+Retain its signed genesis, keys, failure records and never-reinitialize marker
+exactly as created; do not rebind, reset or copy that state into `r2`. The new
+fixture needs new identities and isolated native/Core state under its unchanged
+finite policy. No fallback or retry ladder is admitted.
+
+Its replacement destination is `restored/bob`. Its profile identity is
+`e6df6597b8fd4d34868f0cb7f3ea49d1a657bf1d8c052f9d3b80e3531c10b1fc`.
+S07 and earlier roots, private histories, allowances and build pins remain separate.
+
+Use the S08 plan/binding through `scripts/cec-lab`; it checks the exact fresh root,
+clock, committee, selected worker files and guard/observer pins before writer
+initialization. `__initialize_swaps_s08_writers <root>/native` binds only pristine
+original validator identities after canonical genesis and permit generation; it
+refuses existing writer databases. Reopen an initialized run through ordinary lab
+loading or the S08 wallet runtime; do not rerun writer initialization or regenerate
+genesis. The S08 observer record reuses the unchanged reviewed fixed-four Go
+observer executable; the S08 guard has its own reviewed source/binary candidate.
+
+S08 reuses the existing original-kit recovery/FENCE engine. Before device loss,
+kit checks read `saved-recovery`; after the authenticated loss marker, restoration
+reads only the inactive-import staging kit/card in `s08-import/native`, with check
+workspaces in `recovery-checks`. The selected package adapter checks recovered
+state while held and again after normal disk reopen. These path selectors supply
+data routing; they do not grant native signing or external-key authority.
+
+The S08 controller queries the pinned generator afresh with two Rayon workers
+under the existing 30-second limit, then passes that checked identity through the
+unchanged active-profile validation. The measured query took 19.700 seconds;
+one worker exhausted the same limit doing CPU work. Retain the held executable
+descriptor, before/after identity checks and exact cache binding; a historical
+query result is not a fresh profile check.
+
+Core and the restored owner share a private user/PID namespace so the unchanged
+Core executable/configuration/RPC verifier can inspect its declared service.
+Original Bob/Carol state and host process-root aliases remain hidden. The
+declared host coordinator is outside that PID namespace: only the exact S08
+`r2/q/c.sock` endpoint admits kernel peer PID zero, with matching UID and all
+pinned-parent/socket and authenticated native-authority checks retained.
+
+The two resident idle ticks measured 30.279 and 24.073 seconds. At the retained
+Core height, each made 913 CLI calls; unchanged tick two appended zero journal
+bytes. The adapter still scans from its anchor separately for public preimages
+and canonical attempts. Its two-second due interval is not a latency result or
+an incremental-scan claim. Revisit shared checked reads when larger history or
+production monitoring becomes an active requirement.
+
+Refresh the owned regtest Core service with its existing real-block helper
+immediately before the restored monitor tick. Recovery and startup can outlast
+the selected tip-age bound, and Core can briefly report initial block download
+after restart. Preserve the original freshness policy and wall clock. A first
+Deferred or Unknown reply must end the fixture through normal owner stop/report
+instead of waiting on status indefinitely. Retain its receipt and reconcile the
+original command before another tick; no financial uncertainty is released.

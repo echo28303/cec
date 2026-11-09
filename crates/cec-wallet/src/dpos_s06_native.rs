@@ -967,12 +967,10 @@ mod confirmed_public_export_tests {
         let check =
             |rows: &[Value; 4]| confirmed_candidate_lineage(&rows[0], &rows[1], &rows[2], &rows[3]);
         let expected = check(&original).unwrap();
-        assert!(confirmed_public_candidate(
-            &artifact(&candidate),
-            &expected,
-            &candidate.body.context
-        )
-        .is_ok());
+        assert!(
+            confirmed_public_candidate(&artifact(&candidate), &expected, &candidate.body.context)
+                .is_ok()
+        );
         let mut completed = original.clone();
         let confirmation = &mut completed[3]["response"]["staking"];
         confirmation["schema"] = json!("cec-dpos-confirmation-observation-v1");
@@ -1147,12 +1145,10 @@ mod confirmed_public_export_tests {
             transaction: expected.transaction,
             candidate_sha256: Sha256::digest(changed_proof.encode().unwrap()).into(),
         };
-        assert!(confirmed_public_candidate(
-            &crossed_wire,
-            &crossed_expected,
-            &candidate.body.context
-        )
-        .is_err());
+        assert!(
+            confirmed_public_candidate(&crossed_wire, &crossed_expected, &candidate.body.context)
+                .is_err()
+        );
         let mut transfer = candidate.clone();
         transfer.body.kind = Kind::Transfer;
         transfer.body.outputs = vec![field(10)];
@@ -1160,12 +1156,14 @@ mod confirmed_public_export_tests {
             transaction: transfer.identity().unwrap(),
             candidate_sha256: Sha256::digest(transfer.encode().unwrap()).into(),
         };
-        assert!(confirmed_public_candidate(
-            &artifact(&transfer),
-            &transfer_expected,
-            &transfer.body.context
-        )
-        .is_err());
+        assert!(
+            confirmed_public_candidate(
+                &artifact(&transfer),
+                &transfer_expected,
+                &transfer.body.context
+            )
+            .is_err()
+        );
         let mut trailing = candidate.encode().unwrap();
         trailing.push(0);
         for encoded in [
@@ -1960,10 +1958,12 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
                 response.staking = staking;
                 message.reply.send(response).unwrap();
             }
-            assert!(inbox
-                .normal
-                .recv_timeout(Duration::from_millis(100))
-                .is_err());
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
         });
         let link = directory.join("one-child.json");
         let response = continue_refused_preparation(&client, &original, &link, &absent).unwrap();

@@ -1451,6 +1451,47 @@ impl WalletV2 {
         })
     }
 
+    /// Only a monitor-issued original Claim receives this additional gate.
+    /// Queries and unrelated explicit owner commands keep their existing rules.
+    pub(crate) fn pndr_swap_monitor_deadline(
+        &mut self,
+        view: &VerifiedIncremental,
+        command: Id,
+        trusted_now: &dyn Fn() -> Result<u64>,
+    ) -> Result<Option<u64>> {
+        let request = self
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let Some(plan) = request.swap.as_ref().filter(|plan| plan.branch == 2) else {
+            return Ok(None);
+        };
+        let Some(row) = self.store.swap_monitor(&plan.trade)? else {
+            return Ok(None);
+        };
+        if !row.issued {
+            return Ok(None);
+        }
+        let operation = self
+            .store
+            .pndr_workflow_operation(&row.policy.command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if row.native_command != command
+            || operation.native_command != command
+            || operation.swap().is_none_or(|original| {
+                original.trade != plan.trade
+                    || original.branch != 2
+                    || original.fee != row.policy.fee
+            })
+            || plan.fee != row.policy.fee
+            || row.policy.native != crate::swap_owner::native_context(view)?
+            || !row.permits_action(trusted_now()?, view.height())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(Some(row.policy.bounds.deadline_unix))
+    }
+
     /// Before dispatching a proof worker, re-read the durable policy/floors and
     /// restrict its signing deadline to the remaining authenticated lifetime.
     /// The owner must prevent contact mutations until the result is reconciled.
@@ -1475,6 +1516,19 @@ impl WalletV2 {
         let mut policy_deadline = std::time::Instant::now()
             .checked_add(Duration::from_secs(remaining))
             .ok_or(WalletError::Limit)?;
+        if let Some(monitor_until) =
+            self.pndr_swap_monitor_deadline(view, intent.request.id, &|| Ok(trusted_now))?
+        {
+            let remaining = monitor_until
+                .checked_sub(trusted_now)
+                .filter(|seconds| *seconds > 0)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            policy_deadline = policy_deadline.min(
+                std::time::Instant::now()
+                    .checked_add(Duration::from_secs(remaining))
+                    .ok_or(WalletError::Limit)?,
+            );
+        }
         if std::time::Instant::now() >= deadline {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -2080,7 +2134,9 @@ impl WalletV2 {
                 release_refuse!("INPUT_RESERVATION");
             }
         }
-        let mut funding_before = None;
+        // A monitor's independent bound also crosses the existing final
+        // ESCAPE/socket-write clock guards. This never renews signed terms.
+        let mut funding_before = self.pndr_swap_monitor_deadline(view, command, trusted_now)?;
         if let Some(plan) = &request.swap {
             let trade = self.store.check_swap_reservation(&intent, plan)?;
             let (approval, _) = trade.restore(
@@ -2309,6 +2365,7 @@ impl WalletV2 {
                 .escape_intent(native_selection, publication, generation, session)
                 .map_err(|_| WalletError::RecoveryGuarded)
         );
+        check_funding_release_time(funding_before, trusted_now)?;
         let decision = release_stage!(
             "COMMIT_ESCAPE",
             authority

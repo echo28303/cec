@@ -115,7 +115,14 @@ fn read_exact_before(
         stream.set_read_timeout(Some(remaining(deadline)?))?;
         match stream.read(bytes) {
             Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-            Ok(count) => bytes = &mut bytes[count..],
+            Ok(count) => {
+                #[cfg(any(
+                    feature = "local-fault-tests",
+                    feature = "pndr-local-network-candidate"
+                ))]
+                crate::pndr_call_metrics::coordinator_read(count);
+                bytes = &mut bytes[count..];
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
             Err(error) => return Err(error),
         }
@@ -130,7 +137,14 @@ fn write_all_before(
     while !bytes.is_empty() {
         match write_owner_before(stream, bytes, deadline) {
             Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(count) => bytes = &bytes[count..],
+            Ok(count) => {
+                #[cfg(any(
+                    feature = "local-fault-tests",
+                    feature = "pndr-local-network-candidate"
+                ))]
+                crate::pndr_call_metrics::coordinator_written(count);
+                bytes = &bytes[count..];
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
             Err(error) => return Err(error),
         }
@@ -249,7 +263,7 @@ fn connect_selected(endpoint: &Path) -> Result<UnixStream> {
     selected.check_current().map_err(|_| Error::Permissions)?;
     let (_, after) = checked_endpoint(endpoint)?;
     check_endpoint_identity(&before, &after)?;
-    check_owner_peer(&stream, before.uid())?;
+    check_owner_peer(&stream, before.uid(), endpoint)?;
     stream.set_nonblocking(false).map_err(|_| Error::Io)?;
     selected.check_current().map_err(|_| Error::Permissions)?;
     Ok(stream)
@@ -259,14 +273,15 @@ fn connect_selected(_: &Path) -> Result<UnixStream> {
     Err(Error::Unavailable)
 }
 #[cfg(target_os = "linux")]
-fn check_owner_peer(stream: &UnixStream, owner: u32) -> Result<()> {
+#[repr(C)]
+struct OwnerPeerCredentials {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+#[cfg(target_os = "linux")]
+fn owner_peer_credentials(stream: &UnixStream) -> Result<OwnerPeerCredentials> {
     use std::os::fd::AsRawFd;
-    #[repr(C)]
-    struct Credentials {
-        pid: i32,
-        uid: u32,
-        gid: u32,
-    }
     unsafe extern "C" {
         fn getsockopt(
             fd: i32,
@@ -276,29 +291,50 @@ fn check_owner_peer(stream: &UnixStream, owner: u32) -> Result<()> {
             length: *mut u32,
         ) -> i32;
     }
-    let mut credentials = Credentials {
+    let mut credentials = OwnerPeerCredentials {
         pid: 0,
         uid: 0,
         gid: 0,
     };
-    let mut length = std::mem::size_of::<Credentials>() as u32;
+    let mut length = std::mem::size_of::<OwnerPeerCredentials>() as u32;
     // Linux SOL_SOCKET/SO_PEERCRED. All pointers name live correctly sized data.
     if unsafe {
         getsockopt(
             stream.as_raw_fd(),
             1,
             17,
-            (&mut credentials as *mut Credentials).cast(),
+            (&mut credentials as *mut OwnerPeerCredentials).cast(),
             &mut length,
         )
     } != 0
-        || length as usize != std::mem::size_of::<Credentials>()
-        || credentials.pid <= 0
-        || credentials.uid != owner
+        || length as usize != std::mem::size_of::<OwnerPeerCredentials>()
     {
         return Err(Error::Permissions);
     }
-    Ok(())
+    Ok(credentials)
+}
+#[cfg(target_os = "linux")]
+fn owner_peer_credentials_allowed(endpoint: &Path, owner: u32, pid: i32, uid: u32) -> bool {
+    // S08's source-denied replacement is in a private PID namespace while its
+    // explicitly declared original coordinator stays in the ancestor namespace.
+    // Linux reports that real kernel-authenticated peer as PID zero, not a
+    // visible positive PID. This one source-bound endpoint admits that meaning;
+    // UID, pinned private parent/socket inode and signed enrollment/currentness
+    // checks remain mandatory. No package or caller flag can select this case.
+    uid == owner
+        && (pid > 0
+            || pid == 0
+                && endpoint
+                    == Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT).join("q/c.sock"))
+}
+#[cfg(target_os = "linux")]
+fn check_owner_peer(stream: &UnixStream, owner: u32, endpoint: &Path) -> Result<()> {
+    let credentials = owner_peer_credentials(stream)?;
+    if owner_peer_credentials_allowed(endpoint, owner, credentials.pid, credentials.uid) {
+        Ok(())
+    } else {
+        Err(Error::Permissions)
+    }
 }
 /// Connect to an explicitly selected owner-local socket without waiting for a
 /// full backlog. Validates the same owner/path permissions as UnixTransport.
@@ -452,6 +488,11 @@ fn selected_exchange_bounded(
         selected_exchange_io_failure(op, phase, error.kind(), started, deadline);
         ambiguous()
     };
+    #[cfg(any(
+        feature = "local-fault-tests",
+        feature = "pndr-local-network-candidate"
+    ))]
+    crate::pndr_call_metrics::coordinator_started();
     // All request writes share ten seconds, charged to the whole request.
     let write_deadline = (Instant::now() + Duration::from_secs(10)).min(deadline);
     for bytes in [REQUEST, &[op], &(body.len() as u64).to_be_bytes(), body] {
@@ -491,7 +532,14 @@ fn selected_exchange_bounded(
             .map_err(|error| io_failure("READ_TAIL", error))?;
         match stream.read(&mut tail) {
             Ok(0) => break,
-            Ok(_) => return Err(Error::Protocol),
+            Ok(count) => {
+                #[cfg(any(
+                    feature = "local-fault-tests",
+                    feature = "pndr-local-network-candidate"
+                ))]
+                crate::pndr_call_metrics::coordinator_read(count);
+                return Err(Error::Protocol);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
             Err(error) => return Err(io_failure("READ_TAIL", error)),
         }
@@ -865,9 +913,9 @@ mod tests {
         let before = fs::symlink_metadata(&endpoint).unwrap();
         let mut client = connect_owner_nonblocking(&endpoint).unwrap();
         let (mut server, _) = listener.accept().unwrap();
-        check_owner_peer(&client, before.uid()).unwrap();
+        check_owner_peer(&client, before.uid(), &endpoint).unwrap();
         assert_eq!(
-            check_owner_peer(&client, before.uid().wrapping_add(1)),
+            check_owner_peer(&client, before.uid().wrapping_add(1), &endpoint),
             Err(Error::Permissions)
         );
         client.write_all(b"x").unwrap();
@@ -888,6 +936,169 @@ mod tests {
             Err(Error::Permissions)
         ));
         drop(replacement);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s08_ancestor_peer_credentials_keep_uid_and_exact_endpoint_scope() {
+        let selected = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT).join("q/c.sock");
+        let owner = 1000;
+        assert!(owner_peer_credentials_allowed(&selected, owner, 123, owner));
+        assert!(owner_peer_credentials_allowed(&selected, owner, 0, owner));
+        for crossed in [
+            selected.with_file_name("other.sock"),
+            selected
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("p/c.sock"),
+            Path::new(cec_core::pndr_swaps_s07_binding::RUN_ROOT).join("q/c.sock"),
+        ] {
+            assert!(!owner_peer_credentials_allowed(&crossed, owner, 0, owner));
+            assert!(owner_peer_credentials_allowed(&crossed, owner, 123, owner));
+        }
+        for pid in [-1, 0, 123] {
+            assert!(!owner_peer_credentials_allowed(
+                &selected,
+                owner,
+                pid,
+                owner + 1
+            ));
+        }
+        assert!(!owner_peer_credentials_allowed(&selected, owner, -1, owner));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s08_ancestor_peer_connects_only_the_dummy_selected_socket_in_private_pid_namespace() {
+        const CHILD: &str = "CEC_S08_DUMMY_SOCKET_CHILD";
+        const SELECTOR: &str = "pndr_transport::tests::s08_ancestor_peer_connects_only_the_dummy_selected_socket_in_private_pid_namespace";
+        let fixture = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
+        let endpoint = fixture.join("q/c.sock");
+        if std::env::var_os(CHILD).is_some() {
+            // Only a scratch directory is mounted at this logical name. Both
+            // real .local trees and host /proc are hidden in this child.
+            let (_, before) = checked_endpoint(&endpoint).unwrap();
+            let mut stream = connect_owner_nonblocking(&endpoint).unwrap();
+            let credentials = owner_peer_credentials(&stream).unwrap();
+            assert_eq!(credentials.pid, 0);
+            assert_eq!(credentials.uid, before.uid());
+            assert_eq!(
+                check_owner_peer(&stream, before.uid() + 1, &endpoint),
+                Err(Error::Permissions)
+            );
+            assert_eq!(
+                check_owner_peer(
+                    &stream,
+                    before.uid(),
+                    &endpoint.with_file_name("crossed.sock")
+                ),
+                Err(Error::Permissions)
+            );
+            stream.write_all(b"selected ancestor peer").unwrap();
+            println!(
+                "S08_DUMMY_ANCESTOR_PEER_PASS pid=0 uid_checked=true selected_socket_checked=true"
+            );
+            return;
+        }
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "pndr-s08-peer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct NamespaceScratch(PathBuf);
+        impl Drop for NamespaceScratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = NamespaceScratch(root);
+        let q = scratch.0.join("q");
+        fs::DirBuilder::new().mode(0o700).create(&q).unwrap();
+        let dummy = q.join("c.sock");
+        let pinned = cec_core::local_socket::PinnedSocketPath::new(&dummy).unwrap();
+        let listener = UnixListener::bind(pinned.kernel_path()).unwrap();
+        fs::set_permissions(&dummy, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // The host owns only this dummy listener. The child sees no real q
+        // socket, original wallet, chain, Core, provider or host process root.
+        let source_local = fixture.ancestors().nth(3).unwrap();
+        assert_eq!(source_local.file_name().unwrap(), ".local");
+        let main_local = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local");
+        let executable = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new("/usr/bin/bwrap")
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--unshare-user",
+                "--unshare-pid",
+                "--as-pid-1",
+                "--die-with-parent",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+            ])
+            .arg("--tmpfs")
+            .arg(main_local)
+            .arg("--tmpfs")
+            .arg(source_local)
+            .arg("--dir")
+            .arg(fixture.parent().unwrap().parent().unwrap())
+            .arg("--dir")
+            .arg(fixture.parent().unwrap())
+            .arg("--ro-bind")
+            .arg(&scratch.0)
+            .arg(fixture)
+            .arg("--ro-bind")
+            .arg(executable)
+            .arg("/tmp/pndr-peer-test")
+            .args([
+                "/tmp/pndr-peer-test",
+                SELECTOR,
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("dummy socket namespace component exceeded 15 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            status.success(),
+            "dummy socket namespace component failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("S08_DUMMY_ANCESTOR_PEER_PASS"));
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"selected ancestor peer");
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        pinned.check_current().unwrap();
     }
 
     #[test]

@@ -22,6 +22,9 @@ const EXPOSURE: &[u8] = b"p/swap-exposure/";
 const EXTERNAL_HISTORY: &[u8] = b"p/swap-external-history/";
 const BITCOIN_APPROVAL: &[u8] = b"p/swap-bitcoin-approval/";
 const BITCOIN_RESERVATION: &[u8] = b"p/swap-bitcoin-reservation/";
+const MONITOR: &[u8] = b"p/swap-monitor/";
+const MONITOR_STATE: &[u8] = b"swap-monitor-state/";
+const EXTERNAL_RECOVERY: &[u8] = b"p/swap-external-recovery/";
 const MAX_TRADES: usize = 64;
 
 fn bytes(s: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -638,23 +641,294 @@ impl ExternalHistoryData {
     }
 }
 
+/// Immutable original provenance and separately selected replacement runtime.
+/// Neither the receipt nor this row grants external financial authority.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct FundingData {
+pub(crate) struct ExternalRecoveryData {
+    pub schema: String,
+    pub trade: Id,
+    pub original: ExternalHistoryData,
+    pub current: ExternalHistoryData,
+    pub receipt: crate::swap_recovery::Receipt,
+    pub native_checkpoint: Id,
+    pub external_checkpoint: cec_swap_core::store::JournalCheckpoint,
+}
+impl ExternalRecoveryData {
+    fn check(&self, trade: &TradeData) -> Result<()> {
+        self.original.check(trade)?;
+        self.current.check(trade)?;
+        if self.schema != "cec-swap-external-relocation-v1"
+            || self.trade != trade.id
+            || self.receipt.ciphertext_digest == [0; 32]
+            || self.receipt.preview.content_digest == [0; 32]
+            || self.receipt.preview.owner != trade.owner
+            || self.receipt.preview.trade != trade.id
+            || self.receipt.preview.role != trade.role
+            || self.receipt.preview.native_checkpoint != self.native_checkpoint
+            || self.receipt.preview.journal != self.external_checkpoint
+            || self.native_checkpoint == [0; 32]
+            || self.original == self.current
+            || self.original.directory == self.current.directory
+            || self.external_checkpoint.sequence == 0
+            || self.external_checkpoint.head == [0; 32]
+            || self.external_checkpoint.digest == [0; 32]
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+}
+
+/// Closed current native association. Serialized financial rows are exact
+/// canonical typed records from the authoritative native store, never a second
+/// wallet or permission to recreate missing financial history.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeRecoveryCommand {
+    pub command: Id,
+    pub request: String,
+    pub intent: String,
+    pub workflow: String,
+    pub intent_state: String,
+    pub outbox: String,
+    pub reservation: Option<ConsumptionData>,
+    pub exposure: Option<ExposureData>,
+    pub input_locks: Vec<String>,
+    pub proof_dispatched: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeRecoveryState {
+    pub schema: String,
+    pub owner: Id,
+    pub generation: u64,
+    pub native_head: Id,
+    pub observed_floor: Option<CursorData>,
+    pub private_floor: Option<CursorData>,
+    pub trade: TradeData,
+    pub approval: ApprovalData,
+    pub handoff: Option<HandoffData>,
+    pub external: ExternalHistoryData,
+    pub monitor_enrollment: Option<crate::swap_monitor::MonitorData>,
+    pub monitor: Option<crate::swap_monitor::MonitorData>,
+    pub bitcoin_approval: Option<BitcoinApprovalData>,
+    pub bitcoin_reservations: Vec<BitcoinReservationData>,
+    pub funding: Vec<FundingData>,
+    pub commands: Vec<NativeRecoveryCommand>,
+}
+fn snapshot_encode<T: Serialize>(value: &T) -> Result<String> {
+    Ok(cec_api::encode(
+        &serde_json::to_vec(value).map_err(|_| WalletError::Artifact)?,
+    ))
+}
+fn snapshot_decode<T: DeserializeOwned + Serialize>(raw: &str) -> Result<T> {
+    let bytes = bytes(raw, 2 * 1024 * 1024)?;
+    if cec_api::encode(&bytes) != raw {
+        return Err(WalletError::Artifact);
+    }
+    let value: T = serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+    if serde_json::to_vec(&value)
+        .map_err(|_| WalletError::Artifact)?
+        .as_slice()
+        != bytes.as_slice()
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok(value)
+}
+impl NativeRecoveryState {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.schema != "cec-swap-native-recovery-state-v1"
+            || self.owner != self.trade.owner
+            || self.approval != self.trade.approval_data()
+            || self.commands.len() > 256
+            || self.bitcoin_reservations.len() > 1280
+            || self.funding.len() > 1
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if self.generation == 0
+            || self.native_head == [0; 32]
+            || self.private_floor.as_ref().is_some_and(|private| {
+                self.observed_floor.as_ref().is_none_or(|public| {
+                    private.height > public.height
+                        || (private.height == public.height
+                            && private.state_hash != public.state_hash)
+                })
+            })
+        {
+            return Err(WalletError::History);
+        }
+        self.trade.restore(&self.trade.native, self.owner)?;
+        self.external.check(&self.trade)?;
+        if self.trade.role == Role::ExternalContributor && self.handoff.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(h) = &self.handoff {
+            h.check(&self.trade)?;
+        }
+        match (&self.monitor_enrollment, &self.monitor) {
+            (None, None) => (),
+            (Some(enrollment), Some(current)) => {
+                enrollment.check(&self.trade)?;
+                current.check(&self.trade)?;
+                check_monitor_progress(enrollment, current)?;
+            }
+            _ => return Err(WalletError::History),
+        }
+        if let Some(b) = &self.bitcoin_approval {
+            if b.approval != self.approval.id
+                || b.owner != self.owner
+                || b.selection != self.external.selection
+                || b.scopes.len() != 3
+                || b.scopes.iter().collect::<BTreeSet<_>>().len() != 3
+                || b.scopes.iter().any(|scope| {
+                    !self.bitcoin_reservations.iter().any(|r| {
+                        r.scope == *scope && r.owner == b.owner && r.approval == b.approval
+                    })
+                })
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        } else if !self.bitcoin_reservations.is_empty() {
+            return Err(WalletError::History);
+        }
+        let mut scopes = BTreeSet::new();
+        for r in &self.bitcoin_reservations {
+            if r.approval != self.approval.id || r.owner != self.owner || !scopes.insert(r.scope) {
+                return Err(WalletError::History);
+            }
+        }
+        let mut commands = BTreeSet::new();
+        for c in &self.commands {
+            let request: super::pndr_send_store::SendRequestData = snapshot_decode(&c.request)?;
+            let intent: IntentData = snapshot_decode(&c.intent)?;
+            let plan = request.swap.as_ref().ok_or(WalletError::History)?;
+            if !commands.insert(c.command)
+                || request.command != c.command
+                || intent.id != c.command
+                || plan.trade != self.trade.id
+                || plan.public()? != plan.build_statement(&self.trade, &intent)?
+                || !request.matches_intent(&intent)?
+                || c.input_locks.len() != intent.inputs.len()
+            {
+                return Err(WalletError::History);
+            }
+            let workflow: Option<super::pndr_workflow_store::WorkflowOperation> =
+                snapshot_decode(&c.workflow)?;
+            if let Some(workflow) = workflow {
+                let approval = workflow.swap().ok_or(WalletError::History)?;
+                if workflow.native_command != c.command
+                    || workflow.command != request.local_command
+                    || approval.trade != plan.trade
+                    || approval.branch != plan.branch
+                    || approval.fee != plan.fee
+                    || approval.preimage != plan.preimage
+                {
+                    return Err(WalletError::History);
+                }
+            } else if c.proof_dispatched {
+                return Err(WalletError::History);
+            }
+
+            let _: Option<IntentState> = snapshot_decode(&c.intent_state)?;
+            let outbox: Option<super::pndr_send_store::SignedOutboxData> =
+                snapshot_decode(&c.outbox)?;
+            if let Some(outbox) = outbox {
+                let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
+                    .map_err(|_| WalletError::Artifact)?;
+                plan.check_candidate(&self.trade, &intent, &candidate)?;
+                if outbox.command != c.command
+                    || outbox.tx != candidate.identity().map_err(|_| WalletError::Artifact)?
+                {
+                    return Err(WalletError::History);
+                }
+            }
+            for lock in &c.input_locks {
+                let _: Option<LockData> = snapshot_decode(lock)?;
+            }
+            if plan.branch()? != Branch::Funding
+                && c.reservation.as_ref()
+                    != Some(&ConsumptionData {
+                        command: c.command,
+                        trade: self.trade.id,
+                        consumption: self.trade.consumption,
+                    })
+            {
+                return Err(WalletError::History);
+            }
+            if let Some(exposure) = &c.exposure {
+                if exposure.command != c.command
+                    || exposure.trade != self.trade.id
+                    || Some(exposure.preimage_digest)
+                        != plan.preimage.map(|p| Sha256::digest(p).into())
+                {
+                    return Err(WalletError::History);
+                }
+            } else if plan.branch()? == Branch::Claim
+                && (c.proof_dispatched
+                    || snapshot_decode::<Option<super::pndr_send_store::SignedOutboxData>>(
+                        &c.outbox,
+                    )?
+                    .is_some())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        for f in &self.funding {
+            if f.trade != self.trade.id
+                || f.approval != self.approval.id
+                || self.trade.role != Role::NativeContributor
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn canonical_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.validate()?;
+        let raw = serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?;
+        if raw.len() > 8 * 1024 * 1024 {
+            return Err(WalletError::Limit);
+        }
+        Ok(Zeroizing::new(raw))
+    }
+    pub(crate) fn from_canonical(raw: &[u8]) -> Result<Self> {
+        if raw.len() > 8 * 1024 * 1024 {
+            return Err(WalletError::Limit);
+        }
+        let row: Self = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        if row.canonical_bytes()?.as_slice() != raw {
+            return Err(WalletError::Artifact);
+        }
+        Ok(row)
+    }
+    pub(crate) fn checkpoint_identity(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/native-recovery-checkpoint/v1",
+            &[&self.canonical_bytes()?],
+        ))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FundingData {
     command: Id,
     approval: Id,
     trade: Id,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct ConsumptionData {
+pub(crate) struct ConsumptionData {
     command: Id,
     trade: Id,
     consumption: Id,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct ExposureData {
+pub(crate) struct ExposureData {
     command: Id,
     trade: Id,
     preimage_digest: Id,
@@ -662,7 +936,7 @@ struct ExposureData {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct BitcoinApprovalData {
+pub(crate) struct BitcoinApprovalData {
     approval: Id,
     owner: Id,
     selection: Id,
@@ -670,13 +944,416 @@ struct BitcoinApprovalData {
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct BitcoinReservationData {
+pub(crate) struct BitcoinReservationData {
     approval: Id,
     owner: Id,
     scope: Id,
 }
 
+fn check_monitor_progress(
+    old: &crate::swap_monitor::MonitorData,
+    row: &crate::swap_monitor::MonitorData,
+) -> Result<()> {
+    if !old.same_enrollment(row)
+        || row.ticks < old.ticks
+        || (old.issued && !row.issued)
+        || row.last_check_unix < old.last_check_unix
+        || row.last_verified_height < old.last_verified_height
+        || (old.mode == crate::swap_monitor::Mode::Revoked && row.mode != old.mode)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
 impl WalletStore {
+    pub(crate) fn swap_monitor(
+        &mut self,
+        trade: &Id,
+    ) -> Result<Option<crate::swap_monitor::MonitorData>> {
+        self.ensure_committed()?;
+        let enrollment: Option<crate::swap_monitor::MonitorData> =
+            self.optional(&key(MONITOR, trade))?;
+        let current: Option<crate::swap_monitor::MonitorData> =
+            self.optional(current_key(MONITOR_STATE, trade)?.as_bytes())?;
+        match (&enrollment, &current) {
+            (None, None) => (),
+            (Some(enrollment), Some(row)) => {
+                let trade = self.swap_trade(trade)?;
+                enrollment.check(&trade)?;
+                row.check(&trade)?;
+                check_monitor_progress(enrollment, row)?;
+            }
+            _ => return Err(WalletError::History),
+        }
+        Ok(current)
+    }
+    pub(crate) fn retain_swap_monitor(
+        &mut self,
+        row: &crate::swap_monitor::MonitorData,
+    ) -> Result<bool> {
+        self.check_native_writable()?;
+        row.check(&self.swap_trade(&row.trade)?)?;
+        let previous = self.swap_monitor(&row.trade)?;
+        if let Some(old) = &previous {
+            if old == row {
+                return Ok(false);
+            }
+            check_monitor_progress(old, row)?;
+        }
+        let mut batch = self.batch();
+        if previous.is_none() {
+            batch.retained(key(MONITOR, &row.trade), row)?;
+        }
+        batch.current(current_key(MONITOR_STATE, &row.trade)?, row)?;
+        self.commit(batch)?;
+        Ok(true)
+    }
+    pub(crate) fn swap_external_recovery(
+        &mut self,
+        trade: &Id,
+    ) -> Result<Option<ExternalRecoveryData>> {
+        self.ensure_committed()?;
+        let row: Option<ExternalRecoveryData> = self.optional(&key(EXTERNAL_RECOVERY, trade))?;
+        if let Some(row) = &row {
+            row.check(&self.swap_trade(trade)?)?;
+            let original: ExternalHistoryData = self.required(&key(EXTERNAL_HISTORY, trade))?;
+            if original != row.original {
+                return Err(WalletError::History);
+            }
+        }
+        Ok(row)
+    }
+    /// Only called by authenticated package activation after genuine native
+    /// restore. Financial history must already match; the locally retained
+    /// external dependency and monitor are the only package-owned additions.
+    pub(crate) fn check_swap_recovery_snapshot(
+        &mut self,
+        snapshot: &NativeRecoveryState,
+    ) -> Result<()> {
+        self.check_native_writable()?;
+        snapshot.validate()?;
+        if self.swap_trade(&snapshot.trade.id)? != snapshot.trade {
+            return Err(WalletError::History);
+        }
+        self.check_recovery_financial_snapshot(snapshot)?;
+        for (captured, current) in [
+            (&snapshot.observed_floor, &self.metadata.observed_floor),
+            (&snapshot.private_floor, &self.metadata.private_floor),
+        ] {
+            if captured.as_ref().is_some_and(|old| {
+                current.as_ref().is_none_or(|now| {
+                    now.height < old.height
+                        || (now.height == old.height && now.state_hash != old.state_hash)
+                })
+            }) {
+                return Err(WalletError::History);
+            }
+        }
+        let external: Option<ExternalHistoryData> =
+            self.optional(&key(EXTERNAL_HISTORY, &snapshot.trade.id))?;
+        let enrollment: Option<crate::swap_monitor::MonitorData> =
+            self.optional(&key(MONITOR, &snapshot.trade.id))?;
+        let monitor = self.swap_monitor(&snapshot.trade.id)?;
+        if external.as_ref().is_some_and(|v| v != &snapshot.external)
+            || enrollment
+                .as_ref()
+                .is_some_and(|v| Some(v) != snapshot.monitor_enrollment.as_ref())
+            || monitor
+                .as_ref()
+                .is_some_and(|v| Some(v) != snapshot.monitor.as_ref())
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+    pub(crate) fn activate_swap_recovery(
+        &mut self,
+        snapshot: &NativeRecoveryState,
+        relocation: &ExternalRecoveryData,
+    ) -> Result<bool> {
+        self.check_native_writable()?;
+        self.check_swap_recovery_snapshot(snapshot)?;
+        let trade = self.swap_trade(&snapshot.trade.id)?;
+        relocation.check(&trade)?;
+        if snapshot.trade != trade
+            || snapshot.external != relocation.original
+            || snapshot.checkpoint_identity()? != relocation.native_checkpoint
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let original: Option<ExternalHistoryData> =
+            self.optional(&key(EXTERNAL_HISTORY, &trade.id))?;
+        if original.as_ref().is_some_and(|r| r != &snapshot.external) {
+            return Err(WalletError::History);
+        }
+        let old_monitor = self.swap_monitor(&trade.id)?;
+        if old_monitor
+            .as_ref()
+            .is_some_and(|m| Some(m) != snapshot.monitor.as_ref())
+        {
+            return Err(WalletError::History);
+        }
+        self.check_recovery_financial_snapshot(snapshot)?;
+        if let Some(old) = self.swap_external_recovery(&trade.id)? {
+            return if old == *relocation {
+                Ok(false)
+            } else {
+                Err(WalletError::History)
+            };
+        }
+        relocation.current.require_original_directories()?;
+        let mut batch = self.batch();
+        if original.is_none() {
+            batch.retained(key(EXTERNAL_HISTORY, &trade.id), &snapshot.external)?;
+        }
+        if old_monitor.is_none() {
+            if let (Some(enrollment), Some(current)) =
+                (&snapshot.monitor_enrollment, &snapshot.monitor)
+            {
+                batch.retained(key(MONITOR, &trade.id), enrollment)?;
+                batch.current(current_key(MONITOR_STATE, &trade.id)?, current)?;
+            }
+        }
+        batch.retained(key(EXTERNAL_RECOVERY, &trade.id), relocation)?;
+        self.commit(batch)?;
+        Ok(true)
+    }
+    fn check_recovery_financial_snapshot(&mut self, snapshot: &NativeRecoveryState) -> Result<()> {
+        // A later original action invalidates coverage even when all captured
+        // rows still exist. Refuse extra commands/reservations instead of
+        // appending the old monitor policy over newer native obligations.
+        let mut current_commands = BTreeSet::new();
+        for command in self.pndr_send_commands(256)? {
+            let request = self
+                .pndr_send_request(&command)?
+                .ok_or(WalletError::History)?;
+            if request
+                .swap
+                .as_ref()
+                .is_some_and(|p| p.trade == snapshot.trade.id)
+            {
+                current_commands.insert(command);
+            }
+        }
+        if current_commands != snapshot.commands.iter().map(|c| c.command).collect() {
+            return Err(WalletError::History);
+        }
+        let mut current_scopes = BTreeSet::new();
+        let mut current_funding = BTreeSet::new();
+        for (prefix, bitcoin) in [(BITCOIN_RESERVATION, true), (FUNDING, false)] {
+            let mut cursor = None;
+            loop {
+                let page = self.engine.prefix(
+                    prefix,
+                    cursor.as_ref(),
+                    32,
+                    indexed_store::MAX_PAGE_BYTES,
+                )?;
+                for (_, raw) in page.rows {
+                    if bitcoin {
+                        let row: BitcoinReservationData = decode(&raw)?;
+                        if row.approval == snapshot.approval.id {
+                            current_scopes.insert(row.scope);
+                        }
+                    } else {
+                        let row: FundingData = decode(&raw)?;
+                        if row.trade == snapshot.trade.id {
+                            current_funding.insert(row.command);
+                        }
+                    }
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        if current_scopes
+            != snapshot
+                .bitcoin_reservations
+                .iter()
+                .map(|r| r.scope)
+                .collect()
+            || current_funding != snapshot.funding.iter().map(|r| r.command).collect()
+        {
+            return Err(WalletError::History);
+        }
+        if self.swap_approval(&snapshot.approval.id)? != snapshot.approval
+            || self.swap_handoff(&snapshot.trade.id)? != snapshot.handoff
+        {
+            return Err(WalletError::History);
+        }
+        let bitcoin: Option<BitcoinApprovalData> =
+            self.optional(&key(BITCOIN_APPROVAL, &snapshot.approval.id))?;
+        if bitcoin != snapshot.bitcoin_approval {
+            return Err(WalletError::History);
+        }
+        for r in &snapshot.bitcoin_reservations {
+            if self
+                .optional::<BitcoinReservationData>(&key(BITCOIN_RESERVATION, &r.scope))?
+                .as_ref()
+                != Some(r)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        for f in &snapshot.funding {
+            if self
+                .optional::<FundingData>(&key(FUNDING, &f.command))?
+                .as_ref()
+                != Some(f)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        for c in &snapshot.commands {
+            if snapshot_encode(
+                &self
+                    .pndr_send_request(&c.command)?
+                    .ok_or(WalletError::History)?,
+            )? != c.request
+                || snapshot_encode(&self.intent_data(&c.command)?)? != c.intent
+                || snapshot_encode(&self.pndr_workflow_native_operation(c.command)?)? != c.workflow
+                || snapshot_encode(&self.intent_state(&c.command)?)? != c.intent_state
+                || snapshot_encode(&self.pndr_outbox(&c.command)?)? != c.outbox
+                || self.optional::<ConsumptionData>(&key(RESERVATION, &c.command))? != c.reservation
+                || self.optional::<ExposureData>(&key(EXPOSURE, &c.command))? != c.exposure
+                || self.pndr_workflow_proof_dispatched(&c.command)? != c.proof_dispatched
+            {
+                return Err(WalletError::History);
+            }
+            let intent = self.intent_data(&c.command)?;
+            for (nf, expected) in intent.inputs.iter().zip(&c.input_locks) {
+                if snapshot_encode(&self.lock_data(nf)?)? != *expected {
+                    return Err(WalletError::History);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// One capture-edge proof of the actual current provider-protected native
+    /// snapshot. Every enrolled private commit publishes its fully checked
+    /// archive before local selection; a local-only Joint head is insufficient.
+    /// The CaptureGuard retains the real writer and rechecks exact source bytes
+    /// afterward, so it need not repeat this full certificate audit per reopen.
+    pub(crate) fn verify_swap_recovery_checkpoint(&mut self) -> Result<()> {
+        self.ensure_committed()?;
+        self.check_native_writable()?;
+        let head = self.joint_head()?;
+        if !head.requires_publication_archive() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let authority = head
+            .publication_authority()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let selected = head
+            .selection_hash()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        authority
+            .verify_existing(selected)
+            .map_err(|_| WalletError::RecoveryGuarded)
+    }
+    pub(crate) fn capture_swap_recovery_state(
+        &mut self,
+        trade: &Id,
+    ) -> Result<NativeRecoveryState> {
+        self.ensure_committed()?;
+        self.audit_swap_owner()?;
+        let trade = self.swap_trade(trade)?;
+        if self.swap_external_recovery(&trade.id)?.is_some() {
+            // A successor capture needs an explicitly updated independently
+            // selected freshness contract; never silently reuse the old floor.
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let approval = self.swap_approval(&trade.approval)?;
+        let external = self.required(&key(EXTERNAL_HISTORY, &trade.id))?;
+        let monitor = self.swap_monitor(&trade.id)?;
+        let monitor_enrollment = self.optional(&key(MONITOR, &trade.id))?;
+        let handoff = self.swap_handoff(&trade.id)?;
+        let bitcoin_approval = self.optional(&key(BITCOIN_APPROVAL, &trade.approval))?;
+        let mut bitcoin_reservations = Vec::new();
+        let mut funding = Vec::new();
+        for (prefix, bitcoin) in [(BITCOIN_RESERVATION, true), (FUNDING, false)] {
+            let mut cursor = None;
+            loop {
+                let page = self.engine.prefix(
+                    prefix,
+                    cursor.as_ref(),
+                    32,
+                    indexed_store::MAX_PAGE_BYTES,
+                )?;
+                for (_, raw) in page.rows {
+                    if bitcoin {
+                        let r: BitcoinReservationData = decode(&raw)?;
+                        if r.approval == trade.approval {
+                            bitcoin_reservations.push(r);
+                        }
+                    } else {
+                        let r: FundingData = decode(&raw)?;
+                        if r.trade == trade.id {
+                            funding.push(r);
+                        }
+                    }
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        let mut commands = Vec::new();
+        for command in self.pndr_send_commands(256)? {
+            let request = self
+                .pndr_send_request(&command)?
+                .ok_or(WalletError::History)?;
+            if request.swap.as_ref().is_none_or(|p| p.trade != trade.id) {
+                continue;
+            }
+            let intent = self.intent_data(&command)?;
+            let mut input_locks = Vec::new();
+            for nf in &intent.inputs {
+                input_locks.push(snapshot_encode(&self.lock_data(nf)?)?);
+            }
+            commands.push(NativeRecoveryCommand {
+                command,
+                request: snapshot_encode(&request)?,
+                intent: snapshot_encode(&intent)?,
+                workflow: snapshot_encode(&self.pndr_workflow_native_operation(command)?)?,
+                intent_state: snapshot_encode(&self.intent_state(&command)?)?,
+                outbox: snapshot_encode(&self.pndr_outbox(&command)?)?,
+                reservation: self.optional(&key(RESERVATION, &command))?,
+                exposure: self.optional(&key(EXPOSURE, &command))?,
+                input_locks,
+                proof_dispatched: self.pndr_workflow_proof_dispatched(&command)?,
+            });
+        }
+        let snapshot = NativeRecoveryState {
+            schema: "cec-swap-native-recovery-state-v1".into(),
+            owner: trade.owner,
+            generation: self.generation(),
+            native_head: Sha256::digest(
+                self.joint_head()?
+                    .selected_head_bytes()
+                    .map_err(|_| WalletError::JournalRollback)?,
+            )
+            .into(),
+            observed_floor: self.metadata.observed_floor.clone(),
+            private_floor: self.metadata.private_floor.clone(),
+            trade,
+            approval,
+            handoff,
+            external,
+            monitor_enrollment,
+            monitor,
+            bitcoin_approval,
+            bitcoin_reservations,
+            funding,
+            commands,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
     /// Registered history cannot silently become a fresh journal, even when
     /// both original directory trees are missing. Journal contents and retained
     /// encrypted heads are checked separately by the existing external store.
@@ -687,7 +1364,12 @@ impl WalletStore {
             self.optional::<ExternalHistoryData>(&key(EXTERNAL_HISTORY, &row.trade))?
         {
             if old != *row {
-                return Err(WalletError::History);
+                let relocation = self
+                    .swap_external_recovery(&row.trade)?
+                    .ok_or(WalletError::History)?;
+                if relocation.original != old || relocation.current != *row {
+                    return Err(WalletError::History);
+                }
             }
             row.require_original_directories()?;
             Ok(true)
@@ -1016,15 +1698,24 @@ impl WalletStore {
         self.ensure_committed()?;
         self.check_swap_approval(approval)?;
         let row: BitcoinApprovalData = self.required(&key(BITCOIN_APPROVAL, &approval.id))?;
-        if row
-            != (BitcoinApprovalData {
-                approval: approval.id,
-                owner: approval.owner,
-                selection,
-                scopes: scopes.to_vec(),
-            })
-        {
+        if row.approval != approval.id || row.owner != approval.owner || row.scopes != scopes {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if row.selection != selection {
+            let mut matched = false;
+            for trade in self.swap_trade_ids()? {
+                if let Some(relocation) = self.swap_external_recovery(&trade)? {
+                    if relocation.original.approval == approval.id
+                        && relocation.original.selection == row.selection
+                        && relocation.current.selection == selection
+                    {
+                        matched = true;
+                    }
+                }
+            }
+            if !matched {
+                return Err(WalletError::RecoveryGuarded);
+            }
         }
         for scope in &row.scopes {
             let actual: BitcoinReservationData = self.required(&key(BITCOIN_RESERVATION, scope))?;
@@ -1560,6 +2251,57 @@ impl WalletStore {
                 return Err(WalletError::History);
             }
             row.check(&self.swap_trade(&row.trade)?)?;
+        }
+        let mut monitor_ids = BTreeSet::new();
+        for prefix in [MONITOR, EXTERNAL_RECOVERY] {
+            let rows =
+                self.engine
+                    .prefix(prefix, None, MAX_TRADES + 1, indexed_store::MAX_PAGE_BYTES)?;
+            if rows.next.is_some() || rows.rows.len() > MAX_TRADES {
+                return Err(WalletError::Limit);
+            }
+            for (k, raw) in rows.rows {
+                if prefix == MONITOR {
+                    let row: crate::swap_monitor::MonitorData = decode(&raw)?;
+                    if k != key(prefix, &row.trade) || !trades.contains(&row.trade) {
+                        return Err(WalletError::History);
+                    }
+                    let current = self.swap_monitor(&row.trade)?.ok_or(WalletError::History)?;
+                    if !row.same_enrollment(&current) || !monitor_ids.insert(row.trade) {
+                        return Err(WalletError::History);
+                    }
+                } else {
+                    let row: ExternalRecoveryData = decode(&raw)?;
+                    if k != key(prefix, &row.trade)
+                        || !trades.contains(&row.trade)
+                        || self.swap_external_recovery(&row.trade)?.as_ref() != Some(&row)
+                    {
+                        return Err(WalletError::History);
+                    }
+                }
+            }
+        }
+        let state_prefix = CurrentIndexKey::new(MONITOR_STATE)?;
+        let states = self.engine.prefix(
+            state_prefix.as_bytes(),
+            None,
+            MAX_TRADES + 1,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if states.next.is_some() || states.rows.len() != monitor_ids.len() {
+            return Err(WalletError::History);
+        }
+        for (k, raw) in states.rows {
+            let row: crate::swap_monitor::MonitorData = decode(&raw)?;
+            if k != current_key(MONITOR_STATE, &row.trade)?.as_bytes()
+                || !monitor_ids.remove(&row.trade)
+            {
+                return Err(WalletError::History);
+            }
+            row.check(&self.swap_trade(&row.trade)?)?;
+        }
+        if !monitor_ids.is_empty() {
+            return Err(WalletError::History);
         }
         let funding =
             self.engine

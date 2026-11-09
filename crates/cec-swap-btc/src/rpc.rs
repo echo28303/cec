@@ -6,6 +6,47 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
+// Process-local transport measurements. Only numeric counts leave this
+// boundary; method names, arguments and response contents are never retained.
+use std::sync::atomic::{AtomicU64, Ordering};
+static RPC_CALLS: AtomicU64 = AtomicU64::new(0);
+static RPC_STDIN: AtomicU64 = AtomicU64::new(0);
+static RPC_STDOUT: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct MetricsSnapshot {
+    pub calls: u64,
+    /// Bytes actually written to bitcoin-cli stdin, excluding argv/framing HTTP.
+    pub stdin_bytes: u64,
+    /// Bytes captured from bitcoin-cli stdout, including unsuccessful exits.
+    pub stdout_bytes: u64,
+}
+impl MetricsSnapshot {
+    pub fn delta_since(self, before: Self) -> Self {
+        Self {
+            calls: self.calls.saturating_sub(before.calls),
+            stdin_bytes: self.stdin_bytes.saturating_sub(before.stdin_bytes),
+            stdout_bytes: self.stdout_bytes.saturating_sub(before.stdout_bytes),
+        }
+    }
+}
+pub fn metrics_snapshot() -> MetricsSnapshot {
+    MetricsSnapshot {
+        calls: RPC_CALLS.load(Ordering::Relaxed),
+        stdin_bytes: RPC_STDIN.load(Ordering::Relaxed),
+        stdout_bytes: RPC_STDOUT.load(Ordering::Relaxed),
+    }
+}
+struct RpcInput(std::process::ChildStdin);
+impl Write for RpcInput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.0.write(bytes)?;
+        RPC_STDIN.fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoreRpc {
@@ -72,11 +113,14 @@ impl CoreRpc {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Error::Funding)?;
+        RPC_CALLS.fetch_add(1, Ordering::Relaxed);
         let mut write = || -> std::io::Result<()> {
-            let mut input = child
-                .stdin
-                .take()
-                .ok_or_else(|| std::io::Error::other("stdin"))?;
+            let mut input = RpcInput(
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("stdin"))?,
+            );
             for arg in args {
                 guard().map_err(|_| std::io::Error::other("current guard"))?;
                 writeln!(input, "{arg}")?;
@@ -89,6 +133,7 @@ impl CoreRpc {
             return Err(Error::Funding);
         };
         let output = child.wait_with_output().map_err(|_| Error::Funding)?;
+        RPC_STDOUT.fetch_add(output.stdout.len() as u64, Ordering::Relaxed);
         if !output.status.success() {
             return Err(Error::Funding);
         };

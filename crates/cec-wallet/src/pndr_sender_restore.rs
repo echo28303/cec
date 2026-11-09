@@ -360,6 +360,7 @@ impl PinnedArchiveWorker {
         .chain(cec_core::pndr_swaps_s04_binding::RESTORED_ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::RESTORED_ROOTS)
         .chain(cec_core::pndr_swaps_s06_binding::RESTORED_ROOTS)
+        .chain(cec_core::pndr_swaps_s08_binding::RESTORED_ROOTS)
         .chain(cec_core::pndr_swaps_s07_binding::RESTORED_ROOTS)
         .map(std::path::PathBuf::from)
         .chain(
@@ -390,6 +391,7 @@ impl PinnedArchiveWorker {
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW03S07R2P
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW03S07R2Q
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS05
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS08
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS07
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS06
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS04

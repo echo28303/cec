@@ -1989,13 +1989,22 @@ impl PndrOwnerServices {
         let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
         let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
         let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
+        let swaps_s08 = value["schema_version"] == "cec-network-swaps-s08-local-v1";
         let swaps_s07 = value["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s06 = value["schema_version"] == "cec-network-swaps-s06-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
         let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-        let recovery = p10 || p11 || s12 || s06 || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s07;
+        let recovery = p10
+            || p11
+            || s12
+            || s06
+            || swaps_s04
+            || swaps_s05
+            || swaps_s06
+            || swaps_s08
+            || swaps_s07;
         if !s10
             && !p7
             && !p9
@@ -2015,7 +2024,9 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if swaps_s07 {
+        let binding = if swaps_s08 {
+            cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if swaps_s07 {
             cec_core::pndr_swaps_s07_binding::verify(&permit.manifest()["pndr_binding"])
         } else if swaps_s06 {
             cec_core::pndr_swaps_s06_binding::verify(&permit.manifest()["pndr_binding"])
@@ -2047,7 +2058,12 @@ impl PndrOwnerServices {
             .and_then(|o| o.endpoint_root.parent())
             .and_then(Path::to_str)
             .ok_or(WalletError::Network)?;
-        let run_root = if swaps_s07 {
+        let run_root = if swaps_s08 {
+            if !cec_core::pndr_swaps_s08_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if swaps_s07 {
             if !cec_core::pndr_swaps_s07_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
@@ -4940,8 +4956,10 @@ impl PndrOwnerServices {
             crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
         )?;
         let source: crate::pndr_owner_restore::NamS12HistorySourceV1 = if descriptor
-            .swaps_s07_local()
+            .swaps_s08_local()
         {
+            crate::pndr_owner_restore::SwapsS08HistorySourceV1::decode(&raw, &original.0)?.into()
+        } else if descriptor.swaps_s07_local() {
             crate::pndr_owner_restore::SwapsS07HistorySourceV1::decode(&raw, &original.0)?.into()
         } else if descriptor.swaps_s06_local() {
             crate::pndr_owner_restore::SwapsS06HistorySourceV1::decode(&raw, &original.0)?.into()
@@ -5826,6 +5844,26 @@ fn invoke_provider(
         Instant::now(),
     )?;
     let mut child = command.spawn().map_err(|_| WalletError::Io)?;
+    #[cfg(any(
+        feature = "local-fault-tests",
+        feature = "pndr-local-network-candidate"
+    ))]
+    let _discovery_output_metric = {
+        // Artifact sizes only. This does not observe subprocess provider RPCs
+        // or infer internal storage reads from an outer invocation.
+        struct OutputMetric(PathBuf);
+        impl Drop for OutputMetric {
+            fn drop(&mut self) {
+                if let Ok(metadata) = fs::metadata(&self.0) {
+                    cec_abci::pndr_call_metrics::discovery_output(metadata.len());
+                }
+            }
+        }
+        cec_abci::pndr_call_metrics::discovery_started(
+            fs::metadata(request).map_or(0, |metadata| metadata.len()),
+        );
+        OutputMetric(captures.join("objects"))
+    };
     let status = loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let wait = unsafe {
@@ -6388,6 +6426,7 @@ pub(crate) fn recovery_same_pair_restore_layout(
                 .into_iter()
                 .chain([
                     crate::pndr_owner_restore::RecoveryProfile::SwapsS05,
+                    crate::pndr_owner_restore::RecoveryProfile::SwapsS08,
                     crate::pndr_owner_restore::RecoveryProfile::SwapsS07,
                     crate::pndr_owner_restore::RecoveryProfile::SwapsS06,
                 ])

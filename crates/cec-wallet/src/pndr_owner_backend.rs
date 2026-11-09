@@ -3128,6 +3128,17 @@ impl PndrOwnerBackend {
         }));
         Ok(response)
     }
+    fn swap_native_command(&self, command: &[u8; 16]) -> Id {
+        cec_nam::digest(
+            b"CEC/SWAP/owner-command/v1",
+            &[
+                &self.contact.context.network,
+                &self.contact.context.genesis,
+                &self.contact.own_root,
+                command,
+            ],
+        )
+    }
     fn accept_swap(
         &mut self,
         command_id: String,
@@ -3138,6 +3149,16 @@ impl PndrOwnerBackend {
         recipient_root: Id,
     ) -> Result<RuntimeResponse> {
         let command = local(&command_id)?;
+        if branch == 2 {
+            if let Some(monitor) = self.wallet.store.swap_monitor(&trade)? {
+                if monitor.policy.command != command
+                    || monitor.policy.fee != fee
+                    || monitor.native_command != self.swap_native_command(&command)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+        }
         self.check_payment_lane(command)?;
         if self.policy.paused {
             return Err(WalletError::Busy);
@@ -3194,15 +3215,7 @@ impl PndrOwnerBackend {
                 preimage,
                 delivery,
             };
-            let native_command = cec_nam::digest(
-                b"CEC/SWAP/owner-command/v1",
-                &[
-                    &self.contact.context.network,
-                    &self.contact.context.genesis,
-                    &self.contact.own_root,
-                    &command,
-                ],
-            );
+            let native_command = self.swap_native_command(&command);
             self.wallet
                 .store
                 .pndr_workflow_confirm_swap(command, &swap, native_command)?
@@ -3225,13 +3238,15 @@ impl PndrOwnerBackend {
     fn external_adapter(
         &mut self,
         trade: &crate::wallet_store::swap_owner_store::TradeData,
+        signing: bool,
     ) -> Result<(
         cec_swap_base::nam::LocalNamAdapter,
-        zeroize::Zeroizing<[u8; 32]>,
+        Option<zeroize::Zeroizing<[u8; 32]>>,
         cec_swap_core::nam_intent::ApprovedNativeIntent,
     )> {
         if !(self.view.network_descriptor().swaps_s05_local()
-            || self.view.network_descriptor().swaps_s06_local())
+            || self.view.network_descriptor().swaps_s06_local()
+            || self.view.network_descriptor().swaps_s08_local())
         {
             return Err(WalletError::Network);
         }
@@ -3242,11 +3257,31 @@ impl PndrOwnerBackend {
         if !selected.rpc.ip().is_loopback() || selected.rpc.port() == 0 {
             return Err(WalletError::Network);
         }
-        let secret = self
-            .external_signing_key(&selected.signer_key, true)?
-            .ok_or(WalletError::Artifact)?;
-        let signer = cec_swap_base::transaction::address_for_key(&secret)
-            .map_err(|_| WalletError::Artifact)?;
+        let secret = if signing {
+            Some(
+                self.external_signing_key(&selected.signer_key, true)?
+                    .ok_or(WalletError::RecoveryGuarded)?,
+            )
+        } else {
+            None
+        };
+        let beneficiary = match trade.role {
+            cec_swap_core::nam_terms::Role::NativeContributor => {
+                &inputs.signed.offer.terms.beneficiaries.external_claim
+            }
+            cec_swap_core::nam_terms::Role::ExternalContributor => {
+                &inputs.signed.offer.terms.beneficiaries.external_refund
+            }
+        };
+        let cec_swap_core::nam_terms::ExternalDestination::EvmAddress(signer) = beneficiary else {
+            return Err(WalletError::History);
+        };
+        let signer = *signer;
+        if secret.as_ref().is_some_and(|key| {
+            cec_swap_base::transaction::address_for_key(key).ok() != Some(signer)
+        }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let (directory, keyring, dependency, registered) =
             self.external_history(trade, &selected.signer_key, &inputs.selection_pin)?;
         let signed = inputs.signed;
@@ -3268,7 +3303,7 @@ impl PndrOwnerBackend {
                 &directory,
                 &keyring,
             )
-        } else {
+        } else if signing {
             cec_swap_base::nam::LocalNamAdapter::create(
                 rpc,
                 &signed,
@@ -3280,8 +3315,15 @@ impl PndrOwnerBackend {
                 &directory,
                 &keyring,
             )
+        } else {
+            return Err(WalletError::RecoveryGuarded);
         }
         .map_err(external_boundary_error)?;
+        if let Some(relocation) = self.wallet.store.swap_external_recovery(&trade.id)? {
+            adapter
+                .require_recovery_checkpoint(&relocation.external_checkpoint)
+                .map_err(external_boundary_error)?;
+        }
         // Construction has no financial/signing effects. Commit the original
         // history dependency before returning any externally usable adapter.
         if self
@@ -3341,7 +3383,14 @@ impl PndrOwnerBackend {
         if Self::bitcoin_trade(&trade)? {
             return self.bitcoin_swap_command(&trade, operation);
         }
-        let (mut adapter, key, approved) = self.external_adapter(&trade)?;
+        let signing = matches!(
+            &operation,
+            External::Prepare { .. }
+                | External::Sign { .. }
+                | External::Submit { .. }
+                | External::ContinueOriginal { .. }
+        );
+        let (mut adapter, key, approved) = self.external_adapter(&trade, signing)?;
         if !matches!(operation, External::Observe | External::Abort) {
             adapter.reconcile().map_err(external_boundary_error)?;
         }
@@ -3429,7 +3478,11 @@ impl PndrOwnerBackend {
             }
             External::Sign { attempt_id_hex } => {
                 let tx = adapter
-                    .sign_original(full_id(&attempt_id_hex)?, &key, native.as_ref())
+                    .sign_original(
+                        full_id(&attempt_id_hex)?,
+                        key.as_deref().ok_or(WalletError::RecoveryGuarded)?,
+                        native.as_ref(),
+                    )
                     .map_err(external_boundary_error)?;
                 response["transaction_id_hex"] = hex::encode(tx).into();
             }
@@ -3569,12 +3622,310 @@ impl PndrOwnerBackend {
         result.swap = Some(response);
         Ok(result)
     }
+    /// A scheduler admission cannot outlive its independent policy bounds.
+    /// Existing uncertain operations remain retained and queryable on refusal.
+    fn monitor_operation_deadline(
+        &mut self,
+        operation: &WorkflowOperation,
+    ) -> Result<Option<Instant>> {
+        let Some(plan) = operation.swap().filter(|plan| plan.branch == 2) else {
+            return Ok(None);
+        };
+        let Some(row) = self.wallet.store.swap_monitor(&plan.trade)? else {
+            return Ok(None);
+        };
+        if !row.issued {
+            return Ok(None);
+        }
+        if operation.command != row.policy.command
+            || operation.native_command != row.native_command
+            || row.native_command != self.swap_native_command(&row.policy.command)
+            || plan.fee != row.policy.fee
+            || !row.permits_action(self.services.trusted_now()?, self.view.height())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let remaining = row
+            .policy
+            .bounds
+            .deadline_unix
+            .checked_sub(self.services.trusted_now()?)
+            .filter(|seconds| *seconds > 0)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        Instant::now()
+            .checked_add(Duration::from_secs(remaining))
+            .map(Some)
+            .ok_or(WalletError::Limit)
+    }
+    fn persist_swap_monitor(&mut self, row: &crate::swap_monitor::MonitorData) -> Result<()> {
+        if self.wallet.store.retain_swap_monitor(row)? {
+            self.wallet.refresh_view(&mut self.view)?;
+        }
+        Ok(())
+    }
+    fn monitor_response(
+        &mut self,
+        row: &crate::swap_monitor::MonitorData,
+    ) -> Result<RuntimeResponse> {
+        if row.native_command != self.swap_native_command(&row.policy.command) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let operation = self
+            .wallet
+            .store
+            .pndr_workflow_operation(&row.policy.command)?;
+        let mut response = if let Some(operation) = operation {
+            let plan = operation.swap().ok_or(WalletError::History)?;
+            if plan.trade != row.trade
+                || plan.branch != 2
+                || plan.fee != row.policy.fee
+                || operation.native_command != row.native_command
+            {
+                return Err(WalletError::History);
+            }
+            self.swap_response(ResponseStatus::Observed, &operation)?
+        } else {
+            RuntimeResponse::new(ResponseStatus::Observed)
+        };
+        let monitor = serde_json::json!({
+            "policy_digest_hex":hex::encode(row.policy_digest),
+            "mode":row.mode,"ticks":row.ticks,
+            "max_ticks":row.policy.bounds.max_ticks,
+            "next_due_unix":row.next_due_unix,
+            "deadline_unix":row.policy.bounds.deadline_unix,
+            "max_height":row.policy.bounds.max_height,
+            "last_check_unix":row.last_check_unix,
+            "last_verified_height":row.last_verified_height,
+            "observation":row.observation,"issued":row.issued,
+            "command_id":hex::encode(row.policy.command),
+            "native_command_hex":hex::encode(row.native_command),
+            "new_monetary_commands_allowed":1,
+        });
+        let value = response.swap.get_or_insert_with(|| {
+            serde_json::json!({
+                "trade_id_hex":hex::encode(row.trade),
+            })
+        });
+        value["monitor"] = monitor;
+        Ok(response)
+    }
+    fn swap_monitor_status(&mut self, trade: Id) -> Result<RuntimeResponse> {
+        let row = self
+            .wallet
+            .store
+            .swap_monitor(&trade)?
+            .ok_or(WalletError::Request)?;
+        let retained = self.wallet.store.swap_trade(&trade)?;
+        row.check(&retained)?;
+        self.monitor_response(&row)
+    }
+    fn enroll_swap_monitor(
+        &mut self,
+        policy: crate::swap_monitor::Policy,
+    ) -> Result<RuntimeResponse> {
+        if self.frozen() || self.policy.paused || self.owner_recovery.is_some() {
+            return Err(WalletError::Busy);
+        }
+        self.wallet.store.check_native_writable()?;
+        let trade = self.wallet.store.swap_trade(&policy.trade)?;
+        policy.check(&trade)?;
+        trade.restore(
+            &crate::swap_owner::native_context(&self.view)?,
+            self.wallet.nam_owner()?.bytes(),
+        )?;
+        // The original approval authenticates the independently pinned backend.
+        // Enrollment never creates a financial journal or signing key.
+        self.external_owner_inputs(&trade)?;
+        let native_command = self.swap_native_command(&policy.command);
+        let proposed = crate::swap_monitor::MonitorData::new(policy, native_command)?;
+        if let Some(old) = self.wallet.store.swap_monitor(&trade.id)? {
+            old.check(&trade)?;
+            if !old.same_enrollment(&proposed) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return self.monitor_response(&old);
+        }
+        let now = self.services.trusted_now()?;
+        if now >= proposed.policy.bounds.deadline_unix
+            || self.view.height() > proposed.policy.bounds.max_height
+            || self.config.observation_deadline.is_some_and(|deadline| {
+                proposed.policy.bounds.deadline_unix.saturating_sub(now)
+                    > deadline.saturating_duration_since(Instant::now()).as_secs()
+            })
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Reject competing pre-existing native Claim IDs before enrolling one.
+        // The owner store remains the only operation/reservation authority.
+        let mut cursor = None;
+        let mut examined = 0usize;
+        loop {
+            let operations = self.wallet.store.pndr_workflow_operations(cursor, 32)?;
+            let count = operations.len();
+            examined += count;
+            if examined > 4096 {
+                return Err(WalletError::Limit);
+            }
+            for operation in operations {
+                cursor = Some(operation.command);
+                if operation.command == proposed.policy.command {
+                    let plan = operation.swap().ok_or(WalletError::RecoveryGuarded)?;
+                    if plan.trade != trade.id || plan.branch != 2 || plan.fee != proposed.policy.fee
+                    {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                }
+                if operation
+                    .swap()
+                    .is_some_and(|p| p.trade == trade.id && p.branch == 2)
+                    && operation.command != proposed.policy.command
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            if count < 32 {
+                break;
+            }
+        }
+        self.persist_swap_monitor(&proposed)?;
+        self.monitor_response(&proposed)
+    }
+    fn set_swap_monitor(
+        &mut self,
+        trade: Id,
+        mode: crate::swap_monitor::Mode,
+    ) -> Result<RuntimeResponse> {
+        if self.frozen() || self.owner_recovery.is_some() {
+            return Err(WalletError::Busy);
+        }
+        self.wallet.store.check_native_writable()?;
+        let mut row = self
+            .wallet
+            .store
+            .swap_monitor(&trade)?
+            .ok_or(WalletError::Request)?;
+        row.check(&self.wallet.store.swap_trade(&trade)?)?;
+        row.set_mode(mode)?;
+        self.persist_swap_monitor(&row)?;
+        self.monitor_response(&row)
+    }
+    fn tick_swap_monitor(&mut self, trade_id: Id) -> Result<RuntimeResponse> {
+        use crate::swap_monitor::Observation;
+        let mut row = self
+            .wallet
+            .store
+            .swap_monitor(&trade_id)?
+            .ok_or(WalletError::Request)?;
+        let trade = self.wallet.store.swap_trade(&trade_id)?;
+        row.check(&trade)?;
+        if row.native_command != self.swap_native_command(&row.policy.command) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let now = self.services.trusted_now()?;
+        if self.frozen()
+            || self.policy.paused
+            || self.owner_recovery.is_some()
+            || !row.due(now, self.view.height())
+        {
+            return self.monitor_response(&row);
+        }
+        self.wallet.store.check_native_writable()?;
+        trade.restore(
+            &crate::swap_owner::native_context(&self.view)?,
+            self.wallet.nam_owner()?.bytes(),
+        )?;
+        row.begin_tick(now, self.view.height())?;
+        self.persist_swap_monitor(&row)?;
+        let result = self.run_swap_monitor_tick(&trade, &mut row);
+        if result.is_err() {
+            // UNKNOWN preserves prior financial state and exact reservations.
+            row.observation = Observation::Unknown;
+        }
+        self.persist_swap_monitor(&row)?;
+        let mut response = self.monitor_response(&row)?;
+        if let Err(error) = result {
+            response.status = ResponseStatus::Deferred;
+            response.error_code = Some(code(&error));
+        }
+        Ok(response)
+    }
+    fn run_swap_monitor_tick(
+        &mut self,
+        trade: &crate::wallet_store::swap_owner_store::TradeData,
+        row: &mut crate::swap_monitor::MonitorData,
+    ) -> Result<()> {
+        use crate::swap_monitor::Observation;
+        let deadline =
+            history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+        self.services
+            .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
+        row.last_verified_height = Some(self.view.height());
+        if self.view.height() > row.policy.bounds.max_height
+            || self.services.trusted_now()? >= row.policy.bounds.deadline_unix
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if self
+            .view
+            .spend(&trade.consumption)
+            .map_err(|_| WalletError::History)?
+            .is_some()
+        {
+            row.complete(Observation::NativeResolved);
+            return Ok(());
+        }
+        // One authenticated adapter observes and reconciles originals. Public
+        // knowledge survives a later RPC failure without returning a secret.
+        let observed = self.monitor_external_observation(trade)?;
+        if self
+            .wallet
+            .store
+            .pndr_workflow_operation(&row.policy.command)?
+            .is_some()
+        {
+            row.complete(Observation::OriginalOperation);
+            // Existing operations remain query-only; never reprove or Continue.
+            return Ok(());
+        }
+        if !observed {
+            row.complete(Observation::Waiting);
+            return Ok(());
+        }
+        let preimage = self.observed_external_preimage(trade)?;
+        // Refresh/observation can consume the enrolled bounds. Recheck before
+        // the only new monetary action; enrollment never extends the parent.
+        if self.services.trusted_now()? >= row.policy.bounds.deadline_unix
+            || self.view.height() > row.policy.bounds.max_height
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        row.issued = true;
+        self.persist_swap_monitor(row)?;
+        self.accept_swap(
+            hex::encode(row.policy.command),
+            trade.id,
+            2,
+            row.policy.fee,
+            Some(preimage),
+            self.contact.own_root,
+        )?;
+        row.complete(Observation::OriginalOperation);
+        Ok(())
+    }
     fn swap_command(&mut self, operation: crate::swap_owner::Command) -> Result<RuntimeResponse> {
         use crate::swap_owner::Command as Swap;
         if !operation.valid() || !self.view.network_descriptor().swaps_local() {
             return Err(WalletError::Network);
         }
         match operation {
+            Swap::MonitorEnroll { policy } => self.enroll_swap_monitor(policy),
+            Swap::MonitorSet { trade_id_hex, mode } => {
+                self.set_swap_monitor(full_id(&trade_id_hex)?, mode)
+            }
+            Swap::MonitorTick { trade_id_hex } => self.tick_swap_monitor(full_id(&trade_id_hex)?),
+            Swap::MonitorStatus { trade_id_hex } => {
+                self.swap_monitor_status(full_id(&trade_id_hex)?)
+            }
             Swap::External {
                 trade_id_hex,
                 operation,
@@ -3716,6 +4067,7 @@ impl PndrOwnerBackend {
                 if self.view.network_descriptor().swaps_s05_local()
                     || self.view.network_descriptor().swaps_s06_local()
                     || self.view.network_descriptor().swaps_s07_local()
+                    || self.view.network_descriptor().swaps_s08_local()
                 {
                     if native_only_test {
                         return Err(WalletError::Request);
@@ -3743,7 +4095,8 @@ impl PndrOwnerBackend {
             } => {
                 if !(self.view.network_descriptor().swaps_s05_local()
                     || self.view.network_descriptor().swaps_s06_local()
-                    || self.view.network_descriptor().swaps_s07_local())
+                    || self.view.network_descriptor().swaps_s07_local()
+                    || self.view.network_descriptor().swaps_s08_local())
                 {
                     return Err(WalletError::Network);
                 }
@@ -4069,6 +4422,13 @@ impl PndrOwnerBackend {
         // carry a wallet or replace the native current-writer/ESCAPE fences.
         self.services
             .check_protection_result(&mut self.wallet, &refreshed)?;
+        let operation = self
+            .pending
+            .as_ref()
+            .ok_or(WalletError::Artifact)?
+            .operation
+            .clone();
+        self.monitor_operation_deadline(&operation)?;
         let pending = self.pending.as_ref().ok_or(WalletError::Artifact)?;
         if pending.operation.native_command != refreshed.command() {
             return Err(WalletError::RecoveryGuarded);
@@ -4171,6 +4531,23 @@ impl Backend for PndrOwnerBackend {
         if let Some(response) =
             staking_status_deferral(&request.command, self.staking_inflight, self.inflight)
         {
+            return Ok(response);
+        }
+        if matches!(
+            &request.command,
+            TypedRuntimeCommand::Swap {
+                operation: crate::swap_owner::Command::MonitorTick { .. }
+                    | crate::swap_owner::Command::MonitorStatus { .. }
+            }
+        ) && self.pending.as_ref().is_some_and(|pending| {
+            protection_inflight(
+                pending.phase,
+                pending.operation.native_command,
+                self.inflight,
+            )
+        }) {
+            let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
+            response.error_code = Some(ResponseCode::TransportBusy);
             return Ok(response);
         }
         // A query of the detached protection job must not queue Current behind
@@ -4329,6 +4706,16 @@ impl Backend for PndrOwnerBackend {
         if self.policy.paused || self.inflight.is_some() {
             return Ok(None);
         }
+        if let Some(operation) = self
+            .pending
+            .as_ref()
+            .map(|pending| pending.operation.clone())
+        {
+            if let Err(error) = self.monitor_operation_deadline(&operation) {
+                self.defer_pending(&error);
+                return Ok(None);
+            }
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         if pool == Pool::Network {
             if let Some((plan, job)) = self.staking_submit.take() {
@@ -4362,6 +4749,7 @@ impl Backend for PndrOwnerBackend {
             };
             let recovering = owner_recovery.is_some();
             let result = (|| -> Result<Option<(PndrProofIntent, Instant)>> {
+                self.monitor_operation_deadline(&pending.operation)?;
                 if matches!(pending.phase, Phase::Begin | Phase::ProofReady)
                     && self
                         .wallet
@@ -4506,6 +4894,9 @@ impl Backend for PndrOwnerBackend {
                     self.config.observation_deadline,
                     Instant::now(),
                 )?;
+                let deadline = self
+                    .monitor_operation_deadline(&pending.operation)?
+                    .map_or(deadline, |monitor| deadline.min(monitor));
                 let intent = pending.intent.as_mut().ok_or(WalletError::Artifact)?;
                 proof_stage("PREPARE_CURRENT_PROOF", || {
                     self.wallet.pndr_prepare_current_proof(
@@ -4578,6 +4969,17 @@ impl Backend for PndrOwnerBackend {
                         checked_proof_deadline(deadline, None, Instant::now())
                     })
                     .map_err(|error| terminal_backend_error("proof_handoff_deadline", &error))?;
+                    let operation = self
+                        .pending
+                        .as_ref()
+                        .ok_or(ActorError::Backend)?
+                        .operation
+                        .clone();
+                    if let Err(error) = self.monitor_operation_deadline(&operation) {
+                        self.inflight = None;
+                        self.defer_pending(&error);
+                        return Ok(None);
+                    }
                     Ok(Some(WorkJob::Proof {
                         ticket,
                         job: OwnerProofJob::Payment {
@@ -4676,6 +5078,17 @@ impl Backend for PndrOwnerBackend {
                 let ticket = self
                     .ticket(id, pool)
                     .map_err(|error| terminal_backend_error("protection_ticket", &error))?;
+                let operation = self
+                    .pending
+                    .as_ref()
+                    .ok_or(ActorError::Backend)?
+                    .operation
+                    .clone();
+                if let Err(error) = self.monitor_operation_deadline(&operation) {
+                    self.inflight = None;
+                    self.defer_pending(&error);
+                    return Ok(None);
+                }
                 self.pending
                     .as_mut()
                     .ok_or(ActorError::BackendAt {
@@ -5053,6 +5466,16 @@ impl Backend for PndrOwnerBackend {
                 if !matches {
                     return Ok(Apply::StaleRetained);
                 }
+                let operation = self
+                    .pending
+                    .as_ref()
+                    .ok_or(ActorError::Backend)?
+                    .operation
+                    .clone();
+                if let Err(error) = self.monitor_operation_deadline(&operation) {
+                    self.defer_pending(&error);
+                    return Ok(Apply::DeferredRetained);
+                }
                 match self
                     .wallet
                     .pndr_commit_signed(&mut self.view, &self.config.crypto, result)
@@ -5096,7 +5519,14 @@ impl Backend for PndrOwnerBackend {
                 (|| -> Result<()> {
                     self.services
                         .check_protection_result(&mut self.wallet, &result)?;
-                    if self.policy.paused {
+                    let operation = self
+                        .pending
+                        .as_ref()
+                        .ok_or(WalletError::Artifact)?
+                        .operation
+                        .clone();
+                    let monitor_allowed = self.monitor_operation_deadline(&operation).is_ok();
+                    if self.policy.paused || !monitor_allowed {
                         // Keep DATA without selecting or escaping while paused.
                         // Resume must perform another genuine fresh challenge.
                         let pending = self.pending.as_mut().ok_or(WalletError::Artifact)?;

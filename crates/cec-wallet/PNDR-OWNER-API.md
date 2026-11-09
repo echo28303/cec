@@ -542,11 +542,14 @@ external encrypted journal/keyring is isolated beneath that same wallet parent
 in `swap-external/<trade-id>` and `<trade-id>-keyring`. Before any external
 financial preparation or signing, the existing encrypted native owner store
 retains a dependency bound to the exact trade, approval, owner/role, selection
-hash and paths. A registered trade requires both original external directories;
+hash and paths. A registered trade requires both registered external directories;
 losing both cannot select fresh initialization. Incomplete or missing retained
-state refuses without reset. This dependency is not another financial journal
-or a claim that native recovery reconstructs external journal/keyring data;
-those original external files must also be retained.
+state refuses without reset. Explicit S08 activation can bind replacement paths
+while preserving the complete original chain, independent checkpoint and selection
+provenance. This dependency is not another financial journal: native recovery
+alone does not reconstruct the external journal/keyring or signing factor.
+The [protected composition](PNDR-OWNER-SETUP.md#s08-funded-swap-checkpoint)
+retains those separate factors.
 
 `External { trade_id_hex, operation }` executes inside the sole owner actor:
 
@@ -571,7 +574,7 @@ backing. Claim preparation and release still recheck that retained funding.
 The S05 fixture explicitly tracks Bob's original Fund in Alice's owner before
 the first secret-bearing preparation.
 
-Wei fee fields preserve `u128` exactly: serialization uses canonical decimal
+Wei fee fields and the selected emergency reserve preserve `u128` exactly: serialization uses canonical decimal
 strings; decoding also accepts exact JSON `u64` numbers. Floats, negatives,
 leading-zero/string aliases and overflow refuse.
 
@@ -600,7 +603,7 @@ external funding writes. External intent, exact signed bytes, nonce/fee groups
 and exposure use the existing encrypted external journal, with aggregate signed
 fee limits and unresolved reservations preserved.
 
-The S07 Bitcoin backend uses the same owner commands and external-history
+The current Bitcoin backend uses the same owner commands and external-history
 registration. Its closed selection is
 `{"backend":"bitcoin","policy":SelectedLocalPolicy,"signer_key":PinnedFile}`,
 where policy is `cec_swap_btc::nam::SelectedLocalPolicy`. Core paths, version,
@@ -630,6 +633,36 @@ amounts match. Delivery identifies exact txid:vout and wtxid with checked block
 evidence. `possibly_exposed` and observed preimages never rewind. Every actual
 secret-bearing write still checks the signed reveal cutoff; read-only query and
 protective native Claim remain separate. Abort is diagnostic and never refunds.
+
+### Bounded current-owner monitor
+
+S08 adds `MonitorEnroll { policy }`, `MonitorSet { trade_id_hex, mode }`,
+`MonitorTick { trade_id_hex }` and `MonitorStatus { trade_id_hex }` to this same
+serialized owner command path. [`swap_monitor::Policy`](src/swap_monitor.rs)
+binds the original trade/approval, role, native context, terms/backend,
+beneficiary, exact fee, one stable command and finite time/height/tick bounds.
+Enrollment also retains the existing derivation's actual native command ID.
+The immutable encrypted enrollment and its joined current-state index preserve
+enabled/paused/revoked state, due time and bounded backoff. Revocation is terminal;
+pausing does not release obligations.
+
+A due tick performs fresh original observation/reconciliation and may issue
+only the enrolled native `ProtectiveClaim`. It persists intent before dispatch;
+an existing operation is queried with its original ID, retaining uncertainty
+without another proof. Manual Claim shares that command, fee and reservation
+boundary. New Fund, first external disclosure, external retransmission, RBF,
+general refunds and onward payments require explicit owner requests. The
+intentional protected native Continue guard remains unchanged.
+
+The caller schedules bounded ticks using the returned next due time. A tick
+uses the resident owner rather than reopening the wallet. Public BTC and EVM
+observation can open authenticated retained history without the external signing
+key; missing/mismatching signing material still refuses new signatures.
+Unchanged adapter payloads do not append identical journal snapshots. Fresh
+authority/ancestry/reorg checks remain necessary; source failure preserves
+UNKNOWN, reservations and monotonic public knowledge. Status exposes no keys or
+preimage. See [funded checkpoint recovery](PNDR-OWNER-SETUP.md#s08-funded-swap-checkpoint)
+for independent receipt selection and explicit activation.
 
 The selected S05 original protected-Claim continuation uses the optional private
 `OwnerRuntimeConfig.swap_claim_continuation: PinnedFile`. It names only the

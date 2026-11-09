@@ -411,7 +411,7 @@ fn lock(root: &Path) -> Result<File> {
 }
 /// Offline recovery capture keeps the original setup guard without creating a
 /// missing lock, opening financial state, or reconciling services.
-#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn recovery_capture_lease(root: &Path) -> Result<File> {
     lock_inner(root, false)
 }
@@ -479,7 +479,9 @@ fn request_bytes_with_archive(
             .descriptor()
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if env.genesis.ledger().descriptor().swaps_s07_local() {
+        let binding = if env.genesis.ledger().descriptor().swaps_s08_local() {
+            cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if env.genesis.ledger().descriptor().swaps_s07_local() {
             cec_core::pndr_swaps_s07_binding::verify(&permit.manifest()["pndr_binding"])
         } else if env.genesis.ledger().descriptor().swaps_s06_local() {
             cec_core::pndr_swaps_s06_binding::verify(&permit.manifest()["pndr_binding"])

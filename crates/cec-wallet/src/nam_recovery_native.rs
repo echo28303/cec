@@ -261,7 +261,9 @@ impl Run {
                 "alice":self.root.join("restored/p"),"bob":self.root.join("restored/q")});
         }
         ck(
-            if self.swaps_s07_journey() {
+            if self.swaps_s08_journey() {
+                cec_core::pndr_swaps_s08_binding::verify(&binding)
+            } else if self.swaps_s07_journey() {
                 cec_core::pndr_swaps_s07_binding::verify(&binding)
             } else if self.swaps_s06_journey() {
                 cec_core::pndr_swaps_s06_binding::verify(&binding)
@@ -280,8 +282,8 @@ impl Run {
         )?;
         save(
             path,
-            &json!({"schema":if self.swaps_s07_journey() { crate::pndr_owner_restore::SWAPS_S07_HISTORY_SOURCE_SCHEMA } else if self.swaps_s06_journey() { crate::pndr_owner_restore::SWAPS_S06_HISTORY_SOURCE_SCHEMA } else if self.s05_journey() { crate::pndr_owner_restore::SWAPS_S05_HISTORY_SOURCE_SCHEMA } else if self.s04_journey() { crate::pndr_owner_restore::SWAPS_S04_HISTORY_SOURCE_SCHEMA } else if self.s06_journey() { crate::pndr_owner_restore::DPOS_S06_HISTORY_SOURCE_SCHEMA } else if self.s12_journey() { "cec-pndr-original-nam-s12-history-source-v1" } else { "cec-pndr-original-nam-history-source-v1" },
-            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.swaps_s07_journey() { "swaps-s07-local-v1" } else if self.swaps_s06_journey() { "swaps-s06-local-v1" } else if self.s05_journey() { "swaps-s05-local-v1" } else if self.s04_journey() { "swaps-s04-local-v1" } else if self.s06_journey() { "dpos-s06-local-v3" } else if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
+            &json!({"schema":if self.swaps_s08_journey() { crate::pndr_owner_restore::SWAPS_S08_HISTORY_SOURCE_SCHEMA } else if self.swaps_s07_journey() { crate::pndr_owner_restore::SWAPS_S07_HISTORY_SOURCE_SCHEMA } else if self.swaps_s06_journey() { crate::pndr_owner_restore::SWAPS_S06_HISTORY_SOURCE_SCHEMA } else if self.s05_journey() { crate::pndr_owner_restore::SWAPS_S05_HISTORY_SOURCE_SCHEMA } else if self.s04_journey() { crate::pndr_owner_restore::SWAPS_S04_HISTORY_SOURCE_SCHEMA } else if self.s06_journey() { crate::pndr_owner_restore::DPOS_S06_HISTORY_SOURCE_SCHEMA } else if self.s12_journey() { "cec-pndr-original-nam-s12-history-source-v1" } else { "cec-pndr-original-nam-history-source-v1" },
+            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.swaps_s08_journey() { "swaps-s08-local-v1" } else if self.swaps_s07_journey() { "swaps-s07-local-v1" } else if self.swaps_s06_journey() { "swaps-s06-local-v1" } else if self.s05_journey() { "swaps-s05-local-v1" } else if self.s04_journey() { "swaps-s04-local-v1" } else if self.s06_journey() { "dpos-s06-local-v3" } else if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
                 "source":source,"genesis_artifact_hex":hex::encode(trust.genesis.artifact),
                 "proof_hex":hex::encode(trust.genesis.proof),"policy_hex":hex::encode(trust.genesis.policy),
                 "descriptor_hex":hex::encode(trust.descriptor),
@@ -290,7 +292,13 @@ impl Run {
         )
     }
     fn recovery_trust(&self) -> Check<crate::pndr_recovery_kit::KitTrust> {
-        let card = self.recovery_record("saved-recovery/bob-original-card.json")?;
+        let card = self.recovery_record(
+            if self.swaps_s08_journey() && self.root.join("original-owner-offline.json").is_file() {
+                "s08-import/native/bob-original-card.json"
+            } else {
+                "saved-recovery/bob-original-card.json"
+            },
+        )?;
         Ok(crate::pndr_recovery_kit::KitTrust {
             original: ck(
                 ck(
@@ -321,7 +329,7 @@ impl Run {
                 .is_file(),
             "RECOVERY_PRELOSS_STALE_HEADER_REQUIRED",
         )?;
-        if !self.s06_journey() && !self.s04_journey() {
+        if !self.s06_journey() && !self.s04_journey() && !self.swaps_s08_journey() {
             self.initial()?;
         }
         let saved = self.root.join("saved-recovery");
@@ -384,8 +392,8 @@ impl Run {
             &self.root.join("recovery-kit-check.json"),
             &json!({"status":"PASS",
             "kit":pin(&saved.join("bob-original-kit"))?,"card":pin(&saved.join("bob-original-card.json"))?,
-            "original_files":checked.original_files,"bob_zero_before_incoming":!self.s06_journey() && !self.s04_journey(),
-            "replacement_authorized_before_kit":!self.healthy_original_pair_journey(),"healthy_original_pair_selected_before_kit":self.healthy_original_pair_journey(),"original_wallet_use_ends_here":!self.s06_journey() && !self.s04_journey()}),
+            "original_files":checked.original_files,"bob_zero_before_incoming":!self.s06_journey() && !self.s04_journey() && !self.swaps_s08_journey(),
+            "replacement_authorized_before_kit":!self.healthy_original_pair_journey(),"healthy_original_pair_selected_before_kit":self.healthy_original_pair_journey(),"original_wallet_use_ends_here":!self.s06_journey() && !self.s04_journey() && !self.swaps_s08_journey()}),
         )
     }
     fn recovery_restore(&self, resume: bool, fence: bool) -> Check {
@@ -394,7 +402,7 @@ impl Run {
         // S04's archive worker admits only Bob's actual destination beneath
         // restored/. Keep checking captures separate from that destination's
         // exact retained-state shape, without widening the worker's scope.
-        let check_parent = if self.s04_journey() {
+        let check_parent = if self.s04_journey() || self.swaps_s08_journey() {
             let path = self.root.join("recovery-checks");
             new_dir(&path)?;
             path
@@ -423,7 +431,15 @@ impl Run {
             kit: crate::pndr_recovery_kit::KitCheckRequest {
                 trust: self.recovery_trust()?,
                 factor: crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
-                kit: self.root.join("saved-recovery/bob-original-kit"),
+                kit: self.root.join(
+                    if self.swaps_s08_journey()
+                        && self.root.join("original-owner-offline.json").is_file()
+                    {
+                        "s08-import/native/bob-original-kit"
+                    } else {
+                        "saved-recovery/bob-original-kit"
+                    },
+                ),
                 worker: role("archive")?,
                 workspace,
             },
@@ -516,7 +532,7 @@ impl Run {
         let mut recipients = serde_json::Map::new();
         let recipient_indices = if guarded {
             Vec::new()
-        } else if self.s04_journey() {
+        } else if self.s04_journey() || self.swaps_s08_journey() {
             vec![0, 1, 2]
         } else if self.s06_journey() {
             vec![0, 2]
@@ -524,7 +540,7 @@ impl Run {
             vec![0]
         };
         for n in recipient_indices {
-            let key = if self.s04_journey() && n == 1 {
+            let key = if (self.s04_journey() || self.swaps_s08_journey()) && n == 1 {
                 // Original-kit role-1 bytes, not the lost device's owner path.
                 material.join("receive-key-cipher")
             } else {
@@ -551,7 +567,7 @@ impl Run {
             "discovery_original":pin(&material.join(if change {"change-discovery"} else {"receive-discovery"}))?,
             "discovery_key_cipher":pin(&material.join(if change {"change-key-cipher"} else {"receive-key-cipher"}))?,
             "archive_worker":self.role("archive")?,"archive_verifier":self.role("verifier")?,"envelope_worker":self.role("envelope")?,
-            "provider_worker":self.role("provider")?,"current_discovery_worker":null,"required_until":trust.required_until});
+            "provider_worker":self.role("provider")?,"current_discovery_worker":if self.swaps_s08_journey() && !change {Some(self.role("current_discovery")?)}else{None},"required_until":trust.required_until});
         Ok(
             json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":root,"wallet_directory":paths["indexed_wallet"],
             "restored_indexed_directory":paths["indexed_wallet"],"keyring_directory":paths["keyring"],"socket":self.root.join("owner-1.sock"),"open_mode":"published",
@@ -560,7 +576,7 @@ impl Run {
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,
             "history_blocks":paths["history_cache"],"public_pages":paths["public_pages"],"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,"services":services,
             "release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][1]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"escrow_worker":if self.s04_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":target}),
+            "requests":null,"swap_external":if self.swaps_s08_journey() && !guarded {Some(pin(&PathBuf::from(paths["indexed_wallet"].as_str().ok_or("RECOVERY_WALLET_PATH")?).parent().ok_or("RECOVERY_WALLET_PATH")?.join("swap-external-selection.json"))?)}else{None},"escrow_worker":if self.s04_journey() || self.swaps_s08_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":target}),
         )
     }
     fn recovery_request(
@@ -1178,7 +1194,15 @@ impl Run {
                     check: crate::pndr_recovery_kit::KitCheckRequest {
                         trust: self.recovery_trust()?,
                         factor: crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
-                        kit: self.root.join("saved-recovery/bob-original-kit"),
+                        kit: self.root.join(
+                            if self.swaps_s08_journey()
+                                && self.root.join("original-owner-offline.json").is_file()
+                            {
+                                "s08-import/native/bob-original-kit"
+                            } else {
+                                "saved-recovery/bob-original-kit"
+                            },
+                        ),
                         worker: ArchiveWorkerPin {
                             path: archive.path,
                             sha256: hash(&archive.sha256_hex)?,

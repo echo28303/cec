@@ -4707,6 +4707,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     .into_iter().chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s08_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s07_binding::ROOTS)
     .map(std::path::PathBuf::from)
     .find(|root| path.starts_with(root))
@@ -4728,6 +4729,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || cec_core::pndr_swaps_s04_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s05_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s06_binding::is_fixture_root(&run)
+            || cec_core::pndr_swaps_s08_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s07_binding::is_fixture_root(&run)
             || run
                 == Path::new(
@@ -4945,6 +4947,7 @@ mod archive_reader_codec_tests {
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s08_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s07_binding::ROOTS)
         {
             let root = Path::new(selected);

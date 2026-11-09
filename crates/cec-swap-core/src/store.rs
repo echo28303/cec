@@ -14,6 +14,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "store_portable.rs"]
+mod portable;
+pub use portable::{JournalCheckpoint, PortableJournal};
+
 #[cfg(feature = "local-fault-tests")]
 #[path = "retention_measurement.rs"]
 pub mod retention_measurement;
@@ -45,8 +49,13 @@ pub struct EncryptedJournal {
     keyring: PathBuf,
     identity: x25519::Identity,
     _lease: File,
+    directory_pin: File,
+    keyring_pin: File,
     sequence: u64,
     head: Hash,
+    // Hash ancestry authenticated during the complete open, extended only after
+    // a successful committed append under this same retained writer lease.
+    authenticated_ancestors: Vec<Hash>,
     poisoned: bool,
     domain: String,
     #[cfg(test)]
@@ -86,8 +95,11 @@ impl EncryptedJournal {
             keyring: keyring.into(),
             identity,
             _lease: lease,
+            directory_pin: pin_directory(directory)?,
+            keyring_pin: pin_directory(keyring)?,
             sequence: 0,
             head: [0; 32],
+            authenticated_ancestors: Vec::new(),
             poisoned: false,
             domain: domain.into(),
             #[cfg(test)]
@@ -149,8 +161,11 @@ impl EncryptedJournal {
             keyring: keyring.into(),
             identity,
             _lease: lease,
+            directory_pin: pin_directory(directory)?,
+            keyring_pin: pin_directory(keyring)?,
             sequence: 1,
             head,
+            authenticated_ancestors: vec![head],
             poisoned: false,
             domain: domain.into(),
             #[cfg(test)]
@@ -252,8 +267,11 @@ impl EncryptedJournal {
             keyring: keyring.into(),
             identity,
             _lease: lease,
+            directory_pin: pin_directory(directory)?,
+            keyring_pin: pin_directory(keyring)?,
             sequence,
             head,
+            authenticated_ancestors: links.iter().rev().map(|(digest, _)| *digest).collect(),
             poisoned: false,
             domain: domain.into(),
             #[cfg(test)]
@@ -310,13 +328,82 @@ impl EncryptedJournal {
         }
         Ok(())
     }
+    /// Imported state carries an immutable checkpoint marker. It remains
+    /// disclosure-uncertain even after a normal disk reopen.
+    pub fn restored_checkpoint(&self) -> Result<Option<Hash>> {
+        let path = self.keyring.join("recovery-checkpoint");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Error::Io),
+            Ok(_) => Ok(Some(
+                read_private(&path, 32)?
+                    .try_into()
+                    .map_err(|_| Error::Rollback)?,
+            )),
+        }
+    }
+    /// Require the independently retained recovery floor, including the exact
+    /// original history head. A marker alone cannot authenticate a newer cut.
+    /// Reuse ancestry established by full open under this same writer lease.
+    pub fn require_checkpoint(&self, expected: &JournalCheckpoint) -> Result<()> {
+        self.check_current()?;
+        let index = expected
+            .sequence
+            .checked_sub(1)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Error::Rollback)?;
+        if self.restored_checkpoint()? != Some(expected.digest)
+            || self.sequence < expected.sequence
+            || self.authenticated_ancestors.get(index) != Some(&expected.head)
+        {
+            return Err(Error::Rollback);
+        }
+        Ok(())
+    }
+    pub fn require_recovery_checkpoint(&self, expected: &JournalCheckpoint) -> Result<()> {
+        self.require_checkpoint(expected)
+    }
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
     pub fn head(&self) -> Hash {
         self.head
     }
+    pub fn source_paths(&self) -> (&Path, &Path) {
+        (&self.directory, &self.keyring)
+    }
+    /// The writer exclusion must still name the retained lock inode. A new
+    /// lock at the same pathname cannot silently authorize a second writer.
+    fn check_source_binding(&self) -> Result<()> {
+        for (path, pinned) in [
+            (&self.directory, &self.directory_pin),
+            (&self.keyring, &self.keyring_pin),
+        ] {
+            private_dir(path)?;
+            let current = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
+            let retained = pinned.metadata().map_err(|_| Error::Io)?;
+            if (current.dev(), current.ino()) != (retained.dev(), retained.ino()) {
+                return Err(Error::Rollback);
+            }
+        }
+        let visible = open_private(&self.keyring.join("writer.lock"))?
+            .metadata()
+            .map_err(|_| Error::Io)?;
+        let retained = self._lease.metadata().map_err(|_| Error::Io)?;
+        if (visible.dev(), visible.ino()) != (retained.dev(), retained.ino())
+            || visible.nlink() != 1
+            || retained.nlink() != 1
+            || visible.len() != 0
+            || retained.len() != 0
+            || retained.uid() != unsafe { libc::geteuid() }
+            || retained.mode() & 0o077 != 0
+        {
+            return Err(Error::Rollback);
+        }
+        Ok(())
+    }
     pub fn check_current(&self) -> Result<()> {
+        self.check_source_binding()?;
         if self.poisoned {
             return Err(Error::Persistence);
         }
@@ -401,6 +488,7 @@ impl EncryptedJournal {
         }
         self.sequence = sequence;
         self.head = head;
+        self.authenticated_ancestors.push(head);
         Ok(cipher.len())
     }
     pub fn export(&self, path: &Path, payload: &[u8]) -> Result<()> {
@@ -517,6 +605,14 @@ fn separate(a: &Path, b: &Path) -> Result<()> {
         return Err(Error::Permissions);
     }
     Ok(())
+}
+fn pin_directory(path: &Path) -> Result<File> {
+    private_dir(path)?;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Error::Io)
 }
 fn private_dir(path: &Path) -> Result<()> {
     let m = fs::symlink_metadata(path).map_err(|_| Error::Io)?;

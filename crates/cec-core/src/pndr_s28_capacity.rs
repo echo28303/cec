@@ -413,6 +413,24 @@ impl SwapsS07Local {
     }
 }
 
+/// Fresh monitored-recovery Bitcoin/current-NAM local profile; historical permits remain separate.
+pub struct SwapsS08Local;
+impl SwapsS08Local {
+    pub const MEMBERS: usize = 4;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
+    pub const BLOCK_INTERVAL_MS: u64 = 12_000;
+    pub const EPOCH_BLOCKS: u64 = 5;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-SWAPS-S08-LOCAL-FIXED4-12S-NAM-BTC-v1\0");
+        hash.update(NamS12Local::identity());
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        hash.update(Self::BLOCK_INTERVAL_MS.to_be_bytes());
+        hash.update(Self::EPOCH_BLOCKS.to_be_bytes());
+        hash.finalize().into()
+    }
+}
+
 /// Prospective accelerated local clock. Choosing a value does not authorize
 /// enrollment; it must be selected after preflight and frozen in genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,6 +470,33 @@ pub const CONTROL_SEALED: usize = S28Local::CONTROL_SEALED_BYTES;
 #[cfg(test)]
 mod native_identity_tests {
     use super::*;
+    #[test]
+    fn swaps_s08_identity_matches_native_guard_and_stays_separate() {
+        assert_ne!(SwapsS08Local::identity(), SwapsS07Local::identity());
+        assert_eq!(
+            hex::encode(SwapsS08Local::identity()),
+            "e6df6597b8fd4d34868f0cb7f3ea49d1a657bf1d8c052f9d3b80e3531c10b1fc"
+        );
+        assert_eq!(
+            (
+                SwapsS08Local::MEMBERS,
+                SwapsS08Local::BLOCK_INTERVAL_MS,
+                SwapsS08Local::EPOCH_BLOCKS
+            ),
+            (4, 12_000, 5)
+        );
+        // Retained S07 domains and native guard selection must stay unchanged.
+        assert_eq!(
+            hex::encode(SwapsS07Local::identity()),
+            "d628f4560eb3a8e7a7b58b1f917ec23c96f5775f86f87b1bd6fbef79fd1d24ee"
+        );
+        assert!(
+            include_str!("../../../tools/engine-guard/dpos_p3.go").contains(&format!(
+                "const swapsS08Profile = \"{}\"",
+                hex::encode(SwapsS08Local::identity())
+            ))
+        );
+    }
     #[test]
     fn swaps_s04_identity_matches_native_guard_and_stays_separate() {
         assert_eq!(
