@@ -18,7 +18,7 @@ contract DeploySepolia {
         require(block.chainid == 84532, "BASE_SEPOLIA_ONLY");
         require(TOKEN.code.length != 0, "TOKEN_MISSING");
         VM.startBroadcast();
-        deployed = new BaseUsdcSwap(TOKEN);
+        deployed = new BaseUsdcSwap(TOKEN, 6);
         VM.stopBroadcast();
     }
 }

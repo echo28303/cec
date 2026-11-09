@@ -377,6 +377,24 @@ impl SwapsS05Local {
     }
 }
 
+/// Fresh ETH/current-NAM local profile; no retained permit is converted.
+pub struct SwapsS06Local;
+impl SwapsS06Local {
+    pub const MEMBERS: usize = 4;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
+    pub const BLOCK_INTERVAL_MS: u64 = 12_000;
+    pub const EPOCH_BLOCKS: u64 = 240;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-SWAPS-S06-LOCAL-FIXED4-12S-NAM-ETH-EVM-v1\0");
+        hash.update(NamS12Local::identity());
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        hash.update(Self::BLOCK_INTERVAL_MS.to_be_bytes());
+        hash.update(Self::EPOCH_BLOCKS.to_be_bytes());
+        hash.finalize().into()
+    }
+}
+
 /// Prospective accelerated local clock. Choosing a value does not authorize
 /// enrollment; it must be selected after preflight and frozen in genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,6 +444,14 @@ mod native_identity_tests {
                 0x91, 0xc8, 0x9d, 0x55,
             ]
         );
+        assert_ne!(SwapsS06Local::identity(), SwapsS05Local::identity());
+        assert_eq!(
+            hex::encode(SwapsS06Local::identity()),
+            "9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1"
+        );
+        assert_eq!(SwapsS06Local::MEMBERS, 4);
+        assert_eq!(SwapsS06Local::BLOCK_INTERVAL_MS, 12_000);
+        assert_eq!(SwapsS06Local::EPOCH_BLOCKS, 240);
         assert_ne!(SwapsS05Local::identity(), SwapsS04Local::identity());
         assert_ne!(SwapsS05Local::identity(), DposS06Local::identity());
         assert_eq!(SwapsS05Local::MEMBERS, 4);

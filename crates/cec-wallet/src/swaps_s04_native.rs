@@ -328,7 +328,13 @@ impl Run {
         )
     }
     fn swaps_slice(&self) -> &'static str {
-        if self.s05_journey() { "s05" } else { "s04" }
+        if self.swaps_s06_journey() {
+            "s06"
+        } else if self.s05_journey() {
+            "s05"
+        } else {
+            "s04"
+        }
     }
     fn swaps_env(&self, suffix: &str) -> String {
         format!(
@@ -391,7 +397,8 @@ impl Run {
         );
         need(
             matches!(&request.operation, Swap::Status { .. })
-                || self.s05_journey() && self.root.join("setup-result.json").is_file()
+                || (self.s05_journey() || self.swaps_s06_journey())
+                    && self.root.join("setup-result.json").is_file()
                 || self.root.join("recovery-kit-check.json").is_file(),
             "S04_ORIGINAL_KIT_BEFORE_SWAPS",
         )?;
@@ -594,6 +601,53 @@ impl Run {
             state.wallet.store.intent_data(&operation.native_command),
             "S04_CAPTURE_INTENT",
         )?;
+        if self.swaps_s06_journey() {
+            let selection: Value = ck(
+                serde_json::from_slice(&read(&self.root.join("trade.json"), 32768)?),
+                "S06_ORIGINAL_INPUT_SELECTION",
+            )?;
+            let original = &selection["genesis_inputs"];
+            let nf = |name: &str, index: usize| -> Check<Id> {
+                hash(
+                    original[name][index]["nullifier"]
+                        .as_str()
+                        .ok_or("S06_ORIGINAL_INPUT")?,
+                )
+            };
+            let request = ck(
+                state
+                    .wallet
+                    .store
+                    .pndr_send_request(&operation.native_command),
+                "S06_RETAINED_SWAP_REQUEST",
+            )?
+            .ok_or("S06_RETAINED_SWAP_REQUEST")?;
+            let plan = request.swap.as_ref().ok_or("S06_RETAINED_SWAP_PLAN")?;
+            need(approval.fee == 1 && plan.fee == 1, "S06_EXACT_NATIVE_FEE")?;
+            match approval.branch {
+                1 => {
+                    let principal = nf("carol", 1)?;
+                    let mut expected = vec![nf("carol", 0)?, principal];
+                    expected.sort();
+                    need(
+                        owner == 2
+                            && intent.inputs == expected
+                            && plan
+                                .principal_input
+                                .and_then(|i| intent.inputs.get(i as usize))
+                                .copied()
+                                == Some(principal)
+                            && plan.principal_change.is_none(),
+                        "S06_DISTINCT_ORIGINAL_FUND_INPUTS",
+                    )?;
+                }
+                2 => need(
+                    owner == 1 && intent.inputs == vec![nf("bob", 0)?],
+                    "S06_ORIGINAL_BOB_CLAIM_FEE_INPUT",
+                )?,
+                _ => return Err("S06_UNSELECTED_NATIVE_FINANCIAL_EFFECT".into()),
+            }
+        }
         let mut frames = Vec::new();
         for output in 0..outbox.outputs.len() {
             for (purpose, name) in [
@@ -670,6 +724,17 @@ impl Run {
         {
             return Ok(());
         }
+        if self.swaps_s06_journey() {
+            need(
+                sender == 1
+                    && recipient == 0
+                    && asset_id == cec_nam::note::NATIVE
+                    && amount == 39
+                    && fee == 1
+                    && required.is_some(),
+                "S06_ONLY_ORIGINAL_CEC_PAYOUT_ONWARD",
+            )?;
+        }
         let deadline = fees::phase_deadline()?;
         let approval = self
             .root
@@ -697,6 +762,10 @@ impl Run {
                         continue;
                     }
                     if note.nullifier == required {
+                        need(
+                            !self.swaps_s06_journey() || opening.amount == 40,
+                            "S06_EXACT_40_PAYOUT",
+                        )?;
                         found = true;
                     } else {
                         other = other
@@ -813,6 +882,12 @@ impl Run {
             required.is_none_or(|nf| intent.inputs.contains(&nf)),
             "S04_ORIGINAL_PAYOUT_NULLIFIER_CONSUMED",
         )?;
+        if self.swaps_s06_journey() {
+            need(
+                required.is_some_and(|nf| intent.inputs == vec![nf]),
+                "S06_ORIGINAL_PAYOUT_SOLE_INPUT",
+            )?;
+        }
         save(
             &self
                 .root
@@ -831,7 +906,7 @@ impl Run {
         need(selected < 3 && label(&name), "S04_SNAPSHOT_SCOPE")?;
         let actor_label = format!("{}-{name}-owner-{selected}", self.swaps_slice());
         let snapshot_label = format!("{}-{name}-reopened-owner-{selected}", self.swaps_slice());
-        let mut state = if self.s05_journey() {
+        let mut state = if self.s05_journey() || self.swaps_s06_journey() {
             // Stop the intake actor, then reuse one freshly reopened owner for
             // both the exact-height snapshot and the closure/history audits.
             self.observe_actor(selected, target, &actor_label)?;

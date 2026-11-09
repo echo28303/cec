@@ -16,8 +16,9 @@ successor 1175: exactly eight original monetary effects and eight CEC fees.
 The cumulative `codex/swaps-s01` lane retains the common ordinary/staking proof
 prefix and reviewed DPoS safeguards. VIEW remains separate; its ordinary-Transfer
 disclosure does not establish swap disclosure. Between-run integration with main
-is owner-authorized. S05 adds the explicitly selected loopback EVM pair through
-the same native owner. Public admission, public-network execution, release,
+is owner-authorized. S05 added the selected loopback token pair; S06 adds
+native ETH withdrawal delivery and explicit six/eighteen-decimal token profiles
+through the same native owner. Public admission, public-network execution, release,
 deployment and real funds remain unselected.
 
 The [NAM contract](../nam-contract.md) identifies removed pre-NAM formats.
@@ -347,7 +348,7 @@ outcome before any permitted continuation. Status/query is read-only. See the
 [owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#native-swap-owner-operations)
 and [original-kit contract](../../crates/cec-wallet/PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
 
-## S05 selected local Base connection
+## Retained S05 local Base evidence
 
 `cec-swap-base::nam::LocalNamAdapter` maps `SignedTerms`, independent
 `ExpectedTerms` and `ApprovedNativeIntent` directly to the deployed fixed-token
@@ -389,8 +390,9 @@ reopen/ordinary query never resends. Claim and Refund use their own signed
 budgets and actual ETH/emergency reserves. Local L1 fee is zero. Operator
 contract deployment and synthetic minting are separate setup costs.
 
-The local driver is `scripts/swaps-s05.py`; its external dependency is the
-maintained `scripts/cec-swap-base-local.py`. Alice contributes native token01
+The historical driver is `scripts/swaps-s05.py`, executed with its frozen
+S05 helper, owner and contract artifacts. Current S06 helpers do not reinterpret
+that selection or its version-1 journals. Alice contributes native token01
 and creates the secret, Bob funds the synthetic token and claims native, and
 Carol receives the exact original native payout onward. Original genesis
 principal and separate fee notes remove both S04 setup transfers. Full-pair,
@@ -399,6 +401,71 @@ coverage are reported separately in `reports/CEC-SWAPS/S05/SUMMARY.md` in the
 support repository. A component proof or external-only fixture never establishes
 a complete pair. See [the owner API](../../crates/cec-wallet/PNDR-OWNER-API.md)
 for the exact command and continuation interfaces.
+
+## S06 current local ETH and fixed-token profiles
+
+The independently pinned external selection requires a closed `LocalRoute`:
+`NativeEth` or `DirectToken { expected_decimals }`, with explicit precision 6 or
+18. The shared `LocalNamAdapter` retains one encrypted external journal and the
+same opaque `NativeFunding`/protected owner boundary. Incoming commands cannot
+appoint endpoints, keys, runtime code, precision or arbitrary calls. Current
+version-2 journals refuse old/missing route data without conversion. Frozen S05
+executables, journals, runtimes and their original evidence remain retained.
+
+ETH reuses `NativeEthSwap` unchanged. Fund requires the exact positive signed
+wei value. Claim, Refund and Withdraw carry zero value. Claim/Refund produce
+`ClaimCredit`/`RefundCredit`, not paid delivery; `verify_delivery` returns
+`delivered: false` for these terminal credits. Only the authenticated terminal
+beneficiary may prepare Withdraw, and the owner exposes only fixed-beneficiary
+`withdraw(bytes32)`. An arbitrary or automatic alternate destination is absent.
+`delivered: true` requires exact canonical transaction/receipt, original ID,
+beneficiary/destination/amount in `Withdrawn`, terms and terminal storage, zero
+per-swap credit, current backing, and beneficiary balance change equal to
+principal minus its withdrawal gas. Failed withdrawal leaves the credit intact;
+its gas remains charged. UNKNOWN preserves original nonce/payload and prevents
+a new attempt. Protective native Claim can use valid observed exposure before
+ETH withdrawal; a complete pair still requires actual delivered ETH.
+
+The S06 execution-policy digest binds these contributor-role gas budgets:
+
+| ETH operation | Payer | Aggregate signed ceiling |
+| --- | --- | --- |
+| Fund and failed Fund | External contributor | external_funding |
+| Claim | Native contributor | external_claim |
+| Claim-credit withdrawal | Native contributor | external_withdrawal |
+| Refund, refund-credit withdrawal and failures | External contributor | external_refund |
+
+Withdrawal class comes from authenticated terminal state and beneficiary.
+Principal never counts as gas; unresolved principal, maximum gas per nonce group
+and completion/emergency reserves remain in real-balance checks. Canonical paid
+gas, failed gas and receipt removal preserve accounting without double debit.
+Economic observations serialize as exact decimal strings, including values above
+`u64`. Public-chain fee estimates and finality are outside this local policy.
+
+The fixed-token V2 contract binds expected precision into its deployment and ID,
+with a new Solidity/Rust domain/version, ABI and immutable-patched runtime.
+Both selected precisions use the same engine. Integer atoms are never rescaled.
+External values are `u128`; greater values and nonzero high ABI limbs refuse.
+The selected direct token must return a canonical boolean true and emit exact
+Transfer logs with exact balance/liability effects. No-return tokens, taxed or
+rebasing tokens, arbitrary proxies and all-contract compatibility are unsupported.
+
+The fresh `swaps-s06-local-v1` route selects only S06/r1, four validators,
+12-second blocks and 240-block epochs. It validates actual genesis/profile/locks
+before clocks/services. Carol (owner 2) contributes her original 40-CEC note and
+pays fee 1 from her distinct 30 note. Bob (owner 1) pays Claim fee 1 from his
+original 30 note, receives 40 and consumes that payout alone for 39 to Alice
+(owner 0) plus fee 1. No setup transfer is permitted. Actual complete signed
+history, exact original input identities and snapshots must establish final
+1039/29/29 CEC plus three fees; these expectations are not evidence themselves.
+
+`scripts/swaps-s06.py` owns the bounded full pair; the ETH and token component
+scripts explicitly label synthetic-native setup. Build closure is
+`cec-wallet/pndr-local-network-candidate` plus Base's `engine-boundary` (the
+wallet dependency). The older send-only combination's reported S05 failure is
+not a passing baseline and is not advertised by S06. The support S06 report
+separates the actual full pair, second-token component, focused build results,
+reused S04/S05 evidence and unrun scopes. Stop before S07.
 
 ## Selected S04 local scope and evidence boundary
 

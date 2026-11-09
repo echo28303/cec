@@ -3228,7 +3228,9 @@ impl PndrOwnerBackend {
         zeroize::Zeroizing<[u8; 32]>,
         cec_swap_core::nam_intent::ApprovedNativeIntent,
     )> {
-        if !self.view.network_descriptor().swaps_s05_local() {
+        if !(self.view.network_descriptor().swaps_s05_local()
+            || self.view.network_descriptor().swaps_s06_local())
+        {
             return Err(WalletError::Network);
         }
         let actual = crate::swap_owner::native_context(&self.view)?;
@@ -3545,6 +3547,7 @@ impl PndrOwnerBackend {
                         &external.state,
                         ExternalAbortState::ExposedRequiresProtectiveResolution
                             | ExternalAbortState::Claimed
+                            | ExternalAbortState::ClaimCredit
                     )
                 {
                     AbortDecision::ProtectiveResolutionRequired
@@ -3554,11 +3557,12 @@ impl PndrOwnerBackend {
                         ExternalAbortState::FundedWithoutLocallyKnownExposure => {
                             AbortDecision::BothFundedWithoutLocallyKnownExposure
                         }
-                        ExternalAbortState::Refunded => {
+                        ExternalAbortState::Refunded | ExternalAbortState::RefundCredit => {
                             AbortDecision::ExternalRefundedNativeRefundPending
                         }
                         ExternalAbortState::ExposedRequiresProtectiveResolution
-                        | ExternalAbortState::Claimed => {
+                        | ExternalAbortState::Claimed
+                        | ExternalAbortState::ClaimCredit => {
                             AbortDecision::ProtectiveResolutionRequired
                         }
                     }
@@ -3578,12 +3582,19 @@ impl PndrOwnerBackend {
                 });
             }
             External::Status => {
-                response["residual_allowance"] = serde_json::to_value(
-                    adapter
-                        .residual_allowance()
-                        .map_err(external_boundary_error)?,
-                )
-                .map_err(|_| WalletError::Artifact)?;
+                response["residual_allowance"] = adapter
+                    .residual_allowance()
+                    .map_err(external_boundary_error)?
+                    .to_string()
+                    .into();
+                if adapter.is_native_eth() {
+                    response["eth_credit"] = serde_json::to_value(
+                        adapter
+                            .observe_eth_credit()
+                            .map_err(external_boundary_error)?,
+                    )
+                    .map_err(|_| WalletError::Artifact)?;
+                }
             }
         }
         response["attempt_ids_hex"] = serde_json::to_value(
@@ -3600,6 +3611,7 @@ impl PndrOwnerBackend {
                 adapter.accounting(cec_swap_base::nam::FeeClass::Funding),
                 adapter.accounting(cec_swap_base::nam::FeeClass::Claim),
                 adapter.accounting(cec_swap_base::nam::FeeClass::Refund),
+                adapter.accounting(cec_swap_base::nam::FeeClass::Withdrawal),
             ]
             .into_iter()
             .collect::<cec_swap_core::Result<Vec<_>>>()
@@ -3735,7 +3747,9 @@ impl PndrOwnerBackend {
             } => {
                 let trade_id = full_id(&trade_id_hex)?;
                 let preimage = full_id(&preimage_hex)?;
-                if self.view.network_descriptor().swaps_s05_local() {
+                if self.view.network_descriptor().swaps_s05_local()
+                    || self.view.network_descriptor().swaps_s06_local()
+                {
                     if native_only_test {
                         return Err(WalletError::Request);
                     }
@@ -3768,7 +3782,9 @@ impl PndrOwnerBackend {
                 trade_id_hex,
                 fee,
             } => {
-                if !self.view.network_descriptor().swaps_s05_local() {
+                if !(self.view.network_descriptor().swaps_s05_local()
+                    || self.view.network_descriptor().swaps_s06_local())
+                {
                     return Err(WalletError::Network);
                 }
                 let trade_id = full_id(&trade_id_hex)?;

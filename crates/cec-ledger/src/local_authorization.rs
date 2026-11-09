@@ -46,6 +46,27 @@ impl Ledger {
         Ok(())
     }
 
+    /// Exact fresh S06 swaps permit; older profiles cannot select these actions.
+    pub fn authorize_swaps_s06_local(
+        &mut self,
+        raw: &[u8],
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().swaps_s06_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Exact fresh S05 swaps permit; older profiles cannot select these actions.
     pub fn authorize_swaps_s05_local(
         &mut self,
@@ -336,7 +357,9 @@ impl LocalPndrAuthorization {
         }
         let m = cj::exact_fields(&manifest, &fields)?;
         let fixture_root = if descriptor.dpos_s06_local() || descriptor.swaps_local() {
-            let binding = if descriptor.swaps_s05_local() {
+            let binding = if descriptor.swaps_s06_local() {
+                cec_core::pndr_swaps_s06_binding::verify(&m["pndr_binding"])
+            } else if descriptor.swaps_s05_local() {
                 cec_core::pndr_swaps_s05_binding::verify(&m["pndr_binding"])
             } else if descriptor.swaps_s04_local() {
                 cec_core::pndr_swaps_s04_binding::verify(&m["pndr_binding"])
@@ -371,7 +394,9 @@ impl LocalPndrAuthorization {
             }
         }
         if descriptor.nam_fee_local() {
-            if descriptor.swaps_s05_local() {
+            if descriptor.swaps_s06_local() {
+                cec_core::pndr_swaps_s06_binding::verify(&m["pndr_binding"])
+            } else if descriptor.swaps_s05_local() {
                 cec_core::pndr_swaps_s05_binding::verify(&m["pndr_binding"])
             } else if descriptor.swaps_s04_local() {
                 cec_core::pndr_swaps_s04_binding::verify(&m["pndr_binding"])
@@ -419,7 +444,11 @@ impl LocalPndrAuthorization {
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.swaps_s05_local() {
+        let correct_schema = if descriptor.swaps_s06_local() {
+            m["schema_version"] == "cec-swaps-s06-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
+        } else if descriptor.swaps_s05_local() {
             m["schema_version"] == "cec-swaps-s05-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::SwapsS05Local::identity()

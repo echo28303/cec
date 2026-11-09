@@ -1,7 +1,7 @@
 //! Explicit local EVM component, never authenticated native funding or a pair.
 //! Independent fixture approval and private keys arrive on stdin, never argv.
 use cec_swap_base::{
-    Address, Hash,
+    Address, BaseRpc, Hash,
     local_rpc::LocalRpc,
     nam::{ExternalAction, FeeClass, LocalNamAdapter, SelectedLocalPolicy},
     transaction,
@@ -67,6 +67,10 @@ enum Operation {
         priority_fee: u128,
     },
     Observe,
+    Credit,
+    InspectRecord {
+        swap: Hash,
+    },
     Abort,
     VerifyDelivery {
         transaction: Hash,
@@ -98,6 +102,19 @@ fn run(r: Request) -> cec_swap_core::Result<serde_json::Value> {
     };
     let signer: Address = transaction::address_for_key(&r.evm_key).map_err(|_| Error::Signer)?;
     let rpc = LocalRpc::retained(r.endpoint).map_err(|_| Error::Adapter)?;
+    // Read-only primitive component probe. This deliberately exercises the
+    // actual canonical-block uint256 -> u128 decoder on deployed records.
+    if let Operation::InspectRecord { swap } = &r.operation {
+        let head = rpc.finalized().map_err(|_| Error::Adapter)?;
+        cec_swap_base::verify_identity(&rpc, &r.selected.identity(), head.hash)
+            .map_err(|_| Error::Adapter)?;
+        let record = rpc
+            .record(r.selected.escrow, *swap, head.hash)
+            .map_err(|_| Error::Adapter)?;
+        return Ok(
+            json!({"scope":"EVM_COMPONENT_NO_NATIVE_FUNDS", "record_state":record.state, "record_amount":record.terms.amount.to_string()}),
+        );
+    }
     if matches!(r.operation, Operation::RefuseSubstitutedGenesis) {
         let mut changed = r.selected;
         changed.genesis[0] ^= 1;
@@ -206,6 +223,10 @@ fn run(r: Request) -> cec_swap_core::Result<serde_json::Value> {
                 serde_json::to_value(adapter.verify_delivery(tx, ExternalAction::Refund)?)
                     .map_err(|_| Error::Adapter)?;
         }
+        Operation::Credit => {
+            result["credit"] =
+                serde_json::to_value(adapter.observe_eth_credit()?).map_err(|_| Error::Adapter)?;
+        }
         Operation::Observe => {
             if let Some(preimage) = adapter.scan_preimages()? {
                 result["public_preimage_transaction"] = hex::encode(preimage.transaction).into();
@@ -223,7 +244,7 @@ fn run(r: Request) -> cec_swap_core::Result<serde_json::Value> {
             result["abort"] =
                 serde_json::to_value(adapter.observe_abort()?).map_err(|_| Error::Adapter)?;
         }
-        Operation::RefuseSubstitutedGenesis => unreachable!(),
+        Operation::RefuseSubstitutedGenesis | Operation::InspectRecord { .. } => unreachable!(),
         Operation::Status => {
             adapter.reconcile()?;
             result["allowance"] = adapter.residual_allowance()?.to_string().into();
@@ -240,7 +261,8 @@ fn run(r: Request) -> cec_swap_core::Result<serde_json::Value> {
     result["fees"] = json!([
         adapter.accounting(FeeClass::Funding)?,
         adapter.accounting(FeeClass::Claim)?,
-        adapter.accounting(FeeClass::Refund)?
+        adapter.accounting(FeeClass::Refund)?,
+        adapter.accounting(FeeClass::Withdrawal)?
     ]);
     Ok(result)
 }

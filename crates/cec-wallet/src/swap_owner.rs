@@ -186,6 +186,7 @@ impl ExternalCommand {
                         cec_swap_base::nam::ExternalAction::Fund
                             | cec_swap_base::nam::ExternalAction::Claim
                             | cec_swap_base::nam::ExternalAction::Refund
+                            | cec_swap_base::nam::ExternalAction::Withdraw
                     )
             }
             Self::Observe | Self::Abort | Self::Status => true,

@@ -1,8 +1,9 @@
 # Fixed-token escrow and local NAM exchange
 
-CEC-SWAPS S05 connects canonical signed NAM terms directly to the deployed
+CEC-SWAPS S06 connects canonical signed NAM terms directly to the deployed
 `BaseUsdcSwap` escrow through `cec_swap_base::nam::LocalNamAdapter`. The selected
-execution is loopback chain 31337 with a direct synthetic six-decimal token,
+execution is loopback chain 31337 with an explicitly selected direct synthetic six-
+or eighteen-decimal token,
 separate Alice/Bob signing accounts and an independently selected deployment
 policy. It is not Circle USDC or public Base qualification.
 
@@ -16,18 +17,27 @@ no new economic attempt is inferred from a missing reply. See
 [the maintained NAM swap contract](../../docs/swaps/nam-swap-contract.md) for the
 owner boundary, ordering and selected scope.
 
-The Solidity escrow fixes the token at construction, derives IDs from the chain,
-escrow, token, funder and complete terms, and pays only recorded recipients.
+The Solidity escrow fixes the token and independently selected expected precision
+at construction. Only six and eighteen decimals are admitted, with an exact
+metadata match. Its V2 IDs bind the chain, escrow, token, expected precision, funder and complete terms, and pays only recorded recipients.
 Anyone can relay claim/refund. Claim requires `timestamp < refundAt`; refund
 permits equality. Terminal records remain occupied. Exact debit/credit checks
-reject fee-taking or nonstandard transfers. Donations remain unallocated. There
+reject fee-taking or nonstandard transfers. Successful transfer calls must return
+ABI boolean true; no-return and malformed-return tokens are unsupported. Donations remain unallocated. There
 is no owner, proxy, upgrade, sweep, pause or fee collection in the escrow.
 
 Build pins: Solidity 0.8.30, Cancun, optimizer 200; Foundry/Anvil 1.3.5 commit
 9979a41b5daa5da1572d973d7ac5a3dd2afc0221; minimally vendored unmodified
 OpenZeppelin Contracts v5.4.0 with per-file SHA256 and license in vendor PIN.json.
+The V2 domain is `CEC-FIXED-TOKEN-SWAP-V2`, version 2. Precision never rescales
+approved integer atoms. Current policies and journals require explicit closed
+route selection; old S05 journals are not silently converted. Frozen S05 V1
+provenance remains in build-provenance.json and `Terms::id` retains the historical
+ID reader; the original frozen S05 runtime and evidence remain unchanged.
+
 The source/config/ABI/compiler template bindings are in artifacts/. Generated
-Foundry output stays ignored. Compare the fully immutable-patched runtime.
+Foundry output stays ignored. Compare the fully immutable-patched runtime, patching both token and expected
+precision by the compiler AST declarations, never by guessed reference ordering.
 
 From the CEC root:
 
@@ -37,12 +47,13 @@ CARGO_BUILD_JOBS=16 cargo test -p cec-swap-base --locked --features engine-bound
 python3 scripts/cec-swap-base-local.py --selftest
 ```
 
-For S05 setup, import `scripts/cec-swap-base-local.py` and use
+For current token setup, import `scripts/cec-swap-base-local.py` and use
 `with LocalChain(private_run_directory, block_time_seconds=2) as chain:` followed
-by `manifest = chain.deploy()`. The helper selects a free loopback port, starts
+by `manifest = chain.deploy(expected_decimals=6)` (or explicit `18`, with an
+independently selected atom quantity). There is no default precision. The helper selects a free loopback port, starts
 pinned Anvil with zero default accounts, and generates fresh Alice, Bob and
 operator keys through private OpenSSL pipes. It gives each actor 100 synthetic
-ETH at setup and mints 10,000,000 synthetic token units to Bob. The operator pays
+ETH at setup and mints the selected `bob_units` quantity (10,000,000 by default) to Bob. The operator pays
 deployment and mint gas separately from the actors' signed swap budgets. Only
 the operator is unlocked; Alice and Bob send signed raw transactions through the
 NAM adapter. Deploy creates no allowance.
@@ -52,7 +63,12 @@ interface. The dictionary contains public role addresses, actual genesis, exact
 runtime hashes checked against compiled immutable-patched bytecode and operator
 setup accounting. `keys.json` contains role/address/private_key records. Keep
 keys, state, journals and logs owner-only and outside Git. Never put secrets in
-arguments, environment dumps or ordinary logs. The synthetic TokenFixture starts
+arguments, environment dumps or ordinary logs. For native ETH setup use `manifest = chain.deploy_eth()` instead. This deploys
+unchanged NativeEthSwap, checks its complete compiled runtime and performs no
+token mint or approval. External account aliases `alice` and `bob` are mapped
+explicitly to the native owner roles by the selected controller.
+
+The synthetic TokenFixture starts
 in exact-transfer mode zero and emits ERC-20 Transfer/Approval events so the
 adapter can verify exact delivery. Its issuer fault controls are component-test tools.
 
@@ -77,15 +93,20 @@ NAM pair settlement or public-network finality. Low-level stdin JSON fixture
 actions remain available for component tests on separately supervised local
 Anvil; current financial writes use the checked NAM adapter.
 
-`scripts/swaps-s05-evm-check.py --component-bin PATH_TO_SELECTED_NAM_COMPONENT`
-exercises the current adapter with independently signed synthetic-context terms
-and actual local EVM state. Build `nam_local_component` with `engine-boundary`
-using the same 16-job Cargo selection above. This focused check covers external
-abort observations, exact mature Refund delivery/accounting, relevant identity
-refusals and a retained secret-bearing preparation whose first network release
-expires. Its low-level Fund is explicitly fixture setup; it supplies no native
-funding permit or native payment evidence. The complete native pair remains a
-separate integration.
+`scripts/swaps-s06-token-check.py --component-bin PATH_TO_SELECTED_NAM_COMPONENT`
+checks both current six-decimal selection and eighteen-decimal selection with
+100000000000000000000 atoms, greater than u64. Build `nam_local_component` with
+`engine-boundary` and the same 16-job Cargo selection. It uses actual signed
+terms, retained encrypted journals, EVM ABI, terminal Claim/Refund transactions,
+exact Transfer logs and before/after balances. Initial Fund and the synthetic
+native context are explicitly component setup; this supplies no authenticated
+NativeFunding or complete native pair evidence. It also refuses changed genesis,
+precision, value/payee, missing route, greater-than-u128 terms and a genuine
+uint256 record with a nonzero high amount limb. Fixture over-domain principal is
+refunded after the decoder refusal. No allowance or escrow liability remains.
+The obsolete S05 checker was removed from the current tree; its frozen source
+and retained V1 evidence remain historical. Use the S06 checker for the current
+implementation.
 
 The independent primitive funding/history check is retained:
 
@@ -131,11 +152,12 @@ Once public execution is separately authorized, the deploy command from the
 contract directory is:
 
 ```sh
+forge build --ast
 forge script scripts/DeploySepolia.s.sol:DeploySepolia --rpc-url "$BASE_SEPOLIA_RPC" --account "$SEPOLIA_KEYSTORE_ACCOUNT" --broadcast
 ```
 
 Do not pass raw keys through argv. Verify the resulting deployment against the
-compiled runtime with immutable token replacement and independently reviewed
+compiled runtime with exact immutable token/precision replacement and independently reviewed
 pins. Then exercise actual Circle-token claims/refunds and finalized ancestry;
 those checks remain NOT_RUN. A deployment receipt alone is insufficient.
 

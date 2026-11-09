@@ -32,12 +32,24 @@ def main():
     assert int(rpc('eth_call',[{'to':TOKEN,'data':'0x313ce567'},at]),16)==6
     escrow=manifest['escrow'];code=rpc('eth_getCode',[escrow,at]);assert len(code)>2 and keccak(code)==manifest['escrow_keccak'].lower()
     assert '0x'+rpc('eth_call',[{'to':escrow,'data':subprocess.check_output(['cast','sig','token()'],text=True).strip()},at])[-40:]==TOKEN
-    # Compile-derived runtime with only the immutable token replaced, not an RPC-trusted hash.
+    assert manifest['expected_decimals']==6
+    assert int(rpc('eth_call',[{'to':escrow,'data':subprocess.check_output(['cast','sig','expectedDecimals()'],text=True).strip()},at]),16)==6
+    # Compile-derived runtime with both reviewed immutables replaced, never an RPC-trusted hash.
     artifact=json.loads((ROOT/'out/BaseUsdcSwap.sol/BaseUsdcSwap.json').read_text());template=bytearray.fromhex(artifact['deployedBytecode']['object'].removeprefix('0x'))
-    references=artifact['deployedBytecode']['immutableReferences'];assert references
-    for refs in references.values():
+    declarations={}
+    def walk(node):
+        if isinstance(node,dict):
+            if node.get('nodeType')=='VariableDeclaration' and node.get('mutability')=='immutable':declarations[str(node['id'])]=node['name']
+            for value in node.values():walk(value)
+        elif isinstance(node,list):
+            for value in node:walk(value)
+    walk(artifact['ast'])
+    assert set(declarations.values())=={'token','expectedDecimals'}
+    references=artifact['deployedBytecode']['immutableReferences'];assert set(references)==set(declarations)
+    values={'token':int(TOKEN,16),'expectedDecimals':6}
+    for identity,refs in references.items():
         for r in refs:
-            assert r['length']==32;template[r['start']:r['start']+32]=bytes.fromhex(TOKEN[2:].rjust(64,'0'))
+            assert r['length']==32;template[r['start']:r['start']+32]=values[declarations[identity]].to_bytes(32,'big')
     assert code.lower()=='0x'+template.hex()
     print(json.dumps({'status':'PASS','scope':'read-only canonical identity/code snapshot','chain_id':84532,'finalized_hash':head['hash'],'finalized_number':int(head['number'],16),'deployment_or_settlement':'NOT_RUN'}))
 if __name__=='__main__':

@@ -66,7 +66,7 @@ def main():
         return {'chain_id':rpc.call('eth_chainId'),'genesis':rpc.call('eth_getBlockByNumber',['earliest',True]),'blocks':blocks,'transactions':by_hash,'receipts':receipts,'logs':logs,'historical':historical}
     try:
         rpc=start(1);stage='setup'
-        manifest=BASE.execute(rpc,{'action':'deploy'});a,b,c=manifest['accounts'];token=manifest['token'];escrow=manifest['escrow']
+        manifest=BASE.execute(rpc,{'action':'deploy','expected_decimals':6});a,b,c=manifest['accounts'];token=manifest['token'];escrow=manifest['escrow']
         for request in [{'action':'mint','token':token,'recipient':b,'amount':2000000},{'action':'approve','token':token,'escrow':escrow,'sender':b,'amount':2000000}]:
             if not BASE.execute(rpc,request)['success']: raise BASE.LocalError('SETUP_TRANSFER_FAILED')
         # Named public all-zero test preimage, never real/random active secret material.
@@ -77,7 +77,7 @@ def main():
         active_terms={**terms,'nonce':BASE.word(3)};funded=BASE.execute(rpc,{'action':'fund',**active_terms})
         if not funded['success']: raise BASE.LocalError('ACTIVE_FUNDING_FAILED')
         rpc.call('evm_mine');rpc.call('evm_mine')
-        payload={'endpoint':f'127.0.0.1:{port}','identity':{'chain':31337,'token':arr(token),'escrow':arr(escrow),'token_code_hash':arr(manifest['token_runtime_keccak']),'escrow_code_hash':arr(manifest['escrow_runtime_keccak']),'implementation':None,'local_fixture':True},'terms':{'funder':arr(b),'recipient':arr(a),'amount':1000000,'hashlock':arr(hashed),'refund_at':active_terms['refund_at'],'nonce':arr(active_terms['nonce']),'offer':arr(active_terms['offer'])},'transaction':arr(funded['transaction'])}
+        payload={'endpoint':f'127.0.0.1:{port}','identity':{'chain':31337,'token':arr(token),'escrow':arr(escrow),'token_code_hash':arr(manifest['token_runtime_keccak']),'escrow_code_hash':arr(manifest['escrow_runtime_keccak']),'implementation':None,'local_fixture':True,'expected_decimals':6},'terms':{'funder':arr(b),'recipient':arr(a),'amount':1000000,'hashlock':arr(hashed),'refund_at':active_terms['refund_at'],'nonce':arr(active_terms['nonce']),'offer':arr(active_terms['offer'])},'transaction':arr(funded['transaction'])}
         def verify(label):
             checked=subprocess.run([str(observer)],input=json.dumps(payload),text=True,capture_output=True,timeout=30)
             (run/f'observer-{label}.log').write_text(checked.stdout+checked.stderr);os.chmod(run/f'observer-{label}.log',0o600)

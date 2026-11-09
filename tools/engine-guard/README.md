@@ -1,5 +1,10 @@
 # Guarded native launcher — source candidate
 
+S06 selects `cec-network-swaps-s06-local-v1` and
+`cec-swaps-s06-genesis-pop-v1`, with a distinct profile and fresh exact S06/r1
+application permit. The complete original four-key roster and retained PoP
+journal remain required. S04/S05 profiles and retained records remain distinct.
+
 S05 separately selects `cec-network-swaps-s05-local-v1` and
 `cec-swaps-s05-genesis-pop-v1` with its own profile and retained possession
 records. It shares the unchanged complete fixed-four verifier and refuses

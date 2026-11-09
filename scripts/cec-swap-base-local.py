@@ -99,16 +99,39 @@ def latest(rpc):
 
 
 def patched_runtime(artifact, immutable):
+    """Patch by compiler AST declaration, never guess immutable group ordering."""
     deployed = artifact['deployedBytecode']
-    groups = list(deployed['immutableReferences'].values())
-    if len(groups) != 1 or deployed.get('linkReferences'):
+    groups = deployed.get('immutableReferences', {})
+    if deployed.get('linkReferences'):
         raise LocalError('UNEXPECTED_RUNTIME_TEMPLATE')
+    if isinstance(immutable, str):
+        if len(groups) != 1:
+            raise LocalError('EXPLICIT_IMMUTABLE_MAP_REQUIRED')
+        values = {next(iter(groups)): immutable}
+    else:
+        declarations = {}
+        def walk(node):
+            if isinstance(node, dict):
+                if node.get('nodeType') == 'VariableDeclaration' and node.get('mutability') == 'immutable':
+                    declarations[node['name']] = str(node['id'])
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+        walk(artifact['ast'])
+        if set(immutable) != set(declarations):
+            raise LocalError('EXACT_IMMUTABLE_DECLARATIONS_REQUIRED')
+        values = {declarations[name]: value for name, value in immutable.items()}
+    if set(groups) != set(values):
+        raise LocalError('EXACT_IMMUTABLE_REFERENCES_REQUIRED')
     runtime = bytearray.fromhex(deployed['object'].removeprefix('0x'))
-    for ref in groups[0]:
-        start, size = ref['start'], ref['length']
-        if size != 32 or start + size > len(runtime):
-            raise LocalError('INVALID_IMMUTABLE_REFERENCE')
-        runtime[start:start + size] = bytes.fromhex(fixed(immutable, 32))
+    for identity, refs in groups.items():
+        for ref in refs:
+            start, size = ref['start'], ref['length']
+            if size != 32 or start + size > len(runtime):
+                raise LocalError('INVALID_IMMUTABLE_REFERENCE')
+            runtime[start:start + size] = bytes.fromhex(fixed(values[identity], 32))
     return '0x' + runtime.hex()
 
 
@@ -133,36 +156,41 @@ def send(rpc, sender, payload, to=None):
 
 
 def execute(rpc, request):
-    """Low-level fixture actions; production S05 financial writes use NAM adapter."""
+    """Low-level fixture actions; financial writes use the current NAM adapter."""
     action = request.get('action')
     if action == 'deploy':
-        subprocess.run(['forge', 'build', '--root', str(CONTRACT), '--config-path', str(CONTRACT / 'foundry.toml'),
+        subprocess.run(['forge', 'build', '--ast', '--root', str(CONTRACT), '--config-path', str(CONTRACT / 'foundry.toml'),
                         '--out', str(CONTRACT / 'out'), '--cache-path', str(CONTRACT / 'cache')],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        precision = request['expected_decimals']
+        if type(precision) is not int or precision not in (6, 18):
+            raise LocalError('EXPLICIT_SELECTED_PRECISION_REQUIRED')
         accounts = request.get('accounts') or rpc.call('eth_accounts')[:3]
         if len(accounts) != 3:
             raise LocalError('THREE_LOCAL_ACCOUNTS_REQUIRED')
         token_artifact = json.loads((CONTRACT / 'out/TokenFixture.sol/TokenFixture.json').read_text())
         escrow_artifact = json.loads((CONTRACT / 'out/BaseUsdcSwap.sol/BaseUsdcSwap.json').read_text())
         deployer = request.get('deployer') or accounts[0]
-        token_tx = send(rpc, deployer, token_artifact['bytecode']['object'] + word(6))
+        token_tx = send(rpc, deployer, token_artifact['bytecode']['object'] + word(precision))
         if not token_tx['success']:
             raise LocalError('TOKEN_DEPLOY_FAILED')
         token = token_tx['contract_address']
-        escrow_tx = send(rpc, deployer, escrow_artifact['bytecode']['object'] + address(token))
+        escrow_tx = send(rpc, deployer, escrow_artifact['bytecode']['object'] + address(token) + word(precision))
         if not escrow_tx['success']:
             raise LocalError('ESCROW_DEPLOY_FAILED')
         escrow = escrow_tx['contract_address']
         token_code = rpc.call('eth_getCode', [token, 'latest'])
         escrow_code = rpc.call('eth_getCode', [escrow, 'latest'])
-        if (token_code != patched_runtime(token_artifact, word(6))
-                or escrow_code != patched_runtime(escrow_artifact, address(token))):
+        if (token_code != patched_runtime(token_artifact, word(precision))
+                or escrow_code != patched_runtime(escrow_artifact, {'token': address(token), 'expectedDecimals': word(precision)})):
             raise LocalError('COMPILED_PATCHED_RUNTIME_MISMATCH')
         return {'chain_id': 31337, 'genesis_hash': rpc.call('eth_getBlockByNumber', ['earliest', False])['hash'],
                 'token': token, 'escrow': escrow, 'accounts': accounts,
                 'token_runtime_keccak': keccak(bytes.fromhex(token_code[2:])),
                 'escrow_runtime_keccak': keccak(bytes.fromhex(escrow_code[2:])),
-                'token_kind': 'direct-synthetic-six-decimal-TokenFixture-mode0',
+                'token_kind': f'direct-synthetic-{precision}-decimal-TokenFixture-mode0',
+                'expected_decimals': precision, 'template_domain': 'CEC-FIXED-TOKEN-SWAP-V2',
+                'template_version': 2,
                 'token_implementation': None, 'circle_usdc': False,
                 'compiled_patched_runtime_verified': True,
                 'escrow_source_sha256': hashlib.sha256((CONTRACT / 'src/BaseUsdcSwap.sol').read_bytes()).hexdigest(),
@@ -322,12 +350,12 @@ class LocalChain:
             self.stop()
             raise
 
-    def deploy(self, bob_units=10_000_000):
+    def deploy(self, expected_decimals, bob_units=10_000_000):
         path = self.directory / 'deployment.json'
         if path.exists():
             raise LocalError('DEPLOYMENT_ALREADY_EXISTS')
         manifest = execute(self.rpc, {'action': 'deploy', 'accounts': self.config['accounts'],
-                                      'deployer': self.config['accounts'][2]})
+                                      'deployer': self.config['accounts'][2], 'expected_decimals': expected_decimals})
         manifest['roles'] = dict(zip(('alice', 'bob', 'operator'), self.config['accounts']))
         manifest['genesis_timestamp'] = self.config['genesis_timestamp']
         manifest['block_time_seconds'] = self.block_time_seconds
@@ -343,6 +371,36 @@ class LocalChain:
         # Current NAM participants sign raw transactions with their private role
         # keys. Leave only the operator unlocked after setup. Historical execute
         # users of separately supervised Anvil retain their original accounts.
+        for role in ('alice', 'bob'):
+            self.rpc.call('anvil_stopImpersonatingAccount', [manifest['roles'][role]])
+        return manifest
+
+    def deploy_eth(self):
+        """Fresh native ETH escrow; actor aliases map explicitly in the controller."""
+        path = self.directory / 'deployment.json'
+        if path.exists():
+            raise LocalError('DEPLOYMENT_ALREADY_EXISTS')
+        contract = ROOT / 'contracts/native-eth-swap'
+        subprocess.run(['forge', 'build', '--root', str(contract), '--config-path', str(contract / 'foundry.toml'),
+                        '--out', str(contract / 'out'), '--cache-path', str(contract / 'cache')],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        artifact = json.loads((contract / 'out/NativeEthSwap.sol/NativeEthSwap.json').read_text())
+        if artifact['deployedBytecode'].get('immutableReferences') or artifact['deployedBytecode'].get('linkReferences'):
+            raise LocalError('UNEXPECTED_ETH_RUNTIME_TEMPLATE')
+        deployed = send(self.rpc, self.config['accounts'][2], artifact['bytecode']['object'])
+        if not deployed['success']:
+            raise LocalError('ETH_ESCROW_DEPLOY_FAILED')
+        escrow = deployed['contract_address']
+        code = self.rpc.call('eth_getCode', [escrow, 'latest'])
+        if code.removeprefix('0x') != artifact['deployedBytecode']['object'].removeprefix('0x'):
+            raise LocalError('ETH_COMPILED_RUNTIME_MISMATCH')
+        manifest = dict(chain_id=31337, genesis_hash=self.config['genesis_hash'], escrow=escrow,
+                        accounts=self.config['accounts'], roles=dict(zip(('alice', 'bob', 'operator'), self.config['accounts'])),
+                        genesis_timestamp=self.config['genesis_timestamp'], block_time_seconds=self.block_time_seconds,
+                        asset_kind='native-ETH', escrow_runtime_keccak=keccak(bytes.fromhex(code[2:])),
+                        compiled_runtime_verified=True, escrow_source_sha256=hashlib.sha256((contract / 'src/NativeEthSwap.sol').read_bytes()).hexdigest(),
+                        setup_transactions=[deployed], initial_actor_eth_wei=100 * 10**18)
+        private_json(path, manifest)
         for role in ('alice', 'bob'):
             self.rpc.call('anvil_stopImpersonatingAccount', [manifest['roles'][role]])
         return manifest
@@ -372,7 +430,7 @@ def selftest(directory):
     # Fixed named public test preimage only; not an active native swap secret.
     with LocalChain(directory) as chain:
         rpc = chain.rpc
-        m = chain.deploy()
+        m = chain.deploy(expected_decimals=6)
         a, b, c = m['accounts']
         # These are explicit component-only low-level sends. Current NAM pair
         # callers never unlock Alice/Bob and sign exact retained attempts.

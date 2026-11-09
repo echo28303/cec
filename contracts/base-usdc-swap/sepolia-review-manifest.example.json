@@ -1,6 +1,7 @@
 {
   "status": "TEMPLATE_NOT_VERIFIED_NOT_DEPLOYED",
   "chain_id": 84532,
+  "expected_decimals": 6,
   "token": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
   "token_proxy_keccak": null,
   "token_implementation": null,

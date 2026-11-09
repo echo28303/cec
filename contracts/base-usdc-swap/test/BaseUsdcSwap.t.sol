@@ -27,7 +27,7 @@ contract BaseUsdcSwapTest {
         expiry = 2000;
         h = sha256(abi.encodePacked(SECRET));
         t = new TokenFixture(6);
-        e = new BaseUsdcSwap(address(t));
+        e = new BaseUsdcSwap(address(t), 6);
         t.mint(FUNDER, 10000000);
         vm.prank(FUNDER);
         t.approve(address(e), 10000000);
@@ -98,7 +98,7 @@ contract BaseUsdcSwapTest {
         require(id != e.idFor(FUNDER, RELAY, 1000000, h, expiry, bytes32(uint256(1)), bytes32(uint256(2))));
         vm.chainId(block.chainid + 1);
         require(id != e.idFor(FUNDER, PAYEE, 1000000, h, expiry, bytes32(uint256(1)), bytes32(uint256(2))));
-        BaseUsdcSwap other = new BaseUsdcSwap(address(t));
+        BaseUsdcSwap other = new BaseUsdcSwap(address(t), 6);
         require(id != other.idFor(FUNDER, PAYEE, 1000000, h, expiry, bytes32(uint256(1)), bytes32(uint256(2))));
     }
 
@@ -112,10 +112,10 @@ contract BaseUsdcSwapTest {
 
     function testRejectInvalidFundingAndToken() public {
         vm.expectRevert();
-        new BaseUsdcSwap(address(0x123));
+        new BaseUsdcSwap(address(0x123), 6);
         TokenFixture wrong = new TokenFixture(18);
         vm.expectRevert();
-        new BaseUsdcSwap(address(wrong));
+        new BaseUsdcSwap(address(wrong), 6);
         vm.prank(FUNDER);
         vm.expectRevert();
         e.fund(address(e), 1, h, expiry, bytes32(uint256(1)), bytes32(uint256(2)));
@@ -124,8 +124,83 @@ contract BaseUsdcSwapTest {
         fund();
     }
 
+    function testSelectedEighteenDecimalsExactLargeClaimAndRefund() public {
+        TokenFixture token18 = new TokenFixture(18);
+        BaseUsdcSwap escrow18 = new BaseUsdcSwap(address(token18), 18);
+        uint256 amount = 100000000000000000000;
+        token18.mint(FUNDER, amount * 2);
+        vm.prank(FUNDER);
+        token18.approve(address(escrow18), amount * 2);
+        vm.prank(FUNDER);
+        bytes32 claimId = escrow18.fund(PAYEE, amount, h, expiry, bytes32(uint256(11)), bytes32(uint256(12)));
+        escrow18.claim(claimId, SECRET);
+        require(token18.balanceOf(PAYEE) == amount && escrow18.liabilities() == 0);
+        vm.prank(FUNDER);
+        bytes32 refundId = escrow18.fund(PAYEE, amount, h, expiry, bytes32(uint256(13)), bytes32(uint256(14)));
+        vm.warp(expiry);
+        escrow18.refund(refundId);
+        require(token18.balanceOf(FUNDER) == amount && token18.balanceOf(address(escrow18)) == 0);
+        require(escrow18.liabilities() == 0 && token18.allowance(FUNDER, address(escrow18)) == 0);
+    }
+
+    function testPrecisionSelectionIsExplicitAndDomainBindsIt() public {
+        vm.expectRevert();
+        new BaseUsdcSwap(address(t), 18);
+        vm.expectRevert();
+        new BaseUsdcSwap(address(t), 0);
+        vm.expectRevert();
+        new BaseUsdcSwap(address(t), 8);
+        require(e.expectedDecimals() == 6 && e.VERSION() == 2);
+        bytes32 actual = e.idFor(FUNDER, PAYEE, 1, h, expiry, bytes32(uint256(1)), bytes32(uint256(2)));
+        bytes32 selected = keccak256(
+            abi.encode(
+                e.DOMAIN(),
+                uint256(2),
+                block.chainid,
+                address(e),
+                address(t),
+                uint8(6),
+                FUNDER,
+                PAYEE,
+                uint256(1),
+                h,
+                expiry,
+                bytes32(uint256(1)),
+                bytes32(uint256(2))
+            )
+        );
+        bytes32 wrongPrecision = keccak256(
+            abi.encode(
+                e.DOMAIN(),
+                uint256(2),
+                block.chainid,
+                address(e),
+                address(t),
+                uint8(18),
+                FUNDER,
+                PAYEE,
+                uint256(1),
+                h,
+                expiry,
+                bytes32(uint256(1)),
+                bytes32(uint256(2))
+            )
+        );
+        require(actual == selected && actual != wrongPrecision);
+    }
+
     function testFalseReturningFundingRollback() public {
         t.configure(1, false);
+        vm.expectRevert();
+        fund();
+        require(e.liabilities() == 0 && t.balanceOf(FUNDER) == 10000000);
+    }
+
+    function testNoReturnAndMalformedReturnUnsupported() public {
+        t.configure(6, false);
+        vm.expectRevert();
+        fund();
+        t.configure(7, false);
         vm.expectRevert();
         fund();
         require(e.liabilities() == 0 && t.balanceOf(FUNDER) == 10000000);

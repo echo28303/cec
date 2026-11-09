@@ -2685,6 +2685,7 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
         cec_core::pndr_s28_capacity::NamS12Local::identity(),
         cec_core::pndr_s28_capacity::SwapsS04Local::identity(),
         cec_core::pndr_s28_capacity::SwapsS05Local::identity(),
+        cec_core::pndr_s28_capacity::SwapsS06Local::identity(),
     ] {
         config.local_profile = profile;
         assert_eq!(config.epoch_blocks(), 240);

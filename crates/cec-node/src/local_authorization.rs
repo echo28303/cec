@@ -197,7 +197,9 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .manifest();
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
     if descriptor.dpos_s06_local() || descriptor.swaps_local() {
-        let binding = if descriptor.swaps_s05_local() {
+        let binding = if descriptor.swaps_s06_local() {
+            cec_core::pndr_swaps_s06_binding::verify(&manifest["pndr_binding"])
+        } else if descriptor.swaps_s05_local() {
             cec_core::pndr_swaps_s05_binding::verify(&manifest["pndr_binding"])
         } else if descriptor.swaps_s04_local() {
             cec_core::pndr_swaps_s04_binding::verify(&manifest["pndr_binding"])

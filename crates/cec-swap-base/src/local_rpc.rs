@@ -88,7 +88,12 @@ impl LocalRpc {
         }
         value.get("result").cloned().ok_or(Error::Rpc)
     }
-    pub fn identity(&self, token: Address, escrow: Address) -> Result<Identity, Error> {
+    pub fn identity(
+        &self,
+        token: Address,
+        escrow: Address,
+        expected_decimals: u8,
+    ) -> Result<Identity, Error> {
         let at = self.finalized()?.hash;
         Ok(Identity {
             chain: LOCAL_CHAIN,
@@ -98,6 +103,7 @@ impl LocalRpc {
             escrow_code_hash: code_hash(&self.code(escrow, at)?),
             implementation: None,
             local_fixture: true,
+            expected_decimals,
         })
     }
 }

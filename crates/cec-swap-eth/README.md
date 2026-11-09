@@ -1,49 +1,44 @@
-# Native ETH adapter
+# Current-NAM native ETH adapter
 
-This lane composes the existing shared swap engine and independently verifying
-CEC leg with `NativeEthSwap`. It reuses Base's loopback RPC transport, bounded
-EIP-1559 wire validation/signing, and nonce reservation machinery. It does not
-introduce another engine.
+S06 uses `cec_swap_base::nam::LocalNamAdapter`, also reexported by this crate,
+with independently selected `LocalRoute::NativeEth`. Canonical `SignedTerms`,
+`ExpectedTerms` and `ApprovedNativeIntent` connect directly to the real protected
+native owner. The old local `Agreement`/`NativeCecLeg` pair and fake-native
+campaign were removed. Shared ETH primitives live in Base's `native_eth` module;
+this crate retains its public read-only consumers without enabling public writes.
 
-Supported signing scope is one fresh, dedicated EOA per participant and swap,
-local software signing, type-2 transactions with an empty access list, and Anvil
-chain 31337. Creating a journal requires canonical signer nonce zero and an empty
-signer transaction pool. Open/restore preserve nonce history. Foreign pending,
-queued, or consumed nonces produce `SWAP_EXTERNAL_NONCE_CONFLICT`; observation
-returns Attention and signing/broadcast fail closed. Reusing an account for an
-additional swap is unsupported. Actor recovery retains the EOA key in the parent
-wallet's encrypted state; `set_signer_key` only installs it in adapter memory.
+The selected route binds chain 31337, its original genesis, NativeEthSwap
+runtime/domain/version, exact principal and fixed claim/refund beneficiaries.
+The local finalized-head convention is Anvil's latest block. Signers are dedicated
+disposable EOAs, with type-2 transactions and empty access lists. The initial
+canonical nonce is captured and must equal pending nonce; foreign nonce use
+refuses. Incoming terms never choose the RPC, code pins or signing keys.
 
-Identity binds native ETH's domain, genesis, chain ID, escrow address and runtime
-code hash. Observation pins a single head, authenticates canonical ancestry,
-exact deployment getters, terms, receipts, events and liabilities. Anvil latest
-head assurance is a local qualification assumption, not Ethereum L1 finality.
-All public-chain operation and public RPC transport remain disabled.
+The unchanged contract moves principal from active escrow to an unpaid terminal
+credit. `Withdraw` uses `withdraw(bytes32)` to that fixed beneficiary. The current
+owner route does not expose alternate destinations. A claim/refund observation
+is not delivery. Paid delivery requires the original canonical transaction,
+receipt, exact `Withdrawn` event, terminal terms/beneficiary, zero credit, full
+backing and gas-adjusted beneficiary balance change. Failed withdrawal consumes
+gas and preserves credit. UNKNOWN retains the original bytes, nonce and budget;
+query/reopen does not create a new attempt or destination.
 
-Funding principal is transaction value; reported effect fees contain only gas.
-Pending plans reserve both value and gas. Signed claim/refund budgets and a
-withdrawal budget remain available for recovery. Canonical receipts release
-reservations without counting debited principal/gas twice; receipt removal
-reinstates the original outstanding reservation. Fee replacements retain value,
-nonce, destination and exact calldata.
+Fund gas uses the external contributor's `external_funding` ceiling. Claim gas
+uses the native contributor's `external_claim`; claim-credit withdrawal uses
+`external_withdrawal`. Refund and refund-credit withdrawal, including failures,
+share the external contributor's `external_refund` ceiling. ETH principal is
+separate from gas ceilings and included in pending real-balance reservations.
+Canonical actual gas plus maximum unresolved gas per nonce group is retained;
+removed receipts restore obligations, without debiting canonical charges twice.
 
-Claim/refund resolves the escrow into an unpaid beneficiary credit. Only an
-independently authenticated Withdrawn event and zero credit report Claimed or
-Refunded payment. Failed withdrawal preserves credit and supports a new,
-authorized destination. Claims made through a relay disclose through the
-canonical Claimed event; direct failed and pending calldata disclose through
-independent transaction scans. Disclosure commits durably and survives reorgs.
+The shared encrypted journal retains original attempts and monotonic exposure
+before secret-bearing signing or transport. The required route and version-2
+journal reject old formats without conversion. Completed S05 journals and frozen
+executables remain historical evidence; their old policy is not reinterpreted.
+The original external journal/keyring and owner dependency must survive recovery.
 
-`recovery_bytes` returns private data solely for immediate encrypted portable
-bundle consumption. Never log these bytes. `restore` validates the exact
-identity, signer, terms and signed operation history before creating new private
-journals; it must receive the same signing key from encrypted actor recovery.
-
-The ignored `actual_anvil_crash_credit_withdrawal_restore_and_reorg` test executes
-native ETH against deployed escrow bytecode. Its CEC leg is explicitly a fixture,
-so its PASS is adapter component evidence, not full native CEC swap acceptance.
-
-Local pair guards and individual claim-calldata recognition share Base's
-`engine-boundary` helpers. ETH retains local signing/account policy and commits
-each observed disclosure immediately, before later scan RPCs can fail; its
-final commit still validates current/poison state when payload bytes match.
+`python3 scripts/swaps-s06-eth-component.py --component-bin <built nam_local_component>`
+checks real EVM credit/withdrawal/refund behavior with explicitly synthetic native
+setup. `scripts/swaps-s06.py` selects the full protected-owner CEC/ETH journey.
+Actual results and source/artifact pins belong to support's
+`reports/CEC-SWAPS/S06/SUMMARY.md`. Components alone do not prove a full pair.

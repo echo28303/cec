@@ -578,6 +578,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
         .any(|root| input.starts_with(root) || output.starts_with(root))
     {
         return p3::run(stage, input, output);
@@ -608,11 +609,14 @@ mod p3 {
     pub(super) const P10_ROOT: &str = cec_core::pndr_p10_binding::RUN_ROOT;
     pub(super) const P11_ROOT: &str = cec_core::pndr_p11_binding::RUN_ROOT;
     pub(super) const S10_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
+    fn swaps_s06(root: &Path) -> bool {
+        cec_core::pndr_swaps_s06_binding::is_fixture_root(root)
+    }
     fn s05(root: &Path) -> bool {
         cec_core::pndr_swaps_s05_binding::is_fixture_root(root)
     }
     fn swaps(root: &Path) -> bool {
-        s04(root) || s05(root)
+        s04(root) || s05(root) || swaps_s06(root)
     }
     fn s04(root: &Path) -> bool {
         cec_core::pndr_swaps_s04_binding::is_fixture_root(root)
@@ -651,7 +655,9 @@ mod p3 {
         root == Path::new(P5_ROOT)
     }
     fn schema(root: &Path, suffix: &str) -> String {
-        if s05(root) {
+        if swaps_s06(root) {
+            return format!("cec-swaps-s06-{suffix}-v1");
+        } else if s05(root) {
             return format!("cec-swaps-s05-{suffix}-v1");
         }
         if s04(root) {
@@ -761,7 +767,9 @@ mod p3 {
         )?;
         need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
         let mut h = Sha256::new();
-        h.update(if s05(root) {
+        h.update(if swaps_s06(root) {
+            b"CEC-SWAPS-S06-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if s05(root) {
             b"CEC-SWAPS-S05-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if s04(root) {
             b"CEC-SWAPS-S04-FRESH-GENESIS-KEY-v1\0".as_slice()
@@ -904,6 +912,7 @@ mod p3 {
         let is_s06 = prepared.schema == "cec-dpos-s06-genesis-prepared-v1";
         let is_s04 = prepared.schema == "cec-swaps-s04-genesis-prepared-v1";
         let is_s05 = prepared.schema == "cec-swaps-s05-genesis-prepared-v1";
+        let is_swaps_s06 = prepared.schema == "cec-swaps-s06-genesis-prepared-v1";
         let expected_bonds = if is_p9 || is_p10 { P9_BONDS } else { BONDS };
         let expected_rates = if is_p9 || is_p10 { P9_RATES } else { RATES };
         need(
@@ -918,7 +927,8 @@ mod p3 {
                 || is_s12
                 || is_s06
                 || is_s04
-                || is_s05)
+                || is_s05
+                || is_swaps_s06)
                 && prepared.registrations.len() == DposP3Local::MEMBERS
                 && prepared.protocol_minimum > 0
                 && prepared.protocol_minimum
@@ -946,7 +956,9 @@ mod p3 {
                         && registration.maximum_commission == expected_rates[i]
                         && registration.self_bond_minimum == prepared.protocol_minimum
                         && registration.metadata
-                            == if is_s05 {
+                            == if is_swaps_s06 {
+                                "CEC SWAPS S06 isolated development"
+                            } else if is_s05 {
                                 "CEC SWAPS S05 isolated development"
                             } else if is_s04 {
                                 "CEC SWAPS S04 isolated development"
@@ -991,7 +1003,9 @@ mod p3 {
             config: gp::Config {
                 network,
                 campaign: cec_nam::digest(
-                    if is_s05 {
+                    if is_swaps_s06 {
+                        b"CEC/SWAPS/S06/campaign".as_slice()
+                    } else if is_s05 {
                         b"CEC/SWAPS/S05/campaign".as_slice()
                     } else if is_s04 {
                         b"CEC/SWAPS/S04/campaign".as_slice()
@@ -1019,7 +1033,9 @@ mod p3 {
                     &[&network],
                 ),
                 rules: cec_nam::digest(
-                    if is_s05 {
+                    if is_swaps_s06 {
+                        b"CEC/SWAPS/S06/rules".as_slice()
+                    } else if is_s05 {
                         b"CEC/SWAPS/S05/rules".as_slice()
                     } else if is_s04 {
                         b"CEC/SWAPS/S04/rules".as_slice()
@@ -1047,7 +1063,9 @@ mod p3 {
                     &[&network],
                 ),
                 cutoff_policy: cec_nam::digest(
-                    if is_s05 {
+                    if is_swaps_s06 {
+                        b"CEC/SWAPS/S06/cutoff".as_slice()
+                    } else if is_s05 {
                         b"CEC/SWAPS/S05/cutoff".as_slice()
                     } else if is_s04 {
                         b"CEC/SWAPS/S04/cutoff".as_slice()
@@ -1088,7 +1106,7 @@ mod p3 {
                         gp::AllocationClass::PublicRecipient,
                         gp::AllocationClass::PublicRecipient,
                     ];
-                    if is_s10 || is_s12 || is_s06 || is_s04 || is_s05 {
+                    if is_s10 || is_s12 || is_s06 || is_s04 || is_s05 || is_swaps_s06 {
                         // The reserve owns the unchanged 50T PeerLync partition;
                         // its 45T lock is separate from each pool owner's bond.
                         classes[1] = gp::AllocationClass::PeerLync;
@@ -1244,7 +1262,9 @@ mod p3 {
             "DPOS_P3_REQUEST_SCOPE",
         )?;
         let plan = &request["plan"];
-        let selected = &plan[if s05(root) {
+        let selected = &plan[if swaps_s06(root) {
+            "swaps_s06"
+        } else if s05(root) {
             "swaps_s05"
         } else if s04(root) {
             "swaps_s04"
@@ -1277,7 +1297,9 @@ mod p3 {
                 && plan["dpos_i5"].is_null()
                 && selected["local_profile_hex"].as_str()
                     == Some(
-                        hex::encode(if s05(root) {
+                        hex::encode(if swaps_s06(root) {
+                            cec_core::pndr_s28_capacity::SwapsS06Local::identity()
+                        } else if s05(root) {
                             cec_core::pndr_s28_capacity::SwapsS05Local::identity()
                         } else if s04(root) {
                             cec_core::pndr_s28_capacity::SwapsS04Local::identity()
@@ -1503,7 +1525,9 @@ mod p3 {
                 commission: rates(root)[i],
                 maximum_commission: rates(root)[i],
                 self_bond_minimum: minimum,
-                metadata: if s05(root) {
+                metadata: if swaps_s06(root) {
+                    "CEC SWAPS S06 isolated development"
+                } else if s05(root) {
                     "CEC SWAPS S05 isolated development"
                 } else if s04(root) {
                     "CEC SWAPS S04 isolated development"
@@ -1853,6 +1877,7 @@ mod p3 {
             } else if let Some(root) = cec_core::pndr_swaps_s04_binding::ROOTS
                 .into_iter()
                 .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
+                .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
                 .find(|root| input.starts_with(root) || output.starts_with(root))
             {
                 root
@@ -1957,6 +1982,79 @@ mod p3 {
             }
         }
 
+        #[test]
+        fn swaps_s06_fresh_constructor_keeps_principal_and_fee_notes_and_distinct_domains() {
+            let owner = |n: u8| {
+                let mut bytes = [0; 32];
+                bytes[0] = n;
+                FieldBytes::new(bytes).unwrap()
+            };
+            let owners = [owner(1), owner(2), owner(3), owner(4)];
+            let root = Path::new(cec_core::pndr_swaps_s06_binding::RUN_ROOT);
+            assert!(swaps_s06(root));
+            assert!(!s04(root));
+            assert!(!swaps_s06(&root.parent().unwrap().join("r2")));
+            assert_eq!(
+                schema(root, "genesis-pop-result"),
+                "cec-swaps-s06-genesis-pop-result-v1"
+            );
+            let allocations = allocation_plan(root, &owners, owner(5), None).unwrap();
+            assert_eq!(allocations.len(), 14);
+            assert_eq!(
+                allocations
+                    .iter()
+                    .filter(|a| a.asset == NATIVE)
+                    .map(|a| a.amount)
+                    .sum::<u64>(),
+                supply::GENESIS_CEC as u64
+            );
+            let instructions = owner_instructions(root);
+            for (i, expected) in [(0, vec![1000]), (1, vec![30]), (2, vec![40, 30])] {
+                assert_eq!(
+                    allocations
+                        .iter()
+                        .filter(|a| a.asset == NATIVE
+                            && a.owner == owners[i]
+                            && !instructions.iter().any(|x| x.0 == a.ordinal))
+                        .map(|a| a.amount)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            assert_eq!(
+                allocations
+                    .iter()
+                    .filter(|a| a.asset == [1; 32] && a.owner == owners[0])
+                    .map(|a| a.amount)
+                    .collect::<Vec<_>>(),
+                vec![700]
+            );
+            let mut current = prepared();
+            current.schema = schema(root, "genesis-prepared");
+            for registration in &mut current.registrations {
+                registration.metadata = "CEC SWAPS S06 isolated development".into();
+            }
+            let plan = genesis_plan(&current, [1; 32]).unwrap();
+            assert_eq!(plan.config.classes.len(), 14);
+            current.schema = "cec-swaps-s04-genesis-prepared-v1".into();
+            assert!(genesis_plan(&current, [1; 32]).is_err());
+            current.schema = schema(root, "genesis-prepared");
+            for registration in &mut current.registrations {
+                registration.metadata = "CEC SWAPS S04 isolated development".into();
+            }
+            assert!(genesis_plan(&current, [1; 32]).is_err());
+            let s04_plan = genesis_plan(
+                &PreparedP3 {
+                    schema: "cec-swaps-s04-genesis-prepared-v1".into(),
+                    ..current
+                },
+                [1; 32],
+            )
+            .unwrap();
+            assert_ne!(plan.config.campaign, s04_plan.config.campaign);
+            assert_ne!(plan.config.rules, s04_plan.config.rules);
+            assert_ne!(plan.config.cutoff_policy, s04_plan.config.cutoff_policy);
+        }
         #[test]
         fn s05_fresh_constructor_keeps_principal_and_fee_notes_and_distinct_domains() {
             let owner = |n: u8| {

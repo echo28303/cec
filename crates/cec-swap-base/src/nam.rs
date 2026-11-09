@@ -1,4 +1,4 @@
-//! Current NAM/local direct-token boundary. No historical Agreement conversion.
+//! Current NAM closed local ETH/direct-token boundary. No Agreement conversion.
 //! Private attempts and possible disclosure share the existing encrypted journal.
 use crate::{local_rpc::LocalRpc, *};
 use cec_swap_core::{
@@ -90,10 +90,29 @@ pub mod wei {
     }
 }
 
+mod optional_wei {
+    use serde::{Serialize, Serializer};
+    pub fn serialize<S: Serializer>(
+        value: &Option<u128>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(|v| v.to_string()).serialize(serializer)
+    }
+}
+
 /// Independently selected local pins. These must come from reviewed deployment
-/// selection, never from the incoming offer. Direct synthetic exact-transfer only.
+/// selection, never from the incoming offer. Closed ETH or exact-token route only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LocalRoute {
+    NativeEth,
+    DirectToken { expected_decimals: u8 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SelectedLocalPolicy {
+    pub route: LocalRoute,
     pub genesis: Hash,
     pub token: Address,
     pub token_code_hash: Hash,
@@ -106,13 +125,22 @@ impl SelectedLocalPolicy {
     /// Explicitly binds aggregate funding cost, local zero L1 fees, direct token,
     /// and original nonce-group accounting. Not applicable to historical terms.
     pub fn execution_digest() -> Hash {
-        hash(b"CEC-NAM-BASE-LOCAL-S05-v1\0aggregate-reset-approve-fund-revoke-failed-gas;actual-plus-max-unresolved-nonce;zero-l1;original-only")
+        hash(b"CEC-NAM-FIXED-TOKEN-LOCAL-S06-v2\0aggregate-reset-approve-fund-revoke-failed-gas;actual-plus-max-unresolved-nonce;zero-l1;original-only")
     }
     pub fn asset_behavior_digest() -> Hash {
-        hash(b"CEC-NAM-BASE-LOCAL-DIRECT-SIX-DECIMAL-EXACT-TRANSFER-v1\0")
+        Self::asset_behavior_digest_for_precision(6)
+    }
+    pub fn asset_behavior_digest_for_precision(precision: u8) -> Hash {
+        hash(
+            &[
+                b"CEC-NAM-FIXED-TOKEN-DIRECT-EXACT-TRANSFER-v2\0".as_slice(),
+                &[precision],
+            ]
+            .concat(),
+        )
     }
     pub fn template() -> Hash {
-        code_hash(b"CEC-BASE-USDC-SWAP-V1")
+        code_hash(b"CEC-FIXED-TOKEN-SWAP-V2")
     }
     pub fn finality(&self) -> FinalityPolicy {
         FinalityPolicy {
@@ -124,6 +152,7 @@ impl SelectedLocalPolicy {
     pub fn identity(&self) -> Identity {
         Identity {
             chain: LOCAL_CHAIN,
+            expected_decimals: self.expected_decimals(),
             token: self.token,
             escrow: self.escrow,
             token_code_hash: self.token_code_hash,
@@ -132,32 +161,121 @@ impl SelectedLocalPolicy {
             local_fixture: true,
         }
     }
+    pub fn is_native_eth(&self) -> bool {
+        matches!(self.route, LocalRoute::NativeEth)
+    }
+    pub fn expected_decimals(&self) -> u8 {
+        match self.route {
+            LocalRoute::NativeEth => 18,
+            LocalRoute::DirectToken { expected_decimals } => expected_decimals,
+        }
+    }
+    pub fn selected_execution_digest(&self) -> Hash {
+        if self.is_native_eth() {
+            Self::eth_execution_digest()
+        } else {
+            Self::execution_digest()
+        }
+    }
+    pub fn selected_asset_behavior_digest(&self) -> Hash {
+        if self.is_native_eth() {
+            Self::eth_asset_behavior_digest()
+        } else {
+            Self::asset_behavior_digest_for_precision(self.expected_decimals())
+        }
+    }
+    pub fn selected_template(&self) -> Hash {
+        if self.is_native_eth() {
+            native_eth::domain()
+        } else {
+            Self::template()
+        }
+    }
+    pub fn selected_finality_digest(&self) -> Hash {
+        if self.is_native_eth() {
+            self.eth_finality().digest(LOCAL_CHAIN)
+        } else {
+            self.finality().digest(LOCAL_CHAIN)
+        }
+    }
+    pub fn eth_execution_digest() -> Hash {
+        hash(b"CEC-NAM-ETH-LOCAL-S06-v1\0gas-only-funding;claim-withdrawal-native-contributor;refund-and-withdrawal-aggregate-external-refund;actual-plus-max-unresolved-nonce;reserve-principal;original-only")
+    }
+    pub fn eth_asset_behavior_digest() -> Hash {
+        hash(b"CEC-NAM-NATIVE-ETH-PULL-CREDIT-v1\0")
+    }
+    pub fn eth_finality(&self) -> native_eth::FinalityPolicy {
+        native_eth::FinalityPolicy {
+            maximum_head_age: self.maximum_head_age,
+            maximum_ancestry: self.maximum_ancestry,
+            synthetic_local: true,
+        }
+    }
+    pub fn eth_identity(&self) -> native_eth::Identity {
+        native_eth::Identity {
+            chain: LOCAL_CHAIN,
+            genesis: self.genesis,
+            escrow: self.escrow,
+            escrow_code_hash: self.escrow_code_hash,
+            local_fixture: true,
+        }
+    }
     fn check(&self, terms: &nam::Terms) -> Result<Terms> {
+        let eth = self.is_native_eth();
         let expected = nam::External::Evm {
             chain_id: LOCAL_CHAIN,
             genesis: self.genesis,
-            asset: nam::EvmAsset::Erc20 {
-                token: self.token,
-                code_hash: self.token_code_hash,
-                implementation: nam::TokenImplementation::Direct {},
+            asset: if eth {
+                nam::EvmAsset::NativeCoin {}
+            } else {
+                nam::EvmAsset::Erc20 {
+                    token: self.token,
+                    code_hash: self.token_code_hash,
+                    implementation: nam::TokenImplementation::Direct {},
+                }
             },
             escrow: self.escrow,
             escrow_code_hash: self.escrow_code_hash,
-            template: Self::template(),
+            template: if eth {
+                native_eth::domain()
+            } else {
+                Self::template()
+            },
         };
         if self.genesis == [0; 32]
             || self.maximum_head_age == 0
             || self.maximum_ancestry == 0
             || self.maximum_ancestry > 8192
+            || (eth && (self.token != [0; 20] || self.token_code_hash != [0; 32]))
+            || (!eth && ![6, 18].contains(&self.expected_decimals()))
             || terms.external != expected
-            || terms.execution_policy != Self::execution_digest()
-            || terms.asset_behavior_policy != Self::asset_behavior_digest()
-            || terms.finality_policy != self.finality().digest(LOCAL_CHAIN)
-            || terms.fees.external_withdrawal.ceiling != 0
+            || terms.execution_policy
+                != if eth {
+                    Self::eth_execution_digest()
+                } else {
+                    Self::execution_digest()
+                }
+            || terms.asset_behavior_policy
+                != if eth {
+                    Self::eth_asset_behavior_digest()
+                } else {
+                    Self::asset_behavior_digest_for_precision(self.expected_decimals())
+                }
+            || terms.finality_policy
+                != if eth {
+                    self.eth_finality().digest(LOCAL_CHAIN)
+                } else {
+                    self.finality().digest(LOCAL_CHAIN)
+                }
+            || (!eth && terms.fees.external_withdrawal.ceiling != 0)
         {
             return Err(cec_swap_core::Error::Terms);
         }
-        self.identity().permit_write().map_err(err)?;
+        if eth {
+            self.eth_identity().permit_write()?;
+        } else {
+            self.identity().permit_write().map_err(err)?;
+        }
         let nam::ExternalDestination::EvmAddress(recipient) = terms.beneficiaries.external_claim
         else {
             return Err(cec_swap_core::Error::Terms);
@@ -186,18 +304,22 @@ pub enum ExternalAction {
     RevokeAllowance,
     Claim,
     Refund,
+    /// Fixed terminal beneficiary; no caller-selected redirect.
+    Withdraw,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FeeClass {
     Funding,
     Claim,
     Refund,
+    Withdrawal,
 }
 impl ExternalAction {
     fn class(self) -> FeeClass {
         match self {
             Self::Claim => FeeClass::Claim,
             Self::Refund => FeeClass::Refund,
+            Self::Withdraw => FeeClass::Withdrawal,
             _ => FeeClass::Funding,
         }
     }
@@ -211,13 +333,17 @@ pub struct CanonicalCharge {
     pub block: Header,
     pub success: bool,
     pub gas_used: u64,
+    #[serde(with = "wei")]
     pub effective_gas_price: u128,
+    #[serde(with = "wei")]
     pub paid: u128,
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Attempt {
     id: Hash,
     action: ExternalAction,
+    fee_class: FeeClass,
     plan: TransactionPlan,
     input: Vec<u8>,
     signed: Option<Vec<u8>>,
@@ -226,6 +352,7 @@ struct Attempt {
     dispatch_attempted: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Recovery {
     version: u32,
     terms: Hash,
@@ -271,8 +398,11 @@ impl CheckedExternalFunding {
 #[derive(Clone, Debug, Serialize)]
 pub struct Accounting {
     pub class: FeeClass,
+    #[serde(with = "wei")]
     pub actual_paid: u128,
+    #[serde(with = "wei")]
     pub unresolved_reserved: u128,
+    #[serde(with = "wei")]
     pub ceiling: u128,
 }
 
@@ -305,6 +435,9 @@ impl LocalNamAdapter {
         Self::check_signer(expected.role(), signer, &external)?;
         let head = rpc.finalized().map_err(err)?;
         Self::check_identity(&rpc, &selected, &head)?;
+        if !rpc.code(signer, head.hash).map_err(err)?.is_empty() {
+            return Err(cec_swap_core::Error::Signer);
+        }
         let nonce = quantity(
             &rpc.call("eth_getTransactionCount", json!([hx(&signer), "latest"]))
                 .map_err(err)?,
@@ -318,7 +451,7 @@ impl LocalNamAdapter {
             return Err(cec_swap_core::Error::State);
         }
         let recovery = Recovery {
-            version: 1,
+            version: 2,
             terms: intent.terms,
             selected,
             role: expected.role(),
@@ -392,7 +525,7 @@ impl LocalNamAdapter {
         let (journal, bytes) = EncryptedJournal::open(directory, keyring)?;
         let recovery: Recovery =
             serde_json::from_slice(&bytes).map_err(|_| cec_swap_core::Error::State)?;
-        if recovery.version != 1
+        if recovery.version != 2
             || recovery.terms != intent.terms
             || recovery.selected != selected
             || recovery.role != expected.role()
@@ -438,10 +571,27 @@ impl LocalNamAdapter {
         {
             return Err(cec_swap_core::Error::Observation);
         }
+        if selected.is_native_eth() {
+            native_eth::verify_identity(rpc, &selected.eth_identity(), head.hash)?;
+            return Ok(());
+        }
         verify_identity(rpc, &selected.identity(), head.hash).map_err(err)?;
         let token=bytes(&rpc.call("eth_call",json!([{"to":hx(&selected.escrow),"data":hx(&calldata("token()",&[]))},at(head.hash)])).map_err(err)?)?;
         if token != addr(selected.token) {
             return Err(cec_swap_core::Error::Terms);
+        }
+        for (signature, expected) in [
+            (
+                "expectedDecimals()",
+                word(selected.expected_decimals() as u128),
+            ),
+            ("DOMAIN()", selected.selected_template()),
+            ("VERSION()", word(2)),
+        ] {
+            let observed=bytes(&rpc.call("eth_call",json!([{"to":hx(&selected.escrow),"data":hx(&calldata(signature,&[]))},at(head.hash)])).map_err(err)?)?;
+            if observed != expected {
+                return Err(cec_swap_core::Error::Terms);
+            }
         }
         Ok(())
     }
@@ -488,6 +638,9 @@ impl LocalNamAdapter {
         ))
     }
     fn allowance(&self, h: Hash) -> Result<u128> {
+        if self.recovery.selected.is_native_eth() {
+            return Ok(self.external.amount);
+        }
         self.token_uint(
             "allowance(address,address)",
             &[
@@ -497,12 +650,99 @@ impl LocalNamAdapter {
             h,
         )
     }
+    fn eth_terms(&self) -> native_eth::Terms {
+        native_eth::Terms {
+            funder: self.external.funder,
+            recipient: self.external.recipient,
+            refund_recipient: self.external.funder,
+            amount: self.external.amount,
+            hashlock: self.external.hashlock,
+            refund_at: self.external.refund_at,
+            nonce: self.external.nonce,
+            offer: self.external.offer,
+        }
+    }
+    fn fund_calldata(&self) -> Vec<u8> {
+        if self.recovery.selected.is_native_eth() {
+            self.eth_terms().fund_calldata()
+        } else {
+            self.external.fund_calldata()
+        }
+    }
+    fn funding_value(&self) -> u128 {
+        if self.recovery.selected.is_native_eth() {
+            self.external.amount
+        } else {
+            0
+        }
+    }
+    fn record(&self, h: Hash) -> Result<Record> {
+        if self.recovery.selected.is_native_eth() {
+            let r = native_eth::record(
+                &self.rpc,
+                &self.recovery.selected.eth_identity(),
+                self.id(),
+                h,
+            )?;
+            if r.state != 0 && r.terms != self.eth_terms() {
+                return Err(cec_swap_core::Error::Observation);
+            }
+            Ok(Record {
+                terms: self.external.clone(),
+                state: r.state,
+            })
+        } else {
+            self.rpc
+                .record(self.recovery.selected.escrow, self.id(), h)
+                .map_err(err)
+        }
+    }
+    fn verify_funding(&self, tx: Hash, head: &Header, now: u64) -> Result<VerifiedFunding> {
+        if self.recovery.selected.is_native_eth() {
+            let r = native_eth::verify_funding_at(
+                &self.rpc,
+                &self.recovery.selected.eth_identity(),
+                &self.eth_terms(),
+                tx,
+                &self.recovery.selected.eth_finality(),
+                head,
+                now,
+            )?;
+            if self.record(head.hash)?.state != 1 {
+                return Err(cec_swap_core::Error::Observation);
+            }
+            Ok(VerifiedFunding {
+                id: self.id(),
+                transaction: tx,
+                block: r.block,
+                finalized: head.clone(),
+                synthetic_local: true,
+            })
+        } else {
+            verify_funding_at(
+                &self.rpc,
+                &self.recovery.selected.identity(),
+                &self.external,
+                tx,
+                &self.recovery.selected.finality(),
+                head,
+                now,
+            )
+            .map_err(err)
+        }
+    }
     pub fn id(&self) -> Hash {
-        self.external.id(
-            LOCAL_CHAIN,
-            self.recovery.selected.escrow,
-            self.recovery.selected.token,
-        )
+        if self.recovery.selected.is_native_eth() {
+            self.eth_terms()
+                .id(LOCAL_CHAIN, self.recovery.selected.escrow)
+        } else {
+            self.external.id_for_precision(
+                LOCAL_CHAIN,
+                self.recovery.selected.escrow,
+                self.recovery.selected.token,
+                self.recovery.selected.expected_decimals(),
+            )
+        }
     }
     pub fn terms_digest(&self) -> Hash {
         self.recovery.terms
@@ -513,22 +753,64 @@ impl LocalNamAdapter {
     pub fn observed_preimage(&self) -> Option<&ObservedPreimage> {
         self.recovery.observed_secret.as_ref()
     }
+    pub fn is_native_eth(&self) -> bool {
+        self.recovery.selected.is_native_eth()
+    }
     pub fn residual_allowance(&self) -> Result<u128> {
+        if self.is_native_eth() {
+            return Ok(0);
+        }
         let h = self.fresh_head()?;
         self.allowance(h.hash)
+    }
+    fn withdrawal_class(&self, h: Hash) -> Result<FeeClass> {
+        if !self.recovery.selected.is_native_eth() {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        let r = self.record(h)?;
+        let (beneficiary, class) = match r.state {
+            2 => (self.external.recipient, FeeClass::Withdrawal),
+            3 => (self.external.funder, FeeClass::Refund),
+            _ => return Err(cec_swap_core::Error::State),
+        };
+        let expected_class = if self.recovery.role == nam::Role::NativeContributor {
+            FeeClass::Withdrawal
+        } else {
+            FeeClass::Refund
+        };
+        if class != expected_class
+            || self.recovery.signer != beneficiary
+            || native_eth::contract_number(
+                &self.rpc,
+                &self.recovery.selected.eth_identity(),
+                "credits(bytes32)",
+                &[self.id()],
+                h,
+            )? != self.external.amount
+        {
+            return Err(cec_swap_core::Error::Signer);
+        }
+        native_eth::accounting_at(&self.rpc, &self.recovery.selected.eth_identity(), h)?;
+        Ok(class)
     }
     fn ceiling(&self, c: FeeClass) -> u128 {
         match c {
             FeeClass::Funding => self.terms.fees.external_funding.ceiling,
             FeeClass::Claim => self.terms.fees.external_claim.ceiling,
             FeeClass::Refund => self.terms.fees.external_refund.ceiling,
+            FeeClass::Withdrawal => self.terms.fees.external_withdrawal.ceiling,
         }
     }
     pub fn accounting(&self, class: FeeClass) -> Result<Accounting> {
         accounting(&self.recovery.attempts, class, self.ceiling(class))
     }
     fn check_budget_and_balance(&self, attempts: &[Attempt]) -> Result<()> {
-        for class in [FeeClass::Funding, FeeClass::Claim, FeeClass::Refund] {
+        for class in [
+            FeeClass::Funding,
+            FeeClass::Claim,
+            FeeClass::Refund,
+            FeeClass::Withdrawal,
+        ] {
             let a = accounting(attempts, class, self.ceiling(class))?;
             if a.actual_paid
                 .checked_add(a.unresolved_reserved)
@@ -542,12 +824,48 @@ impl LocalNamAdapter {
             "eth_getBalance",
             json!([hx(&self.recovery.signer), "latest"]),
         )?)?;
-        let reserved = [FeeClass::Funding, FeeClass::Claim, FeeClass::Refund]
-            .into_iter()
-            .try_fold(self.recovery.emergency_reserve, |sum, c| {
-                sum.checked_add(accounting(attempts, c, self.ceiling(c))?.unresolved_reserved)
-                    .ok_or(cec_swap_core::Error::Fee)
-            })?;
+        let reserved = [
+            FeeClass::Funding,
+            FeeClass::Claim,
+            FeeClass::Refund,
+            FeeClass::Withdrawal,
+        ]
+        .into_iter()
+        .try_fold(self.recovery.emergency_reserve, |sum, c| {
+            sum.checked_add(accounting(attempts, c, self.ceiling(c))?.unresolved_reserved)
+                .ok_or(cec_swap_core::Error::Fee)
+        })?;
+        let mut nonce_values: BTreeMap<u64, u128> = BTreeMap::new();
+        for a in attempts {
+            if !attempts
+                .iter()
+                .any(|other| other.plan.nonce == a.plan.nonce && other.charge.is_some())
+            {
+                nonce_values
+                    .entry(a.plan.nonce)
+                    .and_modify(|v| *v = (*v).max(a.plan.value))
+                    .or_insert(a.plan.value);
+            }
+        }
+        let mut reserved = nonce_values.values().try_fold(reserved, |sum, v| {
+            sum.checked_add(*v).ok_or(cec_swap_core::Error::Fee)
+        })?;
+        if self.recovery.selected.is_native_eth() {
+            let completion = if self.recovery.role == nam::Role::NativeContributor {
+                FeeClass::Withdrawal
+            } else {
+                FeeClass::Refund
+            };
+            let a = accounting(attempts, completion, self.ceiling(completion))?;
+            // Signed completion pool is retained beyond the current gas reservation.
+            reserved = reserved
+                .checked_add(
+                    a.ceiling
+                        .saturating_sub(a.actual_paid)
+                        .saturating_sub(a.unresolved_reserved),
+                )
+                .ok_or(cec_swap_core::Error::Fee)?;
+        }
         if balance < reserved {
             return Err(cec_swap_core::Error::Fee);
         }
@@ -555,16 +873,7 @@ impl LocalNamAdapter {
     }
     pub fn track_funding(&mut self, transaction: Hash) -> Result<CheckedExternalFunding> {
         let head = self.fresh_head()?;
-        let funding = verify_funding_at(
-            &self.rpc,
-            &self.recovery.selected.identity(),
-            &self.external,
-            transaction,
-            &self.recovery.selected.finality(),
-            &head,
-            self.latest_now()?,
-        )
-        .map_err(err)?;
+        let funding = self.verify_funding(transaction, &head, self.latest_now()?)?;
         self.verify_backing(&head)?;
         self.verify_fund_transaction(transaction)?;
         self.recovery.funding = Some(transaction);
@@ -579,14 +888,25 @@ impl LocalNamAdapter {
         if hh(&tx["hash"])? != transaction
             || bytes(&tx["from"])? != self.external.funder
             || bytes(&tx["to"])? != self.recovery.selected.escrow
-            || bytes(&tx["input"])? != self.external.fund_calldata()
-            || quantity(&tx["value"])? != 0
+            || bytes(&tx["input"])? != self.fund_calldata()
+            || quantity(&tx["value"])? != self.funding_value()
         {
             return Err(cec_swap_core::Error::Observation);
         }
         Ok(())
     }
     fn verify_backing(&self, head: &Header) -> Result<()> {
+        if self.recovery.selected.is_native_eth() {
+            let a = native_eth::accounting_at(
+                &self.rpc,
+                &self.recovery.selected.eth_identity(),
+                head.hash,
+            )?;
+            if a.active_liabilities < self.external.amount {
+                return Err(cec_swap_core::Error::Observation);
+            }
+            return Ok(());
+        }
         let liabilities=bytes(&self.call("eth_call",json!([{"to":hx(&self.recovery.selected.escrow),"data":hx(&calldata("liabilities()",&[]))},at(head.hash)]))?)?;
         if liabilities.len() != 32 || liabilities[..16] != [0; 16] {
             return Err(cec_swap_core::Error::Observation);
@@ -612,16 +932,7 @@ impl LocalNamAdapter {
             .funding
             .ok_or(cec_swap_core::Error::Observation)?;
         let head = self.fresh_head()?;
-        verify_funding_at(
-            &self.rpc,
-            &self.recovery.selected.identity(),
-            &self.external,
-            tx,
-            &self.recovery.selected.finality(),
-            &head,
-            self.latest_now()?,
-        )
-        .map_err(err)?;
+        self.verify_funding(tx, &head, self.latest_now()?)?;
         self.verify_backing(&head)?;
         self.verify_fund_transaction(tx)?;
         if self.rpc.canonical_header(head.number).map_err(err)? != head {
@@ -633,10 +944,28 @@ impl LocalNamAdapter {
     }
     fn guard(&self, action: ExternalAction, native: Option<&NativeFunding<'_>>) -> Result<()> {
         self.journal.check_current()?;
+        if self.recovery.selected.is_native_eth()
+            && matches!(
+                action,
+                ExternalAction::ResetAllowance
+                    | ExternalAction::Approve
+                    | ExternalAction::RevokeAllowance
+            )
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        if !self
+            .rpc
+            .code(self.recovery.signer, self.checked_head()?.hash)
+            .map_err(err)?
+            .is_empty()
+        {
+            return Err(cec_swap_core::Error::Signer);
+        }
         if action != ExternalAction::Claim {
             let head = if matches!(
                 action,
-                ExternalAction::Refund | ExternalAction::RevokeAllowance
+                ExternalAction::Refund | ExternalAction::RevokeAllowance | ExternalAction::Withdraw
             ) {
                 self.checked_head()?
             } else {
@@ -645,17 +974,13 @@ impl LocalNamAdapter {
             match action {
                 ExternalAction::Fund => {
                     if self.allowance(head.hash)? != self.external.amount
-                        || self.token_uint(
-                            "balanceOf(address)",
-                            &[addr(self.external.funder)],
-                            head.hash,
-                        )? < self.external.amount
-                        || self
-                            .rpc
-                            .record(self.recovery.selected.escrow, self.id(), head.hash)
-                            .map_err(err)?
-                            .state
-                            != 0
+                        || (!self.recovery.selected.is_native_eth()
+                            && self.token_uint(
+                                "balanceOf(address)",
+                                &[addr(self.external.funder)],
+                                head.hash,
+                            )? < self.external.amount)
+                        || self.record(head.hash)?.state != 0
                     {
                         return Err(cec_swap_core::Error::State);
                     }
@@ -674,16 +999,16 @@ impl LocalNamAdapter {
                     }
                 }
                 ExternalAction::Refund => {
-                    let r = self
-                        .rpc
-                        .record(self.recovery.selected.escrow, self.id(), head.hash)
-                        .map_err(err)?;
+                    let r = self.record(head.hash)?;
                     if r.state != 1
                         || r.terms != self.external
                         || head.timestamp < self.external.refund_at
                     {
                         return Err(cec_swap_core::Error::State);
                     }
+                }
+                ExternalAction::Withdraw => {
+                    self.withdrawal_class(head.hash)?;
                 }
                 ExternalAction::Claim => unreachable!(),
             }
@@ -748,14 +1073,29 @@ impl LocalNamAdapter {
         self.reconcile()?;
         let head = if matches!(
             action,
-            ExternalAction::Refund | ExternalAction::RevokeAllowance
+            ExternalAction::Refund | ExternalAction::RevokeAllowance | ExternalAction::Withdraw
         ) {
             self.checked_head()?
         } else {
             self.fresh_head()?
         };
-        let class = action.class();
-        if (class == FeeClass::Claim) != (self.recovery.role == nam::Role::NativeContributor)
+        if self.recovery.selected.is_native_eth()
+            && matches!(
+                action,
+                ExternalAction::ResetAllowance
+                    | ExternalAction::Approve
+                    | ExternalAction::RevokeAllowance
+            )
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        let class = if action == ExternalAction::Withdraw {
+            self.withdrawal_class(head.hash)?
+        } else {
+            action.class()
+        };
+        if (matches!(class, FeeClass::Claim | FeeClass::Withdrawal))
+            != (self.recovery.role == nam::Role::NativeContributor)
             || (action != ExternalAction::Claim && secret.is_some())
         {
             return Err(cec_swap_core::Error::Signer);
@@ -802,24 +1142,20 @@ impl LocalNamAdapter {
             }
             ExternalAction::Fund => {
                 if allowance != self.external.amount
-                    || self.token_uint(
-                        "balanceOf(address)",
-                        &[addr(self.external.funder)],
-                        head.hash,
-                    )? < self.external.amount
-                    || self
-                        .rpc
-                        .record(escrow, self.id(), head.hash)
-                        .map_err(err)?
-                        .state
-                        != 0
+                    || (!self.recovery.selected.is_native_eth()
+                        && self.token_uint(
+                            "balanceOf(address)",
+                            &[addr(self.external.funder)],
+                            head.hash,
+                        )? < self.external.amount)
+                    || self.record(head.hash)?.state != 0
                 {
                     return Err(cec_swap_core::Error::State);
                 }
                 self.external
                     .validate(escrow, head.timestamp)
                     .map_err(err)?;
-                (escrow, self.external.fund_calldata())
+                (escrow, self.fund_calldata())
             }
             ExternalAction::Claim => {
                 let s = secret.ok_or(cec_swap_core::Error::State)?;
@@ -829,8 +1165,12 @@ impl LocalNamAdapter {
                 self.check_reveal()?;
                 (escrow, claim_calldata(self.id(), s).map_err(err)?)
             }
+            ExternalAction::Withdraw => {
+                self.withdrawal_class(head.hash)?;
+                (escrow, calldata("withdraw(bytes32)", &[self.id()]))
+            }
             ExternalAction::Refund => {
-                let record = self.rpc.record(escrow, self.id(), head.hash).map_err(err)?;
+                let record = self.record(head.hash)?;
                 if record.state != 1
                     || record.terms != self.external
                     || head.timestamp < self.external.refund_at
@@ -864,7 +1204,11 @@ impl LocalNamAdapter {
             chain: LOCAL_CHAIN,
             signer: self.recovery.signer,
             to,
-            value: 0,
+            value: if action == ExternalAction::Fund {
+                self.funding_value()
+            } else {
+                0
+            },
             nonce,
             calldata_digest: hash(&input),
             gas,
@@ -888,6 +1232,7 @@ impl LocalNamAdapter {
         let attempt = Attempt {
             id,
             action,
+            fee_class: class,
             plan,
             input,
             signed: None,
@@ -1183,7 +1528,12 @@ impl LocalNamAdapter {
         for a in &mut proposed {
             a.charge = self.canonical_charge(a, &head)?;
         }
-        for class in [FeeClass::Funding, FeeClass::Claim, FeeClass::Refund] {
+        for class in [
+            FeeClass::Funding,
+            FeeClass::Claim,
+            FeeClass::Refund,
+            FeeClass::Withdrawal,
+        ] {
             let _ = accounting(&proposed, class, self.ceiling(class))?;
         }
         self.recovery.attempts = proposed;
@@ -1279,8 +1629,7 @@ impl LocalNamAdapter {
                 if bytes(&tx["to"]).ok().as_deref()
                     == Some(self.recovery.selected.escrow.as_slice())
                     && bytes(&tx["from"]).ok().as_deref() == Some(self.external.funder.as_slice())
-                    && bytes(&tx["input"]).ok().as_deref()
-                        == Some(self.external.fund_calldata().as_slice())
+                    && bytes(&tx["input"]).ok().as_deref() == Some(self.fund_calldata().as_slice())
                 {
                     let id = hh(&tx["hash"])?;
                     if self.rpc.receipt(id).map_err(err)?.success {
@@ -1310,6 +1659,9 @@ pub enum ExternalAbortState {
     ExposedRequiresProtectiveResolution,
     Claimed,
     Refunded,
+    /// ETH resolution created beneficiary credit; this does not assert delivery.
+    ClaimCredit,
+    RefundCredit,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ExternalAbortObservation {
@@ -1344,8 +1696,7 @@ impl LocalNamAdapter {
                 if bytes(&tx["to"]).ok().as_deref()
                     == Some(self.recovery.selected.escrow.as_slice())
                     && bytes(&tx["from"]).ok().as_deref() == Some(self.external.funder.as_slice())
-                    && bytes(&tx["input"]).ok().as_deref()
-                        == Some(self.external.fund_calldata().as_slice())
+                    && bytes(&tx["input"]).ok().as_deref() == Some(self.fund_calldata().as_slice())
                 {
                     return Err(cec_swap_core::Error::Observation);
                 }
@@ -1354,10 +1705,7 @@ impl LocalNamAdapter {
             return Err(cec_swap_core::Error::Observation);
         }
         let head = self.checked_head()?;
-        let record = self
-            .rpc
-            .record(self.recovery.selected.escrow, self.id(), head.hash)
-            .map_err(err)?;
+        let record = self.record(head.hash)?;
         if record.state != 0 && record.terms != self.external {
             return Err(cec_swap_core::Error::Observation);
         }
@@ -1377,16 +1725,7 @@ impl LocalNamAdapter {
                 };
                 // This is a canonical-state diagnostic, not a new-exposure
                 // freshness certificate. Actual signed EVMtime owns maturity.
-                verify_funding_at(
-                    &self.rpc,
-                    &self.recovery.selected.identity(),
-                    &self.external,
-                    tx,
-                    &self.recovery.selected.finality(),
-                    &head,
-                    head.timestamp,
-                )
-                .map_err(err)?;
+                self.verify_funding(tx, &head, head.timestamp)?;
                 self.verify_fund_transaction(tx)?;
                 self.verify_backing(&head)?;
                 self.recovery.funding = Some(tx);
@@ -1397,8 +1736,20 @@ impl LocalNamAdapter {
                     ExternalAbortState::FundedWithoutLocallyKnownExposure
                 }
             }
-            2 => ExternalAbortState::Claimed,
-            3 => ExternalAbortState::Refunded,
+            2 => {
+                if self.is_native_eth() {
+                    ExternalAbortState::ClaimCredit
+                } else {
+                    ExternalAbortState::Claimed
+                }
+            }
+            3 => {
+                if self.is_native_eth() {
+                    ExternalAbortState::RefundCredit
+                } else {
+                    ExternalAbortState::Refunded
+                }
+            }
             _ => return Err(cec_swap_core::Error::Observation),
         };
         if self.rpc.canonical_header(head.number).map_err(err)? != head {
@@ -1425,11 +1776,11 @@ fn accounting(attempts: &[Attempt], class: FeeClass, ceiling: u128) -> Result<Ac
     for candidates in groups.values() {
         if candidates
             .iter()
-            .any(|a| a.action.class() != candidates[0].action.class())
+            .any(|a| a.fee_class != candidates[0].fee_class)
         {
             return Err(cec_swap_core::Error::State);
         }
-        if candidates[0].action.class() != class {
+        if candidates[0].fee_class != class {
             continue;
         }
         let charges: Vec<_> = candidates
@@ -1445,7 +1796,13 @@ fn accounting(attempts: &[Attempt], class: FeeClass, ceiling: u128) -> Result<Ac
                 .ok_or(cec_swap_core::Error::Fee)?;
         } else {
             let maximum = candidates.iter().try_fold(0u128, |max, a| {
-                Ok::<_, cec_swap_core::Error>(max.max(a.plan.maximum_cost().map_err(err)?))
+                Ok::<_, cec_swap_core::Error>(
+                    max.max(
+                        (a.plan.gas as u128)
+                            .checked_mul(a.plan.max_fee)
+                            .ok_or(cec_swap_core::Error::Fee)?,
+                    ),
+                )
             })?;
             reserved = reserved
                 .checked_add(maximum)
@@ -1671,13 +2028,27 @@ pub struct CheckedDelivery {
     pub transaction: Hash,
     pub block: Header,
     pub recipient: Address,
+    #[serde(with = "wei")]
     pub amount: u128,
+    #[serde(with = "wei")]
     pub recipient_before: u128,
+    #[serde(with = "wei")]
     pub recipient_after: u128,
+    #[serde(with = "wei")]
     pub escrow_before: u128,
+    #[serde(with = "wei")]
     pub escrow_after: u128,
+    #[serde(with = "wei")]
     pub liabilities_before: u128,
+    #[serde(with = "wei")]
     pub liabilities_after: u128,
+    pub delivered: bool,
+    #[serde(with = "wei")]
+    pub gas_paid: u128,
+    #[serde(with = "optional_wei")]
+    pub credit_before: Option<u128>,
+    #[serde(with = "optional_wei")]
+    pub credit_after: Option<u128>,
 }
 impl LocalNamAdapter {
     fn liabilities(&self, at_hash: Hash) -> Result<u128> {
@@ -1698,6 +2069,9 @@ impl LocalNamAdapter {
         transaction: Hash,
         action: ExternalAction,
     ) -> Result<CheckedDelivery> {
+        if self.recovery.selected.is_native_eth() {
+            return self.verify_eth_effect(transaction, action);
+        }
         if !matches!(
             action,
             ExternalAction::Fund | ExternalAction::Claim | ExternalAction::Refund
@@ -1753,10 +2127,7 @@ impl LocalNamAdapter {
         )?;
         let liabilities_before = self.liabilities(previous.hash)?;
         let liabilities_after = self.liabilities(receipt.block.hash)?;
-        let record = self
-            .rpc
-            .record(self.recovery.selected.escrow, self.id(), receipt.block.hash)
-            .map_err(err)?;
+        let record = self.record(receipt.block.hash)?;
         let expected_state = match action {
             ExternalAction::Fund => 1,
             ExternalAction::Claim => 2,
@@ -1845,6 +2216,8 @@ impl LocalNamAdapter {
         if !exact {
             return Err(cec_swap_core::Error::Observation);
         }
+        let tx = self.call("eth_getTransactionByHash", json!([hx(&transaction)]))?;
+        let gas_paid = self.receipt_gas(transaction, &receipt, &tx)?;
         Ok(CheckedDelivery {
             terms: self.recovery.terms,
             action,
@@ -1858,6 +2231,302 @@ impl LocalNamAdapter {
             escrow_after,
             liabilities_before,
             liabilities_after,
+            delivered: true,
+            gas_paid,
+            credit_before: None,
+            credit_after: None,
+        })
+    }
+}
+
+/// Authenticated credit and backing at one canonical local cut. A terminal credit
+/// is explicitly unpaid until an exact withdrawal passes verify_delivery.
+#[derive(Clone, Debug, Serialize)]
+pub struct EthCreditObservation {
+    pub head: Header,
+    pub state: u8,
+    pub beneficiary: Option<Address>,
+    #[serde(with = "wei")]
+    pub credit: u128,
+    pub accounting: native_eth::Accounting,
+}
+impl LocalNamAdapter {
+    pub fn observe_eth_credit(&self) -> Result<EthCreditObservation> {
+        if !self.recovery.selected.is_native_eth() {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        let head = self.checked_head()?;
+        let record = self.record(head.hash)?;
+        let beneficiary = match record.state {
+            2 => Some(self.external.recipient),
+            3 => Some(self.external.funder),
+            0 | 1 => None,
+            _ => return Err(cec_swap_core::Error::Observation),
+        };
+        let credit = native_eth::contract_number(
+            &self.rpc,
+            &self.recovery.selected.eth_identity(),
+            "credits(bytes32)",
+            &[self.id()],
+            head.hash,
+        )?;
+        if (beneficiary.is_none() && credit != 0) || (credit != 0 && credit != self.external.amount)
+        {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        let accounting = native_eth::accounting_at(
+            &self.rpc,
+            &self.recovery.selected.eth_identity(),
+            head.hash,
+        )?;
+        if self.rpc.canonical_header(head.number).map_err(err)? != head {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        Ok(EthCreditObservation {
+            head,
+            state: record.state,
+            beneficiary,
+            credit,
+            accounting,
+        })
+    }
+    fn receipt_gas(&self, transaction: Hash, receipt: &Receipt, tx: &Value) -> Result<u128> {
+        let raw = self.call("eth_getTransactionReceipt", json!([hx(&transaction)]))?;
+        let gas = quantity(&raw["gasUsed"])?;
+        let price = quantity(&raw["effectiveGasPrice"])?;
+        if hh(&raw["transactionHash"])? != transaction
+            || hh(&raw["blockHash"])? != receipt.block.hash
+            || quantity(&raw["blockNumber"])? != receipt.block.number as u128
+            || bytes(&raw["from"])? != bytes(&tx["from"])?
+            || bytes(&raw["to"])? != self.recovery.selected.escrow
+            || quantity(&raw["status"])? != 1
+            || gas > quantity(&tx["gas"])?
+            || price > quantity(&tx["maxFeePerGas"])?
+            || hh(&tx["hash"])? != transaction
+            || hh(&tx["blockHash"])? != receipt.block.hash
+            || quantity(&tx["chainId"])? != LOCAL_CHAIN as u128
+            || quantity(&tx["type"])? != 2
+            || raw.get("l1Fee").is_some_and(|v| quantity(v) != Ok(0))
+        {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        gas.checked_mul(price).ok_or(cec_swap_core::Error::Fee)
+    }
+    fn eth_balance(&self, address: Address, h: Hash) -> Result<u128> {
+        quantity(&self.call("eth_getBalance", json!([hx(&address), at(h)]))?)
+    }
+    fn verify_eth_effect(
+        &self,
+        transaction: Hash,
+        action: ExternalAction,
+    ) -> Result<CheckedDelivery> {
+        if !matches!(
+            action,
+            ExternalAction::Fund
+                | ExternalAction::Claim
+                | ExternalAction::Refund
+                | ExternalAction::Withdraw
+        ) {
+            return Err(cec_swap_core::Error::State);
+        }
+        let head = self.checked_head()?;
+        let receipt = native_eth::canonical_receipt(
+            &self.rpc,
+            transaction,
+            &head,
+            &self.recovery.selected.eth_finality(),
+        )?;
+        if !receipt.success || receipt.block.number == 0 {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        let previous = self.rpc.header(receipt.block.parent).map_err(err)?;
+        Self::check_identity(&self.rpc, &self.recovery.selected, &previous)?;
+        Self::check_identity(&self.rpc, &self.recovery.selected, &receipt.block)?;
+        let tx = self.call("eth_getTransactionByHash", json!([hx(&transaction)]))?;
+        let input = bytes(&tx["input"])?;
+        let record = self.record(receipt.block.hash)?;
+        let before_record = self.record(previous.hash)?;
+        let (recipient, expected_input, expected_state) = match action {
+            ExternalAction::Fund => (self.external.funder, self.fund_calldata(), 1),
+            ExternalAction::Claim => {
+                if input.len() != 68
+                    || hash_secret(&input[36..]).map_err(err)? != self.external.hashlock
+                {
+                    return Err(cec_swap_core::Error::Observation);
+                }
+                (
+                    self.external.recipient,
+                    claim_calldata(self.id(), &input[36..]).map_err(err)?,
+                    2,
+                )
+            }
+            ExternalAction::Refund => (self.external.funder, refund_calldata(self.id()), 3),
+            ExternalAction::Withdraw => {
+                let beneficiary = match record.state {
+                    2 => self.external.recipient,
+                    3 => self.external.funder,
+                    _ => return Err(cec_swap_core::Error::Observation),
+                };
+                (
+                    beneficiary,
+                    calldata("withdraw(bytes32)", &[self.id()]),
+                    record.state,
+                )
+            }
+            _ => unreachable!(),
+        };
+        if hh(&tx["hash"])? != transaction
+            || hh(&tx["blockHash"])? != receipt.block.hash
+            || bytes(&tx["from"])? != recipient
+            || bytes(&tx["to"])? != self.recovery.selected.escrow
+            || input != expected_input
+            || quantity(&tx["value"])?
+                != if action == ExternalAction::Fund {
+                    self.external.amount
+                } else {
+                    0
+                }
+            || record.terms != self.external
+            || record.state != expected_state
+        {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        // A local block containing other transactions makes balance attribution
+        // ambiguous. Refuse instead of treating an unrelated transfer as delivery.
+        let block = self.call(
+            "eth_getBlockByHash",
+            json!([hx(&receipt.block.hash), false]),
+        )?;
+        let txs = block["transactions"]
+            .as_array()
+            .ok_or(cec_swap_core::Error::Observation)?;
+        if txs.len() != 1 || hh(&txs[0])? != transaction {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        let paid = self.receipt_gas(transaction, &receipt, &tx)?;
+        let recipient_before = self.eth_balance(recipient, previous.hash)?;
+        let recipient_after = self.eth_balance(recipient, receipt.block.hash)?;
+        let id = self.recovery.selected.eth_identity();
+        let before = native_eth::accounting_at(&self.rpc, &id, previous.hash)?;
+        let after = native_eth::accounting_at(&self.rpc, &id, receipt.block.hash)?;
+        let credit_before = native_eth::contract_number(
+            &self.rpc,
+            &id,
+            "credits(bytes32)",
+            &[self.id()],
+            previous.hash,
+        )?;
+        let credit_after = native_eth::contract_number(
+            &self.rpc,
+            &id,
+            "credits(bytes32)",
+            &[self.id()],
+            receipt.block.hash,
+        )?;
+        let has_event = |topics: Vec<Hash>, data: Vec<u8>| {
+            receipt
+                .logs
+                .iter()
+                .filter(|l| l.address == id.escrow && l.topics == topics && l.data == data)
+                .count()
+                == 1
+        };
+        let amount = self.external.amount;
+        let exact = match action {
+            ExternalAction::Fund => {
+                let (topics, data) = self.eth_terms().funding_event(LOCAL_CHAIN, id.escrow);
+                before_record.state == 0
+                    && credit_before == 0
+                    && credit_after == 0
+                    && has_event(topics, data)
+                    && recipient_before.checked_sub(recipient_after) == amount.checked_add(paid)
+                    && after.balance.checked_sub(before.balance) == Some(amount)
+                    && after
+                        .active_liabilities
+                        .checked_sub(before.active_liabilities)
+                        == Some(amount)
+                    && after.unpaid_credits == before.unpaid_credits
+            }
+            ExternalAction::Claim | ExternalAction::Refund => {
+                let topic = if action == ExternalAction::Claim {
+                    code_hash(b"Claimed(bytes32,bytes32)")
+                } else {
+                    code_hash(b"Refunded(bytes32)")
+                };
+                before_record.state == 1
+                    && credit_before == 0
+                    && credit_after == amount
+                    && has_event(
+                        vec![topic, self.id()],
+                        if action == ExternalAction::Claim {
+                            input[36..].to_vec()
+                        } else {
+                            vec![]
+                        },
+                    )
+                    && recipient_before.checked_sub(recipient_after) == Some(paid)
+                    && after.balance == before.balance
+                    && before
+                        .active_liabilities
+                        .checked_sub(after.active_liabilities)
+                        == Some(amount)
+                    && after.unpaid_credits.checked_sub(before.unpaid_credits) == Some(amount)
+            }
+            ExternalAction::Withdraw => {
+                let current = self.record(head.hash)?;
+                credit_before == amount
+                    && credit_after == 0
+                    && before_record.state == record.state
+                    && current.state == record.state
+                    && native_eth::contract_number(
+                        &self.rpc,
+                        &id,
+                        "credits(bytes32)",
+                        &[self.id()],
+                        head.hash,
+                    )? == 0
+                    && has_event(
+                        vec![
+                            code_hash(b"Withdrawn(bytes32,address,address,uint256)"),
+                            self.id(),
+                            addr(recipient),
+                            addr(recipient),
+                        ],
+                        word(amount).to_vec(),
+                    )
+                    && recipient_after
+                        .checked_add(paid)
+                        .and_then(|v| v.checked_sub(recipient_before))
+                        == Some(amount)
+                    && before.balance.checked_sub(after.balance) == Some(amount)
+                    && before.unpaid_credits.checked_sub(after.unpaid_credits) == Some(amount)
+                    && before.active_liabilities == after.active_liabilities
+            }
+            _ => false,
+        };
+        if !exact
+            || before.donations != after.donations
+            || self.rpc.canonical_header(head.number).map_err(err)? != head
+        {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        Ok(CheckedDelivery {
+            terms: self.recovery.terms,
+            action,
+            transaction,
+            block: receipt.block,
+            recipient,
+            amount,
+            recipient_before,
+            recipient_after,
+            escrow_before: before.balance,
+            escrow_after: after.balance,
+            liabilities_before: before.active_liabilities + before.unpaid_credits,
+            liabilities_after: after.active_liabilities + after.unpaid_credits,
+            delivered: action == ExternalAction::Withdraw,
+            gas_paid: paid,
+            credit_before: Some(credit_before),
+            credit_after: Some(credit_after),
         })
     }
 }
@@ -1869,6 +2538,9 @@ mod tests {
         use nam::{ExternalDestination::EvmAddress, Role::*};
         let selected = SelectedLocalPolicy {
             genesis: [1; 32],
+            route: LocalRoute::DirectToken {
+                expected_decimals: 6,
+            },
             token: [2; 20],
             token_code_hash: [3; 32],
             escrow: [4; 20],
@@ -2117,6 +2789,7 @@ mod tests {
         Attempt {
             id: [nonce as u8; 32],
             action: ExternalAction::Approve,
+            fee_class: FeeClass::Funding,
             plan: TransactionPlan {
                 chain: LOCAL_CHAIN,
                 signer: [1; 20],
@@ -2205,14 +2878,97 @@ mod tests {
     fn nonce_group_cannot_change_economic_action_budget() {
         let mut a = attempt(0, 5);
         a.action = ExternalAction::Claim;
+        a.fee_class = FeeClass::Claim;
         assert!(accounting(&[a, attempt(0, 8)], FeeClass::Funding, 2000).is_err());
     }
     #[test]
     fn budgets_are_separate_and_overflow_refuses() {
         let mut claim = attempt(1, 8);
         claim.action = ExternalAction::Claim;
+        claim.fee_class = FeeClass::Claim;
         let a = accounting(&[attempt(0, 5), claim], FeeClass::Claim, 2000).unwrap();
         assert_eq!((a.actual_paid, a.unresolved_reserved), (0, 800));
         assert!(accounting(&[attempt(0, u128::MAX)], FeeClass::Funding, u128::MAX).is_err());
+    }
+    #[test]
+    fn native_eth_selection_binds_route_and_distinct_delivery_fee_policy() {
+        let (mut selected, mut terms) = selected_terms();
+        selected.route = LocalRoute::NativeEth;
+        selected.token = [0; 20];
+        selected.token_code_hash = [0; 32];
+        terms.external = nam::External::Evm {
+            chain_id: LOCAL_CHAIN,
+            genesis: selected.genesis,
+            asset: nam::EvmAsset::NativeCoin {},
+            escrow: selected.escrow,
+            escrow_code_hash: selected.escrow_code_hash,
+            template: selected.selected_template(),
+        };
+        terms.execution_policy = selected.selected_execution_digest();
+        terms.asset_behavior_policy = selected.selected_asset_behavior_digest();
+        terms.finality_policy = selected.selected_finality_digest();
+        terms.fees.external_withdrawal.ceiling = 1000000;
+        assert_eq!(
+            selected.check(&terms).unwrap().offer,
+            terms.digest().unwrap()
+        );
+        let mut wrong = selected.clone();
+        wrong.route = LocalRoute::DirectToken {
+            expected_decimals: 18,
+        };
+        assert!(wrong.check(&terms).is_err());
+        let mut wrong = selected.clone();
+        wrong.token = [1; 20];
+        assert!(wrong.check(&terms).is_err());
+        let mut wrong = terms.clone();
+        wrong.execution_policy = SelectedLocalPolicy::execution_digest();
+        assert!(selected.check(&wrong).is_err());
+        let mut wrong = terms;
+        wrong.finality_policy = selected.finality().digest(LOCAL_CHAIN);
+        assert!(selected.check(&wrong).is_err());
+        let encoded = serde_json::to_value(selected).unwrap();
+        let mut old = encoded.as_object().unwrap().clone();
+        old.remove("route");
+        assert!(serde_json::from_value::<SelectedLocalPolicy>(Value::Object(old)).is_err());
+    }
+    #[test]
+    fn eth_principal_is_not_a_gas_fee_and_refund_withdrawal_is_aggregate() {
+        let mut fund = attempt(0, 5);
+        fund.action = ExternalAction::Fund;
+        fund.plan.value = 1_000_000;
+        assert_eq!(
+            accounting(&[fund], FeeClass::Funding, 1000)
+                .unwrap()
+                .unresolved_reserved,
+            500
+        );
+        let mut refund = attempt(1, 5);
+        refund.action = ExternalAction::Refund;
+        refund.fee_class = FeeClass::Refund;
+        let mut withdraw = attempt(2, 8);
+        withdraw.action = ExternalAction::Withdraw;
+        withdraw.fee_class = FeeClass::Refund;
+        let a = accounting(&[refund, withdraw], FeeClass::Refund, 2000).unwrap();
+        assert_eq!(a.unresolved_reserved, 1300);
+    }
+    #[test]
+    fn public_amounts_are_lossless_decimal_strings_above_u64() {
+        let a = Accounting {
+            class: FeeClass::Funding,
+            actual_paid: u128::MAX,
+            unresolved_reserved: 0,
+            ceiling: u128::MAX,
+        };
+        let v = serde_json::to_value(a).unwrap();
+        assert_eq!(v["actual_paid"], u128::MAX.to_string());
+        let a = native_eth::Accounting {
+            balance: u128::MAX,
+            active_liabilities: 0,
+            unpaid_credits: 0,
+            donations: u128::MAX,
+        };
+        let v = serde_json::to_value(a).unwrap();
+        assert_eq!(v["balance"], u128::MAX.to_string());
+        let _: native_eth::Accounting = serde_json::from_value(v).unwrap();
     }
 }
