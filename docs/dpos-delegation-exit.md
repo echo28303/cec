@@ -853,7 +853,7 @@ The tests distinguish reducer DATA from funded proofs and pinned signed ingress:
 test. Epochs are five blocks; offline timestamps retain the existing scripted
 one-second increments. These are component results, not a live cadence run.
 
-**REACHABLE_POLICY_REQUIRED.** A proven stricter pre-emission guard can remain
+**Follow-on 02 disposition: REACHABLE_POLICY_REQUIRED.** A proven stricter pre-emission guard can remain
 same-policy for future requests, but cannot complete this existing promise.
 No approved post-emission construction represents its positive value as a
 positive integral destination unit while preserving the quoted accounting.
@@ -865,6 +865,64 @@ or selected. A generic halt, refund, fabricated share or silent NO_MOVE is not
 an existing repair. General old-debt/extinction, correlated source/destination
 events and multiple-E-request preservation remain unproved; the positive-source
 witness already disproves the current general implication `L_H>=K_H => X_E*S_E>=B_E`.
+
+### S07-RS01 representation gate
+
+The owner subsequently approved canonical uniform economic-weight normalization
+for the positive-value, already-emitted v=0 case in closed CORE development.
+This selects the lossless measuring-unit construction; the older failed signed
+history remains unchanged and cannot be resumed under new rules.
+
+For positive X,B,S with XS<B, k=ceil(B/S) gives B<=kS<B+S<2B. Multiplying every
+bonded weight by k preserves both levels of Hamilton ratios and remainder ties,
+all private quantities and all assets at that boundary. With S'=kS,
+v=floor(XS'/B)>=1; vB/S'>X-1 and vB/S'<=X, so C=ceil(Bv/S')=X and R=0.
+The local weight/supply bound S'+v<2(B+X)<=2M fits u64 and its pair products
+fit u128. The reference obstruction gives k=4,000,000,960,001, S'=B and v=C=X.
+These are proved local formulas, not an implemented or executed normalization.
+
+**INCONCLUSIVE_AT_REPRESENTATION.** The local envelope is not an inductive
+bound under the existing book transitions. The maintained-book regression
+`rs01_local_weight_envelope_is_not_closed_under_full_departures` starts with
+three independent 8Q-unit/8Q-asset origins and a Q reward: B=25Q,S=24Q.
+Its test-only clone applies canonical k=2 and preserves all other branch fields.
+Normal priced entry X=1 issues v=1,C=1; a further entry X=2 issues v=3,C=2.
+Actual `revalue`/`apportion` gives weights (65536,65536,65536,1,3) and
+assets (34134,34134,34134,0,1). Full relocation of the first four branches to
+Held, as used by the full-portion `economic_take` path, leaves B=1,S=3.
+Global stock is unchanged. A hypothetical amount X=M-102403 satisfies asset-cap arithmetic and would
+quote 3X>2M; this does not prove available liquid funding.
+The approved partial-split and penalty rebases are not invoked by these full
+departures. Adding a new rounded-asset rebase would change the construction.
+
+This is **book arithmetic DATA**, not an admitted scheduler or cryptographic
+counterexample: tiny-trigger admission, self-bond eligibility, scheduling and
+funding reachability for that prefix are not established. It falsifies the
+proposed simple induction, not RS01 itself or every larger finite bound.
+An additive S<=2B+cN also needs more justification: when S/B>2, a priced inflow
+can add approximately (S/B-2)C excess while adding only one branch.
+
+The precise outstanding obligation is a source-enforced reachable bound on
+surviving positive-asset and zero-asset economic weights through full departures,
+subsequent reward/commission and entry/move issuance, repeated normalization,
+and the existing penalty/partial-split rebases. It must bound every live aggregate
+and every mandatory mint floor(XS/B), not merely reject numerical overflow.
+Alternatively an authenticated scheduler argument must exclude the problematic
+book partitions. No such exclusion is assumed here.
+
+Private quantities require a separate proof. Even conditional per-record <2M
+weights do not bound immutable branch shares or lifetime commission totals by
+2M: a count-times-record bound such as 4096*2M exceeds u64. Their asset-times-share
+intermediates can also exceed u128. Any implementation must derive these bounds,
+use justified bounded arithmetic and update role/class codecs and proof ranges
+without raising asset MAX. The existing Units constructor is not widened.
+
+Only the focused DATA regression is added. No runtime normalization, asset/share
+range, codec, profile, proof interpretation or capacity rule changes before this
+gate is resolved. The fresh signed E12/owner/archive join is NOT_RUN; it cannot
+establish the missing general finite bound. This is an incomplete construction,
+not PASS_POSITIVE_REPRESENTABILITY, a new policy-impossibility claim or whole-S07
+acceptance. The accepted positive-value witness remains unrepaired in code.
 
 ### One source obligation, distinct destination entry
 
