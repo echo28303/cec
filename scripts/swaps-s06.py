@@ -21,7 +21,7 @@ def module(name, path):
 native = module('swaps_s06_native_helpers', C/'scripts/swaps-s04.py')
 base = native.base
 need, read, save, exact, sha, private_dir = base.need, base.read, base.save, base.exact, base.sha, base.private_dir
-ROOT = C/'.local/CEC-SWAPS/S06/r2'
+ROOT = C/'.local/CEC-SWAPS/S06/r3'
 SELECTOR = 'nam_payments_native::swaps_s06::native_swaps_s06_phase'
 RUNTIME, WORKERS = native.RUNTIME, native.WORKERS
 ROLES, DEVICES, CEC, TOKEN = native.ROLES, native.DEVICES, native.CEC, native.TOKEN
@@ -40,7 +40,7 @@ def default_plan():
             fund_and_intakes=2100,claim_reconciliation_payout=2700,onward_and_intakes=3000,
             final_cut_accounting_replay=600,cleanup=480,contingency=4020),
         basis=dict(source='retained S05 summary and S04 R15 timings selected by S05',
-            epoch_selection='owner correction: fresh S06/r2, five-block epochs; offline-only r1 retained unchanged',
+            epoch_selection='fresh corrected S06/r3, five-block epochs; r1/r2 and their original clocks/state retained',
             native_start_seconds=74.316,setup_kit_check_seconds=426.154,
             fund_with_intakes_seconds=1489.292,claim_continue_payout_seconds=1580.257,
             onward_with_intakes_seconds=2101.066,final_replay_seconds=13.591,
@@ -282,6 +282,20 @@ class Journey(native.Journey):
     def external(self,label,owner,trade,operation):
         return self.command(label,owner,dict(op='external',trade_id_hex=trade,operation=operation))
 
+    def require_tail_budget(self,timing,disclosure=False):
+        budget = self.plan['prospective_budget']
+        # These existing prospective stage allowances include observation,
+        # wallet opening and protection, rather than proof time alone.
+        remaining = (self.total_deadline_ns-time.monotonic_ns())/10**9
+        tail = sum(budget[n] for n in ('claim_reconciliation_payout','onward_and_intakes',
+                                      'final_cut_accounting_replay','terms_approvals_external','cleanup'))
+        if not disclosure:
+            tail += budget['fund_and_intakes']
+            funding = budget['fund_and_intakes']+budget['terms_approvals_external']
+            need(min(timing['quote_expiry'],timing['last_new_exposure'])-time.time() > funding,
+                 'S06_QUOTE_HAS_FUND_INTAKES_IMPORT_AND_ETH_FUND_BUDGET')
+        need(remaining > tail,'S06_REMAINING_COMPLETE_TAIL_AND_CLEANUP_BUDGET')
+
 
     def transact(self,label,owner,trade,action,secret=None,interrupt=False):
         operation = dict(operation='prepare',action=action,gas_limit=300000,
@@ -468,6 +482,7 @@ class Journey(native.Journey):
                 for owner,actor in ((2,'carol'),(1,'bob')):
                     request = read(ROOT/'requests'/f'approve-{actor}.json')
                     approvals[actor] = self.command(request['label'],owner,request['operation'])['approval_id_hex']
+                self.require_tail_budget(timing)
                 funding = self.command('native-fund',2,dict(op='fund',command_id=self.command_id('native-fund'),
                     approval_id_hex=approvals['carol'],claimant_root_hex=self.root_id(1),fee=1))
                 trade,fund_tx = funding['trade_id_hex'],funding['transaction_id_hex']
@@ -477,6 +492,7 @@ class Journey(native.Journey):
                 need(imported['trade_id_hex'] == trade,'S06_ORIGINAL_IMPORTED_TRADE')
                 external_fund,_ = self.transact('external-fund',1,trade,'Fund')
                 self.external('carol-track-original-funding',2,trade,dict(operation='track_funding',transaction_id_hex=external_fund['transaction_id_hex']))
+                self.require_tail_budget(timing,disclosure=True)
                 secret = (ROOT/'w/r/swap-secret').read_bytes().hex()
                 self.transact('external-claim',2,trade,'Claim',secret)
                 self.external('bob-observe-public-preimage',1,trade,dict(operation='observe'))

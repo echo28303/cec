@@ -1741,7 +1741,7 @@ mod current_local_policy_tests {
             assert_eq!(current_local_root(&path).as_deref(), Some(root));
             assert!(is_s28_capacity_path(&path));
         }
-        for sibling in ["r1", "r3", "p1", "r2-copy"] {
+        for sibling in ["r1", "r2", "r4", "p1", "r3-copy"] {
             let path = root.parent().unwrap().join(sibling).join("q/send");
             assert!(current_local_root(&path).is_none());
             assert!(!is_s28_capacity_path(&path));

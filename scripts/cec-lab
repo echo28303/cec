@@ -2870,7 +2870,7 @@ def nam_s12_run_path(path):
 
 def swaps_s06_run_path(path):
     # One currently selected fresh attempt; no speculative retry roots.
-    return Path(path) == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r2/native")
+    return Path(path) == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r3/native")
 
 
 def swaps_s05_run_path(path):

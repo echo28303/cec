@@ -515,7 +515,7 @@ future integration seam, not an authorization granted by this owner API.
 
 ### Selected local current-NAM external connection
 
-The distinct `swaps-s06-local-v1` profile admits only the selected S06/r2 root,
+The distinct `swaps-s06-local-v1` profile admits only the selected S06/r3 root,
 original worker pins and four-validator native context with 12-second blocks
 and five-block epochs. The unused 240-block S06/r1 initialization remains frozen.
 The completed S05 route

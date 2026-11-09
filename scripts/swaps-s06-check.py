@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 source = Path(__file__).with_name('swaps-s06.py')
 spec = importlib.util.spec_from_loader('swaps_s06_driver_check',importlib.machinery.SourceFileLoader('swaps_s06_driver_check',str(source)))
@@ -42,8 +43,8 @@ class DriverChecks(unittest.TestCase):
         selected['prospective_budget']['cleanup'] += 1
         with self.assertRaises(RuntimeError): self.plan(selected)
 
-    def test_current_route_is_fresh_r2_and_fast_five(self):
-        self.assertEqual(self.previous_root,driver.C/'.local/CEC-SWAPS/S06/r2')
+    def test_current_route_is_fresh_r3_and_fast_five(self):
+        self.assertEqual(self.previous_root,driver.C/'.local/CEC-SWAPS/S06/r3')
         self.assertEqual(driver.default_plan()['epoch_blocks'],5)
         self.assertEqual(driver.default_plan()['controller_seconds'],14400)
         self.assertEqual(driver.default_plan()['cleanup_reserve_seconds'],480)
@@ -56,6 +57,25 @@ class DriverChecks(unittest.TestCase):
         retained = (driver.ROOT/'controller-parent.json').read_bytes()
         with self.assertRaisesRegex(RuntimeError,'FRESH_CONTROLLER_ONCE'): journey.enroll_parent()
         self.assertEqual((driver.ROOT/'controller-parent.json').read_bytes(),retained)
+
+    def test_tail_budget_includes_intakes_and_completion_before_funding(self):
+        journey = driver.Journey.__new__(driver.Journey)
+        journey.plan = driver.default_plan()
+        journey.total_deadline_ns = 14401*10**9
+        timing = dict(quote_expiry=3101,last_new_exposure=3401)
+        with mock.patch.object(driver.time,'time',return_value=100), \
+             mock.patch.object(driver.time,'monotonic_ns',return_value=10**9):
+            journey.require_tail_budget(timing)
+            timing['quote_expiry'] = 3099
+            with self.assertRaisesRegex(RuntimeError,'QUOTE_HAS_FUND_INTAKES_IMPORT_AND_ETH_FUND_BUDGET'):
+                journey.require_tail_budget(timing)
+            timing['quote_expiry'] = 3101
+            journey.total_deadline_ns = 9001*10**9
+            with self.assertRaisesRegex(RuntimeError,'REMAINING_COMPLETE_TAIL_AND_CLEANUP_BUDGET'):
+                journey.require_tail_budget(timing)
+            # The disclosure boundary preserves its protective tail allowance;
+            # the real adapter still owns signed reveal/backing-time checks.
+            journey.require_tail_budget(timing,disclosure=True)
 
     def withdrawal(self,delivered=True,substituted=False):
         journey = driver.Journey.__new__(driver.Journey)

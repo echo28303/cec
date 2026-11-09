@@ -450,10 +450,14 @@ The selected direct token must return a canonical boolean true and emit exact
 Transfer logs with exact balance/liability effects. No-return tokens, taxed or
 rebasing tokens, arbitrary proxies and all-contract compatibility are unsupported.
 
-The fresh `swaps-s06-local-v1` route selects only S06/r2, four validators,
+The fresh `swaps-s06-local-v1` route selects only S06/r3, four validators,
 12-second blocks and five-block epochs. This owner-selected fast profile
 supersedes the supplied S06 package's 240-block setting; the unused S06/r1
-offline initialization and its frozen artifacts remain retained. The route
+offline initialization and its frozen artifacts remain retained. The prior r2 Fund
+is checkpointed; its signed quote expired before ETH funding. Its clocks, terms,
+funded escrow and failed captures remain retained. The new r3 selection is a
+fresh corrected attempt under S06 section 9, with independent identities and
+finite limits. The route
 validates actual genesis/profile/locks before clocks/services. The fresh S06
 controller waits for the next common clean authority window before its single
 handover, rechecks that window after history export, and requires fresh readiness

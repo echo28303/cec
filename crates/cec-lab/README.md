@@ -15,7 +15,7 @@ The launcher freezes the exact binaries, driver, configuration and public proof
 material before starting services. No public activation is enabled by compiling
 this feature.
 
-The current S06 ETH selection admits only fresh `CEC-SWAPS/S06/r2`, four
+The current S06 ETH selection admits only fresh `CEC-SWAPS/S06/r3`, four
 validators, 12-second blocks and five-block epochs. Its profile identity binds
 the epoch cadence; the initialized ledger is checked before writer binding.
 Superseded S06/r1 offline artifacts remain retained and are not current admission.

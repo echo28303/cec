@@ -1,7 +1,7 @@
 # Guarded native launcher — source candidate
 
 S06 selects `cec-network-swaps-s06-local-v1` and
-`cec-swaps-s06-genesis-pop-v1`, with a distinct profile and fresh exact S06/r2
+`cec-swaps-s06-genesis-pop-v1`, with a distinct profile and fresh exact S06/r3
 application permit and authenticated five-block epochs at 12-second cadence.
 The superseded 240-block S06 identity refuses; its offline r1 evidence remains
 retained without conversion. The complete original four-key roster and retained PoP
