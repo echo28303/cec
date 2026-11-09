@@ -933,7 +933,7 @@ those stores. The owner explicitly approved changing future fractional reward
 participation: this rule is **quantized, not lossless**.
 
 Current disposition is **REPAIRED_AT_SCOPE**, with full component verification
-incomplete at the moved-owner archive fixture gate described below.
+incomplete at the maintained sender release and moved-owner archive gates below.
 
 For an actual funded issuance, `MonetaryBook::issuance_quote` reads bonded net
 backing B (excluding incoming X) and economic supply S from the candidate book.
@@ -1073,7 +1073,7 @@ fixture-issued permits. The archive check is wired to export ordinary sender,
 recipient and staking history together, with independent initialization and no
 source wallet/keyring/cache access.
 
-The one authorized fresh history consumed its allowance at H1 and stopped after
+The earlier authorized fresh history consumed its allowance at H1 and stopped after
 H5, before H6 payment preparation: protected incremental replay froze the source
 files while the S07 evidence verifier still selected the original directory.
 The correction binds both verifiers to one complete frozen closure under the
@@ -1083,12 +1083,33 @@ their selected originals remain retained. Existing height, byte, publication
 budget and deadline limits apply. Retained H5 observation and H15 protected
 suffix/selected-originals replay pass without new signatures or payments.
 
-The stopped fixture retained no native signing keys, so it cannot safely sign
-H6 onward. **The maintained self-payment/confirmation/intake and complete moved-owner
-archive endpoints remain unverified.** The zero-block protected setup passed;
-the fresh full component remains FAIL and its allowance is consumed (1/1).
-No replacement history was started. Exact identities, timings and remaining
-gates are in the appended P4 continuation. QN01 remains REPAIRED_AT_SCOPE.
+The next bounded continuation used its initial history and sole conditional
+replacement. Both passed the real protected H5 advancement and saved its selected
+head/input checkpoint. The initial attempt refused capacity before proving: its
+1,200-second protection term was below the existing authenticated 3,600-second
+completion window. Fresh terms now use `S28Local::COMPLETION_SECONDS`; a zero-block
+check shares the actual sender reservation/capacity path and passes without proof
+or release. Provider policy and scripted consensus timing are unchanged.
+
+The replacement retained the genuine candidate, opening, frame and two-copy
+protection, then refused ESCAPE before H6 signing. I5 capacity had incorrectly
+selected aggregate coverage for the scalar in-process transport, which cannot
+register routes. The correction selects the existing scalar `coverage_digest`
+inside the authenticated component scope; fresh evidence and signed ESCAPE checks
+remain mandatory. Routed callers still require exact aggregate registration,
+with no missing-registration fallback. Focused selector/strict-registration
+checks pass; the corrected full release is **not yet demonstrated**.
+
+The ordinary inventory audit also removes its contradictory empty-delivery
+assertion after validating the complete self-recipient delivery set. Exact
+frame/key/inclusion/intake joins and all other inventory refusals remain.
+
+**The maintained self-payment/confirmation/intake and complete moved-owner archive
+endpoints remain unverified.** Both new full tests remain FAIL, both allowances
+are consumed, and no third history or payment retry is permitted. The stopped
+fixtures cannot resume native signing; their private records and uncertain locks
+remain intact. Exact identities, timings and remaining gates are in the appended
+P4 continuation. QN01 remains REPAIRED_AT_SCOPE.
 
 These checks support the source argument; they are not exhaustive histories or
 formal verification. True zero source, destination insolvency/zero supply,

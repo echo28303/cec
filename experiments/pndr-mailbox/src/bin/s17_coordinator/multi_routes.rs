@@ -18,9 +18,16 @@ pub(super) struct AggregateRegistration {
 
 fn enabled(driver: &Driver) -> bool {
     (driver.replacement.is_none() || s30::is_nam_replacement(driver))
-        && l::current_local_root(&driver.sender.work).is_some_and(|root| {
-            l::is_current_local_owner_root(&root)
-                && driver.sender.pair.capacity == current_local::capacity(&root)
+        && routed_transport(&driver.sender.work, driver.sender.pair.capacity)
+}
+fn routed_transport(work: &Path, capacity: w::Capacity) -> bool {
+    // The authenticated in-process adapter exposes only the scalar operations
+    // (45/46 are refused). I5 storage capacity does not select aggregate coverage.
+    // Scalar coverage still runs coverage_digest's full fresh evidence checks;
+    // a routed caller never falls back when its registration is missing.
+    pndr_mailbox::in_process::component_binding().is_none()
+        && l::current_local_root(work).is_some_and(|root| {
+            l::is_current_local_owner_root(&root) && capacity == current_local::capacity(&root)
         })
 }
 fn empty() -> Upload {
@@ -794,6 +801,42 @@ pub(super) fn check_command_directories(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn in_process_scalar_coverage_does_not_enable_routed_operations() -> Result<()> {
+        use pndr_mailbox::{in_process::Component, pndr_in_process::ComponentScope};
+        use std::os::unix::fs::DirBuilderExt;
+        let routed = Path::new(l::PRIVATE_DPOS_P6).join("p/send");
+        assert!(routed_transport(&routed, w::Capacity::DposI5LocalV1));
+        assert!(!routed_transport(&routed, w::Capacity::S28LocalV1));
+        let parent = std::env::temp_dir().join(format!(
+            "cec-scalar-coverage-{}-{}",
+            std::process::id(),
+            hex_id(&l::random()?)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let root = parent.join("component");
+        let session = [91; 32];
+        let original = [92; 160];
+        ComponentScope::create(&root, session, original).unwrap();
+        let component = Component::initialized(&root, session, &original)?;
+        component.scope(|| {
+            let work = root.join("p/send");
+            assert!(!routed_transport(&work, w::Capacity::DposI5LocalV1));
+            assert!(current_local::original_operation_allowed(&work, 17));
+            for op in [45, 46] {
+                assert!(!current_local::original_operation_allowed(&work, op));
+            }
+            assert!(!current_local::original_operation_allowed(&routed, 17));
+            Ok(())
+        })?;
+        drop(component);
+        assert!(routed_transport(&routed, w::Capacity::DposI5LocalV1));
+        std::fs::remove_dir_all(parent).unwrap();
+        Ok(())
+    }
     #[test]
     fn aggregate_registration_is_strict_and_route_order_binds() -> Result<()> {
         let body = |routes: &[(p::Id, p::Id)]| {

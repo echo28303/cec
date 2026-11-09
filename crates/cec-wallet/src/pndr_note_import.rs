@@ -40,6 +40,18 @@ struct OpenedDelivery {
 }
 
 impl WalletV2 {
+    /// Read-only fault input through the actual authenticated frame opener.
+    /// This returns no payload, import association or success capability.
+    #[cfg(test)]
+    pub(crate) fn pndr_test_authenticates_frame(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        frame: &[u8],
+        worker: &PinnedWorker,
+    ) -> Result<bool> {
+        Ok(self.pndr_open(view, frame, worker)?.is_some())
+    }
+
     /// Confirm a retained ordinary candidate, then intake its own recipient
     /// outputs through the same authenticated delivery path as an external
     /// recipient. Each commit refreshes the private selection. An interruption

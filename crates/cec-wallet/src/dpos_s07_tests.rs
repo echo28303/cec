@@ -2087,21 +2087,20 @@ fn genuine_queued_security_move_admission_and_positive_completion() {
     feature = "pndr-local-network-candidate"
 ))]
 #[test]
-#[ignore = "QN01 one-use signed component; latest allowance consumed at H5; no routine or replacement run"]
+#[ignore = "QN01 explicitly authorized fresh root only; no routine run or retained signer restart"]
 fn qn01_genuine_emitted_completion_owner_and_archive() {
     const PRINCIPAL: u64 = 49_000_000_000_000;
     const FEE: u64 = 100_000_000_000_000;
     const SELECTED: u64 = 4_100_000_000_000;
     let started = Instant::now();
-    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/s07-qn01-integration");
-    let root = parent.canonicalize().unwrap().join(format!(
-        "qn01-owner-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CEC_QN01_COMPONENT_ROOT").expect("explicit authorized absent root"),
+    );
+    assert!(root.is_absolute());
+    assert_eq!(
+        root.parent().unwrap().canonicalize().unwrap(),
+        root.parent().unwrap()
+    );
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     eprintln!(
         "S07_QN01 retained COMPONENT root={} budget_seconds=600",
@@ -2133,15 +2132,17 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
         .find(|p| *p != core.own_pool && state.commission_rate(*p).unwrap() == 0)
         .unwrap();
     let mut sender = qn_sender::Sender::new(&core, &root.join("later"), seeds[1]);
-    // First signed block consumes the sole full-history allowance. Never overwrite.
+    // Consume this selected attempt before its first signed block. A retained
+    // root cannot be reopened; any replacement requires its own authorization.
     qn_sender::private(
-        &parent.canonicalize().unwrap().join("signing-allowance"),
-        root.to_str().unwrap().as_bytes(),
+        &root.join("first-signing.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "first_height":1,"genesis":hex::encode(initial.genesis_hash()),
+            "initial_state":hex::encode(initial.state_hash()),
+            "unix_nanos":SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos().to_string()
+        })).unwrap(),
     );
-    eprintln!(
-        "S07_QN01_SIGNING_BEGINS allowance=1/1 root={}",
-        root.display()
-    );
+    eprintln!("S07_QN01_SIGNING_BEGINS root={}", root.display());
     core.apply(None); // H1 establishes the signed prefix for the funded proof.
     let liquid = sender
         .wallet
@@ -2228,6 +2229,7 @@ fn qn01_genuine_emitted_completion_owner_and_archive() {
     }
     let promised_entry = core.ledger.staking().unwrap().authority_at(7).unwrap();
     sender.bootstrap(&core);
+    sender.checkpoint_h5(&core, &change_note, FEE);
     let (fee_payment, remaining) = sender.payment(&core, &change_note, FEE);
     core.proof_count += 1;
     core.apply(Some(&fee_payment)); // H6: funded ordinary fee, old authority.
@@ -2608,8 +2610,12 @@ fn qn01_protected_sender_setup_before_signing() {
     sender.bootstrap(&core);
     assert_eq!(core.ledger.height(), 0);
     assert_eq!(sender.wallet.store.nam_notes(None, 16).unwrap().len(), 1);
+    // Capacity admission only: reserve the genesis note through the same
+    // sender path, without proving, releasing or signing a block.
+    let input = sender.wallet.store.nam_notes(None, 16).unwrap().remove(0);
+    let _intent = sender.preflight_payment(&core, &input, 100_000_000_000_000);
     qn_sender::private(
         &root.join("setup-result.json"),
-        b"{\"protected_initialization_and_publication\":true,\"signed_blocks\":0}",
+        b"{\"protected_initialization_and_publication\":true,\"sender_capacity_preflight\":true,\"signed_blocks\":0}",
     );
 }

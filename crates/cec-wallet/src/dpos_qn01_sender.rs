@@ -15,7 +15,10 @@ use cec_abci::{
     pndr_publication::{Authority, Floor},
     pndr_transport::{ArchiveCodec, UnixTransport},
 };
-use cec_core::{pndr_in_process::ComponentScope, pndr_publication::Capacity};
+use cec_core::{
+    pndr_in_process::ComponentScope,
+    pndr_publication::{Capacity, S28Local},
+};
 use cec_crypto::{
     NativeCrypto,
     pndr_contacts::ContactIssuer,
@@ -163,7 +166,10 @@ impl Sender {
         // Fixed policy time belongs only to this offline provider component;
         // consensus retains its existing scripted five-block epoch profile.
         let now = 1000;
-        let until = now + 1200;
+        // The ordinary capacity preflight requires the authenticated policy's
+        // full completion window. This is a fresh fixture term, not a change
+        // to provider policy, consensus time or any retained operation.
+        let until = now + S28Local::COMPLETION_SECONDS;
         let coordinator = crate::pndr_in_process::Coordinator::create(
             &pins.coordinator.path,
             pins.coordinator.hash(),
@@ -309,6 +315,34 @@ impl Sender {
             .unwrap();
         self.view = core.restore_protected_owner(&self.root, &self.wallet);
     }
+    pub fn checkpoint_h5(&mut self, core: &Core, input: &NamNoteData, fee: u64) {
+        assert_eq!(core.ledger.height(), 5);
+        assert_eq!(self.view.height(), 5);
+        assert_eq!(self.view.state_hash(), core.ledger.state_hash());
+        self.wallet
+            .store
+            .check_joint_selection(self.view.selection_hash())
+            .unwrap();
+        assert!(
+            self.wallet
+                .store
+                .nam_note(&input.nullifier)
+                .unwrap()
+                .as_ref()
+                == Some(input)
+        );
+        assert!(self.view.spend(&input.nullifier).unwrap().is_none());
+        let amount = input.opening().unwrap().amount;
+        assert_eq!(fee, 100_000_000_000_000);
+        assert_eq!(amount.checked_sub(fee), Some(999_599_999_999));
+        private(&self.root.join("h5-protected-selection.json"), &serde_json::to_vec(&serde_json::json!({
+            "height":5,"state_hash":hex::encode(self.view.state_hash()),
+            "selection":hex::encode(self.view.selection_hash()),"private_generation":self.wallet.store.generation(),
+            "input":hex::encode(input.nullifier),"commitment":hex::encode(input.commitment),
+            "input_atoms":amount,"fee_atoms":fee,"self_output_atoms":amount-fee
+        })).unwrap());
+        eprintln!("S07_QN01_H5_PROTECTED_SELECTION saved before H6 preparation");
+    }
     fn protect(
         &mut self,
         core: &Core,
@@ -337,11 +371,14 @@ impl Sender {
         )
         .unwrap()
     }
-    pub fn payment(&mut self, core: &Core, input: &NamNoteData, fee: u64) -> (Candidate, Opening) {
+    pub fn preflight_payment(
+        &mut self,
+        core: &Core,
+        input: &NamNoteData,
+        fee: u64,
+    ) -> crate::wallet_v2::pndr_send::PndrProofIntent {
         let _route = self.coordinator.route().unwrap();
-        let crypto = NativeCrypto::new();
-        let amount = input.opening().unwrap().amount - fee;
-        assert_eq!(amount, 999_599_999_999);
+        let amount = input.opening().unwrap().amount.checked_sub(fee).unwrap();
         let request = NamPaymentRequest {
             network: core.initial.context().network,
             legs: vec![NamPaymentLeg {
@@ -351,7 +388,7 @@ impl Sender {
             }],
             fee,
         };
-        let crate::wallet_v2::pndr_send::PndrBegin::Proof(mut intent) = self
+        let crate::wallet_v2::pndr_send::PndrBegin::Proof(intent) = self
             .wallet
             .pndr_begin_contact_send(
                 &mut self.view,
@@ -391,6 +428,17 @@ impl Sender {
             },
         )
         .unwrap();
+        intent
+    }
+    pub fn payment(&mut self, core: &Core, input: &NamNoteData, fee: u64) -> (Candidate, Opening) {
+        assert_eq!(fee, 100_000_000_000_000);
+        assert_eq!(
+            input.opening().unwrap().amount.checked_sub(fee),
+            Some(999_599_999_999)
+        );
+        let mut intent = self.preflight_payment(core, input, fee);
+        let _route = self.coordinator.route().unwrap();
+        let crypto = NativeCrypto::new();
         self.wallet.refresh_view(&mut self.view).unwrap();
         self.wallet
             .pndr_prepare_current_proof(
@@ -413,7 +461,7 @@ impl Sender {
         assert_eq!(outbox.outputs.len(), 1);
         assert_eq!(outbox.outputs[0].role, 1);
         let payload = cec_nam::private::Payload::decode(&outbox.outputs[0].payload).unwrap();
-        assert_eq!(payload.opening.amount, amount);
+        assert_eq!(payload.opening.amount, 999_599_999_999);
         let retained = self
             .wallet
             .store
@@ -512,6 +560,27 @@ impl Sender {
         let actual = self.wallet.store.nam_note(&notes[0]).unwrap().unwrap();
         assert!(!actual.internal);
         assert!(&actual.opening().unwrap() == expected);
+        let mut wrong_frame = self
+            .wallet
+            .store
+            .pndr_frames(&self.command)
+            .unwrap()
+            .unwrap()[0]
+            .note
+            .clone();
+        *wrong_frame.last_mut().unwrap() ^= 1;
+        let before_wrong_frame =
+            pndr_recovery::selected_financial_data(&mut self.wallet.store).unwrap();
+        assert!(
+            !self
+                .wallet
+                .pndr_test_authenticates_frame(&mut self.view, &wrong_frame, &self.open)
+                .unwrap_or(false)
+        );
+        assert!(
+            before_wrong_frame
+                == pndr_recovery::selected_financial_data(&mut self.wallet.store).unwrap()
+        );
         assert!(core.ledger.spends().contains_key(&input.nullifier));
         assert!(
             self.wallet
@@ -582,7 +651,8 @@ impl Sender {
             &serde_json::to_vec(&serde_json::json!({
             "height":core.ledger.height(),"fee":100_000_000_000_000u64,"remaining":expected.amount,
             "sender_history":true,"exact_candidate_and_frame":true,"input_spent":true,
-            "self_recipient_intake":true,"reopen":true,"exact_retry":true}))
+            "self_recipient_intake":true,"reopen":true,"exact_retry":true,
+            "stale_generation_refused":true,"wrong_frame_refused":true,"missing_frame_refused":true}))
             .unwrap(),
         );
         self.wallet = wallet;

@@ -7471,6 +7471,8 @@ pub(crate) fn preflight_scalar_capacity(
             request.sender_receiving_policy,
         )
     {
+        #[cfg(test)]
+        eprintln!("PNDR_SCALAR_CAPACITY refused=ENROLLMENT_BINDING");
         return Err(WalletError::RecoveryGuarded);
     }
     let now = u64::from_be_bytes(
@@ -7485,7 +7487,11 @@ pub(crate) fn preflight_scalar_capacity(
         24,
         &[],
         pair.capacity,
-    ))?;
+    ))
+    .inspect_err(|_| {
+        #[cfg(test)]
+        eprintln!("PNDR_SCALAR_CAPACITY refused=INVENTORY");
+    })?;
     let mut decoder = pndr_recovery::Decoder::new(&copies);
     let count = inventory_count(&mut decoder, pair.capacity)?;
     if count > pair.capacity.max_members() {
@@ -7516,7 +7522,11 @@ pub(crate) fn preflight_scalar_capacity(
         35,
         &body,
         pair.capacity,
-    ))?;
+    ))
+    .inspect_err(|_| {
+        #[cfg(test)]
+        eprintln!("PNDR_SCALAR_CAPACITY refused=WORKFLOW");
+    })?;
     let mut response = pndr_recovery::Decoder::new(&raw);
     if response.take(b"PNDRCURRENTCAPR\x02".len())? != b"PNDRCURRENTCAPR\x02"
         || response.array::<32>()? != pair.capacity.identity()
@@ -7539,6 +7549,8 @@ pub(crate) fn preflight_scalar_capacity(
     if !checked_s28_admission_time(origin, now, reported, fresh)
         || response.u64()? != inputs.required_until
     {
+        #[cfg(test)]
+        eprintln!("PNDR_SCALAR_CAPACITY refused=ADMISSION_TIME");
         return Err(WalletError::RecoveryGuarded);
     }
     check_current_capacity_counts(&mut response, observed, remaining, false)?;

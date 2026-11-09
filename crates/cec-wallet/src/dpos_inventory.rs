@@ -2352,8 +2352,7 @@ fn audit_ordinary_inventory(
         known_keys(store, suffix, &keys)?;
     }
     for prefix in [
-        b"p/nam-delivery/".as_slice(),
-        b"p/note",
+        b"p/note".as_slice(),
         b"p/swap-",
         b"p/s25-workflow/",
         b"p/child/",
