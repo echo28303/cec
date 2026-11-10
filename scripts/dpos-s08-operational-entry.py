@@ -180,21 +180,47 @@ def stop_native(process):
     need(process.wait(timeout=45) == 0, "P6_ORIGINAL_CLEAN_STOP")
 
 
-def stop_native_tail(owned, successor, survivors):
+def stop_native_tail(native, apps):
     # Keep the apps and peers live while the successor closes its guard.
-    deadline = time.monotonic() + 45
-    for process in (successor, *survivors):
-        if process.poll() is not None:
-            continue
+    started = time.monotonic()
+    deadline = started + 45
+    steps = []
+    outcome = "ORDERED"
+    for index, (label, process) in enumerate(native):
+        row = {"label": label, "term_seconds": None, "exit_code": None}
+        steps.append(row)
+        # This also checks the peers and apps immediately after the prior wait.
+        unavailable = [name for name, child in native[index:] + apps if child.poll() is not None]
+        if unavailable:
+            row["unavailable"] = unavailable
+            outcome = "EARLY_EXIT"
+            break
+        if time.monotonic() >= deadline:
+            outcome = "DEADLINE"
+            break
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=max(0.1, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
+            outcome = "TERM_MISSED"
             break
-    return owned.stop()
+        row["term_seconds"] = time.monotonic() - started
+        try:
+            row["exit_code"] = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            outcome = "DEADLINE"
+            break
+        row["wait_seconds"] = time.monotonic() - started
+        if row["wait_seconds"] > 45:
+            outcome = "DEADLINE"
+            break
+        if row["exit_code"] != 0:
+            outcome = "NATIVE_EXIT"
+            break
+    unavailable_apps = [label for label, process in apps if process.poll() is not None]
+    if outcome == "ORDERED" and unavailable_apps:
+        outcome = "EARLY_EXIT"
+    return {"outcome": outcome, "steps": steps, "unavailable_apps": unavailable_apps,
+            "elapsed_seconds": time.monotonic() - started}
 
 
 def collect(node, root):
@@ -441,11 +467,17 @@ def execute(root, store, build_id, build):
              "P6_INCOMPLETE_FIRST_FINANCIAL_CUT")
         collect(nodes[0], root)
         native_seconds = time.monotonic() - native_started
-        stopped = stop_native_tail(owned, successor, engines[1:])
+        ordered_stop = stop_native_tail(
+            [("engine-successor", successor), ("engine-1", engines[1]), ("engine-2", engines[2])],
+            [(f"app-{i}", process) for i, process in zip(LIVE, actors)],
+        )
+        save(root / "ordered-stop.json", ordered_stop)
+        stopped = owned.stop()
         save(root / "stopped.json", stopped)
         native_exits = {row["label"]: row["exit_code"] for row in stopped
                         if row["label"] in {"engine-0", "engine-1", "engine-2", "engine-successor"}}
-        clean_native_stop = len(native_exits) == 4 and all(code == 0 for code in native_exits.values())
+        clean_native_stop = (ordered_stop["outcome"] == "ORDERED" and len(native_exits) == 4
+                             and all(code == 0 for code in native_exits.values()))
         owned.finite("public-replay", app, 180, {"CEC_S08_OPERATIONAL_PHASE": "replay"})
         replay = read(root / "replay.json")
         need(replay["request_identity_hex"] == pop["id_hex"]
@@ -456,7 +488,7 @@ def execute(root, store, build_id, build):
              and replay["original_financial_keys_hex"] == financial["original_financial_keys_hex"],
              "P6_PUBLIC_AND_DURABLE_FINANCIAL_JOIN")
         result = {"status": "PASS" if clean_native_stop else "FAIL_NATIVE_CLEANUP",
-                  "native_entry": "PASS", "native_exits": native_exits,
+                  "native_entry": "PASS", "native_exits": native_exits, "ordered_stop": ordered_stop,
                   "build_id": build_id, "profile": PROFILE, "held": HELD,
                   "actual_quorum": cut_quorum, "accepted_height": accepted["accepted_height"],
                   "request_identity": pop["id_hex"], "floor": floor, "replay": replay,
