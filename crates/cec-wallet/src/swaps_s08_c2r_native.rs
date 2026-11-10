@@ -3,6 +3,242 @@
 use super::*;
 
 impl Run {
+    pub(super) fn unit2_consumption_reconcile(&self, target: u64) -> Check {
+        use crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryConsumed;
+        let (selected, selection_digest, supplement, supplement_digest) =
+            swaps_s08_unit2_query_context(&self.root)?;
+        need(
+            std::env::var("CEC_SWAPS_S08_PHASE").as_deref()
+                == Ok("startup-reissue-unit2-consumption-reconcile"),
+            "S08_UNIT2_QUERY_PHASE_ONLY",
+        )?;
+        let expected = &selected["context"]["expected"];
+        let native = hash(
+            expected["native_command_hex"]
+                .as_str()
+                .ok_or("S08_UNIT2_NATIVE")?,
+        )?;
+        let trade = hash(expected["trade_id_hex"].as_str().ok_or("S08_UNIT2_TRADE")?)?;
+        let command: [u8; 16] = ck(
+            ck(
+                hex::decode(
+                    expected["command_id_hex"]
+                        .as_str()
+                        .ok_or("S08_UNIT2_COMMAND")?,
+                ),
+                "S08_UNIT2_COMMAND_HEX",
+            )?
+            .try_into(),
+            "S08_UNIT2_COMMAND_LENGTH",
+        )?;
+        let fee_nf = hash(
+            expected["original_bob_fee_nullifier_hex"]
+                .as_str()
+                .ok_or("S08_UNIT2_FEE")?,
+        )?;
+        let query_file = selected["context"]["predecessor_query_file"]
+            .as_str()
+            .ok_or("S08_UNIT2_PREDECESSOR_QUERY_FILE")?;
+        need(
+            query_file.starts_with("c2r-consumption-reconciliation")
+                && query_file.ends_with("-before.json")
+                && query_file.len() <= 160
+                && query_file.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'
+                }),
+            "S08_UNIT2_PREDECESSOR_QUERY_SAFE_BASENAME",
+        )?;
+        let old_raw = read(&self.root.join(query_file), 1 << 20)?;
+        need(
+            selected["context"]["query_report_sha256"] == hex::encode(Sha256::digest(&old_raw)),
+            "S08_UNIT2_RETAINED_PREDECESSOR_QUERY_BYTES",
+        )?;
+        let old_query: Value = ck(
+            serde_json::from_slice(&old_raw),
+            "S08_UNIT2_PREDECESSOR_QUERY_DATA",
+        )?;
+        let old_consumed: SwapClaimRecoveryConsumed = ck(
+            serde_json::from_value(old_query["consumed_record"].clone()),
+            "S08_UNIT2_PREDECESSOR_CONSUMPTION_DATA",
+        )?;
+        let old_sha: Id = Sha256::digest(ck(
+            serde_json::to_vec(&old_consumed),
+            "S08_UNIT2_PREDECESSOR_CODEC",
+        )?)
+        .into();
+        need(
+            old_query["schema"] == "cec-swaps-s08-c2r-consumption-reconciliation-v1"
+                && old_query["source_bound"] == true
+                && old_query["status"] == "PASS"
+                && old_query["original_command_id"] == expected["command_id_hex"]
+                && old_query["native_command_hex"] == expected["native_command_hex"]
+                && old_query["trade_id_hex"] == expected["trade_id_hex"]
+                && old_query["consumed_record"]["proof_timeout_seconds"] == 1800
+                && old_query["consumed_record"]["attempt_timeout_seconds"] == 7200
+                && old_query["consumed_record_sha256"] == hex::encode(old_sha)
+                && selected["context"]["predecessor_consumption_sha256"] == hex::encode(old_sha)
+                && hex::encode(old_sha)
+                    == "6f879b11a688f2a978c017ebeb18b1ef2cedae1de5bafe381bf76d153cbfaa6a",
+            "S08_UNIT2_AUTHENTICATED_ORIGINAL_CONSUMPTION_DATA",
+        )?;
+        let config = self.config(1, target, true)?;
+        let started = Instant::now();
+        let mut owner = self.published(1, &config)?;
+        let services = self.services(&config)?;
+        if owner.view.height() < target {
+            ck(
+                services.advance_history(
+                    &mut owner.wallet,
+                    &mut owner.view,
+                    target,
+                    fees::phase_deadline()?,
+                ),
+                "S08_UNIT2_CURRENT_SIGNED_HISTORY",
+            )?;
+        }
+        // One child read authenticates its original row internally. Do not
+        // repeat that provider-backed predecessor/effective traversal here.
+        let (child, state) = ck(
+            owner.wallet.store.pndr_swap_claim_recovery_reissue(&native),
+            "S08_UNIT2_AUTHENTICATED_ACTIVE_CHILD",
+        )?
+        .ok_or("S08_UNIT2_ACTIVE_CHILD_REQUIRED")?;
+        let consumed = &child.consumed;
+        need(
+            child.predecessor == old_consumed.grant
+                && consumed.grant.trade == trade
+                && consumed.grant.base.binding.command == command
+                && consumed.grant.base.binding.native_command == native
+                && consumed.grant.completion.supplement
+                    == hash(
+                        selected["predecessor_supplement_sha256"]
+                            .as_str()
+                            .ok_or("S08_UNIT2_UNIT1_CLOCK_DIGEST")?,
+                    )?,
+            "S08_UNIT2_SAME_ORIGINAL_AND_ACTUAL_UNIT1_CHILD",
+        )?;
+        let child_sha: Id = Sha256::digest(ck(
+            serde_json::to_vec(&child),
+            "S08_UNIT2_ACTIVE_CHILD_CODEC",
+        )?)
+        .into();
+        let consumed_sha: Id = Sha256::digest(ck(
+            serde_json::to_vec(consumed),
+            "S08_UNIT2_ACTIVE_CONSUMPTION_CODEC",
+        )?)
+        .into();
+        // A signed outbox may now exist. Refusal to reconstruct unsigned
+        // preparation is an observation, never release or replacement authority.
+        let (private_preparation_matches_consumed, preparation_status) = match owner
+            .wallet
+            .store
+            .pndr_swap_claim_recovery_binding(command, native)
+        {
+            Ok(binding) => (
+                Some(binding.preparation == consumed.grant.base.binding.preparation),
+                "CHECKED",
+            ),
+            Err(_) => (None, "REFUSED"),
+        };
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&native),
+            "S08_UNIT2_ACTUAL_OUTBOX",
+        )?;
+        let intent = ck(
+            owner.wallet.store.intent_data(&native),
+            "S08_UNIT2_ORIGINAL_INTENT",
+        )?;
+        let request = ck(
+            owner.wallet.store.pndr_send_request(&native),
+            "S08_UNIT2_ORIGINAL_REQUEST",
+        )?
+        .ok_or("S08_UNIT2_ORIGINAL_REQUEST_REQUIRED")?;
+        let retained_trade = ck(
+            owner.wallet.store.swap_trade(&trade),
+            "S08_UNIT2_ORIGINAL_TRADE",
+        )?;
+        need(
+            retained_trade.id == trade
+                && retained_trade.escrow
+                    == hash(expected["escrow_hex"].as_str().ok_or("S08_UNIT2_ESCROW")?)?
+                && retained_trade.consumption
+                    == hash(
+                        expected["consumption_hex"]
+                            .as_str()
+                            .ok_or("S08_UNIT2_CONSUMPTION")?,
+                    )?
+                && intent.inputs == vec![fee_nf],
+            "S08_UNIT2_EXACT_RETAINED_MONEY_IDENTITIES",
+        )?;
+        let now = ck(services.trusted_now(), "S08_UNIT2_TRUSTED_OBSERVATION_TIME")?;
+        let policies_valid = owner
+            .wallet
+            .pndr_check_saved_creation(&request, now)
+            .is_ok();
+        let plan = request
+            .swap
+            .as_ref()
+            .ok_or("S08_UNIT2_ORIGINAL_SWAP_REQUEST")?;
+        let reservations_valid = owner
+            .wallet
+            .store
+            .check_swap_reservation(&intent, plan)
+            .is_ok();
+        let winner = ck(
+            owner.view.spend(&retained_trade.consumption),
+            "S08_UNIT2_ACTUAL_ESCROW_WINNER",
+        )?;
+        let fee_spent = ck(owner.view.spend(&fee_nf), "S08_UNIT2_ACTUAL_FEE_SPEND")?;
+        let fee_lock = ck(
+            owner.wallet.store.lock_data(&fee_nf),
+            "S08_UNIT2_ACTUAL_FEE_LOCK",
+        )?;
+        let witnesses_valid = owner
+            .wallet
+            .pndr_rebuild_nam_inputs(&mut owner.view, &intent)
+            .is_ok();
+        let digests = ck(
+            owner.wallet.store.swap_claim_binding_digests(&native),
+            "S08_UNIT2_ORIGINAL_BINDING_DIGESTS",
+        )?
+        .ok_or("S08_UNIT2_ORIGINAL_BINDINGS_REQUIRED")?;
+        let mut report = json!({"schema":"cec-swaps-s08-unit2-consumption-reconciliation-v1","status":"PASS","scope":"QUERY_ONLY","allowance_unit":2,
+            "source_bound":true,"selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),
+            "original_command_id":hex::encode(command),"native_command_hex":hex::encode(native),"trade_id_hex":hex::encode(trade),
+            "active_child":child,"active_child_sha256":hex::encode(child_sha),"consumed_record":consumed,"consumed_record_sha256":hex::encode(consumed_sha),
+            "consumed_grant_digest_hex":hex::encode(ck(consumed.grant.digest(),"S08_UNIT2_ACTIVE_GRANT_DIGEST")?),
+            "predecessor_original_consumption_sha256":hex::encode(old_sha),"predecessor_supplement_sha256":selected["predecessor_supplement_sha256"],
+            "current_mode":state,"current_height":owner.view.height(),"current_consensus_time":owner.view.consensus_time(),
+            "request_digest_hex":hex::encode(digests.0),"intent_digest_hex":hex::encode(digests.1),
+            "retained_preparation_digest_hex":hex::encode(consumed.grant.base.binding.preparation),
+            "private_preparation_matches_consumed":private_preparation_matches_consumed,"private_preparation_check":preparation_status,
+            "saved_policy_lifetimes":{"sender_until_unix":request.sender_until,"recipient_until_unix":request.legs.iter().map(|leg|leg.recipient.until).collect::<Vec<_>>(),"verified_at_unix":now,"valid":policies_valid,"check":if policies_valid{"CHECKED"}else{"REFUSED"}}});
+        let observations = json!({
+            "original_outbox_tx_hex":outbox.as_ref().map(|o|hex::encode(o.tx)),"transaction_id_hex":outbox.as_ref().map(|o|hex::encode(o.tx)),
+            "escrow_winner_hex":winner.map(hex::encode),"original_fee_spent_by_hex":fee_spent.map(hex::encode),
+            "original_fee_lock_present":fee_lock.is_some(),"original_fee_lock_valid":fee_lock.is_some_and(|lock|lock.original==native),
+            "original_reservations_valid":reservations_valid,"accepted_root_and_input_witnesses_valid":witnesses_valid,
+            "current_input_witness_check":if witnesses_valid{"CHECKED"}else{"REFUSED"},
+            "proof_dispatched":ck(owner.wallet.pndr_owner_proof_dispatched(native),"S08_UNIT2_ACTUAL_DISPATCH_MARKER")?,
+            "possibly_exposed":ck(owner.wallet.store.swap_exposed(&native),"S08_UNIT2_ACTUAL_EXPOSURE")?,
+            "native_ticket_state":"NOT_EXPOSED_BY_EXISTING_API","prior_financial_outcome":"UNKNOWN","prior_actor_report":"UNKNOWN",
+            "owner_actor_started":false,"financial_command_issued":false,"proof_jobs_started":0,"network_jobs_started":0,
+            "worker_job_counts_scope":"THIS_QUERY_ONLY_NO_OWNER_ACTOR","normal_owner_stop":true,
+            "elapsed_seconds":started.elapsed().as_secs_f64(),"current_query_deadline_monotonic_ns":supplement["action_deadline_monotonic_ns"]});
+        report
+            .as_object_mut()
+            .ok_or("S08_UNIT2_REPORT_OBJECT")?
+            .extend(
+                observations
+                    .as_object()
+                    .ok_or("S08_UNIT2_OBSERVATIONS_OBJECT")?
+                    .clone(),
+            );
+        drop(owner);
+        let label = self.unused_label("unit2-consumption-reconciliation")?;
+        save(&self.root.join(format!("{label}.json")), &report)
+    }
+
     pub(super) fn c2r_consumption_reconcile(&self, target: u64) -> Check {
         let (supplement, supplement_digest, selection_digest) = self.c2r_context()?;
         let expected = &supplement["expected"];

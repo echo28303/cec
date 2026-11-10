@@ -1177,6 +1177,9 @@ fn native_swaps_s08_phase() {
             "monitor-successor-reconcile" => run.s08_c1_monitor(target, false),
             "completion-authorize" => run.c2_authorize(target),
             "completion-continue" => run.c2_continue(target),
+            "startup-reissue-unit2-consumption-reconcile" => {
+                run.unit2_consumption_reconcile(target)
+            }
             "startup-reissue-preflight" => run.c2r_startup_reissue_preflight(target),
             "startup-reissue-continue" => run.c2r_startup_reissue_continue(target),
             "c2r-recovery-preflight" => run.c2r_recovery_preflight(target),

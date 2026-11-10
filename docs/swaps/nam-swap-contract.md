@@ -749,6 +749,15 @@ seconds to normal actor stop. Completion, financial and action deadlines stay
 independent. One fixed second software correction may retain that failed
 request/reply and the first correction under the same original clock.
 
+After an accepted Continue ends without a terminal actor report, keep its
+financial outcome unknown. The separately selected second authorized unit
+initially admits only `reconcile-unit2-query`: one direct owner/history read,
+with no actor, recovery permit, Continue or native-ready capability. Its new
+prospective clock leaves the first clock and consumed child unchanged. Report
+actual child, outbox, C/N and fee state, including presence or guarded refusals;
+query stop and zero-job counters describe this query only. They do not establish
+that the earlier attempt performed no proof work or authorize another proof.
+
 ## Selected S04 local scope and evidence boundary
 
 S04 selects only these exact roots beneath the retained swaps worktree:

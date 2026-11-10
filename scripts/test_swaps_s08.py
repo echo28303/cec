@@ -1772,4 +1772,168 @@ class StartupReissueControllerTests(unittest.TestCase):
                     with self.subTest(key=key),self.assertRaises(RuntimeError):journey.checked_startup_reissue_authorization(dict(report,**{key:value}),parent,selected)
 
 
+
+class Unit2QueryControllerTests(unittest.TestCase):
+    def scaffold(self,root):
+        save,old,owner,report=StartupReissueControllerTests.scaffold(self,root)
+        owner.update(user_authorization_quote='I authorize 3 more reissues',authorized_reissue_count=3,selected_reissue_ordinal=1)
+        save(journey.STARTUP_REISSUE_DECISION,owner)
+        old.update(journey.startup_reissue_prospective_bindings(root,root/old['context']['predecessor_query_file']))
+        old['context']['owner_decision_sha256']=journey.sha(root/journey.STARTUP_REISSUE_DECISION)
+        save(journey.STARTUP_REISSUE_SELECTION,old)
+        save(journey.STARTUP_REISSUE_SUPPLEMENT,dict(historical='expired unit1 clock; consumed child and financial UNKNOWN'))
+        roles={name:dict(path='/objects/'+name,sha256_hex=name) for name in journey.WORKERS|{'helper','supplemental_verifier'}}
+        roles['verifier']=dict(path='/objects/'+journey.C1_PRIMARY_SHA,sha256_hex=journey.C1_PRIMARY_SHA)
+        original=dict(roles=roles,runtime_build='old-runtime',worker_build='old-workers')
+        save(journey.STARTUP_REISSUE_EXECUTION_2,original)
+        decision=dict(schema='cec-swaps-s08-unit2-owner-decision-v1',explicit_owner_approval=True,scope='S08-UNIT2-QUERY_ONLY',
+            user_authorization_quote=owner['user_authorization_quote'],authorized_reissue_count=3,selected_reissue_ordinal=2,
+            predecessor_supplement_sha256=journey.sha(root/journey.STARTUP_REISSUE_SUPPLEMENT),budget_seconds=7200,action_seconds=6600,cleanup_reserve_seconds=600)
+        save(journey.UNIT2_DECISION,decision)
+        context=dict(old['context'],scope='QUERY_ONLY',allowance_unit=2,stopped=dict(native_records=208,absent_pids=[123,124],closed_ports=[19467],cleanup_sha256='stopped'),retained_files={})
+        corrected=copy.deepcopy(roles);corrected['wallet_test']=dict(path='/objects/query-sdk',sha256_hex='query-sdk')
+        value=dict(schema='cec-swaps-s08-unit2-query-selection-v1',root=str(root),scope='QUERY_ONLY',allowance_unit=2,offline_complete=True,
+            original_selection_sha256=journey.sha(root/journey.STARTUP_REISSUE_SELECTION),predecessor_supplement_sha256=journey.sha(root/journey.STARTUP_REISSUE_SUPPLEMENT),
+            execution_correction_sha256=journey.sha(root/journey.STARTUP_REISSUE_EXECUTION_2),owner_decision_sha256=journey.sha(root/journey.UNIT2_DECISION),context=context,
+            roles=corrected,supplemental_verifier=corrected['supplemental_verifier'])
+        save(journey.UNIT2_QUERY_SELECTION,value)
+        return save,value,decision
+
+    def test_unit2_new_clock_is_one_use_with_expired_unit1_passive_and_exact_query_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,decision=self.scaffold(root)
+            before={name:(root/name).read_bytes() for name in (journey.STARTUP_REISSUE_SELECTION,journey.STARTUP_REISSUE_SUPPLEMENT,journey.STARTUP_REISSUE_DECISION,journey.STARTUP_REISSUE_EXECUTION_2)}
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'startup_reissue_stopped',return_value=selected['context']['stopped']),mock.patch.object(journey,'validate_startup_reissue_supplement',side_effect=AssertionError('unit1 timer used')):
+                journey.unit2_query_selection()
+                parent=journey.start_unit2_query(selected)
+                self.assertEqual(parent['deadline_monotonic_ns']-parent['started_monotonic_ns'],7200*10**9)
+                self.assertEqual(parent['action_deadline_monotonic_ns']-parent['started_monotonic_ns'],6600*10**9)
+                with self.assertRaises(RuntimeError):journey.start_unit2_query(selected)
+                for key,value in [('boot_id','crossed'),('scope','FINANCIAL'),('selection_sha256','crossed'),('allowance_unit',3),('effective_ticks',0),('action_deadline_monotonic_ns',parent['action_deadline_monotonic_ns']+1)]:
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.validate_unit2_supplement(dict(parent,**{key:value}))
+                with self.assertRaises(RuntimeError):journey.validate_unit2_supplement(parent,now=parent['action_deadline_monotonic_ns'])
+                for key,value in [('explicit_owner_approval',False),('selected_reissue_ordinal',3),('user_authorization_quote','inferred')]:
+                    save(journey.UNIT2_DECISION,dict(decision,**{key:value}))
+                    with self.subTest(decision=key),self.assertRaises(RuntimeError):journey.unit2_decision()
+                save(journey.UNIT2_DECISION,decision)
+                bad=copy.deepcopy(selected);bad['roles']['verifier']=dict(path='/changed',sha256_hex='changed')
+                with self.assertRaises(RuntimeError):journey.unit2_query_selection(bad)
+            for name,raw in before.items():self.assertEqual((root/name).read_bytes(),raw)
+
+    def test_unit2_phase_core_and_executor_selection_cannot_enter_financial_or_old_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,decision=self.scaffold(root);calls=[]
+            class Capture:
+                deadline_ns=journey.time.monotonic_ns()+60*10**9
+                def call(self,label,argv,env,**options):
+                    calls.append((argv,env,options));folder=root/'capture';folder.mkdir(exist_ok=True)
+                    (folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored SWAPS_S08_PHASE_PASS');return folder
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'startup_reissue_stopped',return_value=selected['context']['stopped']),mock.patch.object(journey,'validate_startup_reissue_supplement',side_effect=AssertionError('expired unit1 timer used')):
+                journey.phase(Capture(),selected['roles'],'validate-profile')
+                self.assertFalse((root/journey.UNIT2_SUPPLEMENT).exists())
+                parent=journey.start_unit2_query(selected);capture=Capture();capture.deadline_ns=parent['action_deadline_monotonic_ns']
+                journey.phase(capture,selected['roles'],journey.UNIT2_QUERY_PHASE)
+                _,env,options=calls[-1];journey.require_c1_env(env)
+                self.assertIsNone(options['native_ready']);self.assertEqual(journey.selected_service_parent(),parent)
+                self.assertFalse(any(key.startswith('CEC_SWAPS_S08_STARTUP_REISSUE_') for key in env))
+                manifest=dict(query_only=True,unit2_query_selection_sha256=journey.sha(root/journey.UNIT2_QUERY_SELECTION),
+                    parent_sha256=journey.sha(root/journey.UNIT2_SUPPLEMENT),deadline_monotonic_ns=parent['action_deadline_monotonic_ns'])
+                journey.require_service_selection(manifest)
+                for phase in ('startup-reissue-continue','monitor-tick','completion-continue','command','transfer'):
+                    with self.subTest(phase=phase),self.assertRaises(RuntimeError):journey.require_c1_env(dict(env,CEC_SWAPS_S08_PHASE=phase))
+                for changes in ({'CEC_NAM_NATIVE_READY_NONCE':'forged'},{'CEC_SWAPS_S08_STARTUP_REISSUE_SUPPLEMENT':str(root/journey.STARTUP_REISSUE_SUPPLEMENT)}, {'CEC_NAM_PHASE_DEADLINE_NS':str(parent['action_deadline_monotonic_ns']+1)}):
+                    with self.subTest(changes=changes),self.assertRaises(RuntimeError):journey.require_c1_env(dict(env,**changes))
+                with self.assertRaises(RuntimeError):journey.phase(capture,selected['roles'],journey.UNIT2_QUERY_PHASE,native_ready=lambda _:None)
+                with self.assertRaisesRegex(RuntimeError,'EXPLICIT_QUERY_ACTION'):journey.Journey()
+
+    def test_unit2_source_denied_service_mounts_select_new_clock_and_only_public_lineage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,decision=self.scaffold(root)
+            def file(name):
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'fixture');return path
+            for name in ('owners.json','runtime.json','limits.json','original-owner-offline.json'):save(name,{})
+            for name in ('core/data','native/profile','q/routes'):(root/name).mkdir(parents=True,exist_ok=True)
+            for name in ('manifest.json','engine-genesis.json','pndr-local-authorization.json'):file('native/'+name)
+            for name in ('c.sock','enrollment','own-receive-enrollment','original-recovery-kit','sa/config','sb/config','ra/config','rb/config',
+                         'sa/m.sock','sb/m.sock','ra/m.sock','rb/m.sock'):file('q/'+name)
+            for name in ('clock','tools/bitcoin-cli','tools/bitcoind','w/bob/private','w/carol/private'):file(name)
+            prior=journey.read(root/journey.STARTUP_REISSUE_EXECUTION_2)
+            for name,pin in selected['roles'].items():
+                pin['path']=str(file('roles/'+name));prior['roles'][name]['path']=pin['path']
+            prior['roles']['wallet_test']['path']=str(file('roles/old-sdk'))
+            selected['supplemental_verifier']=selected['roles']['supplemental_verifier']
+            save(journey.STARTUP_REISSUE_EXECUTION_2,prior)
+            selected['execution_correction_sha256']=journey.sha(root/journey.STARTUP_REISSUE_EXECUTION_2)
+            evidence=file('host-only-private-evidence.json')
+            selected['context']['retained_files'][evidence.name]=journey.sha(evidence)
+            save(journey.UNIT2_QUERY_SELECTION,selected)
+            core=type('Core',(),dict(TOOLS=root/'tools'))()
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'startup_reissue_stopped',return_value=selected['context']['stopped']),mock.patch.object(journey,'core_module',return_value=core),mock.patch.object(journey,'validate_startup_reissue_supplement',side_effect=AssertionError('old startup clock selected')),mock.patch.object(journey,'validate_startup_reissue_execution',side_effect=AssertionError('old execution clock selected')):
+                parent=journey.start_unit2_query(selected)
+                args,view=journey.service_mounts(selected['roles'],query_only=True)
+                manifest=journey.read(view/'control/selection.json');journey.require_service_selection(manifest)
+                self.assertEqual(manifest['deadline_monotonic_ns'],parent['action_deadline_monotonic_ns'])
+                self.assertEqual(manifest['wallet'],selected['roles']['wallet_test'])
+                for name in (journey.UNIT2_QUERY_SELECTION,journey.UNIT2_SUPPLEMENT,journey.UNIT2_DECISION,journey.STARTUP_REISSUE_SUPPLEMENT):
+                    self.assertEqual((view/'root'/name).read_bytes(),(root/name).read_bytes())
+                for forbidden in ('w/bob','w/carol','original-note-selection.json','/proc/1/root'):
+                    self.assertFalse(any(forbidden in value for value in args),forbidden)
+                self.assertFalse((view/'root/w').exists())
+                self.assertFalse((view/'root'/evidence.name).exists())
+                evidence.unlink()  # Simulate the intentionally source-denied guest.
+                journey.require_service_selection(manifest)
+                journey.require_c1_env(dict(CEC_SWAPS_S08_PHASE=journey.UNIT2_QUERY_PHASE,
+                    CEC_SWAPS_S08_UNIT2_QUERY_SELECTION=str(root/journey.UNIT2_QUERY_SELECTION),
+                    CEC_SWAPS_S08_UNIT2_SUPPLEMENT=str(root/journey.UNIT2_SUPPLEMENT),
+                    CEC_NAM_PHASE_DEADLINE_NS=str(parent['action_deadline_monotonic_ns'])))
+                with self.assertRaises(FileNotFoundError):journey.unit2_query_selection()
+
+    def test_unit2_constructor_selects_current_roles_and_never_validates_expired_ancestor_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,decision=self.scaffold(root)
+            save('reviewed-plan.json',journey.default_plan());save('artifact-bindings.json',{})
+            provenance=dict(source_files={},cargo_locks={})
+            old_runtime=dict(roles={name:dict(sha256=name) for name in journey.RUNTIME},provenance=provenance)
+            old_workers=dict(roles={name:dict(sha256=selected['roles'][name]['sha256_hex']) for name in journey.WORKERS},provenance=provenance)
+            old_workers['roles']['wallet_test']=dict(sha256='wallet_test')
+            runtime=copy.deepcopy(old_runtime);workers=copy.deepcopy(old_workers);workers['roles']['wallet_test']=dict(sha256='query-sdk')
+            selected.update(runtime_build='new-runtime',worker_build='new-workers',supplemental_build='new-auditor')
+            save(journey.UNIT2_QUERY_SELECTION,selected)
+            save('runtime.json',dict(schema='cec-swaps-s08-runtime-v1',escrow_worker=selected['roles']['escrow']))
+            rows={'new-runtime':runtime,'new-workers':workers,'old-runtime':old_runtime,'old-workers':old_workers,
+                'new-auditor':dict(provenance=provenance,roles=dict(supplemental_verifier=dict(sha256='supplemental_verifier')))}
+            class Store:
+                def __init__(self,**unused):pass
+                def object(self,digest):return Path('/objects')/digest
+            def base_init(value):value.capture=type('Capture',(),{})()
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'startup_reissue_execution_selection',side_effect=AssertionError('expired unit1 execution selected')),mock.patch.object(journey,'validate_startup_reissue_supplement',side_effect=AssertionError('expired unit1 clock used')),mock.patch.object(journey,'module',return_value=type('Artifacts',(),dict(Store=Store))()),mock.patch.object(journey.base,'validated_build_selection',side_effect=lambda store,key:(None,rows[key])),mock.patch.object(journey.base.Journey,'__init__',base_init):
+                value=journey.Journey(unit2_query=True)
+                self.assertTrue(value.query_only);self.assertIsNone(value.startup_execution)
+                self.assertEqual(value.roles,selected['roles'])
+
+    def test_unit2_query_report_retains_unknown_active_child_and_never_infers_financial_permission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,decision=self.scaffold(root);save(journey.UNIT2_SUPPLEMENT,dict(clock='new'))
+            report=dict(schema='cec-swaps-s08-unit2-consumption-reconciliation-v1',source_bound=True,normal_owner_stop=True,
+                owner_actor_started=False,financial_command_issued=False,proof_jobs_started=0,network_jobs_started=0,
+                selection_sha256=journey.sha(root/journey.UNIT2_QUERY_SELECTION),supplement_sha256=journey.sha(root/journey.UNIT2_SUPPLEMENT),
+                original_command_id=journey.C1_COMMAND,native_command_hex=journey.C1_NATIVE_COMMAND,trade_id_hex=journey.C1_TRADE,
+                consumed_record={'consumed':'active child'},consumed_record_sha256='aa'*32,consumed_grant_digest_hex='bb'*32,
+                active_child={'state':'consumed'},active_child_sha256='cc'*32,predecessor_original_consumption_sha256='dd'*32,
+                private_preparation_matches_consumed=True,native_ticket_state='NOT_EXPOSED_BY_EXISTING_API',
+                original_outbox_tx_hex='actual-outbox',transaction_id_hex=None,escrow_winner_hex=None,original_fee_spent_by_hex=None)
+            save('core/service-view/root/unit2-consumption-reconciliation-before.json',report)
+            save('core/service-view/root/unit2-unrelated-private.json',dict(private='not a selected report'))
+            collector=journey.CoreService.__new__(journey.CoreService);collector.view=root/'core/service-view'
+            with mock.patch.object(journey,'ROOT',root):
+                with self.assertRaisesRegex(RuntimeError,'FRESH_QUERY_ONLY_REPORT_REQUIRED'):journey.load_unit2_reconciliation(0)
+                collector.collect()
+                self.assertEqual(journey.load_unit2_reconciliation(0),report)
+                self.assertFalse((root/'unit2-unrelated-private.json').exists())
+                collector.collect()  # Identical retained reports remain immutable.
+                save('unit2-consumption-reconciliation-before.json',dict(report,financial_command_issued=True))
+                with self.assertRaises(RuntimeError):journey.load_unit2_reconciliation(0)
+                incomplete=dict(report);del incomplete['active_child_sha256'];save('unit2-consumption-reconciliation-before.json',incomplete)
+                with self.assertRaises(RuntimeError):journey.load_unit2_reconciliation(0)
+
 if __name__=='__main__':unittest.main()
