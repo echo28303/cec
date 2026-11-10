@@ -505,3 +505,29 @@ The coordinator exposes local method scope and typed errors, keeps transient
 factor material inside one owned operation, and requires a new ceremony for
 later sensitive actions. Native host event subscriptions, NFC, other desktops,
 synced/platform passkeys and portable recovery are not qualified by this result.
+
+### S04 trusted development passkey adapter
+
+The dedicated [passkey provider](../../crates/cec-wallet/src/native_passkey.rs)
+and [packaged broker](../../crates/cec-wallet/passkey-broker/) extend the same
+native opening/action boundary. This is a trusted Chrome/GPM ceremony component,
+separate from ordinary wallet rendering. Its transient PRF output is encrypted
+directly to Rust; ordinary application DTOs cannot construct passkey material or
+receive the launch capability. Use native passkey opening and exact-action APIs,
+with the original lifecycle registered before prompts. Each later sensitive
+action freshly authenticates actual CURRENT. Do not expose the Rust credential
+union, broker file access or general loopback HTTP access to an ordinary renderer.
+
+[The S04 custody contract](LOCAL-CUSTODY.md#s04-development-passkey-boundary)
+describes direct passkey-only creation/Protect, independent OR methods, exact
+receipt/candidate continuation, cancellation cleanup and scoped removal. The RP
+is disposable-development `localhost`, with one native-retained exact loopback
+origin per ceremony. It is not an exclusive production RP. Owner account
+readiness belongs in provider-owned UI before a finite action; a browser support
+Boolean does not establish GPM readiness, PRF capability or financial custody.
+
+Whole S04 qualification remains incomplete until the support S04 report records
+real GPM saved-candidate decryption, separate-process selected financial reopening
+and a fresh exact action. Component checks, virtual authenticators and retained
+S03 hardware evidence cannot supply that claim. Portable package enrollment,
+destination recovery and S05 remain outside this local adapter.

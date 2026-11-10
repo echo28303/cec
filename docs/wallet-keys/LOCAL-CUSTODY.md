@@ -1,4 +1,4 @@
-# Local custody — W04/W05 S01A, S01B, S02 and S03
+# Local custody — W04/W05 S01A through S04
 
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
@@ -549,3 +549,113 @@ status separately. Neither an empty entry nor a device error changes mode or
 selects a different credential. A failed assertion retains a known descriptor
 for exact continuation; only a definitely pre-creation failure can abandon an
 empty enrollment reservation.
+
+## S04 development passkey boundary
+
+S04 adds one browser-mediated local method through
+[`native_passkey`](../../crates/cec-wallet/src/native_passkey.rs) and the
+[packaged ceremony broker](../../crates/cec-wallet/passkey-broker/).
+**Real Chrome/Google Password Manager qualification remains incomplete.**
+Implementation and component results must not be read as proof of a usable
+provider account, credential, PRF output or selected financial custody. The
+support S04 report records the actual executed scope and remaining prerequisite.
+
+The selected route is Google Chrome with Google Password Manager on Linux.
+Chrome, its task-owned profile/provider and the immutable broker join the trusted
+authentication boundary. The broker briefly receives WebAuthn PRF output and
+seals exactly 32 bytes directly to Rust. Rust derives the purpose-separated
+wrapping KEK and retains the independent DEK, financial material and native
+session/action authority. Neither a successful signature nor HPKE Base alone
+certifies the separately returned PRF. Actual vault decryption and this trusted
+channel are both necessary. Ordinary wallet rendering receives no broker launch
+capability, factor result, account credentials or reusable authentication flag.
+
+The development RP is `localhost`. Each attempt binds a native-owned exact
+`http://localhost:<port>` origin, peer, Host and required POST Origin, without a
+wildcard callback policy. The ephemeral port, challenge and receiver do not
+change the persistent method derivation. Localhost is shared with other local
+applications; this is disposable development enrollment, with no production
+application-exclusive RP, cross-desktop decryption or portable recovery claim.
+It neither relocates the location-bound vault nor reinterprets S03 credentials.
+The broker owns both `127.0.0.1` and `::1` on the same port before launch, even
+when the OS resolver returns only one family. Chromium's
+[localhost resolver](https://chromium.googlesource.com/chromium/src/+/HEAD/net/dns/host_resolver_manager.h)
+can supply both families; an unowned alternative must never receive the
+bootstrap. Failure to bind either family refuses the route.
+
+The controlled profile is distinct from ordinary browsing. No personal profile
+is copied, no unrelated running Chrome is reused, and no DevTools, automation
+endpoint or virtual authenticator is part of the real route. Account readiness
+must precede admission of a finite wallet action. The owner signs in and verifies
+only in provider-owned UI; CEC does not create accounts, configure/reset provider
+PINs or change account sync/recovery policy. Browser/provider unavailability
+never selects another method or converts custody to clear mode.
+
+Each launch uses a private exclusive bootstrap file, mode 0600 under an
+unpredictable mode-0700 native directory. Chrome's argv carries its nonsecret
+locator only. The file contains one-use submission authority, public routing and
+a public ephemeral receiver key; it contains no PRF, private receiver key, KEK or
+DEK. The bound page immediately removes its bootstrap fragment and acknowledges
+receipt so Rust can unlink the file. Failure cleanup also unlinks it. This
+provides no forensic browser-history or JavaScript-memory erasure guarantee.
+Immutable packaged code uses restrictive CSP, no-store and no-referrer, with no
+third-party scripts, frames, service workers or credential Web Storage.
+
+The fixed return suite is RFC 9180 HPKE Base, DHKEM(P-256, HKDF-SHA256),
+HKDF-SHA256 and AES-128-GCM (`0010/0001/0001`), using locked Rust `hpke 0.12.0`
+and packaged `@hpke/core 1.10.1`. Canonical AAD binds the original parent
+mutation/action, attempt, challenge, deadline, exact origin/RP, vault/slot,
+configuration/generation, purpose, credential, raw PRF input and framed exact
+assertion hash. Public registration receipts and encrypted assertion-secret
+completions are separate phases. Native code independently validates bounded
+clientData, authenticator data, ES256 COSE keys/signatures, UP/UV, credential/user
+binding and backup-state semantics. Missing or malformed PRF never supplies a
+wrapping key. Mutable BS/counters do not change descriptor/KDF/configuration
+identity; an available authenticated prior nonzero counter is checked for an
+anomaly rather than silently rewritten.
+
+A distinct `CECPK001` descriptor and vault mechanism 3/version 1 bind local scope,
+RP/origin policy, credential/public key, random user handle and persistent PRF
+seed/KDF salt. The raw versioned PRF input uses
+`CEC/S04/passkey/local-unlock/v1`; WebAuthn performs its specified transformation
+once. Rust HKDF uses `CEC/S04/passkey/local-unlock/KEK/v1`. S03 `CECHW001`, its
+hmac-secret interpretation, password bytes and Argon2id parameters retain their
+existing meanings. The closed internal factor cases share the existing vault
+mutation engine rather than introducing a provider registry or second vault.
+
+The original enrollment intent precedes registration. A known public receipt
+must be durable before any PRF evaluation. Unknown creation retains uncertainty;
+it is never authority to register a replacement. Candidate publication discards
+initial factor material and freshly authenticates the descriptor read from the
+actual saved candidate before selection. Exact continuation retains original
+credential, mutation, generation, candidate bytes, payload and unaffected slots.
+Add preserves DEK/epoch; explicit Protect intentionally rotates them.
+
+Native hosts call `NativeWallet::begin_open` and register its original
+`OpeningLifecycle` before passkey prompts. `NativeOpening::create_passkey`,
+`initialize_passkey` and `open_methods_passkey` supply the direct creation,
+genuine financial constructor and method-only reopening paths. Later
+`preview_passkey_method`, `change_passkey_method`,
+`change_passkey_method_with_passkey`, `change_method_passkey` and
+`authorize_sensitive_passkey` use the original wallet lifecycle/session/action.
+Each later sensitive action obtains a new ceremony and genuinely authenticates
+CURRENT; an opening result cannot be replayed through public generic credentials.
+Registered and saved-candidate continuations use `resume_registered_passkey_*`
+and `resume_interrupted_passkey_method*`, with their retained exact originals.
+`resume_created_passkey` reconciles the exact original direct-create candidate
+or selected lost reply, including its allocation, namespace, label and location;
+it never regenerates root or financial material. Fresh hardware CURRENT can
+enroll a passkey through `change_passkey_method_with_key`; fresh passkey CURRENT
+can enroll hardware through `change_hardware_method_with_passkey`. Their exact
+registered/candidate continuations retain the same cross-factor authentication.
+
+Cancellation immediately retires new secret/selection/session/grant authority.
+Bounded owned cleanup may retain a completed public registration receipt for the
+same admitted original, but never accepts a late secret as authority. Successful
+method mutation retires old interaction; pre-mutation failure preserves another
+valid session. Session timers remain None/None and the original 120-second action
+deadline is not renewed between prompts. Local removal deletes only a selected
+vault slot, preserving alternatives; it does not delete the provider credential
+or revoke copied backups. Final-method removal refuses unless the existing
+explicit Unprotect transition is selected. Local enrollment confers no portable
+package or destination recovery authority. S05 remains separate.

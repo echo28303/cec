@@ -33,6 +33,8 @@ mod nam_payments_native;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_hardware;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_passkey;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
@@ -164,6 +166,9 @@ pub enum WalletError {
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
     #[error(transparent)]
     Hardware(#[from] native_hardware::Error),
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    #[error(transparent)]
+    Passkey(#[from] native_passkey::Error),
     #[error("INVALID_CEC_ADDRESS")]
     Address,
     #[error("WRONG_NETWORK_OR_PROFILE")]

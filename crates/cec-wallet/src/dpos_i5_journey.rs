@@ -214,6 +214,8 @@ fn capacity_error_class(error: &crate::WalletError) -> &'static str {
     match error {
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
         WalletError::Hardware(_) => "hardware",
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        WalletError::Passkey(_) => "passkey",
         WalletError::Address => "address",
         WalletError::Network => "network",
         WalletError::Artifact => "artifact",

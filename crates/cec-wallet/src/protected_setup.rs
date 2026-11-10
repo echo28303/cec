@@ -4,6 +4,7 @@
 use crate::{
     Result, WalletError, local_vault as vault,
     native_hardware::{HardwareDescriptor, HardwareMaterial, HardwareReadback},
+    native_passkey::{PasskeyDescriptor, PasskeyMaterial, PasskeyReadback},
     pndr_owner_setup as setup,
     wallet_accounts::{AccountBinding, AllocatedAccount},
 };
@@ -38,6 +39,11 @@ pub enum Protection<'a> {
         operation_id: [u8; 32],
         readback: &'a dyn HardwareReadback,
     },
+    Passkey {
+        enrollment: &'a PasskeyMaterial,
+        operation_id: [u8; 32],
+        readback: &'a dyn PasskeyReadback,
+    },
 }
 pub enum Credential<'a> {
     Unprotected,
@@ -49,6 +55,10 @@ pub enum Credential<'a> {
         material: &'a HardwareMaterial,
         operation_id: [u8; 32],
     },
+    Passkey {
+        material: &'a PasskeyMaterial,
+        operation_id: [u8; 32],
+    },
 }
 impl Credential<'_> {
     fn unlock(&self) -> vault::Unlock<'_> {
@@ -57,8 +67,15 @@ impl Credential<'_> {
             Self::Hardware {
                 material,
                 operation_id,
-            } => vault::Unlock::Hardware {
+            } => vault::Unlock::Factor {
+                material: vault::FactorMaterial::Hardware(material),
+                operation_id: *operation_id,
+            },
+            Self::Passkey {
                 material,
+                operation_id,
+            } => vault::Unlock::Factor {
+                material: vault::FactorMaterial::Passkey(material),
                 operation_id: *operation_id,
             },
             Self::Password { slot, password } => vault::Unlock::Password {
@@ -90,13 +107,28 @@ pub enum MethodChange<'a> {
         operation_id: [u8; 32],
         readback: &'a dyn HardwareReadback,
     },
+    AddPasskey {
+        descriptor: &'a PasskeyDescriptor,
+        enrollment: Option<&'a PasskeyMaterial>,
+        operation_id: [u8; 32],
+        readback: &'a dyn PasskeyReadback,
+    },
     ProtectHardware {
         descriptor: &'a HardwareDescriptor,
         enrollment: Option<&'a HardwareMaterial>,
         operation_id: [u8; 32],
         readback: &'a dyn HardwareReadback,
     },
+    ProtectPasskey {
+        descriptor: &'a PasskeyDescriptor,
+        enrollment: Option<&'a PasskeyMaterial>,
+        operation_id: [u8; 32],
+        readback: &'a dyn PasskeyReadback,
+    },
     RemoveHardware {
+        slot: [u8; 16],
+    },
+    RemovePasskey {
         slot: [u8; 16],
     },
     Unprotect,
@@ -122,24 +154,53 @@ impl MethodChange<'_> {
                 enrollment,
                 operation_id,
                 readback,
-            } => vault::Change::AddHardware {
-                descriptor,
-                enrollment: *enrollment,
+            } => vault::Change::AddFactor {
+                descriptor: vault::FactorDescriptor::Hardware((*descriptor).clone()),
+                enrollment: enrollment.map(vault::FactorMaterial::Hardware),
                 operation_id: *operation_id,
-                readback: *readback,
+                readback: vault::FactorReadback::Hardware(*readback),
+            },
+            Self::AddPasskey {
+                descriptor,
+                enrollment,
+                operation_id,
+                readback,
+            } => vault::Change::AddFactor {
+                descriptor: vault::FactorDescriptor::Passkey((*descriptor).clone()),
+                enrollment: enrollment.map(vault::FactorMaterial::Passkey),
+                operation_id: *operation_id,
+                readback: vault::FactorReadback::Passkey(*readback),
             },
             Self::ProtectHardware {
                 descriptor,
                 enrollment,
                 operation_id,
                 readback,
-            } => vault::Change::ProtectHardware {
-                descriptor,
-                enrollment: *enrollment,
+            } => vault::Change::ProtectFactor {
+                descriptor: vault::FactorDescriptor::Hardware((*descriptor).clone()),
+                enrollment: enrollment.map(vault::FactorMaterial::Hardware),
                 operation_id: *operation_id,
-                readback: *readback,
+                readback: vault::FactorReadback::Hardware(*readback),
             },
-            Self::RemoveHardware { slot } => vault::Change::RemoveHardware { slot: *slot },
+            Self::ProtectPasskey {
+                descriptor,
+                enrollment,
+                operation_id,
+                readback,
+            } => vault::Change::ProtectFactor {
+                descriptor: vault::FactorDescriptor::Passkey((*descriptor).clone()),
+                enrollment: enrollment.map(vault::FactorMaterial::Passkey),
+                operation_id: *operation_id,
+                readback: vault::FactorReadback::Passkey(*readback),
+            },
+            Self::RemoveHardware { slot } => vault::Change::RemoveFactor {
+                slot: *slot,
+                passkey: false,
+            },
+            Self::RemovePasskey { slot } => vault::Change::RemoveFactor {
+                slot: *slot,
+                passkey: true,
+            },
             Self::Unprotect => vault::Change::Unprotect,
         }
     }
@@ -229,6 +290,7 @@ thread_local! {
 fn vault_error(error: vault::Error) -> WalletError {
     match error {
         vault::Error::Hardware(error) => WalletError::Hardware(error),
+        vault::Error::Passkey(error) => WalletError::Passkey(error),
         vault::Error::Busy => WalletError::Busy,
         vault::Error::Limit => WalletError::Limit,
         vault::Error::Authentication => WalletError::Encryption,
@@ -497,8 +559,14 @@ impl ProtectedSetup {
         Self::preflight_create(directory, id)?;
         setup::new_directory(directory)?;
         write_metadata(&directory.join(MARKER), &local_custody::marker_bytes(id))?;
-        vault::Vault::begin_hardware_create(&directory.join(VAULT_DIRECTORY), id, slot, operation)
-            .map_err(vault_error)
+        vault::Vault::begin_factor_create(
+            false,
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            slot,
+            operation,
+        )
+        .map_err(vault_error)
     }
     /// Resume a known registration only while no vault payload, candidate or
     /// dependent setup state exists. Creation repeats this check before secrets.
@@ -523,6 +591,10 @@ impl ProtectedSetup {
             operation,
         )
         .map_err(vault_error)
+        .and_then(|d| match d {
+            vault::FactorDescriptor::Hardware(d) => Ok(d),
+            _ => Err(WalletError::RecoveryGuarded),
+        })
     }
     pub(crate) fn record_hardware_create_descriptor(
         directory: &Path,
@@ -535,7 +607,7 @@ impl ProtectedSetup {
         vault::Vault::record_hardware_create_descriptor(
             &directory.join(VAULT_DIRECTORY),
             id,
-            descriptor,
+            &vault::FactorDescriptor::Hardware(descriptor.clone()),
             operation,
         )
         .map_err(vault_error)
@@ -560,6 +632,10 @@ impl ProtectedSetup {
             operation,
         )
         .map_err(vault_error)
+        .and_then(|d| match d {
+            vault::FactorDescriptor::Hardware(d) => Ok(d),
+            _ => Err(WalletError::RecoveryGuarded),
+        })
     }
     pub(crate) fn abandon_hardware_create(
         directory: &Path,
@@ -599,7 +675,7 @@ impl ProtectedSetup {
         operation: Id,
     ) -> Result<()> {
         self.vault
-            .begin_hardware_enrollment(mutation, generation, slot, operation)
+            .begin_factor_enrollment(false, mutation, generation, slot, operation)
             .map_err(vault_error)
     }
     pub(crate) fn record_hardware_descriptor(
@@ -610,7 +686,12 @@ impl ProtectedSetup {
         operation: Id,
     ) -> Result<()> {
         self.vault
-            .record_hardware_descriptor(mutation, generation, descriptor, operation)
+            .record_hardware_descriptor(
+                mutation,
+                generation,
+                &vault::FactorDescriptor::Hardware(descriptor.clone()),
+                operation,
+            )
             .map_err(vault_error)
     }
     pub(crate) fn abandon_hardware_enrollment(
@@ -640,9 +721,226 @@ impl ProtectedSetup {
             candidate,
         )
         .map_err(vault_error)
+        .and_then(|d| match d {
+            vault::FactorDescriptor::Hardware(d) => Ok(d),
+            _ => Err(WalletError::RecoveryGuarded),
+        })
     }
     pub fn hardware_descriptor(&self, slot: [u8; 16]) -> Result<HardwareDescriptor> {
-        self.vault.hardware_descriptor(slot).map_err(vault_error)
+        self.vault
+            .hardware_descriptor(slot)
+            .map_err(vault_error)
+            .and_then(|d| match d {
+                vault::FactorDescriptor::Hardware(d) => Ok(d),
+                _ => Err(WalletError::RecoveryGuarded),
+            })
+    }
+    pub fn begin_passkey_create(
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        operation: Id,
+    ) -> Result<()> {
+        Self::preflight_create(directory, id)?;
+        setup::new_directory(directory)?;
+        write_metadata(&directory.join(MARKER), &local_custody::marker_bytes(id))?;
+        vault::Vault::begin_factor_create(
+            true,
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            slot,
+            operation,
+        )
+        .map_err(vault_error)
+    }
+    /// Resume a known registration only while no vault payload, candidate or
+    /// dependent setup state exists. Creation repeats this check before secrets.
+    pub(crate) fn preflight_registered_passkey_create(
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        operation: Id,
+    ) -> Result<PasskeyDescriptor> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        for entry in fs::read_dir(directory).map_err(|_| WalletError::Io)? {
+            let name = entry.map_err(|_| WalletError::Io)?.file_name();
+            if name != MARKER && name != VAULT_DIRECTORY {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        vault::Vault::preflight_registered_hardware_create(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            slot,
+            operation,
+        )
+        .map_err(vault_error)
+        .and_then(|d| match d {
+            vault::FactorDescriptor::Passkey(d) => Ok(d),
+            _ => Err(WalletError::RecoveryGuarded),
+        })
+    }
+    pub(crate) fn record_passkey_create_descriptor(
+        directory: &Path,
+        id: Id,
+        descriptor: &PasskeyDescriptor,
+        operation: Id,
+    ) -> Result<()> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        vault::Vault::record_hardware_create_descriptor(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            &vault::FactorDescriptor::Passkey(descriptor.clone()),
+            operation,
+        )
+        .map_err(vault_error)
+    }
+    /// Exact public descriptor receipt for continuation; not opening authority.
+    pub fn locked_passkey_enrollment_descriptor(
+        directory: &Path,
+        id: Id,
+        mutation: Id,
+        generation: u64,
+        slot: [u8; 16],
+        operation: Id,
+    ) -> Result<PasskeyDescriptor> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        vault::Vault::locked_enrollment_descriptor(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            mutation,
+            generation,
+            slot,
+            operation,
+        )
+        .map_err(vault_error)
+        .and_then(|d| match d {
+            vault::FactorDescriptor::Passkey(d) => Ok(d),
+            _ => Err(WalletError::RecoveryGuarded),
+        })
+    }
+    pub(crate) fn abandon_passkey_create(
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        operation: Id,
+    ) -> Result<()> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        for entry in fs::read_dir(directory).map_err(|_| WalletError::Io)? {
+            let name = entry.map_err(|_| WalletError::Io)?.file_name();
+            if name != MARKER && name != VAULT_DIRECTORY {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        vault::Vault::abandon_hardware_create(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            slot,
+            operation,
+        )
+        .map_err(vault_error)?;
+        fs::remove_file(directory.join(MARKER)).map_err(|_| WalletError::Io)?;
+        File::open(directory)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| WalletError::Io)?;
+        fs::remove_dir(directory).map_err(|_| WalletError::Io)?;
+        File::open(directory.parent().ok_or(WalletError::Permissions)?)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| WalletError::Io)
+    }
+    pub(crate) fn begin_passkey_enrollment(
+        &self,
+        mutation: Id,
+        generation: u64,
+        slot: [u8; 16],
+        operation: Id,
+    ) -> Result<()> {
+        self.vault
+            .begin_factor_enrollment(true, mutation, generation, slot, operation)
+            .map_err(vault_error)
+    }
+    pub(crate) fn record_passkey_descriptor(
+        &self,
+        mutation: Id,
+        generation: u64,
+        descriptor: &PasskeyDescriptor,
+        operation: Id,
+    ) -> Result<()> {
+        self.vault
+            .record_hardware_descriptor(
+                mutation,
+                generation,
+                &vault::FactorDescriptor::Passkey(descriptor.clone()),
+                operation,
+            )
+            .map_err(vault_error)
+    }
+    pub(crate) fn abandon_passkey_enrollment(
+        &self,
+        mutation: Id,
+        generation: u64,
+        slot: [u8; 16],
+        operation: Id,
+    ) -> Result<()> {
+        self.vault
+            .cancel_hardware_enrollment(mutation, generation, slot, operation)
+            .map_err(vault_error)
+    }
+    /// Locked public metadata is untrusted until a genuine vault unwrap.
+    pub fn locked_passkey_descriptor(
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        candidate: bool,
+    ) -> Result<PasskeyDescriptor> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        vault::Vault::locked_hardware_descriptor(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            slot,
+            candidate,
+        )
+        .map_err(vault_error)
+        .and_then(|d| match d {
+            vault::FactorDescriptor::Passkey(d) => Ok(d),
+            _ => Err(WalletError::RecoveryGuarded),
+        })
+    }
+    pub(crate) fn locked_passkey_resume_descriptor(
+        directory: &Path,
+        id: Id,
+        mutation: Id,
+        generation: u64,
+        slot: [u8; 16],
+    ) -> Result<PasskeyDescriptor> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        vault::Vault::locked_resume_descriptor(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            mutation,
+            generation,
+            slot,
+        )
+        .map_err(vault_error)
+        .and_then(|d| match d {
+            vault::FactorDescriptor::Passkey(d) => Ok(d),
+            _ => Err(WalletError::RecoveryGuarded),
+        })
+    }
+    pub fn passkey_descriptor(&self, slot: [u8; 16]) -> Result<PasskeyDescriptor> {
+        self.vault
+            .hardware_descriptor(slot)
+            .map_err(vault_error)
+            .and_then(|d| match d {
+                vault::FactorDescriptor::Passkey(d) => Ok(d),
+                _ => Err(WalletError::RecoveryGuarded),
+            })
     }
 
     /// Continue one authenticated pending INITIALIZATION payload transition.
@@ -725,6 +1023,21 @@ impl ProtectedSetup {
                 if &saved != enrollment.descriptor() {
                     return Err(WalletError::RecoveryGuarded);
                 }
+            } else if let Protection::Passkey {
+                enrollment,
+                operation_id,
+                ..
+            } = &protection
+            {
+                let saved = Self::preflight_registered_passkey_create(
+                    directory,
+                    id,
+                    enrollment.descriptor().slot_id(),
+                    *operation_id,
+                )?;
+                if &saved != enrollment.descriptor() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
             } else {
                 return Err(WalletError::RecoveryGuarded);
             }
@@ -772,10 +1085,19 @@ impl ProtectedSetup {
                 enrollment,
                 operation_id,
                 readback,
-            } => vault::Protection::Hardware {
+            } => vault::Protection::Factor {
+                enrollment: vault::FactorMaterial::Hardware(enrollment),
+                operation_id,
+                readback: vault::FactorReadback::Hardware(readback),
+            },
+            Protection::Passkey {
                 enrollment,
                 operation_id,
                 readback,
+            } => vault::Protection::Factor {
+                enrollment: vault::FactorMaterial::Passkey(enrollment),
+                operation_id,
+                readback: vault::FactorReadback::Passkey(readback),
             },
             Protection::Password { slot, password } => {
                 vault::Protection::Password { slot, password }
@@ -794,6 +1116,68 @@ impl ProtectedSetup {
             vault,
         })
     }
+    pub(crate) fn resume_created_passkey(
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        operation: Id,
+        readback: &dyn PasskeyReadback,
+        allocation_id: Id,
+        namespace: Id,
+        label: &str,
+    ) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        for entry in fs::read_dir(directory).map_err(|_| WalletError::Io)? {
+            let name = entry.map_err(|_| WalletError::Io)?.file_name();
+            if name != MARKER && name != VAULT_DIRECTORY {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let vault=vault::Vault::resume_created_passkey(&directory.join(VAULT_DIRECTORY),id,slot,operation,readback,|bytes|{
+            let data:Payload=serde_json::from_slice(bytes).map_err(|_|vault::Error::Invalid)?;
+            if data.version!=1 || data.vault_id!=id || data.location!=location(directory) || data.allocation.request_id!=allocation_id || data.allocation.expected_generation!=0 || data.catalog_phase!=CatalogPhase::NeverCreated || data.catalog_expected.is_some() || data.allocation_receipt.is_some() || data.material.is_some() || !matches!(&data.allocation.action,Action::Allocate{version:DerivationVersion::DevV1,namespace:n,label:l} if *n==namespace && l==label) {return Err(vault::Error::Authentication)}
+            Ok(())
+        }).map_err(vault_error)?;
+        let this = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        this.load()?;
+        Ok(this)
+    }
+    /// Restricted receipt-known continuation; callers first prove the exact
+    /// retained registration ownership and never use it as ordinary opening.
+    pub(crate) fn open_registered_passkey_resume(
+        directory: &Path,
+        id: Id,
+        current: Credential<'_>,
+    ) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        if directory
+            .join(VAULT_DIRECTORY)
+            .join("CANDIDATE")
+            .try_exists()
+            .map_err(|_| WalletError::Io)?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let vault = vault::Vault::open_for_initialization_resume(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            current.unlock(),
+        )
+        .map_err(vault_error)?;
+        let this = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        this.load()?;
+        Ok(this)
+    }
     pub fn open(directory: &Path, id: Id, current: Credential<'_>) -> Result<Self> {
         setup::private_directory(directory)?;
         require_marker(directory, id)?;
@@ -806,6 +1190,27 @@ impl ProtectedSetup {
         };
         this.load()?;
         Ok(this)
+    }
+    pub(crate) fn locked_passkey_context(
+        directory: &Path,
+        id: Id,
+        candidate: bool,
+    ) -> Result<(u64, Id)> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        vault::Vault::locked_context(&directory.join(VAULT_DIRECTORY), id, candidate)
+            .map_err(vault_error)
+    }
+    pub(crate) fn passkey_create_context(
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        operation: Id,
+    ) -> Result<(u64, Id)> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        vault::Vault::intent_context(&directory.join(VAULT_DIRECTORY), id, slot, operation)
+            .map_err(vault_error)
     }
     pub fn generation(&self) -> u64 {
         self.vault.generation()
@@ -1860,3 +2265,7 @@ mod tests {
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 #[path = "native_hardware_tests.rs"]
 mod native_hardware_tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[path = "protected_setup_passkey_tests.rs"]
+mod passkey_tests;

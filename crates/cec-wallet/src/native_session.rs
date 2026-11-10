@@ -28,6 +28,9 @@ use zeroize::Zeroizing;
 #[path = "native_session_hardware.rs"]
 mod hardware;
 pub use hardware::HardwareScope;
+#[path = "native_session_passkey.rs"]
+mod passkey;
+pub use passkey::PasskeyScope;
 #[path = "native_session_open.rs"]
 mod opening;
 pub use opening::{NativeOpening, OpeningLifecycle};
@@ -410,7 +413,10 @@ impl NativeWallet {
         preview: &ActionPreview,
         current: Credential<'_>,
     ) -> Result<WireAuthorization> {
-        if matches!(current, Credential::Hardware { .. }) {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
             return Err(WalletError::RecoveryGuarded);
         }
         self.authorize_sensitive_current(session, preview, current)
@@ -523,6 +529,13 @@ fn borrow_credential<'a>(current: &'a Credential<'a>) -> Credential<'a> {
             material,
             operation_id: *operation_id,
         },
+        Credential::Passkey {
+            material,
+            operation_id,
+        } => Credential::Passkey {
+            material,
+            operation_id: *operation_id,
+        },
     }
 }
 
@@ -536,6 +549,9 @@ pub enum MethodKind {
     AddHardware,
     ProtectHardware,
     RemoveHardware,
+    AddPasskey,
+    ProtectPasskey,
+    RemovePasskey,
 }
 pub struct MethodPreview {
     id: Id,
@@ -583,6 +599,8 @@ enum OwnedMethod {
     Unprotect,
     Hardware { slot: [u8; 16], protect: bool },
     RemoveHardware([u8; 16]),
+    Passkey { slot: [u8; 16], protect: bool },
+    RemovePasskey([u8; 16]),
 }
 impl OwnedMethod {
     fn capture(change: MethodChange<'_>) -> Result<Self> {
@@ -601,8 +619,12 @@ impl OwnedMethod {
             MethodChange::Protect { slot, password: p } => Self::Protect(slot, password(p)?),
             MethodChange::Unprotect => Self::Unprotect,
             MethodChange::RemoveHardware { slot } => Self::RemoveHardware(slot),
+            MethodChange::RemovePasskey { slot } => Self::RemovePasskey(slot),
             // Device enrollment must follow admission of its original native action.
-            MethodChange::AddHardware { .. } | MethodChange::ProtectHardware { .. } => {
+            MethodChange::AddHardware { .. }
+            | MethodChange::ProtectHardware { .. }
+            | MethodChange::AddPasskey { .. }
+            | MethodChange::ProtectPasskey { .. } => {
                 return Err(WalletError::RecoveryGuarded);
             }
         })
@@ -624,7 +646,10 @@ impl OwnedMethod {
             },
             Self::Unprotect => MethodChange::Unprotect,
             Self::RemoveHardware(slot) => MethodChange::RemoveHardware { slot: *slot },
-            Self::Hardware { .. } => return Err(WalletError::RecoveryGuarded),
+            Self::RemovePasskey(slot) => MethodChange::RemovePasskey { slot: *slot },
+            Self::Hardware { .. } | Self::Passkey { .. } => {
+                return Err(WalletError::RecoveryGuarded);
+            }
         })
     }
     fn projection(&self) -> (MethodKind, Option<[u8; 16]>) {
@@ -643,6 +668,15 @@ impl OwnedMethod {
                 Some(*slot),
             ),
             Self::RemoveHardware(slot) => (MethodKind::RemoveHardware, Some(*slot)),
+            Self::Passkey { slot, protect, .. } => (
+                if *protect {
+                    MethodKind::ProtectPasskey
+                } else {
+                    MethodKind::AddPasskey
+                },
+                Some(*slot),
+            ),
+            Self::RemovePasskey(slot) => (MethodKind::RemovePasskey, Some(*slot)),
         }
     }
 }
@@ -722,7 +756,10 @@ impl NativeWallet {
         preview: &MethodPreview,
         current: Credential<'_>,
     ) -> Result<()> {
-        if matches!(current, Credential::Hardware { .. }) {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
             return Err(WalletError::RecoveryGuarded);
         }
         self.change_method_current(session, preview, current)
@@ -777,7 +814,10 @@ impl NativeWallet {
         preview: &MethodPreview,
         current: Credential<'_>,
     ) -> Result<()> {
-        if matches!(current, Credential::Hardware { .. }) {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
             return Err(WalletError::RecoveryGuarded);
         }
         // This is original-only continuation: a guarded CANDIDATE can revoke

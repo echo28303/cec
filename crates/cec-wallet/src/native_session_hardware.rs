@@ -74,7 +74,7 @@ impl HardwareReadback for BoundReadback<'_> {
         (self.check)()
     }
 }
-fn admitted_check(cancelled: &AtomicBool, deadline: Instant) -> provider::Result<()> {
+pub(super) fn admitted_check(cancelled: &AtomicBool, deadline: Instant) -> provider::Result<()> {
     if cancelled.load(Ordering::Acquire) {
         return Err(provider::Error::Cancelled);
     }
@@ -200,12 +200,15 @@ impl NativeWallet {
         current: Credential<'_>,
         hint: DeviceHint,
     ) -> Result<()> {
-        if matches!(current, Credential::Hardware { .. }) {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
             return Err(WalletError::RecoveryGuarded);
         }
         self.change_hardware_method_current(session, preview, current, hint)
     }
-    fn change_hardware_method_current(
+    pub(super) fn change_hardware_method_current(
         &mut self,
         session: &Session,
         preview: &MethodPreview,
