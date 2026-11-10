@@ -1232,6 +1232,120 @@ No cancellation, forced source retention, unbonding, recapitalization, new cohor
 debt erasure or precision amendment is selected. The P5 support report records
 the consolidated missing witness/lemma and conditional owner decision.
 
+### S07-P6 last-quantum and destination collateral gate
+
+P6 narrows the two open gates; **Z1 (X_E=0) and Z2 (B_E=S_E=0) remain
+UNRESOLVED for the full supported emitted-move domain**. No runtime policy
+changes. Its new regressions are explicitly DATA, not genuine emitted-zero
+witnesses, and do not reopen the completed positive QN01/eligibility campaigns.
+
+**Actual collection, not a current-balance percentage.** `economic_assess`
+uses the authenticated beginning-of-attribution-height snapshot. For event k,
+let R[k,o] be origin o's historical assets in that snapshot and roots[k,o] its
+then-bonded public branches. The event nominal is `floor(sum(R[k,o])/20)`;
+`apportion` assigns that integer nominal once across origins. Collection takes
+`d=min(assessed-collected,C)`, where C is the current cash in that origin's
+Bonded/Held/Reserve descendants of those roots, across all pools. It apportions d
+over their current assets, advances collected once, and credits actual Treasury
+once. Pending, Paid, Terminal and released carries are not that collateral.
+An origin's unrelated roots are not collateral for this event. Later independent
+events use their own scopes and canonical event order; do not multiply one debt
+by its number of descendants or add assessed debt to available money.
+
+After a complete collection, an unpaid liability has **zero cash in every covered
+collateral descendant**. Thus an already-positive H branch is not simultaneously
+cash collateral for an unpaid old liability. This local result does not bound a
+new H+1 assessment or the allocation effects of other roots/pools. A new debt
+cannot be substituted by an assumed 5% of each current branch.
+
+For one collection row with assets A and total covered cash C>0, its debit is
+either `floor(d*A/C)` or its ceiling. Consequently the surviving assets are at
+least `floor((C-d)*A/C)`. This is a per-collection conditional bound, not a proof
+of C from historical R, and not a bound on subsequent integer revaluation.
+Exit maturity/strict liability clearance and move anti-chaining retain their
+original seven-/six-day clocks. For an attribution time at least the authenticated
+reference time, a descendant exit after that cut cannot pay before a timely
+event. That fact alone does not bound prior collections, rewards or allocations
+over the remaining roots.
+
+**Coverage alone does not preserve a bonded quantum.**
+`s07_p6_rounding_and_covered_last_quantum_data` starts an independent SelfBond
+origin at 20 native atoms (81920 quanta), snapshots that actual basis, and uses
+public split helpers to leave one bonded quantum, eighteen held quanta and one
+held branch of 81901. All 81920 remain collectible. The one 4096-quantum event
+debits the large branch by 4095 and the bonded branch by one under canonical
+remainder ties. Its B=S=0, private shares=1 and held assets=77824; debt=0 and
+stock including Treasury remains 81920. Without the splits, the same assessment
+leaves positive branch assets 77824 but a one-unit private portion floors to zero.
+This disproves per-branch survival from full coverage, including an independent
+operator origin. The split prefix is below H's operator minimum, contains no
+owner/evidence verification or H emission, and is **not** Z1/Z2 reachability.
+
+**Revaluation needs its own bound.** The same helper test funds six at-par roots
+with native-atom weights (1500,1500,900,500,500,200). Increasing the total reward
+from 25 to 26 quanta lowers a 500-atom root's allocation from `500*Q+3` to
+`500*Q+2`. Private one-unit value stays one in this example. Positive reward
+does not prove monotone rounded A. The guard uses nested origin/branch/private
+floors, not this rounded award. Fixed economic weights and a nondecreasing B/S
+preserve those floors; any quantization, new issuance, full departure or public
+split requires the corresponding transition argument. A partial public take
+rebases first and leaves `A-floor(A*v/U)` assets over `U-v` private units, so
+that residual ratio cannot fall at the split itself. This does not equate H's
+projected book with the actual E book.
+
+**Exact Z1 obligation.** At valuation, `economic_portions`/`economic_branch`
+map each valid portion to (A_i,u_i,U_i); X is exactly
+`sum(floor(A_i*u_i/U_i))`, zero iff every `A_i*u_i<U_i`. Direct delegation moves
+have one funding-origin portion; commission-prefix SelfBond cannot request a
+move. For a fixed one-portion prefix independent of u, let L_H be the branch
+nested floor and U_H its private denominator in the *evolving H projection*,
+after earlier projected E work; K is the actual chronological H+1 reward-ceiling
+guard. A necessary H interval starts at `ceil(K*U_H/L_H)` (L_H>0). Actual E has
+its own (A_E,U_E) after collection, due entries and earlier canonical moves.
+For A_E>0 its zero interval ends at `floor((U_E-1)/A_E)`; for A_E=0 it includes
+every positive portion. Proving the intervals disjoint, or authenticating an
+admitted point in their intersection, is the remaining discriminator. In
+particular a general exclusion needs the transfer inequality
+`A_E*ceil(K*U_H/L_H)>=U_E`, with the actual mapping and independence conditions,
+not merely positive pool assets or an unrounded entitlement.
+
+`s07_p6_exact_last_quantum_emission_interval_data` establishes this comparison
+for one initialized prefix with ordinary funded reducer rewards and a first
+source event: H=5, E=7, U=4096000000000000, L_H=4096081919999999, K=1000.
+The actual guard refuses u=999 and emits u=1000. The actual ref-1 origin basis
+is 4096000000000000; assessed=collected=204800000000000, debt=0. Before E,
+A_E=3891298304000000 and U_E=U, so the entire zero interval u<=1 fails H's
+necessary guard. X_E(1000)=950; E conversion and codec reconstruction succeed
+with the promised vector. No book, historical basis or zero is injected.
+This excludes all zero portions **for that fixed DATA prefix**, not all histories;
+owner appends/evidence tokens are synthetic and no signed history is claimed.
+
+**Exact Z2 obligation.** SelfBond roots cannot move or acquire foreign
+delegator-origin debt, but their own first event still uses historical basis and
+the two integer allocations above. H checks an aggregate minimum after projected
+exits, not a per-root reserve at E. A destination admissible/current at H remains
+current at H+1: that non-snapshot's previously queued security correction only
+removes already-known tombstones from the promised H vector. New H+1 evidence
+does not change current powers immediately. Hence new H+1 operator exits cannot
+settle immediately; due ordinary E exits follow this move. Earlier E entries or
+incoming moves can nevertheless revalue the book. A complete exclusion still
+needs a retained-collateral/allocation lemma showing **at least one surviving
+Bonded SelfBond quantum at this valuation**, starting from that aggregate H
+minimum, covering its own first-event scopes/held siblings and preceding E work.
+Independence of origin proves freedom from foreign debt, not that subset's
+survival. The DATA counterexample above rules out using coverage alone as this
+lemma. No admitted aggregate-minimum extinction witness is established.
+
+New E assessment occurs after due conversion. If a first H+1 event empties the
+eligible set and H01 terminates there, that prefix is outside these E goals.
+Otherwise a conditional quote-less return still conflicts with the emitted
+positive projection; it is no approved cancellation, source retention or halt.
+No new successor, unbonding clock, refund, cohort, minimum, recapitalization,
+debt erasure or corrective-power rule is implemented. Additional safe examples
+cannot decide either remaining universal inequality. The P6 report records the
+bounded result, checks and publication; a new policy decision requires actual
+reachability first.
+
 ### One source obligation, distinct destination entry
 
 The immutable `MoveResult` stores source metadata/basis once, actual X/C/R,

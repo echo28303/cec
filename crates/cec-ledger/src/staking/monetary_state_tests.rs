@@ -1336,6 +1336,204 @@ fn s07_p5_destination_exclusion_preserves_emitted_move_order() {
     }
 }
 
+/// P6 COMPONENT DATA. Intersect the exact last-quantum interval with the ACTUAL
+/// production emission guard in one fixed, initialized, debt-free prefix. This
+/// is a whole-private-interval argument for this prefix, not general exclusion
+/// or genuine owner/evidence ingress. No monetary book is overwritten.
+#[test]
+fn s07_p6_exact_last_quantum_emission_interval_data() {
+    const REWARD: u64 = 4_000_000;
+    let mut prefix = initial();
+    assert_eq!(prefix.config.epoch_blocks(), 5);
+    let old = prefix
+        .initial_metadata(monetary_fixture().delegator)
+        .unwrap();
+    let destination = prefix
+        .pool_ids()
+        .into_iter()
+        .find(|p| *p != old.pool && prefix.commission_rate(*p).unwrap() == 0)
+        .unwrap();
+    for height in 1..=4 {
+        begin(&mut prefix, height, height);
+        finish(&mut prefix, REWARD);
+    }
+    begin(&mut prefix, 5, 5);
+    let mut forecast = prefix.clone();
+    finish(&mut forecast, REWARD);
+    let book = forecast.monetary.as_ref().unwrap();
+    let portions = forecast.economic_portions(&old).unwrap();
+    assert_eq!(portions.len(), 1);
+    let (_, branch) = forecast
+        .economic_branch(book, &portions[0], old.pool, old.role)
+        .unwrap();
+    let private_total = branch.shares.get();
+    let assets_h = branch.assets.get();
+    let economic_origin: u128 = book
+        .branches
+        .values()
+        .filter(|b| {
+            b.origin == portions[0].origin
+                && b.pool == old.pool
+                && matches!(b.kind, monetary::BranchKind::Bonded(_))
+        })
+        .map(|b| u128::from(b.economic_shares.get()))
+        .sum();
+    let origin_floor = u128::from(book.pool_assets(old.pool, None).unwrap().get())
+        * economic_origin
+        / u128::from(book.pool_economic_shares(old.pool).unwrap().get());
+    let branch_floor = origin_floor * u128::from(branch.economic_shares.get()) / economic_origin;
+    assert!(branch_floor <= u128::from(assets_h));
+    let stock: u128 = forecast
+        .pools
+        .values()
+        .map(|p| {
+            [p.pool.backing, p.commission.reserve, p.held, p.unbonded]
+                .into_iter()
+                .map(|v| u128::from(v.get()))
+                .sum::<u128>()
+        })
+        .sum::<u128>()
+        + u128::from(book.treasury.get());
+    let gross = (u128::from(cec_nam::dpos::MAX) - stock) / u128::from(Q);
+    let reward_powers = forecast
+        .schedules
+        .range(..=6)
+        .next_back()
+        .map_or(forecast.current.as_slice(), |(_, s)| s.powers.as_slice());
+    let total_power: u128 = reward_powers.iter().map(|p| u128::from(p.power)).sum();
+    let power = reward_powers
+        .iter()
+        .find(|p| p.pool == destination)
+        .unwrap()
+        .power;
+    let target = forecast.pool_for(destination).unwrap();
+    let ceiling_allocation = (gross * u128::from(power)).div_ceil(total_power);
+    let k = (u128::from(target.backing.get()) + ceiling_allocation * u128::from(Q))
+        .div_ceil(u128::from(target.supply.get()));
+    let minimum = (k * u128::from(private_total)).div_ceil(branch_floor);
+    assert!(minimum > 1 && minimum < u128::from(private_total));
+
+    // Changing u only changes the private reservation. Before E there is no
+    // public monetary split, fee difference, prior request, entry or u-dependent
+    // allocation; the owner/evidence seams remain explicitly synthetic DATA.
+    let run_h = |amount: u128| {
+        let mut state = prefix.clone();
+        stage_move_data(&mut state, &old, u(amount), destination, 46);
+        finish(&mut state, REWARD);
+        state
+    };
+    let refused = run_h(minimum - 1);
+    assert!(
+        refused
+            .move_result(scalar(46).bytes())
+            .unwrap()
+            .quote
+            .is_none()
+    );
+    assert_eq!(
+        refused
+            .move_result(scalar(46).bytes())
+            .unwrap()
+            .effective_height,
+        5
+    );
+    let mut state = run_h(minimum);
+    let pending = state.requests[&scalar(46).bytes()].pending.clone();
+    let RequestMode::Move(record) = &state.requests[&scalar(46).bytes()].mode else {
+        unreachable!()
+    };
+    assert!(record.projection.is_some() && record.result.is_none());
+    assert_eq!(
+        state.requests[&scalar(46).bytes()].effective_height,
+        Some(7)
+    );
+    assert_eq!(
+        state
+            .economic_lower_assets(state.monetary.as_ref().unwrap(), &pending)
+            .unwrap()
+            .get(),
+        u64::try_from(branch_floor * minimum / u128::from(private_total)).unwrap()
+    );
+    assert!(
+        u128::from(
+            state
+                .economic_lower_assets(state.monetary.as_ref().unwrap(), &pending)
+                .unwrap()
+                .get()
+        ) >= k
+    );
+    let promised = state.authority_at(7).unwrap();
+    reopen(&state);
+
+    evidence_with_reward(&mut state, old.pool, 89, REWARD); // H+1, actual ref-1 population DATA
+    assert!(state.terminal_halt().is_none());
+    let event = state
+        .monetary
+        .as_ref()
+        .unwrap()
+        .events
+        .values()
+        .next()
+        .unwrap();
+    let liability = &event.groups[&portions[0].origin];
+    assert_eq!(liability.roots, [portions[0].origin].into_iter().collect());
+    let origin_branches: Vec<_> = state
+        .monetary
+        .as_ref()
+        .unwrap()
+        .branches
+        .values()
+        .filter(|b| b.origin == portions[0].origin)
+        .collect();
+    assert_eq!(origin_branches.len(), 1); // this fixed prefix has no public split or prior move
+    let covered_cash = origin_branches[0].assets.get();
+    assert_eq!(event.collected(), Ok(event.nominal));
+    assert_eq!(liability.shortfall(), Ok(Units::ZERO));
+    let (_, after) = state
+        .economic_branch(
+            state.monetary.as_ref().unwrap(),
+            &portions[0],
+            old.pool,
+            old.role,
+        )
+        .unwrap();
+    let assets_e = after.assets.get();
+    assert_eq!(after.shares.get(), private_total);
+    assert!(assets_e > 0);
+    let zero_maximum = (u128::from(private_total) - 1) / u128::from(assets_e);
+    assert!(minimum > zero_maximum); // ALL smaller zero portions fail H's necessary guard.
+    let x = state.owned_assets(&pending).unwrap();
+    assert_eq!(
+        u128::from(x.get()),
+        u128::from(assets_e) * minimum / u128::from(private_total)
+    );
+    assert!(x > Units::ZERO);
+    eprintln!(
+        "S07_P6 COMPONENT_DATA H=5 E=7 A_H={assets_h} U={private_total} branch_floor={branch_floor} K={k} admitted_min={minimum} basis={} assessed={} collected={} covered_cash_after={} debt={} A_E={assets_e} zero_max={zero_maximum} X_E={}",
+        liability.basis.get(),
+        liability.assessed.get(),
+        liability.collected.get(),
+        covered_cash,
+        liability.shortfall().unwrap().get(),
+        x.get()
+    );
+    begin(&mut state, 7, 7);
+    assert_eq!(
+        state
+            .move_result(scalar(46).bytes())
+            .unwrap()
+            .quote
+            .as_ref()
+            .unwrap()
+            .assets,
+        x
+    );
+    assert!(state.authority_at(7).unwrap() == promised);
+    finish(&mut state, REWARD);
+    assert!(state.terminal_halt().is_none());
+    reopen(&state);
+}
+
 /// Reducer-only, ordinary-subsidy composition. The first move is actual due
 /// work, not an injected destination price; evidence uses its actual historical
 /// population. No owner proof or signed-consensus acceptance is claimed here.

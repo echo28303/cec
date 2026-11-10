@@ -574,6 +574,100 @@ mod tests {
         assert_eq!(b.treasury, u(50));
     }
 
+    /// P6 arithmetic DATA, not an accepted owner/evidence/scheduler history.
+    /// Start with actual at-par assets, use only maintained monetary writers,
+    /// and assess the actual earlier snapshot (never an enlarged basis).
+    #[test]
+    fn s07_p6_rounding_and_covered_last_quantum_data() {
+        use cec_nam::dpos::Q;
+
+        // Even supported e<=a does not make each Hamilton allocation monotone.
+        // The nested floor, rather than a previous rounded award, is the bound.
+        let mut allocation = book();
+        for (index, atoms) in [1500, 1500, 900, 500, 500, 200].into_iter().enumerate() {
+            add(
+                &mut allocation,
+                index as u8 + 1,
+                index as u8 + 11,
+                atoms * Q,
+                BranchKind::Bonded(Role::Delegation),
+            );
+        }
+        allocation.reward(id(90), u(25)).unwrap();
+        let rounded = allocation.branches[&id(14)].assets;
+        assert_eq!(rounded, u(500 * Q + 3));
+        allocation.reward(id(90), u(1)).unwrap();
+        assert_eq!(allocation.branches[&id(14)].assets, u(500 * Q + 2));
+        assert_eq!(allocation.branches[&id(14)].shares, u(500 * Q));
+        // A one-unit private portion stays at one here, despite the asset loss.
+        assert_eq!(rounded.get() / (500 * Q), 1);
+        assert_eq!(allocation.branches[&id(14)].assets.get() / (500 * Q), 1);
+
+        let mut b = MonetaryBook::new(Limits {
+            branches: 40,
+            ..book().limits
+        });
+        let original = 20 * Q;
+        add(&mut b, 1, 11, original, BranchKind::Bonded(Role::SelfBond));
+        let snapshot = b.snapshot(id(90)).unwrap();
+        let input = AssessmentInput {
+            order: EventOrder {
+                finalized_height: 3,
+                identity: id(31),
+            },
+            validator: id(41),
+            reference_height: 1,
+            basis: snapshot.basis,
+            scopes: snapshot.scopes,
+        };
+        let mut unsplit = b.clone();
+        unsplit.assess_batch(vec![input.clone()]).unwrap();
+        assert_eq!(unsplit.branches[&id(11)].assets, u(19 * Q));
+        // Positive branch assets still floor a one-unit private portion to zero.
+        assert_eq!(unsplit.branches[&id(11)].assets.get() / original, 0);
+
+        // An independent operator origin can lose its Bonded allocation. This
+        // is below H's operator minimum, not an emitted-destination witness.
+        // Keep all original cash collectible, but leave one bonded quantum and
+        // nineteen held siblings. All debit remainders are 1/20; canonical ID
+        // order assigns the last debit quantum to that bonded branch.
+        let mut source = id(11);
+        for index in 0..19 {
+            let residual = if index == 18 { id(1) } else { id(50 + index) };
+            let child = id(100 + index);
+            let amount = if index == 0 { original - 19 } else { 1 };
+            b.split_branch(
+                source,
+                residual,
+                child,
+                u(amount),
+                id(90),
+                child,
+                BranchKind::Held,
+                false,
+            )
+            .unwrap();
+            source = residual;
+        }
+        assert_eq!(b.pool_assets(id(90), None), Ok(u(1)));
+        assert_eq!(b.stock(), Ok(u(original)));
+        b.assess_batch(vec![input]).unwrap();
+        let assessment = b.events.values().next().unwrap();
+        assert_eq!(assessment.basis, u(original));
+        assert_eq!(assessment.nominal, u(Q));
+        assert_eq!(assessment.collected(), Ok(u(Q)));
+        assert_eq!(assessment.groups[&id(1)].shortfall(), Ok(u(0)));
+        assert_eq!(b.pool_assets(id(90), None), Ok(u(0)));
+        assert_eq!(b.pool_economic_shares(id(90)), Ok(u(0)));
+        assert_eq!(b.branches[&id(1)].shares, u(1)); // zero cash erases no private right
+        assert_eq!(b.branches[&id(100)].assets, u(original - 19 - (Q - 1)));
+        assert_eq!(sum(b.branches.values().map(|b| b.assets)), Ok(u(19 * Q)));
+        assert_eq!(b.stock(), Ok(u(original))); // stock already includes Treasury
+        let before = b.clone();
+        assert_eq!(b.collect(), Ok(u(0)));
+        assert!(b == before); // one debt, not one copy per descendant
+    }
+
     #[test]
     fn historical_scope_excludes_sibling_that_exited_before_offense() {
         let mut b = book();
