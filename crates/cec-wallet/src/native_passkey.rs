@@ -674,6 +674,10 @@ impl PasskeyDescriptor {
 }
 #[cfg(test)]
 impl PasskeyMaterial {
+    pub(crate) fn test_observation(mut self, observation: AssertionObservation) -> Self {
+        self.observation = observation;
+        self
+    }
     pub(crate) fn test_fixture(
         descriptor: PasskeyDescriptor,
         key: [u8; 32],

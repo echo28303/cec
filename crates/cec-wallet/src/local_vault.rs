@@ -80,6 +80,21 @@ enum FreshMaterial {
     Passkey(PasskeyMaterial),
 }
 impl FreshMaterial {
+    /// The first verified assertion is still available inside this enrollment
+    /// operation after its KEK is retired. Compare only that exact credential;
+    /// these mutable observations never become persistent slot identity.
+    fn check_prior_observation(&self, prior: Option<FactorMaterial<'_>>) -> Result<()> {
+        if let (Self::Passkey(fresh), Some(FactorMaterial::Passkey(prior))) = (self, prior)
+            && fresh.descriptor() == prior.descriptor()
+        {
+            let previous = prior.observation().sign_count;
+            let current = fresh.observation().sign_count;
+            if previous != 0 && current != 0 && current <= previous {
+                return Err(crate::native_passkey::Error::CounterAnomaly.into());
+            }
+        }
+        Ok(())
+    }
     fn borrowed(&self) -> FactorMaterial<'_> {
         match self {
             Self::Hardware(m) => FactorMaterial::Hardware(m),
@@ -887,12 +902,14 @@ fn candidate_open(
         }),
         Change::AddFactor {
             descriptor,
+            enrollment,
             operation_id,
             readback,
             ..
         }
         | Change::ProtectFactor {
             descriptor,
+            enrollment,
             operation_id,
             readback,
             ..
@@ -913,6 +930,7 @@ fn candidate_open(
                 candidate.generation,
                 Sha256::digest(candidate.encode()).into(),
             )?;
+            fresh.check_prior_observation(*enrollment)?;
             candidate.unlock_bound(&Unlock::Factor {
                 material: fresh.borrowed(),
                 operation_id: *operation_id,
@@ -1162,6 +1180,7 @@ impl Vault {
         let persisted = Envelope::decode(&saved, &id)?;
         let (saved_key, saved_payload) = match &protection {
             Protection::Factor {
+                enrollment,
                 operation_id,
                 readback,
                 ..
@@ -1177,6 +1196,7 @@ impl Vault {
                     persisted.generation,
                     Sha256::digest(&saved).into(),
                 )?;
+                fresh.check_prior_observation(Some(*enrollment))?;
                 persisted.unlock_bound(&Unlock::Factor {
                     material: fresh.borrowed(),
                     operation_id: *operation_id,
@@ -2236,6 +2256,7 @@ mod tests {
         enrollment: Option<&'a PasskeyMaterial>,
         operation: [u8; 32],
         calls: std::cell::Cell<usize>,
+        sign_count: std::cell::Cell<u32>,
         cancelled: std::cell::Cell<bool>,
     }
     impl PasskeyReadback for TestPasskeyReadback<'_> {
@@ -2271,6 +2292,10 @@ mod tests {
             self.calls.set(self.calls.get() + 1);
             Ok(
                 PasskeyMaterial::test_fixture(saved.clone(), [9; 32], self.operation)
+                    .test_observation(crate::native_passkey::AssertionObservation {
+                        backup_state: true,
+                        sign_count: self.sign_count.get(),
+                    })
                     .test_bound_context(generation, configuration),
             )
         }
@@ -2285,6 +2310,7 @@ mod tests {
             enrollment,
             operation,
             calls: std::cell::Cell::new(0),
+            sign_count: std::cell::Cell::new(0),
             cancelled: std::cell::Cell::new(false),
         }
     }
@@ -2880,6 +2906,83 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn passkey_saved_readback_checks_available_counter_before_selection() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let op = [71; 32];
+        let mutation = [72; 32];
+        let mut vault = Vault::create(&dir, ID, PAYLOAD, Protection::Unprotected).unwrap();
+        let current = read(&dir, "CURRENT").unwrap();
+        let original_custody = vault.custody_identity();
+        let descriptor = PasskeyDescriptor::test_fixture(ID, A, 6);
+        let enrollment = PasskeyMaterial::test_fixture(descriptor.clone(), [9; 32], op)
+            .test_observation(crate::native_passkey::AssertionObservation {
+                backup_state: true,
+                sign_count: 7,
+            });
+        let callback = passkey_readback(&descriptor, Some(&enrollment), op);
+        callback.sign_count.set(7);
+        vault
+            .begin_factor_enrollment(true, mutation, 1, A, op)
+            .unwrap();
+        vault
+            .record_hardware_descriptor(
+                mutation,
+                1,
+                &FactorDescriptor::Passkey(descriptor.clone()),
+                op,
+            )
+            .unwrap();
+        assert!(matches!(
+            vault.apply(
+                mutation,
+                1,
+                Unlock::Unprotected,
+                Change::ProtectFactor {
+                    descriptor: FactorDescriptor::Passkey(descriptor.clone()),
+                    enrollment: Some(FactorMaterial::Passkey(&enrollment)),
+                    operation_id: op,
+                    readback: FactorReadback::Passkey(&callback)
+                }
+            ),
+            Err(Error::Passkey(crate::native_passkey::Error::CounterAnomaly))
+        ));
+        assert_eq!(callback.calls.get(), 1);
+        assert!(
+            enrollment.key_for(&descriptor, op).is_err(),
+            "initial KEK is retired before saved assertion"
+        );
+        let candidate = read(&dir, "CANDIDATE").unwrap();
+        assert_eq!(*read(&dir, "CURRENT").unwrap(), *current);
+        assert_eq!(vault.payload(), PAYLOAD);
+        assert_eq!(vault.custody_identity(), original_custody);
+        drop(vault);
+        callback.sign_count.set(8);
+        let resumed = Vault::resume_retained(
+            &dir,
+            ID,
+            mutation,
+            1,
+            Unlock::Unprotected,
+            Change::ProtectFactor {
+                descriptor: FactorDescriptor::Passkey(descriptor.clone()),
+                enrollment: Some(FactorMaterial::Passkey(&enrollment)),
+                operation_id: op,
+                readback: FactorReadback::Passkey(&callback),
+            },
+        )
+        .unwrap();
+        assert_eq!(callback.calls.get(), 2);
+        assert_eq!(resumed.payload(), PAYLOAD);
+        assert_ne!(
+            resumed.custody_identity(),
+            original_custody,
+            "explicit Protect rotates custody"
+        );
+        assert_eq!(*read(&dir, "CURRENT").unwrap(), *candidate);
+        assert!(!exists(&dir, "CANDIDATE").unwrap());
     }
     #[test]
     fn passkey_saved_create_and_selected_lost_reply_resume_original_bytes() {

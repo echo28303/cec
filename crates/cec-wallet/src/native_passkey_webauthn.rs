@@ -271,6 +271,13 @@ pub(super) fn assertion(
     signed.extend_from_slice(&Sha256::digest(client));
     key.verify(&signed, &signature)
         .map_err(|_| Error::WrongCredential)?;
+    // Qualification records public signed observations only, after signature
+    // verification. No credential, user handle, assertion bytes or PRF is logged.
+    #[cfg(test)]
+    eprintln!(
+        "S04 assertion observation be={} bs={} counter={}",
+        a.backup_eligible, a.observation.backup_state, a.observation.sign_count
+    );
     Ok(a.observation)
 }
 
