@@ -180,6 +180,23 @@ def stop_native(process):
     need(process.wait(timeout=45) == 0, "P6_ORIGINAL_CLEAN_STOP")
 
 
+def stop_native_tail(owned, successor, survivors):
+    # Keep the apps and peers live while the successor closes its guard.
+    deadline = time.monotonic() + 45
+    for process in (successor, *survivors):
+        if process.poll() is not None:
+            continue
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            break
+    return owned.stop()
+
+
 def collect(node, root):
     history = root / "history"
     history.mkdir(mode=0o700)
@@ -424,8 +441,11 @@ def execute(root, store, build_id, build):
              "P6_INCOMPLETE_FIRST_FINANCIAL_CUT")
         collect(nodes[0], root)
         native_seconds = time.monotonic() - native_started
-        stopped = owned.stop()
+        stopped = stop_native_tail(owned, successor, engines[1:])
         save(root / "stopped.json", stopped)
+        native_exits = {row["label"]: row["exit_code"] for row in stopped
+                        if row["label"] in {"engine-0", "engine-1", "engine-2", "engine-successor"}}
+        clean_native_stop = len(native_exits) == 4 and all(code == 0 for code in native_exits.values())
         owned.finite("public-replay", app, 180, {"CEC_S08_OPERATIONAL_PHASE": "replay"})
         replay = read(root / "replay.json")
         need(replay["request_identity_hex"] == pop["id_hex"]
@@ -435,7 +455,9 @@ def execute(root, store, build_id, build):
              and replay["original_financial_slots_hex"] == financial["original_financial_slots_hex"]
              and replay["original_financial_keys_hex"] == financial["original_financial_keys_hex"],
              "P6_PUBLIC_AND_DURABLE_FINANCIAL_JOIN")
-        result = {"status": "PASS", "build_id": build_id, "profile": PROFILE, "held": HELD,
+        result = {"status": "PASS" if clean_native_stop else "FAIL_NATIVE_CLEANUP",
+                  "native_entry": "PASS", "native_exits": native_exits,
+                  "build_id": build_id, "profile": PROFILE, "held": HELD,
                   "actual_quorum": cut_quorum, "accepted_height": accepted["accepted_height"],
                   "request_identity": pop["id_hex"], "floor": floor, "replay": replay,
                   "first_sign": first_sign[0], "e7_commit_addresses": signatures,
@@ -469,6 +491,8 @@ def main():
         "build_id": build_id, "profile": PROFILE, "run": str(root), "held": HELD
     }
     print(json.dumps(result, indent=2))
+    if args.command == "run" and result["status"] != "PASS":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -366,3 +366,69 @@ or offline P2/P4 admission.
    after removal, repeated rotation, compromised-operator recovery, financial
    reentry or quorum change, remote fencing, Treasury payout, broader fault
    qualification and public activation remain outside this work order.
+
+## P6 implementation and native result
+
+The closed native profile uses descriptor
+`cec-network-dpos-s08-operational-entry-local-v1`, profile hash
+`c2e56a2695836bb25757fbcefd557ee0b62bbad1f32b9e3348054736772a911c`
+and guard/observer capability `cec-dpos-s08-operational-entry-v1`. The
+profile binds 12,000 ms and five-block epochs. Guard startup checks the
+native commit and empty-block intervals and requires the commit timeout
+to be honored. This profile admits one checked sequence-1 Rotate through
+native CheckTx, proposal and finalization. It keeps the original four
+financial slots and exposes the native sync STATUS barrier.
+
+Fresh successor custody retains the original-operator-authorized PoP
+and checked receipt binding in its own journal and FilePV. Startup
+takes the existing original slot lease and reuses its native home,
+transport, block/state stores, WAL and CEC application. Before native
+startup, the guard joins the exact retained H6 BlockID, signed commit
+and keyed native sets to the durable application projection published
+under the writer lock. Pre-RPC block replay or a missing joined floor
+refuses. The H6 header AppHash binds S(5). Its NextValidatorsHash binds
+V(7), and the native stores and writer independently agree on S(6).
+
+The guard closes fresh signing before FinalizeBlock and rejoins the
+durable view before a new request. The pinned Comet call path owns
+proposer selection. Fresh requests require the current role, index and
+height. Eligible exact retries use retained bytes under the joined
+authority and intact private history. The authority record precedes
+PREPARE and the durable COMMIT record precedes disclosure.
+
+The representative case accepted at H2 and emitted at H5 for E7, with
+one unchanged original validator held offline from genesis. The original
+slot durably applied H6 and stopped at signing height 6. After an exact
+binding reopen and PoP/binding retry, the successor startup verified that
+same floor. Its first E7 vote used the H6 proof before an E7 commit existed.
+The successor's power was required for E7 to commit. Signed H8
+authenticated S(7). The H7 LastCommit used the original key for H6, and
+the H8 LastCommit used the successor for E7. The original financial
+writer and four financial keys/slots remained in place with the first
+handover incomplete and financial readiness false.
+
+The native entry and public replay passed at runtime source
+`91d1ebca25fc9445151e450061c8598f15dfe881` and immutable artifact build
+`f78d42f4adc8e0bf00c8441d255cda13888fb46085b30f06fb7cd6b655065b2d`.
+The first fresh attempt failed to include the request after CheckTx
+succeeded. The exact P6 preview now evaluates an authorized Rotate
+without manufacturing a prospective block record. Both attempts and
+their original bindings are retained.
+
+The successful entry's successor process returned a shutdown error after
+H8. All owned processes exited and strict public replay completed. The
+fixture now stops and waits for the successor before stopping survivors
+and applications, and reports a nonzero native shutdown separately from
+successful entry. The correction passed focused offline checks. A new
+native shutdown check is NOT_RUN and the original failure is retained.
+
+The result covers this isolated routine entry. P5's construction-phase
+executable status remains NOT_RUN. P4's original FAIL and public-only
+correction are retained. OPEN-10/20/21 stay open, L01 stays
+observation-only, jail/unjail remain disabled, and Z1/Z2 remain
+UNRESOLVED. Whole S07/S08 and full fault/fencing qualification remain
+outside the result.
+
+[Guard lock](../artifacts/engine-guard-s08-operational-entry-lock.json),
+[observer lock](../artifacts/abci-observer-s08-operational-entry-lock.json),
+[fixture](../scripts/dpos-s08-operational-entry.py).
