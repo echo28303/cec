@@ -35,8 +35,20 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     if matches!(
         command,
         TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::MonitorRecoveryCheck { .. }
+        }
+    ) {
+        // A retained full recovery check exceeded its 300s reply at exactly
+        // 300.006s, then finished about 55s later. Cover that measured metadata
+        // work and one queue wave; current completion/action bounds still own
+        // every permission check, and this command cannot issue a proof.
+        return (Duration::from_secs(420), Duration::from_secs(842));
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    if matches!(
+        command,
+        TypedRuntimeCommand::Swap {
             operation: crate::swap_owner::Command::MonitorComplete { .. }
-                | crate::swap_owner::Command::MonitorRecoveryCheck { .. }
         }
     ) {
         // Exact completion authorization measured 197s across synchronous
@@ -1697,7 +1709,7 @@ mod tests {
                         prior_completion_digest: [10; 32]
                     }
                 }),
-                (Duration::from_secs(300), Duration::from_secs(602))
+                (Duration::from_secs(420), Duration::from_secs(842))
             );
             for operation in [
                 Swap::MonitorPublicKnowledge {

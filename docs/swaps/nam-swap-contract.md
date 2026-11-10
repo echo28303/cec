@@ -735,6 +735,20 @@ writer and clock checks precede its atomic consumption. Audit, snapshots and
 ordinary reopen retain both records without yielding another capability.
 No startup reissue or new allowance is implied by query-only reconciliation.
 
+Startup preflight derives its prospective completion proposal from the checked
+consumed predecessor, then uses `MonitorRecoveryCheck` for current authority,
+reservations, policies and services. This removes the duplicate ordinary status
+query; the checked response and stopped reopen still join the original request
+and actual predecessor with no child. A separately selected software correction
+may replace the SDK and current supplemental auditor under the same original
+startup-reissue clock. It retains the failed capture and stopped evidence,
+original selection and owner decision; it creates no grant or renewed allowance.
+The full recovery metadata reply allows 420 seconds plus one bounded queue
+wave, following a measured 300.006-second reply expiry and roughly 55 further
+seconds to normal actor stop. Completion, financial and action deadlines stay
+independent. One fixed second software correction may retain that failed
+request/reply and the first correction under the same original clock.
+
 ## Selected S04 local scope and evidence boundary
 
 S04 selects only these exact roots beneath the retained swaps worktree:

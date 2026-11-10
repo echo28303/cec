@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Focused finite S08 policy and supervisor transport checks; no services."""
 import copy
+import os
 import importlib.util
 from pathlib import Path
 import socket
@@ -1645,6 +1646,111 @@ class StartupReissueControllerTests(unittest.TestCase):
                     self.assertFalse(any(forbidden in arg for arg in args),forbidden)
                 self.assertFalse((view/'root/w').exists())
             self.assertEqual((root/journey.C2R_SUPPLEMENT).read_bytes(),before)
+
+    def test_same_startup_clock_execution_correction_preserves_selection_and_rejects_scope_crossing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,owner,report=self.scaffold(root)
+            roles={name:dict(path='/objects/'+name,sha256_hex=name) for name in journey.WORKERS|{'helper','supplemental_verifier'}}
+            roles['verifier']=dict(path='/objects/'+journey.C1_PRIMARY_SHA,sha256_hex=journey.C1_PRIMARY_SHA)
+            selected['roles']=roles;save(journey.STARTUP_REISSUE_SELECTION,selected)
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),                 mock.patch.object(journey,'startup_reissue_stopped',return_value=selected['context']['stopped']):parent=journey.start_startup_reissue(selected)
+            corrected=copy.deepcopy(roles);corrected['wallet_test']=dict(path='/objects/proposal-sdk',sha256_hex='proposal-sdk')
+            save('failure-evidence.json',dict(financial_command_issued=False,proof_jobs=0))
+            value=dict(schema='cec-swaps-s08-c2r-startup-reissue-execution-correction-v1',root=str(root),
+                original_selection_sha256=journey.sha(root/journey.STARTUP_REISSUE_SELECTION),supplement_sha256=journey.sha(root/journey.STARTUP_REISSUE_SUPPLEMENT),
+                owner_decision_sha256=journey.sha(root/journey.STARTUP_REISSUE_DECISION),
+                context=dict(retained_files={'failure-evidence.json':journey.sha(root/'failure-evidence.json')},stopped=dict(native_records=192)),
+                roles=corrected,supplemental_verifier=corrected['supplemental_verifier'])
+            save(journey.STARTUP_REISSUE_EXECUTION,value)
+            before={name:(root/name).read_bytes() for name in (journey.STARTUP_REISSUE_SELECTION,journey.STARTUP_REISSUE_SUPPLEMENT,journey.STARTUP_REISSUE_DECISION)}
+            with mock.patch.object(journey,'ROOT',root):
+                journey.validate_startup_reissue_execution(value)
+                self.assertEqual(journey.startup_reissue_execution_selection(),value)
+                for key in ('original_selection_sha256','supplement_sha256','owner_decision_sha256'):
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.validate_startup_reissue_execution(dict(value,**{key:'crossed'}))
+                for name in ('verifier','escrow','provider'):
+                    bad=copy.deepcopy(value);bad['roles'][name]=corrected['wallet_test']
+                    with self.subTest(role=name),self.assertRaises(RuntimeError):journey.validate_startup_reissue_execution(bad)
+                env=dict(CEC_SWAPS_S08_PHASE='startup-reissue-preflight',CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION=str(root/journey.STARTUP_REISSUE_SELECTION),
+                    CEC_SWAPS_S08_STARTUP_REISSUE_SUPPLEMENT=str(root/journey.STARTUP_REISSUE_SUPPLEMENT),CEC_SWAPS_S08_C2R_SELECTION=str(root/journey.C2R_SELECTION),
+                    CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION=str(root/journey.STARTUP_REISSUE_EXECUTION))
+                journey.require_c1_env(env)
+                del env['CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION']
+                with self.assertRaises(RuntimeError):journey.require_c1_env(env)
+                manifest=dict(deadline_monotonic_ns=parent['action_deadline_monotonic_ns'],parent_sha256=journey.sha(root/journey.STARTUP_REISSUE_SUPPLEMENT),
+                    startup_reissue_selection_sha256=journey.sha(root/journey.STARTUP_REISSUE_SELECTION),startup_reissue_execution_sha256=journey.sha(root/journey.STARTUP_REISSUE_EXECUTION))
+                journey.require_service_selection(manifest)
+                manifest['startup_reissue_execution_sha256']='crossed'
+                with self.assertRaises(RuntimeError):journey.require_service_selection(manifest)
+                with mock.patch.object(journey,'startup_reissue_selection',return_value=selected),                     mock.patch.object(journey,'startup_reissue_stopped',return_value=dict(cleanup_sha256='first-clock-normal-stop',native_records=192)):
+                    journey.retry_startup_reissue(selected)
+                    retry=journey.read(root/'s08-startup-reissue-retry-first-clock-normal-stop.json')
+                    self.assertEqual(retry['execution_correction_sha256'],journey.sha(root/journey.STARTUP_REISSUE_EXECUTION))
+                    self.assertEqual(retry['action_deadline_monotonic_ns'],parent['action_deadline_monotonic_ns'])
+                    with self.assertRaises(RuntimeError):journey.retry_startup_reissue(selected)
+                first_bytes=(root/journey.STARTUP_REISSUE_EXECUTION).read_bytes()
+                second=copy.deepcopy(value);second.update(correction_number=2,
+                    previous_execution_correction_sha256=journey.sha(root/journey.STARTUP_REISSUE_EXECUTION))
+                second['roles']['wallet_test']=dict(path='/objects/reply-sdk',sha256_hex='reply-sdk')
+                save(journey.STARTUP_REISSUE_EXECUTION_2,second)
+                self.assertEqual(journey.startup_reissue_execution_selection(),second)
+                self.assertEqual(journey.startup_reissue_execution_selection(first_only=True),value)
+                for changes in ({'previous_execution_correction_sha256':'crossed'},{'correction_number':3},{'roles':value['roles']}):
+                    with self.subTest(second=changes),self.assertRaises(RuntimeError):
+                        journey.validate_startup_reissue_execution(dict(second,**changes))
+                env['CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION']=str(root/journey.STARTUP_REISSUE_EXECUTION)
+                with self.assertRaises(RuntimeError):journey.require_c1_env(env)
+                env['CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION']=str(root/journey.STARTUP_REISSUE_EXECUTION_2)
+                journey.require_c1_env(env)
+                manifest['startup_reissue_execution_sha256']=journey.sha(root/journey.STARTUP_REISSUE_EXECUTION_2)
+                journey.require_service_selection(manifest)
+                with mock.patch.object(journey,'startup_reissue_selection',return_value=selected),mock.patch.object(journey,'startup_reissue_stopped',return_value=dict(cleanup_sha256='second-stop',native_records=200)):
+                    journey.retry_startup_reissue(selected)
+                    retry=journey.read(root/'s08-startup-reissue-retry-second-stop.json')
+                    self.assertEqual(retry['execution_correction_sha256'],journey.sha(root/journey.STARTUP_REISSUE_EXECUTION_2))
+                    self.assertEqual(retry['action_deadline_monotonic_ns'],parent['action_deadline_monotonic_ns'])
+                with mock.patch.object(journey,'publish_selection') as publish:
+                    with self.assertRaisesRegex(RuntimeError,'CORRECTION_LIMIT'):
+                        journey.publish_startup_reissue_execution_correction(root/'unused-roles.json')
+                    publish.assert_not_called()
+                self.assertEqual((root/journey.STARTUP_REISSUE_EXECUTION).read_bytes(),first_bytes)
+                with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']):
+                    with self.assertRaises(RuntimeError):journey.validate_startup_reissue_execution(second)
+            for name,raw in before.items():self.assertEqual((root/name).read_bytes(),raw)
+
+    def test_second_startup_execution_correction_requires_measured_exact_unknown_metadata_reply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            def save(name,value):
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(journey.base.encoded(value))
+            capture='captures/s08-startup-reissue-preflight-02'
+            save(capture+'/wait.json',dict(actual_exit=101,completed_without_native_ready=False,timed_out=False))
+            save(capture+'/process.json',dict(pid=123))
+            (root/capture/'stderr').write_text('SWAPS_S08_PHASE_FAIL class=S08_C2_ORIGINAL_SWAP_STATUS')
+            prefix='core/service-view/root/s08-startup-reissue-preflight-attempt-1'
+            save(prefix+'-actor.json',dict(outcome='stopped',proof_jobs_started=0,network_jobs_started=0))
+            save(prefix+'-config.json',dict(configuration='pinned'))
+            save('cleanup-1794315475014613848.json',dict(native_stop=True));save('query.json',dict(proof_dispatched=True))
+            save(journey.STARTUP_REISSUE_SELECTION,dict(context=dict(predecessor_query_file='query.json',expected=dict(trade_id_hex=journey.C1_TRADE))))
+            request='restored/bob/owner/client/12aa3d73b10bcc3340d3150bf4374933.request.json'
+            receipt=request.replace('.request.json','.receipt.json');raw=prefix+'-after.json'
+            asked=dict(schema='cec-wallet-runtime-client-request-v1',local_request_id='exact',request_sha256_hex='digest',
+                request=dict(command=dict(operation=dict(op='monitor_recovery_check',trade_id_hex=journey.C1_TRADE))))
+            reply=dict(status='unknown',error_code='QUERY_COMMAND',swap=None)
+            save(request,asked);save(raw,reply)
+            delivered=dict(local_request_id='exact',request_sha256_hex='digest',phase='delivery_attempted_unknown',response=reply)
+            save(receipt,delivered)
+            os.utime(root/request,ns=(10**12,10**12));os.utime(root/raw,ns=(1300006000000,1300006000000))
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'startup_reissue_selection'),mock.patch.object(journey,'validate_startup_reissue_supplement'),mock.patch.object(journey,'startup_reissue_execution_selection'),mock.patch.object(journey,'startup_reissue_stopped',return_value=dict(cleanup_file='cleanup-1794315475014613848.json',native_records=200)):
+                save(journey.STARTUP_REISSUE_SUPPLEMENT,dict(clock='unchanged'))
+                context=journey.startup_reissue_execution_context(second=True)
+                self.assertEqual(context['measured_reply_wait_ns'],300006000000)
+                self.assertIn(request,context['retained_files']);self.assertIn(receipt,context['retained_files'])
+                for altered in (dict(asked,request=dict(command=dict(operation=dict(op='monitor_complete',trade_id_hex=journey.C1_TRADE)))),dict(asked,local_request_id='crossed')):
+                    save(request,altered);os.utime(root/request,ns=(10**12,10**12))
+                    with self.assertRaisesRegex(RuntimeError,'EXACT_300_SECOND_UNKNOWN'):journey.startup_reissue_execution_context(second=True)
+                save(request,asked);os.utime(root/request,ns=(10**12,10**12));os.utime(root/raw,ns=(1180000000000,1180000000000))
+                with self.assertRaisesRegex(RuntimeError,'EXACT_300_SECOND_UNKNOWN'):journey.startup_reissue_execution_context(second=True)
 
     def test_future_preflight_requires_new_child_unused_and_exact_predecessor(self):
         with tempfile.TemporaryDirectory() as directory:

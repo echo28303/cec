@@ -260,43 +260,51 @@ impl Run {
             .ok_or("S08_STARTUP_REISSUE_TRADE")?
             .to_owned();
         let label = self.unused_label("s08-startup-reissue-preflight")?;
-        let socket = self.root.join("owner-1.sock");
+        // The retained predecessor supplies a proposal, never fresh permission.
+        // MonitorRecoveryCheck joins its exact bindings to current state and
+        // performs the full reservation, policy and service checks below.
+        let prior = predecessor.grant.prior_completion_digest;
+        let mut completion = predecessor.grant.completion.clone();
+        completion.supplement = supplement_digest;
+        completion.boot_id = supplement["boot_id"]
+            .as_str()
+            .ok_or("S08_STARTUP_REISSUE_BOOT")?
+            .to_owned();
+        completion.started_monotonic_ns = supplement["started_monotonic_ns"]
+            .as_u64()
+            .ok_or("S08_STARTUP_REISSUE_START")?;
+        completion.action_deadline_monotonic_ns = supplement["action_deadline_monotonic_ns"]
+            .as_u64()
+            .ok_or("S08_STARTUP_REISSUE_ACTION_DEADLINE")?;
+        completion.bounds.start_unix = supplement["start_unix"]
+            .as_u64()
+            .ok_or("S08_STARTUP_REISSUE_START_UNIX")?;
+        completion.bounds.deadline_unix = supplement["action_deadline_unix"]
+            .as_u64()
+            .ok_or("S08_STARTUP_REISSUE_ACTION_UNIX")?;
+        need(
+            completion.valid(),
+            "S08_STARTUP_REISSUE_PROSPECTIVE_COMPLETION",
+        )?;
         let started = Instant::now();
         let mut report = self.actor_until_with_recovery(1,target,true,&label,Some(fees::phase_deadline()?),None,None,None,|client,_actor| {
-            // This status reports predecessor DATA only. The following typed
-            // check, not an ordinary status Boolean, owns fresh reservations.
-            let before = ck(crate::runtime_ipc::call(&socket,TypedRuntimeCommand::Swap{operation:Swap::MonitorStatus{trade_id_hex:trade.clone()}}),"S08_STARTUP_REISSUE_PREDECESSOR_STATUS")?;
-            self.c2_original_status(&before,&supplement)?;
-            save(&self.root.join(format!("{label}-before.json")),&before)?;
-            let swap = before.swap.as_ref().ok_or("S08_STARTUP_REISSUE_STATUS")?;
-            let monitor = &swap["monitor"];
-            need(swap["proof_dispatched"] == true && swap["transaction_id_hex"].is_null()
-                && monitor["original_outbox_tx_hex"].is_null() && monitor["escrow_winner_hex"].is_null()
-                && monitor["claim_recovery_consumed"] == true
-                && monitor["recovery_completion"] == ck(serde_json::to_value(&predecessor.grant.completion),"S08_STARTUP_REISSUE_PRIOR_COMPLETION")?,
-                "S08_STARTUP_REISSUE_RETAINS_CONSUMED_PREDECESSOR_WITHOUT_OUTBOX")?;
-            let original: crate::swap_monitor::CompletionGrant = ck(serde_json::from_value(monitor["completion"].clone()),"S08_STARTUP_REISSUE_ORIGINAL_COMPLETION")?;
-            let prior = ck(original.digest(),"S08_STARTUP_REISSUE_ORIGINAL_COMPLETION_DIGEST")?;
-            need(prior == predecessor.grant.prior_completion_digest,"S08_STARTUP_REISSUE_SAME_ORIGINAL_COMPLETION")?;
-            let eligibility = &monitor["public_preimage_eligibility"];
-            need(eligibility["classification"] == "verified_public" && eligibility["new_disclosure"] == false
-                && eligibility["condition_hex"] == supplement["expected"]["condition_hex"]
-                && monitor["saved_policy_lifetimes"]["valid"] == true,"S08_STARTUP_REISSUE_RETAINED_PUBLIC_KNOWLEDGE_AND_POLICIES")?;
-            let policy: crate::swap_monitor::Policy = ck(serde_json::from_slice(&read(&self.root.join("recovery-inputs/monitor-policy.json"),16384)?),"S08_STARTUP_REISSUE_ORIGINAL_POLICY")?;
-            let digest = |key: &str| -> Check<Id> { hash(monitor[key].as_str().ok_or("S08_STARTUP_REISSUE_BINDING_DIGEST")?) };
-            let completion: crate::swap_monitor::CompletionGrant = ck(serde_json::from_value(json!({
-                "c1_progress_digest":digest("c1_progress_digest_hex")?,"c1_grant_digest":digest("c1_grant_digest_hex")?,
-                "request_digest":digest("request_digest_hex")?,"intent_digest":digest("intent_digest_hex")?,
-                "public_preimage_digest":hash(eligibility["fact_digest_hex"].as_str().ok_or("S08_STARTUP_REISSUE_PUBLIC_FACT")?)?,
-                "authority":monitor["successor_authority"],"supplement":supplement_digest,"boot_id":supplement["boot_id"],
-                "started_monotonic_ns":supplement["started_monotonic_ns"],"action_deadline_monotonic_ns":supplement["action_deadline_monotonic_ns"],
-                "bounds":{"start_unix":supplement["start_unix"],"deadline_unix":supplement["action_deadline_unix"],
-                "max_height":policy.bounds.max_height,"max_ticks":policy.bounds.max_ticks,"poll_seconds":policy.bounds.poll_seconds,"max_backoff_seconds":policy.bounds.max_backoff_seconds}})),"S08_STARTUP_REISSUE_PROSPECTIVE_COMPLETION")?;
             let request = ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::MonitorRecoveryCheck{trade_id_hex:trade.clone(),completion:completion.clone(),prior_completion_digest:prior}}),"S08_STARTUP_REISSUE_RETAIN_CHECK")?;
             let checked = ck(client.deliver_once(&request),"S08_STARTUP_REISSUE_ACTUAL_CURRENT_GUARDS")?;
             save(&self.root.join(format!("{label}-after.json")),&checked)?;
             self.c2_original_status(&checked,&supplement)?;
-            let monitor = &checked.swap.as_ref().ok_or("S08_STARTUP_REISSUE_CHECKED_STATUS")?["monitor"];
+            let swap = checked.swap.as_ref().ok_or("S08_STARTUP_REISSUE_CHECKED_STATUS")?;
+            let monitor = &swap["monitor"];
+            need(swap["proof_dispatched"] == true && swap["transaction_id_hex"].is_null()
+                && monitor["original_outbox_tx_hex"].is_null() && monitor["escrow_winner_hex"].is_null()
+                && monitor["claim_recovery_consumed"] == true,
+                "S08_STARTUP_REISSUE_RETAINS_CONSUMED_PREDECESSOR_WITHOUT_OUTBOX")?;
+            let original: crate::swap_monitor::CompletionGrant = ck(serde_json::from_value(monitor["completion"].clone()),"S08_STARTUP_REISSUE_ORIGINAL_COMPLETION")?;
+            need(ck(original.digest(),"S08_STARTUP_REISSUE_ORIGINAL_COMPLETION_DIGEST")? == prior,
+                "S08_STARTUP_REISSUE_SAME_ORIGINAL_COMPLETION")?;
+            let eligibility = &monitor["public_preimage_eligibility"];
+            need(eligibility["classification"] == "verified_public" && eligibility["new_disclosure"] == false
+                && eligibility["condition_hex"] == supplement["expected"]["condition_hex"]
+                && monitor["saved_policy_lifetimes"]["valid"] == true,"S08_STARTUP_REISSUE_RETAINED_PUBLIC_KNOWLEDGE_AND_POLICIES")?;
             need(monitor["recovery_completion"] == ck(serde_json::to_value(&completion),"S08_STARTUP_REISSUE_COMPLETION_VALUE")?
                 && monitor["recovery_reservations_valid"] == true && monitor["saved_policy_lifetimes"]["valid"] == true
                 && monitor["service_authority"]["service_credit_authorization_verified"] == true,

@@ -549,7 +549,80 @@ fn select_swaps_s08_startup_reissue_workers(root: &Path, roles: &mut Value) -> C
         )?),
         "S08_STARTUP_REISSUE_PRIOR_EXECUTION",
     )?;
-    let chosen = swaps_s08_c1_authority_worker_roles(&previous["roles"], &selected)?;
+    let mut chosen = swaps_s08_c1_authority_worker_roles(&previous["roles"], &selected)?;
+    let first_correction_path = root.join("s08-c2r-startup-reissue-execution-correction.json");
+    let second_correction_path = root.join("s08-c2r-startup-reissue-execution-correction-2.json");
+    let correction_path = if second_correction_path.exists() {
+        second_correction_path
+    } else {
+        first_correction_path.clone()
+    };
+    if let Some(path) = std::env::var_os("CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION") {
+        need(
+            Path::new(&path) == correction_path,
+            "S08_STARTUP_EXECUTION_EXPLICIT_PATH",
+        )?;
+        let correction: Value = ck(
+            serde_json::from_slice(&read(&correction_path, 1 << 20)?),
+            "S08_STARTUP_EXECUTION_SELECTION",
+        )?;
+        if correction_path != first_correction_path {
+            let first_raw = read(&first_correction_path, 1 << 20)?;
+            let first: Value = ck(
+                serde_json::from_slice(&first_raw),
+                "S08_STARTUP_EXECUTION_FIRST_SELECTION",
+            )?;
+            need(
+                correction["correction_number"] == 2
+                    && correction["previous_execution_correction_sha256"]
+                        == hex::encode(Sha256::digest(first_raw))
+                    && first["schema"]
+                        == "cec-swaps-s08-c2r-startup-reissue-execution-correction-v1"
+                    && first["root"] == correction["root"]
+                    && first["original_selection_sha256"]
+                        == correction["original_selection_sha256"]
+                    && first["supplement_sha256"] == correction["supplement_sha256"]
+                    && first["owner_decision_sha256"] == correction["owner_decision_sha256"]
+                    && first["roles"]["wallet_test"] != correction["roles"]["wallet_test"],
+                "S08_STARTUP_EXECUTION_ONE_RETAINED_SUPERSESSION",
+            )?;
+        }
+        need(
+            correction["schema"] == "cec-swaps-s08-c2r-startup-reissue-execution-correction-v1"
+                && correction["root"] == root.to_string_lossy().as_ref()
+                && correction["original_selection_sha256"] == hex::encode(Sha256::digest(&raw))
+                && correction["supplement_sha256"]
+                    == hex::encode(Sha256::digest(read(
+                        &root.join("s08-c2r-startup-reissue-started.json"),
+                        65536,
+                    )?))
+                && correction["owner_decision_sha256"] == selected["owner_decision_sha256"],
+            "S08_STARTUP_EXECUTION_ORIGINAL_DECISION_AND_CLOCK",
+        )?;
+        let old = chosen
+            .as_object()
+            .ok_or("S08_STARTUP_EXECUTION_OLD_ROLES")?;
+        let corrected = correction["roles"]
+            .as_object()
+            .ok_or("S08_STARTUP_EXECUTION_ROLES")?;
+        need(
+            old.keys().eq(corrected.keys())
+                && old.iter().all(|(name, value)| {
+                    matches!(name.as_str(), "wallet_test" | "supplemental_verifier")
+                        || corrected.get(name) == Some(value)
+                })
+                && corrected.get("wallet_test") != old.get("wallet_test")
+                && correction["supplemental_verifier"] == corrected["supplemental_verifier"]
+                && corrected.get("verifier") != corrected.get("supplemental_verifier"),
+            "S08_STARTUP_EXECUTION_ONLY_SELECTED_SDK_AND_AUDITOR",
+        )?;
+        chosen = correction["roles"].clone();
+    } else {
+        need(
+            !correction_path.exists(),
+            "S08_STARTUP_EXECUTION_EXPLICIT_SELECTION_REQUIRED",
+        )?;
+    }
     for name in ["verifier", "supplemental_verifier"] {
         let pin: PinnedFile = ck(
             serde_json::from_value(chosen[name].clone()),
