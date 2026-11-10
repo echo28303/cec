@@ -16,46 +16,94 @@ pub struct MoveQuote {
     pub cost: Units,
     pub residual: Units,
 }
+/// A pre-emission economic/admission refusal, never a malformed-state escape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MoveRefusal {
+    Evidence = 1,
+    Admission = 2,
+    Disjoint = 3,
+    ZeroValue = 4,
+    Destination = 5,
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct MoveResult {
+    pub key: Id,
     pub request: Id,
     pub statement: Id,
     pub source: Metadata,
     pub destination: Id,
+    pub settled_height: u64,
+    pub effective_height: u64,
+    pub vector: Id,
+    pub quote: Option<MoveQuote>,
+    pub refusal: Option<MoveRefusal>,
+}
+/// Derived from the retained authenticated E block, never encoded in a lot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveActivation {
     pub effective_height: u64,
     pub effective_seconds: u64,
     pub effective_nanos: u32,
     pub block: Id,
-    /// None is a terminal pre-emission NO_MOVE, with productive source return.
-    pub quote: Option<MoveQuote>,
     pub liability_deadline: u64,
     pub maturity_seconds: u128,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct MoveRecord {
     pub destination: Id,
-    pub projection: Option<MoveQuote>,
     pub result: Option<MoveResult>,
 }
+pub(super) fn lot_key(binding: Id, id: Id, request: &Request, settled: u64, effective: u64) -> Id {
+    digest(
+        b"CEC/DPoS/PR01-H/lot-key/v1",
+        &[
+            &binding,
+            &id,
+            &request.statement,
+            &settled.to_le_bytes(),
+            &effective.to_le_bytes(),
+        ],
+    )
+}
+pub(super) fn vector_digest(powers: &[Power]) -> Id {
+    let mut bytes = Vec::new();
+    for p in powers {
+        bytes.extend(p.pool);
+        bytes.extend(p.consensus);
+        bytes.extend(p.power.to_le_bytes());
+    }
+    digest(b"CEC/DPoS/PR01-H/power-vector/v1", &[&bytes])
+}
 impl MoveResult {
+    /// Stable physical key. The immutable body is committed separately so
+    /// allocation tie IDs cannot depend on the vector they help determine.
     pub fn identity(&self) -> Result<Id> {
+        if self.key == [0; 32] {
+            return Err(Reject::Context);
+        }
+        Ok(self.key)
+    }
+    pub fn body_identity(&self) -> Result<Id> {
         let mut b = self.source.encode()?;
+        b.extend(self.identity()?);
         b.extend(self.request);
         b.extend(self.statement);
         b.extend(self.destination);
+        b.extend(self.settled_height.to_le_bytes());
         b.extend(self.effective_height.to_le_bytes());
-        b.extend(self.effective_seconds.to_le_bytes());
-        b.extend(self.effective_nanos.to_le_bytes());
-        b.extend(self.block);
-        b.extend(self.liability_deadline.to_le_bytes());
-        b.extend(self.maturity_seconds.to_le_bytes());
+        b.extend(self.vector);
+        b.push(self.refusal.map_or(0, |r| r as u8));
         b.push(u8::from(self.quote.is_some()));
         if let Some(q) = &self.quote {
             for u in q.units() {
                 b.extend(u.encode());
             }
         }
-        Ok(digest(b"CEC/DPoS/direct-move-lot/v1", &[&b]))
+        Ok(digest(b"CEC/DPoS/PR01-H/immutable-lot/v1", &[&b]))
+    }
+    pub(super) fn residual_domain(&self) -> Result<Id> {
+        Ok(digest(b"CEC/DPoS/move-residual/v2", &[&self.identity()?]))
     }
     pub fn destination_metadata(&self) -> Result<Option<Metadata>> {
         let Some(q) = &self.quote else {
@@ -66,19 +114,19 @@ impl MoveResult {
             pool: self.destination,
             role: Role::Delegation,
             class: Class::Active,
-            units: q.destination_units,
+            units: q.destination_units.into(),
             effective_height: self.effective_height,
             maturity_seconds: 0,
             reservation: [0; 32],
             target_lineage: [0; 32],
             move_lineage: identity,
             exposures: vec![Exposure::new(
-                digest(b"CEC/DPoS/move-entry/v1", &[&identity]),
+                digest(b"CEC/DPoS/move-entry/v2", &[&identity]),
                 q.destination_units,
             )],
         }))
     }
-    pub fn residual_metadata(&self) -> Result<Option<Metadata>> {
+    pub fn residual_metadata(&self, maturity_seconds: u128) -> Result<Option<Metadata>> {
         let Some(q) = &self.quote else {
             return Ok(None);
         };
@@ -90,19 +138,16 @@ impl MoveResult {
             pool: self.source.pool,
             role: Role::Delegation,
             class: Class::Exit,
-            units: q.residual,
+            units: q.residual.into(),
             effective_height: self.effective_height,
-            maturity_seconds: self.maturity_seconds,
+            maturity_seconds,
             reservation: [0; 32],
             target_lineage: [0; 32],
             move_lineage: identity,
-            exposures: vec![Exposure::new(
-                digest(b"CEC/DPoS/move-residual/v1", &[&identity]),
-                q.residual,
-            )],
+            exposures: vec![Exposure::new(self.residual_domain()?, q.residual)],
         }))
     }
-    pub(super) fn outputs(&self) -> Result<Vec<Metadata>> {
+    pub(super) fn outputs(&self, activation: Option<MoveActivation>) -> Result<Vec<Metadata>> {
         if self.quote.is_none() {
             let mut m = self.source.clone();
             m.class = Class::Active;
@@ -111,7 +156,9 @@ impl MoveResult {
             return Ok(vec![m]);
         }
         let mut out = vec![self.destination_metadata()?.ok_or(Reject::State)?];
-        if let Some(r) = self.residual_metadata()? {
+        if let Some(r) =
+            self.residual_metadata(activation.ok_or(Reject::Authorization)?.maturity_seconds)?
+        {
             out.push(r)
         }
         Ok(out)
@@ -169,6 +216,41 @@ impl State {
             _ => None,
         }
     }
+    pub fn move_activation(&self, request: Id) -> Result<Option<MoveActivation>> {
+        let Some(lot) = self.move_result(request) else {
+            return Ok(None);
+        };
+        if lot.quote.is_none() {
+            return Ok(None);
+        }
+        let Some(block) = self.blocks.get(&lot.effective_height) else {
+            return Ok(None);
+        };
+        let powers = self
+            .history
+            .get(&lot.effective_height)
+            .ok_or(Reject::Context)?;
+        if lot.vector != vector_digest(powers) {
+            return Err(Reject::Context);
+        }
+        Ok(Some(MoveActivation {
+            effective_height: lot.effective_height,
+            effective_seconds: block.seconds,
+            effective_nanos: block.nanos,
+            block: block.block,
+            liability_deadline: block
+                .seconds
+                .checked_add(self.config.evidence_seconds)
+                .ok_or(Reject::Bounds)?,
+            maturity_seconds: u128::from(
+                block
+                    .seconds
+                    .checked_add(self.config.unbonding_seconds)
+                    .and_then(|v| v.checked_add(u64::from(block.nanos > 0)))
+                    .ok_or(Reject::Bounds)?,
+            ),
+        }))
+    }
     pub(super) fn move_by_identity(&self, identity: Id) -> Result<&MoveResult> {
         self.requests
             .values()
@@ -195,10 +277,11 @@ impl State {
     pub fn requested_move_metadata(
         &self,
         input: &Metadata,
-        units: Units,
+        units: impl Into<Shares>,
         destination: Id,
         request: Id,
     ) -> Result<Vec<Metadata>> {
+        let units = units.into().units()?;
         if !self.config.reserve_withdrawal()
             || input.class != Class::Active
             || input.role != Role::Delegation
@@ -206,18 +289,18 @@ impl State {
             || request == [0; 32]
             || units == Units::ZERO
             || units > input.units
-            || (self.config.local_profile != s07_profile()
-                && self.evidence_status() != EvidenceStatus::Complete)
+            || (!self.config.pr01_h() && self.evidence_status() != EvidenceStatus::Complete)
             || (!self.current.iter().any(|p| p.pool == input.pool)
                 && !self.is_tombstoned(input.pool))
             || !self.current.iter().any(|p| p.pool == destination)
+            || self.is_retired(destination)
             || self.is_tombstoned(destination)
             || self.consensus_key_tombstoned(self.account(destination)?.consensus)
         {
             return Err(Reject::Authorization);
         }
         self.check_cohort(input)?;
-        let clear = if self.config.local_profile == s07_profile() {
+        let clear = if self.config.pr01_h() {
             self.claim_evidence_clear(input, self.height)?
         } else {
             true
@@ -247,7 +330,11 @@ impl State {
         let RequestMode::Move(m) = &r.mode else {
             return Err(Reject::State);
         };
-        m.result.as_ref().ok_or(Reject::Authorization)?.outputs()
+        let lot = m.result.as_ref().ok_or(Reject::Authorization)?;
+        if self.height <= lot.settled_height && lot.quote.is_none() {
+            return Err(Reject::Authorization);
+        }
+        lot.outputs(self.move_activation(lot.request)?)
     }
     pub fn historical_realized_move_metadata(
         &self,
@@ -263,7 +350,10 @@ impl State {
         if !self.blocks.contains_key(&height) || height < result.effective_height {
             return Err(Reject::Context);
         }
-        result.outputs()
+        if result.quote.is_none() && height <= result.settled_height {
+            return Err(Reject::Context);
+        }
+        result.outputs(self.move_activation(result.request)?)
     }
     fn move_request(&self, input: &Metadata) -> Result<&Request> {
         if input.class != Class::MoveReserved {
@@ -302,7 +392,10 @@ impl State {
             return self.check_cohort(expected);
         }
         let dest = lot.destination_metadata()?.ok_or(Reject::Context)?;
-        let residual = lot.residual_metadata()?;
+        let activation = self
+            .move_activation(lot.request)?
+            .ok_or(Reject::Authorization)?;
+        let residual = lot.residual_metadata(activation.maturity_seconds)?;
         let is_dest = m.pool == dest.pool && e.history == dest.exposures[0].history;
         let is_residual = residual
             .as_ref()
@@ -326,7 +419,7 @@ impl State {
         } else if !matches!(m.class, Class::Exit | Class::Resolved)
             || Some(m.units) != residual.as_ref().map(|r| r.units)
             || Some(e.basis) != residual.as_ref().map(|r| r.units)
-            || m.maturity_seconds != lot.maturity_seconds
+            || m.maturity_seconds != activation.maturity_seconds
         {
             return Err(Reject::Context);
         }
@@ -360,13 +453,17 @@ impl State {
                 return Ok(());
             }
             let lot = self.move_by_identity(lineage)?;
-            if lot.quote.is_some()
-                && (height < lot.effective_height
-                    || u128::from(seconds) < lot.maturity_seconds
-                    || seconds <= lot.liability_deadline
-                    || !no_evidence)
-            {
-                return Err(Reject::Authorization);
+            if lot.quote.is_some() {
+                let activation = self
+                    .move_activation(lot.request)?
+                    .ok_or(Reject::Authorization)?;
+                if height < lot.effective_height
+                    || u128::from(seconds) < activation.maturity_seconds
+                    || seconds <= activation.liability_deadline
+                    || !no_evidence
+                {
+                    return Err(Reject::Authorization);
+                }
             }
             lineage = lot.source.move_lineage;
         }
@@ -381,12 +478,8 @@ pub(super) struct RequestProjection {
     pub moves: BTreeMap<Id, MoveQuote>,
     pub no_moves: Vec<Id>,
 }
-/// Both scheduling and durable replay use this exact canonical projection.
-/// H+1 is not an epoch boundary, but may activate a previously emitted security
-/// correction and collect penalties as well as rewards/commission. The reward
-/// ceiling must use that already-promised H+1 authority. It is not a lower-bound
-/// proof against every intervening monetary debit. Incoming and outgoing move
-/// sets are disjoint; moves precede ordinary exits in request-nullifier order.
+/// Other maintained CORE profiles retain their original E settlement policy.
+/// PR01-H never calls this speculative projection; it uses pr01::candidate.
 pub(super) fn projection(
     state: &State,
     accounts: &BTreeMap<Id, PoolAccount>,
@@ -394,7 +487,7 @@ pub(super) fn projection(
     ids: &[Id],
     height: u64,
 ) -> Result<RequestProjection> {
-    if ids.windows(2).any(|w| w[0] >= w[1]) {
+    if state.config.pr01_h() || state.monetary.is_some() || ids.windows(2).any(|w| w[0] >= w[1]) {
         return Err(Reject::State);
     }
     let mut out = RequestProjection {
@@ -404,10 +497,6 @@ pub(super) fn projection(
         moves: BTreeMap::new(),
         no_moves: vec![],
     };
-    let mut monetary = state.monetary.clone();
-    if (state.config.local_profile == s07_profile()) != monetary.is_some() {
-        return Err(Reject::State);
-    }
     let mut sources = BTreeSet::new();
     let mut destinations = BTreeSet::new();
     let total = accounts
@@ -419,20 +508,10 @@ pub(super) fn projection(
                 .and_then(|v| v.checked_add(u128::from(p.unbonded.get())))
         })
         .ok_or(Reject::Bounds)?;
-    let total = total
-        .checked_add(u128::from(
-            monetary
-                .as_ref()
-                .map_or(Units::ZERO, |book| book.treasury)
-                .get(),
-        ))
-        .ok_or(Reject::Bounds)?;
-    let gross = (u128::from(cec_nam::dpos::MAX)
+    let gross = u128::from(cec_nam::dpos::MAX)
         .checked_sub(total)
-        .ok_or(Reject::Bounds)?)
+        .ok_or(Reject::Bounds)?
         / u128::from(Q);
-    // Use the supplied chronological replay state, not authority_at(): durable
-    // reconstruction retains final block records alongside historical schedules.
     let reward_height = height.checked_add(1).ok_or(Reject::Bounds)?;
     let reward_powers = state
         .schedules
@@ -449,32 +528,23 @@ pub(super) fn projection(
         };
         let source = accounts.get(&r.pending.pool).ok_or(Reject::State)?;
         let destination = accounts.get(&m.destination).ok_or(Reject::State)?;
-        let dp = current
-            .iter()
-            .find(|p| p.pool == m.destination)
-            .map(|p| u128::from(p.power));
         let reward_power = reward_powers
             .iter()
             .find(|p| p.pool == m.destination)
             .map_or(0, |p| u128::from(p.power));
-        let evidence_clear = if monetary.is_some() {
-            state.claim_evidence_clear(&r.pending, height)?
-        } else {
-            !state.evidence.iter().any(|e| e.finalized_height <= height)
-        };
         let mut safe = state.config.reserve_withdrawal()
-            && evidence_clear
+            && !state.evidence.iter().any(|e| e.finalized_height <= height)
             && r.pending.pool != m.destination
             && (current.iter().any(|p| p.pool == r.pending.pool)
                 || state.excluded_at(r.pending.pool, height))
             && !state.excluded_at(m.destination, height)
             && !state.key_excluded_at(destination.consensus, height)
-            && dp.is_some()
+            && current.iter().any(|p| p.pool == m.destination)
             && power_sum != 0
-            && (monetary.is_some() || source.pool.backing >= source.pool.supply)
+            && source.pool.backing >= source.pool.supply
             && source.pool.backing != Units::ZERO
             && source.pool.supply != Units::ZERO
-            && (monetary.is_some() || destination.pool.backing >= destination.pool.supply)
+            && destination.pool.backing >= destination.pool.supply
             && destination.pool.backing != Units::ZERO
             && destination.pool.supply != Units::ZERO
             && !destinations.contains(&r.pending.pool)
@@ -485,21 +555,15 @@ pub(super) fn projection(
             let backing = u128::from(destination.pool.backing.get()) + allocation * u128::from(Q);
             let supply = u128::from(destination.pool.supply.get());
             let maximum_unit_cost = backing / supply + u128::from(backing % supply != 0);
-            let minimum_assets = if let Some(book) = monetary.as_ref() {
-                u128::from(state.economic_lower_assets(book, &r.pending)?.get())
-            } else {
-                u128::from(source.pool.backing.get()) * u128::from(r.pending.units.get())
-                    / u128::from(source.pool.supply.get())
-            };
+            let minimum_assets = u128::from(source.pool.backing.get())
+                * u128::from(r.pending.units.get())
+                / u128::from(source.pool.supply.get());
             safe = minimum_assets >= maximum_unit_cost;
-            for pool_id in [r.pending.pool, m.destination] {
-                if monetary.is_some() {
-                    continue;
-                }
-                let p = &accounts[&pool_id];
+            for pool in [r.pending.pool, m.destination] {
+                let p = &accounts[&pool];
                 let exits = ids.iter().try_fold(Units::ZERO, |sum, id| {
                     let q = &state.requests[id];
-                    if q.pending.pool == pool_id
+                    if q.pending.pool == pool
                         && q.pending.role == Role::SelfBond
                         && !matches!(q.mode, RequestMode::Move(_) | RequestMode::Reserve { .. })
                     {
@@ -517,84 +581,13 @@ pub(super) fn projection(
             }
         }
         if safe {
-            if let Some(book) = monetary.as_ref() {
-                let context = state.blocks.get(&height).ok_or(Reject::Context)?;
-                let effective = height.checked_add(2).ok_or(Reject::Bounds)?;
-                let mut candidate = book.clone();
-                let mut candidate_accounts = out.accounts.clone();
-                let (source_after, destination_after, result) = state.economic_move(
-                    &mut candidate,
-                    *id,
-                    r,
-                    candidate_accounts[&r.pending.pool].pool,
-                    candidate_accounts[&m.destination].pool,
-                    effective,
-                    context.seconds,
-                    context.nanos,
-                    context.block,
-                )?;
-                if result.quote.is_none() {
-                    out.no_moves.push(*id);
-                    continue;
-                }
-                candidate_accounts
-                    .get_mut(&r.pending.pool)
-                    .ok_or(Reject::State)?
-                    .pool = source_after;
-                candidate_accounts
-                    .get_mut(&m.destination)
-                    .ok_or(Reject::State)?
-                    .pool = destination_after;
-                state.economic_sync(&candidate, &mut candidate_accounts)?;
-                // Check exact self-bond after the same canonical pending exit
-                // sequence. Public claim counts are not economic asset weights.
-                let mut eligibility = candidate.clone();
-                for exit_id in ids {
-                    let exit = &state.requests[exit_id];
-                    if matches!(exit.mode, RequestMode::Move(_)) {
-                        continue;
-                    }
-                    let quote = Pool::new(
-                        eligibility.pool_assets(exit.pending.pool, None)?,
-                        eligibility.pool_economic_shares(exit.pending.pool)?,
-                    )?;
-                    state.economic_exit(
-                        &mut eligibility,
-                        *exit_id,
-                        exit,
-                        quote,
-                        effective,
-                        context.seconds,
-                        context.nanos,
-                        context.block,
-                    )?;
-                }
-                for pool_id in [r.pending.pool, m.destination] {
-                    if pool_id == r.pending.pool && state.excluded_at(pool_id, height) {
-                        continue;
-                    }
-                    safe &= u128::from(
-                        eligibility
-                            .pool_assets(pool_id, Some(Role::SelfBond))?
-                            .get(),
-                    ) >= u128::from(candidate_accounts[&pool_id].minimum) * u128::from(Q);
-                }
-                if !safe {
-                    out.no_moves.push(*id);
-                    continue;
-                }
-                out.moves.insert(*id, result.quote.ok_or(Reject::State)?);
-                out.accounts = candidate_accounts;
-                monetary = Some(candidate);
-            } else {
-                let q = apply_move(&mut out.accounts, &r.pending, m.destination)?;
-                out.moves.insert(*id, q);
-            }
+            let q = apply_move(&mut out.accounts, &r.pending, m.destination)?;
+            out.moves.insert(*id, q);
             sources.insert(r.pending.pool);
             destinations.insert(m.destination);
             out.scheduled.push(*id);
         } else {
-            out.no_moves.push(*id)
+            out.no_moves.push(*id);
         }
     }
     for id in ids {
@@ -602,47 +595,16 @@ pub(super) fn projection(
         if matches!(r.mode, RequestMode::Move(_)) {
             continue;
         }
-        if let Some(book) = monetary.as_mut() {
-            let context = state.blocks.get(&height).ok_or(Reject::Context)?;
-            let quote = out.accounts.get(&r.pending.pool).ok_or(Reject::State)?.pool;
-            state.economic_exit(
-                book,
-                *id,
-                r,
-                quote,
-                height.checked_add(2).ok_or(Reject::Bounds)?,
-                context.seconds,
-                context.nanos,
-                context.block,
-            )?;
-            state.economic_sync(book, &mut out.accounts)?;
-        } else {
-            let p = out.accounts.get_mut(&r.pending.pool).ok_or(Reject::State)?;
-            p.pool = p.pool.exit(r.pending.units)?.0;
-            p.debit_role(r.pending.role, r.pending.units)?;
-        }
+        let p = out.accounts.get_mut(&r.pending.pool).ok_or(Reject::State)?;
+        p.pool = p.pool.exit(r.pending.units)?.0;
+        p.debit_role(r.pending.role, r.pending.units)?;
         out.scheduled.push(*id);
     }
-    out.powers = if let Some(book) = monetary.as_ref() {
-        let net_operator = out
-            .accounts
-            .keys()
-            .map(|pool| Ok((*pool, book.pool_assets(*pool, Some(Role::SelfBond))?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        registry::select_all_with_operator_assets(
-            &out.accounts,
-            &current.iter().map(|p| p.pool).collect(),
-            &state.genesis,
-            &net_operator,
-            state.security_transition_at(height),
-        )?
-    } else {
-        registry::select_all(
-            &out.accounts,
-            &current.iter().map(|p| p.pool).collect(),
-            &state.genesis,
-        )?
-    };
+    out.powers = registry::select_all(
+        &out.accounts,
+        &current.iter().map(|p| p.pool).collect(),
+        &state.genesis,
+    )?;
     state.exclude_tombstones(&mut out.powers, height);
     if !out.powers.is_empty() || !state.security_transition_at(height) {
         registry::validate(&out.powers)?;
@@ -659,7 +621,7 @@ pub(super) fn apply_move(
     }
     let source = accounts.get(&pending.pool).ok_or(Reject::State)?.pool;
     let target = accounts.get(&destination).ok_or(Reject::State)?.pool;
-    let (source_after, destination_after, q) = convert(source, target, pending.units)?;
+    let (source_after, destination_after, q) = convert(source, target, pending.units.units()?)?;
     let p = accounts.get_mut(&pending.pool).ok_or(Reject::State)?;
     p.pool = source_after;
     p.delegation = p.delegation.checked_sub(pending.units)?;
@@ -673,45 +635,35 @@ pub(super) fn make_result(
     id: Id,
     r: &Request,
     height: u64,
-    seconds: u64,
-    nanos: u32,
-    block: Id,
+    _seconds: u64,
+    _nanos: u32,
+    _block: Id,
     quote: Option<MoveQuote>,
     config: Config,
+    binding: Id,
 ) -> Result<MoveResult> {
     let RequestMode::Move(m) = &r.mode else {
         return Err(Reject::State);
     };
-    let moved = quote.is_some();
+    let effective = if quote.is_some() && config.pr01_h() {
+        height.checked_add(2).ok_or(Reject::Bounds)?
+    } else {
+        height
+    };
     Ok(MoveResult {
+        key: lot_key(binding, id, r, height, effective),
         request: id,
         statement: r.statement,
         source: r.pending.clone(),
         destination: m.destination,
-        effective_height: height,
-        effective_seconds: seconds,
-        effective_nanos: nanos,
-        block,
+        settled_height: height,
+        effective_height: effective,
+        vector: [0; 32],
+        refusal: quote.is_none().then_some(MoveRefusal::Admission),
         quote,
-        liability_deadline: if moved {
-            seconds
-                .checked_add(config.evidence_seconds)
-                .ok_or(Reject::Bounds)?
-        } else {
-            0
-        },
-        maturity_seconds: if moved {
-            u128::from(
-                seconds
-                    .checked_add(config.unbonding_seconds)
-                    .and_then(|s| s.checked_add(u64::from(nanos > 0)))
-                    .ok_or(Reject::Bounds)?,
-            )
-        } else {
-            0
-        },
     })
 }
+
 impl State {
     pub(super) fn transfer_flows(&self, pool: Id) -> Result<(u128, u128)> {
         let initial =
@@ -756,28 +708,13 @@ impl State {
         let RequestMode::Move(m) = &r.mode else {
             return Err(Reject::State);
         };
-        if r.finished() || r.effective_height != Some(self.height) || m.projection.is_none() {
+        if r.finished() || r.effective_height != Some(self.height) {
             return Err(Reject::State);
         }
-        let result = if self.config.local_profile == s07_profile() {
-            let mut book = self.monetary.clone().ok_or(Reject::State)?;
-            let (_, _, result) = self.economic_move(
-                &mut book,
-                id,
-                &r,
-                self.account(r.pending.pool)?.pool,
-                self.account(m.destination)?.pool,
-                self.height,
-                self.seconds,
-                self.nanos,
-                self.blocks[&self.height].block,
-            )?;
-            let mut accounts = self.pools.clone();
-            self.economic_sync(&book, &mut accounts)?;
-            self.pools = accounts;
-            self.monetary = Some(book);
-            result
-        } else {
+        if self.config.pr01_h() {
+            return Err(Reject::State);
+        }
+        let result = {
             let q = apply_move(&mut self.pools, &r.pending, m.destination)?;
             make_result(
                 id,
@@ -788,6 +725,7 @@ impl State {
                 self.blocks.get(&self.height).ok_or(Reject::State)?.block,
                 Some(q),
                 self.config,
+                self.binding,
             )?
         };
         let RequestMode::Move(m) = &mut self.requests.get_mut(&id).ok_or(Reject::State)?.mode
@@ -802,12 +740,18 @@ impl State {
             return Ok(None);
         }
         let lot = self.move_by_identity(input.move_lineage)?;
-        if lot.residual_metadata()?.as_ref() == Some(input) {
+        if lot.quote.is_none() {
+            return Ok(None);
+        }
+        let activation = self
+            .move_activation(lot.request)?
+            .ok_or(Reject::Authorization)?;
+        if lot.residual_metadata(activation.maturity_seconds)?.as_ref() == Some(input) {
             let request = &self.requests[&lot.request];
             if !request.realized {
                 return Err(Reject::Context);
             }
-            return Ok(Some((lot.effective_height, lot.liability_deadline)));
+            return Ok(Some((lot.effective_height, activation.liability_deadline)));
         }
         Ok(None)
     }

@@ -43,7 +43,7 @@ fn statement(s: &State, action: Action, input: Vec<Metadata>, output: Vec<Metada
         payout_commitment: None,
     }
 }
-fn accept(s: &mut State, pool: Id, principal: u64, tag: u8) -> Metadata {
+pub(super) fn accept(s: &mut State, pool: Id, principal: u64, tag: u8) -> Metadata {
     let source = [tag; 32];
     let pending = s
         .pending_entry_metadata(
@@ -147,7 +147,7 @@ fn s06_p10_pending_e_quote_offline_rewards_and_entry_history_replay() {
             .effective_height,
         Some(242)
     );
-    let h_quote = entry::quote(s.pool_for(pool).unwrap(), pending.units)
+    let h_quote = entry::quote(s.pool_for(pool).unwrap(), pending.units.units().unwrap())
         .unwrap()
         .1;
     reopen(&s, &trust);
@@ -161,7 +161,10 @@ fn s06_p10_pending_e_quote_offline_rewards_and_entry_history_replay() {
     let q = result.quote.as_ref().unwrap();
     assert_eq!((q.backing, q.supply), (pre_e.backing, pre_e.supply));
     assert_ne!(q.units, h_quote.units);
-    assert_eq!(q.cost.checked_add(q.residual), Ok(pending.units));
+    assert_eq!(
+        q.cost.checked_add(q.residual),
+        Ok(pending.units.units().unwrap())
+    );
     assert_eq!(
         s.pool_for(pool).unwrap().backing,
         pre_e.backing.checked_add(q.cost).unwrap()
@@ -237,8 +240,8 @@ fn s06_p10_empty_book_new_history_keeps_old_held_and_depleted_refuses() {
     let held = Units::from_atoms(9).unwrap();
     let p = s.pools.get_mut(&pool).unwrap();
     p.pool = Pool::new(Units::ZERO, Units::ZERO).unwrap();
-    p.operator = Units::ZERO;
-    p.delegation = Units::ZERO;
+    p.operator = Units::ZERO.into();
+    p.delegation = Units::ZERO.into();
     p.held = held;
     let pending = s
         .pending_entry_metadata(
@@ -248,8 +251,8 @@ fn s06_p10_empty_book_new_history_keeps_old_held_and_depleted_refuses() {
             [71; 32],
         )
         .unwrap();
-    s.pools.get_mut(&pool).unwrap().unbonded = pending.units;
-    let q = entry::apply_entry(&mut s.pools, &pending).unwrap();
+    s.pools.get_mut(&pool).unwrap().unbonded = pending.units.units().unwrap();
+    let q = entry::apply_entry(&mut s.pools, &pending, None).unwrap();
     assert_eq!(q.cost, pending.units);
     assert_eq!(q.residual, Units::ZERO);
     assert_eq!(s.pools[&pool].held, held);
@@ -257,6 +260,7 @@ fn s06_p10_empty_book_new_history_keeps_old_held_and_depleted_refuses() {
     let r = entry::EntryRecord {
         statement: [72; 32],
         pending: pending.clone(),
+        accepted_operation: 0,
         accepted_height: 239,
         effective_height: Some(242),
         result: None,
@@ -307,6 +311,7 @@ fn s06_p10_historical_entry_and_exit_units_net_wide_before_current_bounds() {
         let mut record = entry::EntryRecord {
             statement: [tag + 1; 32],
             pending: pending.clone(),
+            accepted_operation: 0,
             accepted_height: 1,
             effective_height: Some(2),
             result: None,
@@ -349,8 +354,8 @@ fn s06_p10_historical_entry_and_exit_units_net_wide_before_current_bounds() {
                     block: [82; 32],
                     dimension: ExitDimension::Shares,
                     quote_backing: maximum,
-                    quote_supply: maximum,
-                    requested_units: maximum,
+                    quote_supply: maximum.into(),
+                    requested_units: maximum.into(),
                     metadata: pending,
                     liability_deadline: 9,
                 }),

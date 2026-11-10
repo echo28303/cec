@@ -20,8 +20,11 @@ operations. The prospectively selected local capacity identity and all signed
 grants must match the current compiled worker/provider set. See the
 [DPoS initialization contract](../../docs/dpos-initialization.md).
 
-The current funded staking path uses matched DPCM v5, DPCS v7 and CECSTK v10
-encodings. Its retained owner plan binds exact native principal, offered fee,
+The current staking path uses matched DPCM v7, DPCS v9 and CECSTK v17 for S07
+(v18 for other current CORE profiles). PR01-H S07 stores immutable H economics
+separately from authenticated E observation; success before E remains locked,
+with no timestamp or released completion reservation. Old formats have no reader
+or migration path. Its retained owner plan binds exact native principal, offered fee,
 funding inputs/change and private successors; unsupported earlier bytes refuse.
 The distinct S06 actor command and original-kit history wrapper require the
 exact selected S06 roots, role pins, authenticated public history and current

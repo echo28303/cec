@@ -630,6 +630,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             payments.push(self.verify(crypto, &addition.payment)?);
         }
         Ok(CheckedEntry {
+            admin: None,
             id,
             payments,
             fee_group: Some(group),
@@ -675,6 +676,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 (receipt.reserve.certificate().signature_count()
                     + receipt.publish.certificate().signature_count()) as u64,
                 6,
+            )
+        } else if let Some(admin) = &checked.admin {
+            (
+                match admin {
+                    crate::state_view::CheckedAdmin::Retire(_) => 1,
+                    crate::state_view::CheckedAdmin::Rotate(_) => 2,
+                },
+                9,
             )
         } else {
             (0, 1)

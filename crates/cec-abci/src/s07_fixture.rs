@@ -15,6 +15,9 @@ pub struct BlockRequest<'a> {
     pub height: u64,
     pub app_hash: [u8; 32],
     pub entries: &'a [Vec<u8>],
+    pub previous_validators: Option<&'a [cec_ledger::NativePower]>,
+    pub current_validators: Option<&'a [cec_ledger::NativePower]>,
+    pub next_validators: Option<&'a [cec_ledger::NativePower]>,
     pub current_powers: Option<&'a [u64]>,
     pub next_powers: Option<&'a [u64]>,
     pub time: Option<(u64, u32)>,
@@ -22,6 +25,7 @@ pub struct BlockRequest<'a> {
     pub reference_height: Option<u64>,
     pub conflicting_height: Option<u64>,
     pub duplicate_consensus: Option<[u8; 32]>,
+    pub retained_evidence_hash: Option<[u8; 32]>,
 }
 impl<'a> BlockRequest<'a> {
     pub fn new(height: u64, app_hash: [u8; 32], entries: &'a [Vec<u8>]) -> Self {
@@ -29,6 +33,9 @@ impl<'a> BlockRequest<'a> {
             height,
             app_hash,
             entries,
+            previous_validators: None,
+            current_validators: None,
+            next_validators: None,
             current_powers: None,
             next_powers: None,
             time: None,
@@ -36,6 +43,7 @@ impl<'a> BlockRequest<'a> {
             reference_height: None,
             conflicting_height: None,
             duplicate_consensus: None,
+            retained_evidence_hash: None,
         }
     }
     fn encode(self) -> Value {
@@ -45,6 +53,15 @@ impl<'a> BlockRequest<'a> {
             "entries_hex": self.entries.iter().map(hex::encode).collect::<Vec<_>>(),
             "evidence_case": self.evidence_case,
         });
+        for (name, rows) in [
+            ("previous_validators", self.previous_validators),
+            ("current_validators", self.current_validators),
+            ("next_validators", self.next_validators),
+        ] {
+            if let Some(rows) = rows {
+                request[name]=json!(rows.iter().map(|p|json!({"consensus_key_hex":hex::encode(p.consensus),"power":p.power})).collect::<Vec<_>>());
+            }
+        }
         if let Some(powers) = self.current_powers {
             request["current_powers"] = json!(powers);
         }
@@ -63,6 +80,9 @@ impl<'a> BlockRequest<'a> {
         }
         if let Some(key) = self.duplicate_consensus {
             request["duplicate_consensus_hex"] = json!(hex::encode(key));
+        }
+        if let Some(hash) = self.retained_evidence_hash {
+            request["retained_evidence_hash_hex"] = json!(hex::encode(hash));
         }
         request
     }

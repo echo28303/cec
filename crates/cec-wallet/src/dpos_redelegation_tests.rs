@@ -16,7 +16,13 @@ fn scratch() -> std::path::PathBuf {
     root
 }
 
-fn request(core: &Core, secret: FieldBytes, input: dpos::Claim, units: Units, pool: Id) -> Witness {
+fn request(
+    core: &Core,
+    secret: FieldBytes,
+    input: dpos::Claim,
+    units: impl Into<dpos::Shares>,
+    pool: Id,
+) -> Witness {
     prepare_dpos_move_request(
         core.ledger.staking().unwrap(),
         secret,
@@ -74,7 +80,7 @@ fn diagnostics(core: &Core, pool: Id) -> Diagnostics {
 }
 
 fn supply(d: Diagnostics) -> u64 {
-    d.operator_units.get() + d.delegator_units.get()
+    d.operator_units.units().unwrap().get() + d.delegator_units.units().unwrap().get()
 }
 
 fn pool_assets(d: Diagnostics) -> u128 {
@@ -180,7 +186,7 @@ fn finish_exit(
     assert_eq!(resolved.metadata.units, amount);
     assert_eq!(diagnostics(core, pool).held_reserve, before_held);
     let witness = continuation(core, secret, resolved, Action::Redeem, None);
-    let (atoms, carry) = amount.atoms_and_carry();
+    let (atoms, carry) = amount.units().unwrap().atoms_and_carry();
     assert_eq!(witness.statement.payout_atoms, atoms);
     let plan = PlanData::from_witness(&witness, core.ledger.root()).unwrap();
     store.dpos_reserve(&plan).unwrap();
@@ -309,7 +315,7 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         .into_iter()
         .find(|id| *id != core.own_pool && *id != destination)
         .unwrap();
-    let units = Units::new(original.metadata.units.get() / 2 + 19).unwrap();
+    let units = Units::new(original.metadata.units.units().unwrap().get() / 2 + 19).unwrap();
     let move_request = request(&core, secret, original.clone(), units, destination);
     assert_eq!(move_request.statement.outputs.len(), 2);
     assert_eq!(move_request.statement.move_destination, Some(destination));
@@ -330,11 +336,11 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         secret,
         original.clone(),
         Action::RequestExit,
-        Some(original.metadata.units.get()),
+        Some(original.metadata.units.units().unwrap().get()),
     );
     for invalid in [
         Units::ZERO,
-        Units::new(original.metadata.units.get() + 1).unwrap(),
+        Units::new(original.metadata.units.units().unwrap().get() + 1).unwrap(),
     ] {
         assert!(
             prepare_dpos_move_request(
@@ -380,7 +386,7 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         match field {
             0 => s.move_destination = Some(core.own_pool),
             1 => s.nam_context = [99; 32],
-            2 => s.outputs.last_mut().unwrap().1.exposures[0].basis = Units::ZERO,
+            2 => s.outputs.last_mut().unwrap().1.exposures[0].basis = Units::ZERO.into(),
             _ => s.inputs[0].role = Role::SelfBond,
         }
         assert!(core.ledger.staking().unwrap().check(&s).is_err());
@@ -450,8 +456,9 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
     let reserved = claim(&mut store, &request_plan, 1);
     assert!(remainder.metadata.class == dpos::Class::Active);
     assert_eq!(
-        remainder.metadata.units.get() + reserved.metadata.units.get(),
-        original.metadata.units.get()
+        remainder.metadata.units.units().unwrap().get()
+            + reserved.metadata.units.units().unwrap().get(),
+        original.metadata.units.units().unwrap().get()
     );
     assert_eq!(
         remainder.metadata.exposures[0].basis.get() + reserved.metadata.exposures[0].basis.get(),
@@ -499,15 +506,22 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         .unwrap()
         .clone();
     let quote = result.quote.as_ref().unwrap().clone();
+    let activation = core
+        .ledger
+        .staking()
+        .unwrap()
+        .move_activation(nf)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (
-            result.effective_height,
-            result.effective_seconds,
-            result.effective_nanos
+            activation.effective_height,
+            activation.effective_seconds,
+            activation.effective_nanos
         ),
         (242, 242, 37)
     );
-    assert_eq!(result.maturity_seconds, 242 + 604800 + 1);
+    assert_eq!(activation.maturity_seconds, 242 + 604800 + 1);
     assert_eq!(quote.source_backing, source_before.backing);
     assert_eq!(quote.source_supply.get(), supply(source_before));
     assert_eq!(quote.destination_backing, destination_before.backing);
@@ -552,8 +566,8 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
     );
     assert_eq!(source_after.delegator_units, remainder.metadata.units);
     assert_eq!(
-        destination_after.delegator_units.get(),
-        destination_before.delegator_units.get() + quote.destination_units.get()
+        destination_after.delegator_units.units().unwrap().get(),
+        destination_before.delegator_units.units().unwrap().get() + quote.destination_units.get()
     );
     assert_eq!(
         source_after.held_reserve.get(),
@@ -564,12 +578,12 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         destination_before.held_reserve
     );
     assert_eq!(
-        source_after.operator_units.get(),
-        source_before.operator_units.get() + source_reward.minted.get()
+        source_after.operator_units.units().unwrap().get(),
+        source_before.operator_units.units().unwrap().get() + source_reward.minted.get()
     );
     assert_eq!(
-        destination_after.operator_units.get(),
-        destination_before.operator_units.get() + destination_reward.minted.get()
+        destination_after.operator_units.units().unwrap().get(),
+        destination_before.operator_units.units().unwrap().get() + destination_reward.minted.get()
     );
     assert_eq!(
         source_after.transfer_out - source_before.transfer_out,
@@ -621,17 +635,25 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         move_realization.statement.outputs[0].1 == result.destination_metadata().unwrap().unwrap()
     );
     assert!(
-        move_realization.statement.outputs[1].1 == result.residual_metadata().unwrap().unwrap()
+        move_realization.statement.outputs[1].1
+            == result
+                .residual_metadata(activation.maturity_seconds)
+                .unwrap()
+                .unwrap()
     );
     for field in 0..7 {
         let mut s = move_realization.statement.clone();
         match field {
             0 => s.outputs[0].1.pool = core.own_pool,
-            1 => s.outputs[0].1.units = Units::new(quote.destination_units.get() + 1).unwrap(),
+            1 => {
+                s.outputs[0].1.units = Units::new(quote.destination_units.get() + 1)
+                    .unwrap()
+                    .into()
+            }
             2 => s.outputs[0].1.effective_height = 1,
             3 => s.outputs[1].1.maturity_seconds += 1,
             4 => s.outputs[0].1.move_lineage = [99; 32],
-            5 => s.outputs[1].1.units = Units::new(quote.residual.get() + 1).unwrap(),
+            5 => s.outputs[1].1.units = Units::new(quote.residual.get() + 1).unwrap().into(),
             _ => s.outputs[0].1.exposures[0].history = original.metadata.exposures[0].history,
         }
         assert!(core.ledger.staking().unwrap().check(&s).is_err());
@@ -810,7 +832,7 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         secret,
         destination_claim.clone(),
         Action::Split,
-        Some(destination_claim.metadata.units.get() / 2),
+        Some(destination_claim.metadata.units.units().unwrap().get() / 2),
     );
     let split_evidence = core.proofs.prove(&split).unwrap();
     let split_checked = core.proofs.verify(&split_evidence).unwrap();
@@ -842,7 +864,7 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         secret,
         destination_claim.clone(),
         Action::RequestExit,
-        Some(destination_claim.metadata.units.get()),
+        Some(destination_claim.metadata.units.units().unwrap().get()),
     );
     core.ledger
         .staking()
@@ -856,7 +878,11 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
     );
     // A later authenticated empty common transition releases optional movement.
     // No guarded financial writer signs this separately labelled reducer DATA.
-    let (ctx, native) = core.next_input(u64::try_from(result.maturity_seconds).unwrap(), 0, vec![]);
+    let (ctx, native) = core.next_input(
+        u64::try_from(activation.maturity_seconds).unwrap(),
+        0,
+        vec![],
+    );
     let crypto = cec_crypto::NativeCrypto::new();
     let prepared = core
         .ledger
@@ -968,7 +994,7 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
     );
     assert_eq!(
         quote.residual.get(),
-        residual_payout * dpos::Q + residual_carry.metadata.units.get()
+        residual_payout * dpos::Q + residual_carry.metadata.units.units().unwrap().get()
     );
     assert_eq!(
         diagnostics(&core, core.own_pool).held_reserve,
@@ -995,10 +1021,10 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
             "source_asset_quanta":quote.assets.get(),"destination_cost_quanta":quote.cost.get(),"residual_quanta":quote.residual.get(),
             "source_quote_backing":quote.source_backing.get(),"source_quote_supply":quote.source_supply.get(),
             "destination_quote_backing":quote.destination_backing.get(),"destination_quote_supply":quote.destination_supply.get(),
-            "source_deadline":result.liability_deadline,"source_maturity":result.maturity_seconds.to_string(),
+            "source_deadline":activation.liability_deadline,"source_maturity":activation.maturity_seconds.to_string(),
             "destination_exit_effective":exit_result.effective_height,"destination_exit_maturity":exit_result.metadata.maturity_seconds.to_string(),
-            "destination_payout_atoms":destination_payout,"destination_carry_quanta":destination_carry.metadata.units.get(),
-            "residual_payout_atoms":residual_payout,"residual_carry_quanta":residual_carry.metadata.units.get(),
+            "destination_payout_atoms":destination_payout,"destination_carry_quanta":destination_carry.metadata.units.units().unwrap().get(),
+            "residual_payout_atoms":residual_payout,"residual_carry_quanta":residual_carry.metadata.units.units().unwrap().get(),
             "genuine_claim_proofs":core.proof_count,"stage_interruptions":1,"writer_reopens":4,"replay":true,
             "split_boundary":"READ_ONLY_VERIFIED_ACCOUNTANT_DATA","later_move":"READ_ONLY_COMMON_EVALUATOR_DATA",
             "accounting":core.public_accounting(),"scope":"CORE/ARCHIVE COMPONENT DATA",

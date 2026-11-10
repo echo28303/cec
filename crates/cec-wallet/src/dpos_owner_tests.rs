@@ -17,7 +17,7 @@ fn plan_with_role(role: Role) -> PlanData {
         pool: [1; 32],
         role,
         class: Class::Active,
-        units: Units::from_atoms(1).unwrap(),
+        units: Units::from_atoms(1).unwrap().into(),
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
@@ -474,7 +474,7 @@ fn genuine_reserve_wallet_pending_result_reentry_and_exact_realization() {
         Action::RealizeReserve
     );
     let mut substituted = realization_evidence.clone();
-    substituted.statement.outputs[0].1.units = Units::new(18).unwrap();
+    substituted.statement.outputs[0].1.units = Units::new(18).unwrap().into();
     assert!(artifacts.verify(&substituted).is_err());
     let alternative = Witness::reserve_realization(
         capture.statement.binding,
@@ -583,7 +583,7 @@ fn genuine_share_wallet_archive_opening_cursor_and_reentry() {
         pool: [71; 32],
         role: Role::SelfBond,
         class: Class::Active,
-        units: Units::new(17).unwrap(),
+        units: Units::new(17).unwrap().into(),
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
@@ -640,7 +640,7 @@ fn genuine_share_wallet_archive_opening_cursor_and_reentry() {
     let evidence = artifacts.prove(&plan.witness(secret).unwrap()).unwrap();
     artifacts.verify(&evidence).unwrap();
     let mut invalid = evidence.clone();
-    invalid.statement.outputs[0].1.units = Units::new(18).unwrap();
+    invalid.statement.outputs[0].1.units = Units::new(18).unwrap().into();
     assert!(artifacts.verify(&invalid).is_err());
     let candidate = cec_nam::proof::Prover::new(genesis.ledger().descriptor().nam_artifacts())
         .unwrap()

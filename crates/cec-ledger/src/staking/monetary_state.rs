@@ -3,7 +3,6 @@
 //! A commission adoption selects a prefix of independently dated accruals; it
 //! cannot make later commission accountable to an earlier offense.
 use super::*;
-use cec_nam::dpos::exact_basis_split;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonetaryAssessment {
@@ -62,7 +61,10 @@ impl State {
         };
         Ok((
             r.effective_height.ok_or(Reject::Context)?,
-            m.projection.clone().ok_or(Reject::Context)?,
+            m.result
+                .as_ref()
+                .and_then(|r| r.quote.clone())
+                .ok_or(Reject::Context)?,
         ))
     }
 
@@ -82,7 +84,7 @@ impl State {
     ) -> Result<(Units, Units, Pool)> {
         use cec_nam::dpos::Action;
         let steps = end_height.checked_sub(self.height).ok_or(Reject::Bounds)?;
-        if self.config.local_profile != s07_profile()
+        if !self.config.pr01_h()
             || self.in_progress.is_some()
             || !(1..=9).contains(&steps)
             || exit.action != Action::RequestExit
@@ -178,7 +180,8 @@ impl State {
                 .result(request)
                 .ok_or(Reject::Context)?
                 .metadata
-                .units,
+                .units
+                .units()?,
             forecast.owned_assets(&exit.outputs[0].1)?,
             forecast.account(destination)?.pool,
         ))
@@ -194,8 +197,9 @@ impl State {
             Action::RequestExit | Action::RequestMove => statement.outputs.len() == 2,
             Action::RequestTarget => {
                 let input = statement.inputs.first().ok_or(Reject::Encoding)?;
-                let (retained, withdrawn) = select_target_units(
-                    self.economic_quote(input)?,
+                let (retained, withdrawn) = target::select_private_target(
+                    self.owned_assets(input)?,
+                    input.units,
                     input.units,
                     statement.target_atoms.ok_or(Reject::Encoding)?,
                 )?;
@@ -253,10 +257,10 @@ impl State {
                 origin: source,
                 pool: record.pending.pool,
                 kind: BranchKind::Pending,
-                shares: record.pending.units,
+                shares: record.pending.units.units()?,
                 economic_shares: Units::ZERO,
                 lag_reward_weight: Units::ZERO,
-                assets: record.pending.units,
+                assets: record.pending.units.units()?,
             },
         )?;
         // Optional funding admission protects both possible mandatory outputs.
@@ -421,18 +425,15 @@ impl State {
         let (after, _, mut result) = scheduler::exit_result(
             id,
             request,
-            if matches!(request.mode, scheduler::RequestMode::Reserve { .. }) {
-                quote
-            } else {
-                Pool::new(assets, request.pending.units)?
-            },
+            quote,
             height,
             seconds,
             nanos,
             block,
             self.config,
+            Some(assets),
         )?;
-        result.metadata.units = assets;
+        result.metadata.units = assets.into();
         let after = if matches!(request.mode, scheduler::RequestMode::Reserve { .. }) {
             after
         } else {
@@ -449,8 +450,6 @@ impl State {
         book: &mut monetary::MonetaryBook,
         id: Id,
         request: &scheduler::Request,
-        source: Pool,
-        destination: Pool,
         height: u64,
         seconds: u64,
         nanos: u32,
@@ -462,55 +461,57 @@ impl State {
         // Price the original source in this chronological book. Durable replay
         // already retains the final MoveResult, whose outputs do not exist yet
         // at the historical projection or beginning-of-height conversion.
+        // Extract only from a fully collected chronological book. The take
+        // may split/rebase source branches; quote D only after that operation.
+        book.collect()?;
+        let source = Pool::new(
+            book.pool_assets(request.pending.pool, None)?,
+            book.pool_economic_shares(request.pending.pool)?,
+        )?;
+        let destination = Pool::new(
+            book.pool_assets(movement.destination, None)?,
+            book.pool_economic_shares(movement.destination)?,
+        )?;
         let assets = self.economic_source_assets(book, &request.pending)?;
+        let key = redelegation::lot_key(
+            self.binding,
+            id,
+            request,
+            height,
+            height.checked_add(2).ok_or(Reject::Bounds)?,
+        );
         if destination.backing == Units::ZERO
             || destination.supply == Units::ZERO
             || assets == Units::ZERO
         {
             book.release_branches(2)?;
-            return Ok((
-                source,
-                destination,
-                redelegation::make_result(
-                    id,
-                    request,
-                    height,
-                    seconds,
-                    nanos,
-                    block,
-                    None,
-                    self.config,
-                )?,
-            ));
+            let mut result = redelegation::make_result(
+                id,
+                request,
+                height,
+                seconds,
+                nanos,
+                block,
+                None,
+                self.config,
+                self.binding,
+            )?;
+            result.refusal = Some(if assets == Units::ZERO {
+                MoveRefusal::ZeroValue
+            } else {
+                MoveRefusal::Destination
+            });
+            return Ok((source, destination, result));
         }
-        let units = Units::new(
-            u64::try_from(
-                u128::from(assets.get()) * u128::from(destination.supply.get())
-                    / u128::from(destination.backing.get()),
-            )
-            .map_err(|_| Reject::Bounds)?,
-        )?;
-        if units == Units::ZERO {
-            book.release_branches(2)?;
-            return Ok((
-                source,
-                destination,
-                redelegation::make_result(
-                    id,
-                    request,
-                    height,
-                    seconds,
-                    nanos,
-                    block,
-                    None,
-                    self.config,
-                )?,
-            ));
-        }
-        if self.economic_take(book, &request.pending, id, monetary::BranchKind::Held)? != assets {
+        if self.economic_take(book, &request.pending, key, monetary::BranchKind::Held)? != assets {
             return Err(Reject::State);
         }
-        let (destination_after, entry) = destination.deposit_units(units, assets)?;
+        let (destination, entry) = book.issuance_quote(movement.destination, assets)?;
+        let units = entry.units;
+        let destination_after = Pool::new(
+            destination.backing.checked_add(entry.cost)?,
+            destination.supply.checked_add(units)?,
+        )?;
         let quote = MoveQuote {
             source_backing: source.backing,
             source_supply: source.supply,
@@ -530,12 +531,13 @@ impl State {
             block,
             Some(quote),
             self.config,
+            self.binding,
         )?;
         let destination_metadata = result.destination_metadata()?.ok_or(Reject::State)?;
         let branches = book
             .branches
             .iter()
-            .filter(|(_, b)| b.domain == id && b.kind == monetary::BranchKind::Held)
+            .filter(|(_, b)| b.domain == key && b.kind == monetary::BranchKind::Held)
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         if branches.len() != 1 {
@@ -552,7 +554,7 @@ impl State {
             )?;
             book.release_branches(2)?;
         } else {
-            let residual_metadata = result.residual_metadata()?.ok_or(Reject::State)?;
+            let residual_domain = result.residual_domain()?;
             let mut next = book.clone();
             let old = next.branches.get(&branch).ok_or(Reject::State)?.clone();
             let source_branch = next.branches.get_mut(&branch).ok_or(Reject::State)?;
@@ -566,11 +568,11 @@ impl State {
                 .ok_or(Reject::Bounds)?;
             let dest_id = digest(
                 b"CEC/DPoS/economic-moved/v1",
-                &[&self.binding, &id, &old.origin],
+                &[&self.binding, &key, &old.origin],
             );
             let residual_id = digest(
                 b"CEC/DPoS/economic-move-residual/v1",
-                &[&self.binding, &id, &old.origin],
+                &[&self.binding, &key, &old.origin],
             );
             next.branches.insert(
                 dest_id,
@@ -590,7 +592,7 @@ impl State {
                 residual_id,
                 monetary::Branch {
                     parent: Some(branch),
-                    domain: residual_metadata.exposures[0].history,
+                    domain: residual_domain,
                     origin: old.origin,
                     pool: old.pool,
                     kind: monetary::BranchKind::Held,
@@ -614,45 +616,96 @@ impl State {
         ))
     }
 
-    pub(super) fn economic_reward(
+    /// Shared chronological reward/collection/commission transition. Commission
+    /// is owned once in reserve, excluded from bonded B until its actual issue.
+    pub(super) fn economic_accrue(
         &self,
         book: &mut monetary::MonetaryBook,
         pool: Id,
         height: u64,
         block: Id,
-        allocation: &scheduler::PoolAccrual,
-    ) -> Result<()> {
-        let gross = Units::from_atoms(allocation.allocation_atoms)?;
-        if book.reward(pool, gross.checked_sub(allocation.commission)?)? != Units::ZERO {
+        reserve: Units,
+        gross: Units,
+        rate: u32,
+        carry: u32,
+    ) -> Result<rewards::Accrual> {
+        use cec_nam::genesis_partition::COMMISSION_SCALE;
+        if rate > COMMISSION_SCALE || carry >= COMMISSION_SCALE {
             return Err(Reject::State);
         }
-        if allocation.minted != Units::ZERO {
-            let id = digest(
-                b"CEC/DPoS/commission-economic-origin/v1",
-                &[&self.binding, &pool, &height.to_le_bytes(), &block],
-            );
-            book.add_origin(
-                id,
-                monetary::Origin {
-                    kind: monetary::OriginKind::Commission,
-                    accepted_height: height,
-                },
-                id,
-                monetary::Branch {
-                    parent: None,
-                    domain: id,
-                    origin: id,
-                    pool,
-                    kind: monetary::BranchKind::Bonded(Role::SelfBond),
-                    shares: allocation.minted,
-                    economic_shares: allocation.minted,
-                    lag_reward_weight: Units::ZERO,
-                    assets: allocation.cost,
-                },
-            )?;
-            book.revalue(pool)?;
+        let before = Pool::new(
+            book.pool_assets(pool, None)?,
+            book.pool_economic_shares(pool)?,
+        )?;
+        before.backing.checked_add(reserve)?.checked_add(gross)?;
+        let numerator = u128::from(gross.get()) * u128::from(rate) + u128::from(carry);
+        let commission = Units::new(
+            u64::try_from(numerator / u128::from(COMMISSION_SCALE)).map_err(|_| Reject::Bounds)?,
+        )?;
+        let rate_carry = (numerator % u128::from(COMMISSION_SCALE)) as u32;
+        let available = reserve.checked_add(commission)?;
+        let lag = before.backing == Units::ZERO
+            && before.supply == Units::ZERO
+            && book.has_lag_reward_beneficiaries(pool)?;
+        if gross != Units::ZERO
+            && !lag
+            && (before.backing == Units::ZERO || before.supply == Units::ZERO)
+        {
+            return Err(Reject::State);
         }
-        Ok(())
+        if book.reward(pool, gross.checked_sub(commission)?)? != Units::ZERO {
+            return Err(Reject::State);
+        }
+        let post = Pool::new(
+            book.pool_assets(pool, None)?,
+            book.pool_economic_shares(pool)?,
+        )?;
+        let mut accrual = rewards::Accrual {
+            pool: post,
+            commission,
+            minted: Units::ZERO,
+            cost: Units::ZERO,
+            reserve: available,
+            rate_carry,
+        };
+        // A zero quota and the existing zero-net removal-lag path are not
+        // issuance. Neither revives a depleted cohort or normalizes freely.
+        if gross == Units::ZERO || lag || available == Units::ZERO {
+            return Ok(accrual);
+        }
+        let (price, entry) = book.issuance_quote(pool, available)?;
+        let id = digest(
+            b"CEC/DPoS/commission-economic-origin/v1",
+            &[&self.binding, &pool, &height.to_le_bytes(), &block],
+        );
+        book.add_origin(
+            id,
+            monetary::Origin {
+                kind: monetary::OriginKind::Commission,
+                accepted_height: height,
+            },
+            id,
+            monetary::Branch {
+                parent: None,
+                domain: id,
+                origin: id,
+                pool,
+                kind: monetary::BranchKind::Bonded(Role::SelfBond),
+                shares: entry.units,
+                economic_shares: entry.units,
+                lag_reward_weight: Units::ZERO,
+                assets: entry.cost,
+            },
+        )?;
+        book.revalue(pool)?;
+        accrual.pool = Pool::new(
+            price.backing.checked_add(entry.cost)?,
+            price.supply.checked_add(entry.units)?,
+        )?;
+        accrual.minted = entry.units;
+        accrual.cost = entry.cost;
+        accrual.reserve = entry.carry;
+        Ok(accrual)
     }
 
     pub(super) fn economic_capture(
@@ -705,10 +758,10 @@ impl State {
                 origin: credit.identity,
                 pool: credit.metadata.pool,
                 kind: monetary::BranchKind::Reserve,
-                shares: credit.metadata.units,
+                shares: credit.metadata.units.units()?,
                 economic_shares: Units::ZERO,
                 lag_reward_weight: Units::ZERO,
-                assets: credit.metadata.units,
+                assets: credit.metadata.units.units()?,
             },
         )
     }
@@ -892,12 +945,15 @@ impl State {
         for request in self.requests.values() {
             if let scheduler::RequestMode::Move(movement) = &request.mode {
                 if let Some(result) = &movement.result {
-                    if let Some(residual) = result.residual_metadata()? {
+                    let Some(activation) = self.move_activation(result.request)? else {
+                        continue;
+                    };
+                    if let Some(residual) = result.residual_metadata(activation.maturity_seconds)? {
                         if residual.exposures[0].history == domain {
                             return Ok((
                                 residual,
                                 result.effective_height,
-                                result.liability_deadline,
+                                activation.liability_deadline,
                                 request.realized,
                             ));
                         }
@@ -956,13 +1012,13 @@ impl State {
         };
         let mut output = original;
         output.class = Class::Resolved;
-        output.units = assets;
+        output.units = assets.into();
         output.encode()?;
         Ok(output)
     }
 
     pub(super) fn claim_evidence_clear(&self, metadata: &Metadata, height: u64) -> Result<bool> {
-        if self.config.local_profile != s07_profile() {
+        if !self.config.pr01_h() {
             return Ok(!self.evidence.iter().any(|e| e.finalized_height <= height));
         }
         self.check_cohort(metadata)?;
@@ -992,6 +1048,102 @@ impl State {
         Ok(true)
     }
 
+    /// H+1 source attribution only. Retained results and the chronological book
+    /// reconstruct this cut for the complete normal timely-evidence window.
+    /// Nothing here credits cash, issues shares, or grants reward weight.
+    pub(super) fn economic_snapshot(
+        &self,
+        book: &monetary::MonetaryBook,
+        pool: Id,
+        height: u64,
+        current: &[Power],
+    ) -> Result<monetary::Snapshot> {
+        let mut snapshot = book.snapshot(pool)?;
+        if !current.iter().any(|p| p.pool == pool && p.power != 0) {
+            return Ok(snapshot);
+        }
+        for request in self.requests.values() {
+            let scheduler::RequestMode::Move(movement) = &request.mode else {
+                continue;
+            };
+            let Some(lot) = &movement.result else {
+                continue;
+            };
+            let Some(quote) = &lot.quote else {
+                continue;
+            };
+            if lot.source.pool != pool
+                || lot.settled_height.checked_add(1) != Some(height)
+                || lot.effective_height != height.checked_add(1).ok_or(Reject::Bounds)?
+            {
+                continue;
+            }
+            let portions = self.economic_portions(&lot.source)?;
+            if portions.len() != 1 {
+                return Err(Reject::Context);
+            }
+            let origin = portions[0].origin;
+            let destination = lot.destination_metadata()?.ok_or(Reject::State)?;
+            let destination_domain = destination.exposures[0].history;
+            let residual_domain = lot.residual_domain()?;
+            let mut roots = BTreeSet::new();
+            let mut destination_units = Units::ZERO;
+            let mut residual_value = Units::ZERO;
+            for (id, branch) in &book.branches {
+                if branch.origin != origin {
+                    continue;
+                }
+                if branch.domain == destination_domain {
+                    if branch.pool != lot.destination
+                        || branch.kind != monetary::BranchKind::Bonded(Role::Delegation)
+                    {
+                        return Err(Reject::State);
+                    }
+                    roots.insert(*id);
+                    destination_units = destination_units.checked_add(branch.shares)?;
+                } else if quote.residual != Units::ZERO && branch.domain == residual_domain {
+                    if branch.pool != pool || branch.kind != monetary::BranchKind::Held {
+                        return Err(Reject::State);
+                    }
+                    roots.insert(*id);
+                    residual_value = residual_value.checked_add(branch.assets)?;
+                }
+            }
+            // Later canonical H lots can re-apportion destination backing.
+            // Historical source basis remains the immutable extracted X, while
+            // physical coverage follows the original private quantity/roots.
+            if destination_units != quote.destination_units
+                || residual_value != quote.residual
+                || roots.len() != 1 + usize::from(quote.residual != Units::ZERO)
+                || quote.cost.checked_add(quote.residual)? != quote.assets
+            {
+                return Err(Reject::State);
+            }
+            let basis = snapshot.basis.entry(origin).or_insert(Units::ZERO);
+            *basis = basis.checked_add(quote.assets)?;
+            snapshot.scopes.entry(origin).or_default().extend(roots);
+        }
+        // Keep one canonical antichain per origin. An ancestor already covers
+        // its physical descendants and never multiplies a single obligation.
+        for roots in snapshot.scopes.values_mut() {
+            let all = roots.clone();
+            for root in &all {
+                let mut parent = book.branches.get(root).ok_or(Reject::State)?.parent;
+                for _ in 0..=book.branches.len() {
+                    let Some(id) = parent else {
+                        break;
+                    };
+                    if all.contains(&id) {
+                        roots.remove(root);
+                        break;
+                    }
+                    parent = book.branches.get(&id).ok_or(Reject::State)?.parent;
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
     pub fn monetary_assessment(&self, validator: Id) -> Option<MonetaryAssessment> {
         let event = self
             .monetary
@@ -1013,54 +1165,6 @@ impl State {
         self.economic_assets(book, metadata)
     }
 
-    pub(super) fn economic_quote(&self, metadata: &Metadata) -> Result<Pool> {
-        Pool::new(self.owned_assets(metadata)?, metadata.units)
-    }
-
-    /// Optional move admission lower bound. Nested floors are below each LR
-    /// allocation and remain monotone as unchanged economic-share price grows;
-    /// current rounded assets alone have no such guarantee.
-    pub(super) fn economic_lower_assets(
-        &self,
-        book: &monetary::MonetaryBook,
-        metadata: &Metadata,
-    ) -> Result<Units> {
-        let backing = book.pool_assets(metadata.pool, None)?;
-        let supply = book.pool_economic_shares(metadata.pool)?;
-        if supply == Units::ZERO {
-            return Ok(Units::ZERO);
-        }
-        let lower =
-            self.economic_portions(metadata)?
-                .iter()
-                .try_fold(Units::ZERO, |sum, portion| {
-                    let (_, branch) =
-                        self.economic_branch(book, portion, metadata.pool, metadata.role)?;
-                    let origin = book
-                        .branches
-                        .values()
-                        .filter(|b| {
-                            b.origin == portion.origin
-                                && b.pool == metadata.pool
-                                && matches!(b.kind, monetary::BranchKind::Bonded(_))
-                        })
-                        .try_fold(Units::ZERO, |sum, b| sum.checked_add(b.economic_shares))?;
-                    if origin == Units::ZERO || branch.shares == Units::ZERO {
-                        return Ok(sum);
-                    }
-                    let origin_assets = u128::from(backing.get()) * u128::from(origin.get())
-                        / u128::from(supply.get());
-                    let branch_assets = origin_assets * u128::from(branch.economic_shares.get())
-                        / u128::from(origin.get());
-                    let assets = branch_assets * u128::from(portion.shares.get())
-                        / u128::from(branch.shares.get());
-                    sum.checked_add(Units::new(
-                        u64::try_from(assets).map_err(|_| Reject::Bounds)?,
-                    )?)
-                })?;
-        Ok(lower.min(self.economic_source_assets(book, metadata)?))
-    }
-
     pub(super) fn economic_assets(
         &self,
         book: &monetary::MonetaryBook,
@@ -1073,7 +1177,7 @@ impl State {
                 .try_fold(Units::ZERO, |sum, b| sum.checked_add(b.assets))
         };
         if metadata.class == Class::Mature {
-            return Ok(metadata.units);
+            return metadata.units.units();
         }
         if metadata.class == Class::PendingEntry {
             let record = self
@@ -1132,12 +1236,13 @@ impl State {
                 }
                 scheduler::RequestMode::Move(movement) => {
                     if let Some(result) = &movement.result {
-                        return result
-                            .outputs()?
-                            .iter()
-                            .try_fold(Units::ZERO, |sum, output| {
-                                sum.checked_add(self.economic_assets(book, output)?)
-                            });
+                        if result.quote.is_none() {
+                            return self.economic_source_assets(book, &result.source);
+                        }
+                        let destination = result.destination_metadata()?.ok_or(Reject::State)?;
+                        return self.economic_assets(book, &destination)?.checked_add(
+                            domain_assets(result.residual_domain()?, monetary::BranchKind::Held)?,
+                        );
                     }
                 }
                 _ => {
@@ -1245,7 +1350,10 @@ impl State {
             }
             if let scheduler::RequestMode::Move(movement) = &request.mode {
                 if let Some(result) = &movement.result {
-                    if let Some(residual) = result.residual_metadata()? {
+                    let Some(activation) = self.move_activation(result.request)? else {
+                        continue;
+                    };
+                    if let Some(residual) = result.residual_metadata(activation.maturity_seconds)? {
                         if same(&residual) {
                             return Ok(residual.exposures[0].history);
                         }
@@ -1347,7 +1455,7 @@ impl State {
         m: &Metadata,
         remaining: usize,
     ) -> Result<Vec<EconomicPortion>> {
-        if self.config.local_profile != s07_profile() || remaining == 0 || m.exposures.len() != 1 {
+        if !self.config.pr01_h() || remaining == 0 || m.exposures.len() != 1 {
             return Err(Reject::Context);
         }
         let exposure = &m.exposures[0];
@@ -1368,14 +1476,12 @@ impl State {
                     return Err(Reject::Context);
                 }
                 portions[0].domain = exposure.history;
-                portions[0].shares = exposure.basis;
+                portions[0].shares = exposure.basis.units()?;
             } else {
                 for portion in &mut portions {
-                    portion.shares = exact_basis_split(
-                        portion.shares,
-                        exposure.basis,
-                        lot.source.exposures[0].basis,
-                    )?;
+                    portion.shares = Shares::from(portion.shares)
+                        .exact_split(exposure.basis, lot.source.exposures[0].basis)?
+                        .units()?;
                 }
             }
             return Ok(portions);
@@ -1390,7 +1496,7 @@ impl State {
             return Ok(vec![EconomicPortion {
                 origin: entitlement.identity,
                 domain: entitlement.identity,
-                shares: exposure.basis,
+                shares: exposure.basis.units()?,
             }]);
         }
         if let Ok(entry) = self.entry_by_identity(exposure.history) {
@@ -1405,7 +1511,7 @@ impl State {
             return Ok(vec![EconomicPortion {
                 origin: entry.pending.reservation,
                 domain: exposure.history,
-                shares: exposure.basis,
+                shares: exposure.basis.units()?,
             }]);
         }
         let credit = self
@@ -1421,7 +1527,7 @@ impl State {
             return Err(Reject::Context);
         }
         let mut portions = Vec::new();
-        let mut total = Units::ZERO;
+        let mut total = Shares::ZERO;
         for (height, block) in self
             .blocks
             .range(credit.from_height..=credit.through_height)
@@ -1435,7 +1541,9 @@ impl State {
             }
             // Refuse an optional fractional split when it is proposed, never
             // at mandatory realization of an already accepted whole claim.
-            let shares = exact_basis_split(minted, exposure.basis, credit.metadata.units)?;
+            let shares = Shares::from(minted)
+                .exact_split(exposure.basis, credit.metadata.units)?
+                .units()?;
             let origin = self.commission_origin(m.pool, *height)?;
             portions.push(EconomicPortion {
                 origin,

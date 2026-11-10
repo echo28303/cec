@@ -23,8 +23,14 @@ impl ParticipationWindow {
 
     /// `None` is no effective signing duty, including bootstrap. Inactivity
     /// resets the observation period; wall-clock passage never adds samples.
+    /// After the first observation, every height must be supplied explicitly:
+    /// missing history is neither an absent signature nor authenticated inactivity.
     pub fn observe(&mut self, height: u64, slot: Option<ParticipationSlot>) -> Result<()> {
-        if height == 0 || self.height.is_some_and(|old| height <= old) {
+        if height == 0
+            || self
+                .height
+                .is_some_and(|old| old.checked_add(1) != Some(height))
+        {
             return Err(Reject::Context);
         }
         self.height = Some(height);
@@ -87,6 +93,36 @@ mod tests {
                 window.counts(),
                 (signatures as usize, 0, 1000 - signatures as usize)
             );
+        }
+    }
+    #[test]
+    fn s07_participation_missing_history_refuses_without_mutation() {
+        let mut window = ParticipationWindow::default();
+        window.observe(7, Some(ParticipationSlot::Commit)).unwrap();
+        let saved = window.clone();
+        // A skipped height may hide an active duty or an inactivity reset.
+        for height in [0, 6, 7, 9] {
+            assert_eq!(
+                window.observe(height, Some(ParticipationSlot::Absent)),
+                Err(Reject::Context)
+            );
+            assert_eq!(window, saved);
+        }
+        window.observe(8, Some(ParticipationSlot::Nil)).unwrap();
+        assert_eq!(window.counts(), (1, 1, 0));
+        window.observe(9, None).unwrap();
+        window.observe(10, Some(ParticipationSlot::Absent)).unwrap();
+        assert_eq!(window.counts(), (0, 0, 1));
+        assert_eq!(window.meets_observed_participation(), None);
+
+        let mut exhausted = ParticipationWindow::default();
+        exhausted
+            .observe(u64::MAX, Some(ParticipationSlot::Commit))
+            .unwrap();
+        let saved = exhausted.clone();
+        for height in [0, 1, u64::MAX] {
+            assert_eq!(exhausted.observe(height, None), Err(Reject::Context));
+            assert_eq!(exhausted, saved);
         }
     }
     #[test]

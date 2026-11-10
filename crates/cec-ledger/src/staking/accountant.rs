@@ -12,9 +12,10 @@ impl State {
     pub fn requested_metadata(
         &self,
         input: &Metadata,
-        units: Units,
+        units: impl Into<Shares>,
         request: Id,
     ) -> Result<Vec<Metadata>> {
+        let units = units.into();
         if !input.class.is_shares()
             || !self.pools.contains_key(&input.pool)
             || (input.role == Role::SelfBond && !self.config.operator_share_exits())
@@ -35,7 +36,7 @@ impl State {
         pending.reservation = request;
         pending.encode()?;
         let pending = pending.clone();
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             let mut book = self.monetary.clone().ok_or(Reject::State)?;
             for (id, request) in self.requests.iter().filter(|(_, r)| {
                 self.economically_pending(r)
@@ -166,8 +167,7 @@ impl State {
                 || !self.consumed.contains(&result.identity)
                 || !self.consumed.contains(&result.source)
                 || (m.target_lineage != [0; 32]
-                    && !(self.config.local_profile == s07_profile()
-                        && matches!(m.class, Class::Exit | Class::Resolved)))
+                    && !(self.config.pr01_h() && matches!(m.class, Class::Exit | Class::Resolved)))
                 || (matches!(m.class, Class::BondedReserve | Class::ReserveReserved)
                     && m.effective_height != result.origin_height)
             {
@@ -181,7 +181,7 @@ impl State {
         if self.check_entry_cohort(m)? {
             return Ok(());
         }
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             if let Ok(origin) = self.entitlement(e.history) {
                 if origin.pool != m.pool
                     || origin.role != m.role
@@ -195,7 +195,7 @@ impl State {
             }
         }
         if e.history == p.cohort {
-            return if self.config.local_profile == s07_profile() {
+            return if self.config.pr01_h() {
                 // A shared pre-P2 pool cohort cannot identify which original
                 // economic interest owns a fixed debt or a later deposit.
                 Err(Reject::Context)
@@ -254,7 +254,7 @@ impl State {
             .ok_or(Reject::Authorization)
     }
     pub fn redeemed_metadata(&self, input: &Metadata) -> Result<(Metadata, u64)> {
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             if input.class != Class::Resolved {
                 return Err(Reject::Authorization);
             }
@@ -284,7 +284,7 @@ impl State {
         input: &Metadata,
         height: u64,
     ) -> Result<(Metadata, u64)> {
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             if input.class != Class::Resolved {
                 return Err(Reject::Authorization);
             }
@@ -292,7 +292,9 @@ impl State {
             let debit = self.monetary_debits.iter().find(|debit| debit.height == height && matches!(debit.kind, monetary_state::EconomicDebitKind::Redeem { domain: recorded } if recorded == domain)
                 && debit.input_units == input.units).ok_or(Reject::Context)?;
             let mut output = input.clone();
-            output.units = Units::from_atoms(debit.payout_atoms)?.checked_add(debit.carry)?;
+            output.units = Units::from_atoms(debit.payout_atoms)?
+                .checked_add(debit.carry)?
+                .into();
             return Self::redemption_output(&output);
         }
         let exit = Self::redemption_exit(input)?;
@@ -310,13 +312,13 @@ impl State {
         Ok(exit)
     }
     fn redemption_output(input: &Metadata) -> Result<(Metadata, u64)> {
-        let (atoms, carry) = input.units.atoms_and_carry();
+        let (atoms, carry) = input.units.units()?.atoms_and_carry();
         Ok((
             Metadata {
                 pool: input.pool,
                 role: input.role,
                 class: Class::Mature,
-                units: carry,
+                units: carry.into(),
                 effective_height: input.effective_height,
                 maturity_seconds: 0,
                 reservation: [0; 32],
@@ -338,9 +340,9 @@ impl State {
         }
         a.encode()?;
         b.encode()?;
-        let (atoms, carry) = a.units.checked_add(b.units)?.atoms_and_carry();
+        let (atoms, carry) = a.units.checked_add(b.units)?.units()?.atoms_and_carry();
         let mut output = a.clone();
-        output.units = carry;
+        output.units = carry.into();
         output.effective_height = a.effective_height.max(b.effective_height);
         Ok((output, atoms))
     }
@@ -546,7 +548,7 @@ impl State {
             if outputs != expected || s.payout_atoms != payout {
                 return Err(Reject::Context);
             }
-            if self.config.local_profile == s07_profile() {
+            if self.config.pr01_h() {
                 for output in &outputs {
                     if output.class.is_shares()
                         || matches!(output.class, Class::Reserved | Class::MoveReserved)
@@ -608,7 +610,7 @@ impl State {
         commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
         cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
         self.check_completion_statement(s)?;
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             let count = self.economic_reservation_count(s)?;
             let mut book = self.monetary.clone().ok_or(Reject::State)?;
             book.reserve_branches(count)?;
@@ -718,9 +720,15 @@ impl State {
                 digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
                 s.outputs[0].1.clone(),
             )?;
+            if next.config.retirement() {
+                next.entries
+                    .get_mut(&s.entitlement)
+                    .ok_or(Reject::State)?
+                    .accepted_operation = operation_index.ok_or(Reject::Context)?;
+            }
         } else if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_reserve_statement(s)?;
-            if next.config.local_profile == s07_profile() && s.action == Action::CaptureReserve {
+            if next.config.pr01_h() && s.action == Action::CaptureReserve {
                 let result = next
                     .reserve_result(
                         s.reserve_selection.ok_or(Reject::Encoding)?.pool,
@@ -758,7 +766,6 @@ impl State {
                 scheduler::Request {
                     mode: scheduler::RequestMode::Move(redelegation::MoveRecord {
                         destination: s.move_destination.ok_or(Reject::Encoding)?,
-                        projection: None,
                         result: None,
                     }),
                     statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
@@ -867,7 +874,7 @@ impl State {
         if !matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_completion_transition(self, s, false)?;
         }
-        if next.config.local_profile == s07_profile() {
+        if next.config.pr01_h() {
             use monetary_state::{EconomicDebit, EconomicDebitKind};
             let count = self.economic_reservation_count(s)?;
             let kind = if count != 0 {
@@ -919,7 +926,7 @@ impl State {
                     carry: if reservation {
                         Units::ZERO
                     } else {
-                        s.outputs[0].1.units
+                        s.outputs[0].1.units.units()?
                     },
                 };
                 if next.monetary_debits.last().is_some_and(|old| {

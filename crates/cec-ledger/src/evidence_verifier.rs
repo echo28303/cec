@@ -50,7 +50,7 @@ impl EvidenceVerifier {
         history: &Path,
         genesis_sha: Id,
     ) -> Result<Self> {
-        if !executable.s07_evidence()
+        if !executable.evidence_history()
             || genesis_sha == [0; 32]
             || !genesis.is_file()
             || !history.is_dir()

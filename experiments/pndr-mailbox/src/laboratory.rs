@@ -218,6 +218,10 @@ pub fn is_dpos_original_operator_root(path: &Path) -> bool {
 }
 /// Existing finite 4096 DATA envelope. Original authority is checked separately.
 pub fn uses_dpos_local_capacity(path: &Path) -> bool {
+    if crate::in_process::component_active() {
+        return crate::in_process::component_root(path).is_some();
+    }
+
     is_nam_s10_root(path)
         || is_nam_s12_root(path)
         || is_dpos_s06_root(path)
@@ -318,6 +322,9 @@ pub fn delivery_object_allowance(path: &Path) -> u32 {
 
 /// Current fresh local lifecycle allocation; no historical state is admitted.
 pub fn current_local_root(path: &Path) -> Option<PathBuf> {
+    if crate::in_process::component_active() {
+        return crate::in_process::component_root(path);
+    }
     if is_wallet_s01b_path(path) {
         return Some(PathBuf::from(
             crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
@@ -392,6 +399,9 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     })
 }
 pub fn is_s28_capacity_path(path: &Path) -> bool {
+    if crate::in_process::component_active() {
+        return crate::in_process::component_root(path).is_some();
+    }
     if is_wallet_s01b_path(path) {
         return true;
     }
@@ -665,6 +675,10 @@ pub fn random() -> Result<p::Id> {
     Ok(id)
 }
 pub fn inside(path: &Path) -> Result<()> {
+    if crate::in_process::component_active() {
+        return need(crate::in_process::component_root(path).is_some());
+    }
+
     need(is_s28_path(path))
 }
 pub fn read(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -939,6 +953,96 @@ fn provision_domain(
     need(i5 == (capacity == v::wire::Capacity::DposI5LocalV1))?;
     need(is_s28_capacity_path(root))?;
     let delivery_objects = delivery_object_allowance(root);
+    let run = current_local_root(root).ok_or(Error::Denied)?;
+    let path = run.join("funding-origin");
+    if !path.exists() {
+        write(&path, &a::Clock::seconds(clock.as_ref())?.to_be_bytes())?;
+    }
+    let raw = read(&path, 8)?;
+    let origin = u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| Error::Invalid)?);
+    need(origin > 0 && origin <= a::Clock::seconds(clock.as_ref())?)?;
+    provision_domain_core(
+        root,
+        network,
+        session,
+        m,
+        clock,
+        service_seed,
+        delivery_only,
+        delivery_objects,
+        capacity,
+        origin,
+    )
+}
+
+/// Fresh standalone archive provisioning with the existing finite local policy.
+/// The caller supplies an isolated absent root and a clock within that policy;
+/// this does not authorize a laboratory run, a listener, or public admission.
+#[allow(clippy::too_many_arguments)]
+pub fn provision_archive_domain(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    origin: u64,
+    capacity: v::wire::Capacity,
+    m: Arc<Metrics>,
+    clock: Arc<dyn a::Clock>,
+    service_seed: Option<&[u8; 32]>,
+) -> Result<Original> {
+    provision_domain_core(
+        root,
+        network,
+        session,
+        m,
+        clock,
+        service_seed,
+        false,
+        0,
+        capacity,
+        origin,
+    )
+}
+
+/// Fresh delivery scope with the maintained profile-selected finite grant.
+#[allow(clippy::too_many_arguments)]
+pub fn provision_delivery_domain(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    origin: u64,
+    capacity: v::wire::Capacity,
+    m: Arc<Metrics>,
+    clock: Arc<dyn a::Clock>,
+    service_seed: Option<&[u8; 32]>,
+) -> Result<Original> {
+    provision_domain_core(
+        root,
+        network,
+        session,
+        m,
+        clock,
+        service_seed,
+        true,
+        delivery_object_allowance(root),
+        capacity,
+        origin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provision_domain_core(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    m: Arc<Metrics>,
+    clock: Arc<dyn a::Clock>,
+    service_seed: Option<&[u8; 32]>,
+    delivery_only: bool,
+    delivery_objects: u32,
+    capacity: v::wire::Capacity,
+    origin: u64,
+) -> Result<Original> {
+    let i5 = capacity == v::wire::Capacity::DposI5LocalV1;
     let namespace = random()?;
     let stages = [random()?, random()?, random()?];
     let mut grants = Vec::new();
@@ -989,19 +1093,13 @@ fn provision_domain(
         },
         generation: 1,
     });
-    let run = current_local_root(root).ok_or(Error::Denied)?;
-    let path = run.join("funding-origin");
-    if !path.exists() {
-        write(&path, &a::Clock::seconds(clock.as_ref())?.to_be_bytes())?;
-    }
-    let raw = read(&path, 8)?;
-    let origin = u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| Error::Invalid)?);
-    need(origin > 0 && origin <= a::Clock::seconds(clock.as_ref())?)?;
     let policy = if i5 {
         a::Policy::dpos_i5_local(random()?, random()?, origin)?
     } else {
         a::Policy::s28_local(random()?, random()?, origin)?
     };
+    let now = a::Clock::seconds(clock.as_ref())?;
+    need(origin > 0 && origin <= now && now <= policy.drain)?;
     let mut fields = Vec::new();
     for right in [1, 2] {
         for stage in stages[..stage_count].iter().copied() {
@@ -1248,6 +1346,9 @@ fn exchange_with_response_deadline(
     max: usize,
     response_budget: Option<Duration>,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    if let Some(result) = crate::in_process::component_exchange(endpoint, request, max) {
+        return result;
+    }
     inside(endpoint)?;
     super::private_root(endpoint.parent().ok_or(Error::Denied)?)?;
     use std::os::unix::fs::MetadataExt;
@@ -1356,6 +1457,10 @@ pub fn observation_exchange(
     max: usize,
 ) -> std::result::Result<Zeroizing<Vec<u8>>, ObservationExchangeError> {
     use ObservationExchangeError::{Fault, Unavailable};
+    if let Some(result) = crate::in_process::component_exchange(endpoint, request, max) {
+        return result.map_err(Fault);
+    }
+
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     inside(endpoint).map_err(Fault)?;
     super::private_root(endpoint.parent().ok_or(Fault(Error::Denied))?).map_err(Fault)?;
@@ -1880,6 +1985,39 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn component_scope_cannot_fall_through_to_wallet_authority() {
+        use crate::{in_process::Component, pndr_in_process::ComponentScope};
+        use std::os::unix::fs::DirBuilderExt;
+        let parent = std::env::temp_dir().join(format!(
+            "cec-merge-scope-{}-{:032x}",
+            std::process::id(),
+            u128::from_le_bytes(random().unwrap()[..16].try_into().unwrap())
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let root = parent.join("component");
+        let session = [91; 32];
+        let original = [92; 160];
+        ComponentScope::create(&root, session, original).unwrap();
+        let component = Component::initialized(&root, session, &original).unwrap();
+        let wallet = Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT).join("p/send");
+        assert!(current_local_root(&wallet).is_some() && is_s28_capacity_path(&wallet));
+        component
+            .scope(|| {
+                assert_eq!(current_local_root(&root.join("p/send")), Some(root.clone()));
+                assert!(is_s28_capacity_path(&root.join("p/send")));
+                assert!(current_local_root(&wallet).is_none());
+                assert!(!is_s28_capacity_path(&wallet));
+                Ok(())
+            })
+            .unwrap();
+        assert!(current_local_root(&wallet).is_some() && is_s28_capacity_path(&wallet));
+        drop(component);
+        std::fs::remove_dir_all(parent).unwrap();
+    }
     #[test]
     fn wallet_s01b_has_one_original_and_one_exact_recovery_destination() {
         let root = Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT);

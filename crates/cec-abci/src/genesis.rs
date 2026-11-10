@@ -77,11 +77,23 @@ pub struct ApplicationGenesis {
     native_executable: Option<Arc<NativeExecutable>>,
 }
 
+/// Membership semantics selected only from a checked descriptor and the pinned
+/// observer execution capability. This is not a caller-selected count limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativePowerMode {
+    Fixed,
+    S06Subset,
+    S07Evidence,
+    S08Rotation,
+}
+
 #[derive(Clone, Copy)]
 enum ObserverProfile {
     Original,
     S06,
     S07,
+    S08,
+    S08Rotation,
     SwapsS04,
 }
 
@@ -1036,6 +1048,68 @@ impl ApplicationGenesis {
         artifacts: Arc<Artifacts>,
         trusted: &InitializationTrust,
     ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S07,
+        )
+    }
+    /// Fresh closed retirement format with an independently matched helper pin.
+    pub fn load_s08_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S08,
+        )
+    }
+    pub fn load_rotation_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S08Rotation,
+        )
+    }
+    fn load_evidence_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        observer: ObserverProfile,
+    ) -> Result<Self, BootstrapError> {
         let mut genesis = Self::load_nam_with_observer(
             helper,
             engine_genesis,
@@ -1045,7 +1119,7 @@ impl ApplicationGenesis {
             trusted,
             Arc::new(AtomicBool::new(false)),
             Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
-            ObserverProfile::S07,
+            observer,
         )?;
         if !genesis.ledger.descriptor().dpos_s07_core()
             || genesis.ledger.descriptor().network_admission_allowed()
@@ -1063,6 +1137,45 @@ impl ApplicationGenesis {
         )?;
         genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
         Ok(genesis)
+    }
+
+    /// Select one complete frozen replay source for both the native observer
+    /// and the ledger's evidence verifier. This changes no genesis or verdict:
+    /// both verifiers still authenticate the bytes against the original pin.
+    /// Only the incremental adapter calls this after capturing its input.
+    pub(crate) fn for_component_history(
+        &self,
+        engine_genesis: &Path,
+        blocks: &Path,
+    ) -> Result<(Self, Arc<cec_ledger::evidence_verifier::EvidenceVerifier>), BootstrapError> {
+        if !self.ledger.descriptor().dpos_s07_core()
+            || self.ledger.descriptor().network_admission_allowed()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        let verifier = Arc::new(
+            cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
+                self.native_executable().ok_or(BootstrapError::Contract)?,
+                engine_genesis,
+                blocks,
+                self.engine_sha256,
+            )?,
+        );
+        let mut ledger = self.ledger.clone();
+        ledger.bind_evidence_verifier(verifier.clone())?;
+        Ok((
+            Self {
+                ledger,
+                crypto: self.crypto.clone(),
+                expected: self.expected.clone(),
+                app_state: self.app_state.clone(),
+                engine_sha256: self.engine_sha256,
+                transport_frame_bytes: self.transport_frame_bytes,
+                initialization_trust: self.initialization_trust.clone(),
+                native_executable: self.native_executable.clone(),
+            },
+            verifier,
+        ))
     }
 
     /// Test-only live evidence execution with the same checked genesis and
@@ -1163,6 +1276,12 @@ impl ApplicationGenesis {
             ObserverProfile::S07 => {
                 NativeExecutable::pin_s07_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::S08 => {
+                NativeExecutable::pin_s08_controlled(helper, cancel.clone(), deadline)?
+            }
+            ObserverProfile::S08Rotation => {
+                NativeExecutable::pin_rotation_controlled(helper, cancel.clone(), deadline)?
+            }
         });
         let mut process = NativeProcess::spawn_pinned(
             &native_executable,
@@ -1201,7 +1320,23 @@ impl ApplicationGenesis {
         )?;
         check_control(&cancel, deadline)?;
         if matches!(observer, ObserverProfile::SwapsS04) != ledger.descriptor().swaps_local()
-            || matches!(observer, ObserverProfile::S07) != ledger.descriptor().dpos_s07_core()
+            || matches!(
+                observer,
+                ObserverProfile::S07 | ObserverProfile::S08 | ObserverProfile::S08Rotation
+            ) != ledger.descriptor().dpos_s07_core()
+            || matches!(observer, ObserverProfile::S08)
+                != ledger
+                    .descriptor()
+                    .staking_config()
+                    .is_some_and(|c| c.retirement())
+        {
+            return Err(BootstrapError::Contract);
+        }
+        if matches!(observer, ObserverProfile::S08Rotation)
+            != ledger
+                .descriptor()
+                .staking_config()
+                .is_some_and(|c| c.rotation())
         {
             return Err(BootstrapError::Contract);
         }
@@ -1366,10 +1501,30 @@ impl ApplicationGenesis {
     pub(crate) fn native_executable(&self) -> Option<Arc<NativeExecutable>> {
         self.native_executable.clone()
     }
-    pub(crate) fn s06_subset_native(&self) -> bool {
-        self.native_executable
-            .as_ref()
-            .is_some_and(|e| e.s06_subset() || e.s07_evidence())
+    pub(crate) fn native_power_mode(&self) -> NativePowerMode {
+        match self.native_executable.as_ref() {
+            Some(executable)
+                if executable.rotation()
+                    && self
+                        .ledger
+                        .descriptor()
+                        .staking_config()
+                        .is_some_and(|c| c.rotation()) =>
+            {
+                NativePowerMode::S08Rotation
+            }
+            Some(executable)
+                if executable.s07_evidence() && self.ledger.descriptor().dpos_s07_core() =>
+            {
+                NativePowerMode::S07Evidence
+            }
+            Some(executable)
+                if executable.s06_subset() && self.ledger.descriptor().dpos_s06_local() =>
+            {
+                NativePowerMode::S06Subset
+            }
+            _ => NativePowerMode::Fixed,
+        }
     }
     pub fn engine_sha256(&self) -> Id {
         self.engine_sha256

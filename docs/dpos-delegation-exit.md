@@ -1,5 +1,7 @@
 # Delegation entry, exit and settlement
 
+The new S07 development format implements the approved [PR01-H contract](dpos-s07-p6-pr01.md#pr01-h-implementation-continuation): actual post-reward H move settlement, H+1 destination rewards/source attribution, delayed E power and observed E clocks. Historical E-settlement sections below remain evidence for their original profiles; Z1/Z2 remain UNRESOLVED. Ordinary entries/exits and other current CORE profiles retain their stated timing.
+
 ## Funded entry and current formats
 
 S06-P10 adds `Deposit`, `RealizeEntry` and `RefundEntry` to the maintained
@@ -36,7 +38,8 @@ heights. Private plans and guarded writers reserve activation, refund, exit,
 carry, native-output and byte/journal work before admission. The finite CORE
 completion rule does not gate native block progress.
 
-Current claim metadata is v5, statement v7 and staking state codec v10, with the
+Current claim metadata is v7, statement v9 and staking state codec v17 for S07
+(v18 for other current CORE profiles), with the
 matched monetary/claim proof profiles. Earlier encodings refuse without migration
 or reset. Retained historical runs keep their original software and evidence.
 The new closed entry-core descriptor and exact local S06 native permit are
@@ -924,7 +927,434 @@ establish the missing general finite bound. This is an incomplete construction,
 not PASS_POSITIVE_REPRESENTABILITY, a new policy-impossibility claim or whole-S07
 acceptance. The accepted positive-value witness remains unrepaired in code.
 
-### One source obligation, distinct destination entry
+### S07-QN01 quantized issuance and finite representation
+
+QN01 supersedes the **unimplemented** RS01 proposal for the new closed S07
+profile. The RS01 gate/regression and failed old-profile signed witness remain
+historical evidence. This is a fresh-format cutover, not an upgrade or restart of
+those stores. The owner explicitly approved changing future fractional reward
+participation: this rule is **quantized, not lossless**.
+
+Current disposition is **PASS in the approved positive-backed closed CORE,
+genuine cryptographic and guarded-archive development scope**. The maintained
+release, self-payment/intake and complete moved-owner archive gates below pass.
+This does not close general emitted-move safety or whole-S07 acceptance.
+
+For an actual funded issuance, `MonetaryBook::issuance_quote` reads bonded net
+backing B (excluding incoming X) and economic supply S from the candidate book.
+With X,B,S>0 it normalizes exactly when S>B or XS<B. `rebase_inner` changes only
+each Bonded branch's economic weight to its current asset quanta. Thus S'=B;
+private shares, origin/domain/parent IDs, assets, liabilities, lag weights,
+Treasury, liquid supply, fees and already-emitted authority do not change.
+The immediately paired normal issuance gives v=C=X and R=0. The subsequent
+origin/branch valuation is exact: every old weight equals its old assets and the
+new weight equals X. No old recorded asset is transferred by normalization.
+A zero-asset interest can lose ordinary reward weight; its private claim,
+historical obligations and separately authorized lag rights remain intact.
+
+**Supported domain and inductive bound.** This argument uses the authenticated
+QN01 S07 profile, existing funded global envelope, Q4096/MAX, at most 4096 blocks
+and claims, the actual selected population, unchanged event/descendant scopes,
+eligibility, scheduler and resource admission. The QN01 size argument proves
+each pool's S<=M without bounding the sum of all pools' weights. P5 below separately
+establishes S<=B at supported synchronized boundaries. The size argument covers
+all maintained producers as follows:
+
+- Genesis starts with economic weights equal to funded assets. Empty-book entry
+  retains its existing at-par rule and yields S=X<=M; insolvent/unsupported empty
+  cases retain their separate refusal/eligibility rules.
+- For positive issuance without normalization, S<=B and v=floor(XS/B)>=1 imply
+  v<=X, C=ceil(Bv/S)<=X, C>=v and R=X-C>=0. Hence S+v<=B+C<=M. Normalized issuance
+  has S_after=B+X<=M. Assets/economic factors are <=M<2^62, so products are <2^124;
+  integer quotient/remainder ceiling avoids an overflowing add-before-divide.
+- Ordinary `reward` leaves economic weights unchanged. Historical collection
+  and the existing public partial-departure rebase set weights to actual assets,
+  whose sum is <=M. Partial branches partition a weight by floor and complement;
+  full departures remove it. Neither can increase surviving S. Moving into a
+  destination passes through the same issuance rule. Captured/Held/Pending and
+  terminal branches do not enter bonded S. No other maintained writer increases
+  bonded economic weight without these operations.
+- The existing removal-lag path uses its separate authenticated beneficiary
+  weights, collects debt from new reward and rebases the surviving funded estate.
+  Its S is therefore its net asset sum <=M. Those lag weights are preserved by
+  QN01, partitioned on departure and never reconstructed from private counters.
+  No new zero-book commission policy is introduced.
+
+`entry::apply_entry`, `economic_move` and `economic_accrue` share this quote.
+A move first collects, values and extracts its actual selected source, then reads
+D's price; source splitting/collection cannot intervene after the quote. Every
+earlier request at E executes in canonical order on the updated book. Commission
+first allocates the ordinary net reward and collects debt; X is old reserve plus
+new commission, excluded from B and funded once. Zero quota/zero available amount
+and the established lag path do not invoke normalization. Other unsupported
+post-collection zero books refuse. Proposal, actual execution and canonical
+historical replay call the same transitions. H+1 reward still uses the retained
+chronological queued authority. No emitted authority is rewritten.
+
+**Private quantities are a different dimension.** A single genesis, funded
+entry or move issuance is <=M. One commission origin is <=M per pool/block;
+`minted_through` and `credit_at` retain at most 4096 such rows, giving a per-claim
+and exposure-prefix bound of 4096M<2^74. Supported share claims have one selected
+history; splits partition it, moves issue a new <=M basis while retaining the
+old source via immutable lineage, and the only merge is asset-bounded Mature
+carry. Thus private claim units/bases need sixteen bytes, not an enlarged asset
+constructor. Live role aggregates sum at most floor(16MiB/162) monetary branches,
+each private branch <=M, giving <2^79. Commission minted/materialized counters
+and cumulative captured-reserve totals each use their separate count-times-M
+bound; they are not current assets. State replay recomputes these quantities
+from authenticated rows; untrusted serialized totals cannot confer ownership.
+
+`Shares(u128)` is separate from the unchanged eight-byte `Units`/asset MAX.
+Private claims, role aggregates, commission prefixes and private target/exit
+quotes use Shares; asset-valued classes explicitly narrow back to Units. Exact
+private exposure selection cancels gcd(left,total), requires the remaining
+denominator to divide the basis, then multiplies a result bounded by that basis.
+Rounded target selection uses bounded binary quotient/remainder reduction with
+part<=total and quotient<=input; it never forms a potentially >u128 product.
+Nonasset JSON keeps numbers through u64 and uses canonical decimal strings above
+that range, preserving exact retained-command comparison and inventory exports.
+
+Metadata v6, statement v8, current state formats and the QN01 profile move
+together. The existing owner proof binds the complete canonical metadata hash
+as two 128-bit limbs, plus owner/nullifier/membership; it does not truncate a
+private quantity to a field element or a 64-bit hidden amount. Public canonical
+validation enforces each dimension before proof verification and the ledger
+still checks issuance/cohort authority. Genuine wide-quantity proof and tamper
+refusal exercise this boundary; old formats fail rather than convert/reset.
+The exact new S07 profile is
+`0a9eba0c778daede235681cb10439fbe4a9167146fd83c8444c5354fe5b6f2cb`.
+The observer and guard recognize that current binding; the separate S07
+development observer lock pins the matching helper. This is not native-engine
+qualification or authorization to reopen an old writer.
+
+**Atomicity and resources.** Candidate book/state clones contain normalization
+and its funded issuance together; a failed quote/admission does not retain the
+normalization. Existing reserved completion claims/branches and replay/horizon
+checks remain in force. Target serialization removes duplicate original and
+withdrawn quantities: decode derives them from original metadata and retained
+units, then replay checks the selection. This offsets part of the wider fields.
+Five private pool counters add 40 bytes/pool; the conservative shared slot grows
+704->720. A one-history metadata is <=249 bytes, target record<=1108 and credit
+<=319. The enforced 2R+D<=C occupancy gives
+1108R+319(C-R)<=713.5C<=720C. The independent 32-member/240-epoch envelope becomes
+16,657,560+32*40+4096*16=16,724,376 bytes, leaving 52,840 under the unchanged
+16,777,216 cap. Its 32-member/five-epoch over-cap refusal remains. S07's monetary
+reservations and smaller selected population retain their own existing checks.
+This accounting maintenance is separate from the economic-supply argument.
+
+The fresh component completed H10 emission, H11 genuine evidence, E12
+normalization with Stage interruption/exact retry, owner RealizeMove, an
+incumbent's unchanged claim and subsequent rewards/commission through H15.
+Its moved-owner archive audit then refused: the direct-proof H6 test fee had
+never retained a wallet sender operation or its random remaining-output opening.
+Those records cannot be reconstructed from signed history. A separate observation
+replays the original H15 history with no new proof/signature/writer and checks
+the incumbent archive. The complete moved-owner archive remains an explicit
+fixture gate; neither missing rows nor an opening are fabricated. Exact results
+and timings belong to the appended P4 report.
+
+The first authorized archive continuation stopped **before signing** because the
+component store could not supply a protected private selection or authenticated
+self-recipient intake. That published refusal and the original financial success,
+full-test FAIL and incumbent observation retain their original identities.
+
+The maintained in-process join now initializes and advances a genuine protected
+joint head from independently authenticated genesis/history. Its byte transport
+runs the existing provider Store and coordinator Driver synchronously, including
+fresh audits, signed enrollments, two-copy protection, durable publication and
+ESCAPE. A pinned separate-library ABI bridges the existing dependency graphs;
+it creates no daemon, socket listener or provider-availability claim. Component
+filesystem selection is only a private path boundary, never monetary authority.
+The archive worker shares its normal enrollment and cryptographic validators.
+
+The fixture's direct H6 proof shortcut is removed. It calls ordinary sender
+preparation, capacity checks, proof retention, frame sealing, protected release
+and native confirmation for the exact self-payment. Sender completion and recipient
+intake remain distinct, use fresh private generations and reconcile the same
+candidate on retry. The ordinary inventory audit joins each self-recipient note
+to its real enrolled key, retained frame, authenticated inclusion and completed
+intake. It does not classify the recipient output as change. Scalar protection
+and capacity adapters reuse the maintained validators rather than introducing
+fixture-issued permits. The archive check is wired to export ordinary sender,
+recipient and staking history together, with independent initialization and no
+source wallet/keyring/cache access.
+
+The earlier authorized fresh history consumed its allowance at H1 and stopped after
+H5, before H6 payment preparation: protected incremental replay froze the source
+files while the S07 evidence verifier still selected the original directory.
+The correction binds both verifiers to one complete frozen closure under the
+same authenticated genesis and executable pin. Prior block/commit bytes must
+match retained hashes; validator semantics remain signature/hash verified and
+their selected originals remain retained. Existing height, byte, publication
+budget and deadline limits apply. Retained H5 observation and H15 protected
+suffix/selected-originals replay pass without new signatures or payments.
+
+The next bounded continuation used its initial history and sole conditional
+replacement. Both passed the real protected H5 advancement and saved its selected
+head/input checkpoint. The initial attempt refused capacity before proving: its
+1,200-second protection term was below the existing authenticated 3,600-second
+completion window. Fresh terms now use `S28Local::COMPLETION_SECONDS`; a zero-block
+check originally shared sender reservation/capacity only. The renewed completion
+now extends it through genuine proof, retained candidate/opening/frame, two-copy
+protection, fresh coverage, durable scalar ESCAPE and exact wallet release. Its
+original-record reopen passes at height zero: **RELEASED/UNCONFIRMED**, with no
+blockchain inclusion or settlement claim. Provider policy and scripted consensus
+timing are unchanged.
+
+The replacement retained the genuine candidate, opening, frame and two-copy
+protection, then refused ESCAPE before H6 signing. I5 capacity had incorrectly
+selected aggregate coverage for the scalar in-process transport, which cannot
+register routes. The correction selects the existing scalar `coverage_digest`
+inside the authenticated component scope; fresh evidence and signed ESCAPE checks
+remain mandatory. Routed callers still require exact aggregate registration,
+with no missing-registration fallback. Focused selector/strict-registration
+checks remain valid, and the corrected scalar release is now genuinely exercised.
+
+The ordinary inventory audit also removes its contradictory empty-delivery
+assertion after validating the complete self-recipient delivery set. Exact
+frame/key/inclusion/intake joins and all other inventory refusals remain.
+
+The renewed diagnosis-driven continuation preserves the exhausted earlier
+allowance and failures. Its first new history reached genuine H7 inclusion and
+self-intake, then exposed a fixture assertion using the late-spent importer
+namespace for ordinary sender consumption. The correct contract is exact retained
+intent/operation inputs, authenticated spend to the original candidate,
+`Checkpointed` sender state and retirement of that input lock, checked again on
+protected reopen. No missing financial row is fabricated.
+
+An observation-only import of that retained H7 publication archive then found a
+separate accounting defect: frame keys contain command, output index and purpose,
+not command alone. The inventory now shares the maintained sender's frame-key
+codec and validates each existing typed frame against its outbox. Unknown
+commands, invalid indices/purposes and orphan keys still refuse; required
+self-delivery, missing dependency and complete delivery-set checks remain. The
+same H7 archive passes guarded history/inventory verification and orphan-frame
+refusal without reopening its enrolled writer or changing any retained file.
+
+One corrected fresh history passes H5 protected selection, the exact 100T-atom
+H6 self-payment, H7 authenticated intake/protected reopen/exact retry, H10 move
+emission, H11 evidence, E12 normalization with its representative Stage/reopen
+retry, H13 owner realization, incumbent claim compatibility and H15 rewards.
+Stale generation, wrong/missing frame and duplicate-intake checks pass. The
+financial result is saved before observation. Complete ordinary and staking
+inventory then exports, independently imports and reopens at H15 with the same
+selected financial data and persistent non-writable guard. Missing archive
+closure refuses; the incumbent archive also passes. No record filtering or
+source-wallet/keyring/cache borrowing establishes this final acceptance.
+
+All earlier failures and uncertain obligations remain intact. Five-block epochs
+and the existing scripted component timestamps are unchanged. Exact artifacts,
+authenticated cuts, timings and separate capacity status are recorded in the P4
+continuation. No further history or successor starts after this scoped PASS.
+
+These checks support the source argument; they are not exhaustive histories or
+formal verification. True zero source, destination insolvency/zero supply,
+eligibility and H01 remain separate. QN01 does not prove universal emitted-move
+completion or authorize downtime/censorship policy, native activation or whole-S07
+acceptance. The previous failure and original private writer remain untouched.
+
+### S07-P5 exceptional outcomes and eligibility chronology
+
+P5 distinguishes economic backing B, economic supply S, private claim quantities,
+selected asset value X and already-effective consensus power. Its positive-book
+eligibility result does not close the zero-value or empty-book execution gates.
+
+**An emitted move is an existing obligation.** S07-S01/P3 preserves already
+emitted updates and accepted entry/move rights while excluding new admission.
+For H=5, E=7, a first destination event finalized at H+1=6 excludes its identity
+and key immediately from new requests/projections. The security correction takes
+effect at 8. It cannot rewrite the vector already emitted for 7 or revoke the
+earlier owner's conversion. With positive usable books, `settle_move` executes
+that obligation at 7; its destination ownership remains economic ownership even
+though the destination is tombstoned. The pool receives its promised height-7
+reward and no new validator reward from 8. Owner realization is not an ordinary
+money payout, a new admission, renewed operator eligibility or restored power.
+
+Executable order is: validate the supplied evidence binding, prepare a clone,
+settle due entries, settle due requests (moves before ordinary exits), install
+the scheduled authority, ingest E01 and assess/collect M01, process owner
+operations, allocate effective-authority rewards/commission and collect debt,
+then project and emit future updates. The earlier `evidence_assessment` call
+checks timing DATA; it does not create a tombstone or monetary assessment.
+Consequently a *new* destination event in E runs after conversion. Its historical
+cut and descendant scopes, rather than a retroactive admission rule, determine
+any resulting liability. Ordinary inactivity/minimum/ranking is different from
+permanent exclusion. This profile admits no dynamic pause, registration or key
+mutation; same-E due exits follow moves and H projection checks net self-bond
+after those exits. Financial signing availability remains a separate D2 limit.
+
+`s07_p5_destination_exclusion_preserves_emitted_move_order` covers event heights
+4, 6 and 7, prospective admission refusal, actual conversion, effective reward
+records and codec reconstruction. The ignored
+`s07_p5_genuine_destination_exclusion_after_emission` exercises the height-6 case
+through genuine owner proofs, signed evidence/history, common memory/paged
+evaluation, guarded Stage/reopen/exact retry and later owner realization.
+These are offline components with five-block epochs/scripted timestamps.
+
+**Supported QN01 book shape, not a positive-value theorem.** At synchronized
+boundaries each bonded branch satisfies `0 <= economic_shares <= assets`, with
+both zero or both positive. Initialization sets them equal. Funded entry, move
+and commission issuance add units no greater than their cost, since S<=B;
+When triggered, QN01 quantization sets weights to actual assets first. Each positive-supply
+reward/revaluation apportions B>=S by integer weights: every origin's floor is
+at least its weight, then every branch's floor is at least its weight; zero
+weights receive zero. A collection rebases each debited bonded pool to assets.
+A partial public departure rebases before partitioning both quantities; a full
+departure removes its branch. Private metadata splits do not mutate the book.
+Zero-net lag rewards rebase from actual surviving assets before returning.
+Pending/Held/Reserve and terminal branches do not enter B or S. These are the
+production mutation paths in `initial_monetary_book`, `economic_activate_entry`,
+`economic_move`, `economic_accrue` and the shared monetary helpers; durable
+reconstruction uses the same transitions from authenticated initialization.
+Thus current supported states have `S<=B` and `B=0 iff S=0`.
+
+This excludes B=0,S>0 and B>0,S=0 *as synchronized supported states*, not arbitrary
+`MonetaryBook` arithmetic DATA or transient internal work. `Pool::new` and
+`economic_sync` additionally refuse B>0,S=0. It does not imply private claim
+units vanish with S, nor that B/S or any selected owner's X stays positive.
+An old RS01 arithmetic fixture with manually enlarged economic weights is
+outside this current transition domain.
+
+**Remaining zero gates.** The selected value is a sum of private-portion floors
+`floor(branch.assets * portion.shares / branch.shares)`. Positive pool B/S can
+coexist with a zero selected portion; a positive rational entitlement below one
+quantum differs from exhausted collateral. H's positive lower-bound admission
+does not by itself cover later historical/descendant deductions. Likewise B=S=0
+does not erase private rights, retained debt, origins or removal-lag rewards.
+P5 establishes neither an admitted emitted prefix reaching these zero predicates
+nor a complete exclusion lemma covering all historical assessments and rounding.
+They remain UNRESOLVED, not REACHABLE or safe by finite examples.
+
+Conditionally, `economic_move` returns a quote-less result for X=0 or B/S=0,
+but the durable emitted-projection invariant requires a quoted E result.
+`begin_finalized_checked` validates its clone before installing it, and the
+common evaluator cannot activate this conflicting state. This is not an
+approved post-emission NO_MOVE. A nonempty chain has no generic H01 escape;
+an actual earlier H01 terminal halt preserves the pending request for recovery.
+No cancellation, forced source retention, unbonding, recapitalization, new cohort,
+debt erasure or precision amendment is selected. The P5 support report records
+the consolidated missing witness/lemma and conditional owner decision.
+
+### S07-P6 last-quantum and destination collateral gate
+
+P6 narrows the two open gates; **Z1 (X_E=0) and Z2 (B_E=S_E=0) remain
+UNRESOLVED for the full supported emitted-move domain**. No runtime policy
+changes. Its new regressions are explicitly DATA, not genuine emitted-zero
+witnesses, and do not reopen the completed positive QN01/eligibility campaigns.
+
+**Actual collection, not a current-balance percentage.** `economic_assess`
+uses the authenticated beginning-of-attribution-height snapshot. For event k,
+let R[k,o] be origin o's historical assets in that snapshot and roots[k,o] its
+then-bonded public branches. The event nominal is `floor(sum(R[k,o])/20)`;
+`apportion` assigns that integer nominal once across origins. Collection takes
+`d=min(assessed-collected,C)`, where C is the current cash in that origin's
+Bonded/Held/Reserve descendants of those roots, across all pools. It apportions d
+over their current assets, advances collected once, and credits actual Treasury
+once. Pending, Paid, Terminal and released carries are not that collateral.
+An origin's unrelated roots are not collateral for this event. Later independent
+events use their own scopes and canonical event order; do not multiply one debt
+by its number of descendants or add assessed debt to available money.
+
+After a complete collection, an unpaid liability has **zero cash in every covered
+collateral descendant**. Thus an already-positive H branch is not simultaneously
+cash collateral for an unpaid old liability. This local result does not bound a
+new H+1 assessment or the allocation effects of other roots/pools. A new debt
+cannot be substituted by an assumed 5% of each current branch.
+
+For one collection row with assets A and total covered cash C>0, its debit is
+either `floor(d*A/C)` or its ceiling. Consequently the surviving assets are at
+least `floor((C-d)*A/C)`. This is a per-collection conditional bound, not a proof
+of C from historical R, and not a bound on subsequent integer revaluation.
+Exit maturity/strict liability clearance and move anti-chaining retain their
+original seven-/six-day clocks. For an attribution time at least the authenticated
+reference time, a descendant exit after that cut cannot pay before a timely
+event. That fact alone does not bound prior collections, rewards or allocations
+over the remaining roots.
+
+**Coverage alone does not preserve a bonded quantum.**
+`s07_p6_rounding_and_covered_last_quantum_data` starts an independent SelfBond
+origin at 20 native atoms (81920 quanta), snapshots that actual basis, and uses
+public split helpers to leave one bonded quantum, eighteen held quanta and one
+held branch of 81901. All 81920 remain collectible. The one 4096-quantum event
+debits the large branch by 4095 and the bonded branch by one under canonical
+remainder ties. Its B=S=0, private shares=1 and held assets=77824; debt=0 and
+stock including Treasury remains 81920. Without the splits, the same assessment
+leaves positive branch assets 77824 but a one-unit private portion floors to zero.
+This disproves per-branch survival from full coverage, including an independent
+operator origin. The split prefix is below H's operator minimum, contains no
+owner/evidence verification or H emission, and is **not** Z1/Z2 reachability.
+
+**Revaluation needs its own bound.** The same helper test funds six at-par roots
+with native-atom weights (1500,1500,900,500,500,200). Increasing the total reward
+from 25 to 26 quanta lowers a 500-atom root's allocation from `500*Q+3` to
+`500*Q+2`. Private one-unit value stays one in this example. Positive reward
+does not prove monotone rounded A. The guard uses nested origin/branch/private
+floors, not this rounded award. Fixed economic weights and a nondecreasing B/S
+preserve those floors; any quantization, new issuance, full departure or public
+split requires the corresponding transition argument. A partial public take
+rebases first and leaves `A-floor(A*v/U)` assets over `U-v` private units, so
+that residual ratio cannot fall at the split itself. This does not equate H's
+projected book with the actual E book.
+
+**Exact Z1 obligation.** At valuation, `economic_portions`/`economic_branch`
+map each valid portion to (A_i,u_i,U_i); X is exactly
+`sum(floor(A_i*u_i/U_i))`, zero iff every `A_i*u_i<U_i`. Direct delegation moves
+have one funding-origin portion; commission-prefix SelfBond cannot request a
+move. For a fixed one-portion prefix independent of u, let L_H be the branch
+nested floor and U_H its private denominator in the *evolving H projection*,
+after earlier projected E work; K is the actual chronological H+1 reward-ceiling
+guard. A necessary H interval starts at `ceil(K*U_H/L_H)` (L_H>0). Actual E has
+its own (A_E,U_E) after collection, due entries and earlier canonical moves.
+For A_E>0 its zero interval ends at `floor((U_E-1)/A_E)`; for A_E=0 it includes
+every positive portion. Proving the intervals disjoint, or authenticating an
+admitted point in their intersection, is the remaining discriminator. In
+particular a general exclusion needs the transfer inequality
+`A_E*ceil(K*U_H/L_H)>=U_E`, with the actual mapping and independence conditions,
+not merely positive pool assets or an unrounded entitlement.
+
+`s07_p6_exact_last_quantum_emission_interval_data` establishes this comparison
+for one initialized prefix with ordinary funded reducer rewards and a first
+source event: H=5, E=7, U=4096000000000000, L_H=4096081919999999, K=1000.
+The actual guard refuses u=999 and emits u=1000. The actual ref-1 origin basis
+is 4096000000000000; assessed=collected=204800000000000, debt=0. Before E,
+A_E=3891298304000000 and U_E=U, so the entire zero interval u<=1 fails H's
+necessary guard. X_E(1000)=950; E conversion and codec reconstruction succeed
+with the promised vector. No book, historical basis or zero is injected.
+This excludes all zero portions **for that fixed DATA prefix**, not all histories;
+owner appends/evidence tokens are synthetic and no signed history is claimed.
+
+**Exact Z2 obligation.** SelfBond roots cannot move or acquire foreign
+delegator-origin debt, but their own first event still uses historical basis and
+the two integer allocations above. H checks an aggregate minimum after projected
+exits, not a per-root reserve at E. A destination admissible/current at H remains
+current at H+1: that non-snapshot's previously queued security correction only
+removes already-known tombstones from the promised H vector. New H+1 evidence
+does not change current powers immediately. Hence new H+1 operator exits cannot
+settle immediately; due ordinary E exits follow this move. Earlier E entries or
+incoming moves can nevertheless revalue the book. A complete exclusion still
+needs a retained-collateral/allocation lemma showing **at least one surviving
+Bonded SelfBond quantum at this valuation**, starting from that aggregate H
+minimum, covering its own first-event scopes/held siblings and preceding E work.
+Independence of origin proves freedom from foreign debt, not that subset's
+survival. The DATA counterexample above rules out using coverage alone as this
+lemma. No admitted aggregate-minimum extinction witness is established.
+
+New E assessment occurs after due conversion. If a first H+1 event empties the
+eligible set and H01 terminates there, that prefix is outside these E goals.
+Otherwise a conditional quote-less return still conflicts with the emitted
+positive projection; it is no approved cancellation, source retention or halt.
+No new successor, unbonding clock, refund, cohort, minimum, recapitalization,
+debt erasure or corrective-power rule is implemented. Additional safe examples
+cannot decide either remaining universal inequality. The P6 report records the
+bounded result, checks and publication; it authorizes no policy implementation.
+
+The owner-authorized [P6 / PR01 precedent comparison](dpos-s07-p6-pr01.md)
+specified the snapshot-H settlement amendment with a source-exposure bridge.
+The owner subsequently approved all ten PR01-H deltas for the fresh matched S07
+format; its implementation is recorded in that maintained note. This does not
+close the historical E-settlement Z1/Z2 questions.
+
+### One source obligation, distinct destination entry (historical E format)
 
 The immutable `MoveResult` stores source metadata/basis once, actual X/C/R,
 both quotes, original nullifier, destination, E block/time and original deadlines.
@@ -956,8 +1386,8 @@ zero-residual branches. Unknown private plans, candidates and writer outcomes
 retain their original debt and locks; proof observation cannot release them.
 The existing 32-plan, 4096-claim/block, writer journal and 16 MiB state limits stay
 unchanged. The shared request/claim occupancy proof bounds the conservative
-32-authority lifetime encoding at 16,615,704 bytes; four-member P9 uses a smaller
-envelope. The additional record does not get an independent maximum occupancy.
+32-authority lifetime encoding at 16,724,376 bytes under the current QN01 layout; four-member P9 uses a smaller
+envelope. Earlier layout results remain in the P4 historical report. The additional record does not get an independent maximum occupancy.
 
 Canonical pages contain both pool changes and the immutable result in one staged
 writer transition. Exact retry/replay cannot debit or credit twice. Encrypted

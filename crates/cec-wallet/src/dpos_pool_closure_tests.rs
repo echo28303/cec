@@ -287,12 +287,12 @@ fn genuine_inactive_pool_final_share_independent_settlement_and_spend() {
         dsecret,
         d_active.clone(),
         Action::RequestExit,
-        Some(d_active.metadata.units.get()),
+        Some(d_active.metadata.units.units().unwrap().get()),
     );
     assert_eq!(dr.statement.outputs.len(), 1);
     let (drp, _) = commit_at(&mut core, &mut d, &dr, 700_000);
     let dresult = result(&core, &dr);
-    assert_eq!(dresult.metadata.units.get(), 300 * dpos::Q);
+    assert_eq!(dresult.metadata.units.units().unwrap().get(), 300 * dpos::Q);
     assert_eq!(dresult.effective_height, core.ledger.height());
     assert_eq!(
         (dresult.effective_seconds, dresult.effective_nanos),
@@ -319,7 +319,10 @@ fn genuine_inactive_pool_final_share_independent_settlement_and_spend() {
         (100 * dpos::Q, 300 * dpos::Q)
     );
     assert_eq!(
-        (before.operator_units.get(), before.delegator_units.get()),
+        (
+            before.operator_units.units().unwrap().get(),
+            before.delegator_units.units().unwrap().get()
+        ),
         (100 * dpos::Q, 0)
     );
     archives(
@@ -336,14 +339,14 @@ fn genuine_inactive_pool_final_share_independent_settlement_and_spend() {
         osecret,
         o_active.clone(),
         Action::RequestExit,
-        Some(o_active.metadata.units.get()),
+        Some(o_active.metadata.units.units().unwrap().get()),
     );
     let competing = continuation(
         &core,
         osecret,
         o_active.clone(),
         Action::RequestExit,
-        Some(o_active.metadata.units.get()),
+        Some(o_active.metadata.units.units().unwrap().get()),
     );
     let plan = PlanData::from_witness(&or, core.ledger.root()).unwrap();
     let alternate = PlanData::from_witness(&competing, core.ledger.root()).unwrap();
@@ -399,7 +402,7 @@ fn genuine_inactive_pool_final_share_independent_settlement_and_spend() {
             closed.operator_units,
             closed.delegator_units
         ),
-        (Units::ZERO, Units::ZERO, Units::ZERO)
+        (Units::ZERO, dpos::Shares::ZERO, dpos::Shares::ZERO)
     );
     assert_eq!(closed.held_reserve.get(), 400 * dpos::Q);
     assert_eq!(closed.commission_reserve, Units::ZERO);
@@ -461,7 +464,7 @@ fn genuine_inactive_pool_final_share_independent_settlement_and_spend() {
     );
     // A genuine proof cannot convert the last owner's result into a sweep of D's held funds.
     let mut swept = ow.statement.outputs[0].1.clone();
-    swept.units = Units::new(400 * dpos::Q).unwrap();
+    swept.units = Units::new(400 * dpos::Q).unwrap().into();
     let sweep = altered_witness(&core, &ow, swept, osecret);
     let sweep_candidate = core.prove(&sweep);
     assert!(
@@ -474,8 +477,8 @@ fn genuine_inactive_pool_final_share_independent_settlement_and_spend() {
     );
     let (oep, _) = commit_at(&mut core, &mut o, &ow, 700_101);
     let oexit = claim(&mut o, &oep, 0);
-    assert_eq!(oexit.metadata.units.get(), 100 * dpos::Q);
-    assert_eq!(dexit.metadata.units.get(), 300 * dpos::Q);
+    assert_eq!(oexit.metadata.units.units().unwrap().get(), 100 * dpos::Q);
+    assert_eq!(dexit.metadata.units.units().unwrap().get(), 300 * dpos::Q);
     assert_eq!(
         core.ledger
             .staking()
@@ -724,7 +727,7 @@ fn genuine_inactive_pool_final_share_independent_settlement_and_spend() {
         "O_maturity":oresult.metadata.maturity_seconds,"O_liability_deadline":oresult.liability_deadline,
         "O_realize_height":o.dpos_status(&oep.id).unwrap().confirmed.unwrap().0,"D_payout_height":core.ledger.applied()[&dpayout.origin].0,
         "O_payout_height":core.ledger.applied()[&opayout.origin].0,"D_payout_atoms":300,"O_payout_atoms":100,
-        "last_exit_quanta":oresult.metadata.units.get(),"older_held_quanta":dresult.metadata.units.get(),
+        "last_exit_quanta":oresult.metadata.units.units().unwrap().get(),"older_held_quanta":dresult.metadata.units.units().unwrap().get(),
         "recipient_atoms":1,"D_change_atoms":change_atoms,"fee_atoms":0,"final_owner_payout_unspent":true,
         "claim_proofs":core.proof_count,"ordinary_spend_proofs":spent.genuine_proofs,"stage_interruptions":2,
         "debt_after_closure":debt_after_closure,"final_debt":0,"current_stock_quanta":stock.to_string(),

@@ -610,9 +610,13 @@ fn target_capacity(
                         let refund = plans[*refund_index];
                         let returned = &statements[*refund_index];
                         let mut expected = metadata.clone();
-                        let (atoms, carry) = expected.units.atoms_and_carry();
+                        let (atoms, carry) = expected
+                            .units
+                            .units()
+                            .map_err(|_| WalletError::History)?
+                            .atoms_and_carry();
                         expected.class = Class::Mature;
-                        expected.units = carry;
+                        expected.units = carry.into();
                         expected.exposures.clear();
                         if returned.action != Action::RefundEntry
                             || returned.inputs != vec![metadata.clone()]
@@ -1853,7 +1857,7 @@ mod target_capacity_tests {
             pool: [1; 32],
             role: Role::Delegation,
             class,
-            units: Units::new(units).unwrap(),
+            units: Units::new(units).unwrap().into(),
             effective_height: 1,
             maturity_seconds: if class == Class::Exit { 9 } else { 0 },
             reservation: if matches!(class, Class::Reserved | Class::TargetReserved) {
@@ -1924,7 +1928,12 @@ mod target_capacity_tests {
         let mut active = metadata(
             Class::Active,
             if no_excess {
-                request.output_claims()[0].metadata.units.get()
+                request.output_claims()[0]
+                    .metadata
+                    .units
+                    .units()
+                    .unwrap()
+                    .get()
             } else {
                 4 * Q
             },
@@ -2082,7 +2091,7 @@ mod target_capacity_tests {
             4
         );
         let mut wrong = realized.output_claims()[0].metadata.clone();
-        wrong.units = Units::new(1).unwrap();
+        wrong.units = Units::new(1).unwrap().into();
         wrong.exposures[0].basis = wrong.units;
         let invalid = plan(
             &Witness::reserve_realization(
@@ -2229,7 +2238,7 @@ mod target_capacity_tests {
         let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
         let tree =
             NoteTree::new(&[input.commitment([3; 32], Artifacts::profile()).unwrap()]).unwrap();
-        let mut outputs = if units == input.metadata.units.get() {
+        let mut outputs = if units == input.metadata.units.units().unwrap().get() {
             vec![input.metadata.clone()]
         } else {
             cec_nam::dpos::split_metadata(
@@ -2397,11 +2406,11 @@ mod target_capacity_tests {
     }
 
     fn move_capacity_share_tail(input: Claim, assets: u64) -> Vec<Witness> {
-        let request = exit(input.clone(), input.metadata.units.get());
+        let request = exit(input.clone(), input.metadata.units.units().unwrap().get());
         let mut asset = request.output_claims()[0].metadata.clone();
         asset.class = Class::Exit;
         asset.reservation = [0; 32];
-        asset.units = Units::new(assets).unwrap();
+        asset.units = Units::new(assets).unwrap().into();
         asset.maturity_seconds = 9;
         let realization = continuation(
             request.output_claims()[0].clone(),
@@ -2512,7 +2521,7 @@ mod target_capacity_tests {
                     .collect::<Vec<_>>();
                 let tree = NoteTree::new(&commitments).unwrap();
                 let mut output = inputs[0].metadata.clone();
-                output.units = Units::new(32).unwrap();
+                output.units = Units::new(32).unwrap().into();
                 let merge = Witness::continuation(
                     [3; 32],
                     [8; 32],
@@ -2605,7 +2614,7 @@ mod funded_entry_capacity_tests {
             pool: [1; 32],
             role: Role::Delegation,
             class: Class::PendingEntry,
-            units: principal,
+            units: principal.into(),
             effective_height: 1,
             maturity_seconds: 0,
             reservation: source,
@@ -2654,11 +2663,11 @@ mod funded_entry_capacity_tests {
         active.class = Class::Active;
         active.reservation = [0; 32];
         active.effective_height = 242;
-        active.units = Units::from_atoms(4).unwrap();
+        active.units = Units::from_atoms(4).unwrap().into();
         active.exposures = vec![Exposure::new([5; 32], active.units)];
         let mut residual = active.clone();
         residual.class = Class::EntryResidual;
-        residual.units = Units::new(7).unwrap();
+        residual.units = Units::new(7).unwrap().into();
         residual.exposures = vec![Exposure::new([5; 32], residual.units)];
         let realized = continue_claim(
             deposit.output_claims()[0].clone(),
@@ -2682,7 +2691,7 @@ mod funded_entry_capacity_tests {
         ));
         residual.class = Class::Mature;
         residual.exposures.clear();
-        assert!(residual.units.get() < Q);
+        assert!(residual.units.units().unwrap().get() < Q);
         let refund = continue_claim(
             realized.output_claims()[1].clone(),
             vec![residual],

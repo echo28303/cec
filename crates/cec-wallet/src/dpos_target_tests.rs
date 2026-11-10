@@ -182,7 +182,7 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
                 secret,
                 vec![source_claim.clone()],
                 Action::RequestTarget,
-                Some(target),
+                Some(u128::from(target)),
                 core.ledger.descriptor().nam_context().identity(),
                 core.ledger.root(),
             )
@@ -221,10 +221,12 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
             before
                 .operator_units
                 .checked_add(before.delegator_units)
+                .unwrap()
+                .units()
                 .unwrap(),
         )
         .unwrap(),
-        original_units,
+        original_units.units().unwrap(),
         target_atoms,
     )
     .unwrap();
@@ -249,7 +251,7 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
             operator,
             vec![original.clone()],
             Action::RequestTarget,
-            Some(target_atoms),
+            Some(u128::from(target_atoms)),
             core.ledger.descriptor().nam_context().identity(),
             core.ledger.root(),
         )
@@ -267,7 +269,7 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
         secret,
         original.clone(),
         Action::RequestExit,
-        Some(original_units.get() / 3),
+        Some(original_units.units().unwrap().get() / 3),
     );
     assert!(request.statement.nullifiers == other_target.statement.nullifiers);
     assert!(request.statement.nullifiers == fixed.statement.nullifiers);
@@ -401,8 +403,8 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
         original_units
     );
     assert!(selection.retained_units != preview.0 && selection.withdrawn_units != preview.1);
-    let k = selection.retained_units.get();
-    let x = selection.withdrawn_units.get();
+    let k = selection.retained_units.units().unwrap().get();
+    let x = selection.withdrawn_units.units().unwrap().get();
     assert!(k > 0 && x > 0);
     let b = u128::from(selection.quote_backing.get());
     let s = u128::from(selection.quote_supply.get());
@@ -457,10 +459,10 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
             .unwrap()
     );
     let exited_assets = (u128::from(result.quote_backing.get()) * u128::from(x)
-        / u128::from(result.quote_supply.get())) as u64;
-    assert_eq!(result.metadata.units.get(), exited_assets);
+        / u128::from(result.quote_supply.units().unwrap().get())) as u64;
+    assert_eq!(result.metadata.units.units().unwrap().get(), exited_assets);
     assert_eq!(after_e.held_reserve.get(), exited_assets);
-    assert_eq!(after_e.delegator_units.get(), k);
+    assert_eq!(after_e.delegator_units.units().unwrap().get(), k);
     assert!(after_e.operator_units >= before_e.operator_units);
     let effective_funding = core
         .ledger
@@ -472,7 +474,7 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
         .clone();
     assert_eq!(
         effective_funding.quote_supply.get() + x,
-        result.quote_supply.get()
+        result.quote_supply.units().unwrap().get()
     );
     assert_eq!(
         effective_funding.quote_backing.get() + exited_assets,
@@ -526,7 +528,7 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
         selection.retained_units
     );
     assert!(realization.statement.outputs[1].1 == result.metadata);
-    let output_basis: u64 = realization
+    let output_basis: u128 = realization
         .statement
         .outputs
         .iter()
@@ -537,7 +539,7 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
         let mut bad = realization.statement.clone();
         match mutation {
             0 => bad.outputs.reverse(),
-            1 => bad.outputs[0].1.units = Units::new(k + 1).unwrap(),
+            1 => bad.outputs[0].1.units = Units::new(k + 1).unwrap().into(),
             _ => bad.outputs[1].1.maturity_seconds += 1,
         }
         assert!(core.ledger.staking().unwrap().check(&bad).is_err());
@@ -717,14 +719,17 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
     core.apply_at(Some(&settled_candidate), maturity, 0, vec![]);
     confirm(&mut core, &mut store, &settlement_plan, &settled_candidate);
     let resolved = claim(&mut store, &settlement_plan, 0);
-    assert_eq!(resolved.metadata.units.get(), exited_assets);
+    assert_eq!(
+        resolved.metadata.units.units().unwrap().get(),
+        exited_assets
+    );
     assert_eq!(
         resolved.metadata.maturity_seconds,
         exit.metadata.maturity_seconds
     );
     assert!(store.nam_notes(None, 128).unwrap().is_empty());
     let redemption = continuation(&core, secret, resolved.clone(), Action::Redeem, None);
-    let (payout_atoms, carry) = resolved.metadata.units.atoms_and_carry();
+    let (payout_atoms, carry) = resolved.metadata.units.units().unwrap().atoms_and_carry();
     assert!(payout_atoms > 107);
     assert_eq!(redemption.statement.payout_atoms, payout_atoms);
     let redemption_plan = PlanData::from_witness(&redemption, core.ledger.root()).unwrap();
@@ -843,7 +848,7 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
             "late_realization_height":245,"target_atoms":target_atoms,"preview_k":preview.0.get(),"preview_x":preview.1.get(),
             "finalized_k":k,"finalized_x":x,"exit_asset_quanta":exited_assets,"maturity_seconds":maturity,
             "payout_atoms":payout_atoms,"carry_quanta":carry.get(),"recipient_atoms":100,"fee_atoms":7,"owner_change_atoms":payout_atoms-107,
-            "no_excess_return_units":returned.metadata.units.get(),"claim_proofs":core.proof_count,"spend_proofs":spent.genuine_proofs,
+            "no_excess_return_units":returned.metadata.units.units().unwrap().get(),"claim_proofs":core.proof_count,"spend_proofs":spent.genuine_proofs,
             "stage_child_exit":73,"writer_reopens":4,"replay":true,"accounting":core.public_accounting(),
             "block_time_evidence_delivery":"COMPONENT DATA","native_mainnet_activation":"NOT_RUN"
         })

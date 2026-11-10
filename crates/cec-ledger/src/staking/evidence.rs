@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_EVIDENCE_OFFENDERS: usize = 32;
 
 pub fn s07_profile() -> Id {
-    digest(b"CEC/DPoS/S07-H01/development/v1", &[b"terminal-supported-evidence;permanent-identity-key-exclusion;composed-H+2;historical-origin-debt;conserved-lag-rewards;terminal-commit-and-halt;closed-financial-admission"])
+    digest(b"CEC/DPoS/S07-PR01-H/development/v1", &[b"H-settlement-after-rewards;E-power-and-observed-clocks;H1-destination-rewards;one-height-source-attribution-retained-evidence;dual-first-events;stable-key-final-body;quantized-before-positive-issuance;private-u128;terminal-supported-evidence;permanent-identity-key-exclusion;composed-H+2;historical-origin-debt;conserved-lag-rewards;terminal-commit-and-halt;closed-financial-admission"])
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -92,13 +92,19 @@ impl State {
     }
     pub(super) fn key_excluded_at(&self, consensus: Id, height: u64) -> bool {
         self.serious_events.values().any(|event| {
-            event.historical_consensus == consensus && event.finalized_height <= height
+            event.finalized_height <= height
+                && (event.historical_consensus == consensus
+                    || self.config.rotation()
+                        && self.used_consensus_keys().get(&consensus) == Some(&event.validator))
         })
     }
     pub(super) fn exclude_tombstones(&self, powers: &mut Vec<Power>, height: u64) {
         powers.retain(|power| {
-            !self.excluded_at(power.pool, height) && !self.key_excluded_at(power.consensus, height)
+            !self.excluded_at(power.pool, height)
+                && !self.key_excluded_at(power.consensus, height)
+                && !self.retired_for_selection(power.pool, height)
         });
+        self.rotate_selection(powers, height);
     }
     pub fn evidence_verdicts(&self) -> &[FinalizedEvidenceVerdict] {
         &self.evidence_verdicts
@@ -136,7 +142,7 @@ impl State {
         evidence: &[ObservedEvidence],
         records: &[EvidenceVerdict],
     ) -> Result<()> {
-        if self.config.local_profile != s07_profile() || records.len() != evidence.len() {
+        if !self.config.pr01_h() || records.len() != evidence.len() {
             return Err(Reject::Authorization);
         }
         let mut records = records.to_vec();
@@ -344,7 +350,7 @@ impl State {
             .collect())
     }
     pub(super) fn validate_serious_evidence(&self) -> Result<()> {
-        if self.config.local_profile != s07_profile() {
+        if !self.config.pr01_h() {
             return if self.evidence_verdicts.is_empty() && self.serious_events.is_empty() {
                 Ok(())
             } else {

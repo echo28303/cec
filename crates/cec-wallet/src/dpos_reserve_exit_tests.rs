@@ -276,8 +276,8 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
         .diagnostics_for(core.own_pool)
         .unwrap();
     assert_eq!(initial.backing.get(), 3 * dpos::Q);
-    assert_eq!(initial.delegator_units.get(), 2 * dpos::Q);
-    assert_eq!(initial.operator_units.get(), dpos::Q);
+    assert_eq!(initial.delegator_units.units().unwrap().get(), 2 * dpos::Q);
+    assert_eq!(initial.operator_units.units().unwrap().get(), dpos::Q);
     assert!(
         core.ledger
             .staking()
@@ -352,7 +352,7 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
     for mutation in 0..5 {
         let mut wrong = reserve.metadata.clone();
         match mutation {
-            0 => wrong.units = Units::new(quote.get() + 1).unwrap(),
+            0 => wrong.units = Units::new(quote.get() + 1).unwrap().into(),
             1 => wrong.pool = core.foreign_pool,
             2 => wrong.role = Role::Delegation,
             3 => wrong.exposures[0].history = small_source.identity,
@@ -391,7 +391,7 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
                 secret,
                 vec![reserve.clone()],
                 unsupported.0,
-                unsupported.1,
+                unsupported.1.map(u128::from),
                 core.ledger.descriptor().nam_context().identity(),
                 core.ledger.root()
             )
@@ -511,8 +511,14 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
     assert_eq!(result.liability_deadline, seconds + 518_400);
     for (actual, expected) in [
         (after.backing, reward_quote.backing),
-        (after.operator_units, reward_quote.operator_units),
-        (after.delegator_units, reward_quote.delegator_units),
+        (
+            after.operator_units.units().unwrap(),
+            reward_quote.operator_units.units().unwrap(),
+        ),
+        (
+            after.delegator_units.units().unwrap(),
+            reward_quote.delegator_units.units().unwrap(),
+        ),
         (after.held_reserve, reward_quote.held_reserve),
         (after.commission_reserve, reward_quote.commission_reserve),
     ] {
@@ -596,7 +602,7 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
     for mutation in 0..3 {
         let mut changed = realization.statement.clone();
         match mutation {
-            0 => changed.outputs[0].1.units = Units::new(quote.get() + 1).unwrap(),
+            0 => changed.outputs[0].1.units = Units::new(quote.get() + 1).unwrap().into(),
             1 => changed.outputs[0].1.maturity_seconds += 1,
             _ => changed.outputs[0].1.exposures[0].debt = Units::new(1).unwrap(),
         }
@@ -926,7 +932,7 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
     let merged_atoms = merge.statement.payout_atoms;
     let merged_carry = merge.statement.outputs[0].1.units;
     assert_eq!(
-        merged_atoms * dpos::Q + merged_carry.get(),
+        merged_atoms * dpos::Q + merged_carry.units().unwrap().get(),
         expected_carry.get() + small_quote.get()
     );
     let merge_plan = PlanData::from_witness(&merge, core.ledger.root()).unwrap();
@@ -1042,9 +1048,9 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
             "subatom_capture_height":small_source.applied_height,"subatom_quanta":small_quote.get(),
             "primary_source_predecessor":source.predecessor,"subatom_source_predecessor":small_source.predecessor,
             "cumulative_captured_and_materialized_quanta":quote.get()+small_quote.get(),
-            "subatom_mature_carry_quanta":small_carry.metadata.units.get(),"subatom_ordinary_outputs":0,
+            "subatom_mature_carry_quanta":small_carry.metadata.units.units().unwrap().get(),"subatom_ordinary_outputs":0,
             "recipient_atoms":1,"owner_change_atoms":change_atoms,"fee_atoms":0,
-            "merged_payout_atoms":merged_atoms,"merged_carry_quanta":merged_carry.get(),
+            "merged_payout_atoms":merged_atoms,"merged_carry_quanta":merged_carry.units().unwrap().get(),
             "final_completion_block_reserve":core.ledger.staking().unwrap().completion_block_reserve().unwrap(),
             "claim_proofs":core.proof_count,"spend_proofs":spent.genuine_proofs,
             "stage_child_exit":73,"writer_reopens":4,"replay":true,"independent_guarded_archives":true,

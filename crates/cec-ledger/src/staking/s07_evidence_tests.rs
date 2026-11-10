@@ -31,7 +31,7 @@ fn first_block(state: &mut State) {
         .unwrap();
     state.finish_finalized(0, 0).unwrap();
 }
-fn observation(identity: u8, h: u64, seconds: u64, nanos: u32) -> ObservedEvidence {
+pub(super) fn observation(identity: u8, h: u64, seconds: u64, nanos: u32) -> ObservedEvidence {
     ObservedEvidence {
         identity: [identity; 32],
         validator: None,
@@ -44,7 +44,7 @@ fn observation(identity: u8, h: u64, seconds: u64, nanos: u32) -> ObservedEviden
         kind: 0,
     }
 }
-fn verdict(state: &State, observed: &ObservedEvidence, pool: usize) -> EvidenceVerdict {
+pub(super) fn verdict(state: &State, observed: &ObservedEvidence, pool: usize) -> EvidenceVerdict {
     let power = &state.current[pool];
     EvidenceVerdict {
         identity: observed.identity,
@@ -69,7 +69,7 @@ fn verdict(state: &State, observed: &ObservedEvidence, pool: usize) -> EvidenceV
         }],
     }
 }
-fn apply(
+pub(super) fn apply(
     state: &mut State,
     seconds: u64,
     nanos: u32,

@@ -6,7 +6,8 @@
 //! Rewards move funded assets from an owned source; empty pools leave that
 //! source untouched. Products fit u128 because MAX < 2^62. This is accounting,
 //! not native payment, historical pool-wide slash, or recovery implementation.
-//! There is one eight-byte encoding and no rational reader or fallback.
+//! Assets/economic weights encode in eight bytes; private quantities encode in
+//! sixteen bytes. Neither dimension has a rational reader or fallback.
 
 use super::{Reject, Result};
 
@@ -19,10 +20,124 @@ const _: () = assert!(MAX < (1_u64 << 62));
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Units(u64);
 
+/// Immutable private quantities and their historical aggregates, not assets.
+/// Each issuance is at most MAX, but a commission prefix can contain 4096
+/// independently dated issuances. Current economic supply still uses Units.
+/// The ledger's retained record limits bound these sums; u128 represents them
+/// without imposing an asset cap on an owner's historical claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Shares(u128);
+
+impl Shares {
+    pub const ZERO: Self = Self(0);
+    pub const fn new(value: u128) -> Self {
+        Self(value)
+    }
+    pub const fn get(self) -> u128 {
+        self.0
+    }
+    pub fn encode(self) -> [u8; 16] {
+        self.0.to_le_bytes()
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(Self(u128::from_le_bytes(
+            bytes.try_into().map_err(|_| Reject::Encoding)?,
+        )))
+    }
+    pub fn checked_add(self, other: impl Into<Self>) -> Result<Self> {
+        Ok(Self(
+            self.0.checked_add(other.into().0).ok_or(Reject::Bounds)?,
+        ))
+    }
+    pub fn checked_sub(self, other: impl Into<Self>) -> Result<Self> {
+        Ok(Self(
+            self.0.checked_sub(other.into().0).ok_or(Reject::Bounds)?,
+        ))
+    }
+    /// Explicit narrowing at an asset or single-issuance boundary.
+    pub fn units(self) -> Result<Units> {
+        Units::new(u64::try_from(self.0).map_err(|_| Reject::Bounds)?)
+    }
+    /// Exact proportional selection without forming a possibly >u128 product.
+    /// After cancelling left/total, the remaining denominator must divide the
+    /// basis. The result is <=basis, including for a complete commission prefix.
+    pub fn exact_split(self, left: Self, total: Self) -> Result<Self> {
+        if total == Self::ZERO || left > total {
+            return Err(Reject::Bounds);
+        }
+        let (mut a, mut b) = (left.0, total.0);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let denominator = total.0 / a;
+        if self.0 % denominator != 0 {
+            return Err(Reject::Bounds);
+        }
+        Ok(Self(
+            (self.0 / denominator)
+                .checked_mul(left.0 / a)
+                .ok_or(Reject::Bounds)?,
+        ))
+    }
+    /// floor(self*part/total), with part<=total, without a double-width product.
+    /// The quotient never exceeds self. Each remainder addition is reduced
+    /// before addition, including when total is near u128::MAX.
+    pub fn proportional(self, part: Self, total: Self) -> Result<(Self, bool)> {
+        if total == Self::ZERO || part > total {
+            return Err(Reject::Bounds);
+        }
+        let (mut q, mut r) = (0u128, 0u128);
+        for bit in (0..128).rev() {
+            q = q.checked_mul(2).ok_or(Reject::Bounds)?;
+            if r >= total.0 - r {
+                r -= total.0 - r;
+                q = q.checked_add(1).ok_or(Reject::Bounds)?;
+            } else {
+                r += r;
+            }
+            if (self.0 >> bit) & 1 != 0 {
+                if r >= total.0 - part.0 {
+                    r -= total.0 - part.0;
+                    q = q.checked_add(1).ok_or(Reject::Bounds)?;
+                } else {
+                    r += part.0;
+                }
+            }
+        }
+        Ok((Self(q), r != 0))
+    }
+}
+impl From<Units> for Shares {
+    fn from(value: Units) -> Self {
+        Self(u128::from(value.0))
+    }
+}
+impl PartialEq<Units> for Shares {
+    fn eq(&self, other: &Units) -> bool {
+        self.0 == u128::from(other.0)
+    }
+}
+impl PartialEq<Shares> for Units {
+    fn eq(&self, other: &Shares) -> bool {
+        other == self
+    }
+}
+impl PartialOrd<Units> for Shares {
+    fn partial_cmp(&self, other: &Units) -> Option<std::cmp::Ordering> {
+        self.0.partial_cmp(&u128::from(other.0))
+    }
+}
+impl PartialOrd<Shares> for Units {
+    fn partial_cmp(&self, other: &Shares) -> Option<std::cmp::Ordering> {
+        u128::from(self.0).partial_cmp(&other.0)
+    }
+}
+
 impl Units {
     pub const ZERO: Self = Self(0);
 
-    pub fn new(value: u64) -> Result<Self> {
+    pub fn new(value: impl TryInto<u64>) -> Result<Self> {
+        let value = value.try_into().map_err(|_| Reject::Bounds)?;
         if value > MAX {
             return Err(Reject::Bounds);
         }
@@ -46,11 +161,13 @@ impl Units {
         Self::new(u64::from_le_bytes(bytes))
     }
 
-    pub fn checked_add(self, other: Self) -> Result<Self> {
+    pub fn checked_add(self, other: impl Into<Shares>) -> Result<Self> {
+        let other = other.into().units()?;
         Self::new(self.0.checked_add(other.0).ok_or(Reject::Bounds)?)
     }
 
-    pub fn checked_sub(self, other: Self) -> Result<Self> {
+    pub fn checked_sub(self, other: impl Into<Shares>) -> Result<Self> {
+        let other = other.into().units()?;
         Self::new(self.0.checked_sub(other.0).ok_or(Reject::Bounds)?)
     }
 
@@ -116,7 +233,8 @@ impl Pool {
 
     /// Positive owned units always exit, even with zero backing. The final
     /// exit returns exactly all backing, leaving an empty pool.
-    pub fn exit(self, units: Units) -> Result<(Self, Units)> {
+    pub fn exit(self, units: impl Into<Shares>) -> Result<(Self, Units)> {
+        let units = units.into().units()?;
         Self::new(self.backing, self.supply)?;
         if units == Units::ZERO || units > self.supply {
             return Err(Reject::Bounds);
@@ -150,16 +268,14 @@ impl Pool {
 
 /// Optional liability split: refuse a fractional quantum instead of rounding
 /// liabilities or implicitly reallocating a remainder.
-pub fn exact_basis_split(basis: Units, left: Units, total: Units) -> Result<Units> {
-    if total == Units::ZERO || left > total {
-        return Err(Reject::Bounds);
-    }
-    let product = u128::from(basis.0) * u128::from(left.0);
-    let denominator = u128::from(total.0);
-    if product % denominator != 0 {
-        return Err(Reject::Bounds);
-    }
-    Units::from_wide(product / denominator)
+pub fn exact_basis_split(
+    basis: Units,
+    left: impl Into<Shares>,
+    total: impl Into<Shares>,
+) -> Result<Units> {
+    Shares::from(basis)
+        .exact_split(left.into(), total.into())?
+        .units()
 }
 
 #[cfg(test)]
@@ -170,6 +286,50 @@ mod tests {
     }
     fn pool(backing: u64, supply: u64) -> Pool {
         Pool::new(u(backing), u(supply)).unwrap()
+    }
+
+    #[test]
+    fn qn01_wide_exact_and_rounded_proportions() {
+        // Cross-check the no-double-width division where direct arithmetic is
+        // available, then exercise a >u128 intermediate at the supported bound.
+        for total in 1..=17u128 {
+            for part in 0..=total {
+                for value in [0, 1, 2, 17, u128::from(MAX)] {
+                    let (q, remainder) = Shares::new(value)
+                        .proportional(Shares::new(part), Shares::new(total))
+                        .unwrap();
+                    assert_eq!(q.get(), value * part / total);
+                    assert_eq!(remainder, value * part % total != 0);
+                }
+            }
+        }
+        let wide = super::super::claim::MAX_CLAIM_SHARES;
+        assert!(wide.checked_mul(wide / 2).is_none());
+        assert_eq!(
+            Shares::new(wide)
+                .exact_split(Shares::new(wide / 2), Shares::new(wide))
+                .unwrap()
+                .get(),
+            wide / 2
+        );
+        assert_eq!(
+            Shares::new(wide)
+                .proportional(Shares::new(wide - 1), Shares::new(wide))
+                .unwrap(),
+            (Shares::new(wide - 1), false)
+        );
+        assert_eq!(
+            Shares::new(u128::MAX)
+                .proportional(Shares::new(u128::MAX - 1), Shares::new(u128::MAX))
+                .unwrap(),
+            (Shares::new(u128::MAX - 1), false)
+        );
+        assert!(
+            Shares::new(1)
+                .exact_split(Shares::new(1), Shares::new(2))
+                .is_err()
+        );
+        assert!(Shares::new(wide).units().is_err());
     }
 
     #[test]

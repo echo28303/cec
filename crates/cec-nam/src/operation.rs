@@ -1070,7 +1070,7 @@ mod dpos_wire_tests {
             pool: [1; 32],
             role: Role::Delegation,
             class: Class::Active,
-            units: Units::new(6).unwrap(),
+            units: Units::new(6).unwrap().into(),
             effective_height: 1,
             maturity_seconds: 0,
             reservation: [0; 32],
