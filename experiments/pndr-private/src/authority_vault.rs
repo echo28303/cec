@@ -379,15 +379,49 @@ impl SoftwareBackend {
         }
         self.seed.public()
     }
-    /// Original software recovery credential in an opaque owner-only file.
-    /// OS ownership protects this root secret; this is not encryption at rest.
-    pub fn write_owner_private_new(&self, path: &Path) -> Result<()> {
-        private_parents(path)?;
+    /// Bounded secret codec for authenticated custody or private IPC. This is
+    /// exactly the owner-file encoding; it provides no additional authority.
+    pub fn encode_owner_credential(&self) -> Result<Zeroizing<Vec<u8>>> {
         let mut raw = Zeroizing::new(b"PNDRS12K\x02".to_vec());
         self.enrollment.encode(&mut raw);
         raw.push(self.route as u8);
         raw.extend_from_slice(self.seed.0.as_ref());
         raw.extend_from_slice(self.mac.0.as_ref());
+        if raw.len() != 234 {
+            return Err(Error::Encoding);
+        }
+        Ok(raw)
+    }
+    pub fn decode_owner_credential(
+        raw: &[u8],
+        expected: &Enrollment,
+        route: Route,
+    ) -> Result<Self> {
+        if raw.len() != 234 {
+            return Err(Error::Bounds);
+        }
+        let mut r = Reader::new(raw);
+        r.tag(b"PNDRS12K\x02")?;
+        let enrollment = Enrollment::decode(&mut r)?;
+        if enrollment != *expected || r.byte()? != route as u8 {
+            return Err(Error::Context);
+        }
+        let seed = Secret(Zeroizing::new(r.array()?));
+        let mac = Secret(Zeroizing::new(r.array()?));
+        r.end()?;
+        seed.public()?;
+        Ok(Self {
+            seed,
+            mac,
+            enrollment,
+            route,
+        })
+    }
+    /// Original software recovery credential in an opaque owner-only file.
+    /// OS ownership protects this root secret; this is not encryption at rest.
+    pub fn write_owner_private_new(&self, path: &Path) -> Result<()> {
+        private_parents(path)?;
+        let raw = self.encode_owner_credential()?;
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -422,22 +456,7 @@ impl SoftwareBackend {
         file.take(235)
             .read_to_end(&mut raw)
             .map_err(|_| Error::Storage)?;
-        let mut r = Reader::new(&raw);
-        r.tag(b"PNDRS12K\x02")?;
-        let enrollment = Enrollment::decode(&mut r)?;
-        if enrollment != *expected || r.byte()? != route as u8 {
-            return Err(Error::Context);
-        }
-        let seed = Secret(Zeroizing::new(r.array()?));
-        let mac = Secret(Zeroizing::new(r.array()?));
-        r.end()?;
-        seed.public()?;
-        Ok(Self {
-            seed,
-            mac,
-            enrollment,
-            route,
-        })
+        Self::decode_owner_credential(&raw, expected, route)
     }
     /// Owner-authenticated additive data. It is not provider/native authority.
     /// Additive large control profile. The complete object stays within Y's
@@ -643,3 +662,60 @@ pub struct SealingGrant {
 }
 #[path = "recovery_contents.rs"]
 pub mod recovery_contents;
+
+#[cfg(test)]
+mod credential_custody_tests {
+    use super::*;
+    #[test]
+    fn exact_original_credential_codec_preserves_crypto_and_refuses_substitution() {
+        let enrollment = Enrollment {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+            genesis: [4; 32],
+            vault: [5; 32],
+        };
+        let original = SoftwareBackend::enroll(enrollment.clone(), Route::Recovery).unwrap();
+        let raw = original.encode_owner_credential().unwrap();
+        assert_eq!(raw.len(), 234);
+        let restored =
+            SoftwareBackend::decode_owner_credential(&raw, &enrollment, Route::Recovery).unwrap();
+        assert_eq!(
+            restored.recovery_public_key().unwrap(),
+            original.recovery_public_key().unwrap()
+        );
+        let cipher = original
+            .seal_owner_coordinator_packet(0, b"original contact authority")
+            .unwrap();
+        assert_eq!(
+            restored
+                .open_owner_coordinator_packet(0, &cipher)
+                .unwrap()
+                .as_slice(),
+            b"original contact authority"
+        );
+        assert!(restored.open_owner_coordinator_packet(1, &cipher).is_err());
+        let replacement = SoftwareBackend::enroll(enrollment.clone(), Route::Recovery).unwrap();
+        assert!(
+            replacement
+                .open_owner_coordinator_packet(0, &cipher)
+                .is_err()
+        );
+        for offset in [9, 41, 73, 105, 137, 169] {
+            let mut wrong = Zeroizing::new(raw.to_vec());
+            wrong[offset] ^= 1;
+            assert!(
+                SoftwareBackend::decode_owner_credential(&wrong, &enrollment, Route::Recovery)
+                    .is_err()
+            );
+        }
+        for length in [0, 233, 235] {
+            let mut wrong = Zeroizing::new(raw.to_vec());
+            wrong.resize(length, 0);
+            assert!(
+                SoftwareBackend::decode_owner_credential(&wrong, &enrollment, Route::Recovery)
+                    .is_err()
+            );
+        }
+    }
+}

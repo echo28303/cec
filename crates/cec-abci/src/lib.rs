@@ -10,6 +10,7 @@ pub mod cli;
 pub mod genesis;
 pub mod incremental;
 pub mod joint_head;
+pub mod local_custody;
 mod native;
 pub mod observer;
 pub mod pndr_archive;

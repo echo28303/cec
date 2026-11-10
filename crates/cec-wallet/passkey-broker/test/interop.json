@@ -1,0 +1,49 @@
+{
+  "schema": "CEC-S04-HPKE-interop-v1",
+  "suite": [
+    16,
+    1,
+    1
+  ],
+  "info": "CEC/S04/passkey/return/v1",
+  "request": {
+    "phase": "assertion",
+    "attempt": "attempt_1",
+    "vault": "vault_2",
+    "slot": "slot_3",
+    "operation": "parent_mutation_4",
+    "generation": 7,
+    "configuration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "challenge": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws",
+    "expires_unix_ms": 2000000000000,
+    "origin": "http://localhost:43210",
+    "rp_id": "localhost",
+    "purpose": "readback",
+    "credential_id": "AQIDBA",
+    "prf_input": "Q0VDL1MwNC9wYXNza2V5L2xvY2FsLXVubG9jay92MS1maXh0dXJl",
+    "user_handle": "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhY"
+  },
+  "assertion": {
+    "kind": "assertion",
+    "credential_id": "AQIDBA",
+    "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0",
+    "authenticator_data": "ISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhIQ",
+    "signature": "LCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLA",
+    "user_handle": "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhY"
+  },
+  "assertion_hash": "_bVOB7ZIAtBAx29pMpHEIY2hvOKZgUHXJ9lLhFGUX74",
+  "aad_hex": "5b224345432f5330342f706173736b65792f72657475726e2f7631222c22617373657274696f6e222c22617474656d70745f31222c227661756c745f32222c22736c6f745f33222c22706172656e745f6d75746174696f6e5f34222c372c2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c224377734c4377734c4377734c4377734c4377734c4377734c4377734c4377734c4377734c4377734c437773222c323030303030303030303030302c22687474703a2f2f6c6f63616c686f73743a3433323130222c226c6f63616c686f7374222c22726561646261636b222c22415149444241222c22513056444c314d774e43397759584e7a613256354c327876593246734c5856756247396a617939324d53316d6158683064584a6c222c225f62564f42375a4941744241783239704d70484549593268764f4b5a675548584a396c4c68464755583734225d",
+  "receiver_private_key_hex": "f3ce7fdae57e1a310d87f1ebbde6f328be0a99cdbcadf4d6589cf29de4b8ffd2",
+  "receiver_public_key_hex": "04fe8c19ce0905191ebc298a9245792531f26f0cece2460639e8bc39cb7f706a826a779b4cf969b8a0e539c7f62fb3d30ad6aa8f80e30f1d128aafd68a2ce72ea0",
+  "synthetic_prf_hex": "3737373737373737373737373737373737373737373737373737373737373737",
+  "envelope": {
+    "kind": "assertion",
+    "credential_id": "AQIDBA",
+    "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0",
+    "authenticator_data": "ISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhIQ",
+    "signature": "LCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLA",
+    "user_handle": "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhY",
+    "enc": "BMiWPi3h8NOrdgKT_YwNYfmffiDnzORpZnEzg-9-DsWdHQPWND8NpJa030HHTHmfgQMNQ2UXqwG3LNh1Wb53wL4",
+    "ciphertext": "p2KPatUhdYNXrdRjNEkjvaEAs-D9-lEFl4sJAQc-3dmIsp7tvGKT8VJcW07Jfp7k"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "schema": "CEC-S04-broker-assets-v1",
+  "hpke_core": "1.10.1",
+  "hpke_common": "1.13.0",
+  "esbuild": "0.28.2",
+  "files": {
+    "index.html": {
+      "bytes": 669,
+      "sha256": "7eeacb976e7d0e7388f1a3259c7e40727a79a49a0386f802689911ea26cca942"
+    },
+    "broker.js": {
+      "bytes": 56344,
+      "sha256": "3862a04ee17714d8581d09c60bb8b4223d97327218766f0ff014c8a97f71021b"
+    }
+  }
+}

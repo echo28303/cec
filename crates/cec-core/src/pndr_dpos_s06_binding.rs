@@ -37,6 +37,9 @@ pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
         .chain(WALLET_W03_S08_ROOTS)
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
+    if crate::pndr_wallet_s01b_binding::is_fixture_root(root) {
+        return true;
+    }
     fixture_roots()
         .chain(WALLET_W03_S07_ROOTS)
         .any(|allowed| root == std::path::Path::new(allowed))
@@ -44,6 +47,9 @@ pub fn is_fixture_root(root: &std::path::Path) -> bool {
 /// The selected destination is data authenticated by the original binding;
 /// a path match never supplies FENCE or writable-owner authority.
 pub fn restored_owner_root(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    if crate::pndr_wallet_s01b_binding::is_fixture_root(root) {
+        return crate::pndr_wallet_s01b_binding::restored_owner_root(root);
+    }
     fixture_roots()
         .any(|allowed| root == std::path::Path::new(allowed))
         .then(|| root.join("restored/bob"))
@@ -89,6 +95,12 @@ fn verify_w03_s07(value: &Value) -> Result<Binding> {
         .ok_or(Error::InvalidAuthorization)
 }
 pub fn verify(value: &Value) -> Result<Binding> {
+    if value["schema_version"] == crate::pndr_wallet_s02_binding::SCHEMA {
+        return crate::pndr_wallet_s02_binding::verify(value);
+    }
+    if value.get("schema_version").is_some() {
+        return crate::pndr_wallet_s01b_binding::verify(value);
+    }
     if value.get("restored_owner_roots").is_some() {
         return verify_w03_s07(value);
     }

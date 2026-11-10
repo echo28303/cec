@@ -203,6 +203,15 @@ pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
     s19::takeover(driver)
 }
 pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
+    let normalized;
+    let body = if l::current_local_root(&driver.sender.work)
+        .is_some_and(|root| l::is_wallet_s01b_root(&root))
+    {
+        normalized = super::wallet_s01b::rebind_inputs(driver, body)?;
+        normalized.as_slice()
+    } else {
+        body
+    };
     let imported = current_local::i5_recovery_inputs(driver)?;
     l::need(imported.is_some())?;
     let mut request = l::Cursor::new(body);

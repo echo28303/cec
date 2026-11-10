@@ -576,6 +576,7 @@ impl RuntimeResponse {
 }
 
 pub struct ActorMessage {
+    pub authorization: Option<crate::interactive_authority::WireAuthorization>,
     pub command: TypedRuntimeCommand,
     pub reply: SyncSender<RuntimeResponse>,
 }
@@ -1095,6 +1096,89 @@ fn write_response(stream: &mut UnixStream, response: RuntimeResponse) -> bool {
     bytes.is_some_and(|bytes| write_frame(stream, &bytes).is_ok())
 }
 
+fn write_private_response(
+    stream: &mut UnixStream,
+    response: RuntimeResponse,
+    authority: Option<&crate::interactive_authority::InteractiveAuthority>,
+    authorization: Option<&crate::interactive_authority::WireAuthorization>,
+) -> bool {
+    let Some(gate) = authority else {
+        return write_response(stream, response);
+    };
+    if gate.check_wire(authorization).is_err() {
+        return write_response(
+            stream,
+            RuntimeResponse::refused(ResponseCode::AuthorityGuarded),
+        );
+    }
+    let Ok(bytes) = serde_json::to_vec(&response).map(Zeroizing::new) else {
+        return false;
+    };
+    if bytes.len() > MAX_RESPONSE {
+        return write_response(
+            stream,
+            RuntimeResponse::refused(ResponseCode::ResponseBound),
+        );
+    }
+    let Some(wire) = authorization else {
+        return false;
+    };
+    write_authorized_frame(stream, &bytes, gate, wire).is_ok()
+}
+
+/// Poll outside the authority lock. Each nonblocking write quantum is the
+/// private publication point ordered atomically with native revoke.
+fn write_authorized_frame(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    gate: &crate::interactive_authority::InteractiveAuthority,
+    wire: &crate::interactive_authority::WireAuthorization,
+) -> Result<()> {
+    if bytes.is_empty() || bytes.len() > MAX_RESPONSE {
+        return Err(IpcError::InvalidFrame);
+    }
+    stream.set_nonblocking(true).map_err(|_| IpcError::Io)?;
+    let deadline = Instant::now() + RESPONSE_WAIT;
+    for part in [&(bytes.len() as u32).to_be_bytes()[..], bytes] {
+        let mut offset = 0;
+        while offset < part.len() {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(IpcError::Io)?;
+            let mut fd = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let timeout = i32::try_from(remaining.as_millis().max(1)).map_err(|_| IpcError::Io)?;
+            let ready = unsafe { libc::poll(&mut fd, 1, timeout) };
+            if ready < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            if ready != 1 {
+                return Err(IpcError::Io);
+            }
+            let end = part.len().min(offset + 8192);
+            let written = gate
+                .publish_wire(wire, || stream.write(&part[offset..end]))
+                .map_err(|_| IpcError::Peer)?;
+            match written {
+                Ok(0) => return Err(IpcError::Io),
+                Ok(count) => offset += count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return Err(IpcError::Io),
+            }
+        }
+    }
+    stream.set_nonblocking(false).map_err(|_| IpcError::Io)
+}
+
 // Closing a Unix socket with unread second-frame bytes may reset a refusal
 // reply. Discard a finite quantum without decoding or dispatching it.
 fn discard_rejected_input(stream: &mut UnixStream) {
@@ -1116,7 +1200,40 @@ fn discard_rejected_input(stream: &mut UnixStream) {
     }
 }
 
-fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeChannels) {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizedEnvelope {
+    authorization: crate::interactive_authority::WireAuthorizationData,
+    request: RuntimeRequest,
+}
+fn decode_envelope(
+    bytes: &[u8],
+) -> Result<(
+    RuntimeRequest,
+    Option<crate::interactive_authority::WireAuthorization>,
+)> {
+    if let Ok(envelope) = serde_json::from_slice::<AuthorizedEnvelope>(bytes) {
+        let canonical = Zeroizing::new(
+            serde_json::to_vec(&envelope.request).map_err(|_| IpcError::InvalidFrame)?,
+        );
+        return Ok((
+            decode_request(&canonical)?,
+            Some(
+                crate::interactive_authority::WireAuthorization::from_transport(
+                    envelope.authorization,
+                ),
+            ),
+        ));
+    }
+    decode_request(bytes).map(|request| (request, None))
+}
+
+fn serve_connection(
+    mut stream: UnixStream,
+    control: bool,
+    channels: &RuntimeChannels,
+    authority: Option<&crate::interactive_authority::InteractiveAuthority>,
+) {
     if authenticate(&stream).is_err() {
         write_response(
             &mut stream,
@@ -1124,8 +1241,9 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
         );
         return;
     }
-    let request = read_frame(&mut stream, MAX_FRAME, true).and_then(|bytes| decode_request(&bytes));
-    let Ok(request) = request else {
+    let request =
+        read_frame(&mut stream, MAX_FRAME, true).and_then(|bytes| decode_envelope(&bytes));
+    let Ok((request, authorization)) = request else {
         discard_rejected_input(&mut stream);
         write_response(
             &mut stream,
@@ -1133,6 +1251,14 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
         );
         return;
     };
+    let cleanup = matches!(&request.command, TypedRuntimeCommand::Stop);
+    if !cleanup && authority.is_some_and(|gate| gate.check_wire(authorization.as_ref()).is_err()) {
+        write_response(
+            &mut stream,
+            RuntimeResponse::refused(ResponseCode::AuthorityGuarded),
+        );
+        return;
+    }
     if request.command.control_lane() != control {
         write_response(
             &mut stream,
@@ -1158,6 +1284,7 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     let (actor_wait, _) = command_reply_waits(&request.command);
     let message = ActorMessage {
         command: request.command,
+        authorization: authorization.clone(),
         reply,
     };
     let result = match sender.try_send(message) {
@@ -1194,15 +1321,33 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     let invalid_private = !disclosure_valid
         || result.status != ResponseStatus::Observed
         || result.error_code.is_some();
-    let delivered = write_response(&mut stream, result);
+    if !cleanup && authority.is_some_and(|gate| gate.check_wire(authorization.as_ref()).is_err()) {
+        result = RuntimeResponse::refused(ResponseCode::AuthorityGuarded);
+    }
+    let delivered = if cleanup {
+        write_response(&mut stream, result)
+    } else {
+        write_private_response(&mut stream, result, authority, authorization.as_ref())
+    };
     #[cfg(feature = "pndr-send-candidate")]
     if invalid_private || !delivered {
+        if let Some(gate) = authority {
+            gate.complete_runtime(
+                authorization.as_ref(),
+                &disclosure_context,
+                &RuntimeResponse::refused(ResponseCode::AuthorityGuarded),
+            );
+        }
         // This signal cannot be dropped by a full command queue. The actor's
         // next expiry/completion/collection discards the unreachable result.
         mark_private_control_undelivered(&private_delivery);
         if let Some(command) = disclosure_context.private_control_cancellation() {
             let (reply, _) = mpsc::sync_channel(1);
-            let _ = channels.normal.try_send(ActorMessage { command, reply });
+            let _ = channels.normal.try_send(ActorMessage {
+                command,
+                reply,
+                authorization: None,
+            });
         }
     }
     #[cfg(not(feature = "pndr-send-candidate"))]
@@ -1219,6 +1364,13 @@ impl UnixServer {
     /// Eight permanent connection workers and eight queued connections in total.
     /// Separate listeners reserve two workers and two queue slots for controls.
     pub fn bind(path: &Path, channels: RuntimeChannels) -> Result<Self> {
+        Self::bind_authorized(path, channels, None)
+    }
+    pub(crate) fn bind_authorized(
+        path: &Path,
+        channels: RuntimeChannels,
+        authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
+    ) -> Result<Self> {
         let (normal_socket, normal_listener) = OwnedSocket::bind(path)?;
         let (control_socket, control_listener) = OwnedSocket::bind(&control_path(path))?;
         let mut server = Self {
@@ -1226,8 +1378,14 @@ impl UnixServer {
             threads: Vec::new(),
             sockets: vec![normal_socket, control_socket],
         };
-        server.start_lane(normal_listener, channels.clone(), false, 6)?;
-        server.start_lane(control_listener, channels, true, 2)?;
+        server.start_lane(
+            normal_listener,
+            channels.clone(),
+            false,
+            6,
+            authority.clone(),
+        )?;
+        server.start_lane(control_listener, channels, true, 2, authority)?;
         Ok(server)
     }
 
@@ -1237,6 +1395,7 @@ impl UnixServer {
         channels: RuntimeChannels,
         control: bool,
         count: usize,
+        authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
     ) -> Result<()> {
         let (queue, receive): (SyncSender<UnixStream>, Receiver<UnixStream>) =
             mpsc::sync_channel(count);
@@ -1244,6 +1403,7 @@ impl UnixServer {
         for _ in 0..count {
             let receive = receive.clone();
             let channels = channels.clone();
+            let authority = authority.clone();
             let stop = self.stopping.clone();
             let worker = thread::Builder::new()
                 .name("cec-ipc-worker".into())
@@ -1254,7 +1414,9 @@ impl UnixServer {
                             Err(_) => break,
                         };
                         match next {
-                            Ok(stream) => serve_connection(stream, control, &channels),
+                            Ok(stream) => {
+                                serve_connection(stream, control, &channels, authority.as_deref())
+                            }
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(_) => break,
                         }
@@ -1308,6 +1470,22 @@ pub fn call(path: &Path, command: TypedRuntimeCommand) -> Result<RuntimeResponse
 pub fn call_guarded(
     path: &Path,
     command: TypedRuntimeCommand,
+    guard: impl FnMut() -> Result<()>,
+) -> Result<RuntimeResponse> {
+    call_inner(path, command, None, guard)
+}
+pub(crate) fn call_authorized_guarded(
+    path: &Path,
+    command: TypedRuntimeCommand,
+    authorization: &crate::interactive_authority::WireAuthorization,
+    guard: impl FnMut() -> Result<()>,
+) -> Result<RuntimeResponse> {
+    call_inner(path, command, Some(authorization), guard)
+}
+fn call_inner(
+    path: &Path,
+    command: TypedRuntimeCommand,
+    authorization: Option<&crate::interactive_authority::WireAuthorization>,
     mut guard: impl FnMut() -> Result<()>,
 ) -> Result<RuntimeResponse> {
     command.validate()?;
@@ -1362,11 +1540,18 @@ pub fn call_guarded(
     let staking_query = matches!(&command, TypedRuntimeCommand::Staking { .. });
     #[cfg(not(feature = "pndr-local-network-candidate"))]
     let staking_query = false;
+    let request = RuntimeRequest {
+        schema: SCHEMA.into(),
+        command,
+    };
     let bytes = Zeroizing::new(
-        serde_json::to_vec(&RuntimeRequest {
-            schema: SCHEMA.into(),
-            command,
-        })
+        match authorization {
+            Some(authorization) => serde_json::to_vec(&AuthorizedEnvelope {
+                authorization: authorization.to_transport(),
+                request,
+            }),
+            None => serde_json::to_vec(&request),
+        }
         .map_err(|_| IpcError::InvalidFrame)?,
     );
     if bytes.len() > MAX_FRAME {
@@ -2013,6 +2198,7 @@ mod tests {
                 channels
                     .normal
                     .try_send(ActorMessage {
+                        authorization: None,
                         command: send(),
                         reply
                     })

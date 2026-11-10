@@ -1138,6 +1138,26 @@ mod tests {
     }
 
     #[test]
+    fn staged_s01b_admits_only_the_original_self_route_count() {
+        let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT);
+        assert!(staged_route_count_allowed(root, 1));
+        for count in [0, 2, 3] {
+            assert!(!staged_route_count_allowed(root, count));
+        }
+        let neighbor = PathBuf::from(format!("{}-other", root.display()));
+        assert!(!staged_route_count_allowed(&neighbor, 1));
+        for legacy in pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .chain(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
+        {
+            assert!(staged_route_count_allowed(Path::new(legacy), 1));
+            assert!(staged_route_count_allowed(Path::new(legacy), 2));
+            assert!(!staged_route_count_allowed(Path::new(legacy), 0));
+            assert!(!staged_route_count_allowed(Path::new(legacy), 3));
+        }
+    }
+
+    #[test]
     fn delivery_route_work_requires_exact_enrolled_owner_root() {
         for root in [l::PRIVATE_NAM_S07, l::PRIVATE_NAM_S08] {
             let root = Path::new(root);
@@ -1154,6 +1174,19 @@ mod tests {
     }
 }
 
+fn staged_route_count_allowed(root: &Path, count: usize) -> bool {
+    if l::is_wallet_s01b_root(root) {
+        // Stage-1 initialization retains its original self delivery route.
+        count == 1
+    } else {
+        pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .chain(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
+            .any(|p| root == Path::new(p))
+            && (1..=2).contains(&count)
+    }
+}
+
 /// Finite S07 route additions. Only delivery-scoped peer factors are accepted;
 /// original self-enrollment and recovery kit remain byte-for-byte immutable.
 pub(super) fn initialize_staged(
@@ -1162,14 +1195,27 @@ pub(super) fn initialize_staged(
     peers: &[(RecipientDelivery, Vec<u8>)],
 ) -> Result<()> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
-    l::need(
-        pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
-            .iter()
-            .chain(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
-            .any(|p| root == Path::new(p))
-            && !peers.is_empty()
-            && peers.len() <= 2,
-    )?;
+    l::need(staged_route_count_allowed(&root, peers.len()))?;
+    if l::is_wallet_s01b_root(&root) {
+        super::wallet_s01b::admission(&root)?;
+        let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
+        let peer = &peers[0].0;
+        l::need(
+            driver.sender.work == root.join("p/send")
+                && driver.recipient.work == root.join("p/recv")
+                && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+                && own.pair == driver.recipient.pair
+                && own.pair.original == driver.sender.pair.original
+                && peer.pair == own.pair
+                && (0..2).all(|domain| {
+                    peer.services[domain].endpoint == own.services[domain].endpoint
+                        && current_local::same_catalog_scope(
+                            &peer.services[domain].catalog,
+                            &own.services[domain].catalog,
+                        )
+                }),
+        )?;
+    }
     let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
     stable_private_file(&owner.join("original-change-key-cipher"), change)?;
     driver.route_sender_key = Some(p::hash(change, &driver.sender.m));

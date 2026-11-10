@@ -1,0 +1,1519 @@
+//! Ephemeral native authority. None of these capabilities is a financial key or
+//! retained request. Only the native coordinator may issue sessions after CURRENT
+//! authentication, and sensitive approvals after their own CURRENT ceremony.
+use crate::runtime_ipc::TypedRuntimeCommand;
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+const ACTION_LIFETIME: Duration = Duration::from_secs(120);
+const MAX_PENDING: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityError {
+    Refused,
+    Exhausted,
+    Unavailable,
+}
+pub(crate) type Result<T> = std::result::Result<T, AuthorityError>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionClass {
+    Cleanup,
+    Read,
+    Ordinary,
+    Sensitive,
+    Denied,
+}
+/// Native opaque capability; deliberately has no Debug or serde implementation.
+#[derive(Clone)]
+pub struct Session {
+    instance: [u8; 32],
+    secret: [u8; 32],
+    generation: u64,
+}
+#[derive(Clone)]
+pub struct ActionPreview {
+    session: Session,
+    id: [u8; 32],
+}
+/// This is only the ephemeral transport envelope, never canonical request DATA.
+#[derive(Clone)]
+pub struct WireAuthorization {
+    instance: [u8; 32],
+    session: [u8; 32],
+    generation: u64,
+    grant: Option<[u8; 32]>,
+}
+/// Crate-only encoding. Public native handles deliberately implement no serde.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WireAuthorizationData {
+    instance: [u8; 32],
+    session: [u8; 32],
+    generation: u64,
+    grant: Option<[u8; 32]>,
+}
+impl WireAuthorization {
+    pub(crate) fn to_transport(&self) -> WireAuthorizationData {
+        WireAuthorizationData {
+            instance: self.instance,
+            session: self.session,
+            generation: self.generation,
+            grant: self.grant,
+        }
+    }
+    pub(crate) fn from_transport(data: WireAuthorizationData) -> Self {
+        Self {
+            instance: data.instance,
+            session: data.session,
+            generation: data.generation,
+            grant: data.grant,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivateKind {
+    Control,
+    Snapshot,
+}
+struct PrivateToken {
+    owner_grant: [u8; 32],
+    kind: PrivateKind,
+    generation: u64,
+    deadline: Instant,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalAction {
+    MethodChange,
+    AccountViewExport,
+    RecoveryExport,
+    AuditReveal,
+    AuditCopy,
+    RecoveryStart,
+    Restore,
+    AnnotationWrite,
+    ObserverOpen,
+}
+#[derive(Clone)]
+pub(crate) struct AuthenticationStamp {
+    instance: [u8; 32],
+    generation: u64,
+}
+struct Pending {
+    generation: u64,
+    configuration: [u8; 32],
+    digest: [u8; 32],
+    class: ActionClass,
+    deadline: Instant,
+    approved: bool,
+}
+struct State {
+    configuration_valid: bool,
+    generation: u64,
+    session: Option<[u8; 32]>,
+    configuration: [u8; 32],
+    protected: bool,
+    pending: BTreeMap<[u8; 32], Pending>,
+    private_tokens: BTreeMap<[u8; 32], PrivateToken>,
+}
+pub(crate) struct InteractiveAuthority {
+    instance: [u8; 32],
+    scope: [u8; 32],
+    state: Mutex<State>,
+    revocations: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    configuration_check: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+}
+fn random() -> Result<[u8; 32]> {
+    let mut n = [0; 32];
+    OsRng
+        .try_fill_bytes(&mut n)
+        .map_err(|_| AuthorityError::Unavailable)?;
+    Ok(n)
+}
+impl InteractiveAuthority {
+    /// One bounded local CURRENT matcher captured from authenticated native
+    /// custody. It must never reenter this gate, prompt, perform KDF or network IO.
+    pub(crate) fn bind_configuration_check(
+        &self,
+        check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<()> {
+        let _state = self.state.lock().map_err(|_| AuthorityError::Unavailable)?;
+        let mut selected = self
+            .configuration_check
+            .lock()
+            .map_err(|_| AuthorityError::Unavailable)?;
+        if selected.is_some() {
+            return Err(AuthorityError::Refused);
+        }
+        *selected = Some(check);
+        Ok(())
+    }
+    pub(crate) fn has_configuration_check(&self) -> bool {
+        self.configuration_check
+            .lock()
+            .is_ok_and(|check| check.is_some())
+    }
+    fn invalidate_locked(&self, s: &mut State) {
+        s.session = None;
+        s.pending.clear();
+        s.private_tokens.clear();
+        s.generation = s.generation.saturating_add(1);
+        if let Ok(hooks) = self.revocations.lock() {
+            for hook in hooks.iter() {
+                hook();
+            }
+        }
+    }
+    fn checked_state(&self) -> Result<MutexGuard<'_, State>> {
+        let mut s = self.state.lock().map_err(|_| AuthorityError::Unavailable)?;
+        if !s.configuration_valid {
+            return Err(AuthorityError::Refused);
+        }
+        let current = self
+            .configuration_check
+            .lock()
+            .map_err(|_| AuthorityError::Unavailable)?
+            .as_ref()
+            .is_none_or(|check| check());
+        if !current {
+            s.configuration_valid = false;
+            self.invalidate_locked(&mut s);
+            return Err(AuthorityError::Refused);
+        }
+        Ok(s)
+    }
+    /// Only native readback of newly authenticated committed CURRENT may replace
+    /// this pin. Its old interactive generation is retired even on revalidation.
+    pub(crate) fn revalidated_configuration(
+        &self,
+        configuration: [u8; 32],
+        protected: bool,
+        check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<()> {
+        let mut s = self.state.lock().map_err(|_| AuthorityError::Unavailable)?;
+        if !check() {
+            self.invalidate_locked(&mut s);
+            return Err(AuthorityError::Refused);
+        }
+        *self
+            .configuration_check
+            .lock()
+            .map_err(|_| AuthorityError::Unavailable)? = Some(check);
+        s.configuration = configuration;
+        s.protected = protected;
+        s.configuration_valid = true;
+        self.invalidate_locked(&mut s);
+        Ok(())
+    }
+    pub(crate) fn new(
+        scope: [u8; 32],
+        protected: bool,
+        configuration: [u8; 32],
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            instance: random()?,
+            scope,
+            state: Mutex::new(State {
+                configuration_valid: true,
+                generation: 0,
+                session: None,
+                configuration,
+                protected,
+                pending: BTreeMap::new(),
+                private_tokens: BTreeMap::new(),
+            }),
+            revocations: Mutex::new(Vec::new()),
+            configuration_check: Mutex::new(None),
+        }))
+    }
+    /// Caller must have just authenticated CURRENT, or established explicit
+    /// unprotected mode. Authentication failure never calls this method.
+    pub(crate) fn authentication_stamp(&self) -> Result<AuthenticationStamp> {
+        let s = self.checked_state()?;
+        Ok(AuthenticationStamp {
+            instance: self.instance,
+            generation: s.generation,
+        })
+    }
+    pub(crate) fn open_session_if(&self, stamp: &AuthenticationStamp) -> Result<Session> {
+        let mut s = self.checked_state()?;
+        if stamp.instance != self.instance || stamp.generation != s.generation {
+            return Err(AuthorityError::Refused);
+        }
+        let secret = random()?;
+        s.generation = s
+            .generation
+            .checked_add(1)
+            .ok_or(AuthorityError::Exhausted)?;
+        if s.session.is_some() {
+            if let Ok(hooks) = self.revocations.lock() {
+                for hook in hooks.iter() {
+                    hook();
+                }
+            }
+        }
+        s.session = Some(secret);
+        s.pending.clear();
+        s.private_tokens.clear();
+        Ok(Session {
+            instance: self.instance,
+            secret,
+            generation: s.generation,
+        })
+    }
+    fn session_valid(&self, s: &State, session: &Session) -> bool {
+        session.instance == self.instance
+            && s.generation == session.generation
+            && s.session == Some(session.secret)
+    }
+    pub(crate) fn check_session(&self, session: &Session) -> Result<()> {
+        let s = self.checked_state()?;
+        if self.session_valid(&s, session) {
+            Ok(())
+        } else {
+            Err(AuthorityError::Refused)
+        }
+    }
+    pub(crate) fn session_wire(&self, session: &Session) -> Result<WireAuthorization> {
+        self.check_session(session)?;
+        Ok(WireAuthorization {
+            instance: session.instance,
+            session: session.secret,
+            generation: session.generation,
+            grant: None,
+        })
+    }
+    pub(crate) fn on_revoke(&self, hook: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
+        let mut h = self
+            .revocations
+            .lock()
+            .map_err(|_| AuthorityError::Unavailable)?;
+        if h.len() >= MAX_PENDING {
+            return Err(AuthorityError::Exhausted);
+        }
+        h.push(hook);
+        Ok(())
+    }
+    pub(crate) fn publish_session<T>(
+        &self,
+        session: &Session,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let s = self.checked_state()?;
+        if !self.session_valid(&s, session) {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(publish())
+    }
+    pub(crate) fn publish_wire<T>(
+        &self,
+        wire: &WireAuthorization,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let s = self.checked_state()?;
+        if !self.wire_valid(&s, wire) {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(publish())
+    }
+    pub(crate) fn revoke(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            self.invalidate_locked(&mut s);
+        }
+    }
+    pub(crate) fn configuration_changed(&self, configuration: [u8; 32], protected: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.configuration = configuration;
+            s.protected = protected;
+            self.invalidate_locked(&mut s);
+        }
+    }
+    pub(crate) fn epoch(&self) -> Option<u64> {
+        self.checked_state().ok().map(|s| s.generation)
+    }
+    pub(crate) fn active(&self) -> bool {
+        self.checked_state().is_ok_and(|s| s.session.is_some())
+    }
+    fn digest(&self, command: &TypedRuntimeCommand) -> Result<[u8; 32]> {
+        let bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec(command).map_err(|_| AuthorityError::Refused)?,
+        );
+        let mut h = Sha256::new();
+        h.update(b"CEC-S02-EXACT-RUNTIME-v1");
+        h.update(self.scope);
+        h.update(bytes.as_slice());
+        Ok(h.finalize().into())
+    }
+    pub(crate) fn preview_runtime(
+        &self,
+        session: &Session,
+        command: &TypedRuntimeCommand,
+    ) -> Result<ActionPreview> {
+        self.preview_exact(session, classify(command), self.digest(command)?)
+    }
+    /// Binds native method/export source and destination bytes supplied by the
+    /// coordinator. Prospective passwords must not be supplied here.
+    pub(crate) fn preview_local(
+        &self,
+        session: &Session,
+        action: LocalAction,
+        binding: &[u8],
+    ) -> Result<ActionPreview> {
+        let mut h = Sha256::new();
+        h.update(b"CEC-S02-NATIVE-SENSITIVE-v1");
+        h.update(self.scope);
+        h.update([action as u8]);
+        h.update(binding);
+        self.preview_exact(session, ActionClass::Sensitive, h.finalize().into())
+    }
+    fn preview_exact(
+        &self,
+        session: &Session,
+        class: ActionClass,
+        digest: [u8; 32],
+    ) -> Result<ActionPreview> {
+        if matches!(
+            class,
+            ActionClass::Denied | ActionClass::Cleanup | ActionClass::Read
+        ) {
+            return Err(AuthorityError::Refused);
+        }
+        let mut s = self.checked_state()?;
+        if !self.session_valid(&s, session) {
+            return Err(AuthorityError::Refused);
+        }
+        s.pending.retain(|_, p| p.deadline > Instant::now());
+        if s.pending.len() >= MAX_PENDING {
+            return Err(AuthorityError::Exhausted);
+        }
+        let id = random()?;
+        let configuration = s.configuration;
+        let generation = s.generation;
+        s.pending.insert(
+            id,
+            Pending {
+                generation,
+                configuration,
+                digest,
+                class,
+                deadline: Instant::now() + ACTION_LIFETIME,
+                approved: false,
+            },
+        );
+        Ok(ActionPreview {
+            session: session.clone(),
+            id,
+        })
+    }
+    pub(crate) fn approve_ordinary(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+    ) -> Result<WireAuthorization> {
+        self.approve(session, preview, false, false)
+    }
+    pub(crate) fn approve_sensitive_authenticated(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+    ) -> Result<WireAuthorization> {
+        self.approve(session, preview, true, false)
+    }
+    /// Inspect the original action allowance before a native factor effect.
+    /// This neither approves the action nor creates or renews a deadline.
+    pub(crate) fn pending_sensitive_deadline(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+    ) -> Result<Instant> {
+        let s = self.checked_state()?;
+        if !self.session_valid(&s, session) || !self.session_valid(&s, &preview.session) {
+            return Err(AuthorityError::Refused);
+        }
+        let p = s.pending.get(&preview.id).ok_or(AuthorityError::Refused)?;
+        if p.approved
+            || p.class != ActionClass::Sensitive
+            || p.generation != s.generation
+            || p.configuration != s.configuration
+            || p.deadline <= Instant::now()
+        {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(p.deadline)
+    }
+    pub(crate) fn approve_sensitive_confirmed(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+    ) -> Result<WireAuthorization> {
+        self.approve(session, preview, true, true)
+    }
+    fn approve(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        sensitive: bool,
+        unprotected_only: bool,
+    ) -> Result<WireAuthorization> {
+        let mut s = self.checked_state()?;
+        if !self.session_valid(&s, session)
+            || !self.session_valid(&s, &preview.session)
+            || unprotected_only && s.protected
+        {
+            return Err(AuthorityError::Refused);
+        }
+        let p = s
+            .pending
+            .get_mut(&preview.id)
+            .ok_or(AuthorityError::Refused)?;
+        if p.deadline <= Instant::now()
+            || p.approved
+            || (p.class == ActionClass::Sensitive) != sensitive
+        {
+            return Err(AuthorityError::Refused);
+        }
+        p.approved = true;
+        Ok(WireAuthorization {
+            instance: self.instance,
+            session: session.secret,
+            generation: session.generation,
+            grant: Some(preview.id),
+        })
+    }
+    pub(crate) fn check_preview_authorization(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        wire: &WireAuthorization,
+    ) -> Result<()> {
+        let s = self.checked_state()?;
+        if !self.session_valid(&s, session)
+            || !self.session_valid(&s, &preview.session)
+            || !self.wire_valid(&s, wire)
+            || wire.grant != Some(preview.id)
+        {
+            return Err(AuthorityError::Refused);
+        }
+        let p = s.pending.get(&preview.id).ok_or(AuthorityError::Refused)?;
+        if !p.approved
+            || p.configuration != s.configuration
+            || p.generation != s.generation
+            || p.deadline <= Instant::now()
+        {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(())
+    }
+    fn wire_valid(&self, s: &State, wire: &WireAuthorization) -> bool {
+        wire.instance == self.instance
+            && wire.generation == s.generation
+            && s.session == Some(wire.session)
+    }
+    /// Validate before cache/read dispatch and again before private publication.
+    pub(crate) fn check_wire(&self, wire: Option<&WireAuthorization>) -> Result<()> {
+        let s = self.checked_state()?;
+        if wire.is_some_and(|w| self.wire_valid(&s, w)) {
+            Ok(())
+        } else {
+            Err(AuthorityError::Refused)
+        }
+    }
+    pub(crate) fn check_runtime_grant(
+        &self,
+        wire: &WireAuthorization,
+        command: &TypedRuntimeCommand,
+    ) -> Result<()> {
+        let class = classify(command);
+        let digest = self.digest(command)?;
+        let s = self.checked_state()?;
+        if !self.wire_valid(&s, wire) || class == ActionClass::Denied {
+            return Err(AuthorityError::Refused);
+        }
+        self.check_private_token(&s, command)?;
+        if matches!(class, ActionClass::Cleanup | ActionClass::Read) {
+            return Ok(());
+        }
+        let p = s
+            .pending
+            .get(&wire.grant.ok_or(AuthorityError::Refused)?)
+            .ok_or(AuthorityError::Refused)?;
+        if p.approved
+            && p.generation == s.generation
+            && p.configuration == s.configuration
+            && p.deadline > Instant::now()
+            && p.class == class
+            && p.digest == digest
+        {
+            Ok(())
+        } else {
+            Err(AuthorityError::Refused)
+        }
+    }
+    fn check_private_token(&self, s: &State, command: &TypedRuntimeCommand) -> Result<()> {
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            use TypedRuntimeCommand as T;
+            let token = match command {
+                T::ControlCollect { token } | T::ControlCancel { token } => {
+                    Some((token, PrivateKind::Control))
+                }
+                T::SnapshotCollect { token } | T::SnapshotCancel { token } => {
+                    Some((token, PrivateKind::Snapshot))
+                }
+                _ => None,
+            };
+            if let Some((token, kind)) = token {
+                if !s.private_tokens.get(token).is_some_and(|private| {
+                    private.kind == kind
+                        && private.generation == s.generation
+                        && private.deadline > Instant::now()
+                }) {
+                    return Err(AuthorityError::Refused);
+                }
+            }
+        }
+        let _ = (s, command);
+        Ok(())
+    }
+    /// One short synchronization point orders exact admission against revoke.
+    /// The grant is consumed even if the original effect later fails/defers.
+    pub(crate) fn admit_runtime(
+        &self,
+        wire: Option<&WireAuthorization>,
+        command: &TypedRuntimeCommand,
+    ) -> Result<()> {
+        let class = classify(command);
+        if class == ActionClass::Cleanup {
+            return Ok(());
+        }
+        let digest = self.digest(command)?;
+        {
+            let s = self.checked_state()?;
+            self.check_private_token(&s, command)?;
+        }
+        self.consume(wire, class, digest)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        match command {
+            TypedRuntimeCommand::ControlStart { token, .. }
+            | TypedRuntimeCommand::SnapshotStart { token, .. } => {
+                let mut s = self.checked_state()?;
+                let w = wire.ok_or(AuthorityError::Refused)?;
+                s.private_tokens
+                    .retain(|_, private| private.deadline > Instant::now());
+                if !self.wire_valid(&s, w)
+                    || s.private_tokens.len() >= MAX_PENDING
+                    || s.private_tokens.contains_key(token)
+                {
+                    return Err(AuthorityError::Refused);
+                }
+                let generation = s.generation;
+                let kind = if matches!(command, TypedRuntimeCommand::ControlStart { .. }) {
+                    PrivateKind::Control
+                } else {
+                    PrivateKind::Snapshot
+                };
+                s.private_tokens.insert(
+                    *token,
+                    PrivateToken {
+                        owner_grant: w.grant.ok_or(AuthorityError::Refused)?,
+                        kind,
+                        generation,
+                        deadline: Instant::now() + ACTION_LIFETIME,
+                    },
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    /// A pending private result retains its original finite job deadline. A
+    /// terminal collect/cancel or refusal retires its interactive token forever.
+    pub(crate) fn complete_runtime(
+        &self,
+        wire: Option<&WireAuthorization>,
+        command: &TypedRuntimeCommand,
+        response: &crate::runtime_ipc::RuntimeResponse,
+    ) {
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            use crate::pndr_control::ControlJobState;
+            use crate::runtime_ipc::{ResponseStatus, TypedRuntimeCommand as T};
+            let token = match command {
+                T::ControlStart { token, .. }
+                | T::ControlCollect { token }
+                | T::ControlCancel { token } => Some((*token, PrivateKind::Control)),
+                T::SnapshotStart { token, .. }
+                | T::SnapshotCollect { token }
+                | T::SnapshotCancel { token } => Some((*token, PrivateKind::Snapshot)),
+                _ => None,
+            };
+            let terminal = matches!(command, T::ControlCancel { .. } | T::SnapshotCancel { .. })
+                || response.status == ResponseStatus::Refused
+                || response.control_job.as_ref().is_some_and(|job| {
+                    matches!(
+                        job.state,
+                        ControlJobState::Ready | ControlJobState::Cancelled
+                    )
+                })
+                || response.snapshot_job.as_ref().is_some_and(|job| {
+                    matches!(
+                        job.state,
+                        ControlJobState::Ready | ControlJobState::Cancelled
+                    )
+                });
+            if let Ok(mut s) = self.state.lock() {
+                s.private_tokens
+                    .retain(|_, private| private.deadline > Instant::now());
+                if terminal {
+                    if let Some((token, kind)) = token {
+                        if wire.is_some_and(|wire| {
+                            wire.instance == self.instance
+                                && s.private_tokens.get(&token).is_some_and(|private| {
+                                    private.kind == kind
+                                        && private.generation == wire.generation
+                                        && (!matches!(
+                                            command,
+                                            T::ControlStart { .. } | T::SnapshotStart { .. }
+                                        ) || wire.grant == Some(private.owner_grant))
+                                })
+                        }) {
+                            s.private_tokens.remove(&token);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = (wire, command, response);
+    }
+    fn consume(
+        &self,
+        wire: Option<&WireAuthorization>,
+        class: ActionClass,
+        digest: [u8; 32],
+    ) -> Result<()> {
+        let mut s = self.checked_state()?;
+        let w = wire.ok_or(AuthorityError::Refused)?;
+        if !self.wire_valid(&s, w) || class == ActionClass::Denied {
+            return Err(AuthorityError::Refused);
+        }
+        if class == ActionClass::Read {
+            return Ok(());
+        }
+        let id = w.grant.ok_or(AuthorityError::Refused)?;
+        let p = s.pending.remove(&id).ok_or(AuthorityError::Refused)?;
+        if !p.approved
+            || p.generation != s.generation
+            || p.configuration != s.configuration
+            || p.deadline <= Instant::now()
+            || p.class != class
+            || p.digest != digest
+        {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(())
+    }
+    pub(crate) fn consume_local(
+        &self,
+        wire: &WireAuthorization,
+        action: LocalAction,
+        binding: &[u8],
+    ) -> Result<()> {
+        let mut h = Sha256::new();
+        h.update(b"CEC-S02-NATIVE-SENSITIVE-v1");
+        h.update(self.scope);
+        h.update([action as u8]);
+        h.update(binding);
+        self.consume(Some(wire), ActionClass::Sensitive, h.finalize().into())
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn classify_supply(request: &crate::pndr_api::SupplyRequest) -> ActionClass {
+    use crate::pndr_api::{SupplyPolicy as P, SupplyRequest as S};
+    match request {
+        S::Register { policy, .. } => match policy {
+            P::LifetimeCap { .. } | P::IssuerManaged => ActionClass::Ordinary,
+        },
+        S::Mint { .. } | S::Burn { .. } | S::Rotate { .. } => ActionClass::Ordinary,
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn closed_selector(selector: &crate::pndr_disclosure::DisclosureSelector) {
+    use crate::pndr_disclosure::DisclosureSelector as S;
+    match selector {
+        S::Outgoing { .. } | S::Incoming { .. } => {}
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn closed_snapshot(request: &crate::pndr_snapshot::SnapshotRequest) {
+    use crate::pndr_snapshot::SnapshotMode as M;
+    match request.mode {
+        M::ReceiptOnly | M::ControlOnly | M::Nullifier => {}
+    }
+    for selector in &request.selectors {
+        closed_selector(selector);
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn closed_control(request: &crate::pndr_control::ControlRequest) {
+    use crate::pndr_control::ControlMode as M;
+    match request.mode {
+        M::ControlOnly | M::Nullifier => {}
+    }
+    closed_selector(&request.selector);
+}
+pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
+    use ActionClass::*;
+    use TypedRuntimeCommand as T;
+    match command {
+        T::Stop => Cleanup,
+        T::Status | T::ReceivedSpendability { .. } | T::CommandStatus { .. } => Read,
+        T::Sync | T::Pause | T::Resume => Ordinary,
+        #[cfg(feature = "pndr-send-candidate")]
+        T::ContactPayment { operation } => {
+            use crate::pndr_api::Command as C;
+            match operation {
+                C::Supply { request, .. } => classify_supply(request),
+                C::EstimateSupply { request, .. } => match classify_supply(request) {
+                    Ordinary => Read,
+                    Cleanup | Read | Sensitive | Denied => Denied,
+                },
+                C::Contact { .. }
+                | C::Estimate { .. }
+                | C::EstimateContribution { .. }
+                | C::Quote { .. }
+                | C::Query { .. }
+                | C::FeeEvidence { .. }
+                | C::Activity { .. }
+                | C::InspectRequest { .. } => Read,
+                C::VerifyContact { .. }
+                | C::Confirm { .. }
+                | C::Reserve { .. }
+                | C::Contribute { .. }
+                | C::Continue { .. }
+                | C::CreateRequest { .. }
+                | C::DismissRequest { .. }
+                | C::Discover { .. } => Ordinary,
+            }
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        T::SnapshotPreview { request } => {
+            closed_snapshot(request);
+            Read
+        }
+        T::ControlPreview { request } => {
+            closed_control(request);
+            Read
+        }
+        T::DisclosurePreview { selector } => {
+            closed_selector(selector);
+            Read
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        T::SnapshotStart { request, .. } => {
+            closed_snapshot(request);
+            Sensitive
+        }
+        T::ControlStart { request, .. } => {
+            closed_control(request);
+            Sensitive
+        }
+        T::DisclosureExport { selector, .. } => {
+            closed_selector(selector);
+            Sensitive
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        T::SnapshotCollect { .. }
+        | T::ControlCollect { .. }
+        | T::SnapshotCancel { .. }
+        | T::ControlCancel { .. } => Read,
+        #[cfg(feature = "pndr-local-network-candidate")]
+        T::Staking { operation } => {
+            use crate::dpos_owner::Command as C;
+            match operation {
+                C::Status
+                | C::LookupDeposit { .. }
+                | C::LookupAdopt { .. }
+                | C::LookupConfirmation { .. } => Read,
+                C::LookupPreparation { original } => match classify(&T::Staking {
+                    operation: *original.clone(),
+                }) {
+                    Ordinary => Read,
+                    Cleanup | Read | Sensitive | Denied => Denied,
+                },
+                C::Deposit { .. }
+                | C::RealizeEntry { .. }
+                | C::RefundEntry { .. }
+                | C::Move { .. }
+                | C::RealizeMove { .. }
+                | C::Adopt { .. }
+                | C::Commission { .. }
+                | C::CaptureReserve { .. }
+                | C::RealizeReserve { .. }
+                | C::Split { .. }
+                | C::Request { .. }
+                | C::WithdrawReserve { .. }
+                | C::WithdrawAboveTarget { .. }
+                | C::RealizeTarget { .. }
+                | C::Realize { .. }
+                | C::Close { .. }
+                | C::Redeem { .. }
+                | C::Merge { .. }
+                | C::Prove { .. }
+                | C::Check { .. }
+                | C::Submit { .. }
+                | C::Confirm { .. }
+                | C::Sync { .. } => Ordinary,
+            }
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        T::Swap { operation } => {
+            use crate::swap_owner::{Command as C, ExternalCommand as E};
+            match operation {
+                C::Status { .. } => Read,
+                C::Approve { .. }
+                | C::Fund { .. }
+                | C::ImportEscrow { .. }
+                | C::Claim { .. }
+                | C::ProtectiveClaim { .. }
+                | C::Refund { .. }
+                | C::Continue { .. } => Ordinary,
+                C::External { operation, .. } => match operation {
+                    E::Status | E::Query { .. } => Read,
+                    E::Prepare { .. }
+                    | E::Sign { .. }
+                    | E::Submit { .. }
+                    | E::ContinueOriginal { .. }
+                    | E::VerifyDelivery { .. }
+                    | E::TrackFunding { .. }
+                    | E::Observe
+                    | E::Abort => Ordinary,
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn opened(protected: bool) -> (Arc<InteractiveAuthority>, Session) {
+        let gate = InteractiveAuthority::new([1; 32], protected, [2; 32]).unwrap();
+        let stamp = gate.authentication_stamp().unwrap();
+        let session = gate.open_session_if(&stamp).unwrap();
+        (gate, session)
+    }
+    #[test]
+    fn native_factor_reads_original_sensitive_deadline_without_renewal() {
+        let (gate, session) = opened(true);
+        let preview = gate
+            .preview_local(&session, LocalAction::MethodChange, b"hardware intent")
+            .unwrap();
+        let original = gate.pending_sensitive_deadline(&session, &preview).unwrap();
+        assert_eq!(
+            gate.pending_sensitive_deadline(&session, &preview).unwrap(),
+            original
+        );
+        let (foreign, other) = opened(true);
+        assert!(
+            foreign
+                .pending_sensitive_deadline(&other, &preview)
+                .is_err()
+        );
+        let _grant = gate
+            .approve_sensitive_authenticated(&session, &preview)
+            .unwrap();
+        assert!(gate.pending_sensitive_deadline(&session, &preview).is_err());
+        let expired = gate
+            .preview_local(&session, LocalAction::MethodChange, b"expired")
+            .unwrap();
+        gate.state
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut(&expired.id)
+            .unwrap()
+            .deadline = Instant::now();
+        assert!(gate.pending_sensitive_deadline(&session, &expired).is_err());
+        assert!(
+            gate.approve_sensitive_authenticated(&session, &expired)
+                .is_err()
+        );
+        assert!(
+            gate.check_session(&session).is_ok(),
+            "factor refusal is not a session timer"
+        );
+    }
+    #[test]
+    fn current_session_exact_one_use_and_finite_pending() {
+        let (gate, session) = opened(true);
+        let read = gate.session_wire(&session).unwrap();
+        assert!(
+            gate.admit_runtime(None, &TypedRuntimeCommand::Status)
+                .is_err()
+        );
+        assert!(
+            gate.admit_runtime(Some(&read), &TypedRuntimeCommand::Status)
+                .is_ok()
+        );
+        assert!(
+            gate.admit_runtime(Some(&read), &TypedRuntimeCommand::Pause)
+                .is_err()
+        );
+        let preview = gate
+            .preview_runtime(&session, &TypedRuntimeCommand::Pause)
+            .unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        assert!(
+            gate.check_runtime_grant(&grant, &TypedRuntimeCommand::Resume)
+                .is_err()
+        );
+        assert!(
+            gate.admit_runtime(Some(&grant), &TypedRuntimeCommand::Pause)
+                .is_ok()
+        );
+        assert!(
+            gate.admit_runtime(Some(&grant), &TypedRuntimeCommand::Pause)
+                .is_err()
+        );
+        let expired = gate
+            .preview_runtime(&session, &TypedRuntimeCommand::Pause)
+            .unwrap();
+        gate.state
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut(&expired.id)
+            .unwrap()
+            .deadline = Instant::now();
+        assert!(gate.approve_ordinary(&session, &expired).is_err());
+        for _ in 0..MAX_PENDING {
+            gate.preview_runtime(&session, &TypedRuntimeCommand::Pause)
+                .unwrap();
+        }
+        assert!(matches!(
+            gate.preview_runtime(&session, &TypedRuntimeCommand::Pause),
+            Err(AuthorityError::Exhausted)
+        ));
+    }
+    #[test]
+    fn sensitive_scope_config_foreign_process_and_late_authentication_refuse() {
+        let (gate, session) = opened(true);
+        let preview = gate
+            .preview_local(
+                &session,
+                LocalAction::MethodChange,
+                b"native staged replacement 1",
+            )
+            .unwrap();
+        assert!(gate.approve_ordinary(&session, &preview).is_err());
+        assert!(
+            gate.approve_sensitive_confirmed(&session, &preview)
+                .is_err()
+        );
+        let grant = gate
+            .approve_sensitive_authenticated(&session, &preview)
+            .unwrap();
+        assert!(
+            gate.consume_local(
+                &grant,
+                LocalAction::AuditCopy,
+                b"native staged replacement 1"
+            )
+            .is_err()
+        );
+        assert!(
+            gate.consume_local(
+                &grant,
+                LocalAction::MethodChange,
+                b"native staged replacement 1"
+            )
+            .is_err(),
+            "mismatched attempt spends authority"
+        );
+        let stamp = gate.authentication_stamp().unwrap();
+        gate.revoke();
+        assert!(
+            gate.open_session_if(&stamp).is_err(),
+            "late auth never revives a locked instance"
+        );
+        assert!(gate.check_session(&session).is_err());
+        let stamp = gate.authentication_stamp().unwrap();
+        let current = gate.open_session_if(&stamp).unwrap();
+        let other = InteractiveAuthority::new([1; 32], true, [2; 32]).unwrap();
+        assert!(other.check_session(&current).is_err());
+        let preview = gate
+            .preview_local(&current, LocalAction::MethodChange, b"staged")
+            .unwrap();
+        let grant = gate
+            .approve_sensitive_authenticated(&current, &preview)
+            .unwrap();
+        gate.configuration_changed([3; 32], true);
+        assert!(
+            gate.consume_local(&grant, LocalAction::MethodChange, b"staged")
+                .is_err()
+        );
+    }
+    #[test]
+    fn unprotected_requires_explicit_exact_sensitive_confirmation_and_revoke_conceals() {
+        let (gate, session) = opened(false);
+        let concealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed = concealed.clone();
+        gate.on_revoke(Arc::new(move || {
+            closed.store(true, std::sync::atomic::Ordering::Release)
+        }))
+        .unwrap();
+        let preview = gate
+            .preview_local(
+                &session,
+                LocalAction::AuditReveal,
+                b"fixed snapshot key handle",
+            )
+            .unwrap();
+        let grant = gate
+            .approve_sensitive_confirmed(&session, &preview)
+            .unwrap();
+        gate.consume_local(
+            &grant,
+            LocalAction::AuditReveal,
+            b"fixed snapshot key handle",
+        )
+        .unwrap();
+        let delivered = gate.publish_session(&session, || 42).unwrap();
+        assert_eq!(delivered, 42);
+        gate.revoke();
+        assert!(concealed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            gate.publish_session(&session, || panic!("stale sink publication"))
+                .is_err()
+        );
+        assert!(gate.admit_runtime(None, &TypedRuntimeCommand::Stop).is_ok());
+    }
+    #[test]
+    fn external_current_change_revokes_without_repeating_authentication() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (gate, session) = opened(true);
+        let current = Arc::new(AtomicBool::new(true));
+        let selected = current.clone();
+        gate.bind_configuration_check(Arc::new(move || selected.load(Ordering::Acquire)))
+            .unwrap();
+        let concealed = Arc::new(AtomicUsize::new(0));
+        let hooks = concealed.clone();
+        gate.on_revoke(Arc::new(move || {
+            hooks.fetch_add(1, Ordering::AcqRel);
+        }))
+        .unwrap();
+        let preview = gate
+            .preview_runtime(&session, &TypedRuntimeCommand::Pause)
+            .unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        current.store(false, Ordering::Release);
+        assert!(gate.check_session(&session).is_err());
+        assert!(
+            gate.admit_runtime(Some(&grant), &TypedRuntimeCommand::Pause)
+                .is_err()
+        );
+        assert!(
+            gate.publish_wire(&grant, || panic!("external stale output"))
+                .is_err()
+        );
+        assert_eq!(
+            concealed.load(Ordering::Acquire),
+            1,
+            "conceal runs once when stale configuration is discovered"
+        );
+        current.store(true, Ordering::Release);
+        assert!(
+            gate.authentication_stamp().is_err(),
+            "restoring matching file alone cannot resurrect authority"
+        );
+        gate.revalidated_configuration([3; 32], true, Arc::new(|| true))
+            .unwrap();
+        let stamp = gate.authentication_stamp().unwrap();
+        let current = gate.open_session_if(&stamp).unwrap();
+        assert!(gate.check_session(&current).is_ok());
+        assert!(gate.check_session(&session).is_err());
+    }
+    #[test]
+    fn short_publication_and_revoke_have_one_order() {
+        use std::sync::mpsc;
+        let (gate, session) = opened(true);
+        let wire = gate.session_wire(&session).unwrap();
+        let (entered, entry) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        let writer = gate.clone();
+        let output = std::thread::spawn(move || {
+            writer
+                .publish_wire(&wire, || {
+                    entered.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                    42
+                })
+                .unwrap()
+        });
+        entry.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, completion) = mpsc::sync_channel(1);
+        let locked = gate.clone();
+        let locker = std::thread::spawn(move || {
+            locked.revoke();
+            done.send(()).unwrap();
+        });
+        assert!(
+            matches!(
+                completion.recv_timeout(Duration::from_millis(25)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "Lock cannot return before an admitted publication quantum ends"
+        );
+        release.send(()).unwrap();
+        assert_eq!(output.join().unwrap(), 42);
+        completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        locker.join().unwrap();
+        assert!(
+            gate.publish_session(&session, || panic!("post-lock publication"))
+                .is_err()
+        );
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn completed_private_jobs_release_slots_and_expired_tokens_refuse() {
+        use crate::{
+            pndr_control::{ControlJobResponse, ControlJobState, ControlMode, ControlRequest},
+            pndr_disclosure::DisclosureSelector,
+            runtime_ipc::{ResponseStatus, RuntimeResponse},
+        };
+        let (gate, session) = opened(true);
+        let wire = gate.session_wire(&session).unwrap();
+        let request = ControlRequest {
+            selector: DisclosureSelector::Outgoing {
+                workflow_id: [1; 16],
+                output_index: 0,
+                include_change: false,
+            },
+            mode: ControlMode::ControlOnly,
+            challenge: [2; 32],
+        };
+        for index in 0..MAX_PENDING + 8 {
+            let token = [index as u8 + 1; 32];
+            let command = TypedRuntimeCommand::ControlStart {
+                request: request.clone(),
+                preview_digest: [3; 32],
+                token,
+            };
+            let preview = gate.preview_runtime(&session, &command).unwrap();
+            let grant = gate
+                .approve_sensitive_authenticated(&session, &preview)
+                .unwrap();
+            gate.admit_runtime(Some(&grant), &command).unwrap();
+            let collect = TypedRuntimeCommand::ControlCollect { token };
+            assert!(
+                gate.check_runtime_grant(&wire, &TypedRuntimeCommand::SnapshotCollect { token })
+                    .is_err(),
+                "private job kinds never alias"
+            );
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.control_job = Some(ControlJobResponse {
+                token,
+                preview_digest: [3; 32],
+                state: ControlJobState::Ready,
+                attachment: vec![],
+            });
+            gate.complete_runtime(Some(&wire), &collect, &response);
+            assert!(gate.admit_runtime(Some(&wire), &collect).is_err());
+            assert!(gate.state.lock().unwrap().private_tokens.is_empty());
+        }
+        let token = [99; 32];
+        gate.state.lock().unwrap().private_tokens.insert(
+            token,
+            PrivateToken {
+                owner_grant: [1; 32],
+                kind: PrivateKind::Control,
+                generation: session.generation,
+                deadline: Instant::now(),
+            },
+        );
+        assert!(
+            gate.check_runtime_grant(&wire, &TypedRuntimeCommand::ControlCollect { token })
+                .is_err()
+        );
+        gate.complete_runtime(
+            Some(&wire),
+            &TypedRuntimeCommand::ControlCollect { token },
+            &RuntimeResponse::new(ResponseStatus::Deferred),
+        );
+        assert!(gate.state.lock().unwrap().private_tokens.is_empty());
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn private_collect_never_inherits_a_prior_generation() {
+        let (gate, session) = opened(true);
+        let token = [9; 32];
+        let wire = gate.session_wire(&session).unwrap();
+        gate.state.lock().unwrap().private_tokens.insert(
+            token,
+            PrivateToken {
+                owner_grant: [4; 32],
+                kind: PrivateKind::Control,
+                generation: session.generation,
+                deadline: Instant::now() + ACTION_LIFETIME,
+            },
+        );
+        assert!(
+            gate.admit_runtime(Some(&wire), &TypedRuntimeCommand::ControlCollect { token })
+                .is_ok()
+        );
+        gate.revoke();
+        let stamp = gate.authentication_stamp().unwrap();
+        let new = gate.open_session_if(&stamp).unwrap();
+        let wire = gate.session_wire(&new).unwrap();
+        assert!(
+            gate.admit_runtime(Some(&wire), &TypedRuntimeCommand::ControlCollect { token })
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod managed_actor_tests {
+    use super::*;
+    use crate::runtime_actor::{
+        ActorError, Apply, Backend, DeferReason, JobTicket, Pool, RuntimeActor, WorkJob,
+        WorkerError, WorkerResult,
+    };
+    use crate::runtime_ipc::{self, ResponseCode, ResponseStatus, RuntimeRequest, RuntimeResponse};
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    struct Managed {
+        gate: Arc<InteractiveAuthority>,
+        wire: Option<WireAuthorization>,
+        calls: Arc<AtomicUsize>,
+        cancellations: Arc<AtomicUsize>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+        entered: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl Drop for Managed {
+        fn drop(&mut self) {
+            self.released.store(true, Ordering::Release);
+        }
+    }
+    impl Backend for Managed {
+        type ProofJob = ();
+        type NetworkJob = ();
+        type ProofResult = ();
+        type NetworkResult = ();
+        fn authorization_gate(&self) -> Option<Arc<InteractiveAuthority>> {
+            Some(self.gate.clone())
+        }
+        fn set_authorization(&mut self, wire: Option<WireAuthorization>) {
+            self.wire = wire;
+        }
+        fn execute(
+            &mut self,
+            request: RuntimeRequest,
+        ) -> std::result::Result<RuntimeResponse, ActorError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            if matches!(request.command, TypedRuntimeCommand::Sync) {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            if self
+                .gate
+                .admit_runtime(self.wire.as_ref(), &request.command)
+                .is_err()
+            {
+                return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+            }
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.command_id = request.command.command_id().map(str::to_owned);
+            Ok(response)
+        }
+        fn retain_late_observations(&self) -> bool {
+            true
+        }
+        fn select_work(
+            &mut self,
+            _: Pool,
+        ) -> std::result::Result<Option<WorkJob<(), ()>>, ActorError> {
+            Ok(None)
+        }
+        fn prove(_: ()) -> std::result::Result<(), WorkerError> {
+            Ok(())
+        }
+        fn network(_: ()) -> std::result::Result<(), WorkerError> {
+            Ok(())
+        }
+        fn apply_result(
+            &mut self,
+            _: JobTicket,
+            _: WorkerResult<(), ()>,
+        ) -> std::result::Result<Apply, ActorError> {
+            Ok(Apply::Applied)
+        }
+        fn defer(&mut self, _: JobTicket, _: DeferReason) -> std::result::Result<(), ActorError> {
+            Ok(())
+        }
+        fn cancel_all_durable(&mut self, _: DeferReason) -> std::result::Result<(), ActorError> {
+            self.cancellations.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+    #[test]
+    fn managed_emergency_stop_remains_available_without_a_token() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "cec-s02-stop-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let socket = dir.join("a.sock");
+        let gate = InteractiveAuthority::new([1; 32], true, [2; 32]).unwrap();
+        let stamp = gate.authentication_stamp().unwrap();
+        let session = gate.open_session_if(&stamp).unwrap();
+        let cancellations = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered, _) = mpsc::sync_channel(1);
+        let (_, release) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            Managed {
+                gate: gate.clone(),
+                wire: None,
+                calls: Arc::new(AtomicUsize::new(0)),
+                cancellations: cancellations.clone(),
+                released: released.clone(),
+                entered,
+                release,
+            },
+        )
+        .unwrap();
+        assert!(
+            runtime_ipc::call(&socket, TypedRuntimeCommand::Stop)
+                .unwrap()
+                .status
+                == ResponseStatus::Stopped
+        );
+        assert!(actor.join().unwrap().result.is_ok());
+        assert!(gate.check_session(&session).is_err());
+        assert!(released.load(Ordering::Acquire));
+        assert_eq!(cancellations.load(Ordering::Acquire), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn managed_ipc_denies_bare_and_foreign_requests_then_rechecks_and_stops_on_lock() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "cec-s02-managed-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let socket = dir.join("a.sock");
+        let gate = InteractiveAuthority::new([1; 32], true, [2; 32]).unwrap();
+        let stamp = gate.authentication_stamp().unwrap();
+        let session = gate.open_session_if(&stamp).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cancellations = Arc::new(AtomicUsize::new(0));
+        let custody_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered, entry) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            Managed {
+                gate: gate.clone(),
+                wire: None,
+                calls: calls.clone(),
+                cancellations: cancellations.clone(),
+                released: custody_released.clone(),
+                entered,
+                release: released,
+            },
+        )
+        .unwrap();
+        let missing = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
+        assert!(missing.status == ResponseStatus::Refused && missing.payload.is_none());
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        let other = InteractiveAuthority::new([1; 32], true, [2; 32]).unwrap();
+        let stamp = other.authentication_stamp().unwrap();
+        let foreign = other.open_session_if(&stamp).unwrap();
+        let foreign = other.session_wire(&foreign).unwrap();
+        assert!(
+            runtime_ipc::call_authorized_guarded(
+                &socket,
+                TypedRuntimeCommand::Status,
+                &foreign,
+                || Ok(())
+            )
+            .unwrap()
+            .status
+                == ResponseStatus::Refused
+        );
+        let wire = gate.session_wire(&session).unwrap();
+        assert!(
+            runtime_ipc::call_authorized_guarded(
+                &socket,
+                TypedRuntimeCommand::Status,
+                &wire,
+                || Ok(())
+            )
+            .unwrap()
+            .status
+                == ResponseStatus::Observed
+        );
+        let preview = gate
+            .preview_runtime(&session, &TypedRuntimeCommand::Sync)
+            .unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        let path = socket.clone();
+        let request = std::thread::spawn(move || {
+            runtime_ipc::call_authorized_guarded(
+                &path,
+                TypedRuntimeCommand::Sync,
+                &grant,
+                || Ok(()),
+            )
+            .unwrap()
+        });
+        entry.recv_timeout(Duration::from_secs(5)).unwrap();
+        gate.revoke();
+        release.send(()).unwrap();
+        let refused = request.join().unwrap();
+        assert!(refused.status == ResponseStatus::Refused && refused.payload.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !actor.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "managed actor must retire automatically after Lock"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            custody_released.load(Ordering::Acquire),
+            "backend keys drop after worker/server joins without another host action"
+        );
+        assert_eq!(
+            cancellations.load(Ordering::Acquire),
+            1,
+            "revocation durably defers exact originals once"
+        );
+        assert!(actor.join().unwrap().result.is_ok());
+        assert!(!socket.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

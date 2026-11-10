@@ -131,6 +131,16 @@ pub(crate) enum DeferReason {
 /// Rust proof threads cannot be forcibly killed by this actor. Panic payloads
 /// must be secret-safe under the caller's existing process panic-hook policy.
 pub(crate) trait Backend: Send + 'static {
+    fn authorization_gate(
+        &self,
+    ) -> Option<Arc<crate::interactive_authority::InteractiveAuthority>> {
+        None
+    }
+    fn set_authorization(
+        &mut self,
+        _wire: Option<crate::interactive_authority::WireAuthorization>,
+    ) {
+    }
     #[cfg(test)]
     fn before_actor_turn(&mut self) -> std::result::Result<(), ActorError> {
         Ok(())
@@ -461,6 +471,7 @@ impl<B: Backend> Drop for StartupBackend<B> {
 /// Drop requests orderly durable cancellation and joins all owned threads. A
 /// caller that needs the final fixed result and counters uses shutdown/join.
 pub(crate) struct RuntimeActor {
+    authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
     channels: RuntimeChannels,
     stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<ActorReport>>,
@@ -494,6 +505,7 @@ impl RuntimeActor {
         #[cfg(test)] probe: Option<Arc<ShutdownProbe>>,
     ) -> std::result::Result<Self, ActorError> {
         // On bind/spawn failure the still-owned backend durably defers work.
+        let authority = backend.authorization_gate();
         let mut backend = StartupBackend(Some(backend));
         let (normal, nrx) = mpsc::sync_channel(NORMAL_CAPACITY);
         let (control, crx) = mpsc::sync_channel(CONTROL_CAPACITY);
@@ -503,7 +515,8 @@ impl RuntimeActor {
             control,
             emergency,
         };
-        let server = UnixServer::bind(path, channels.clone()).map_err(|_| ActorError::Ipc)?;
+        let server = UnixServer::bind_authorized(path, channels.clone(), authority.clone())
+            .map_err(|_| ActorError::Ipc)?;
         prepare(backend.0.as_mut().expect("OWNED_BACKEND"))?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
@@ -523,6 +536,7 @@ impl RuntimeActor {
             })
             .map_err(|_| ActorError::Thread)?;
         Ok(Self {
+            authority,
             channels,
             stopping,
             thread: Some(thread),
@@ -535,14 +549,23 @@ impl RuntimeActor {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
     pub(crate) fn join(mut self) -> std::result::Result<ActorReport, ActorError> {
+        if let Some(gate) = &self.authority {
+            gate.revoke();
+        }
         self.thread
             .take()
             .ok_or(ActorError::Thread)?
             .join()
             .map_err(|_| ActorError::Panic)
     }
-    pub(crate) fn shutdown(mut self) -> std::result::Result<ActorReport, ActorError> {
+    pub(crate) fn request_stop(&self) {
+        if let Some(gate) = &self.authority {
+            gate.revoke();
+        }
         self.stopping.store(true, Ordering::Release);
+    }
+    pub(crate) fn shutdown(mut self) -> std::result::Result<ActorReport, ActorError> {
+        self.request_stop();
         self.thread
             .take()
             .ok_or(ActorError::Thread)?
@@ -552,7 +575,7 @@ impl RuntimeActor {
 }
 impl Drop for RuntimeActor {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
+        self.request_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -829,6 +852,9 @@ fn run<B: Backend>(
     ) {
         Ok(w) => w,
         Err(error) => {
+            if let Some(gate) = backend.authorization_gate() {
+                gate.revoke();
+            }
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 backend.cancel_all_durable(DeferReason::Stopping)
             }));
@@ -848,6 +874,8 @@ fn run<B: Backend>(
     let mut turn = Pool::Proof;
     let mut cancellation_done = false;
     let mut late_observation: Option<LateObservation> = None;
+    let authority = backend.authorization_gate();
+    let authorization_epoch = authority.as_ref().and_then(|gate| gate.epoch());
     let result = catch_unwind(AssertUnwindSafe(
         || -> std::result::Result<(), ActorError> {
             'actor: while !stopping.load(Ordering::Acquire) {
@@ -863,7 +891,20 @@ fn run<B: Backend>(
                     }
                     return Err(ActorError::Worker);
                 }
-                if !backend.retain_late_observations() {
+                let current_epoch = authority.as_ref().and_then(|gate| gate.epoch());
+                if authority.as_ref().is_some_and(|gate| {
+                    current_epoch != authorization_epoch || !gate.active()
+                }) {
+                    // A managed actor never survives its interactive generation.
+                    // Defer exact originals, then join workers and release the
+                    // backend's selected keys instead of waiting for a new unlock.
+                    backend.cancel_all_durable(DeferReason::Stopping)?;
+                    cancellation_done = true;
+                    late_observation = None;
+                    stopping.store(true, Ordering::Release);
+                    break 'actor;
+                }
+                if authority.is_some() || !backend.retain_late_observations() {
                     late_observation = None;
                 }
                 // One per lane and one completion each turn prevents a continuous
@@ -892,6 +933,9 @@ fn run<B: Backend>(
                             continue;
                         }
                         if matches!(&command, TypedRuntimeCommand::Stop) {
+                            if let Some(gate) = &authority {
+                                gate.revoke();
+                            }
                             drop(late_observation.take());
                             // A stopped acknowledgment is emitted only after the
                             // real backend has durably deferred its pending work.
@@ -911,12 +955,21 @@ fn run<B: Backend>(
                             }
                             break;
                         }
+                        if authority.as_ref().is_some_and(|gate| {
+                            message.authorization.as_ref().is_none_or(|wire| {
+                                gate.check_runtime_grant(wire, &command).is_err()
+                            })
+                        }) {
+                            late_observation = None;
+                            reply(message, RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+                            continue;
+                        }
                         let pause = matches!(&command, TypedRuntimeCommand::Pause);
                         let resume = matches!(&command, TypedRuntimeCommand::Resume);
                         let read_key = LateReadKey::command(&command);
                         #[cfg(test)]
                         let contact_trace = contact_trace_kind(&command);
-                        if backend.retain_late_observations()
+                        if authority.is_none() && backend.retain_late_observations()
                             && proof_outstanding == 0
                             && network_outstanding == 0
                             && late_observation
@@ -942,8 +995,15 @@ fn run<B: Backend>(
                             eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_begin kind={kind} normal_commands={}", stats.normal_commands);
                             std::time::Instant::now()
                         });
+                        backend.set_authorization(message.authorization.clone());
                         match safe_execute(&mut backend, command.clone()) {
-                            Ok(response) => {
+                            Ok(mut response) => {
+                                if authority.as_ref().is_some_and(|gate| {
+                                    gate.check_wire(message.authorization.as_ref()).is_err()
+                                }) {
+                                    backend.undelivered_private(&command);
+                                    response = RuntimeResponse::refused(ResponseCode::AuthorityGuarded);
+                                }
                                 #[cfg(test)]
                                 if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status={} normal_commands={}", started.elapsed().as_millis(), contact_trace_status(response.status), stats.normal_commands);
@@ -959,14 +1019,33 @@ fn run<B: Backend>(
                                         paused = false;
                                     }
                                 }
-                                let delivery = message.reply.try_send(response);
+                                if let Some(gate) = &authority {
+                                    gate.complete_runtime(message.authorization.as_ref(), &command, &response);
+                                }
+                                let delivery = if let Some(gate) = &authority {
+                                    match message.authorization.as_ref() {
+                                        Some(wire) => match gate.publish_wire(wire, || message.reply.try_send(response)) {
+                                            Ok(delivery) => delivery,
+                                            Err(_) => {
+                                                backend.undelivered_private(&command);
+                                                message.reply.try_send(RuntimeResponse::refused(ResponseCode::AuthorityGuarded))
+                                            }
+                                        },
+                                        None => message.reply.try_send(RuntimeResponse::refused(ResponseCode::AuthorityGuarded)),
+                                    }
+                                } else {
+                                    message.reply.try_send(response)
+                                };
                                 #[cfg(test)]
                                 if let Some(kind) = contact_trace {
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=reply kind={kind} delivered={} normal_commands={}", delivery.is_ok(), stats.normal_commands);
                                 }
                                 if let Err(TrySendError::Disconnected(response)) = delivery {
                                     backend.undelivered_private(&command);
-                                    if backend.retain_late_observations()
+                                    if let Some(gate) = &authority {
+                                        gate.complete_runtime(message.authorization.as_ref(), &command, &RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+                                    }
+                                    if authority.is_none() && backend.retain_late_observations()
                                         && proof_outstanding == 0
                                         && network_outstanding == 0
                                     {
@@ -1153,6 +1232,9 @@ fn run<B: Backend>(
     // Completion sends never block. At most eight selected jobs can exist, so
     // the separately reserved 16-slot queue cannot deadlock worker joining when
     // the actor stops consuming results. Unapplied work stays durably deferred.
+    if let Some(gate) = &authority {
+        gate.revoke();
+    }
     stopping.store(true, Ordering::Release);
     let cancelled = if cancellation_done {
         Ok(())
@@ -2375,6 +2457,7 @@ mod late_read_tests {
             let (reply, receiver) = mpsc::sync_channel(1);
             drop(receiver);
             lane.try_send(ActorMessage {
+                authorization: None,
                 command: command.clone(),
                 reply,
             })
@@ -2395,6 +2478,7 @@ mod late_read_tests {
         drop(receiver);
         assert!(
             lane.try_send(ActorMessage {
+                authorization: None,
                 command: command.clone(),
                 reply: gone,
             })
@@ -2960,6 +3044,7 @@ mod late_read_tests {
                 .channels()
                 .normal
                 .try_send(ActorMessage {
+                    authorization: None,
                     command: command(request.clone()),
                     reply,
                 })
@@ -3252,6 +3337,7 @@ mod late_read_tests {
                 .channels()
                 .normal
                 .try_send(ActorMessage {
+                    authorization: None,
                     command: discover(1),
                     reply,
                 })
@@ -3273,6 +3359,7 @@ mod late_read_tests {
                 .channels()
                 .normal
                 .try_send(ActorMessage {
+                    authorization: None,
                     command: discover(1),
                     reply: gone
                 })
@@ -3413,6 +3500,7 @@ mod late_read_tests {
                 .channels()
                 .normal
                 .try_send(ActorMessage {
+                    authorization: None,
                     command: command(&original),
                     reply,
                 })

@@ -75,6 +75,271 @@ pub(crate) struct HistoryFailure {
     pub work: HistoryWork,
 }
 pub(crate) struct CacheOwner(File);
+
+/// A checkpoint obtained from authenticated CEC/native state, never from a
+/// downloader response. The private fields prevent an RPC projection from
+/// becoming an automatic repair's expectation.
+#[derive(PartialEq, Eq)]
+pub(crate) struct PublicRepairCheckpoint {
+    context: cec_core::wire::Context,
+    genesis: cec_core::Id,
+    engine: cec_core::Id,
+    height: u64,
+    native_tip: cec_core::Id,
+    state_hash: cec_core::Id,
+    root: cec_core::Id,
+    tree_size: u64,
+}
+impl PublicRepairCheckpoint {
+    pub(crate) fn from_replay(replay: &cec_abci::observer::VerifiedReplay) -> Self {
+        let ledger = replay.ledger();
+        Self {
+            context: ledger.context(),
+            genesis: ledger.genesis_hash(),
+            engine: replay.engine_genesis_sha256(),
+            height: ledger.height(),
+            native_tip: replay.native_tip(),
+            state_hash: ledger.state_hash(),
+            root: ledger.root(),
+            tree_size: ledger.tree_size(),
+        }
+    }
+    pub(crate) fn from_selected(
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        view: &cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<Self, HistoryError> {
+        let (height, native_tip) = view
+            .selected_native_anchor()
+            .map_err(|_| HistoryError::Evidence)?;
+        if view.context() != genesis.ledger().context()
+            || view.genesis_hash() != genesis.ledger().genesis_hash()
+        {
+            return Err(HistoryError::Evidence);
+        }
+        Ok(Self {
+            context: view.context(),
+            genesis: view.genesis_hash(),
+            engine: genesis.engine_sha256(),
+            height,
+            native_tip,
+            state_hash: view.state_hash(),
+            root: view.root(),
+            tree_size: view.tree_size(),
+        })
+    }
+}
+
+/// Verification-only public result. It neither selects nor repairs a financial
+/// head; the cache lease remains held while its caller consumes the result.
+pub(crate) struct PublicCommitRepair {
+    replay: cec_abci::observer::VerifiedReplay,
+    work: HistoryWork,
+    _cache_owner: CacheOwner,
+}
+impl PublicCommitRepair {
+    pub(crate) fn replay(&self) -> &cec_abci::observer::VerifiedReplay {
+        &self.replay
+    }
+    pub(crate) fn work(&self) -> &HistoryWork {
+        &self.work
+    }
+}
+
+/// Repair exactly one absent public commit beside an unchanged retained block.
+/// A durable create-new marker consumes the automatic allowance before I/O;
+/// failures, including interrupted validation, never acquire another allowance
+/// on reopen. Explicit diagnosis is required thereafter. No private path or
+/// arbitrary artifact kind is accepted by this interface.
+pub(crate) fn repair_missing_public_commit(
+    config: &HistoryConfig,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    helper: &Path,
+    engine_genesis: &Path,
+    expected: &PublicRepairCheckpoint,
+    height: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    budget: Option<cec_ledger::page_store::PublicationBudget>,
+) -> Result<PublicCommitRepair, HistoryFailure> {
+    let mut work = HistoryWork::default();
+    let result = (|| {
+        control(&cancel, deadline)?;
+        if !cfg!(target_os = "linux")
+            || height == 0
+            || height > expected.height
+            || expected.height > MAX_TURN
+        {
+            return Err(HistoryError::Configuration);
+        }
+        if expected.context != genesis.ledger().context()
+            || expected.genesis != genesis.ledger().genesis_hash()
+            || expected.engine != genesis.engine_sha256()
+        {
+            return Err(HistoryError::Evidence);
+        }
+        let owner = acquire(config)?;
+        if owner.0.metadata().map_err(|_| HistoryError::Io)?.nlink() != 1 {
+            return Err(HistoryError::Evidence);
+        }
+        let block_name = format!("block-{height}.json");
+        let commit_name = format!("commit-{height}.json");
+        let block_path = config.cache.join(&block_name);
+        let identity = fs::symlink_metadata(&block_path).map_err(|_| HistoryError::Evidence)?;
+        if !identity.is_file() || identity.nlink() != 1 {
+            return Err(HistoryError::Evidence);
+        }
+        let block =
+            retained_cache(&config.cache, &block_name, MAX_BLOCK)?.ok_or(HistoryError::Evidence)?;
+        if retained_cache(&config.cache, &commit_name, MAX_COMMIT)?.is_some() {
+            return Err(HistoryError::Evidence);
+        }
+        // Existing markers (even truncated/unsafe ones) fail closed. Inode,
+        // block digest and independent head identify the consumed problem.
+        use sha2::{Digest, Sha256};
+        let marker = serde_json::to_vec(&serde_json::json!({
+            "schema":"cec-public-commit-repair-attempt-v1", "height":height,
+            "block_sha256":hex::encode(Sha256::digest(&block)),
+            "block_device":identity.dev(), "block_inode":identity.ino(),
+            "network":hex::encode(expected.context.network),
+            "config":hex::encode(expected.context.config),
+            "profile":hex::encode(expected.context.profile),
+            "genesis":hex::encode(expected.genesis), "engine":hex::encode(expected.engine),
+            "expected_height":expected.height, "native_tip":hex::encode(expected.native_tip),
+            "state_hash":hex::encode(expected.state_hash),
+            "root":hex::encode(expected.root), "tree_size":expected.tree_size
+        }))
+        .map_err(|_| HistoryError::Evidence)?;
+        let marker_name = format!("public-commit-repair-{height}.attempt");
+        if fs::symlink_metadata(config.cache.join(&marker_name)).is_ok() {
+            return Err(HistoryError::Evidence);
+        }
+        // Account this small durable retained file using the same publication
+        // budget as the missing leaf. create_new forbids a restart/race reset.
+        let marker_budget =
+            cec_ledger::page_store::publication_budget(&config.cache, budget.clone());
+        let permit = marker_budget
+            .as_ref()
+            .map(|budget| {
+                budget(
+                    &config.cache,
+                    cec_ledger::page_store::PublicationGrowth {
+                        bytes: marker.len() as u64,
+                        files: 1,
+                        retained_bytes: marker.len() as i64,
+                        retained_files: 1,
+                        height: Some(height),
+                    },
+                )
+            })
+            .transpose()
+            .map_err(|_| HistoryError::Evidence)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(config.cache.join(&marker_name))
+            .map_err(|_| HistoryError::Evidence)?;
+        if let Some(p) = &permit {
+            p.materialized(0, 1).map_err(|_| HistoryError::Evidence)?;
+        }
+        file.write_all(&marker).map_err(|_| HistoryError::Io)?;
+        add(&mut work.bytes_written, marker.len() as u64)?;
+        if let Some(p) = &permit {
+            p.materialized(marker.len() as i64, 1)
+                .map_err(|_| HistoryError::Evidence)?;
+        }
+        add(&mut work.file_sync_attempts, 1)?;
+        file.sync_all().map_err(|_| HistoryError::Io)?;
+        add(&mut work.directory_sync_attempts, 1)?;
+        File::open(&config.cache)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| HistoryError::Io)?;
+        add(&mut work.files_written, 1)?;
+        if let Some(p) = permit {
+            p.published().map_err(|_| HistoryError::Evidence)?;
+        }
+        control(&cancel, deadline)?;
+        let page = checkpoint_page(config, height, &cancel, deadline, &mut work)?;
+        control(&cancel, deadline)?;
+        if page.tip_height < expected.height
+            || page.tip_height > i64::MAX as u64
+            || page.next_height != height + 1
+            || page.checkpoints.len() != 1
+            || page.checkpoints[0].height != height
+            || page.checkpoints[0].block.as_ref() != block
+        {
+            return Err(HistoryError::Evidence);
+        }
+        let checkpoint = &page.checkpoints[0];
+        add(
+            &mut work.block_bytes_downloaded,
+            checkpoint.block.len() as u64,
+        )?;
+        add(
+            &mut work.commit_bytes_downloaded,
+            checkpoint.commit.len() as u64,
+        )?;
+        let unchanged = fs::symlink_metadata(&block_path).map_err(|_| HistoryError::Evidence)?;
+        if unchanged.dev() != identity.dev()
+            || unchanged.ino() != identity.ino()
+            || unchanged.nlink() != 1
+            || retained_cache(&config.cache, &block_name, MAX_BLOCK)?.as_deref() != Some(&block)
+            || retained_cache(&config.cache, &commit_name, MAX_COMMIT)?.is_some()
+        {
+            return Err(HistoryError::Evidence);
+        }
+        preserve_cached_pair(
+            &config.cache,
+            height,
+            &block,
+            &checkpoint.commit,
+            &mut work,
+            budget.as_ref(),
+        )?;
+        complete_native_validators(
+            config,
+            &block,
+            height,
+            &cancel,
+            deadline,
+            &mut work,
+            budget.as_ref(),
+        )?;
+        control(&cancel, deadline)?;
+        let replay = cec_abci::observer::VerifiedReplay::replay_until(
+            genesis,
+            helper,
+            engine_genesis,
+            &config.cache,
+            expected.height,
+            deadline,
+        )
+        .map_err(|_| HistoryError::Evidence)?;
+        control(&cancel, deadline)?;
+        let ledger = replay.ledger();
+        if ledger.context() != expected.context
+            || ledger.genesis_hash() != expected.genesis
+            || replay.engine_genesis_sha256() != expected.engine
+            || ledger.height() != expected.height
+            || replay.native_tip() != expected.native_tip
+            || ledger.state_hash() != expected.state_hash
+            || ledger.root() != expected.root
+            || ledger.tree_size() != expected.tree_size
+        {
+            return Err(HistoryError::Evidence);
+        }
+        Ok((replay, owner))
+    })();
+    match result {
+        Ok((replay, owner)) => Ok(PublicCommitRepair {
+            replay,
+            work,
+            _cache_owner: owner,
+        }),
+        Err(error) => Err(HistoryFailure { error, work }),
+    }
+}
 impl Drop for CacheOwner {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -360,7 +625,37 @@ fn publish_admitted(
     add(&mut work.file_sync_attempts, 1)?;
     file.sync_all().map_err(|_| HistoryError::Io)?;
     drop(file);
-    fs::rename(&temporary, destination).map_err(|_| HistoryError::Io)?;
+    if retained_files == 1 {
+        // An absent leaf must stay absent until publication. In particular,
+        // public repair cannot replace conflicting data installed by an actor
+        // that ignored the cache lease between inspection and publication.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let from = std::ffi::CString::new(temporary.as_os_str().as_bytes())
+                .map_err(|_| HistoryError::Configuration)?;
+            let to = std::ffi::CString::new(destination.as_os_str().as_bytes())
+                .map_err(|_| HistoryError::Configuration)?;
+            // Both NUL-terminated paths live through the syscall. NOREPLACE
+            // preserves any existing destination, including an unsafe alias.
+            if unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            } != 0
+            {
+                return Err(HistoryError::Io);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::rename(&temporary, destination).map_err(|_| HistoryError::Io)?;
+    } else {
+        fs::rename(&temporary, destination).map_err(|_| HistoryError::Io)?;
+    }
     if let Some(p) = permit {
         p.materialized(base_bytes + retained_bytes, base_files + retained_files)
             .map_err(|_| HistoryError::Evidence)?;
@@ -3101,3 +3396,11 @@ mod inner_limit_tests {
 #[cfg(test)]
 #[path = "runtime_history_transport_tests.rs"]
 mod transport_tests;
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "runtime_history_public_repair_tests.rs"]
+mod public_repair_tests;

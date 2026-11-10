@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 
 const INPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-VERIFY-v1\n";
 const OUTPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-VERIFIED-v1\n";
+const IMPORT_INPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-IMPORT-v1\n";
+const IMPORT_OUTPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-IMPORTED-v1\n";
 pub const ARCHIVE_CAP: u64 = 64 * 1024 * 1024;
 const HEAD_TAG: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
 const BINDING_BYTES: usize = 201;
@@ -256,11 +258,16 @@ fn audit(
         head,
         identity,
     };
-    let engine = pndr_native::reconstruct_joint(
+    let material: age::x25519::Identity = std::str::from_utf8(&selection.identity)
+        .map_err(|_| Error::Keys)?
+        .parse()
+        .map_err(|_| Error::Keys)?;
+    let engine = pndr_native::reconstruct_joint_with_identity(
         &root.join("quarantine"),
         archive,
         &selection,
         context.clone(),
+        &material,
     )
     .map_err(|_| Error::Archive)?;
     let mut store = WalletStore::from_joint_engine(engine).map_err(|_| Error::Archive)?;
@@ -322,7 +329,12 @@ fn run(root: &Path, input: &mut impl Read, output: &mut impl Write) -> Result<()
     let source_head = blob(input, 4096)?;
     let source_private = blob(input, 4096)?;
     let identity = blob(input, 256)?;
-    let root = new_validation_directory(root)?;
+    // The launcher root is a public process-scope handle only. Complete native
+    // archives and quarantine plaintext live exclusively on verified tmpfs;
+    // RAII removes them on success and every refusal/early return.
+    private_root(root)?;
+    let workspace = crate::protected_worker::MemoryWorkspace::new().map_err(|_| Error::Owner)?;
+    let root = new_validation_directory(workspace.path())?;
     let archive = root.join("input.native");
     write_archive(input, &archive, &native)?;
     let descriptor = audit(
@@ -346,23 +358,120 @@ fn run(root: &Path, input: &mut impl Read, output: &mut impl Write) -> Result<()
     output.write_all(&descriptor).map_err(|_| Error::Io)?;
     output.flush().map_err(|_| Error::Io)
 }
+/// Actual protected destination reconstruction. The launcher admits only the
+/// selected encrypted target parent and immutable public binaries. Complete
+/// recovered archive bytes exist only in this process's isolated tmpfs mount.
+fn run_protected_import(
+    target: &Path,
+    resume: bool,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<()> {
+    if target != Path::new("/target/restored") {
+        return Err(Error::Owner);
+    }
+    let parent = target.parent().ok_or(Error::Owner)?;
+    private_root(parent)?;
+    cec_abci::local_custody::read_marker(parent)
+        .map_err(|_| Error::Owner)?
+        .ok_or(Error::Owner)?;
+    let mut magic = vec![0; IMPORT_INPUT.len()];
+    input.read_exact(&mut magic).map_err(|_| Error::Input)?;
+    if magic != IMPORT_INPUT {
+        return Err(Error::Input);
+    }
+    let original = array::<160>(input)?;
+    let descriptor = blob(input, 32768)?;
+    let supplied = blob(input, 256)?;
+    let identity: age::x25519::Identity = std::str::from_utf8(&supplied)
+        .map_err(|_| Error::Keys)?
+        .parse()
+        .map_err(|_| Error::Keys)?;
+    let length = u64::from_be_bytes(array(input)?);
+    if length == 0 || length > ARCHIVE_CAP {
+        return Err(Error::Input);
+    }
+    let workspace = crate::protected_worker::MemoryWorkspace::new().map_err(|_| Error::Owner)?;
+    let archive = workspace.path().join("original.native");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&archive)
+        .map_err(|_| Error::Io)?;
+    let mut remaining = length;
+    let mut hash = Sha256::new();
+    let mut buffer = Zeroizing::new([0u8; 65536]);
+    while remaining != 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        input
+            .read_exact(&mut buffer[..n])
+            .map_err(|_| Error::Input)?;
+        hash.update(&buffer[..n]);
+        file.write_all(&buffer[..n]).map_err(|_| Error::Io)?;
+        remaining -= n as u64;
+    }
+    let mut tail = [0u8];
+    if input.read(&mut tail).map_err(|_| Error::Input)? != 0 {
+        return Err(Error::Input);
+    }
+    file.sync_all().map_err(|_| Error::Io)?;
+    drop(file);
+    let archive_hash: [u8; 32] = hash.finalize().into();
+    let head = pndr_recovery::import_joint_in_worker(
+        &pndr_recovery::Original(original),
+        &descriptor,
+        &archive,
+        target,
+        &identity,
+        resume,
+    )
+    .map_err(|_| Error::Archive)?;
+    // The core releases its sole writer before acknowledging. This reply binds
+    // exact supplied input DATA, never FENCE, activation or replay authority.
+    output.write_all(IMPORT_OUTPUT).map_err(|_| Error::Io)?;
+    output.write_all(&original).map_err(|_| Error::Io)?;
+    output
+        .write_all(&Sha256::digest(&descriptor))
+        .map_err(|_| Error::Io)?;
+    output.write_all(&archive_hash).map_err(|_| Error::Io)?;
+    output.write_all(&head).map_err(|_| Error::Io)?;
+    output.flush().map_err(|_| Error::Io)
+}
+
 /// Run exactly one bounded stdin request in a caller-owned private scratch root.
 /// The parent owns the finite child deadline and reaping on every exit path.
 pub fn run_stdio() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--private-root")) {
-        return Err(Error::Input);
-    }
-    let root = PathBuf::from(args.next().ok_or(Error::Input)?);
+    let mode = args.next().ok_or(Error::Input)?;
+    let path = PathBuf::from(args.next().ok_or(Error::Input)?);
     if args.next().is_some() {
         return Err(Error::Input);
     }
-    private_root(&root)?;
-    run(
-        &root,
-        &mut std::io::stdin().lock(),
-        &mut std::io::stdout().lock(),
-    )
+    match mode.to_str() {
+        Some("--private-root") => {
+            private_root(&path)?;
+            run(
+                &path,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout().lock(),
+            )
+        }
+        Some("--protected-import") => run_protected_import(
+            &path,
+            false,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+        ),
+        Some("--protected-import-resume") => run_protected_import(
+            &path,
+            true,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+        ),
+        _ => Err(Error::Input),
+    }
 }
 
 #[cfg(test)]
@@ -394,6 +503,20 @@ mod tests {
             archive_length: bytes.len() as u64,
         }
     }
+    #[test]
+    fn protected_import_refuses_an_unselected_destination_before_input() {
+        let root = root();
+        let target = root.join("arbitrary-target");
+        let mut output = Vec::new();
+        assert!(matches!(
+            run_protected_import(&target, false, &mut Cursor::new(IMPORT_INPUT), &mut output),
+            Err(Error::Owner)
+        ));
+        assert!(!target.exists());
+        assert!(output.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn helper_refuses_wrong_tag_without_creating_state_or_success() {
         let root = root();
@@ -483,13 +606,8 @@ mod tests {
         let mut output = Vec::new();
         assert!(run(&root, &mut Cursor::new(frame), &mut output).is_err());
         assert!(output.is_empty());
-        // Source DATA parser failure retains the input but creates no wallet.
-        let dirs = fs::read_dir(root)
-            .unwrap()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(dirs.len(), 1);
-        assert!(dirs[0].path().join("input.native").exists());
-        assert!(!dirs[0].path().join("quarantine").exists());
+        // Failure captures contain no complete native archive or quarantine on
+        // ordinary disk; the private memory workspace was dropped on refusal.
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
 }

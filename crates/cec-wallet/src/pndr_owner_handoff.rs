@@ -49,6 +49,70 @@ fn saved<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<T> {
     serde_json::from_slice(&read(path, 16_384)?).map_err(|_| WalletError::Artifact)
 }
 
+#[derive(Clone)]
+struct HandoffCustody {
+    identity: age::x25519::Identity,
+    records: crate::protected_records::SelectedRecordKey,
+}
+impl HandoffCustody {
+    fn selected(services: &PndrOwnerServices) -> Result<Self> {
+        Ok(Self {
+            identity: services
+                .financial_identity()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .clone(),
+            records: services
+                .record_key()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .clone(),
+        })
+    }
+}
+fn handoff_read(
+    path: &Path,
+    max: usize,
+    custody: Option<&HandoffCustody>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    match custody {
+        None => read(path, max),
+        Some(selected) => {
+            crate::private_authority_store::read_selected_protected(path, max, &selected.records)
+                .map_err(|_| WalletError::RecoveryGuarded)?
+                .map(zeroize::Zeroizing::new)
+                .ok_or(WalletError::RecoveryGuarded)
+        }
+    }
+}
+fn handoff_retain(
+    path: &Path,
+    bytes: &[u8],
+    max: usize,
+    custody: Option<&HandoffCustody>,
+) -> Result<()> {
+    match custody {
+        None => retain_exact(path, bytes),
+        Some(selected) => crate::private_authority_store::accept_protected(
+            path,
+            bytes,
+            max,
+            &selected.records,
+            |prior| {
+                if prior.is_some_and(|old| old != bytes) {
+                    return Err(std::io::Error::other("PROTECTED_HANDOFF_REFUSED"));
+                }
+                Ok(())
+            },
+        )
+        .map_err(|_| WalletError::RecoveryGuarded),
+    }
+}
+fn handoff_saved<T: for<'a> Deserialize<'a>>(
+    path: &Path,
+    custody: Option<&HandoffCustody>,
+) -> Result<T> {
+    serde_json::from_slice(&handoff_read(path, 16384, custody)?).map_err(|_| WalletError::Artifact)
+}
+
 /// Private synchronization DATA only; it cannot create a writer or replay view.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +156,7 @@ pub(crate) struct OwnerHandoff {
     info: OwnerHandoffInfo,
     work: PathBuf,
     deadline: Instant,
+    custody: Option<HandoffCustody>,
 }
 pub(crate) struct OwnerHandoffResult {
     pub(crate) wallet: WalletV2,
@@ -104,11 +169,33 @@ impl OwnerHandoff {
     /// Consume the real writer and already verified view BEFORE switching its
     /// service pair. No serialized height/hash is an alternate constructor.
     pub(crate) fn begin(
+        wallet: WalletV2,
+        view: VerifiedIncremental,
+        services: Arc<PndrOwnerServices>,
+        work: PathBuf,
+        deadline: Instant,
+    ) -> Result<Self> {
+        crate::secret_store::refuse_managed(wallet.store.joint_head()?.keyring_directory())?;
+        crate::secret_store::refuse_managed(&work)?;
+        Self::begin_inner(wallet, view, services, work, deadline, None)
+    }
+    pub(crate) fn begin_protected(
+        wallet: WalletV2,
+        view: VerifiedIncremental,
+        services: Arc<PndrOwnerServices>,
+        work: PathBuf,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let custody = HandoffCustody::selected(&services)?;
+        Self::begin_inner(wallet, view, services, work, deadline, Some(custody))
+    }
+    fn begin_inner(
         mut wallet: WalletV2,
         mut view: VerifiedIncremental,
         services: Arc<PndrOwnerServices>,
         work: PathBuf,
         deadline: Instant,
+        custody: Option<HandoffCustody>,
     ) -> Result<Self> {
         now_before(deadline)?;
         wallet.refresh_view(&mut view)?;
@@ -125,7 +212,9 @@ impl OwnerHandoff {
         require(selected.anchor.arrangement_generation() > 0)?;
         let (authority, current) = services.checked_retained_publication(view.selection_hash())?;
         require(current.kind == cec_core::pndr_publication::PUBLISH)?;
-        let prior_writer = read(&services.config.writer_context, 40)?.to_vec();
+        let prior_writer = services
+            .read_record(&services.config.writer_context, 40)?
+            .to_vec();
         require(
             prior_writer.len() == 40
                 && prior_writer[..8] == authority.generation().to_be_bytes()
@@ -162,9 +251,21 @@ impl OwnerHandoff {
                 && current.native.public_record == info.public_record,
         )?;
         source_context(&info, &services)?;
-        directory(&work)?;
-        write(&work.join("source.json"), &json(&info)?)?;
-        retain_exact(&keyring.join(INCOMPLETE_MARKER), GUARD)?;
+        if let Some(selected) = &custody {
+            crate::pndr_owner_restore::directory_custodied(&work, &selected.records)?;
+        } else {
+            directory(&work)?;
+        }
+        handoff_retain(
+            &work.join("source.json"),
+            &json(&info)?,
+            16384,
+            custody.as_ref(),
+        )?;
+        crate::pndr_owner_restore::retain_public_custodied(
+            &keyring.join(INCOMPLETE_MARKER),
+            GUARD,
+        )?;
         Ok(Self {
             wallet,
             view,
@@ -172,6 +273,7 @@ impl OwnerHandoff {
             info,
             work,
             deadline,
+            custody,
         })
     }
     pub(crate) fn info(&self) -> &OwnerHandoffInfo {
@@ -187,15 +289,37 @@ impl OwnerHandoff {
         work: PathBuf,
         deadline: Instant,
     ) -> Result<Self> {
+        crate::secret_store::refuse_managed(&work)?;
+        Self::resume_hold_inner(services, work, deadline, None)
+    }
+    pub(crate) fn resume_hold_protected(
+        services: Arc<PndrOwnerServices>,
+        work: PathBuf,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let custody = HandoffCustody::selected(&services)?;
+        Self::resume_hold_inner(services, work, deadline, Some(custody))
+    }
+    fn resume_hold_inner(
+        services: Arc<PndrOwnerServices>,
+        work: PathBuf,
+        deadline: Instant,
+        custody: Option<HandoffCustody>,
+    ) -> Result<Self> {
         now_before(deadline)?;
-        let info: OwnerHandoffInfo = saved(&work.join("source.json"))?;
-        source_paths(&info, &work, &services)?;
+        let info: OwnerHandoffInfo = handoff_saved(&work.join("source.json"), custody.as_ref())?;
+        source_paths(&info, &work, &services, custody.as_ref())?;
         require(
-            read(&info.keyring.join(INCOMPLETE_MARKER), GUARD.len())?.as_slice() == GUARD
+            crate::pndr_owner_restore::read_public_custodied(
+                &info.keyring.join(INCOMPLETE_MARKER),
+                GUARD.len(),
+            )?
+            .as_slice()
+                == GUARD
                 && ["target.json", "fence", "complete.json"]
                     .iter()
                     .all(|name| !work.join(name).exists())
-                && read(&info.writer_context, 40)?.as_slice() == info.prior_writer,
+                && services.read_record(&info.writer_context, 40)?.as_slice() == info.prior_writer,
         )?;
         let selected = services.selection()?.ok_or(WalletError::RecoveryGuarded)?;
         require(
@@ -209,13 +333,28 @@ impl OwnerHandoff {
                 && current.native.encode().as_slice() == info.native
                 && checked(authority.owned_marker_digest(&info.keyring))? == info.prior_marker,
         )?;
-        let head = checked(OpenedJointHead::open_publication(
-            &info.keyring,
-            &info.indexed.join("objects"),
-            info.context.clone(),
-            info.wallet,
-            authority,
-        ))?;
+        let head = checked(match &custody {
+            None => OpenedJointHead::open_publication(
+                &info.keyring,
+                &info.indexed.join("objects"),
+                info.context.clone(),
+                info.wallet,
+                authority,
+            ),
+            Some(selected) => OpenedJointHead::open_custodied(
+                &info.keyring,
+                &info.indexed.join("objects"),
+                info.context.clone(),
+                info.wallet,
+                selected.identity.clone(),
+                false,
+                Some(authority),
+                |selection, material| {
+                    crate::indexed_store::IndexedStore::authenticate_opening(selection, material)
+                        .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+                },
+            ),
+        })?;
         checked(head.check_successor_handoff_source())?;
         let store = WalletStore::open_joint(&info.indexed, head)?;
         let view = checked(VerifiedIncremental::restore(
@@ -237,6 +376,7 @@ impl OwnerHandoff {
             info,
             work,
             deadline,
+            custody,
         })
     }
     pub(crate) fn complete(self) -> Result<OwnerHandoffResult> {
@@ -247,10 +387,18 @@ impl OwnerHandoff {
             info,
             work,
             deadline,
+            custody,
         } = self;
         // Keep both genuine owner objects alive until the target/FENCE phase
         // begins. Their only replacement is the same owned local head/pages.
-        finish(services, work, info, deadline, Some((wallet, view)))
+        finish(
+            services,
+            work,
+            info,
+            deadline,
+            Some((wallet, view)),
+            custody,
+        )
     }
     /// Exact continuation of this persisted intent. It never imports an
     /// original archive, downloads history, or accepts a controller replay.
@@ -259,8 +407,18 @@ impl OwnerHandoff {
         work: PathBuf,
         deadline: Instant,
     ) -> Result<OwnerHandoffResult> {
+        crate::secret_store::refuse_managed(&work)?;
         let info = saved(&work.join("source.json"))?;
-        finish(services, work, info, deadline, None)
+        finish(services, work, info, deadline, None, None)
+    }
+    pub(crate) fn resume_protected(
+        services: Arc<PndrOwnerServices>,
+        work: PathBuf,
+        deadline: Instant,
+    ) -> Result<OwnerHandoffResult> {
+        let custody = HandoffCustody::selected(&services)?;
+        let info = handoff_saved(&work.join("source.json"), Some(&custody))?;
+        finish(services, work, info, deadline, None, Some(custody))
     }
 }
 
@@ -270,12 +428,17 @@ fn bootstrap_hash(services: &PndrOwnerServices) -> Result<Id> {
         .replacement_bootstrap
         .as_ref()
         .ok_or(WalletError::RecoveryGuarded)?;
-    Ok(hash(&read(
+    Ok(hash(&services.read_record(
         path,
         crate::pndr_owner_replacement::MAX_BOOTSTRAP,
     )?))
 }
-fn source_paths(info: &OwnerHandoffInfo, work: &Path, services: &PndrOwnerServices) -> Result<()> {
+fn source_paths(
+    info: &OwnerHandoffInfo,
+    work: &Path,
+    services: &PndrOwnerServices,
+    custody: Option<&HandoffCustody>,
+) -> Result<()> {
     crate::pndr_owner_setup::private_directory(work)?;
     completed_restore(&info.keyring)?;
     require(
@@ -292,8 +455,13 @@ fn source_paths(info: &OwnerHandoffInfo, work: &Path, services: &PndrOwnerServic
     source_context(info, services)?;
     let native = checked(NativeBinding::parse(&info.native))?;
     require(native.head == info.selection && native.public_record == info.public_record)?;
-    require(hash(&read(&info.keyring.join("current-head"), 131_072)?) == info.selection)?;
-    require(saved::<OwnerHandoffInfo>(&work.join("source.json"))? == *info)?;
+    require(
+        hash(&crate::pndr_owner_restore::read_public_custodied(
+            &info.keyring.join("current-head"),
+            131_072,
+        )?) == info.selection,
+    )?;
+    require(handoff_saved::<OwnerHandoffInfo>(&work.join("source.json"), custody)? == *info)?;
     Ok(())
 }
 fn completed_restore(keyring: &Path) -> Result<()> {
@@ -384,7 +552,20 @@ fn finish(
     info: OwnerHandoffInfo,
     deadline: Instant,
     owned: Option<(WalletV2, VerifiedIncremental)>,
+    custody: Option<HandoffCustody>,
 ) -> Result<OwnerHandoffResult> {
+    for path in [
+        &info.keyring,
+        &info.indexed,
+        &info.public_pages,
+        &info.writer_context,
+        &work,
+    ] {
+        if custody.is_none() {
+            crate::secret_store::refuse_managed(path)?;
+        }
+    }
+
     now_before(deadline)?;
     // A crash resume owns the same native writer lock before inspecting or
     // reconciling any effect. The normal entry already owns it in `wallet`.
@@ -408,11 +589,14 @@ fn finish(
     } else {
         None
     };
-    source_paths(&info, &work, &services)?;
+    source_paths(&info, &work, &services, custody.as_ref())?;
     let guard = info.keyring.join(INCOMPLETE_MARKER);
     let guarded = match fs::symlink_metadata(&guard) {
         Ok(_) => {
-            require(read(&guard, GUARD.len())?.as_slice() == GUARD)?;
+            require(
+                crate::pndr_owner_restore::read_public_custodied(&guard, GUARD.len())?.as_slice()
+                    == GUARD,
+            )?;
             true
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -421,9 +605,12 @@ fn finish(
         }
         Err(_) => return Err(WalletError::Permissions),
     };
+    let read = |path: &Path, max: usize| handoff_read(path, max, custody.as_ref());
+    let retain =
+        |path: &Path, bytes: &[u8], max: usize| handoff_retain(path, bytes, max, custody.as_ref());
     let selected = services.selection()?.ok_or(WalletError::RecoveryGuarded)?;
     let target = target(&info, &selected)?;
-    retain_exact(&work.join("target.json"), &json(&target)?)?;
+    retain(&work.join("target.json"), &json(&target)?, 16384)?;
     now_before(deadline)?;
     let endpoint = services.config.endpoint_root.join("c.sock");
     let fence_path = work.join("fence");
@@ -441,7 +628,11 @@ fn finish(
         ))?;
         let fence = restore::committed(&raw, selected.anchor.pair())?;
         fence_matches(&info, &fence)?;
-        retain_exact(&fence_path, &raw)?;
+        retain(
+            &fence_path,
+            &raw,
+            selected.anchor.pair().capacity.max_body(),
+        )?;
         raw
     };
     let fence = restore::committed(&raw, selected.anchor.pair())?;
@@ -462,8 +653,15 @@ fn finish(
         )?;
     }
     now_before(deadline)?;
-    let verifier = crate::pndr_owner_services::handoff_verifier_workspace(&work)?;
-    let authority = restore::publication_authority(
+    let verifier_memory = custody
+        .as_ref()
+        .map(|_| crate::protected_worker::MemoryWorkspace::new())
+        .transpose()?;
+    let verifier = match &verifier_memory {
+        Some(workspace) => workspace.path().join("native-verifier"),
+        None => crate::pndr_owner_services::handoff_verifier_workspace(&work)?,
+    };
+    let authority = restore::publication_authority_with_dependencies(
         &endpoint,
         services.config.archive_codec,
         &services.config.archive_verifier,
@@ -471,6 +669,16 @@ fn finish(
         &fence,
         &verifier,
         Some(selected.anchor),
+        &[
+            (
+                &services.config.history_helper.path,
+                services.config.history_helper.sha256,
+            ),
+            (
+                &services.config.engine_genesis,
+                services.genesis.engine_sha256(),
+            ),
+        ],
     )?;
     checked(authority.check_owned_predecessor(&info.keyring))?;
     if authority.check_retained_epoch(&info.keyring).is_err() {
@@ -487,14 +695,29 @@ fn finish(
         drop(wallet);
     }
     drop(cold_lock);
-    let head = checked(OpenedJointHead::open_successor_publication(
-        &info.keyring,
-        &info.indexed.join("objects"),
-        info.context.clone(),
-        info.wallet,
-        authority.clone(),
-        info.selection,
-    ))?;
+    let head = checked(match &custody {
+        None => OpenedJointHead::open_successor_publication(
+            &info.keyring,
+            &info.indexed.join("objects"),
+            info.context.clone(),
+            info.wallet,
+            authority.clone(),
+            info.selection,
+        ),
+        Some(selected) => OpenedJointHead::open_successor_publication_custodied(
+            &info.keyring,
+            &info.indexed.join("objects"),
+            info.context.clone(),
+            info.wallet,
+            selected.identity.clone(),
+            authority.clone(),
+            info.selection,
+            |selection, material| {
+                crate::indexed_store::IndexedStore::authenticate_opening(selection, material)
+                    .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+            },
+        ),
+    })?;
     let store = WalletStore::open_joint(&info.indexed, head)?;
     let view = checked(VerifiedIncremental::restore(
         &services.genesis,
@@ -509,13 +732,14 @@ fn finish(
     )?;
     require(authority.generation() == generation && authority.session() == session)?;
     now_before(deadline)?;
-    let writer_context = commit_context(
+    let writer_context = commit_context_material(
         &work,
         &guard,
         &info.writer_context,
         &info.prior_writer,
         &epoch,
         &completion,
+        custody.as_ref(),
     )?;
     Ok(OwnerHandoffResult {
         wallet: WalletV2::from_store(store),
@@ -532,21 +756,35 @@ fn commit_context(
     epoch: &[u8],
     completion: &[u8],
 ) -> Result<PathBuf> {
+    commit_context_material(work, guard, prior, prior_bytes, epoch, completion, None)
+}
+fn commit_context_material(
+    work: &Path,
+    guard: &Path,
+    prior: &Path,
+    prior_bytes: &[u8],
+    epoch: &[u8],
+    completion: &[u8],
+    custody: Option<&HandoffCustody>,
+) -> Result<PathBuf> {
     match fs::symlink_metadata(guard) {
-        Ok(_) => require(read(guard, GUARD.len())?.as_slice() == GUARD)?,
+        Ok(_) => require(
+            crate::pndr_owner_restore::read_public_custodied(guard, GUARD.len())?.as_slice()
+                == GUARD,
+        )?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => require(
-            read(&work.join("complete.json"), 16_384)?.as_slice() == completion
-                && read(&work.join("writer-context"), 40)?.as_slice() == epoch,
+            handoff_read(&work.join("complete.json"), 16_384, custody)?.as_slice() == completion
+                && handoff_read(&work.join("writer-context"), 40, custody)?.as_slice() == epoch,
         )?,
         Err(_) => return Err(WalletError::Permissions),
     }
-    require(read(prior, 40)?.as_slice() == prior_bytes)?;
+    require(handoff_read(prior, 40, custody)?.as_slice() == prior_bytes)?;
     // Keep the previous context immutable. The ordinary config producer pins
     // this new checked file only after the handoff has completed durably.
     let writer_context = work.join("writer-context");
-    retain_exact(&writer_context, &epoch)?;
-    require(read(&writer_context, 40)?.as_slice() == epoch)?;
-    retain_exact(&work.join("complete.json"), completion)?;
+    handoff_retain(&writer_context, &epoch, 40, custody)?;
+    require(handoff_read(&writer_context, 40, custody)?.as_slice() == epoch)?;
+    handoff_retain(&work.join("complete.json"), completion, 16384, custody)?;
     match fs::remove_file(guard) {
         Ok(()) => sync_parent(guard)?,
         Err(e)
@@ -571,6 +809,77 @@ mod tests {
         os::unix::fs::DirBuilderExt,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn protected_context_commit_is_encrypted_exact_and_preserves_original() -> Result<()> {
+        let workspace = crate::protected_worker::MemoryWorkspace::new()?;
+        let root = workspace.path();
+        let records = crate::protected_records::SelectedRecordKey::from_persisted(
+            [7; 32], [8; 32], [9; 32], [10; 32], root,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        let custody = HandoffCustody {
+            identity: age::x25519::Identity::generate(),
+            records,
+        };
+        let prior = root.join("prior");
+        let guard = root.join(INCOMPLETE_MARKER);
+        let work = root.join("handoff");
+        directory(&work)?;
+        let before = [2; 40];
+        let next = [3; 40];
+        let completion = b"exact-completion";
+        handoff_retain(&prior, &before, 40, Some(&custody))?;
+        let prior_cipher = read(&prior, 40 + crate::protected_records::OVERHEAD)?;
+        write(&guard, GUARD)?;
+        let produced = commit_context_material(
+            &work,
+            &guard,
+            &prior,
+            &before,
+            &next,
+            completion,
+            Some(&custody),
+        )?;
+        require(
+            !guard.exists() && handoff_read(&produced, 40, Some(&custody))?.as_slice() == next,
+        )?;
+        require(
+            read(&prior, 40 + crate::protected_records::OVERHEAD)?.as_slice()
+                == prior_cipher.as_slice(),
+        )?;
+        require(read(&produced, 40 + crate::protected_records::OVERHEAD)?.as_slice() != next)?;
+        require(
+            commit_context_material(
+                &work,
+                &guard,
+                &prior,
+                &before,
+                &next,
+                completion,
+                Some(&custody),
+            )? == produced,
+        )?;
+        require(
+            commit_context_material(
+                &work,
+                &guard,
+                &prior,
+                &before,
+                &[4; 40],
+                completion,
+                Some(&custody),
+            )
+            .is_err(),
+        )?;
+        let copied = work.join("substituted-context");
+        write(
+            &copied,
+            &read(&produced, 40 + crate::protected_records::OVERHEAD)?,
+        )?;
+        require(handoff_read(&copied, 40, Some(&custody)).is_err())?;
+        Ok(())
+    }
 
     #[test]
     fn context_commit_preserves_prior_and_resumes_exact_durable_steps() -> Result<()> {

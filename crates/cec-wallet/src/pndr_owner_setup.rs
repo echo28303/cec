@@ -340,6 +340,7 @@ pub(crate) fn new_directory(path: &Path) -> Result<()> {
         .map_err(|_| WalletError::Io)
 }
 pub(crate) fn read(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
+    crate::secret_store::refuse_managed(path)?;
     private_directory(path.parent().ok_or(WalletError::Permissions)?)?;
     let m = fs::symlink_metadata(path).map_err(|_| WalletError::Permissions)?;
     if !m.is_file() || m.file_type().is_symlink() || m.nlink() != 1 {
@@ -416,6 +417,21 @@ pub(crate) fn recovery_capture_lease(root: &Path) -> Result<File> {
     lock_inner(root, false)
 }
 fn lock_inner(root: &Path, create: bool) -> Result<File> {
+    crate::secret_store::refuse_managed(root)?;
+    setup_lock(root, create)
+}
+
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn protected_setup_lease(root: &Path, vault_id: Id) -> Result<File> {
+    if cec_abci::local_custody::read_marker(root).map_err(|_| WalletError::RecoveryGuarded)?
+        != Some(vault_id)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    setup_lock(root, false)
+}
+
+fn setup_lock(root: &Path, create: bool) -> Result<File> {
     private_directory(root)?;
     let f = OpenOptions::new()
         .read(true)
@@ -471,6 +487,33 @@ fn request_bytes_with_archive(
     if request.command_id == [0; 16] || env.original_height == 0 {
         return Err(WalletError::Request);
     }
+    encode_setup_request(request, env, archive, b"CEC-PNDR-SETUP\x01")
+}
+
+/// A distinct pre-recovery request can select genuine genesis-only bootstrap.
+/// Full owner setup retains its nonzero-height and recovery requirements.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn protected_request_bytes(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+) -> Result<Vec<u8>> {
+    if request.command_id == [0; 16] {
+        return Err(WalletError::Request);
+    }
+    encode_setup_request(
+        request,
+        env,
+        &env.archive_worker,
+        b"CEC-PNDR-PROTECTED-INITIALIZATION\x01",
+    )
+}
+
+fn encode_setup_request(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    archive: &ArchiveWorkerPin,
+    tag: &[u8],
+) -> Result<Vec<u8>> {
     #[cfg(feature = "pndr-local-network-candidate")]
     if env.genesis.ledger().descriptor().swaps_local() {
         let permit = env
@@ -502,7 +545,7 @@ fn request_bytes_with_archive(
         }
     }
     let c = env.genesis.ledger().context();
-    let mut out = b"CEC-PNDR-SETUP\x01".to_vec();
+    let mut out = tag.to_vec();
     out.extend(request.command_id);
     out.push(match request.transport {
         TransportMode::Off => 0,
@@ -990,29 +1033,96 @@ fn prepare_identity_locked(root: &Path, identity: SetupIdentity<'_>) -> Result<(
     let secrets_path = root.join("setup-secrets");
     if absent(&secrets_path)? {
         no_identity_selected(root)?;
-        let mut secrets = Zeroizing::new(vec![0; 96]);
-        let financial_random = match identity {
+        let leaf = match identity {
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
-            SetupIdentity::Derived(expected) => {
-                secrets[..32].copy_from_slice(expected.leaf.borrow_for_nam());
-                false
-            }
-            _ => true,
+            SetupIdentity::Derived(expected) => Some(expected.leaf.borrow_for_nam()),
+            _ => None,
         };
-        OsRng
-            .try_fill_bytes(&mut secrets[if financial_random { 0 } else { 32 }..])
-            .map_err(|_| WalletError::Crypto)?;
-        for _ in 0..2 {
-            let issuer = ContactIssuer::generate().map_err(|_| WalletError::Crypto)?;
-            secrets.extend(issuer.export_owner_recovery().owner_recovery_bytes());
-            secrets.extend(issuer.public_key().contact_exchange_bytes());
-        }
+        let secrets = generate_setup_secrets(leaf)?;
         write_new(&secrets_path, &secrets)?;
     }
     if read(&secrets_path, 224)?.len() != 224 {
         return Err(WalletError::RecoveryGuarded);
     }
     Ok(())
+}
+
+/// One existing full setup aggregate; caller durably custodies it before use.
+pub(crate) fn generate_setup_secrets(leaf: Option<&[u8; 32]>) -> Result<Zeroizing<Vec<u8>>> {
+    let mut secrets = Zeroizing::new(vec![0; 96]);
+    if let Some(leaf) = leaf {
+        secrets[..32].copy_from_slice(leaf);
+    }
+    OsRng
+        .try_fill_bytes(&mut secrets[if leaf.is_some() { 32 } else { 0 }..])
+        .map_err(|_| WalletError::Crypto)?;
+    for _ in 0..2 {
+        let issuer = ContactIssuer::generate().map_err(|_| WalletError::Crypto)?;
+        secrets.extend(issuer.export_owner_recovery().owner_recovery_bytes());
+        secrets.extend(issuer.public_key().contact_exchange_bytes());
+    }
+    Ok(secrets)
+}
+
+/// Existing financial initialization through the chosen exact custody route.
+/// No worker enrollment, retained plaintext original or owner readiness occurs.
+pub(crate) fn initialize_financial(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    secrets: &[u8],
+    identity: SetupIdentity<'_>,
+    wrapping: Option<&age::x25519::Identity>,
+) -> Result<(
+    crate::wallet_v2::WalletV2,
+    cec_abci::incremental::VerifiedIncremental,
+    Original,
+)> {
+    if secrets.len() != 224 || request.transport != TransportMode::Off {
+        return Err(WalletError::Request);
+    }
+    let wallet_dir = request.directory.join("wallet");
+    let keyring = request.directory.join("keyring");
+    let pages = request.directory.join("public-pages");
+    if absent(&pages)? {
+        new_directory(&pages)?;
+    }
+    let seed = Zeroizing::new(
+        secrets[..32]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?,
+    );
+    let paths = HistoryPaths {
+        helper: env.history_helper,
+        engine_genesis: env.engine_genesis,
+        blocks: env.history_blocks,
+        pages: &pages,
+    };
+    let (mut wallet, view) = if let Some(wrapping) = wrapping {
+        pndr_import_history::create_or_resume_fresh_enrollment_with_identity(
+            &wallet_dir,
+            &keyring,
+            seed,
+            &env.genesis,
+            &paths,
+            env.original_height,
+            wrapping,
+        )?
+    } else {
+        pndr_import_history::create_or_resume_fresh_enrollment(
+            &wallet_dir,
+            &keyring,
+            seed,
+            &env.genesis,
+            &paths,
+            env.original_height,
+        )?
+    };
+    if wallet.store.seed_copy()?.as_slice() != &secrets[..32] {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    check_store_identity(&mut wallet.store, identity)?;
+    let original = pndr_recovery::joint_enrollment(&mut wallet.store)?;
+    Ok((wallet, view, original))
 }
 
 /// Repeat the exact retained command after a lost reply/client reopen. A
@@ -1099,46 +1209,47 @@ fn create_wallet_with_services(
     if secrets.len() != 224 {
         return Err(WalletError::RecoveryGuarded);
     }
-    let wallet_dir = root.join("wallet");
-    let keyring = root.join("keyring");
-    let pages = root.join("public-pages");
-    if absent(&pages)? {
-        new_directory(&pages)?;
-    }
-    let (mut wallet, mut view) = pndr_import_history::create_or_resume_fresh_enrollment(
-        &wallet_dir,
-        &keyring,
-        Zeroizing::new(
-            secrets[..32]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-        ),
-        &env.genesis,
-        &HistoryPaths {
-            helper: env.history_helper,
-            engine_genesis: env.engine_genesis,
-            blocks: env.history_blocks,
-            pages: &pages,
-        },
-        env.original_height,
-    )
-    .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=OPEN_OR_RESUME class={error}"))?;
-    if wallet.store.seed_copy()?.as_slice() != &secrets[..32] {
-        return Err(WalletError::RecoveryGuarded);
-    }
-    check_store_identity(&mut wallet.store, identity)?;
-    let original = pndr_recovery::joint_enrollment(&mut wallet.store)
-        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=ORIGINAL class={error}"))?;
+    let (mut wallet, mut view, original) =
+        initialize_financial(request, env, &secrets, identity, None).inspect_err(|error| {
+            eprintln!("PNDR_SETUP_CREATE stage=OPEN_OR_RESUME class={error}")
+        })?;
     retain(&root.join("original"), &original.0)
         .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=RETAIN_ORIGINAL class={error}"))?;
+    enroll_original_records(
+        request,
+        env,
+        &mut wallet,
+        &mut view,
+        &original,
+        &secrets,
+        &worker,
+        &ProtectionCustody::Legacy(identity),
+    )?;
+    status_locked(root, request.transport, None)
+}
+
+fn enroll_original_records(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    wallet: &mut crate::wallet_v2::WalletV2,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    original: &Original,
+    secrets: &[u8],
+    worker: &PinnedArchiveWorker,
+    custody: &ProtectionCustody<'_>,
+) -> Result<()> {
+    if secrets.len() != 224 {
+        return Err(WalletError::Artifact);
+    }
+    let root = &request.directory;
     let backend = root.join("recovery-backend");
-    if absent(&backend)? {
+    if matches!(custody, ProtectionCustody::Legacy(_)) && absent(&backend)? {
         worker
-            .enroll_original(&original, &backend, root)
+            .enroll_original(original, &backend, root)
             .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=ENROLL class={error}"))?;
     }
     worker
-        .recovery_public_key(&original, &backend, root)
+        .recovery_public_key(original, &backend, root)
         .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=VERIFY_BACKEND class={error}"))?;
     let c = env.genesis.ledger().context();
     for role in 1..=2u8 {
@@ -1155,27 +1266,27 @@ fn create_wallet_with_services(
             .map_err(|_| WalletError::Artifact)
         };
         let at = role as usize * 32;
-        let seed: [u8; 32] = secrets[at..at + 32]
-            .try_into()
-            .map_err(|_| WalletError::Artifact)?;
+        let seed = Zeroizing::new(
+            <[u8; 32]>::try_from(&secrets[at..at + 32]).map_err(|_| WalletError::Artifact)?,
+        );
         let cipher_path = root.join(if role == 1 {
             "receive-key.cipher"
         } else {
             "change-key.cipher"
         });
-        if absent(&cipher_path)? {
+        if !custody.has(root, &cipher_path)? {
             let protected = worker.protect_delivery_key(
-                &original,
+                original,
                 &backend,
                 &context(Purpose::Delivery)?,
                 wallet.nam_owner()?.bytes(),
                 &seed,
                 root,
             )?;
-            write_new(&cipher_path, protected.ciphertext())?;
+            custody.retain(root, &cipher_path, protected.ciphertext(), 65536)?;
         }
-        let cipher = read(&cipher_path, 65536)?;
-        let recovered = worker.recover_delivery_key(&original, &backend, &cipher, root)?;
+        let cipher = custody.read(root, &cipher_path, 65536)?;
+        let recovered = worker.recover_delivery_key(original, &backend, &cipher, root)?;
         let grant = recovered.grant();
         if grant.seed_copy().as_slice() != seed.as_slice()
             || grant.context() != &context(Purpose::Delivery)?
@@ -1183,7 +1294,7 @@ fn create_wallet_with_services(
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        wallet.pndr_enroll_delivery(&mut view, &grant)?;
+        wallet.pndr_enroll_delivery(view, &grant)?;
     }
     // Authenticated current genesis may already fund this fresh identity.
     // Enrollment never manufactures credit and cannot adopt outgoing locks.
@@ -1195,19 +1306,71 @@ fn create_wallet_with_services(
     authorities.extend(original.0);
     authorities.extend(&secrets[96..]);
     let authority_path = root.join("owner-authorities");
-    if absent(&authority_path)? {
-        let cipher = worker.protect_owner_record(&original, &backend, &authorities, root)?;
-        write_new(&authority_path, &cipher)?;
+    if !custody.has(root, &authority_path)? {
+        let cipher = worker.protect_owner_record(original, &backend, &authorities, root)?;
+        custody.retain(root, &authority_path, &cipher, 65536)?;
     }
     if worker
-        .open_owner_record(&original, &backend, &read(&authority_path, 65536)?, root)?
+        .open_owner_record(
+            original,
+            &backend,
+            &custody.read(root, &authority_path, 65536)?,
+            root,
+        )?
         .as_slice()
         != authorities.as_slice()
     {
         return Err(WalletError::RecoveryGuarded);
     }
-    retain(&root.join("identity-ready"), &Sha256::digest(original.0))?;
-    status_locked(root, request.transport, None)
+    custody.retain(
+        root,
+        &root.join("identity-ready"),
+        &Sha256::digest(original.0),
+        32,
+    )
+}
+
+/// Continue original enrollment only with already retained independent backend
+/// custody. No software identity is generated or read from the account tree.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn enroll_selected(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    selected: &crate::protected_setup::SelectedOwner,
+) -> Result<()> {
+    if request.directory != selected.directory()
+        || request.transport != TransportMode::Off
+        || env.original_height == 0
+        || selected.secrets().len() != 224
+    {
+        return Err(WalletError::Request);
+    }
+    let _lease = selected.setup_lease()?;
+    let root = &request.directory;
+    let original = selected.original()?;
+    let (mut wallet, mut view) = pndr_import_history::reopen_with_identity(
+        &root.join("wallet"),
+        &root.join("keyring"),
+        &env.genesis,
+        &root.join("public-pages"),
+        selected.identity(),
+    )?;
+    selected.check_store(&mut wallet.store)?;
+    if pndr_recovery::joint_enrollment(&mut wallet.store)?.0 != original.0 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    selected.retain(&root.join("original"), &original.0, 160)?;
+    let worker = selected.worker(&env.archive_worker)?;
+    enroll_original_records(
+        request,
+        env,
+        &mut wallet,
+        &mut view,
+        &original,
+        selected.secrets(),
+        &worker,
+        &ProtectionCustody::Selected(selected),
+    )
 }
 
 /// Contact authority is recovered only through the original software route.
@@ -1327,8 +1490,25 @@ fn verify_retained_bundle(
     now: u64,
     until: u64,
 ) -> Result<()> {
+    let retained = read(path, cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64)?;
+    verify_retained_bundle_bytes(
+        &retained, original, seed, issuer, role, delivery, recovery, locator, refs, now, until,
+    )
+}
+fn verify_retained_bundle_bytes(
+    retained: &[u8],
+    original: &Original,
+    seed: &[u8],
+    issuer: &ContactIssuer,
+    role: u8,
+    delivery: &[u8],
+    recovery: &[u8],
+    locator: Id,
+    refs: crate::pndr_send_protection::EnrolledContactReferences,
+    now: u64,
+    until: u64,
+) -> Result<()> {
     use cec_crypto::pndr_contacts::BUNDLE_BODY_LEN;
-    let retained = read(path, BUNDLE_BODY_LEN + 64)?;
     if retained.len() != BUNDLE_BODY_LEN + 64 {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -1360,11 +1540,11 @@ fn verify_retained_bundle(
 /// Created only after genuine native publication and challenged provider
 /// receipts. It contains original artifact locations, never exportable keys.
 pub struct ProtectedEnrollment {
-    directory: PathBuf,
-    trust: crate::pndr_recovery_kit::KitTrust,
-    files: Vec<crate::pndr_recovery_kit::KitFileSource>,
-    worker: ArchiveWorkerPin,
-    context: Id,
+    pub(crate) directory: PathBuf,
+    pub(crate) trust: crate::pndr_recovery_kit::KitTrust,
+    pub(crate) files: Vec<crate::pndr_recovery_kit::KitFileSource>,
+    pub(crate) worker: ArchiveWorkerPin,
+    pub(crate) context: Id,
 }
 fn mapped<T>(value: std::result::Result<T, impl Sized>) -> Result<T> {
     value.map_err(|_| WalletError::RecoveryGuarded)
@@ -1377,82 +1557,181 @@ fn work(root: &Path, label: &str) -> Result<PathBuf> {
     Ok(root.join(format!("{label}-{}", hex::encode(nonce))))
 }
 
+/// Explicit trusted selected custody is distinct from every legacy setup path.
+/// This enum is internal and never deserialized from operator configuration.
+enum ProtectionCustody<'a> {
+    Legacy(SetupIdentity<'a>),
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    Selected(&'a crate::protected_setup::SelectedOwner),
+}
+impl ProtectionCustody<'_> {
+    fn read(&self, root: &Path, path: &Path, maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
+        match self {
+            Self::Legacy(_) => read(path, maximum),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            Self::Selected(selected) => {
+                if path.starts_with(root) {
+                    selected.read(path, maximum)
+                } else {
+                    crate::protected_worker::require_tmpfs(
+                        path.parent().ok_or(WalletError::Permissions)?,
+                    )?;
+                    read(path, maximum)
+                }
+            }
+        }
+    }
+    fn pin(
+        &self,
+        root: &Path,
+        pin: &crate::pndr_owner_runtime::PinnedFile,
+        maximum: usize,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if matches!(self, Self::Legacy(_)) {
+            return mapped(pin.private_bytes(maximum));
+        }
+        let bytes = self.read(root, &pin.path, maximum)?;
+        if hex::encode(Sha256::digest(bytes.as_slice())) != pin.sha256_hex {
+            return Err(WalletError::Artifact);
+        }
+        Ok(bytes)
+    }
+    fn has(&self, root: &Path, path: &Path) -> Result<bool> {
+        match self {
+            Self::Legacy(_) => Ok(!absent(path)?),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            Self::Selected(selected) => {
+                if !path.starts_with(root) {
+                    return Err(WalletError::Permissions);
+                }
+                selected.has_record(path)
+            }
+        }
+    }
+    fn retain(&self, root: &Path, path: &Path, bytes: &[u8], maximum: usize) -> Result<()> {
+        match self {
+            Self::Legacy(_) => retain(path, bytes),
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            Self::Selected(selected) => {
+                if !path.starts_with(root) {
+                    return Err(WalletError::Permissions);
+                }
+                selected.retain(path, bytes, maximum)
+            }
+        }
+    }
+}
+
 fn setup_services(
     root: &Path,
     env: &SetupEnvironment<'_>,
     settings: &crate::pndr_owner_runtime::ServiceSettings,
 ) -> Result<crate::pndr_owner_services::PndrOwnerServices> {
-    use crate::pndr_owner_services::{OwnerServiceConfig, PndrOwnerServices, WorkerPin};
-    PndrOwnerServices::new(
-        OwnerServiceConfig {
-            current_local_plan: settings.current_local_plan.clone(),
-            replacement_bootstrap: settings
-                .replacement_bootstrap
-                .as_ref()
-                .map(|p| p.path.clone()),
-            archive_codec: settings.archive_codec.into(),
-            owner_root: root.to_path_buf(),
-            original: settings.original.path.clone(),
-            receive_enrollment: settings.receive_enrollment.path.clone(),
-            recovery_backend: root.join("recovery-backend"),
-            endpoint_root: settings.endpoint_root.clone(),
-            writer_context: settings.writer_context.path.clone(),
-            clock: settings.clock.clone(),
-            recipients: settings
-                .recipients
-                .iter()
-                .map(|(route, value)| {
-                    let id = hex::decode(route)
-                        .map_err(|_| WalletError::Artifact)?
-                        .try_into()
-                        .map_err(|_| WalletError::Artifact)?;
-                    mapped(value.enrollment.private_bytes(16384))?;
-                    mapped(value.key_cipher.private_bytes(65536))?;
-                    Ok((
-                        id,
-                        crate::pndr_owner_services::RecipientServiceConfig {
-                            enrollment: value.enrollment.path.clone(),
-                            key_cipher: value.key_cipher.path.clone(),
-                        },
-                    ))
-                })
-                .collect::<Result<_>>()?,
-            sender_key_cipher: settings.sender_key_cipher.path.clone(),
-            discovery_original: settings.discovery_original.path.clone(),
-            discovery_key_cipher: settings.discovery_key_cipher.path.clone(),
-            archive_worker: mapped(settings.archive_worker.worker()).inspect_err(|error| {
-                eprintln!("PNDR_SETUP_PROTECT stage=ARCHIVE_WORKER_PIN class={error}")
-            })?,
-            archive_verifier: mapped(settings.archive_verifier.worker()).inspect_err(|error| {
-                eprintln!("PNDR_SETUP_PROTECT stage=ARCHIVE_VERIFIER_PIN class={error}")
-            })?,
-            envelope_worker: mapped(settings.envelope_worker.worker()).inspect_err(|error| {
-                eprintln!("PNDR_SETUP_PROTECT stage=ENVELOPE_WORKER_PIN class={error}")
-            })?,
-            provider_worker: mapped(settings.provider_worker.worker()).inspect_err(|error| {
-                eprintln!("PNDR_SETUP_PROTECT stage=PROVIDER_WORKER_PIN class={error}")
-            })?,
-            directory_floor: settings.current_discovery_worker.as_ref().map(|_| {
-                root.join("keyring")
-                    .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
-            }),
-            current_discovery_worker: settings
-                .current_discovery_worker
-                .as_ref()
-                .map(|p| mapped(p.worker()))
-                .transpose()?,
-            history_helper: WorkerPin {
-                path: env.history_helper.to_path_buf(),
-                sha256: Sha256::digest(fs::read(env.history_helper).map_err(|_| WalletError::Io)?)
-                    .into(),
-            },
-            engine_genesis: env.engine_genesis.to_path_buf(),
-            history_blocks: env.history_blocks.to_path_buf(),
-            public_pages: root.join("public-pages"),
-            required_until: settings.required_until,
-        },
-        env.genesis.clone(),
+    setup_services_with_custody(
+        root,
+        env,
+        settings,
+        &ProtectionCustody::Legacy(SetupIdentity::Legacy),
     )
+}
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn selected_services(
+    selected: &crate::protected_setup::SelectedOwner,
+    env: &SetupEnvironment<'_>,
+    settings: &crate::pndr_owner_runtime::ServiceSettings,
+) -> Result<crate::pndr_owner_services::PndrOwnerServices> {
+    setup_services_with_custody(
+        selected.directory(),
+        env,
+        settings,
+        &ProtectionCustody::Selected(selected),
+    )
+}
+fn setup_services_with_custody(
+    root: &Path,
+    env: &SetupEnvironment<'_>,
+    settings: &crate::pndr_owner_runtime::ServiceSettings,
+    custody: &ProtectionCustody<'_>,
+) -> Result<crate::pndr_owner_services::PndrOwnerServices> {
+    use crate::pndr_owner_services::{OwnerServiceConfig, PndrOwnerServices, WorkerPin};
+    let config = OwnerServiceConfig {
+        current_local_plan: settings.current_local_plan.clone(),
+        replacement_bootstrap: settings
+            .replacement_bootstrap
+            .as_ref()
+            .map(|p| p.path.clone()),
+        archive_codec: settings.archive_codec.into(),
+        owner_root: root.to_path_buf(),
+        original: settings.original.path.clone(),
+        receive_enrollment: settings.receive_enrollment.path.clone(),
+        recovery_backend: root.join("recovery-backend"),
+        endpoint_root: settings.endpoint_root.clone(),
+        writer_context: settings.writer_context.path.clone(),
+        clock: settings.clock.clone(),
+        recipients: settings
+            .recipients
+            .iter()
+            .map(|(route, value)| {
+                let id = hex::decode(route)
+                    .map_err(|_| WalletError::Artifact)?
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?;
+                custody.pin(root, &value.enrollment, 16384)?;
+                custody.pin(root, &value.key_cipher, 65536)?;
+                Ok((
+                    id,
+                    crate::pndr_owner_services::RecipientServiceConfig {
+                        enrollment: value.enrollment.path.clone(),
+                        key_cipher: value.key_cipher.path.clone(),
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?,
+        sender_key_cipher: settings.sender_key_cipher.path.clone(),
+        discovery_original: settings.discovery_original.path.clone(),
+        discovery_key_cipher: settings.discovery_key_cipher.path.clone(),
+        archive_worker: mapped(settings.archive_worker.worker()).inspect_err(|error| {
+            eprintln!("PNDR_SETUP_PROTECT stage=ARCHIVE_WORKER_PIN class={error}")
+        })?,
+        archive_verifier: mapped(settings.archive_verifier.worker()).inspect_err(|error| {
+            eprintln!("PNDR_SETUP_PROTECT stage=ARCHIVE_VERIFIER_PIN class={error}")
+        })?,
+        envelope_worker: mapped(settings.envelope_worker.worker()).inspect_err(|error| {
+            eprintln!("PNDR_SETUP_PROTECT stage=ENVELOPE_WORKER_PIN class={error}")
+        })?,
+        provider_worker: mapped(settings.provider_worker.worker()).inspect_err(|error| {
+            eprintln!("PNDR_SETUP_PROTECT stage=PROVIDER_WORKER_PIN class={error}")
+        })?,
+        directory_floor: (settings.replacement_bootstrap.is_some()
+            && settings.current_discovery_worker.is_some())
+        .then(|| {
+            root.join("keyring")
+                .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
+        }),
+        current_discovery_worker: settings
+            .current_discovery_worker
+            .as_ref()
+            .map(|p| mapped(p.worker()))
+            .transpose()?,
+        history_helper: WorkerPin {
+            path: env.history_helper.to_path_buf(),
+            sha256: Sha256::digest(fs::read(env.history_helper).map_err(|_| WalletError::Io)?)
+                .into(),
+        },
+        engine_genesis: env.engine_genesis.to_path_buf(),
+        history_blocks: env.history_blocks.to_path_buf(),
+        public_pages: root.join("public-pages"),
+        required_until: settings.required_until,
+    };
+    match custody {
+        ProtectionCustody::Legacy(_) => PndrOwnerServices::new(config, env.genesis.clone()),
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        ProtectionCustody::Selected(selected) => PndrOwnerServices::new_protected(
+            config,
+            env.genesis.clone(),
+            selected.service_custody(settings)?,
+        ),
+    }
 }
 
 /// Public identifiers of checked retained material; no secret or path escapes.
@@ -1618,6 +1897,38 @@ fn protect_wallet_inner(
     history_trust: PathBuf,
     identity: SetupIdentity<'_>,
 ) -> Result<ProtectedEnrollment> {
+    protect_wallet_with_custody(
+        request,
+        env,
+        settings,
+        history_trust,
+        ProtectionCustody::Legacy(identity),
+    )
+}
+
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn protect_selected(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    settings: crate::pndr_owner_runtime::ServiceSettings,
+    history_trust: PathBuf,
+    selected: &crate::protected_setup::SelectedOwner,
+) -> Result<ProtectedEnrollment> {
+    protect_wallet_with_custody(
+        request,
+        env,
+        settings,
+        history_trust,
+        ProtectionCustody::Selected(selected),
+    )
+}
+fn protect_wallet_with_custody(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    settings: crate::pndr_owner_runtime::ServiceSettings,
+    history_trust: PathBuf,
+    custody: ProtectionCustody<'_>,
+) -> Result<ProtectedEnrollment> {
     use crate::{
         pndr_recovery_kit::{KitFileRole as R, KitFileSource, KitTrust},
         pndr_send_protection as protection,
@@ -1629,11 +1940,23 @@ fn protect_wallet_inner(
         joint_head::{Context as JointContext, OpenedJointHead},
     };
     let root = &request.directory;
-    let _lock = lock(root)?;
-    check_identity_locked(root, identity, false)?;
-    check_setup_request(request, env, true)?;
+    let _lock = match &custody {
+        ProtectionCustody::Legacy(identity) => {
+            let lock = lock(root)?;
+            check_identity_locked(root, *identity, false)?;
+            check_setup_request(request, env, true)?;
+            lock
+        }
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        ProtectionCustody::Selected(selected) => {
+            if selected.directory() != root || env.original_height == 0 {
+                return Err(WalletError::Request);
+            }
+            selected.setup_lease()?
+        }
+    };
     if request.transport != TransportMode::Off
-        || absent(&root.join("identity-ready"))?
+        || !custody.has(root, &root.join("identity-ready"))?
         || settings.original.path != root.join("original")
         || settings.recovery_backend.path != root.join("recovery-backend")
         || settings.sender_key_cipher.path != root.join("change-key.cipher")
@@ -1645,14 +1968,22 @@ fn protect_wallet_inner(
         return Err(WalletError::Request);
     }
     let original = Original(
-        mapped(settings.original.private_bytes(160))?
+        custody
+            .pin(root, &settings.original, 160)?
             .as_slice()
             .try_into()
             .map_err(|_| WalletError::Artifact)?,
     );
-    let enrollment = mapped(settings.enrollment.private_bytes(16384))?;
+    if custody
+        .read(root, &root.join("identity-ready"), 32)?
+        .as_slice()
+        != Sha256::digest(original.0).as_slice()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let enrollment = custody.pin(root, &settings.enrollment, 16384)?;
     let (pair, outgoing_refs, change_refs) = mapped(protection::enrollment_context(&enrollment))?;
-    let receive_enrollment = mapped(settings.receive_enrollment.private_bytes(16384))?;
+    let receive_enrollment = custody.pin(root, &settings.receive_enrollment, 16384)?;
     let (receive_sender, recv_refs, _) =
         mapped(protection::enrollment_context(&receive_enrollment))?;
     if receive_sender != pair {
@@ -1682,7 +2013,7 @@ fn protect_wallet_inner(
     {
         pndr_recovery::verify_s28_endpoint_authority(&settings.endpoint_root.join("c.sock"))?;
     }
-    let receive = read(&root.join("receive-key.cipher"), 65536)?;
+    let receive = custody.read(root, &root.join("receive-key.cipher"), 65536)?;
     let mut outgoing_receive = None;
     if settings.recipients.len() > cec_nam::note::OUTPUTS {
         return Err(WalletError::Limit);
@@ -1692,8 +2023,8 @@ fn protect_wallet_inner(
             .map_err(|_| WalletError::Artifact)?
             .try_into()
             .map_err(|_| WalletError::Artifact)?;
-        let key = mapped(recipient.key_cipher.private_bytes(65536))?;
-        let enrolled = mapped(recipient.enrollment.private_bytes(16384))?;
+        let key = custody.pin(root, &recipient.key_cipher, 65536)?;
+        let enrolled = custody.pin(root, &recipient.enrollment, 16384)?;
         let (selected, refs, sender_refs) = mapped(protection::enrollment_context(&enrolled))?;
         if locator == [0; 32]
             || hex::encode(locator) != *route
@@ -1708,18 +2039,26 @@ fn protect_wallet_inner(
         }
     }
     let outgoing_receive = outgoing_receive.ok_or(WalletError::RecoveryGuarded)?;
-    let change = mapped(settings.sender_key_cipher.private_bytes(65536))?;
-    mapped(settings.writer_context.private_bytes(40))?;
-    mapped(settings.recovery_backend.private_bytes(16384))?;
-    mapped(settings.discovery_original.private_bytes(16384))?;
-    let archive = PinnedArchiveWorker::pin(&env.archive_worker.path, env.archive_worker.sha256)?;
+    let change = custody.pin(root, &settings.sender_key_cipher, 65536)?;
+    custody.pin(root, &settings.writer_context, 40)?;
+    if matches!(&custody, ProtectionCustody::Legacy(_)) {
+        custody.pin(root, &settings.recovery_backend, 16384)?;
+    }
+    custody.pin(root, &settings.discovery_original, 16384)?;
+    let archive = match &custody {
+        ProtectionCustody::Legacy(_) => {
+            PinnedArchiveWorker::pin(&env.archive_worker.path, env.archive_worker.sha256)?
+        }
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        ProtectionCustody::Selected(selected) => selected.worker(&env.archive_worker)?,
+    };
     let backend = root.join("recovery-backend");
     let issuers = contact_issuers(
         &original,
         &archive.open_owner_record(
             &original,
             &backend,
-            &read(&root.join("owner-authorities"), 65536)?,
+            &custody.read(root, &root.join("owner-authorities"), 65536)?,
             root,
         )?,
     )?;
@@ -1731,11 +2070,17 @@ fn protect_wallet_inner(
         &original,
         &enrollment,
     )?;
-    retain(&root.join("protection-context"), &protection_context)
+    custody
+        .retain(
+            root,
+            &root.join("protection-context"),
+            &protection_context,
+            32,
+        )
         .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=CONTEXT class={error}"))?;
     let endpoint = settings.endpoint_root.clone();
     let required_until = settings.required_until;
-    let services = setup_services(root, env, &settings)
+    let services = setup_services_with_custody(root, env, &settings, &custody)
         .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=SERVICES_NEW class={error}"))?;
     let now = services
         .trusted_now()
@@ -1788,13 +2133,26 @@ fn protect_wallet_inner(
     let wallet_identity = original.0[128..]
         .try_into()
         .map_err(|_| WalletError::Artifact)?;
-    let head = mapped(OpenedJointHead::open_initial_publication(
-        &keyring,
-        &indexed.join("objects"),
-        context,
-        wallet_identity,
-        authority.clone(),
-    ))
+    let head = match &custody {
+        ProtectionCustody::Legacy(_) => mapped(OpenedJointHead::open_initial_publication(
+            &keyring,
+            &indexed.join("objects"),
+            context,
+            wallet_identity,
+            authority.clone(),
+        )),
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        ProtectionCustody::Selected(selected) => {
+            crate::financial_custody::open_initial_publication_joint_head(
+                &root.join("wallet"),
+                &keyring,
+                context,
+                wallet_identity,
+                selected.identity(),
+                authority.clone(),
+            )
+        }
+    }
     .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=OPEN_HEAD class={error}"))?;
     let store = WalletStore::open_joint(&indexed, head)
         .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=OPEN_STORE class={error}"))?;
@@ -1805,7 +2163,11 @@ fn protect_wallet_inner(
     ))
     .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=RESTORE_VIEW class={error}"))?;
     let mut wallet = WalletV2::from_store(store);
-    check_store_identity(&mut wallet.store, identity)?;
+    match &custody {
+        ProtectionCustody::Legacy(identity) => check_store_identity(&mut wallet.store, *identity)?,
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        ProtectionCustody::Selected(selected) => selected.check_store(&mut wallet.store)?,
+    }
     if !wallet.store.joint_head()?.requires_publication_archive() {
         services
             .bootstrap(&mut wallet, &mut view)
@@ -1840,7 +2202,7 @@ fn protect_wallet_inner(
         // original validity window. Reentry never changes the receiving identity.
         let path = root.join(name);
         let locator = Sha256::digest(cipher.as_slice()).into();
-        if absent(&path)? {
+        if !custody.has(root, &path)? {
             let bytes = receiving_bundle(
                 &original,
                 seed.as_slice(),
@@ -1853,10 +2215,15 @@ fn protect_wallet_inner(
                 now,
                 required_until,
             )?;
-            write_new(&path, &bytes)?;
+            custody.retain(
+                root,
+                &path,
+                &bytes,
+                cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
+            )?;
         }
-        verify_retained_bundle(
-            &path,
+        verify_retained_bundle_bytes(
+            &custody.read(root, &path, cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64)?,
             &original,
             seed.as_slice(),
             &issuers[index],
@@ -1888,7 +2255,12 @@ fn protect_wallet_inner(
         &change,
         44,
     ))?;
-    retain(&root.join("protection-ready"), &Sha256::digest(original.0))?;
+    custody.retain(
+        root,
+        &root.join("protection-ready"),
+        &Sha256::digest(original.0),
+        32,
+    )?;
     let trust = KitTrust {
         original: original.0,
         receive_root: issuers[0].public_key().contact_exchange_bytes(),

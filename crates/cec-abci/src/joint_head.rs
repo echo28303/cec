@@ -17,6 +17,7 @@
 //! its initial selection to the exact current context and wallet identity. No
 //! retired wallet selector or ciphertext can bootstrap public replay authority.
 
+use age::{secrecy::ExposeSecret, x25519};
 use serde::{Deserialize, Serialize};
 #[path = "joint_head_history.rs"]
 mod history;
@@ -803,7 +804,7 @@ pub struct OpenedJointHead {
     keyring: PathBuf,
     objects: PathBuf,
     _lock: Arc<WriterLock>,
-    identity: File,
+    identity: OpeningIdentity,
     selected_bytes: Vec<u8>,
     selected_hash: Hash,
     selected: Selected,
@@ -814,6 +815,64 @@ pub struct OpenedJointHead {
     publication: PublicationMode,
     #[cfg(test)]
     fail_after_replace: bool,
+}
+
+enum OpeningIdentity {
+    Disk(File),
+    Supplied(x25519::Identity),
+}
+
+/// Read-only selection DATA during custody authentication. The constructor owns
+/// writer.lock throughout this borrow. No publication, writer or replay methods
+/// are exposed, and the exact local selection is rechecked after authentication.
+pub struct OpeningSelection<'a> {
+    keyring: &'a Path,
+    objects: &'a Path,
+    bytes: &'a [u8],
+    present: bool,
+    context: &'a Context,
+    wallet: Hash,
+}
+impl OpeningSelection<'_> {
+    pub fn keyring_directory(&self) -> &Path {
+        self.keyring
+    }
+    pub fn objects_directory(&self) -> &Path {
+        self.objects
+    }
+    pub fn expected_context(&self) -> &Context {
+        self.context
+    }
+    pub fn wallet_identity(&self) -> Hash {
+        self.wallet
+    }
+    pub fn selection_hash(&self) -> Hash {
+        hash(self.bytes)
+    }
+    pub fn private_selection(&self) -> Result<RootedPrivateSelection> {
+        let head = match decode_selection(self.bytes, self.context, self.wallet)? {
+            Selected::Joint(head, _) if head.private_kind == 2 => head,
+            _ => return Err(Error::InitializationRequired),
+        };
+        let private = read_file(
+            &self.objects.join(hex_hash(head.private_closure)),
+            0o400,
+            MAX_HEAD,
+        )?;
+        validate_rooted_private_data(self.bytes, &private, self.context, self.wallet)
+    }
+    pub fn check_current(&self) -> Result<()> {
+        let path = self.keyring.join("current-head");
+        if self.present {
+            if read_file(&path, 0o600, MAX_HEAD)? != self.bytes {
+                return Err(Error::Stale);
+            }
+        } else if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -861,6 +920,119 @@ fn publication_error(error: crate::pndr_publication::Error) -> Error {
 }
 
 impl OpenedJointHead {
+    /// Trusted wallet composition only: authenticate the exact selected encrypted
+    /// state under our lease before initialization writes, durability retries,
+    /// publication reconciliation or authority attachment. The wallet callback
+    /// owns age/plaintext format validation; it cannot replace replay validation.
+    /// Supplied material is retained by this handle and never falls back to disk.
+    pub fn open_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        create_initial: bool,
+        authority: Option<Arc<crate::pndr_publication::Authority>>,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            authority.map_or(PublicationMode::Local, PublicationMode::Enrolled),
+            create_initial,
+            None,
+            Some(identity),
+            authenticate,
+        )
+    }
+    /// Guarded DATA recovery with retained caller custody. The callback must
+    /// authenticate selected ciphertext before durability or reconciliation.
+    pub fn open_guarded_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Guarded,
+            false,
+            None,
+            Some(identity),
+            authenticate,
+        )
+    }
+
+    /// Exact signed successor handoff with supplied custody. All predecessor,
+    /// selected-head and pending-publication checks match the ordinary opener.
+    pub fn open_successor_publication_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authority: Arc<crate::pndr_publication::Authority>,
+        expected_head: Hash,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        let anchor = authority.successor_anchor().ok_or(Error::Stale)?;
+        if anchor.native_binding().head != expected_head {
+            return Err(Error::Stale);
+        }
+        authority
+            .check_owned_predecessor(keyring)
+            .map_err(publication_error)?;
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Enrolled(authority),
+            false,
+            Some(expected_head),
+            Some(identity),
+            authenticate,
+        )
+    }
+
+    /// Resume only the retained initial publication mode with supplied custody.
+    pub fn open_initial_publication_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authority: Arc<crate::pndr_publication::Authority>,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        use crate::pndr_publication::InitialPublicationMarker;
+        let mode = match crate::pndr_publication::initial_publication_marker(keyring)
+            .map_err(publication_error)?
+        {
+            InitialPublicationMarker::Absent => PublicationMode::Local,
+            InitialPublicationMarker::Guarded => PublicationMode::Guarded,
+            InitialPublicationMarker::Enrolled => PublicationMode::Enrolled(authority),
+        };
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            mode,
+            false,
+            None,
+            Some(identity),
+            authenticate,
+        )
+    }
+
     /// Create or resume only this exact purpose-tagged current initialization.
     /// The wrapping identity and writer lock must already be established by the
     /// secret adapter. No old wallet or caller-supplied public state is accepted.
@@ -998,6 +1170,23 @@ impl OpenedJointHead {
             }
         }
     }
+    /// Validate the retained guard without creating or repairing it. Used by
+    /// exact supplied-identity import continuation before any object writes.
+    pub fn validate_recovery_guard(keyring: &Path) -> Result<()> {
+        private_dir_chain(keyring)?;
+        crate::pndr_publication::validate_guarded_marker(keyring).map_err(publication_error)
+    }
+    /// Read-only admission for an already enrolled publication. This validates
+    /// the existing marker format without issuing publication authority.
+    pub fn validate_enrolled_publication_marker(keyring: &Path) -> Result<()> {
+        private_dir_chain(keyring)?;
+        match crate::pndr_publication::initial_publication_marker(keyring)
+            .map_err(publication_error)?
+        {
+            crate::pndr_publication::InitialPublicationMarker::Enrolled => Ok(()),
+            _ => Err(Error::Poisoned),
+        }
+    }
     pub fn initialize_recovery_guard(keyring: &Path) -> Result<()> {
         private_dir_chain(keyring)?;
         crate::pndr_publication::initialize_guard(keyring).map_err(publication_error)
@@ -1058,9 +1247,8 @@ impl OpenedJointHead {
             archive_length: archive.len() as u64,
         };
         let token = self.with_identity_reader(|file| {
-            let mut identity = Vec::new();
-            Read::by_ref(file)
-                .take(257)
+            let mut identity = cec_crypto::Zeroizing::new(Vec::new());
+            file.take(257)
                 .read_to_end(&mut identity)
                 .map_err(|_| Error::Io)?;
             let result = authority
@@ -1073,11 +1261,6 @@ impl OpenedJointHead {
                     archive,
                 )
                 .map_err(publication_error);
-            for byte in &mut identity {
-                unsafe {
-                    std::ptr::write_volatile(byte, 0);
-                }
-            }
             result
         })?;
         self.check_current()?;
@@ -1147,6 +1330,38 @@ impl OpenedJointHead {
         create_initial: bool,
         handoff: Option<Hash>,
     ) -> Result<Self> {
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            publication,
+            create_initial,
+            handoff,
+            None,
+            |_, _| Ok(()),
+        )
+    }
+    fn open_mode_custody(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        publication: PublicationMode,
+        create_initial: bool,
+        handoff: Option<Hash>,
+        supplied: Option<x25519::Identity>,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        if supplied.is_none() {
+            crate::local_custody::refuse_legacy(keyring)?;
+            crate::local_custody::refuse_legacy(objects)?;
+        }
+        let managed = if supplied.is_some() {
+            crate::local_custody::managed_keyring(keyring)?
+        } else {
+            false
+        };
         if !cfg!(target_os = "linux") {
             return Err(Error::Unsupported);
         }
@@ -1170,70 +1385,84 @@ impl OpenedJointHead {
         }
         let lock = open_file(&keyring.join("writer.lock"), false, 0o600, MAX_HEAD as u64)?;
         lock.try_lock().map_err(|_| Error::Busy)?;
-        let identity = open_file(&keyring.join("identity.txt"), false, 0o600, 256)?;
-        if identity.metadata().map_err(|_| Error::Io)?.len() == 0 {
-            return Err(Error::Corrupt);
-        }
-        // Never read, print or recreate the age identity in this module.
+        let identity = match supplied {
+            Some(identity) => OpeningIdentity::Supplied(identity),
+            None => {
+                let file = open_file(&keyring.join("identity.txt"), false, 0o600, 256)?;
+                if file.metadata().map_err(|_| Error::Io)?.len() == 0 {
+                    return Err(Error::Corrupt);
+                }
+                OpeningIdentity::Disk(file)
+            }
+        };
         let work = WorkCounters::default();
         let head_path = keyring.join("current-head");
-        if create_initial {
-            match fs::symlink_metadata(&head_path) {
-                Ok(_) => {
-                    let bytes =
-                        read_counted(&head_path, 0o600, MAX_HEAD, &work, ContentKind::Head)?;
+        let (bytes, present) = match fs::symlink_metadata(&head_path) {
+            Ok(_) => {
+                let bytes = read_counted(&head_path, 0o600, MAX_HEAD, &work, ContentKind::Head)?;
+                if create_initial {
                     validate_initial_selection_data(&bytes, &context, wallet)?;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // Missing selection beside protected history or staged wallet
-                    // objects is loss/rewind, never permission to start again.
-                    if fs::read_dir(&objects)
-                        .map_err(|_| Error::Io)?
-                        .next()
-                        .is_some()
+                (bytes, true)
+            }
+            Err(error) if create_initial && error.kind() == std::io::ErrorKind::NotFound => {
+                // Missing selection beside protected history or staged wallet
+                // objects is loss/rewind, never permission to start again.
+                if fs::read_dir(&objects)
+                    .map_err(|_| Error::Io)?
+                    .next()
+                    .is_some()
+                {
+                    return Err(Error::Stale);
+                }
+                for entry in fs::read_dir(&keyring).map_err(|_| Error::Io)? {
+                    let name = entry.map_err(|_| Error::Io)?.file_name();
+                    let name = name.to_str().ok_or(Error::Foreign)?;
+                    if !matches!(name, "writer.lock" | "identity.txt" | "llwr-wallet-id")
+                        && !(managed && name == crate::local_custody::MARKER)
+                        && !name.starts_with(".initial-")
                     {
                         return Err(Error::Stale);
                     }
-                    for entry in fs::read_dir(&keyring).map_err(|_| Error::Io)? {
-                        let name = entry.map_err(|_| Error::Io)?.file_name();
-                        let name = name.to_str().ok_or(Error::Foreign)?;
-                        if !matches!(name, "writer.lock" | "identity.txt" | "llwr-wallet-id")
-                            && !name.starts_with(".initial-")
-                        {
-                            return Err(Error::Stale);
-                        }
-                    }
-                    let bytes = initial_selection(&context, wallet)?;
-                    let temporary = temporary(&keyring, "initial-head");
-                    durable_counted(
-                        &temporary,
-                        &bytes,
-                        0o600,
-                        &work,
-                        ContentKind::Head,
-                        None,
-                        0,
-                        0,
-                    )?;
-                    directory_file(&keyring)?
-                        .sync_all()
-                        .map_err(|_| Error::Io)?;
-                    fs::hard_link(&temporary, &head_path).map_err(|_| Error::Io)?;
-                    directory_file(&keyring)?
-                        .sync_all()
-                        .map_err(|_| Error::Io)?;
                 }
-                Err(_) => return Err(Error::Io),
+                (initial_selection(&context, wallet)?, false)
             }
-        }
-        let bytes = read_counted(
-            &keyring.join("current-head"),
-            0o600,
-            MAX_HEAD,
-            &work,
-            ContentKind::Head,
-        )?;
+            Err(_) => return Err(Error::Io),
+        };
         let selected = decode_selection(&bytes, &context, wallet)?;
+        let selection = OpeningSelection {
+            keyring: &keyring,
+            objects: &objects,
+            bytes: &bytes,
+            present,
+            context: &context,
+            wallet,
+        };
+        if let OpeningIdentity::Supplied(identity) = &identity {
+            selection.check_current()?;
+            authenticate(&selection, identity)?;
+            selection.check_current()?;
+        }
+        if !present {
+            let temporary = temporary(&keyring, "initial-head");
+            durable_counted(
+                &temporary,
+                &bytes,
+                0o600,
+                &work,
+                ContentKind::Head,
+                None,
+                0,
+                0,
+            )?;
+            directory_file(&keyring)?
+                .sync_all()
+                .map_err(|_| Error::Io)?;
+            fs::hard_link(&temporary, &head_path).map_err(|_| Error::Io)?;
+            directory_file(&keyring)?
+                .sync_all()
+                .map_err(|_| Error::Io)?;
+        }
         let mut opened = Self {
             keyring,
             objects,
@@ -1542,7 +1771,7 @@ impl OpenedJointHead {
     /// No writer-lock FD or caller supplied authority is accepted or returned.
     pub fn with_identity_reader<T>(
         &self,
-        operation: impl FnOnce(&mut File) -> Result<T>,
+        operation: impl FnOnce(&mut dyn Read) -> Result<T>,
     ) -> Result<T> {
         self.check_current()?;
         self.with_retained_identity_reader(operation)
@@ -1552,16 +1781,27 @@ impl OpenedJointHead {
     /// while providers may already have committed the exact successor.
     fn with_retained_identity_reader<T>(
         &self,
-        operation: impl FnOnce(&mut File) -> Result<T>,
+        operation: impl FnOnce(&mut dyn Read) -> Result<T>,
     ) -> Result<T> {
         self.check_local_current()?;
-        let mut file = open_file(&self.keyring.join("identity.txt"), false, 0o600, 256)?;
-        let original = self.identity.metadata().map_err(|_| Error::Io)?;
-        let current = file.metadata().map_err(|_| Error::Io)?;
-        if original.dev() != current.dev() || original.ino() != current.ino() {
-            return Err(Error::Stale);
-        }
-        operation(&mut file)
+        let result = match &self.identity {
+            OpeningIdentity::Disk(original) => {
+                let mut file = open_file(&self.keyring.join("identity.txt"), false, 0o600, 256)?;
+                let original = original.metadata().map_err(|_| Error::Io)?;
+                let current = file.metadata().map_err(|_| Error::Io)?;
+                if original.dev() != current.dev() || original.ino() != current.ino() {
+                    return Err(Error::Stale);
+                }
+                operation(&mut file)
+            }
+            OpeningIdentity::Supplied(identity) => {
+                // age's SecretString zeroizes this temporary encoding on drop.
+                let encoded = identity.to_string();
+                operation(&mut encoded.expose_secret().as_bytes())
+            }
+        }?;
+        self.check_local_current()?;
+        Ok(result)
     }
 
     pub fn generation(&self) -> Result<u64> {
@@ -2386,9 +2626,8 @@ impl OpenedJointHead {
             _ => return Err(Error::Unsupported),
         };
         let token = self.with_retained_identity_reader(|file| {
-            let mut identity = Vec::new();
-            Read::by_ref(file)
-                .take(257)
+            let mut identity = cec_crypto::Zeroizing::new(Vec::new());
+            file.take(257)
                 .read_to_end(&mut identity)
                 .map_err(|_| Error::Io)?;
             let result = authority
@@ -2401,11 +2640,6 @@ impl OpenedJointHead {
                     archive,
                 )
                 .map_err(publication_error);
-            for byte in &mut identity {
-                unsafe {
-                    std::ptr::write_volatile(byte, 0);
-                }
-            }
             result
         })?;
         self.check_local_current()?;
@@ -2642,14 +2876,6 @@ impl OpenedJointHead {
         count(&self._lock.work.directory_syncs, 1);
         self._lock.work.io(directory.sync_all())
     }
-
-    /// Retained FD for future age adapter. Crate-private; no public identity bytes.
-    /// The adapter must not acquire writer.lock independently while this is alive.
-    #[allow(dead_code)]
-    pub(crate) fn established_identity_file(&self) -> Result<&File> {
-        self.ensure_usable()?;
-        Ok(&self.identity)
-    }
 }
 
 fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Selected> {
@@ -2877,7 +3103,6 @@ fn durable_counted(
     work.io(file.set_permissions(fs::Permissions::from_mode(mode)))?;
     work.sync_file(&file)
 }
-#[cfg(test)]
 fn read_file(path: &Path, mode: u32, max: usize) -> Result<Vec<u8>> {
     let f = open_file(path, false, mode, max as u64)?;
     let mut bytes = Vec::new();
@@ -3153,6 +3378,80 @@ mod tests {
             closure,
             objects,
         }
+    }
+
+    #[test]
+    fn custody_authentication_owns_lease_and_precedes_initial_install() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.keyring.join("current-head")).unwrap();
+        let before = fs::read_dir(&fixture.keyring).unwrap().count();
+        let result = OpenedJointHead::open_custodied(
+            &fixture.keyring,
+            &fixture.objects,
+            fixture.context.clone(),
+            fixture.wallet,
+            x25519::Identity::generate(),
+            true,
+            None,
+            |selection, _| {
+                assert!(!fixture.keyring.join("current-head").exists());
+                assert_eq!(selection.check_current(), Ok(()));
+                assert!(matches!(fixture.open(), Err(Error::Busy)));
+                Err(Error::Corrupt)
+            },
+        );
+        assert!(matches!(result, Err(Error::Corrupt)));
+        assert!(!fixture.keyring.join("current-head").exists());
+        assert_eq!(fs::read_dir(&fixture.keyring).unwrap().count(), before);
+        // A refused authenticator releases precisely its own lease.
+        drop(
+            OpenedJointHead::create_fresh(
+                &fixture.keyring,
+                &fixture.objects,
+                fixture.context.clone(),
+                fixture.wallet,
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn custody_rechecks_selection_and_disk_reader_retains_inode_guard() {
+        let fixture = Fixture::new();
+        let selected = fs::read(fixture.keyring.join("current-head")).unwrap();
+        let result = OpenedJointHead::open_custodied(
+            &fixture.keyring,
+            &fixture.objects,
+            fixture.context.clone(),
+            fixture.wallet,
+            x25519::Identity::generate(),
+            false,
+            None,
+            |_, _| {
+                fs::write(
+                    fixture.keyring.join("current-head"),
+                    b"changed-during-authentication",
+                )
+                .unwrap();
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::Stale)));
+        fs::write(fixture.keyring.join("current-head"), selected).unwrap();
+        let opened = fixture.open().unwrap();
+        let path = fixture.keyring.join("identity.txt");
+        let bytes = fs::read(&path).unwrap();
+        fs::rename(&path, fixture.keyring.join("old-identity")).unwrap();
+        durable_new(&path, &bytes, 0o600).unwrap();
+        assert_eq!(opened.with_identity_reader(|_| Ok(())), Err(Error::Stale));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            opened.with_identity_reader(|_| Ok(())),
+            Err(Error::Permissions)
+        );
+        fs::remove_file(&path).unwrap();
+        symlink("old-identity", &path).unwrap();
+        assert!(opened.with_identity_reader(|_| Ok(())).is_err());
     }
 
     #[test]
@@ -3651,7 +3950,8 @@ mod tests {
         // Errors still pass through the second live check before returning.
         for (root, height) in [(&root, 4), (&root, 3), (&store.empty_root(), 1)] {
             let before = lease.work().head_reads;
-            let result = protected_state_hashes_at(&lease, &mut store, root, 3, [0; 32], [1, height]);
+            let result =
+                protected_state_hashes_at(&lease, &mut store, root, 3, [0; 32], [1, height]);
             if height == 4 {
                 assert!(matches!(result, Err(ReplayError::Evidence)));
             } else {
@@ -3769,7 +4069,12 @@ mod tests {
         let (mut pages, root) = history_pages(&fixture);
         assert!(matches!(
             crate::incremental::protected_state_hashes_at(
-                &lease, &mut pages, &root, 3, [0; 32], [1, 1, 1]
+                &lease,
+                &mut pages,
+                &root,
+                3,
+                [0; 32],
+                [1, 1, 1]
             ),
             Err(crate::observer::ReplayError::ProtectedState)
         ));

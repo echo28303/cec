@@ -165,6 +165,31 @@ pub struct BoundKitCheckReport {
 }
 pub struct SoftwareRecoveryKitV1;
 
+/// Authenticated selected-account custody. Constructed by the coordinator after
+/// vault/allocation checks; neither a managed marker nor kit DATA creates it.
+/// Recovery requires this retained authenticated vault, not merely the password.
+pub(crate) struct ProtectedKitCustody<'a> {
+    pub(crate) vault_id: [u8; 32],
+    pub(crate) trust: &'a KitTrust,
+    pub(crate) expected: &'a ExpectedKitAccount,
+    pub(crate) credential: &'a crate::protected_worker::OriginalBackendCredential,
+    pub(crate) identity: &'a age::x25519::Identity,
+    pub(crate) records: &'a crate::protected_records::SelectedRecordKey,
+    pub(crate) authority_root: &'a Path,
+}
+
+/// Holds plaintext original inputs only on authenticated tmpfs, for exactly the
+/// lifetime of the guarded restore. It cannot be converted into a disk path.
+pub(crate) struct ProtectedKitInputs {
+    workspace: crate::protected_worker::MemoryWorkspace,
+    pub(crate) report: BoundKitCheckReport,
+}
+impl ProtectedKitInputs {
+    pub(crate) fn path(&self) -> &Path {
+        self.workspace.path()
+    }
+}
+
 fn material_hash(association: &[u8; 32], role: &[u8], bytes: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"CEC-W03-CHECKED-MATERIAL\x01");
@@ -225,6 +250,10 @@ fn valid_trust(t: &KitTrust) -> Result<()> {
     Ok(())
 }
 fn safe_path(path: &Path) -> Result<()> {
+    crate::secret_store::refuse_managed(path)?;
+    safe_path_physical(path)
+}
+fn safe_path_physical(path: &Path) -> Result<()> {
     if !path.is_absolute()
         || path
             .components()
@@ -247,6 +276,10 @@ fn safe_path(path: &Path) -> Result<()> {
 }
 fn read(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     safe_path(path)?;
+    read_physical(path, max)
+}
+fn read_physical(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    safe_path_physical(path)?;
     let m = fs::symlink_metadata(path).map_err(|_| WalletError::Permissions)?;
     if !m.is_file()
         || m.file_type().is_symlink()
@@ -273,6 +306,10 @@ fn new_directory(path: &Path) -> Result<()> {
 }
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     safe_path(path)?;
+    write_physical(path, bytes)
+}
+fn write_physical(path: &Path, bytes: &[u8]) -> Result<()> {
+    safe_path_physical(path)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -946,7 +983,7 @@ fn semantic_check(
         crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
     if matches!(
         history.profile.as_str(),
-        "nam-s12-local-v1" | "dpos-s06-local-v3"
+        "nam-s12-local-v1" | "dpos-s06-local-v3" | "wallet-w04-w05-s01b-local-v1"
     ) && (sender.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
         || checked
             .files
@@ -995,7 +1032,248 @@ fn semantic_check(
         Ok(None)
     }
 }
+fn kit_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(WalletError::Permissions),
+    }
+}
+
+fn retain_protected(
+    custody: &ProtectedKitCustody<'_>,
+    path: &Path,
+    purpose: crate::protected_records::RecordPurpose,
+    plain: &[u8],
+    max: usize,
+) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let saved = read_physical(path, max + crate::protected_records::OVERHEAD)?;
+            let actual = custody
+                .records
+                .open(path, purpose, &saved, max)
+                .map_err(|_| WalletError::Encryption)?;
+            if actual.as_slice() != plain {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let sealed = custody
+                .records
+                .seal(path, purpose, plain, max)
+                .map_err(|_| WalletError::Encryption)?;
+            write_physical(path, &sealed)?;
+        }
+        Err(_) => return Err(WalletError::Permissions),
+    }
+    Ok(())
+}
+
+fn decode_checked(raw: &[u8], trust: &KitTrust) -> Result<(Checked, Zeroizing<Vec<u8>>)> {
+    let mut r = Reader { raw, offset: 0 };
+    if r.take(MAGIC.len())? != MAGIC || r.trust()? != *trust {
+        return Err(WalletError::Network);
+    }
+    let backend = Zeroizing::new(r.blob(234)?.to_vec());
+    check_backend(&backend, trust)?;
+    let n = r.take(1)?[0] as usize;
+    if !(8..=10).contains(&n) {
+        return Err(WalletError::Artifact);
+    }
+    let mut files = Vec::with_capacity(n);
+    for _ in 0..n {
+        let role = KitFileRole::parse(r.take(1)?[0])?;
+        files.push((role, Zeroizing::new(r.blob(MAX_FILE)?.to_vec())));
+    }
+    let cipher = r.blob(65_536)?;
+    if r.offset != raw.len() {
+        return Err(WalletError::Artifact);
+    }
+    let checked = Checked { backend, files };
+    Ok((checked, Zeroizing::new(cipher.to_vec())))
+}
+
 impl SoftwareRecoveryKitV1 {
+    fn protected_worker(
+        custody: &ProtectedKitCustody<'_>,
+        pin: &ArchiveWorkerPin,
+    ) -> Result<PinnedArchiveWorker> {
+        valid_trust(custody.trust)?;
+        if custody.vault_id == [0; 32] || custody.records.vault_id() != custody.vault_id {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        custody
+            .credential
+            .with_original_kit_bytes(|raw| check_backend(raw, custody.trust))?;
+        PinnedArchiveWorker::pin_protected(&pin.path, pin.sha256, custody.authority_root)?
+            .select_protected_backend(custody.credential.duplicate_for_worker())
+    }
+    /// Preserve the exact existing inner kit format; seal the entire software
+    /// factor and independently selected card under separately bound purposes.
+    pub(crate) fn export_protected(
+        custody: &ProtectedKitCustody<'_>,
+        files: Vec<(KitFileRole, Zeroizing<Vec<u8>>)>,
+        pin: &ArchiveWorkerPin,
+        output: &Path,
+        card: &Path,
+    ) -> Result<BoundKitCheckReport> {
+        let worker = Self::protected_worker(custody, pin)?;
+        let workspace = crate::protected_worker::MemoryWorkspace::new()?;
+        let mut files = files;
+        files.sort_by_key(|p| p.0);
+        let checked = Checked {
+            backend: custody
+                .credential
+                .with_original_kit_bytes(|raw| Zeroizing::new(raw.to_vec())),
+            files,
+        };
+        let plain = manifest(custody.trust, &checked)?;
+        // Retrying an interrupted save retains its exact original inner bytes;
+        // owner-record encryption is randomized and must not replace a kit.
+        if kit_exists(output)? {
+            use crate::protected_records::{OVERHEAD, RecordPurpose};
+            let saved = custody
+                .records
+                .open(
+                    output,
+                    RecordPurpose::RecoveryKit,
+                    &read_physical(output, MAX_KIT + OVERHEAD)?,
+                    MAX_KIT,
+                )
+                .map_err(|_| WalletError::Encryption)?;
+            let (prior, _) = decode_checked(&saved, custody.trust)?;
+            if prior.backend != checked.backend || prior.files != checked.files {
+                return Err(WalletError::JournalRollback);
+            }
+            let mut card_raw = Zeroizing::new(Vec::new());
+            encode_trust(custody.trust, &mut card_raw);
+            retain_protected(custody, card, RecordPurpose::RecoveryCard, &card_raw, 233)?;
+            return Self::check_protected(custody, pin, output, card);
+        }
+        let backend = workspace.path().join("unused-selected-backend");
+        // Validate current role/context/contact/service semantics before saving.
+        semantic_check(
+            custody.trust,
+            &checked,
+            &worker,
+            &backend,
+            workspace.path(),
+            Some(custody.expected),
+        )?;
+        let cipher = worker.protect_owner_record(
+            &Original(custody.trust.original),
+            &backend,
+            &plain,
+            workspace.path(),
+        )?;
+        let mut raw = Zeroizing::new(MAGIC.to_vec());
+        encode_trust(custody.trust, &mut raw);
+        blob(&mut raw, &checked.backend)?;
+        raw.push(checked.files.len() as u8);
+        for (role, bytes) in &checked.files {
+            raw.push(*role as u8);
+            blob(&mut raw, bytes)?;
+        }
+        blob(&mut raw, &cipher)?;
+        if raw.len() > MAX_KIT {
+            return Err(WalletError::Limit);
+        }
+        let mut card_raw = Zeroizing::new(Vec::new());
+        encode_trust(custody.trust, &mut card_raw);
+        use crate::protected_records::RecordPurpose;
+        retain_protected(custody, output, RecordPurpose::RecoveryKit, &raw, MAX_KIT)?;
+        retain_protected(custody, card, RecordPurpose::RecoveryCard, &card_raw, 233)?;
+        // Success is semantic readback of the actual saved ciphertext/card.
+        Self::check_protected(custody, pin, output, card)
+    }
+    pub(crate) fn check_protected(
+        custody: &ProtectedKitCustody<'_>,
+        pin: &ArchiveWorkerPin,
+        kit: &Path,
+        card: &Path,
+    ) -> Result<BoundKitCheckReport> {
+        Ok(Self::materialize_protected(custody, pin, kit, card)?.report)
+    }
+    pub(crate) fn materialize_protected(
+        custody: &ProtectedKitCustody<'_>,
+        pin: &ArchiveWorkerPin,
+        kit: &Path,
+        card: &Path,
+    ) -> Result<ProtectedKitInputs> {
+        use crate::protected_records::{OVERHEAD, RecordPurpose};
+        let worker = Self::protected_worker(custody, pin)?;
+        let card_raw = custody
+            .records
+            .open(
+                card,
+                RecordPurpose::RecoveryCard,
+                &read_physical(card, 233 + OVERHEAD)?,
+                233,
+            )
+            .map_err(|_| WalletError::Encryption)?;
+        let mut card_reader = Reader {
+            raw: &card_raw,
+            offset: 0,
+        };
+        if card_reader.trust()? != *custody.trust || card_reader.offset != card_raw.len() {
+            return Err(WalletError::Network);
+        }
+        let raw = custody
+            .records
+            .open(
+                kit,
+                RecordPurpose::RecoveryKit,
+                &read_physical(kit, MAX_KIT + OVERHEAD)?,
+                MAX_KIT,
+            )
+            .map_err(|_| WalletError::Encryption)?;
+        let (checked, cipher) = decode_checked(&raw, custody.trust)?;
+        if !custody.credential.matches_staged(&checked.backend) {
+            return Err(WalletError::Encryption);
+        }
+        let workspace = crate::protected_worker::MemoryWorkspace::new()?;
+        let backend = workspace.path().join("software-backend");
+        let expected = manifest(custody.trust, &checked)?;
+        let actual = worker.open_owner_record(
+            &Original(custody.trust.original),
+            &backend,
+            &cipher,
+            workspace.path(),
+        )?;
+        if actual.as_slice() != expected.as_slice() {
+            return Err(WalletError::Artifact);
+        }
+        let material = semantic_check(
+            custody.trust,
+            &checked,
+            &worker,
+            &backend,
+            workspace.path(),
+            Some(custody.expected),
+        )?
+        .ok_or(WalletError::Artifact)?;
+        write(&workspace.path().join("original"), &custody.trust.original)?;
+        write(&backend, &checked.backend)?;
+        for (role, bytes) in &checked.files {
+            write(&workspace.path().join(role.file_name()), bytes)?;
+        }
+        write(
+            &workspace.path().join("kit-materialized"),
+            b"CEC-S26-ORIGINAL-INPUTS-ONLY\n",
+        )?;
+        let report = BoundKitCheckReport {
+            report: KitCheckReport {
+                kit: kit.to_owned(),
+                read_back_authenticated: true,
+                original_files: checked.files.len(),
+                transport: custody.trust.transport,
+            },
+            material,
+            roles: checked.files.iter().map(|(role, _)| *role).collect(),
+        };
+        Ok(ProtectedKitInputs { workspace, report })
+    }
     /// Inspect original public identity DATA, without claiming authenticity.
     /// Restore may use this when the user trusts custody of the original secret
     /// kit. Enrollment self-check should supply its independent original trust.
@@ -1011,6 +1289,16 @@ impl SoftwareRecoveryKitV1 {
         Ok(KitIdentity { trust: r.trust()? })
     }
     pub fn export(request: &KitExportRequest) -> Result<KitArtifact> {
+        for path in [
+            &request.software_backend,
+            &request.workspace,
+            &request.output,
+        ] {
+            crate::secret_store::refuse_managed(path)?;
+        }
+        for source in &request.files {
+            crate::secret_store::refuse_managed(&source.path)?;
+        }
         supported(&request.factor)?;
         valid_trust(&request.trust)?;
         let backend = read(&request.software_backend, 234)?;
@@ -1055,32 +1343,13 @@ impl SoftwareRecoveryKitV1 {
         request: &KitCheckRequest,
         expected_account: Option<&ExpectedKitAccount>,
     ) -> Result<(Checked, Option<CheckedKitMaterial>)> {
+        crate::secret_store::refuse_managed(&request.kit)?;
+        crate::secret_store::refuse_managed(&request.workspace)?;
+
         supported(&request.factor)?;
         valid_trust(&request.trust)?;
         let raw = read(&request.kit, MAX_KIT)?;
-        let mut r = Reader {
-            raw: &raw,
-            offset: 0,
-        };
-        if r.take(MAGIC.len())? != MAGIC || r.trust()? != request.trust {
-            return Err(WalletError::Network);
-        }
-        let backend = Zeroizing::new(r.blob(234)?.to_vec());
-        check_backend(&backend, &request.trust)?;
-        let n = r.take(1)?[0] as usize;
-        if !(8..=10).contains(&n) {
-            return Err(WalletError::Artifact);
-        }
-        let mut files = Vec::with_capacity(n);
-        for _ in 0..n {
-            let role = KitFileRole::parse(r.take(1)?[0])?;
-            files.push((role, Zeroizing::new(r.blob(MAX_FILE)?.to_vec())));
-        }
-        let cipher = r.blob(65_536)?;
-        if r.offset != raw.len() {
-            return Err(WalletError::Artifact);
-        }
-        let checked = Checked { backend, files };
+        let (checked, cipher) = decode_checked(&raw, &request.trust)?;
         let expected = manifest(&request.trust, &checked)?;
         let worker = PinnedArchiveWorker::pin(&request.worker.path, request.worker.sha256)?;
         new_directory(&request.workspace)?;
@@ -1089,7 +1358,7 @@ impl SoftwareRecoveryKitV1 {
         let actual = worker.open_owner_record(
             &Original(request.trust.original),
             &backend_path,
-            cipher,
+            &cipher,
             &request.workspace,
         )?;
         if actual.as_slice() != expected.as_slice() {
@@ -1140,6 +1409,7 @@ impl SoftwareRecoveryKitV1 {
     /// Materialize only authenticated original inputs. No raw archive import
     /// grants current writer or spending permission.
     pub fn materialize(request: &KitImportRequest) -> Result<KitArtifact> {
+        crate::secret_store::refuse_managed(&request.destination)?;
         let (checked, _) = Self::checked(&request.check, None)?;
         new_directory(&request.destination)?;
         write(

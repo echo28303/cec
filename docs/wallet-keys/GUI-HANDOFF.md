@@ -13,6 +13,18 @@ guards. A UI mode (Simple/Advanced/Expert), catalog row, imported package, displ
 balance or cached response confers no authority. W03 supplies no second financial
 engine, generic wallet facade, Tauri command or HTTP/JSON bridge for its libraries.
 
+W04/W05 S01A/S01B adds trusted Rust [local custody](LOCAL-CUSTODY.md): real
+password OR slots, explicit unprotected mode, exact transitions, selected
+financial initialization, original recovery, service protection and protected
+owner/storage consumers. `initialize` remains pre-recovery;
+`enroll → protect → save_recovery` reaches checked material before `start`.
+`SelectedOwner` contains only selected account authority. Actual same-account
+restore and password reopening retain original signed authority and guards.
+S02 now supplies the native unlock/action boundary described in
+[LOCAL-CUSTODY](LOCAL-CUSTODY.md#s02-native-interaction-and-exact-actions); no visual
+GUI or ordinary secret getter is added. Runtime and recovery evidence remain scoped to the selected
+local fixture in the S01B support summary.
+
 ## Callable surfaces and build boundaries
 
 The names below are actual Rust methods/types, not proposed transport endpoints.
@@ -115,6 +127,8 @@ client data for an already admitted daemon. `contact_payment(Command)` handles
 contact inspection/verification, quotes/estimates, activity and request inspection.
 It refuses financial Confirm/Supply/Contribute/Reserve/Continue/CreateRequest and
 Discover; use the retained-command methods or `discover_contact_payments(32)`.
+For a managed S02 session, VerifyContact and Discover also require the retained
+exact-command approval path; the read convenience methods do not supply consent.
 The Discover DTO validates 1–32, but the current owner handler executes exactly
 `MAX_ACTIVITY == 32`; it is not arbitrary-page discovery. Receiving bundles
 come from protected setup; `VerifyContact` is an explicit trust event, not
@@ -360,9 +374,12 @@ contain per-slice scope and failures/continuations.
 
 S01–S08 are implemented staged foundations, not a consumer-ready wallet. DevV1
 source and vectors remain stable; freeze decisions must preserve the exact
-committed byte contract or introduce a reviewed new version. W04/W05 protection,
-unlock, hardware/mnemonic policy, recovery/discovery UX and GUI design remain
-design-pending. Cross-platform transport, public activation, permanent enrollment
+committed byte contract or introduce a reviewed new version. W04/W05 S01A/S01B
+local password, selected owner and original recovery custody are implemented.
+S02 native unlock/action grants and the S03 Linux USB HID factor adapter are
+implemented. Physical support is qualified only for the recorded owner-selected Linux USB
+HID/libfido2 route and its Client PIN/UP/UV policy; platform
+passkeys, recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
 and real-fund use are not qualified/authorized by S09.
 
 At the selected support baseline:
@@ -396,3 +413,156 @@ must select matching immutable provider/source-including worker provenance;
 current source alone does not update a frozen executable. S09 documentation
 verification starts no services, renews no historical deadline and makes no
 new throughput, payment or recovery claim.
+
+S01B recovery retains the existing archive boundary: owner-local Pause policy,
+client receipts, optional annotations and observation caches are not added to the
+financial recovery archive. Source Pause survives normal password reopen; a
+reconstructed owner with no policy sidecar starts with the existing unpaused
+default. S02 requires fresh recovered-owner authentication and an exact explicit native
+Start displaying that actual policy, with ordinary Pause available first. Original
+commands, UNKNOWN and current floors remain unchanged.
+
+
+## Native factor handoff through S03
+
+Use `native_session::NativeWallet` as the application owner. Call `begin_open`
+before presenting a factor prompt and register its OpeningLifecycle immediately.
+The consuming NativeOpening methods perform authentication and atomic publication;
+raw synchronous factories are crate-private. Raw SelectedOwner
+construction and consumers are crate-private. The host selects the actual
+account/context, starts the owner explicitly, and receives only opaque native
+session/preview/action/consumer handles plus reviewed private projections.
+Ordinary payments approve the full current command once under a live session;
+sensitive outputs use their native destination-bound preview and fresh CURRENT
+factor. `WireAuthorization` is opaque, has no public Serde implementation and
+cannot authorize a changed action or destination. Do not bridge a raw RuntimeResponse
+union wholesale to a renderer; fixed outputs stay in their native consumers.
+
+Native factor adapters must complete the same original challenge/session/config
+binding after actual enrolled-method verification. Cancellation, unavailable
+hardware and failed authentication must leave another valid session intact.
+The gate rechecks CURRENT and interactive generation after asynchronous work;
+late success cannot undo Lock. Do not create a recently-authenticated timer,
+replace exact approval with factor success, expose prospective factor bytes, or
+use a renderer boolean to call the authenticated native path. The S03 hardware path performs real enrollment/verification; unsupported
+profiles and portable recovery scope refuse before credential creation.
+
+Bind native lifecycle notifications to `NativeLifecycle::notify` immediately,
+including while a factor prompt is open; service `finish_pending_cleanup` and
+respect cleanup status. Multiple wallet windows are counted natively. Default
+session timers remain absent. The current tests exercise the adapter and native
+Linux processes; actual OS event/clipboard subscriptions require their own
+observed evidence. A trusted secret sink must be finite, nonblocking, avoid gate
+reentry, close reveal on revoke and conditionally clean only its own clipboard
+content. Native output/Observer/annotation close methods free ephemeral handles
+without deleting retained private evidence.
+
+Normal reopen uses original client records and query-first continuation. It
+never treats missing replies, locked windows or failed prompts as cancellation,
+refund or authority for replacement IDs. Recovery remains existing-vault dependent;
+only fresh authenticated recovered selection plus actual-policy preview and
+explicit Start admits new interaction. Pause is a separate operational choice.
+
+
+### S04 adapter seam and S03 limits
+
+The native security-key provider is
+[`native_hardware`](../../crates/cec-wallet/src/native_hardware.rs); the session
+adapter owns enrollment and assertion lifetimes. Use backend-owned hardware
+opening/action methods, not a renderer-supplied credential result. Register the
+original opening lifecycle before the native prompt; later operations use the
+existing wallet lifecycle/session/action. Each sensitive action obtains a new
+ceremony and actual CURRENT authentication. Generic password entrypoints cannot
+be used to replay a hardware-opening result as later fresh authentication.
+
+Hardware method descriptions name local-vault scope. The fixed native development
+RP is `cec-wallet-local.dev.invalid`, with dedicated non-discoverable ES256,
+ordinary hmac-secret, USB HID, touch and existing Client PIN verification. The PIN
+belongs only in the trusted hidden native terminal prompt. Errors distinguish
+absence, unsupported capability, PIN prerequisite/rejection/block, cancellation,
+deadline, I/O, wrong credential/context and uncertain enrollment (with redacted
+stage/cause and optional scalar provider status), and distinguish local PIN
+input refusal from authenticator PIN status, without exposing
+PINs, credential IDs, provider outputs or keys. Never automatically retry PINs or
+an uncertain registration. A pending candidate resumes only its original saved
+descriptor, mutation and generation, with fresh CURRENT and candidate verification.
+
+See [local custody](LOCAL-CUSTODY.md#s03-native-local-security-key) for wrapping,
+readback and cancellation ownership, and the support S03 report for the observed
+device/library/firmware and actual physical evidence. Local removal affects the
+selected slot only. It does not delete device credentials or revoke copied vaults.
+This seam does not qualify browser origins, synced/platform passkeys, portable
+recovery, NFC, hardware transaction signing or another desktop. S04 must define
+its own real provider and origin binding while preserving these native gates.
+
+
+S03 physical qualification passed on the owner-selected USB key identified in
+[local custody](LOCAL-CUSTODY.md#s03-native-local-security-key), including actual
+financial custody through `initialize_hardware`, independent-process key-only
+reopening and exact saved-candidate continuation. The initial failed key attempt
+and all interrupted results remain retained; they are not relabeled as successes.
+The coordinator exposes local method scope and typed errors, keeps transient
+factor material inside one owned operation, and requires a new ceremony for
+later sensitive actions. Native host event subscriptions, NFC, other desktops,
+synced/platform passkeys and portable recovery are not qualified by this result.
+
+### S04 trusted development passkey adapter
+
+The dedicated [passkey provider](../../crates/cec-wallet/src/native_passkey.rs)
+and [packaged broker](../../crates/cec-wallet/passkey-broker/) extend the same
+native opening/action boundary. This is a trusted Chrome/GPM ceremony component,
+separate from ordinary wallet rendering. Its transient PRF output is encrypted
+directly to Rust; ordinary application DTOs cannot construct passkey material or
+receive the launch capability. Use native passkey opening and exact-action APIs,
+with the original lifecycle registered before prompts. Each later sensitive
+action freshly authenticates actual CURRENT. Do not expose the Rust credential
+union, broker file access or general loopback HTTP access to an ordinary renderer.
+
+[The S04 custody contract](LOCAL-CUSTODY.md#s04-development-passkey-boundary)
+describes direct passkey-only creation/Protect, independent OR methods, exact
+receipt/candidate continuation, cancellation cleanup and scoped removal. The RP
+is disposable-development `localhost`, with one native-retained exact loopback
+origin per ceremony. It is not an exclusive production RP. Owner account
+readiness belongs in provider-owned UI before a finite action; a browser support
+Boolean does not establish GPM readiness, PRF capability or financial custody.
+
+Whole S04 qualification remains incomplete until the support S04 report records
+real GPM saved-candidate decryption, separate-process selected financial reopening
+and a fresh exact action. Component checks, virtual authenticators and retained
+S03 hardware evidence cannot supply that claim. Portable package enrollment,
+destination recovery and S05 remain outside this local adapter.
+
+S04's first intended GPM registration was cancelled at initial provider PIN setup;
+no usable receipt or custody selection exists, and provider creation remains
+UNKNOWN. Keep that original intent and profile private. Redacted stage/cause
+diagnostics added afterward cannot reconstruct its original native cause. A new
+independent enrollment requires explicit authority rather than automatic retry.
+Later owner-authorized GPM03 established saved-candidate decryption and genuine
+selected financial reopening. Consult the support S04 report for each remaining
+check and its actual scope before building on this adapter.
+
+The subsequent USB/NFC-key browser-PRF result is retained separately and does not
+qualify GPM. Its successful password removal at an expected-cancel check remains
+committed; a fixture assertion cannot roll it back. The later GPM03 case used
+fresh private custody after USB-key removal and owner confirmation of GPM. Its
+intended provider Cancel also returned success and committed password removal.
+Continue its exact selected state; do not repeat creation or that mutation.
+Use the CEC page's Cancel before Continue to demonstrate broker cancellation
+without racing immediate provider completion. Preserve each failed observation.
+
+For the real provider-cancellation check, approve the initial opening, return to
+the native terminal for readiness, then Continue and cancel the next Google PIN
+prompt. The following fresh assertion for the same exact action must succeed
+within its original deadline. Preserve typed cancellation ambiguity and record
+the owner's actual UI observation separately; either closed cancellation label
+is valid refusal evidence, while unexpected success must be reconciled.
+
+
+S04's local Linux Chrome157/GPM route is qualified at the scope recorded in the
+support S04 report: actual saved readback, separate-process genuine financial
+reopening, fresh exact authority, cancellation/refusal, local removal and the
+one exact interrupted AddPasskey continuation. The controlled signed-out profile
+proved refusal when the enrolled GPM credential was not offered; it did not test
+a provider outage. All owned processes stopped; failed/UNKNOWN history and the
+private GPM profile remain retained. S05 can use this tested local method contract;
+portable enrollment/destination decryption remain separate work.

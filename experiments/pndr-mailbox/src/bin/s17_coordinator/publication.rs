@@ -817,6 +817,10 @@ fn checked_committed_replay(
 pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     if capacity == w::Capacity::DposI5LocalV1 {
         return work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+            || work.as_os_str()
+                == Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT)
+                    .join("p/send")
+                    .as_os_str()
             || [l::PRIVATE_DPOS_P10, l::PRIVATE_DPOS_P11]
                 .into_iter()
                 .any(|root| work.as_os_str() == Path::new(root).join("p/send").as_os_str())
@@ -1098,6 +1102,10 @@ mod successor_tests {
     fn dpos_s06_bob_successor_requires_exact_pair_epoch_grants_and_head() {
         check_original_pair_successor(l::PRIVATE_DPOS_S06_PREFLIGHT);
         check_original_pair_successor(l::PRIVATE_DPOS_S06);
+    }
+    #[test]
+    fn authenticated_s01b_successor_requires_exact_original_pair_epoch_grants_and_head() {
+        check_original_pair_successor(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT);
     }
     #[test]
     fn authenticated_nam_s12_bob_successor_requires_exact_pair_epoch_grants_and_head() {

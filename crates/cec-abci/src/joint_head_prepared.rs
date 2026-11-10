@@ -108,8 +108,7 @@ impl OpenedJointHead {
     fn with_intent_owner<T>(&self, operation: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
         self.with_retained_identity_reader(|file| {
             let mut secret = Zeroizing::new(Vec::new());
-            Read::by_ref(file)
-                .take(257)
+            file.take(257)
                 .read_to_end(&mut secret)
                 .map_err(|_| Error::Io)?;
             if secret.is_empty() || secret.len() > 256 {

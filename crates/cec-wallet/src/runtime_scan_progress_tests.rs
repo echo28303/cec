@@ -95,6 +95,7 @@ fn actual_actor_counts_progress_and_returns_to_idle_with_command_fairness() {
             .control
             .send(ActorMessage {
                 command: TypedRuntimeCommand::Status,
+                authorization: None,
                 reply: tx,
             })
             .unwrap();
