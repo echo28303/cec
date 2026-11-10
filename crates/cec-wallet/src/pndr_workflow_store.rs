@@ -324,6 +324,12 @@ pub(crate) struct SwapClaimRecoveryState {
     grant_digest: Id,
     mode: crate::swap_monitor::Mode,
 }
+/// Retained effective recovery row and whether it is a fixed retained child.
+/// This DATA tuple conveys no permission to resume work.
+pub(crate) type SwapClaimRecoveryData = (
+    Option<(SwapClaimRecoveryConsumed, SwapClaimRecoveryState)>,
+    bool,
+);
 /// At most one separately retained replacement of a lost startup RAM permit.
 /// The original consumed row and its selected mode are never overwritten.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1212,13 +1218,7 @@ impl WalletStore {
         &mut self,
         native: &Id,
     ) -> Result<Option<(SwapClaimRecoveryConsumed, SwapClaimRecoveryState)>> {
-        if let Some((row, state)) = self.pndr_swap_claim_recovery_unknown_reissue(native)? {
-            return Ok(Some((row.consumed, state)));
-        }
-        match self.pndr_swap_claim_recovery_reissue(native)? {
-            Some((row, state)) => Ok(Some((row.consumed, state))),
-            None => self.pndr_swap_claim_recovery_original(native),
-        }
+        self.swap_claim_recovery_data(native).map(|(row, _)| row)
     }
     /// Observe consumed recovery lineage once. Modes, elapsed clocks and
     /// output work do not erase retained consumption or authorize another job.
@@ -1226,44 +1226,46 @@ impl WalletStore {
         &mut self,
         native: &Id,
     ) -> Result<(bool, bool)> {
+        self.swap_claim_recovery_data(native)
+            .map(|(row, reissued)| (row.is_some(), reissued))
+    }
+    /// One fresh selected DATA read shared by effective-row and presence
+    /// callers. It returns retained facts, never a writer or recovery permit.
+    fn swap_claim_recovery_data(&mut self, native: &Id) -> Result<SwapClaimRecoveryData> {
         self.ensure_committed()?;
         if !self.synchronizing()
             && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
         {
             let selected = frozen.selection_hash();
             let generation = frozen.generation();
-            let presence = frozen.swap_claim_recovery_presence(&context, wallet, native)?;
+            let data = frozen.swap_claim_recovery_data(&context, wallet, native)?;
             self.engine
                 .check_selected_send_audit(selected, generation, &context, wallet)?;
-            return Ok(presence);
+            return Ok(data);
         }
-        self.swap_claim_recovery_presence_rows(native, None)
+        self.swap_claim_recovery_data_rows(native, None)
     }
-    fn swap_claim_recovery_presence_rows(
+    fn swap_claim_recovery_data_rows(
         &mut self,
         native: &Id,
         expected_wallet: Option<Id>,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<SwapClaimRecoveryData> {
         // Each child getter validates all its predecessors. Stop after the
         // first present lineage so its preparation is authenticated only once.
         let (consumed, reissued) =
-            if let Some((row, _)) = self.pndr_swap_claim_recovery_unknown_reissue(native)? {
-                (Some(row.consumed), true)
-            } else if let Some((row, _)) = self.pndr_swap_claim_recovery_reissue(native)? {
-                (Some(row.consumed), true)
+            if let Some((row, state)) = self.pndr_swap_claim_recovery_unknown_reissue(native)? {
+                (Some((row.consumed, state)), true)
+            } else if let Some((row, state)) = self.pndr_swap_claim_recovery_reissue(native)? {
+                (Some((row.consumed, state)), true)
             } else {
-                (
-                    self.pndr_swap_claim_recovery_original(native)?
-                        .map(|(row, _)| row),
-                    false,
-                )
+                (self.pndr_swap_claim_recovery_original(native)?, false)
             };
-        if let Some(row) = consumed.as_ref()
+        if let Some((row, _)) = consumed.as_ref()
             && expected_wallet.is_some_and(|wallet| row.grant.completion.authority.wallet != wallet)
         {
             return Err(WalletError::History);
         }
-        Ok((consumed.is_some(), reissued))
+        Ok((consumed, reissued))
     }
     pub(crate) fn pndr_reissue_swap_claim_recovery(
         &mut self,
@@ -3029,16 +3031,17 @@ pub(crate) fn check_swap_claim_recovery_permit_data(
     data.check_owner_recovery_permit_rows(permit, operation)
 }
 
-/// One immutable metadata observation; no clock, unsigned-work or permit check.
-pub(crate) fn swap_claim_recovery_presence_data(
+/// One immutable recovery DATA read; no clock, unsigned-work or permit check.
+pub(crate) fn swap_claim_recovery_data(
     reader: crate::indexed_store::IndexedStore,
     context: &cec_abci::joint_head::Context,
     wallet: Id,
     native: &Id,
-) -> Result<(bool, bool)> {
+) -> Result<SwapClaimRecoveryData> {
     let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
     data.check_workflow_audit_context(context)?;
-    data.swap_claim_recovery_presence_rows(native, Some(wallet))
+    // Call raw rows, never the fresh-selected public wrapper recursively.
+    data.swap_claim_recovery_data_rows(native, Some(wallet))
 }
 
 #[cfg(test)]
@@ -3143,9 +3146,29 @@ pub(crate) mod tests {
         native: &Id,
         fault: u8,
     ) -> Result<(bool, bool)> {
-        claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
-            frozen.swap_claim_recovery_presence(context, wallet, native)
-        })
+        let (row, reissued) =
+            claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+                frozen.swap_claim_recovery_data(context, wallet, native)
+            })?;
+        if fault != 4 {
+            // The fresh-selected DATA result must preserve every consumed and
+            // mode field, not merely report matching presence booleans.
+            let expected = store.swap_claim_recovery_data_rows(native, Some(wallet))?;
+            assert!(row == expected.0 && reissued == expected.1);
+            assert!(row == store.pndr_swap_claim_recovery(native)?);
+        } else {
+            assert!(
+                row.as_ref()
+                    .unwrap()
+                    .0
+                    .grant
+                    .completion
+                    .local_remaining()
+                    .is_none()
+            );
+            assert!(reissued);
+        }
+        Ok((row.is_some(), reissued))
     }
     pub(crate) fn claim_recovery_data_case(
         store: &mut WalletStore,

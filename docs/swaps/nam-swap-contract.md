@@ -778,14 +778,15 @@ old software selection and clocks. Successful Claim completion still requires
 the exact 40-CEC payout, only that payout paying 39 CEC to Alice plus fee 1,
 and the original three-effect accounting and signed final replay.
 
-A Swap Claim permit check may use the existing immutable selected-reader audit
-scope to validate its complete DATA once. Both live edges still authenticate
-the same selection, generation, network context, wallet and current writer;
-expiry is checked again after the DATA traversal. Original and child history,
-mode, preparation and unsigned-state checks remain. The read-only snapshot
-returns no capability and cannot be reused across requests. Administrative
-recovery and the independent pre-/post-preparation service checks retain their
-existing boundaries.
+Effective Swap Claim recovery records and their presence flags share one
+immutable selected-reader DATA scope. Both live edges authenticate the same
+selection, generation, network context, wallet and current writer. Every
+original/child, mode and preparation join remains; historical, component and
+unsupported readers retain their existing scalar path. The snapshot returns
+DATA without a capability and cannot be reused across requests. Permit and
+effect callers retain their separate mode, unsigned-work and expiry checks,
+including expiry after the permit DATA traversal. Administrative recovery and
+the independent pre-/post-preparation service checks remain unchanged.
 
 ## Selected S04 local scope and evidence boundary
 
