@@ -52,6 +52,26 @@ fn save(path: &Path, value: &impl serde::Serialize) -> Check {
         ck(setup::write_new(path, &bytes), "PRIVATE_WRITE")
     }
 }
+fn unused_capture_label(root: &Path, base: &str) -> Check<String> {
+    for attempt in 0..256 {
+        let label = if attempt == 0 {
+            base.to_owned()
+        } else {
+            format!("{base}-attempt-{attempt}")
+        };
+        // Labels serve both actor capture families and standalone JSON reports.
+        if !root.join(format!("{label}.json")).exists()
+            && !root.join(format!("{label}-config.json")).exists()
+            && !root.join(format!("{label}-actor.json")).exists()
+            && !root.join(format!("{label}-before.json")).exists()
+            && !root.join(format!("{label}-after.json")).exists()
+        {
+            return Ok(label);
+        }
+    }
+    Err("FINITE_CAPTURE_LIMIT".into())
+}
+
 fn hash(value: &str) -> Check<Id> {
     ck(ck(hex::decode(value), "HEX")?.try_into(), "HEX_LENGTH")
 }
@@ -3461,21 +3481,7 @@ impl Run {
         result
     }
     fn unused_label(&self, base: &str) -> Check<String> {
-        for attempt in 0..256 {
-            let label = if attempt == 0 {
-                base.to_owned()
-            } else {
-                format!("{base}-attempt-{attempt}")
-            };
-            if !self.root.join(format!("{label}-config.json")).exists()
-                && !self.root.join(format!("{label}-actor.json")).exists()
-                && !self.root.join(format!("{label}-before.json")).exists()
-                && !self.root.join(format!("{label}-after.json")).exists()
-            {
-                return Ok(label);
-            }
-        }
-        Err("FINITE_CAPTURE_LIMIT".into())
+        unused_capture_label(&self.root, base)
     }
     fn contacts(&self) -> Check {
         for n in 0..3 {
@@ -7682,6 +7688,66 @@ fn swaps_s08_c2_native_ready_preserves_c1_and_uses_distinct_current_bounds() {
         action
     ));
     assert_eq!(marker["original_deadline"]["deadline_monotonic_ns"], 1);
+}
+
+#[test]
+fn unused_label_preserves_existing_plain_json_capture() {
+    use std::os::unix::fs::DirBuilderExt;
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("cec-native-capture-label-{}", hex::encode(nonce))),
+    );
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch.0)
+        .unwrap();
+    let root = &scratch.0;
+    let base = "unit4-consumption-reconciliation";
+    assert_eq!(unused_capture_label(root, base).unwrap(), base);
+    let original = root.join(format!("{base}.json"));
+    save(&original, &json!({"current_height":1614})).unwrap();
+    let retained = std::fs::read(&original).unwrap();
+    let next = unused_capture_label(root, base).unwrap();
+    assert_eq!(next, format!("{base}-attempt-1"));
+    save(
+        &root.join(format!("{next}.json")),
+        &json!({"current_height":1615}),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), retained);
+    assert!(root.join(format!("{base}-attempt-1.json")).exists());
+    save(
+        &root.join(format!("{base}-attempt-2-config.json")),
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        unused_capture_label(root, base).unwrap(),
+        format!("{base}-attempt-3")
+    );
+    for attempt in 0..256 {
+        let label = if attempt == 0 {
+            base.to_owned()
+        } else {
+            format!("{base}-attempt-{attempt}")
+        };
+        let path = root.join(format!("{label}.json"));
+        if !path.exists() {
+            save(&path, &json!({})).unwrap();
+        }
+    }
+    assert_eq!(
+        unused_capture_label(root, base).unwrap_err(),
+        "FINITE_CAPTURE_LIMIT"
+    );
+    assert_eq!(std::fs::read(&original).unwrap(), retained);
 }
 
 #[test]

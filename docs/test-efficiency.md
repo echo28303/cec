@@ -205,3 +205,5 @@ release deadline comes from the successor action bounds while the immutable
 original policy retains its expired deadline. Also check the authenticated signed
 first-reveal deadline independently. A refused headroom gate ends through normal
 stop and preserves the request, original inputs and reservations.
+
+Capture label allocation treats plain `{label}.json` records as occupied alongside actor config, before/after and terminal reports. A repeated query appends a new attempt filename; immutable save must never overwrite the earlier authenticated query.
