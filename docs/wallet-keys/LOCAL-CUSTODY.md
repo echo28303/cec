@@ -678,3 +678,11 @@ before removing only that launch's matching hostname/PID `SingletonLock` symlink
 Foreign locks, regular files and provider/profile data remain untouched. Preflight
 still refuses arbitrary existing profile ownership; cleanup does not become a
 credential reset or a general stale-lock repair path.
+
+`CollectedClientData` is an extensible WebAuthn dictionary, including Chrome's
+GREASE fields. Native parsing tolerates unknown keys/reordering after bounded,
+duplicate-aware object validation (4096 bytes, depth8, 32 entries per container,
+128 values). Required context fields remain exact, and the original raw bytes
+remain covered by signature/hash/AAD. This does not make broker completion DTOs
+extensible; their closed phase schemas remain unchanged. See
+[WebAuthn collected client data](https://www.w3.org/TR/webauthn-3/#dictdef-collectedclientdata).

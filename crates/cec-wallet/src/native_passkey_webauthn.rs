@@ -4,7 +4,6 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ClientData {
     #[serde(rename = "type")]
     kind: String,
@@ -13,10 +12,208 @@ struct ClientData {
     #[serde(rename = "crossOrigin", default)]
     cross_origin: bool,
 }
-fn client_data(bytes: &[u8], kind: &str, challenge: &[u8; 32], origin: &str) -> Result<()> {
-    if bytes.is_empty() || bytes.len() > 4096 {
-        return Err(Error::WrongCredential);
+// CollectedClientData is extensible (including Chrome GREASE). Validate its
+// bounded JSON structure and decoded duplicate keys before reading known fields;
+// unknown values never become authority or replace the exact signed raw bytes.
+const MAX_CLIENT_DATA: usize = 4096;
+const MAX_CLIENT_DEPTH: u8 = 8;
+const MAX_CLIENT_CONTAINER: usize = 32;
+const MAX_CLIENT_VALUES: usize = 128;
+struct ClientJson<'a> {
+    bytes: &'a [u8],
+    position: usize,
+    values: usize,
+}
+impl<'a> ClientJson<'a> {
+    fn whitespace(&mut self) {
+        while self
+            .bytes
+            .get(self.position)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            self.position += 1;
+        }
     }
+    fn consume(&mut self, byte: u8) -> Result<()> {
+        self.whitespace();
+        if self.bytes.get(self.position) != Some(&byte) {
+            return Err(Error::WrongCredential);
+        }
+        self.position += 1;
+        Ok(())
+    }
+    fn string(&mut self) -> Result<String> {
+        self.whitespace();
+        let start = self.position;
+        self.consume(b'"')?;
+        loop {
+            match self.bytes.get(self.position).copied() {
+                Some(b'"') => {
+                    self.position += 1;
+                    return serde_json::from_slice(&self.bytes[start..self.position])
+                        .map_err(|_| Error::WrongCredential);
+                }
+                Some(b'\\') => {
+                    self.position += 1;
+                    if self.bytes.get(self.position).is_none() {
+                        return Err(Error::WrongCredential);
+                    }
+                    self.position += 1;
+                }
+                Some(byte) if byte >= 0x20 => self.position += 1,
+                _ => return Err(Error::WrongCredential),
+            }
+        }
+    }
+    fn digits(&mut self) -> Result<()> {
+        let start = self.position;
+        while self
+            .bytes
+            .get(self.position)
+            .is_some_and(u8::is_ascii_digit)
+        {
+            self.position += 1;
+        }
+        if self.position == start {
+            return Err(Error::WrongCredential);
+        }
+        Ok(())
+    }
+    fn number(&mut self) -> Result<()> {
+        if self.bytes.get(self.position) == Some(&b'-') {
+            self.position += 1;
+        }
+        match self.bytes.get(self.position) {
+            Some(b'0') => self.position += 1,
+            Some(b'1'..=b'9') => self.digits()?,
+            _ => return Err(Error::WrongCredential),
+        }
+        if self.bytes.get(self.position) == Some(&b'.') {
+            self.position += 1;
+            self.digits()?;
+        }
+        if self
+            .bytes
+            .get(self.position)
+            .is_some_and(|b| matches!(b, b'e' | b'E'))
+        {
+            self.position += 1;
+            if self
+                .bytes
+                .get(self.position)
+                .is_some_and(|b| matches!(b, b'+' | b'-'))
+            {
+                self.position += 1;
+            }
+            self.digits()?;
+        }
+        Ok(())
+    }
+    fn value(&mut self, depth: u8) -> Result<()> {
+        if depth > MAX_CLIENT_DEPTH || self.values >= MAX_CLIENT_VALUES {
+            return Err(Error::WrongCredential);
+        }
+        self.values += 1;
+        self.whitespace();
+        match self.bytes.get(self.position).copied() {
+            Some(b'{') => {
+                self.position += 1;
+                self.whitespace();
+                if self.bytes.get(self.position) == Some(&b'}') {
+                    self.position += 1;
+                    return Ok(());
+                }
+                let mut keys = std::collections::BTreeSet::new();
+                loop {
+                    if keys.len() >= MAX_CLIENT_CONTAINER {
+                        return Err(Error::WrongCredential);
+                    }
+                    let key = self.string()?;
+                    // This slice permits top-level ceremonies only. Presence of
+                    // topOrigin (including null) cannot silently become unknown.
+                    if (depth == 0 && key == "topOrigin") || !keys.insert(key) {
+                        return Err(Error::WrongCredential);
+                    }
+                    self.consume(b':')?;
+                    self.value(depth + 1)?;
+                    self.whitespace();
+                    match self.bytes.get(self.position) {
+                        Some(b'}') => {
+                            self.position += 1;
+                            break;
+                        }
+                        Some(b',') => self.position += 1,
+                        _ => return Err(Error::WrongCredential),
+                    }
+                }
+                Ok(())
+            }
+            Some(b'[') => {
+                self.position += 1;
+                self.whitespace();
+                if self.bytes.get(self.position) == Some(&b']') {
+                    self.position += 1;
+                    return Ok(());
+                }
+                let mut count = 0;
+                loop {
+                    if count >= MAX_CLIENT_CONTAINER {
+                        return Err(Error::WrongCredential);
+                    }
+                    count += 1;
+                    self.value(depth + 1)?;
+                    self.whitespace();
+                    match self.bytes.get(self.position) {
+                        Some(b']') => {
+                            self.position += 1;
+                            break;
+                        }
+                        Some(b',') => self.position += 1,
+                        _ => return Err(Error::WrongCredential),
+                    }
+                }
+                Ok(())
+            }
+            Some(b'"') => self.string().map(|_| ()),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(first @ (b't' | b'f' | b'n')) => {
+                let literal: &[u8] = match first {
+                    b't' => b"true",
+                    b'f' => b"false",
+                    _ => b"null",
+                };
+                if self.bytes.get(self.position..self.position + literal.len()) != Some(literal) {
+                    return Err(Error::WrongCredential);
+                }
+                self.position += literal.len();
+                Ok(())
+            }
+            _ => Err(Error::WrongCredential),
+        }
+    }
+    fn validate(bytes: &'a [u8]) -> Result<()> {
+        if bytes.is_empty() || bytes.len() > MAX_CLIENT_DATA {
+            return Err(Error::WrongCredential);
+        }
+        let mut parser = Self {
+            bytes,
+            position: 0,
+            values: 0,
+        };
+        parser.whitespace();
+        if parser.bytes.get(parser.position) != Some(&b'{') {
+            return Err(Error::WrongCredential);
+        }
+        parser.value(0)?;
+        parser.whitespace();
+        if parser.position != bytes.len() {
+            return Err(Error::WrongCredential);
+        }
+        Ok(())
+    }
+}
+fn client_data(bytes: &[u8], kind: &str, challenge: &[u8; 32], origin: &str) -> Result<()> {
+    ClientJson::validate(bytes)?;
     let c: ClientData = serde_json::from_slice(bytes).map_err(|_| Error::WrongCredential)?;
     if c.kind != kind
         || c.origin != origin
@@ -301,6 +498,9 @@ mod tests {
     fn client(kind: &str, challenge: &[u8; 32]) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({"type":kind,"challenge":broker::b64(challenge),"origin":"http://localhost:43210","crossOrigin":false})).unwrap()
     }
+    fn extensible_client(kind: &str, challenge: &[u8; 32]) -> Vec<u8> {
+        format!(r#"{{"origin":"http://localhost:43210","other_keys_can_be_added_here":"browser extensibility exercise","future":{{"nested":[true,null,{{"label":"value","number":1e400}}]}},"crossOrigin":false,"challenge":"{}","type":"{kind}"}}"#,broker::b64(challenge)).into_bytes()
+    }
     fn signed_auth(
         key: &p256::ecdsa::SigningKey,
         client: &[u8],
@@ -338,7 +538,7 @@ mod tests {
         attestation.extend_from_slice(b"\x67attStmt\xa0");
         let (created, aaguid) = registration(
             &d.credential,
-            &client("webauthn.create", &challenge),
+            &extensible_client("webauthn.create", &challenge),
             &attestation,
             &challenge,
             "http://localhost:43210",
@@ -440,6 +640,148 @@ mod tests {
         assert!(CborReader(&[0xa2, 1, 2, 1, 3]).value(0).is_err());
         assert!(CborReader(&[0xbf, 0xff]).value(0).is_err());
         assert!(CborReader(&[0x18, 1]).value(0).is_err());
+    }
+    #[test]
+    fn extensible_client_data_real_signature_covers_original_grease_nested_and_reordering() {
+        let key = p256::ecdsa::SigningKey::from_bytes((&[1; 32]).into()).unwrap();
+        let descriptor = PasskeyDescriptor::test_fixture([1; 32], [2; 16], 3);
+        let challenge = [4; 32];
+        let bytes = extensible_client("webauthn.get", &challenge);
+        let (auth, signature) = signed_auth(&key, &bytes, 0x1d, 1);
+        assert!(
+            assertion(
+                &descriptor,
+                &descriptor.credential,
+                &descriptor.user,
+                &bytes,
+                &auth,
+                &signature,
+                &challenge,
+                "http://localhost:43210",
+                None
+            )
+            .is_ok()
+        );
+        // Identical known fields cannot excuse a different signed transcript.
+        let changed = String::from_utf8(bytes.clone())
+            .unwrap()
+            .replace("value", "different");
+        assert!(
+            client_data(
+                changed.as_bytes(),
+                "webauthn.get",
+                &challenge,
+                "http://localhost:43210"
+            )
+            .is_ok()
+        );
+        assert!(
+            assertion(
+                &descriptor,
+                &descriptor.credential,
+                &descriptor.user,
+                changed.as_bytes(),
+                &auth,
+                &signature,
+                &challenge,
+                "http://localhost:43210",
+                None
+            )
+            .is_err()
+        );
+        let reordered = client("webauthn.get", &challenge);
+        assert!(
+            assertion(
+                &descriptor,
+                &descriptor.credential,
+                &descriptor.user,
+                &reordered,
+                &auth,
+                &signature,
+                &challenge,
+                "http://localhost:43210",
+                None
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn extensible_client_data_rejects_duplicates_context_trailing_and_explicit_limits() {
+        let challenge = [4; 32];
+        let base = String::from_utf8(client("webauthn.get", &challenge)).unwrap();
+        let prefix = base.strip_suffix('}').unwrap();
+        let accepts = |bytes: &[u8]| {
+            client_data(bytes, "webauthn.get", &challenge, "http://localhost:43210").is_ok()
+        };
+        let positional = serde_json::to_vec(&serde_json::json!([
+            "webauthn.get",
+            broker::b64(&challenge),
+            "http://localhost:43210",
+            false
+        ]))
+        .unwrap();
+        assert!(!accepts(&positional));
+        for extra in [
+            r#""type":"webauthn.get""#,
+            r#""\u0074ype":"webauthn.get""#,
+            r#""unknown":1,"unknown":2"#,
+            r#""future":{"a":1,"\u0061":2}"#,
+            r#""topOrigin":null"#,
+            r#""topOrigin":"http://localhost:43210""#,
+        ] {
+            assert!(!accepts(format!("{prefix},{extra}}}").as_bytes()));
+        }
+        let good = extensible_client("webauthn.get", &challenge);
+        assert!(accepts(&good));
+        for changed in [
+            String::from_utf8(good.clone())
+                .unwrap()
+                .replace("\"crossOrigin\":false", "\"crossOrigin\":true"),
+            String::from_utf8(good.clone())
+                .unwrap()
+                .replace("http://localhost:43210", "http://localhost:43211"),
+            String::from_utf8(good.clone())
+                .unwrap()
+                .replace("webauthn.get", "webauthn.create"),
+        ] {
+            assert!(!accepts(changed.as_bytes()));
+        }
+        assert!(!accepts(format!("{base}{{}}").as_bytes()));
+        let mut exact = base.as_bytes().to_vec();
+        exact.resize(MAX_CLIENT_DATA, b' ');
+        assert!(accepts(&exact));
+        exact.push(b' ');
+        assert!(!accepts(&exact));
+        let too_deep = format!(
+            "{}null{}",
+            "[".repeat(MAX_CLIENT_DEPTH as usize),
+            "]".repeat(MAX_CLIENT_DEPTH as usize)
+        );
+        assert!(!accepts(
+            format!("{prefix},\"future\":{too_deep}}}").as_bytes()
+        ));
+        let too_many = std::iter::repeat_n("null", MAX_CLIENT_CONTAINER + 1)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(!accepts(
+            format!("{prefix},\"future\":[{too_many}]}}").as_bytes()
+        ));
+        let members = (0..MAX_CLIENT_CONTAINER + 1)
+            .map(|n| format!("\"k{n}\":null"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(!accepts(
+            format!("{prefix},\"future\":{{{members}}}}}").as_bytes()
+        ));
+        let row = std::iter::repeat_n("null", MAX_CLIENT_CONTAINER)
+            .collect::<Vec<_>>()
+            .join(",");
+        let many_values = std::iter::repeat_n(format!("[{row}]"), 4)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(!accepts(
+            format!("{prefix},\"future\":[{many_values}]}}").as_bytes()
+        ));
     }
     #[test]
     fn client_context_rejects_cross_origin_duplicate_and_wrong_challenge() {
