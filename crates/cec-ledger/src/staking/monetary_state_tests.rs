@@ -1231,6 +1231,111 @@ fn stage_move_data(
     outputs
 }
 
+/// COMPONENT DATA only. P5 separately exercises H+1 through genuine owner and
+/// evidence ingress. New admission exclusion must not rewrite an emitted move.
+#[test]
+fn s07_p5_destination_exclusion_preserves_emitted_move_order() {
+    const REWARD: u64 = 4_000_000;
+    for evidence_height in [4, 6, 7] {
+        let mut state = initial();
+        let old = state
+            .initial_metadata(monetary_fixture().delegator)
+            .unwrap();
+        let destination = state
+            .pool_ids()
+            .into_iter()
+            .find(|p| *p != old.pool && state.commission_rate(*p).unwrap() == 0)
+            .unwrap();
+        begin(&mut state, 1, 1);
+        let pending = stage_move_data(
+            &mut state,
+            &old,
+            old.units.units().unwrap(),
+            destination,
+            46,
+        )
+        .pop()
+        .unwrap();
+        finish(&mut state, REWARD);
+        let mut promised = None;
+        let mut execution_assets = None;
+        for height in 2..=9 {
+            if height == 7 && evidence_height != 4 {
+                execution_assets = Some(state.owned_assets(&pending).unwrap());
+            }
+            if height == evidence_height {
+                evidence_with_reward(&mut state, destination, 89, REWARD);
+                assert!(state.is_tombstoned(destination));
+                assert!(
+                    state.consensus_key_tombstoned(state.account(destination).unwrap().consensus)
+                );
+                assert!(matches!(
+                    state.requested_move_metadata(&old, old.units, destination, scalar(47).bytes()),
+                    Err(Reject::Authorization)
+                ));
+            } else {
+                begin(&mut state, height, height);
+                finish(&mut state, REWARD);
+            }
+            if height == 5 {
+                if evidence_height == 4 {
+                    let result = state.move_result(pending.reservation).unwrap();
+                    assert!(result.quote.is_none());
+                    assert_eq!(result.effective_height, 5); // Before emission.
+                } else {
+                    let RequestMode::Move(record) = &state.requests[&pending.reservation].mode
+                    else {
+                        unreachable!()
+                    };
+                    assert!(record.projection.is_some() && record.result.is_none());
+                    assert_eq!(
+                        state.requests[&pending.reservation].effective_height,
+                        Some(7)
+                    );
+                    promised = Some(state.authority_at(7).unwrap());
+                }
+            }
+            if height == 7 && evidence_height != 4 {
+                let result = state.move_result(pending.reservation).unwrap();
+                let quote = result.quote.as_ref().unwrap();
+                assert_eq!(quote.assets, execution_assets.unwrap());
+                assert!(quote.destination_units > Units::ZERO);
+                assert_eq!(
+                    quote.cost.checked_add(quote.residual).unwrap(),
+                    quote.assets
+                );
+                assert!(state.authority_at(7).unwrap() == *promised.as_ref().unwrap());
+                let outputs = state.realized_move_metadata(&pending).unwrap();
+                assert_eq!(outputs[0].pool, destination);
+                assert_eq!(outputs[0].units, quote.destination_units);
+                assert!(state.owned_assets(&outputs[0]).unwrap() > Units::ZERO);
+                assert!(state.blocks[&7].allocations.contains_key(&destination));
+            }
+            if height >= evidence_height + 2 {
+                assert!(
+                    !state
+                        .authority_at(height)
+                        .unwrap()
+                        .iter()
+                        .any(|p| p.pool == destination)
+                );
+                assert!(!state.blocks[&height].allocations.contains_key(&destination));
+            }
+            assert!(state.terminal_halt().is_none());
+            reopen(&state);
+        }
+        eprintln!(
+            "S07_P5 eligibility COMPONENT_DATA event={evidence_height} H=5 E=7 removal={} quoted={}",
+            evidence_height + 2,
+            state
+                .move_result(pending.reservation)
+                .unwrap()
+                .quote
+                .is_some()
+        );
+    }
+}
+
 /// Reducer-only, ordinary-subsidy composition. The first move is actual due
 /// work, not an injected destination price; evidence uses its actual historical
 /// population. No owner proof or signed-consensus acceptance is claimed here.

@@ -952,9 +952,10 @@ historical obligations and separately authorized lag rights remain intact.
 **Supported domain and inductive bound.** This argument uses the authenticated
 QN01 S07 profile, existing funded global envelope, Q4096/MAX, at most 4096 blocks
 and claims, the actual selected population, unchanged event/descendant scopes,
-eligibility, scheduler and resource admission. It proves each pool's S<=M,
-not S<=B after every operation and not a bound on the sum of all pools' weights.
-It covers all maintained producers as follows:
+eligibility, scheduler and resource admission. The QN01 size argument proves
+each pool's S<=M without bounding the sum of all pools' weights. P5 below separately
+establishes S<=B at supported synchronized boundaries. The size argument covers
+all maintained producers as follows:
 
 - Genesis starts with economic weights equal to funded assets. Empty-book entry
   retains its existing at-par rule and yields S=X<=M; insolvent/unsupported empty
@@ -1148,6 +1149,88 @@ formal verification. True zero source, destination insolvency/zero supply,
 eligibility and H01 remain separate. QN01 does not prove universal emitted-move
 completion or authorize downtime/censorship policy, native activation or whole-S07
 acceptance. The previous failure and original private writer remain untouched.
+
+### S07-P5 exceptional outcomes and eligibility chronology
+
+P5 distinguishes economic backing B, economic supply S, private claim quantities,
+selected asset value X and already-effective consensus power. Its positive-book
+eligibility result does not close the zero-value or empty-book execution gates.
+
+**An emitted move is an existing obligation.** S07-S01/P3 preserves already
+emitted updates and accepted entry/move rights while excluding new admission.
+For H=5, E=7, a first destination event finalized at H+1=6 excludes its identity
+and key immediately from new requests/projections. The security correction takes
+effect at 8. It cannot rewrite the vector already emitted for 7 or revoke the
+earlier owner's conversion. With positive usable books, `settle_move` executes
+that obligation at 7; its destination ownership remains economic ownership even
+though the destination is tombstoned. The pool receives its promised height-7
+reward and no new validator reward from 8. Owner realization is not an ordinary
+money payout, a new admission, renewed operator eligibility or restored power.
+
+Executable order is: validate the supplied evidence binding, prepare a clone,
+settle due entries, settle due requests (moves before ordinary exits), install
+the scheduled authority, ingest E01 and assess/collect M01, process owner
+operations, allocate effective-authority rewards/commission and collect debt,
+then project and emit future updates. The earlier `evidence_assessment` call
+checks timing DATA; it does not create a tombstone or monetary assessment.
+Consequently a *new* destination event in E runs after conversion. Its historical
+cut and descendant scopes, rather than a retroactive admission rule, determine
+any resulting liability. Ordinary inactivity/minimum/ranking is different from
+permanent exclusion. This profile admits no dynamic pause, registration or key
+mutation; same-E due exits follow moves and H projection checks net self-bond
+after those exits. Financial signing availability remains a separate D2 limit.
+
+`s07_p5_destination_exclusion_preserves_emitted_move_order` covers event heights
+4, 6 and 7, prospective admission refusal, actual conversion, effective reward
+records and codec reconstruction. The ignored
+`s07_p5_genuine_destination_exclusion_after_emission` exercises the height-6 case
+through genuine owner proofs, signed evidence/history, common memory/paged
+evaluation, guarded Stage/reopen/exact retry and later owner realization.
+These are offline components with five-block epochs/scripted timestamps.
+
+**Supported QN01 book shape, not a positive-value theorem.** At synchronized
+boundaries each bonded branch satisfies `0 <= economic_shares <= assets`, with
+both zero or both positive. Initialization sets them equal. Funded entry, move
+and commission issuance add units no greater than their cost, since S<=B;
+When triggered, QN01 quantization sets weights to actual assets first. Each positive-supply
+reward/revaluation apportions B>=S by integer weights: every origin's floor is
+at least its weight, then every branch's floor is at least its weight; zero
+weights receive zero. A collection rebases each debited bonded pool to assets.
+A partial public departure rebases before partitioning both quantities; a full
+departure removes its branch. Private metadata splits do not mutate the book.
+Zero-net lag rewards rebase from actual surviving assets before returning.
+Pending/Held/Reserve and terminal branches do not enter B or S. These are the
+production mutation paths in `initial_monetary_book`, `economic_activate_entry`,
+`economic_move`, `economic_accrue` and the shared monetary helpers; durable
+reconstruction uses the same transitions from authenticated initialization.
+Thus current supported states have `S<=B` and `B=0 iff S=0`.
+
+This excludes B=0,S>0 and B>0,S=0 *as synchronized supported states*, not arbitrary
+`MonetaryBook` arithmetic DATA or transient internal work. `Pool::new` and
+`economic_sync` additionally refuse B>0,S=0. It does not imply private claim
+units vanish with S, nor that B/S or any selected owner's X stays positive.
+An old RS01 arithmetic fixture with manually enlarged economic weights is
+outside this current transition domain.
+
+**Remaining zero gates.** The selected value is a sum of private-portion floors
+`floor(branch.assets * portion.shares / branch.shares)`. Positive pool B/S can
+coexist with a zero selected portion; a positive rational entitlement below one
+quantum differs from exhausted collateral. H's positive lower-bound admission
+does not by itself cover later historical/descendant deductions. Likewise B=S=0
+does not erase private rights, retained debt, origins or removal-lag rewards.
+P5 establishes neither an admitted emitted prefix reaching these zero predicates
+nor a complete exclusion lemma covering all historical assessments and rounding.
+They remain UNRESOLVED, not REACHABLE or safe by finite examples.
+
+Conditionally, `economic_move` returns a quote-less result for X=0 or B/S=0,
+but the durable emitted-projection invariant requires a quoted E result.
+`begin_finalized_checked` validates its clone before installing it, and the
+common evaluator cannot activate this conflicting state. This is not an
+approved post-emission NO_MOVE. A nonempty chain has no generic H01 escape;
+an actual earlier H01 terminal halt preserves the pending request for recovery.
+No cancellation, forced source retention, unbonding, recapitalization, new cohort,
+debt erasure or precision amendment is selected. The P5 support report records
+the consolidated missing witness/lemma and conditional owner decision.
 
 ### One source obligation, distinct destination entry
 
