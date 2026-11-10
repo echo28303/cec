@@ -234,6 +234,12 @@ commit, signed nil and absent slots separately over 1000 eligible blocks with a
 950-signature provisional threshold, resets on inactivity/reactivation and never
 jails from omission. Accountable downtime attribution remains a required S07 gate.
 
+The [S07-P7 / L01 decision](dpos-s07-p7-liveness.md) now records a genuine signed
+omission-versus-signing discriminator, the consecutive-history observation fix,
+and one precisely specified prospective lifecycle. It recommends retaining
+observation-only behavior under the accountability requirement; punitive use of
+canonical certificate participation needs an explicit owner policy amendment.
+
 Current S07 state is CECSTK v14/CECMON05 with a fresh S07-H01 profile; old formats are
 rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
 Monetary decode limits bind the immutable genesis population, not the smaller

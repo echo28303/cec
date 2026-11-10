@@ -22,7 +22,7 @@
     "tools/engine-observer/llwr_competing_prefix_test.go": "f432543ffcb5f2a7f6a5c6ad80bba6a1184c9b993dd4f5069b58ad3859fb6383",
     "tools/engine-observer/consensus_time_test.go": "7eefbf9777d4fc278f09e7e08107e823e9b3906a5ab3048946411b4ff778bc5f",
     "tools/engine-observer/swaps_fixture_test.go": "0202ae056350a25012f3481116eb3207b367b3e2018cdbf582391766838755a9",
-    "tools/engine-observer/s07_evidence_test.go": "f2e369abab677d26a17458ba5f8a980f56f2a72f82dbc2f0b83f0811c5c26e1f",
+    "tools/engine-observer/s07_evidence_test.go": "c5665749495640ee6987b097c899ed768b016672ab679d302530fdb8d66c9e39",
     "tools/engine-observer/s07_native_test.go": "5c393b5cace4a6648c88bd47580af0090b243c2f5e3e3cda8a55db6566805022",
     "tools/engine-observer/s07_terminal_native_test.go": "0e53d01a51bb7a995f17111b7f38211ed6c8a85ae5d502e726831cf6a9996d97"
   },

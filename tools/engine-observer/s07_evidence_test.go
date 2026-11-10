@@ -1043,6 +1043,105 @@ func TestS07CanonicalCommitNilAbsentAndHistoricalDuty(t *testing.T) {
 	}
 }
 
+// A canonical absent slot and a valid same-duty vote can coexist. This proves
+// certificate omission is not proof of failure to sign; it says nothing about
+// delivery time or a live proposer. Only fresh in-memory fixture keys are used.
+func TestS07OmittedSignerAndCanonicalReplayDiscriminator(t *testing.T) {
+	f := s07FreshFixture(t)
+	s07SelectProfile(t, f)
+	first, rpc, err := s07ReadBlock(f, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := len(f.roster.Validators) - 1
+	validator := f.roster.Validators[index]
+	vote := rpc.Commit.GetVote(int32(index))
+	if vote.ValidateBasic() != nil || vote.Verify(f.genesis.ChainID, validator.PubKey) != nil ||
+		vote.Height != 1 || vote.Round != rpc.Commit.Round || vote.Type != cmtproto.PrecommitType || !vote.BlockID.Equals(first.BlockID) {
+		t.Fatal("matching omitted vote does not authenticate its exact duty")
+	}
+	for _, mutate := range []func(*types.Vote){
+		func(v *types.Vote) { v.Height++ },
+		func(v *types.Vote) { v.Round++ },
+		func(v *types.Vote) { v.Type = cmtproto.PrevoteType },
+		func(v *types.Vote) { v.BlockID = types.BlockID{} },
+	} {
+		bad := *vote
+		mutate(&bad)
+		if bad.Verify(f.genesis.ChainID, validator.PubKey) == nil {
+			t.Fatal("signature accepted a different duty")
+		}
+	}
+	if vote.Verify("wrong-chain", validator.PubKey) == nil || vote.Verify(f.genesis.ChainID, ed25519.GenPrivKey().PubKey()) == nil {
+		t.Fatal("signature accepted wrong chain/key")
+	}
+	// Keep the valid four-signature RPC certificate. Only the successor's
+	// LastCommit selects the three-signature historical observation.
+	f.previousCommit.Signatures[index] = types.NewCommitSigAbsent()
+	if err := f.roster.VerifyCommit(f.genesis.ChainID, first.BlockID, 1, f.previousCommit); err != nil {
+		t.Fatal("3/4 is a valid strict >2/3 quorum", err)
+	}
+	next := make([]uint64, len(f.genesis.Validators))
+	for i, v := range genesisKeys(f.genesis) {
+		if !bytes.Equal(v.Address, validator.Address) {
+			next[i] = 10
+		}
+	}
+	for height := int64(2); height <= 3; height++ {
+		request := s07BlockRequest{Op: "block", Height: height, Header: hex.EncodeToString(f.genesis.AppHash)}
+		if height == 2 {
+			request.Next = next // scripted H1 update effective H3; no live policy
+		}
+		raw, _ := json.Marshal(request)
+		if _, err := s07Block(f, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	genesis, blocks := filepath.Join(f.root, "engine-genesis.json"), filepath.Join(f.root, "blocks")
+	history := newEvidenceHistory(true)
+	var full bytes.Buffer
+	if err := runFromModeHistory(genesis, f.genesisSHA, blocks, 3, nil, &full, true, history); err != nil {
+		t.Fatal(err)
+	}
+	if history.entries[1].header.Commit.Signatures[index].BlockIDFlag != types.BlockIDFlagAbsent ||
+		rpc.Commit.Signatures[index].BlockIDFlag != types.BlockIDFlagCommit ||
+		!history.entries[1].validators.HasAddress(validator.Address) ||
+		!history.entries[2].validators.HasAddress(validator.Address) ||
+		history.entries[3].validators.HasAddress(validator.Address) {
+		t.Fatal("canonical certificate or historical duty replaced by RPC/current authority")
+	}
+	// The H3 tip has a valid finality certificate, but no H4 canonical LastCommit.
+	// It cannot supply an H3 participation observation. Full/suffix replay agree
+	// on authority; suffix data alone is not a complete observation history.
+	prefix := llwrSuffixPrefix(t, full.Bytes(), 2)
+	var suffix bytes.Buffer
+	if err := runFromMode(genesis, f.genesisSHA, blocks, 3, &prefix, &suffix, true); err != nil ||
+		!reflect.DeepEqual(llwrSuffixPrefix(t, full.Bytes(), 3), llwrSuffixPrefix(t, suffix.Bytes(), 3)) {
+		t.Fatal("historical roster transition replay", err)
+	}
+	// Every included slot is checked, including the last signature after quorum.
+	badRPC := *rpc.Commit
+	badRPC.Signatures = append([]types.CommitSig(nil), rpc.Commit.Signatures...)
+	badRPC.Signatures[index].Signature = append([]byte(nil), badRPC.Signatures[index].Signature...)
+	badRPC.Signatures[index].Signature[0] ^= 1
+	if history.entries[1].validators.VerifyCommit(f.genesis.ChainID, first.BlockID, 1, &badRPC) == nil {
+		t.Fatal("bad signature accepted after quorum")
+	}
+	// Missing retained inputs fail the owning replay boundary, never become Absent.
+	path := filepath.Join(blocks, "block-2.json")
+	raw, err := os.ReadFile(path)
+	if err != nil || os.Remove(path) != nil {
+		t.Fatal("fixture missing-history setup", err)
+	}
+	if runFromMode(genesis, f.genesisSHA, blocks, 3, nil, io.Discard, true) == nil {
+		t.Fatal("missing canonical successor accepted")
+	}
+	if err := llwrWrite(path, raw); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("PASS: canonical 3/4 omission and separate valid same-duty vote; historical H1/H2 duty, H3 removal; no delivery/offline/censorship inference")
+}
+
 // This Go fixture checks the helper's exact original-four profile gate. It is
 // public COMPONENT DATA; the Rust loader separately authenticates the complete
 // descriptor, genesis and application roots before binding live authority.
