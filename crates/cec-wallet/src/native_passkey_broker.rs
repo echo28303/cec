@@ -40,7 +40,32 @@ fn unb64(s: &str, max: usize) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Finite native-selected package route. Direct network exclusion and the
+/// provider-only upstream allowlist belong to the owning namespace/proxy host.
+pub(super) fn package_proxy_arguments(profile: &BrowserProfile) -> Result<Vec<String>> {
+    let Some(endpoint) = profile.package_proxy else {
+        return Ok(Vec::new());
+    };
+    let binding = profile.binding.as_ref().ok_or(Error::StaleContext)?;
+    if *endpoint.ip() != std::net::Ipv4Addr::LOCALHOST
+        || endpoint.port() == 0
+        || binding.configuration == [0; 32]
+        || !matches!(
+            binding.purpose,
+            CeremonyPurpose::PackageDerive | CeremonyPurpose::PackageOpen
+        )
+    {
+        return Err(Error::StaleContext);
+    }
+    Ok(vec![
+        format!("--proxy-server=http://{endpoint}"),
+        "--proxy-bypass-list=localhost;127.0.0.1;[::1]".into(),
+        "--disable-quic".into(),
+    ])
+}
+
 pub(super) fn validate_profile(profile: &BrowserProfile) -> Result<()> {
+    package_proxy_arguments(profile)?;
     if !profile.executable.is_absolute() || !profile.directory.is_absolute() {
         return Err(Error::Unavailable);
     }
@@ -420,6 +445,7 @@ impl Launch {
         // into the browser. These are the ordinary local graphical-session
         // variables required by Chrome/provider UI, never factor material.
         browser_environment(&mut command);
+        command.args(package_proxy_arguments(profile)?);
         command
             .arg(format!(
                 "--user-data-dir={}",
@@ -486,6 +512,20 @@ impl Launch {
                     || a.starts_with(b"--disable-web-security")
                     || a.starts_with(b"--enable-automation")
             })
+        {
+            return Err(Error::Unavailable);
+        }
+        let expected_proxy = package_proxy_arguments(profile)?;
+        let actual_proxy = args
+            .iter()
+            .copied()
+            .filter(|arg| arg.starts_with(b"--proxy-") || *arg == b"--disable-quic")
+            .collect::<Vec<_>>();
+        if actual_proxy
+            != expected_proxy
+                .iter()
+                .map(|a| a.as_bytes())
+                .collect::<Vec<_>>()
         {
             return Err(Error::Unavailable);
         }
@@ -739,6 +779,21 @@ impl Attempt {
         profile: &BrowserProfile,
         registration: bool,
     ) -> Result<Self> {
+        Self::new_with_input(
+            &PasskeyAssertionIdentity::local(descriptor),
+            control,
+            profile,
+            registration,
+            &descriptor.prf_input(),
+        )
+    }
+    fn new_with_input(
+        descriptor: &PasskeyAssertionIdentity<'_>,
+        control: &Control,
+        profile: &BrowserProfile,
+        registration: bool,
+        prf_input: &[u8],
+    ) -> Result<Self> {
         control.check()?;
         let server = BoundServer::bind()?;
         let challenge = random::<32>();
@@ -765,8 +820,8 @@ impl Attempt {
                 "assertion"
             },
             attempt: b64(&random::<32>()),
-            vault: b64(&descriptor.vault),
-            slot: b64(&descriptor.slot),
+            vault: b64(descriptor.namespace),
+            slot: b64(descriptor.slot),
             operation: b64(&control.operation),
             generation: binding.generation,
             configuration: b64(&binding.configuration),
@@ -778,14 +833,14 @@ impl Attempt {
             credential_id: if registration {
                 String::new()
             } else {
-                b64(&descriptor.credential)
+                b64(descriptor.credential)
             },
             prf_input: if registration {
                 String::new()
             } else {
-                b64(&descriptor.prf_input())
+                b64(prf_input)
             },
-            user_handle: b64(&descriptor.user),
+            user_handle: b64(descriptor.user),
         };
         Ok(Self {
             server,
@@ -1122,8 +1177,25 @@ pub(super) fn authenticate(
     control: &Control,
     profile: &BrowserProfile,
 ) -> Result<PasskeyMaterial> {
+    authenticate_with(
+        &PasskeyAssertionIdentity::local(&descriptor),
+        control,
+        profile,
+        &descriptor.prf_input(),
+        |secret, observation| control.material(descriptor.clone(), secret, observation),
+    )
+}
+/// Same owned broker, raw client-data/signature checks and encrypted PRF return;
+/// only the explicit PRF input and final purpose-specific material constructor vary.
+pub(super) fn authenticate_with<T>(
+    descriptor: &PasskeyAssertionIdentity<'_>,
+    control: &Control,
+    profile: &BrowserProfile,
+    prf_input: &[u8],
+    material: impl Fn(&[u8], AssertionObservation) -> Result<T>,
+) -> Result<T> {
     let _serial = ceremony_lock(control)?;
-    let attempt = Attempt::new(&descriptor, control, profile, false)?;
+    let attempt = Attempt::new_with_input(descriptor, control, profile, false, prf_input)?;
     attempt.run(control, profile, false, |completion| {
         if let Completion::Assertion {
             credential_id,
@@ -1141,8 +1213,8 @@ pub(super) fn authenticate(
             let auth = unb64(&authenticator_data, 16384)?;
             let signature = unb64(&signature, 80)?;
             let user = unb64(&user_handle, 32)?;
-            let observation = webauthn::assertion(
-                &descriptor,
+            let observation = webauthn::assertion_for_identity(
+                descriptor,
                 &credential,
                 &user,
                 &client,
@@ -1178,7 +1250,7 @@ pub(super) fn authenticate(
                 )
                 .map_err(|_| Error::MalformedSecret)?,
             );
-            control.material(descriptor.clone(), &secret, observation)
+            material(&secret, observation)
         } else if let Completion::Failure { code } = completion {
             Err(code.error())
         } else {
@@ -1190,6 +1262,70 @@ pub(super) fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn package_proxy_is_explicit_loopback_and_cannot_reach_local_ceremonies() {
+        let profile = BrowserProfile {
+            executable: PathBuf::from("/usr/bin/google-chrome"),
+            directory: PathBuf::from("/private/cec-profile"),
+            binding: None,
+            prior: None,
+            package_proxy: None,
+        };
+        let endpoint = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 32123);
+        assert!(profile.clone().with_package_proxy(endpoint).is_err());
+        assert!(
+            profile
+                .clone()
+                .with_context(1, [1; 32], CeremonyPurpose::Open)
+                .with_package_proxy(endpoint)
+                .is_err()
+        );
+        for purpose in [CeremonyPurpose::PackageDerive, CeremonyPurpose::PackageOpen] {
+            let package = profile
+                .clone()
+                .with_context(1, [1; 32], purpose)
+                .with_package_proxy(endpoint)
+                .unwrap();
+            let command = Launch::command(&package, Path::new("/private/bootstrap.html")).unwrap();
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert!(args.contains(&"--proxy-server=http://127.0.0.1:32123"));
+            assert!(args.contains(&"--proxy-bypass-list=localhost;127.0.0.1;[::1]"));
+            assert!(args.contains(&"--disable-quic"));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.contains("direct://") || arg.contains("pac-url"))
+            );
+            assert!(
+                Launch::command(
+                    &package.with_context(1, [1; 32], CeremonyPurpose::Open),
+                    Path::new("/private/bootstrap.html")
+                )
+                .is_err()
+            );
+        }
+        let package = profile.with_context(1, [1; 32], CeremonyPurpose::PackageOpen);
+        assert!(
+            package
+                .clone()
+                .with_package_proxy(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                    32123
+                ))
+                .is_err()
+        );
+        assert!(
+            package
+                .with_package_proxy(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0
+                ))
+                .is_err()
+        );
+    }
     #[test]
     fn singleton_cleanup_removes_only_exact_owned_symlink_and_preserves_profile() {
         use std::os::unix::fs::symlink;
@@ -1430,6 +1566,7 @@ mod tests {
             directory: PathBuf::from("/private/cec-drain-test"),
             binding: control.binding.clone(),
             prior: None,
+            package_proxy: None,
         };
         let d = PasskeyDescriptor::test_fixture([3; 32], [4; 16], 5);
         let attempt = Attempt::new(&d, &control, &profile, true).unwrap();
@@ -1521,6 +1658,7 @@ mod tests {
             directory: PathBuf::from("/private/cec-profile"),
             binding: None,
             prior: None,
+            package_proxy: None,
         };
         let command = Launch::command(&profile, &bootstrap.bootstrap).unwrap();
         let argv = command

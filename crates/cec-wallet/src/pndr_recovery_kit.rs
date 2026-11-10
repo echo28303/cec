@@ -1343,18 +1343,39 @@ impl SoftwareRecoveryKitV1 {
         request: &KitCheckRequest,
         expected_account: Option<&ExpectedKitAccount>,
     ) -> Result<(Checked, Option<CheckedKitMaterial>)> {
+        Self::checked_with_isolation(request, expected_account, false)
+    }
+    fn checked_with_isolation(
+        request: &KitCheckRequest,
+        expected_account: Option<&ExpectedKitAccount>,
+        isolated_original: bool,
+    ) -> Result<(Checked, Option<CheckedKitMaterial>)> {
         crate::secret_store::refuse_managed(&request.kit)?;
         crate::secret_store::refuse_managed(&request.workspace)?;
-
+        if isolated_original {
+            crate::protected_worker::require_tmpfs(
+                request.workspace.parent().ok_or(WalletError::Permissions)?,
+            )?;
+        }
         supported(&request.factor)?;
         valid_trust(&request.trust)?;
         let raw = read(&request.kit, MAX_KIT)?;
         let (checked, cipher) = decode_checked(&raw, &request.trust)?;
         let expected = manifest(&request.trust, &checked)?;
-        let worker = PinnedArchiveWorker::pin(&request.worker.path, request.worker.sha256)?;
+        let worker = if isolated_original {
+            PinnedArchiveWorker::pin_original_checker(
+                &request.worker.path,
+                request.worker.sha256,
+                crate::protected_worker::OriginalBackendCredential::from_custody(&checked.backend)?,
+            )?
+        } else {
+            PinnedArchiveWorker::pin(&request.worker.path, request.worker.sha256)?
+        };
         new_directory(&request.workspace)?;
         let backend_path = request.workspace.join("software-backend");
-        write(&backend_path, &checked.backend)?;
+        if !isolated_original {
+            write(&backend_path, &checked.backend)?;
+        }
         let actual = worker.open_owner_record(
             &Original(request.trust.original),
             &backend_path,
@@ -1395,6 +1416,25 @@ impl SoftwareRecoveryKitV1 {
         expected: &ExpectedKitAccount,
     ) -> Result<BoundKitCheckReport> {
         let (checked, material) = Self::checked(request, Some(expected))?;
+        Ok(BoundKitCheckReport {
+            report: KitCheckReport {
+                kit: request.kit.clone(),
+                read_back_authenticated: true,
+                original_files: checked.files.len(),
+                transport: request.trust.transport,
+            },
+            material: material.ok_or(WalletError::Artifact)?,
+            roles: checked.files.iter().map(|(role, _)| *role).collect(),
+        })
+    }
+    /// Same semantic checks using only backend material carried in the kit.
+    /// The unchanged pinned worker receives an isolated tmpfs descriptor and
+    /// only read-only original operations; no source custody or live authority.
+    pub(crate) fn self_check_expected_protected(
+        request: &KitCheckRequest,
+        expected: &ExpectedKitAccount,
+    ) -> Result<BoundKitCheckReport> {
+        let (checked, material) = Self::checked_with_isolation(request, Some(expected), true)?;
         Ok(BoundKitCheckReport {
             report: KitCheckReport {
                 kit: request.kit.clone(),

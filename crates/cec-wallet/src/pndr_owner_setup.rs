@@ -435,7 +435,9 @@ fn setup_lock(root: &Path, create: bool) -> Result<File> {
     private_directory(root)?;
     let f = OpenOptions::new()
         .read(true)
-        .write(true)
+        // Linux flock remains exclusive on a read-only existing descriptor.
+        // Creation and the existing non-Linux behavior keep write access.
+        .write(create || !cfg!(target_os = "linux"))
         .create(create)
         .truncate(false)
         .mode(0o600)
@@ -2508,6 +2510,14 @@ mod tests {
         let lease = lock(&root).unwrap();
         assert!(lock_inner(&root, false).is_err());
         drop(lease);
+        let retained = lock_inner(&root, false).unwrap();
+        assert!(lock_inner(&root, false).is_err());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            unsafe { libc::fcntl(retained.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE,
+            libc::O_RDONLY
+        );
+        drop(retained);
         assert!(lock_inner(&root, false).is_ok());
     }
 

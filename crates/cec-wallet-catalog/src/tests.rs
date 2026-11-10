@@ -296,6 +296,9 @@ fn real_child_lost_reply_and_stable_cross_process_lease() {
     wait_success(&mut spawn_child(&t, "busy"));
     drop(c);
     wait_success(&mut spawn_child(&t, "open"));
+    let reopened = Catalog::open(&t.live(), key(), scope(), None).unwrap();
+    wait_success(&mut spawn_child(&t, "busy"));
+    drop(reopened);
     assert_eq!(
         fs::metadata(t.live().join(files::LOCK)).unwrap().ino(),
         inode
@@ -469,6 +472,39 @@ fn checked_checkpoint_freshness_coverage_exact_retry_and_old_import() {
         ImportedSnapshot::read(&t.live().join(SELECTED), &key(), scope(), None),
         Error::Invalid,
     );
+}
+
+#[test]
+fn aggregate_checkpoint_capture_is_read_only_and_contains_every_original_receipt() {
+    let t = Temp::new();
+    let mut catalog = Catalog::create_new(&t.live(), key(), scope()).unwrap();
+    let first = catalog.execute(&allocate(&catalog, 1, 0)).unwrap();
+    let second = catalog.execute(&allocate(&catalog, 2, 1)).unwrap();
+    let before = fs::read(t.live().join(SELECTED)).unwrap();
+    let source_binding = catalog.capture_source_binding().unwrap();
+    let identity = catalog.identity().unwrap();
+    let captured = catalog.capture_checkpoint_bytes().unwrap();
+    let snapshot =
+        ImportedSnapshot::from_bytes(&captured, &key(), scope(), Some(&identity)).unwrap();
+    assert!(snapshot.accounts() == catalog.accounts().unwrap());
+    assert!(snapshot.allocation_receipt(first.path) == Some(&first));
+    assert!(snapshot.allocation_receipt(second.path) == Some(&second));
+    assert_eq!(fs::read(t.live().join(SELECTED)).unwrap(), before);
+    assert_eq!(catalog.capture_source_binding().unwrap(), source_binding);
+    assert!(catalog.coverage().unwrap().metadata == MetadataFreshness::NeverCaptured);
+    let mut damaged = captured;
+    *damaged.last_mut().unwrap() ^= 1;
+    error(
+        ImportedSnapshot::from_bytes(&damaged, &key(), scope(), Some(&identity)),
+        Error::Authentication,
+    );
+    let replacement = t.live().join("identical-replacement");
+    fs::write(&replacement, &before).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(replacement, t.live().join(SELECTED)).unwrap();
+    assert_ne!(catalog.capture_source_binding().unwrap(), source_binding);
+    fs::write(t.live().join(SELECTED), b"changed source").unwrap();
+    error(catalog.capture_checkpoint_bytes(), Error::Conflict);
 }
 
 #[test]

@@ -447,6 +447,29 @@ pub(super) fn assertion(
     origin: &str,
     prior: Option<AssertionObservation>,
 ) -> Result<AssertionObservation> {
+    assertion_for_identity(
+        &PasskeyAssertionIdentity::local(descriptor),
+        credential,
+        user,
+        client,
+        auth,
+        signature,
+        challenge,
+        origin,
+        prior,
+    )
+}
+pub(super) fn assertion_for_identity(
+    descriptor: &PasskeyAssertionIdentity<'_>,
+    credential: &[u8],
+    user: &[u8],
+    client: &[u8],
+    auth: &[u8],
+    signature: &[u8],
+    challenge: &[u8; 32],
+    origin: &str,
+    prior: Option<AssertionObservation>,
+) -> Result<AssertionObservation> {
     if credential != descriptor.credential || user != descriptor.user || signature.len() > 80 {
         return Err(Error::WrongCredential);
     }
@@ -462,7 +485,7 @@ pub(super) fn assertion(
     }
     let signature = Signature::from_der(signature).map_err(|_| Error::WrongCredential)?;
     let key =
-        VerifyingKey::from_sec1_bytes(&descriptor.public_key).map_err(|_| Error::Descriptor)?;
+        VerifyingKey::from_sec1_bytes(descriptor.public_key).map_err(|_| Error::Descriptor)?;
     let mut signed = Vec::with_capacity(auth.len() + 32);
     signed.extend_from_slice(auth);
     signed.extend_from_slice(&Sha256::digest(client));

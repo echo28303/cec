@@ -285,6 +285,12 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Only immutable public assertion identity crosses into the shared verifier.
+struct HardwareAssertionIdentity<'a> {
+    credential: &'a [u8],
+    public_key: &'a [u8; 64],
+}
+
 /// One exact native operation's private, expiring KEK. Never stored in a session.
 pub struct HardwareMaterial {
     descriptor: HardwareDescriptor,
@@ -593,6 +599,9 @@ fn challenge(control: &Control, descriptor_context: &[u8]) -> [u8; 32] {
 /// Trusted controlling-terminal prompt. Echo restoration is RAII even on cancellation.
 /// No subprocess, argv, environment, renderer DTO, PIN retry, or unbounded input.
 fn prompt_pin(control: &Control) -> Result<Zeroizing<Vec<u8>>> {
+    prompt_pin_for(control, false)
+}
+fn prompt_pin_for(control: &Control, package: bool) -> Result<Zeroizing<Vec<u8>>> {
     let mut tty = OpenOptions::new()
         .read(true)
         .write(true)
@@ -621,8 +630,12 @@ fn prompt_pin(control: &Control) -> Result<Zeroizing<Vec<u8>>> {
         }
     }
     let _restore = Restore(fd, old);
-    tty.write_all(b"CEC local vault: enter existing security-key PIN for this ceremony (hidden; required each ceremony; Esc/Ctrl-C cancels): ")
-        .map_err(|_| Error::PromptUnavailable)?;
+    let label: &[u8] = if package {
+        b"CEC portable recovery package: enter existing security-key PIN for this ceremony (hidden; required each ceremony; Esc/Ctrl-C cancels): "
+    } else {
+        b"CEC local vault: enter existing security-key PIN for this ceremony (hidden; required each ceremony; Esc/Ctrl-C cancels): "
+    };
+    tty.write_all(label).map_err(|_| Error::PromptUnavailable)?;
     tty.flush().map_err(|_| Error::PromptUnavailable)?;
     let mut pin = Zeroizing::new(Vec::with_capacity(64));
     loop {
@@ -854,3 +867,8 @@ mod tests {
         assert!(flag.load(Ordering::Acquire));
     }
 }
+
+#[path = "native_hardware_package.rs"]
+mod package;
+pub(crate) use package::PackageHardwareWorker;
+pub use package::{PackageHardwareDescriptor, PackageHardwareMaterial};

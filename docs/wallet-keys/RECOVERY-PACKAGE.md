@@ -1,3 +1,107 @@
+# W04/W05 S05 portable protected recovery
+
+The Linux `wallet-accounts-candidate` backend adds
+[`wallet_recovery_package::portable`](../../crates/cec-wallet/src/wallet_recovery_package/portable.rs).
+Its format is separate from the W03 age format below. `InactiveImport` exposes
+bounded summaries and the captured account inventory, with unknown later-account
+count. It has no `select_account`, restore, actor, writer, FENCE or allocation API.
+A captured checkpoint establishes captured identity, never current allocator
+freshness. Writable recovery remains S09; cross-desktop qualification remains S10.
+Runtime qualification is recorded separately in the support S05 summary.
+
+Native protected capture retains vault, one authenticated Catalog and canonical
+setup leases through source rechecks. It captures the actual whole financial
+root, independent Catalog key, every checkpoint row and original allocation
+receipts. Selected saved original kit bytes remain unchanged `CECS26KIT` v2;
+the authenticated 233-byte native card is explicitly converted to the strict
+JSON trust representation. Source ciphertext identities, inodes, configuration
+generation and Catalog identity are checked again. Original source request bytes
+are parsed only after vault authentication and checked against original
+allocation, association, leaf, native context and saved records. Capture does not
+load a current active genesis or reinterpret old proof-artifact bindings. No
+source writer or account allocation is required. Known uncovered rows, included original factors,
+excluded audit factors and unknown later accounts remain explicit.
+
+The package is whole-root authority even when only one original kit is included.
+It excludes Pause policy and unrelated host/validator secrets. Operational
+recovery still requires the protected archive/JointDescriptor, original service
+scope and horizon, matching software/profile, and authenticated public history.
+Included original backend material suffices for the inactive original-kit check;
+source wrapping keys, local root/Catalog files and the old age identity are not
+package-opening prerequisites.
+
+## Closed S05 version 1
+
+`PortablePlan` carries public opening metadata only. Its canonical context starts
+with `CECW05FC` and big-endian u16 version 1, then package ID32, body nonce24,
+u8 method count (1..3), and slots sorted by distinct slot ID16. At most one of
+each method kind is accepted. Each slot contains kind u8 (password=1,
+passkey=2, native hardware=3), slot ID16, wrapping nonce24, descriptor length u16
+and descriptor bytes. Context is bounded to 16 KiB; descriptors to 4 KiB.
+Password descriptors contain Argon2 salt16 and HKDF salt32. Provider descriptors
+have separate `CECPPK01` / `CECPHW01` scopes; local descriptors cannot substitute.
+
+A fresh independent random package key32 encrypts the body with
+XChaCha20-Poly1305. The body uses `CECW05RB` and u16 version1, followed by the
+context commitment and the existing bounded root/Catalog/original-factor body
+fields documented below. The commitment is SHA-256 over
+`CEC-S05-FULLWALLET-CONTEXT-v1` + NUL, context length u64 and exact context.
+The content commitment similarly uses `CEC-S05-CONTENT-v1` + NUL, body length
+u64 and body. Randomized context inside the body avoids a stable cross-package
+plaintext digest. No age recipient or identity is synthesized.
+
+Each explicitly enrolled method independently wraps the same key as an OR
+alternative. Its wrapping AAD is `CEC-S05-KEY-WRAP-v1` + NUL, context length u32,
+exact context, content commitment32 and slot ID16. Each wrapper is 48 bytes.
+The complete header is `CECW05RP` + u16 version1, context length u32, context,
+content commitment32 and ordered wrappers. That entire header authenticates the
+body encryption. All lengths above are big-endian. Unknown versions, duplicate
+slots/kinds, invalid bounds and any noncanonical framing refuse. Body integrity
+covers authenticated EOF, including truncation and trailing-data refusal.
+Outer/body limits remain 64/63 MiB; original factors retain the W03 bounds below.
+This is bounded in-memory I/O.
+
+Password bytes are exact, nonempty, 1..1024 bytes, with unchanged Argon2id
+v0x13, 65536 KiB, three passes, four lanes and output32. Its zeroized workspace
+feeds HKDF-SHA256 with fresh HKDF salt and info
+`CEC-S05-PASSWORD-KEK-v1` + NUL, context commitment32 and slot ID16.
+Provider methods require fresh explicitly package-bound PRF/hmac-secret outputs;
+local enrollment, local KEKs and cached successful assertions confer no package
+authority. The qualified GPM route remains development localhost and may depend
+on Google access; hardware/passkey provider execution is a separate measured
+claim from component cryptography.
+
+## Native save and independently intended inactive opening
+
+The native coordinator freezes exact source identity, context, destination and
+coverage under protected continuation custody before provider effects. Fresh
+CURRENT authorization consumes an exact one-use action; provider output must
+arrive before its original 120-second deadline and live lifecycle check.
+Already admitted bounded encrypted I/O can finish after Lock without publishing
+a session. New ceremonies require fresh admission for the original operation.
+Default session timers remain None/None.
+
+`PortableCandidate` preserves exact ciphertext before private no-clobber
+publication. Existing descriptor/inode, mode0600, single-link, canonical private
+parent and directory-sync checks apply. A retained unchecked candidate is not
+checked recovery coverage. Continuation selects the original operation and
+candidate; changed source/methods/destination refuse. An ambiguous seal without
+a retained candidate refuses re-encryption under the original key/nonce.
+
+`portable::import_file` requires an independently retained plan,
+`IntendedCapture`, approval and independently selected public checker. It freshly
+unwraps the actual saved slot, authenticates all bytes, checks exact commitments,
+then runs the shared Catalog/root/owner/context and original-kit validator.
+It syncs/rechecks the exact saved file before returning `INACTIVE_IMPORT`.
+Neither package self-description nor successful encryption supplies intended
+identity. `NativeWallet::begin_portable_open(package_id)` creates the same
+`OpeningLifecycle` before prompts, with the original 120-second bound and
+None/None session timers. `PortableOpening::finish` performs work outside gate
+locks, rejects revoked/late or foreign-package completion and publishes no
+interactive session. The cryptographic function itself creates no session.
+Each advertised method needs a real separate-process source-denied saved open;
+component tests and local unlock evidence cannot establish this claim.
+
 # W03 S06 protected portable recovery composition
 
 The Linux `wallet-accounts-candidate` owner API in

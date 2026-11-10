@@ -1513,7 +1513,7 @@ function validateBootstrap(b, origin) {
 }
 function validateRequest(r, origin) {
   exact(r, ["phase", "attempt", "vault", "slot", "operation", "generation", "configuration", "challenge", "expires_unix_ms", "origin", "rp_id", "purpose", "credential_id", "prf_input", "user_handle"]);
-  if (!["registration", "assertion"].includes(r.phase) || r.origin !== origin || r.rp_id !== "localhost" || !["register", "derive", "readback", "open", "action"].includes(r.purpose)) fail();
+  if (!["registration", "assertion"].includes(r.phase) || r.origin !== origin || r.rp_id !== "localhost" || !["register", "derive", "readback", "open", "action", "package-derive", "package-open"].includes(r.purpose)) fail();
   for (const k of ["attempt", "vault", "slot", "operation", "configuration"]) {
     if (typeof r[k] !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(r[k])) fail();
   }
@@ -1710,7 +1710,7 @@ try {
   timer = setTimeout(() => stop("deadline"), Math.min(2147483647, request.expires_unix_ms - Date.now()));
   begin.disabled = false;
   cancel.disabled = false;
-  show(request.phase === "registration" ? "Create a disposable CEC development passkey in Google Password Manager." : "Use the enrolled CEC development passkey in Google Password Manager.");
+  show(request.phase === "registration" ? "Create a disposable CEC development passkey in Google Password Manager." : request.purpose.startsWith("package-") ? "Use the selected CEC development passkey for this portable recovery package." : "Use the enrolled CEC development passkey in Google Password Manager.");
 } catch {
   fragment = "";
   begin.disabled = true;

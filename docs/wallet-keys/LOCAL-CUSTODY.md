@@ -1,4 +1,4 @@
-# Local custody — W04/W05 S01A through S04
+# Local custody — W04/W05 S01A through S05 implementation
 
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
@@ -738,3 +738,69 @@ isolation, trusted broker code and actual unwrap are part of this development
 qualification; no native-only GPM API, external audit, exclusive production RP,
 actual sync destination, portable recovery or OS-event subscription claim follows.
 Owned processes are stopped and private provider state is retained. Stop before S05.
+
+
+## S05 explicit portable provider methods
+
+S05 adds separate package descriptors and opaque materials in
+[`native_hardware_package.rs`](../../crates/cec-wallet/src/native_hardware_package.rs)
+and [`native_passkey_package.rs`](../../crates/cec-wallet/src/native_passkey_package.rs),
+reexported from their native provider modules. This implementation boundary does
+not itself qualify a physical method, saved-file opening or source-denied import;
+those results must be recorded separately in the S05 report.
+
+`PackageHardwareDescriptor::reuse(&HardwareDescriptor, package_id, slot_id)` and
+`PackagePasskeyDescriptor::reuse(&PasskeyDescriptor, package_id, slot_id)` explicitly
+select an eligible existing credential. Package IDs are 32 bytes and package slot
+IDs are 16 bytes, both nonzero. Only the credential ID, public key, user handle and
+immutable eligibility semantics are copied. No local slot, hmac/PRF seed, KDF salt,
+KEK or previous assertion is reused. No new credential is created by this path.
+The public descriptors have bounded canonical `encode/decode`, `package_id` and
+`slot_id` methods and no Debug/Serde projection. Local `CECHW001`/`CECPK001` bytes
+and package descriptor bytes reject each other's scope.
+
+| Package method | Descriptor and fixed derivation |
+| --- | --- |
+| Native USB security key | `CECPHW01`, profile bytes `[2,1,1,1,1,1,1,1]`. Fresh seed and HKDF salt, each 32 bytes. hmac-secret input is SHA256 of the exact ASCII `CEC/S05/hardware/portable-package/input/v1` followed by package ID, slot ID and seed. |
+| Trusted browser passkey | `CECPPK01`, profile bytes `[2,1,1,1,1,1,1]` plus immutable backup-eligibility byte. Fresh seed and HKDF salt, each 32 bytes. Raw WebAuthn PRF input is exact ASCII `CEC/S05/passkey/portable-package/input/v1` followed by package ID, slot ID and seed; Chrome performs its specified transformation once. |
+
+The package descriptors retain the existing RP/policy, bounded credential identity
+and verified ES256 point. HKDF-SHA256 extracts from the fresh exact 32-byte provider
+result with the new descriptor's salt. Its info is exact ASCII
+`CEC/S05/hardware/portable-package/KEK/v1` or
+`CEC/S05/passkey/portable-package/KEK/v1`, followed by the complete canonical
+package descriptor and 32-byte package protection-context commitment. These are
+closed versioned methods, with no algorithm negotiation or local-material fallback.
+
+The crate-private `PackageHardwareWorker::authenticate` and
+`PackagePasskeyWorker::authenticate` take the package descriptor, exact operation,
+original deadline, device/browser selection and protection-context commitment.
+They reuse the existing independently verified assertion boundary. The passkey
+profile requires `with_context(generation, commitment, PackageDerive | PackageOpen)`;
+the broker's explicit purposes are `package-derive` and `package-open`. Existing
+local passkey worker entrypoints refuse those purposes. The same native signature,
+UP/UV, PIN, counter, owned dual-loopback broker, encrypted PRF return and bounded
+clientData checks remain in force. No local material can construct
+`PackageHardwareMaterial` or `PackagePasskeyMaterial`; their native-only `key_for`
+checks exact descriptor, operation, context, cancellation and deadline. Retirement
+drops the ephemeral key.
+
+This avoids a second provider/verification engine and unnecessary registration.
+Existing 120-second bounds and lifecycle ownership remain required; a successful
+local vault opening is not package authorization. Local slot removal leaves the
+provider credential and old package bytes unchanged. The development localhost
+GPM route may require provider network access; no offline GPM, cross-desktop,
+production-exclusive RP or writable recovery claim follows. The package format,
+full-root scope and inactive import contract are in [RECOVERY-PACKAGE](RECOVERY-PACKAGE.md).
+
+
+For a source-denied package browser process, `BrowserProfile::with_package_proxy`
+accepts only an exact nonzero `127.0.0.1` endpoint and an already bound
+`PackageDerive`/`PackageOpen` context. The owned launch fixes a single HTTP proxy,
+explicit localhost/127.0.0.1/::1 broker bypass and disabled QUIC, with no DIRECT or
+PAC fallback. Native verification rechecks those exact child arguments. The host
+must separately own the private network namespace and TCP-to-Unix bridge, and
+restrict the upstream proxy to intended public HTTPS provider endpoints while
+refusing private, loopback and metadata destinations. This option alone does not
+establish network isolation or source denial. It is unavailable to local vault
+ceremonies; no proxy profile or credential database is copied into recovery output.

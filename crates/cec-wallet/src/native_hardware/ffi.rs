@@ -892,6 +892,30 @@ pub(super) fn authenticate(
     descriptor: HardwareDescriptor,
     control: &Control,
 ) -> Result<HardwareMaterial> {
+    authenticate_with(
+        hint,
+        &HardwareAssertionIdentity {
+            credential: &descriptor.credential,
+            public_key: &descriptor.public_key,
+        },
+        control,
+        &descriptor.hmac_salt,
+        &descriptor.encode(),
+        false,
+        |secret| control.material(descriptor.clone(), secret),
+    )
+}
+/// Shared verified assertion boundary. The callback sees only a fresh exact
+/// extension result after all existing credential, PIN, UP/UV and signature checks.
+pub(super) fn authenticate_with<T>(
+    hint: &DeviceHint,
+    descriptor: &HardwareAssertionIdentity<'_>,
+    control: &Control,
+    hmac_salt: &[u8; 32],
+    challenge_context: &[u8],
+    package: bool,
+    material: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
     let api = Api::load()?;
     // Reject invalid stored curve points before a device/PIN ceremony.
     let pk = Object::new(&api, unsafe { (api.es256_pk_new)() }, api.es256_pk_free)?;
@@ -902,18 +926,30 @@ pub(super) fn authenticate(
     let device = open(&api, hint, control.timeout_ms()?)?;
     require_capabilities(&capabilities(&api, &device, hint, Some(control))?)?;
     control.check()?;
-    let pin = prompt_pin(control)?;
-    assertion(&api, &device, descriptor, control, &pin)
+    let pin = prompt_pin_for(control, package)?;
+    assertion(
+        &api,
+        &device,
+        descriptor,
+        control,
+        &pin,
+        hmac_salt,
+        challenge_context,
+        material,
+    )
 }
-fn assertion(
+fn assertion<T>(
     api: &Api,
     device: &Device<'_>,
-    descriptor: HardwareDescriptor,
+    descriptor: &HardwareAssertionIdentity<'_>,
     control: &Control,
     pin: &[u8],
-) -> Result<HardwareMaterial> {
+    hmac_salt: &[u8; 32],
+    challenge_context: &[u8],
+    material: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
     control.check()?;
-    let challenge = challenge(control, &descriptor.encode());
+    let challenge = challenge(control, challenge_context);
     let assertion = Object::new(
         api,
         unsafe { (api.fido_assert_new)() },
@@ -939,7 +975,7 @@ fn assertion(
         ok((api.fido_assert_set_extensions)(assertion.p, 1))?;
         ok((api.fido_assert_set_hmac_salt)(
             assertion.p,
-            descriptor.hmac_salt.as_ptr(),
+            hmac_salt.as_ptr(),
             32,
         ))?;
         ok((api.fido_dev_set_timeout)(
@@ -1009,6 +1045,6 @@ fn assertion(
             <[u8; 32]>::try_from(std::slice::from_raw_parts(p, n))
                 .map_err(|_| Error::MalformedSecret)?,
         );
-        control.material(descriptor, &*secret)
+        material(&*secret)
     }
 }

@@ -3,7 +3,8 @@
 use super::*;
 use cec_wallet_keys::{DerivationVersion, Purpose};
 const MAGIC: &[u8; 10] = b"CECW03RC\x00\x01";
-pub(super) struct Payload {
+const PORTABLE_MAGIC: &[u8; 10] = b"CECW05RB\x00\x01";
+pub(crate) struct Payload {
     pub root: Zeroizing<[u8; 32]>,
     pub key: Zeroizing<[u8; 32]>,
     pub catalog: Expectation,
@@ -11,13 +12,13 @@ pub(super) struct Payload {
     pub checkpoint: Zeroizing<Vec<u8>>,
     pub factors: Vec<Factor>,
 }
-pub(super) struct Factor {
+pub(crate) struct Factor {
     pub path: DerivationPath,
     pub association: [u8; 32],
     pub kit: Zeroizing<Vec<u8>>,
     pub card: Zeroizing<Vec<u8>>,
 }
-pub(super) fn path_bytes(path: DerivationPath) -> [u8; 40] {
+pub(crate) fn path_bytes(path: DerivationPath) -> [u8; 40] {
     let mut b = [0; 40];
     b[..2].copy_from_slice(&path.version.as_u16().to_be_bytes());
     b[2..34].copy_from_slice(&path.network_namespace);
@@ -37,9 +38,15 @@ fn blob(out: &mut Vec<u8>, bytes: &[u8], cap: usize) -> Result<()> {
     out.extend(bytes);
     Ok(())
 }
-pub(super) fn encode(p: &Payload) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn encode(p: &Payload) -> Result<Zeroizing<Vec<u8>>> {
+    encode_with(p, MAGIC)
+}
+pub(crate) fn encode_portable(p: &Payload) -> Result<Zeroizing<Vec<u8>>> {
+    encode_with(p, PORTABLE_MAGIC)
+}
+fn encode_with(p: &Payload, magic: &[u8; 10]) -> Result<Zeroizing<Vec<u8>>> {
     require(!p.factors.is_empty() && p.factors.len() <= MAX_ACCOUNTS)?;
-    let mut out = Zeroizing::new(MAGIC.to_vec());
+    let mut out = Zeroizing::new(magic.to_vec());
     out.extend(p.recipient);
     out.extend(p.catalog.scope.wallet_id);
     out.extend(p.catalog.scope.root_ref);
@@ -91,10 +98,16 @@ impl<'a> Reader<'a> {
         Ok(Zeroizing::new(self.take(n)?.to_vec()))
     }
 }
-pub(super) fn decode(raw: &[u8]) -> Result<Payload> {
+pub(crate) fn decode(raw: &[u8]) -> Result<Payload> {
+    decode_with(raw, MAGIC)
+}
+pub(crate) fn decode_portable(raw: &[u8]) -> Result<Payload> {
+    decode_with(raw, PORTABLE_MAGIC)
+}
+fn decode_with(raw: &[u8], magic: &[u8; 10]) -> Result<Payload> {
     require(raw.len() <= MAX_PLAINTEXT)?;
     let mut r = Reader { raw, at: 0 };
-    require(r.take(MAGIC.len())? == MAGIC)?;
+    require(r.take(magic.len())? == magic)?;
     let recipient = r.array()?;
     let scope = cec_wallet_catalog::Scope {
         wallet_id: r.array()?,

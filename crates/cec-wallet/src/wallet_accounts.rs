@@ -156,7 +156,7 @@ impl AllocatedAccount {
         self.identity_with_digest(binding, request, request_digest)
     }
 
-    fn identity_with_digest<'a>(
+    pub(crate) fn identity_with_digest<'a>(
         &'a self,
         binding: &AccountBinding,
         request: &'a setup::CreateWallet,

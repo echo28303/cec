@@ -101,6 +101,41 @@ impl Catalog {
         Ok(self.stored.coverage())
     }
 
+    /// Capture authenticated checkpoint bytes under this handle's existing
+    /// exclusive lease without publishing a checkpoint or changing live checked
+    /// coverage. The aggregate owner must save, reopen and validate its package
+    /// before claiming checked recovery; this seam grants no allocator authority.
+    pub fn capture_checkpoint_bytes(&self) -> Result<Vec<u8>> {
+        self.check_current()?;
+        let identity = self.stored.body.identity()?;
+        let raw = model::encode(&self.stored.body)?;
+        let bytes = envelope::seal(&self.key, identity.scope, Kind::Checkpoint, &raw)?;
+        let snapshot =
+            ImportedSnapshot::from_bytes(&bytes, &self.key, identity.scope, Some(&identity))?;
+        if snapshot.body != self.stored.body {
+            return Err(Error::Conflict);
+        }
+        self.check_current()?;
+        Ok(bytes)
+    }
+
+    /// Opaque source pin for an aggregate's before/after publication checks.
+    /// Identical bytes substituted at another inode are a different capture.
+    pub fn capture_source_binding(&self) -> Result<[u8; 32]> {
+        use std::os::unix::fs::MetadataExt;
+        self.check_current()?;
+        let metadata =
+            fs::symlink_metadata(self.lease.path.join(SELECTED)).map_err(|_| Error::Io)?;
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-W05-CATALOG-CAPTURE-SOURCE-v1\0");
+        hash.update(metadata.dev().to_be_bytes());
+        hash.update(metadata.ino().to_be_bytes());
+        hash.update(metadata.len().to_be_bytes());
+        hash.update(self.selected_digest);
+        self.check_current()?;
+        Ok(hash.finalize().into())
+    }
+
     /// Save encrypted metadata to an owner-private destination, reopen and
     /// authenticate exact canonical bytes, THEN durably record checked coverage.
     /// Existing destinations accept only the identical body, never overwrite.

@@ -108,6 +108,8 @@ mod wallet_v2;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s01b_native;
+#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+mod wallet_w04_w05_s05_native;
 #[cfg(all(
     test,
     feature = "wallet-accounts-candidate",

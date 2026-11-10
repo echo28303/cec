@@ -124,5 +124,5 @@ try {
   timer = setTimeout(() => stop('deadline'),Math.min(2147483647,request.expires_unix_ms-Date.now()));
   begin.disabled = false;
   cancel.disabled = false;
-  show(request.phase === 'registration' ? 'Create a disposable CEC development passkey in Google Password Manager.' : 'Use the enrolled CEC development passkey in Google Password Manager.');
+  show(request.phase === 'registration' ? 'Create a disposable CEC development passkey in Google Password Manager.' : request.purpose.startsWith('package-') ? 'Use the selected CEC development passkey for this portable recovery package.' : 'Use the enrolled CEC development passkey in Google Password Manager.');
 } catch { fragment = ''; begin.disabled = true; cancel.disabled = true; show('Ceremony bootstrap unavailable. Return to CEC.'); }

@@ -48,6 +48,7 @@ struct SelectedKey {
     root: PathBuf,
     device: u64,
     inode: u64,
+    portable_only: bool,
 }
 #[derive(Clone)]
 pub struct SelectedRecordKey(Arc<SelectedKey>);
@@ -92,6 +93,54 @@ impl SelectedRecordKey {
             root: root.to_owned(),
             device: metadata.dev(),
             inode: metadata.ino(),
+            portable_only: false,
+        })))
+    }
+    /// Separate location-bound continuation custody. The source record key is
+    /// never exported and no source directory is written during package export.
+    pub(crate) fn portable_continuation(&self, package: [u8; 32], root: &Path) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        if self.0.portable_only
+            || package == [0; 32]
+            || !root.is_absolute()
+            || std::fs::canonicalize(root)? != root
+        {
+            return Err(denied());
+        }
+        self.aad(
+            &self.0.root.join("portable-continuation-scope"),
+            RecordPurpose::RecoveryArtifact,
+            1,
+        )?;
+        let metadata = std::fs::symlink_metadata(root)?;
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7777 != 0o700
+        {
+            return Err(denied());
+        }
+        let mut info = b"CEC-S05-PORTABLE-CONTINUATION-KEY-v1\0".to_vec();
+        info.extend(self.0.binding);
+        info.extend((root.as_os_str().as_bytes().len() as u64).to_le_bytes());
+        info.extend(root.as_os_str().as_bytes());
+        info.extend(metadata.dev().to_le_bytes());
+        info.extend(metadata.ino().to_le_bytes());
+        let mut key = Zeroizing::new([0; 32]);
+        hkdf::Hkdf::<Sha256>::new(Some(&package), self.0.key.as_ref())
+            .expand(&info, key.as_mut())
+            .map_err(|_| denied())?;
+        let mut scope = Sha256::new();
+        scope.update(b"CEC-S05-PORTABLE-CONTINUATION-SCOPE-v1\0");
+        scope.update(self.0.binding);
+        scope.update(package);
+        Ok(Self(Arc::new(SelectedKey {
+            key,
+            binding: scope.finalize().into(),
+            vault: self.0.vault,
+            root: root.to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            portable_only: true,
         })))
     }
     /// Match authenticated vault/account/context only. Recovery artifacts and
@@ -114,6 +163,9 @@ impl SelectedRecordKey {
     }
     fn aad(&self, path: &Path, purpose: RecordPurpose, max: usize) -> io::Result<Vec<u8>> {
         use std::os::unix::ffi::OsStrExt;
+        if self.0.portable_only && !matches!(purpose, RecordPurpose::RecoveryArtifact) {
+            return Err(denied());
+        }
         let purpose = purpose.label();
         if purpose.is_empty()
             || purpose.len() > 128

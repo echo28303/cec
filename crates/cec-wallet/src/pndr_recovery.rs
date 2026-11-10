@@ -3623,6 +3623,7 @@ impl CheckedSenderArchive {
 pub(crate) struct PinnedArchiveWorker {
     executable: File,
     protected: bool,
+    original_check_only: bool,
     credential: Option<crate::protected_worker::OriginalBackendCredential>,
     authority_root: Option<std::path::PathBuf>,
     archive_identity: Option<age::x25519::Identity>,
@@ -3668,6 +3669,7 @@ impl PinnedArchiveWorker {
         Ok(Self {
             executable,
             protected: false,
+            original_check_only: false,
             credential: None,
             authority_root: None,
             archive_identity: None,
@@ -3675,6 +3677,21 @@ impl PinnedArchiveWorker {
             custody_marker: None,
             runtime_files: std::collections::BTreeMap::new(),
         })
+    }
+    /// Read-only original-factor validation from the authenticated kit's own
+    /// backend. Reuses the closed worker namespace, never a source account tree.
+    pub(crate) fn pin_original_checker(
+        path: &Path,
+        expected: Id,
+        credential: crate::protected_worker::OriginalBackendCredential,
+    ) -> Result<Self> {
+        let mut worker = Self::pin(path, expected)?;
+        worker.runtime_files = cec_abci::pndr_archive::pinned_runtime_libraries(&worker.executable)
+            .map_err(|_| WalletError::Artifact)?;
+        worker.protected = true;
+        worker.original_check_only = true;
+        worker.credential = Some(credential);
+        Ok(worker)
     }
     /// Explicit protected route, constructed only after selected-account checks.
     pub(crate) fn pin_protected(path: &Path, expected: Id, authority_root: &Path) -> Result<Self> {
@@ -3712,7 +3729,11 @@ impl PinnedArchiveWorker {
         mut self,
         identity: age::x25519::Identity,
     ) -> Result<Self> {
-        if !self.protected || self.credential.is_none() || self.archive_identity.is_some() {
+        if !self.protected
+            || self.original_check_only
+            || self.credential.is_none()
+            || self.archive_identity.is_some()
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         self.archive_identity = Some(identity);
@@ -3720,6 +3741,7 @@ impl PinnedArchiveWorker {
     }
     pub(crate) fn select_protected_custody_marker(mut self, vault_id: Id) -> Result<Self> {
         if !self.protected
+            || self.original_check_only
             || vault_id == [0; 32]
             || self.custody_marker.is_some_and(|prior| prior != vault_id)
         {
@@ -3734,6 +3756,7 @@ impl PinnedArchiveWorker {
         vault_id: Id,
     ) -> Result<Self> {
         if !self.protected
+            || self.original_check_only
             || self.credential.is_none()
             || self.archive_identity.is_none()
             || self.import_verifier.is_some()
@@ -3883,6 +3906,11 @@ impl PinnedArchiveWorker {
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
+        // A package's included original backend permits only authenticated
+        // opening/public derivation. It cannot enroll, seal, or enter archives.
+        if self.original_check_only && (tag != b"PNDRS17A\x01" || !matches!(role, 5 | 6 | 8)) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let mut supplied_paths: Vec<std::path::PathBuf> =
             paths.iter().map(|p| p.to_path_buf()).collect();
         if self.protected {

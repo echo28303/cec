@@ -114,7 +114,9 @@ impl Lease {
         let lock_path = path.join(LOCK);
         let mut opts = OpenOptions::new();
         opts.read(true)
-            .write(true)
+            // Linux exclusive flock needs no writable descriptor. Existing
+            // captures can retain the same lease on a read-only source mount.
+            .write(create)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
         if create {

@@ -65,3 +65,25 @@ test('shared cross-language fixture exact AAD and framed hash',async () => {
   const recipient = await hpke.createRecipientContext({recipientKey,enc:unb64(f.envelope.enc),info:new TextEncoder().encode(INFO)});
   assert.equal(toHex(await recipient.open(unb64(f.envelope.ciphertext),hex(f.aad_hex))),f.synthetic_prf_hex);
 });
+
+test('package purposes preserve raw PRF bytes and bind encrypted return to exact context',async () => {
+  const input = new TextEncoder().encode('CEC/S05/passkey/portable-package/input/v1'+'P'.repeat(32)+'S'.repeat(16)+'N'.repeat(32));
+  const prf = new Uint8Array(32).fill(55);
+  for (const purpose of ['package-derive','package-open']) {
+    const packageRequest = {...request,purpose,prf_input:b64url(input)};
+    assert.equal(validateRequest(packageRequest,request.origin),packageRequest);
+    assert.deepEqual(assertionOptions(packageRequest).extensions.prf.eval.first,input);
+    assert.throws(() => validateRequest({...packageRequest,phase:'registration',credential_id:'',prf_input:''},request.origin));
+    const envelope = await sealPrf(b64(vector.pkRm),packageRequest,assertion,prf);
+    const hpke = suite();
+    const recipientKey = await hpke.kem.deserializePrivateKey(hex(vector.skRm));
+    const open = async changed => {
+      const recipient = await hpke.createRecipientContext({recipientKey,enc:unb64(envelope.enc),info:new TextEncoder().encode(INFO)});
+      return new Uint8Array(await recipient.open(unb64(envelope.ciphertext),await canonicalAad(changed,assertion)));
+    };
+    assert.deepEqual(await open(packageRequest),prf);
+    await assert.rejects(() => open({...packageRequest,purpose:'open'}));
+    await assert.rejects(() => open({...packageRequest,configuration:'b'.repeat(64)}));
+    await assert.rejects(() => open({...packageRequest,prf_input:request.prf_input}));
+  }
+});

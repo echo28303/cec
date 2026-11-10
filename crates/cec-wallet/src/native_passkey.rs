@@ -240,6 +240,29 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Immutable public assertion identity and explicit ceremony namespace. Contains
+/// no local slot descriptor, KDF configuration or previous factor material.
+struct PasskeyAssertionIdentity<'a> {
+    namespace: &'a [u8; 32],
+    slot: &'a [u8; 16],
+    user: &'a [u8; 32],
+    credential: &'a [u8],
+    public_key: &'a [u8; 65],
+    backup_eligible: bool,
+}
+impl<'a> PasskeyAssertionIdentity<'a> {
+    fn local(descriptor: &'a PasskeyDescriptor) -> Self {
+        Self {
+            namespace: &descriptor.vault,
+            slot: &descriptor.slot,
+            user: &descriptor.user,
+            credential: &descriptor.credential,
+            public_key: &descriptor.public_key,
+            backup_eligible: descriptor.backup_eligible,
+        }
+    }
+}
+
 /// Observations are intentionally outside descriptor/KDF/configuration identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AssertionObservation {
@@ -509,6 +532,8 @@ pub enum CeremonyPurpose {
     Readback,
     Open,
     Action,
+    PackageDerive,
+    PackageOpen,
 }
 impl CeremonyPurpose {
     fn as_str(self) -> &'static str {
@@ -518,6 +543,8 @@ impl CeremonyPurpose {
             Self::Readback => "readback",
             Self::Open => "open",
             Self::Action => "action",
+            Self::PackageDerive => "package-derive",
+            Self::PackageOpen => "package-open",
         }
     }
 }
@@ -530,13 +557,14 @@ struct Binding {
 
 /// Native-selected absolute Chrome executable and dedicated private profile.
 /// Construction validates ownership only; it does not assert GPM readiness.
-/// It cannot name an ordinary renderer, supply assets, or change launch flags.
+/// It cannot name an ordinary renderer, supply assets, or supply arbitrary launch flags.
 #[derive(Clone)]
 pub struct BrowserProfile {
     executable: PathBuf,
     directory: PathBuf,
     binding: Option<Binding>,
     prior: Option<AssertionObservation>,
+    package_proxy: Option<std::net::SocketAddrV4>,
 }
 impl BrowserProfile {
     pub fn new(executable: impl AsRef<Path>, directory: impl AsRef<Path>) -> Result<Self> {
@@ -545,6 +573,7 @@ impl BrowserProfile {
             directory: directory.as_ref().to_owned(),
             binding: None,
             prior: None,
+            package_proxy: None,
         };
         broker::validate_profile(&p)?;
         Ok(p)
@@ -563,6 +592,14 @@ impl BrowserProfile {
             purpose,
         });
         self
+    }
+    /// Optional explicit proxy for a source-denied package ceremony. The native
+    /// host owns the private-network loopback bridge and filters its upstream.
+    /// This method never configures a proxy for local vault authentication.
+    pub fn with_package_proxy(mut self, endpoint: std::net::SocketAddrV4) -> Result<Self> {
+        self.package_proxy = Some(endpoint);
+        broker::package_proxy_arguments(&self)?;
+        Ok(self)
     }
     /// Only an authenticated prior observation may be supplied by native custody.
     pub fn with_prior_observation(mut self, observation: AssertionObservation) -> Self {
@@ -620,6 +657,14 @@ impl PasskeyWorker {
         profile: BrowserProfile,
     ) -> Result<Self> {
         PasskeyDescriptor::decode(&descriptor.encode())?;
+        if profile.binding.as_ref().is_some_and(|b| {
+            matches!(
+                b.purpose,
+                CeremonyPurpose::PackageDerive | CeremonyPurpose::PackageOpen
+            )
+        }) {
+            return Err(Error::StaleContext);
+        }
         if !descriptor.prf_enabled {
             return Err(Error::Unsupported);
         }
@@ -814,3 +859,8 @@ impl PasskeyMaterial {
         self
     }
 }
+
+#[path = "native_passkey_package.rs"]
+mod package;
+pub(crate) use package::PackagePasskeyWorker;
+pub use package::{PackagePasskeyDescriptor, PackagePasskeyMaterial};

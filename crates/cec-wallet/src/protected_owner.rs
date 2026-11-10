@@ -87,6 +87,35 @@ fn parsed_identity(bytes: &[u8]) -> Result<x25519::Identity> {
         .parse()
         .map_err(|_| WalletError::Artifact)
 }
+fn canonical_record_max(path: &Path, max: usize) -> usize {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("recovery-backend" | "software-backend") => 234,
+        Some("setup-command") => 32768,
+        Some("receive-discovery" | "change-discovery") => 4096,
+        Some("history-trust") => 262144,
+        _ => max,
+    }
+}
+/// Capture authenticates only fully selected Authority records. A missing main
+/// record or retained stage refuses without reconciliation or installation.
+fn read_portable_source(
+    records: &SelectedRecordKey,
+    path: &Path,
+    max: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let bytes = crate::private_authority_store::read_selected_protected(
+        path,
+        canonical_record_max(path, max),
+        records,
+    )
+    .map_err(|_| WalletError::RecoveryGuarded)?
+    .map(Zeroizing::new)
+    .ok_or(WalletError::RecoveryGuarded)?;
+    if bytes.len() > max {
+        return Err(WalletError::Limit);
+    }
+    Ok(bytes)
+}
 fn context_id(binding: &AccountBinding) -> Id {
     let mut h = Sha256::new();
     h.update(b"CEC-S01B-SELECTED-CONTEXT\0");
@@ -1440,6 +1469,23 @@ impl ProtectedSetup {
             data.catalog_expected.as_ref(),
         )
         .map_err(catalog_error)?;
+        self.authenticate_selected_in_catalog(data, binding, request, env, &catalog)
+    }
+    pub(super) fn authenticate_selected_in_catalog(
+        &self,
+        data: &Payload,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        catalog: &Catalog,
+    ) -> Result<()> {
+        if request.directory != self.directory.join("account") {
+            return Err(WalletError::Request);
+        }
+        let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        if material.phase != FinancialPhase::Initialized {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let receipt = data
             .allocation_receipt
             .as_ref()
@@ -1449,13 +1495,13 @@ impl ProtectedSetup {
         }
         let root = RootSecret::from_bytes(data.root);
         let account = AllocatedAccount::authenticate(
-            &catalog,
+            catalog,
             &root,
             data.allocation.scope,
             receipt,
             receipt.path,
         )?;
-        account.check_binding(&catalog, binding, env)?;
+        account.check_binding(catalog, binding, env)?;
         let identity = account.initialization_identity(binding, request, env)?;
         if material.request != setup::protected_request_bytes(request, env)?
             || material.association != identity.association
@@ -1467,7 +1513,7 @@ impl ProtectedSetup {
         }
         Ok(())
     }
-    fn issue(&self, data: &Payload, binding: &AccountBinding) -> Result<SelectedOwner> {
+    pub(super) fn issue(&self, data: &Payload, binding: &AccountBinding) -> Result<SelectedOwner> {
         let m = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let op = m.operation.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let backend = op.backend.as_ref().ok_or(WalletError::RecoveryGuarded)?;
@@ -2022,12 +2068,15 @@ impl SelectedOwner {
     /// The hash remains native correlation data and grants no recovery authority.
     pub(crate) fn saved_recovery_binding(&self) -> Result<Id> {
         let selection_raw = self.read(&self.directory.join("saved-recovery-selection"), 8192)?;
+        self.saved_recovery_binding_from(&selection_raw)
+    }
+    fn saved_recovery_binding_from(&self, selection_raw: &[u8]) -> Result<Id> {
         let selection: SavedSelection =
-            serde_json::from_slice(&selection_raw).map_err(|_| WalletError::RecoveryGuarded)?;
+            serde_json::from_slice(selection_raw).map_err(|_| WalletError::RecoveryGuarded)?;
         let mut hash = Sha256::new();
         hash.update(b"CEC-S02-SAVED-RECOVERY-v1");
         hash.update(self.interaction_scope());
-        hash.update(selection_raw.as_slice());
+        hash.update(selection_raw);
         for (path, maximum) in [
             (
                 &selection.kit,
@@ -2043,6 +2092,194 @@ impl SelectedOwner {
             let bytes = Zeroizing::new(crate::secret_store::read_private(path, maximum)?);
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes.as_slice());
+        }
+        Ok(hash.finalize().into())
+    }
+
+    /// Native-only capture of the exact saved inner kit and authenticated card.
+    /// No wrapping identity, backend key or plaintext legacy setup is exported.
+    pub(super) fn portable_original(
+        &self,
+        path: cec_wallet_keys::DerivationPath,
+    ) -> Result<(
+        crate::wallet_recovery_package::wire::Factor,
+        crate::pndr_recovery_kit::KitTrust,
+        crate::pndr_recovery_kit::ExpectedKitAccount,
+    )> {
+        use crate::protected_records::{OVERHEAD, RecordPurpose};
+        if !self.enrolled {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selection: SavedSelection = serde_json::from_slice(&read_portable_source(
+            &self.records,
+            &self.directory.join("saved-recovery-selection"),
+            8192,
+        )?)
+        .map_err(|_| WalletError::Artifact)?;
+        if selection.kit == selection.card
+            || !selection.kit.starts_with(&self.directory)
+            || !selection.card.starts_with(&self.directory)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let trust = crate::pndr_recovery_kit::KitTrust {
+            original: self.original.0,
+            receive_root: self.secrets[128..160].try_into().unwrap(),
+            change_root: self.secrets[192..224].try_into().unwrap(),
+            required_until: selection.until,
+            transport: crate::pndr_recovery_kit::TransportMode::Off,
+        };
+        for name in [
+            "protection-context",
+            "saved-kit-exported",
+            "saved-kit-checked",
+        ] {
+            if read_portable_source(&self.records, &self.directory.join(name), 32)?.as_slice()
+                != selection.context
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        if read_portable_source(&self.records, &self.directory.join("protection-ready"), 32)?
+            .as_slice()
+            != Sha256::digest(self.original.0).as_slice()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.with_kit_custody(&trust, |custody| {
+            let kit = custody
+                .records
+                .open(
+                    &selection.kit,
+                    RecordPurpose::RecoveryKit,
+                    &crate::secret_store::read_private(&selection.kit, 3 * 1024 * 1024 + OVERHEAD)?,
+                    3 * 1024 * 1024,
+                )
+                .map_err(|_| WalletError::Encryption)?;
+            let card = custody
+                .records
+                .open(
+                    &selection.card,
+                    RecordPurpose::RecoveryCard,
+                    &crate::secret_store::read_private(&selection.card, 233 + OVERHEAD)?,
+                    233,
+                )
+                .map_err(|_| WalletError::Encryption)?;
+            // This is the saved CECS26KIT v2 body, unchanged. The shared checker
+            // subsequently validates its framing, originals and backend proof.
+            let card = super::capture::strict_card(&card, &trust)?;
+            Ok((
+                crate::wallet_recovery_package::wire::Factor {
+                    path,
+                    association: self.association,
+                    kit,
+                    card,
+                },
+                trust.clone(),
+                self.expected_kit_account()?,
+            ))
+        })
+    }
+
+    pub(super) fn portable_record_key(&self) -> Result<SelectedRecordKey> {
+        if !self.enrolled {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(self.records.clone())
+    }
+
+    /// Historical source records remain byte-for-byte bound to authenticated
+    /// custody. Merely checking an active compiled genesis would establish a
+    /// different claim and is not needed for this inactive capture boundary.
+    pub(super) fn check_portable_source_records(
+        &self,
+        request: &[u8],
+        archive: &crate::pndr_recovery_kit::ArchiveWorkerPin,
+    ) -> Result<()> {
+        if !self.enrolled {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for (name, expected, cap) in [
+            ("setup-command", request, 32768),
+            ("setup-secrets", self.secrets.as_slice(), 224),
+            ("original", self.original.0.as_slice(), 160),
+            ("recovery-backend", self.backend.as_slice(), 234),
+        ] {
+            if read_portable_source(&self.records, &self.directory.join(name), cap)?.as_slice()
+                != expected
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        if read_portable_source(&self.records, &self.directory.join("identity-ready"), 32)?
+            .as_slice()
+            != Sha256::digest(self.original.0).as_slice()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selection: SavedSelection = serde_json::from_slice(&read_portable_source(
+            &self.records,
+            &self.directory.join("saved-recovery-selection"),
+            8192,
+        )?)
+        .map_err(|_| WalletError::Artifact)?;
+        // Compare the original descriptor without requiring the old executable
+        // to exist. Full kit checking uses independently selected software.
+        if selection.worker != archive.path || selection.worker_sha != archive.sha256 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
+    /// Source generations and exact inode/byte identities, never private values.
+    pub(super) fn portable_source_binding(&self) -> Result<Id> {
+        use std::os::unix::fs::MetadataExt;
+        let selection_raw = read_portable_source(
+            &self.records,
+            &self.directory.join("saved-recovery-selection"),
+            8192,
+        )?;
+        let selection: SavedSelection =
+            serde_json::from_slice(&selection_raw).map_err(|_| WalletError::Artifact)?;
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-W05-PROTECTED-ORIGINAL-SOURCE-v1\0");
+        hash.update(self.saved_recovery_binding_from(&selection_raw)?);
+        let mut paths: Vec<_> = [
+            ("setup-command", 32768),
+            ("setup-secrets", 224),
+            ("original", 160),
+            ("recovery-backend", 234),
+            ("identity-ready", 32),
+            ("saved-recovery-selection", 8192),
+            ("protection-context", 32),
+            ("saved-kit-exported", 32),
+            ("saved-kit-checked", 32),
+            ("protection-ready", 32),
+        ]
+        .into_iter()
+        .map(|(name, cap)| {
+            (
+                self.directory.join(name),
+                cap + crate::protected_records::OVERHEAD,
+            )
+        })
+        .collect();
+        paths.push((
+            selection.kit,
+            3 * 1024 * 1024 + crate::protected_records::OVERHEAD,
+        ));
+        paths.push((selection.card, 233 + crate::protected_records::OVERHEAD));
+        for (path, maximum) in paths {
+            let meta = fs::symlink_metadata(&path).map_err(|_| WalletError::Io)?;
+            let raw = Zeroizing::new(crate::secret_store::read_private(&path, maximum)?);
+            let after = fs::symlink_metadata(&path).map_err(|_| WalletError::Io)?;
+            if (meta.dev(), meta.ino(), meta.len()) != (after.dev(), after.ino(), after.len()) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            hash.update(meta.dev().to_be_bytes());
+            hash.update(meta.ino().to_be_bytes());
+            hash.update(meta.len().to_be_bytes());
+            hash.update(Sha256::digest(raw.as_slice()));
         }
         Ok(hash.finalize().into())
     }
@@ -2464,13 +2701,7 @@ impl SelectedOwner {
         Ok(any)
     }
     pub(crate) fn read(&self, path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
-        let canonical_max = match path.file_name().and_then(|n| n.to_str()) {
-            Some("recovery-backend" | "software-backend") => 234,
-            Some("setup-command") => 32768,
-            Some("receive-discovery" | "change-discovery") => 4096,
-            Some("history-trust") => 262144,
-            _ => max,
-        };
+        let canonical_max = canonical_record_max(path, max);
         // A staged envelope is an exact retained attempt. Reinstall only its
         // authenticated inner bytes, using its original stable lock and path.
         let stage = path.with_extension("authority-stage");
@@ -2584,5 +2815,73 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
             path,
             sha256_hex: hex::encode(Sha256::digest(bytes.as_slice())),
         }))
+    }
+}
+
+#[cfg(test)]
+mod portable_source_tests {
+    use super::*;
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    #[test]
+    fn portable_source_reader_refuses_valid_retained_stage_without_installing() {
+        let root = crate::tests::scratch();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = root.canonicalize().unwrap();
+        let records =
+            SelectedRecordKey::from_persisted([7; 32], [8; 32], [9; 32], [10; 32], &root).unwrap();
+        let path = root.join("setup-command");
+        let original = b"synthetic authenticated source request";
+        crate::private_authority_store::accept_protected(&path, original, 32768, &records, |_| {
+            Ok(())
+        })
+        .unwrap();
+        // Canonical source cap remains 32768 even with a smaller read limit.
+        assert_eq!(
+            read_portable_source(&records, &path, 512)
+                .unwrap()
+                .as_slice(),
+            original
+        );
+        let stage = path.with_extension("authority-stage");
+        fs::rename(&path, &stage).unwrap();
+        assert_eq!(
+            records
+                .open(
+                    &path,
+                    crate::protected_records::RecordPurpose::Authority,
+                    &fs::read(&stage).unwrap(),
+                    32768
+                )
+                .unwrap()
+                .as_slice(),
+            original
+        );
+        let snapshot = || {
+            fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let metadata = entry.metadata().unwrap();
+                    (
+                        entry.file_name(),
+                        (
+                            metadata.dev(),
+                            metadata.ino(),
+                            metadata.mode(),
+                            fs::read(entry.path()).unwrap(),
+                        ),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = snapshot();
+        assert!(read_portable_source(&records, &path, 512).is_err());
+        assert!(!path.exists());
+        assert_eq!(snapshot(), before);
+        fs::remove_dir_all(root).unwrap();
     }
 }

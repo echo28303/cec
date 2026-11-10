@@ -566,3 +566,50 @@ proved refusal when the enrolled GPM credential was not offered; it did not test
 a provider outage. All owned processes stopped; failed/UNKNOWN history and the
 private GPM profile remain retained. S05 can use this tested local method contract;
 portable enrollment/destination decryption remain separate work.
+
+
+### S05 portable provider composition
+
+Portable package enrollment is an explicit separate choice. The native
+coordinator may select an eligible existing credential with
+`native_hardware::PackageHardwareDescriptor::reuse` or
+`native_passkey::PackagePasskeyDescriptor::reuse`, supplying the frozen package ID
+and package slot ID. This copies required public identity and creates fresh
+package derivation inputs; it does not register another credential or transfer a
+local vault slot. The wire tags `CECPHW01` and `CECPPK01` and exact input/HKDF domains
+are fixed in [the custody contract](LOCAL-CUSTODY.md#s05-explicit-portable-provider-methods).
+Local-only descriptors and material retain their refusal at the package boundary.
+
+The crate-private `PackageHardwareWorker::authenticate` and
+`PackagePasskeyWorker::authenticate` obtain fresh opaque material for the exact
+package protection-context commitment, operation and original deadline. A trusted
+browser profile additionally binds `CeremonyPurpose::PackageDerive` or
+`PackageOpen`; the owned broker authenticates those explicit purposes in its
+encrypted PRF return. The UI names portable package use. PIN/password entry stays
+in private native/provider UI. An ordinary renderer receives no PRF, KEK, package
+key, root or material-construction API. Opening prompts still require the original
+OpeningLifecycle; source actions require NativeLifecycle and fresh exact CURRENT
+authorization, with None/None timers and unchanged 120-second admission bounds.
+
+A newly derived key is not saved-file checked status. Retire enrollment material,
+read the actual saved package descriptors and obtain fresh material for complete
+authentication and semantic validation. Keep a retained interrupted candidate's
+package ID, capture, method set and destination; another ceremony needs its own
+fresh exact admission when the original expires. Show bounded inventory, coverage,
+dependencies and inactive result only. The S05 handle does not expose restore/start,
+financial writer, FENCE, allocation or Catalog promotion.
+
+Provider component tests and JavaScript vectors are separate from genuine device,
+saved-file and source-denied qualification. Those S05 outcomes remain pending
+until the scoped report records actual execution. Same-host source denial does
+not qualify cross-desktop recovery; the GPM route's actual network dependence must
+remain explicit. Local method removal does not revoke existing package copies.
+
+
+When provider access is required by the source-denied GPM route, the native host
+may use `BrowserProfile::with_package_proxy` only after binding a package purpose.
+It selects a nonzero 127.0.0.1 proxy inside the private network namespace; the
+owned broker remains direct on its loopback origin. The host's upstream proxy
+must deny host/private services and permit only intended public HTTPS provider
+access. A proxy flag alone is not a source-denial result. No proxy option broadens
+local-vault ceremonies or allows arbitrary Chrome flags.

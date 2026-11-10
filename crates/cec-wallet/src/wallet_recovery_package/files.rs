@@ -47,7 +47,7 @@ fn file_meta(m: &fs::Metadata) -> Result<()> {
             && m.mode() & 0o7777 == 0o600,
     )
 }
-pub(super) fn exists(path: &Path) -> Result<bool> {
+pub(crate) fn exists(path: &Path) -> Result<bool> {
     parent(path.parent().ok_or(WalletError::Permissions)?)?;
     leaf(path)?;
     match fs::symlink_metadata(path) {
@@ -91,11 +91,11 @@ fn visible(path: &Path, dir: &File, f: &File) -> Result<()> {
             ),
     )
 }
-pub(super) fn lease_current(path: &Path, file: &File) -> Result<()> {
+pub(crate) fn lease_current(path: &Path, file: &File) -> Result<()> {
     let dir = parent(path.parent().ok_or(WalletError::Permissions)?)?;
     visible(path, &dir, file)
 }
-pub(super) fn read(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
     let (dir, mut f) = open(path)?;
     let len = f.metadata().map_err(|_| WalletError::Io)?.len();
     require(len <= cap as u64)?;
@@ -108,7 +108,7 @@ pub(super) fn read(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
     visible(path, &dir, &f)?;
     Ok(raw)
 }
-pub(super) fn resync(path: &Path, expected: &[u8]) -> Result<()> {
+pub(crate) fn resync(path: &Path, expected: &[u8]) -> Result<()> {
     let (dir, mut f) = open(path)?;
     let mut bytes = Zeroizing::new(Vec::new());
     Read::by_ref(&mut f)
@@ -121,7 +121,7 @@ pub(super) fn resync(path: &Path, expected: &[u8]) -> Result<()> {
         .map_err(|_| WalletError::Io)?;
     visible(path, &dir, &f)
 }
-pub(super) fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = parent(path.parent().ok_or(WalletError::Permissions)?)?;
     let target = leaf(path)?;
     let mut nonce = [0; 16];
@@ -162,7 +162,7 @@ pub(super) fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
     visible(path, &dir, &f)?;
     Ok(())
 }
-pub(super) struct Scratch {
+pub(crate) struct Scratch {
     pub path: PathBuf,
     dev: u64,
     ino: u64,

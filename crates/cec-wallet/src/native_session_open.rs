@@ -20,6 +20,14 @@ pub struct NativeOpening {
     shared: Arc<OpeningShared>,
     completed: bool,
 }
+/// A package opening starts before prompts and has no source-vault identity,
+/// path, local slot, selected owner or means to publish an interactive session.
+pub struct PortableOpening {
+    package_id: Id,
+    deadline: Instant,
+    shared: Arc<OpeningShared>,
+    cancelled: Arc<AtomicBool>,
+}
 /// Trusted event endpoint for a pending factor ceremony. After completion it
 /// forwards revocation to that exact wallet, sharing native window accounting.
 #[derive(Clone)]
@@ -82,6 +90,25 @@ impl OpeningLifecycle {
     }
 }
 impl NativeWallet {
+    pub fn begin_portable_open(package_id: Id) -> Result<PortableOpening> {
+        if package_id == [0; 32] {
+            return Err(WalletError::Request);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        Ok(PortableOpening {
+            package_id,
+            deadline: Instant::now() + Duration::from_secs(120),
+            shared: Arc::new(OpeningShared {
+                state: Mutex::new(OpeningState {
+                    revoked: false,
+                    target: None,
+                    cancelled: Some(Arc::downgrade(&cancelled)),
+                }),
+                windows: Arc::new(AtomicU16::new(1)),
+            }),
+            cancelled,
+        })
+    }
     /// The host creates and registers this lifecycle endpoint before starting a
     /// password prompt or other asynchronous factor ceremony.
     pub fn begin_open(directory: &Path, vault_id: Id) -> Result<NativeOpening> {
@@ -107,6 +134,60 @@ impl NativeWallet {
             }),
             completed: false,
         })
+    }
+}
+impl PortableOpening {
+    pub fn lifecycle_handle(&self) -> OpeningLifecycle {
+        OpeningLifecycle {
+            shared: self.shared.clone(),
+        }
+    }
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub fn timers(&self) -> SessionTimers {
+        SessionTimers::default()
+    }
+    /// Call before prompts and while waiting for a provider worker. A refused
+    /// check requires cancelling and joining the owned worker before returning.
+    pub fn check_pending(&self) -> Result<()> {
+        let state = self.shared.state.lock().map_err(refused)?;
+        if state.revoked
+            || self.cancelled.load(Ordering::Acquire)
+            || Instant::now() >= self.deadline
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    /// Authentication, parsing and semantic checks run outside the lifecycle
+    /// mutex. Only an already validated opaque inactive result can be published.
+    pub fn finish(
+        self,
+        work: impl FnOnce(
+            &PortableOpening,
+        ) -> Result<crate::wallet_recovery_package::portable::InactiveImport>,
+    ) -> Result<crate::wallet_recovery_package::portable::InactiveImport> {
+        self.check_pending()?;
+        let inactive = work(&self)?;
+        let state = self.shared.state.lock().map_err(refused)?;
+        if state.revoked
+            || self.cancelled.load(Ordering::Acquire)
+            || Instant::now() >= self.deadline
+            || inactive.package_id() != self.package_id
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        drop(state);
+        Ok(inactive)
+    }
+}
+impl Drop for PortableOpening {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.revoked = true;
+        }
     }
 }
 impl NativeOpening {
@@ -1836,6 +1917,48 @@ impl Drop for NativeOpening {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portable_opening_has_no_session_timer_and_cannot_revive_after_lock() {
+        assert!(NativeWallet::begin_portable_open([0; 32]).is_err());
+        let opening = NativeWallet::begin_portable_open([9; 32]).unwrap();
+        assert_eq!(opening.timers(), SessionTimers::default());
+        assert_eq!(opening.timers().idle, None);
+        assert_eq!(opening.timers().maximum, None);
+        assert!(opening.deadline() <= Instant::now() + Duration::from_secs(120));
+        assert!(opening.check_pending().is_ok());
+        let lifecycle = opening.lifecycle_handle();
+        assert!(!lifecycle.notify(LifecycleEvent::Minimize).unwrap());
+        assert!(opening.check_pending().is_ok());
+        assert!(lifecycle.notify(LifecycleEvent::ScreenLock).unwrap());
+        assert!(opening.cancelled.load(Ordering::Acquire));
+        assert!(opening.check_pending().is_err());
+        assert!(!lifecycle.notify(LifecycleEvent::ScreenUnlock).unwrap());
+        let mut called = false;
+        assert!(
+            opening
+                .finish(|_| {
+                    called = true;
+                    Err(WalletError::RecoveryGuarded)
+                })
+                .is_err()
+        );
+        assert!(
+            !called,
+            "revoked opening cannot start import or another prompt"
+        );
+        assert!(lifecycle.shared.state.lock().unwrap().target.is_none());
+    }
+
+    #[test]
+    fn portable_opening_keeps_original_deadline_and_abandonment_revokes() {
+        let mut opening = NativeWallet::begin_portable_open([8; 32]).unwrap();
+        let lifecycle = opening.lifecycle_handle();
+        opening.deadline = Instant::now() - Duration::from_millis(1);
+        assert!(opening.check_pending().is_err());
+        drop(opening);
+        assert!(lifecycle.shared.state.lock().unwrap().revoked);
+        assert!(lifecycle.shared.state.lock().unwrap().target.is_none());
+    }
     use crate::protected_setup::Protection;
     use std::os::unix::fs::PermissionsExt;
     #[test]

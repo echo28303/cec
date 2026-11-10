@@ -33,10 +33,13 @@ mod passkey;
 pub use passkey::PasskeyScope;
 #[path = "native_session_open.rs"]
 mod opening;
-pub use opening::{NativeOpening, OpeningLifecycle};
+pub use opening::{NativeOpening, OpeningLifecycle, PortableOpening};
 #[path = "native_session_recovery.rs"]
 mod recovery;
 pub use recovery::{RecoveryAction, RecoveryExportAction};
+#[path = "native_session_portable.rs"]
+mod portable;
+pub use portable::PortableRecoveryAction;
 #[path = "native_session_repair.rs"]
 mod repair;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]

@@ -22,8 +22,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-mod files;
-#[cfg(test)]
+pub(crate) mod files;
+pub mod portable;
 pub(crate) mod records;
 mod restore;
 pub use restore::{
@@ -31,7 +31,7 @@ pub use restore::{
 };
 #[cfg(test)]
 mod tests;
-mod wire;
+pub(crate) mod wire;
 #[cfg(test)]
 mod witness;
 
@@ -232,8 +232,8 @@ impl RecoveryPreview {
 
 /// No secret getters, Debug, Clone, serde or mutable promotion.
 pub struct RecoveryCapture {
-    raw: Zeroizing<Vec<u8>>,
-    preview: RecoveryPreview,
+    pub(crate) raw: Zeroizing<Vec<u8>>,
+    pub(crate) preview: RecoveryPreview,
 }
 impl RecoveryCapture {
     pub fn preview(&self) -> &RecoveryPreview {
@@ -250,6 +250,12 @@ pub struct ValidatedRecoveryPackage {
     preview: RecoveryPreview,
 }
 impl ValidatedRecoveryPackage {
+    pub(crate) fn into_capture(self) -> RecoveryCapture {
+        RecoveryCapture {
+            raw: self._raw,
+            preview: self.preview,
+        }
+    }
     pub fn summary(&self) -> &RecoveryPreview {
         &self.preview
     }
@@ -469,6 +475,23 @@ fn validate(
     checker: &OfflineChecker,
 ) -> Result<ValidatedRecoveryPackage> {
     let payload = wire::decode(&raw)?;
+    validate_body(raw, payload, intended, checker, false)
+}
+pub(crate) fn validate_portable(
+    raw: Zeroizing<Vec<u8>>,
+    intended: &IntendedCapture,
+    checker: &OfflineChecker,
+) -> Result<ValidatedRecoveryPackage> {
+    let payload = wire::decode_portable(&raw)?;
+    validate_body(raw, payload, intended, checker, true)
+}
+fn validate_body(
+    raw: Zeroizing<Vec<u8>>,
+    payload: wire::Payload,
+    intended: &IntendedCapture,
+    checker: &OfflineChecker,
+    protected_original_check: bool,
+) -> Result<ValidatedRecoveryPackage> {
     require(
         payload.catalog == intended.catalog && payload.factors.len() == intended.accounts.len(),
     )?;
@@ -517,7 +540,12 @@ fn validate(
         )?;
         let kit = scratch.path.join(format!("kit-{index}"));
         files::publish_new(&kit, &factor.kit)?;
-        let report = SoftwareRecoveryKitV1::self_check_expected(
+        let check = if protected_original_check {
+            SoftwareRecoveryKitV1::self_check_expected_protected
+        } else {
+            SoftwareRecoveryKitV1::self_check_expected
+        };
+        let report = check(
             &KitCheckRequest {
                 trust,
                 factor: RecoveryFactor::SoftwareRecoveryKitV1,

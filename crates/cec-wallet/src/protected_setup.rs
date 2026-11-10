@@ -26,6 +26,9 @@ use zeroize::{Zeroize, Zeroizing};
 #[path = "protected_owner.rs"]
 mod owner;
 pub use owner::{SelectedAnnotations, SelectedOwner};
+#[path = "protected_capture.rs"]
+mod capture;
+pub(crate) use capture::ProtectedCapture;
 
 /// Exact bytes, including short passwords and whitespace. Blank is refused.
 pub enum Protection<'a> {
@@ -1304,7 +1307,7 @@ impl ProtectedSetup {
             || data.location != location(&self.directory)
             || !matches!(data.allocation.action, Action::Allocate { .. })
             || data.material.as_ref().is_some_and(|m| {
-                m.secrets.len() != 224 || m.wrapping.len() > 256 || m.request.len() > 16384
+                m.secrets.len() != 224 || m.wrapping.len() > 256 || m.request.len() > 32768
             })
         {
             return Err(WalletError::RecoveryGuarded);
