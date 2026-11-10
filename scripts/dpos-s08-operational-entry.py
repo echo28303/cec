@@ -311,6 +311,8 @@ def execute(root, store, build_id, build):
 
         def receipt():
             view = read(projection)
+            if view["height"] >= 4 and view["rotation"] is None:
+                raise RuntimeError("P6_ROTATION_MISSED_LAST_PRE_H5_BLOCK")
             return view.get("rotation")
         accepted = wait_until(deadline, actors + engines, receipt, "P6_ACCEPTED_ROTATION")
         need(0 < accepted["accepted_height"] < 5, "P6_ACCEPTED_BEFORE_H5")
@@ -321,6 +323,8 @@ def execute(root, store, build_id, build):
         for name in ("rotation-pop", "successor-bind"):
             need((root / (name + ".stdout")).read_bytes() ==
                  (root / (name + "-retry.stdout")).read_bytes(), "P6_EXACT_REOPEN_RETRY")
+        need(int(read(successor_home / "data/priv_validator_state.json")["height"]) == 0,
+             "P6_SUCCESSOR_PRISTINE_CONSENSUS_STATE")
 
         context = {"run_id": run_id, "cec_config_hash": public["config_hash_hex"],
                    "genesis_sha256": genesis_sha, "node_id": nodes[0]["node_id"]}
@@ -359,6 +363,8 @@ def execute(root, store, build_id, build):
                                   "h6_header_app_hash_hex": header["app_hash"].lower(),
                                   "status_epoch": joined["control_epoch"]})
         stop_native(engines[0])
+        old_signing_height = int(read(home / "data/priv_validator_state.json")["height"])
+        need(old_signing_height == 6, "P6_ORIGINAL_LAST_SIGN_AT_H6")
         old_files = [home / "config/priv_validator_key.json", home / "data/priv_validator_state.json",
                      home / "config/node_key.json", original_guard / "journal.bin"]
         old_bytes = [digest(p) for p in old_files]
@@ -381,7 +387,7 @@ def execute(root, store, build_id, build):
         startup = [json.loads(line) for line in log.splitlines() if "CEC_OPERATIONAL_ENTRY_FLOOR" in line]
         need(len(startup) == len(first_sign) == 1, "P6_ACTUAL_FIRST_SIGN_TRACE")
         trace = first_sign[0]
-        need(trace["msg"] == "CEC_OPERATIONAL_ENTRY_FIRST_SIGN"
+        need(trace["_msg"] == "CEC_OPERATIONAL_ENTRY_FIRST_SIGN"
              and int(trace["sign_height"]) == 7 and int(trace["parent_height"]) == 6
              and trace["parent_block_hash"] == floor["block_hash_hex"]
              and trace["parent_app_hash"] == header["app_hash"].lower()
@@ -391,7 +397,7 @@ def execute(root, store, build_id, build):
              and trace["rotation_id"] == pop["id_hex"] and trace["kind"] in {"vote", "proposal"},
              "P6_EXACT_FIRST_SIGN_AUTHORITY")
         start_record = startup[0]
-        need(start_record["msg"] == "CEC_OPERATIONAL_ENTRY_FLOOR"
+        need(start_record["_msg"] == "CEC_OPERATIONAL_ENTRY_FLOOR"
              and int(start_record["height"]) == floor["height"]
              and start_record["block_hash"] == floor["block_hash_hex"]
              and int(start_record["part_set_total"]) == floor["part_set_total"]
@@ -434,6 +440,7 @@ def execute(root, store, build_id, build):
                   "request_identity": pop["id_hex"], "floor": floor, "replay": replay,
                   "first_sign": first_sign[0], "e7_commit_addresses": signatures,
                   "financial": financial, "retained_original_slot": True,
+                  "original_last_signed_height": old_signing_height,
                   "exact_binding_pop_retries": True,
                   "native_seconds": native_seconds, "elapsed_seconds": time.monotonic() - started}
         save(root / "result.json", result)

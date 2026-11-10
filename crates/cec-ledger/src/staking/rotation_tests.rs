@@ -253,6 +253,82 @@ fn operational_entry_uses_the_bounded_rotation_and_is_an_exact_profile() {
 }
 
 #[test]
+fn operational_entry_proposal_previews_genuine_rotate_without_native_record() {
+    let (state, trust) = initial_profile(operational_entry_profile());
+    let raw = descriptor_data(&state, "cec-network-dpos-s08-operational-entry-local-v1");
+    let crypto = crate::NativeCrypto::new();
+    let ledger = crate::Ledger::initialize_nam(
+        &crypto,
+        nam_artifacts(),
+        &raw,
+        state.genesis.bytes(),
+        &crate::InitializationTrust {
+            genesis: trust,
+            descriptor: crate::descriptor_digest(&raw),
+        },
+    )
+    .unwrap();
+    let staking = ledger.staking().unwrap();
+    let key = SigningKey::from_bytes(&[61; 32]);
+    let mut rotation = request(staking, staking.current[0].pool, &key);
+    rotation.context = ledger.descriptor().retirement_context(staking);
+    sign(staking, &mut rotation, &key);
+    let mut entry = Vec::new();
+    cec_core::wire::put_bytes(&mut entry, &rotation.encode().unwrap()).unwrap();
+
+    let proposal = crate::BlockContext {
+        height: 1,
+        engine_hash: None,
+        time: Some(crate::ConsensusTime {
+            seconds: 1,
+            nanos: 0,
+        }),
+    };
+    assert!(staking.committed_native_context(1).is_err());
+    let original_hash = ledger.state_hash();
+    ledger
+        .validate_operational_entry_rotation(&crypto, proposal, &entry)
+        .unwrap();
+    assert!(ledger.staking().unwrap().rotation_receipt().is_none());
+    assert_eq!(ledger.state_hash(), original_hash);
+    assert!(
+        ledger
+            .prepare_with_context(&crypto, proposal, &[entry.clone()])
+            .is_err()
+    );
+
+    // Reducer DATA only. Real signed Comet evidence runs through the separately
+    // pinned verifier before this same finalized evaluator.
+    let finalized = crate::BlockContext {
+        engine_hash: Some([7; 32]),
+        ..proposal
+    };
+    let native = crate::NativeBlockInput {
+        current: native_powers(staking.authority_at(1).unwrap()),
+        next: native_powers(staking.authority_at(2).unwrap()),
+        evidence_hash: [99; 32],
+        evidence: vec![],
+    };
+    let mut view = crate::state_view::MemoryView { ledger: &ledger };
+    let evaluated =
+        crate::state_view::Evaluator::new(&mut view, ledger.descriptor(), ledger.context())
+            .with_block_context(finalized)
+            .with_native_context(&native)
+            .evaluate(&crypto, 1, &[entry])
+            .unwrap();
+    let receipt = evaluated
+        .effects
+        .staking
+        .as_ref()
+        .unwrap()
+        .rotation_receipt()
+        .unwrap();
+    assert_eq!(receipt.request, rotation);
+    assert_eq!(receipt.accepted_height, 1);
+    assert_eq!(receipt.emitted_height, None);
+}
+
+#[test]
 fn rotation_forbidden_keys_and_stable_original_financial_mapping() {
     let (mut s, t) = initial();
     let pool = s.current[0].pool;
