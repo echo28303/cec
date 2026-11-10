@@ -967,12 +967,10 @@ mod confirmed_public_export_tests {
         let check =
             |rows: &[Value; 4]| confirmed_candidate_lineage(&rows[0], &rows[1], &rows[2], &rows[3]);
         let expected = check(&original).unwrap();
-        assert!(confirmed_public_candidate(
-            &artifact(&candidate),
-            &expected,
-            &candidate.body.context
-        )
-        .is_ok());
+        assert!(
+            confirmed_public_candidate(&artifact(&candidate), &expected, &candidate.body.context)
+                .is_ok()
+        );
         let mut completed = original.clone();
         let confirmation = &mut completed[3]["response"]["staking"];
         confirmation["schema"] = json!("cec-dpos-confirmation-observation-v1");
@@ -1147,12 +1145,10 @@ mod confirmed_public_export_tests {
             transaction: expected.transaction,
             candidate_sha256: Sha256::digest(changed_proof.encode().unwrap()).into(),
         };
-        assert!(confirmed_public_candidate(
-            &crossed_wire,
-            &crossed_expected,
-            &candidate.body.context
-        )
-        .is_err());
+        assert!(
+            confirmed_public_candidate(&crossed_wire, &crossed_expected, &candidate.body.context)
+                .is_err()
+        );
         let mut transfer = candidate.clone();
         transfer.body.kind = Kind::Transfer;
         transfer.body.outputs = vec![field(10)];
@@ -1160,12 +1156,14 @@ mod confirmed_public_export_tests {
             transaction: transfer.identity().unwrap(),
             candidate_sha256: Sha256::digest(transfer.encode().unwrap()).into(),
         };
-        assert!(confirmed_public_candidate(
-            &artifact(&transfer),
-            &transfer_expected,
-            &transfer.body.context
-        )
-        .is_err());
+        assert!(
+            confirmed_public_candidate(
+                &artifact(&transfer),
+                &transfer_expected,
+                &transfer.body.context
+            )
+            .is_err()
+        );
         let mut trailing = candidate.encode().unwrap();
         trailing.push(0);
         for encoded in [
@@ -1960,10 +1958,12 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
                 response.staking = staking;
                 message.reply.send(response).unwrap();
             }
-            assert!(inbox
-                .normal
-                .recv_timeout(Duration::from_millis(100))
-                .is_err());
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
         });
         let link = directory.join("one-child.json");
         let response = continue_refused_preparation(&client, &original, &link, &absent).unwrap();
@@ -3725,9 +3725,18 @@ impl Run {
             }
             if claim.metadata.class == cec_nam::dpos::Class::MoveReserved {
                 if let Some(result) = staking.move_result(claim.metadata.reservation) {
+                    let activation = ck(
+                        staking.move_activation(result.request),
+                        "S06_MOVE_ACTIVATION",
+                    )?;
                     moves.push(json!({"identity":hex::encode(ck(result.identity(), "S06_MOVE_ID")?),
-                        "effective_height":result.effective_height,"effective_seconds":result.effective_seconds,
-                        "maturity_seconds":result.maturity_seconds.to_string(),"destination":hex::encode(result.destination),
+                        "body_identity":hex::encode(ck(result.body_identity(), "S06_MOVE_BODY_ID")?),
+                        "settled_height":result.settled_height,"power_vector":hex::encode(result.vector),
+                        "effective_height":result.effective_height,"effective_seconds":activation.as_ref().map(|a|a.effective_seconds),
+                        "effective_nanos":activation.as_ref().map(|a|a.effective_nanos),
+                        "effective_block":activation.as_ref().map(|a|hex::encode(a.block)),
+                        "liability_deadline":activation.as_ref().map(|a|a.liability_deadline),
+                        "maturity_seconds":activation.as_ref().map(|a|a.maturity_seconds.to_string()),"destination":hex::encode(result.destination),
                         "quote":result.quote.as_ref().map(|q|json!({"destination_backing":q.destination_backing.get(),
                             "destination_supply":q.destination_supply.get(),"destination_units":q.destination_units.get(),
                             "cost":q.cost.get(),"residual":q.residual.get()}))}));

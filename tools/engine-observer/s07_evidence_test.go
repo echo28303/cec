@@ -1200,8 +1200,8 @@ func TestS07DynamicSubsetFinishPreservesFullAndSuffix(t *testing.T) {
 }
 
 // The profile change is a fresh-state cutover, never permission to reinterpret
-// an old signed history with the new quantized arithmetic.
-func TestS07QN01ProfileCutoverRefusesOldBinding(t *testing.T) {
+// an old signed history with PR01-H settlement and exposure semantics.
+func TestS07PR01HProfileCutoverRefusesOldBinding(t *testing.T) {
 	f := s07FreshFixture(t)
 	s07SelectProfile(t, f)
 	if err := checkKnownSubsetGenesis(f.genesis); err != nil {
@@ -1215,7 +1215,7 @@ func TestS07QN01ProfileCutoverRefusesOldBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := "33179f94119c324234d91e64f1ff12428e82c229ce14c7c8ed3b9c04c4ae77c7"
+	old := "0a9eba0c778daede235681cb10439fbe4a9167146fd83c8444c5354fe5b6f2cb"
 	if old == s07KnownSubsetProfile {
 		t.Fatal("old binding retained")
 	}

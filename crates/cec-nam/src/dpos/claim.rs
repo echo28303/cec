@@ -113,7 +113,9 @@ pub struct Metadata {
     /// claims use their accepted exit request here to identify exact held value;
     /// the request retains the predecessor's original target lineage.
     pub target_lineage: Id,
-    /// Immutable direct-move result linking the one retained source obligation.
+    /// Stable PR01-H lot key linking the retained source obligation. The
+    /// authenticated common-state root binds its separate immutable economic body;
+    /// this key never incorporates the quote, final power vector or E clock.
     pub move_lineage: Id,
     pub exposures: Vec<Exposure>,
 }
@@ -164,7 +166,7 @@ impl Metadata {
         ) {
             self.units.units()?;
         }
-        let mut b = b"DPCM\x06\x00".to_vec();
+        let mut b = b"DPCM\x07\x00".to_vec();
         b[5] = u8::from(self.target_lineage != [0; 32])
             | (u8::from(self.move_lineage != [0; 32]) << 1);
         b.extend(self.pool);
@@ -207,7 +209,7 @@ impl Metadata {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 113 || b.len() > MAX_METADATA_BYTES || &b[..5] != b"DPCM\x06" || b[5] > 3 {
+        if b.len() < 113 || b.len() > MAX_METADATA_BYTES || &b[..5] != b"DPCM\x07" || b[5] > 3 {
             return Err(Reject::Encoding);
         }
         let count = b[112] as usize;
@@ -661,7 +663,7 @@ impl Statement {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPCS\x08\x00".to_vec();
+        let mut b = b"DPCS\x09\x00".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -722,7 +724,7 @@ impl Statement {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x08\x00" {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x09\x00" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {

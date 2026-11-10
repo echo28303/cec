@@ -9,6 +9,7 @@ mod monetary;
 mod monetary_capacity;
 mod monetary_state;
 mod participation;
+mod pr01;
 mod redelegation;
 mod registry;
 mod reserve;
@@ -35,7 +36,7 @@ pub use evidence::{
 };
 pub use monetary_state::MonetaryAssessment;
 pub use participation::{ParticipationSlot, ParticipationWindow};
-pub use redelegation::{MoveQuote, MoveResult};
+pub use redelegation::{MoveActivation, MoveQuote, MoveRefusal, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
 pub use rewards::{
@@ -929,4 +930,9 @@ impl State {
 #[cfg(test)]
 fn redelegation_fixture() -> State {
     tests::redelegation_fixture()
+}
+
+#[cfg(test)]
+fn pr01_fixture() -> State {
+    tests::pr01_fixture()
 }

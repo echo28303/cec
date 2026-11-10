@@ -1566,6 +1566,9 @@ pub(crate) fn audit_commission_inventory(
                     .map_err(|_| WalletError::Crypto)?
                     .bytes();
                 let result = state.move_result(request);
+                let activation = state
+                    .move_activation(request)
+                    .map_err(|_| WalletError::History)?;
                 summary.results.push(serde_json::json!({
                     "kind":"DELEGATION_MOVE", "request":hex::encode(request),
                     "source_pool":hex::encode(s.inputs[0].pool),
@@ -1573,13 +1576,20 @@ pub(crate) fn audit_commission_inventory(
                     "requested_height":at.0, "requested_units":lifetime_value(pending.metadata.units.get()),
                     "identity":result.map(|r|r.identity().map(hex::encode)).transpose().map_err(|_| WalletError::History)?,
                     "outcome":result.map(|r|if r.quote.is_some() {"MOVED"} else {"NO_MOVE"}),
+                    "settled_height":result.map(|r|r.settled_height),
+                    "body_identity":result.map(|r|r.body_identity().map(hex::encode)).transpose().map_err(|_| WalletError::History)?,
+                    "power_vector":result.map(|r|hex::encode(r.vector)),
                     "effective_height":result.map(|r|r.effective_height),
-                    "liability_deadline":result.map(|r|r.liability_deadline),
+                    "effective_seconds":activation.as_ref().map(|a|a.effective_seconds),
+                    "effective_nanos":activation.as_ref().map(|a|a.effective_nanos),
+                    "effective_block":activation.as_ref().map(|a|hex::encode(a.block)),
+                    "liability_deadline":activation.as_ref().map(|a|a.liability_deadline),
+                    "maturity_seconds":activation.as_ref().map(|a|a.maturity_seconds),
                     "moved_asset_quanta":result.and_then(|r|r.quote.as_ref().map(|q|q.assets.get())),
                     "destination_share_units":result.and_then(|r|r.quote.as_ref().map(|q|q.destination_units.get())),
                     "destination_cost_asset_quanta":result.and_then(|r|r.quote.as_ref().map(|q|q.cost.get())),
                     "residual_asset_quanta":result.and_then(|r|r.quote.as_ref().map(|q|q.residual.get())),
-                    "status":if state.claim_spent(nf) {"REALIZED"} else if result.is_some() {"DECIDED_PENDING_REALIZATION"} else {"PENDING_EFFECTIVE"}
+                    "status":if state.claim_spent(nf) {"REALIZED"} else if result.is_some_and(|r|r.quote.is_some()) && activation.is_none() {"SETTLED_PENDING_ACTIVATION"} else if result.is_some() {"DECIDED_PENDING_REALIZATION"} else {"PENDING_SETTLEMENT"}
                 }));
             }
             Action::RealizeExit | Action::RealizeTarget | Action::RealizeMove => (),

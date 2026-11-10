@@ -13,6 +13,128 @@ struct Work {
     destination_carry: Option<Id>,
     unrequested: u32,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h_settled_move_keeps_wait_and_clock_until_authenticated_e() {
+        // RESOURCE DATA only: synthetic lot/clock rows isolate admission debt.
+        // Genuine common-state settlement/replay is checked by the joined path.
+        let mut state = crate::staking::redelegation_fixture();
+        state.config.local_profile = s07_profile();
+        let entitlement = state
+            .genesis
+            .partition()
+            .entitlements()
+            .iter()
+            .find(|e| e.role == Role::Delegation)
+            .unwrap()
+            .identity;
+        let mut pending = state.initial_metadata(entitlement).unwrap();
+        let destination = state
+            .pool_ids()
+            .into_iter()
+            .find(|p| *p != pending.pool)
+            .unwrap();
+        let id = [211; 32];
+        pending.class = Class::MoveReserved;
+        pending.reservation = id;
+        let quote = redelegation::convert(
+            state.account(pending.pool).unwrap().pool,
+            state.account(destination).unwrap().pool,
+            pending.units.units().unwrap(),
+        )
+        .unwrap()
+        .2;
+        state.height = 5;
+        state.seconds = 5;
+        let mut request = Request {
+            mode: RequestMode::Move(redelegation::MoveRecord {
+                destination,
+                result: None,
+            }),
+            statement: [212; 32],
+            pending: pending.clone(),
+            requested_height: 4,
+            requested_seconds: 4,
+            effective_height: Some(7),
+            result: None,
+            realized: false,
+        };
+        state.requests.insert(id, request.clone());
+        let work = state.completion_work(&pending).unwrap();
+        state
+            .change_completion_work(pending.pool, pending.role, work, true)
+            .unwrap();
+        let promised = state.completion_block_reserve().unwrap();
+        assert_eq!(promised, 18); // Seven steps, eight active, two wait, one clock.
+        let lot = redelegation::MoveResult {
+            key: [213; 32],
+            request: id,
+            statement: request.statement,
+            source: pending.clone(),
+            destination,
+            settled_height: 5,
+            effective_height: 7,
+            vector: redelegation::vector_digest(&state.current),
+            quote: Some(quote),
+            refusal: None,
+        };
+        let RequestMode::Move(movement) = &mut request.mode else {
+            unreachable!()
+        };
+        movement.result = Some(lot);
+        state.requests.insert(id, request.clone());
+        assert_eq!(state.completion_block_reserve().unwrap(), promised);
+        state.seconds = u64::MAX / 2;
+        state.halted_no_eligible = true;
+        assert_eq!(state.move_activation(id).unwrap(), None);
+        assert_eq!(state.completion_block_reserve().unwrap(), promised);
+
+        state.halted_no_eligible = false;
+        state.height = 7;
+        state.seconds = 7;
+        state.blocks.insert(
+            7,
+            scheduler::BlockRecord {
+                seconds: 7,
+                nanos: 1,
+                block: [214; 32],
+                evidence_hash: [215; 32],
+                reward_atoms: 0,
+                fee_atoms: 0,
+                authority: redelegation::vector_digest(&state.current),
+                allocations: BTreeMap::new(),
+            },
+        );
+        state.history.insert(7, state.current.clone());
+        let activation = state.move_activation(id).unwrap().unwrap();
+        assert_eq!(state.completion_block_reserve().unwrap(), promised - 2);
+        state.seconds = u64::try_from(activation.maturity_seconds).unwrap() - 1;
+        assert_eq!(state.completion_block_reserve().unwrap(), promised - 2);
+        state.seconds += 1;
+        assert_eq!(state.completion_block_reserve().unwrap(), promised - 3);
+        assert_eq!(state.completion_steps, 7);
+        assert_eq!(
+            state.account(pending.pool).unwrap().completion_carries[1],
+            1
+        );
+        assert_eq!(state.account(destination).unwrap().completion_carries[1], 1);
+
+        state.blocks.remove(&7);
+        state.history.remove(&7);
+        let RequestMode::Move(movement) = &mut request.mode else {
+            unreachable!()
+        };
+        let no_move = movement.result.as_mut().unwrap();
+        no_move.quote = None;
+        no_move.refusal = Some(redelegation::MoveRefusal::Admission);
+        state.requests.insert(id, request);
+        assert_eq!(state.completion_block_reserve().unwrap(), promised - 3);
+    }
+}
 impl State {
     fn completion_work(&self, metadata: &Metadata) -> Result<Work> {
         if metadata.class == Class::PendingEntry {
@@ -207,7 +329,19 @@ impl State {
         Ok(())
     }
     fn completion_wait(&self, request: &Request) -> Result<usize> {
-        if request.finished()
+        // A successful H economic result is final without being activated.
+        // Only the retained authenticated E observation can retire this wait.
+        let activated = match &request.mode {
+            RequestMode::Move(movement) => match &movement.result {
+                Some(result) if result.quote.is_some() => {
+                    self.move_activation(result.request)?.is_some()
+                }
+                Some(_) => true, // Pre-emission NO_MOVE starts no E clock.
+                None => false,
+            },
+            _ => request.finished(),
+        };
+        if activated
             || request.pending.units == Units::ZERO
             || matches!(request.mode, RequestMode::Reserve { .. })
         {
@@ -233,6 +367,30 @@ impl State {
         };
         usize::try_from(effective.saturating_sub(self.height)).map_err(|_| Reject::Bounds)
     }
+    fn completion_clock_pending(&self, request: &Request) -> Result<bool> {
+        if request.pending.units == Units::ZERO {
+            return Ok(false);
+        }
+        match &request.mode {
+            RequestMode::Move(movement) => match &movement.result {
+                None => Ok(true),
+                Some(result) if result.quote.is_none() => Ok(false),
+                Some(result) => {
+                    Ok(self
+                        .move_activation(result.request)?
+                        .is_none_or(|activation| {
+                            activation.maturity_seconds > u128::from(self.seconds)
+                                || u128::from(activation.liability_deadline)
+                                    >= u128::from(self.seconds)
+                        }))
+                }
+            },
+            _ => Ok(request
+                .result
+                .as_ref()
+                .is_none_or(|r| r.metadata.maturity_seconds > u128::from(self.seconds))),
+        }
+    }
     /// Future CORE blocks reserved for accepted transitions, possible same-role
     /// carry merges, latent retained SHARE exits and immutable scheduled waits.
     pub fn completion_block_reserve(&self) -> Result<usize> {
@@ -257,26 +415,10 @@ impl State {
             )
             .ok_or(Reject::Bounds)?;
         for request in self.requests.values() {
+            let clock = usize::from(self.completion_clock_pending(request)?);
             required = required
                 .checked_add(self.completion_wait(request)?)
-                .and_then(|n| {
-                    n.checked_add(usize::from(
-                        request.pending.units != Units::ZERO
-                            && match &request.mode {
-                                RequestMode::Move(movement) => {
-                                    movement.result.as_ref().is_none_or(|result| {
-                                        result.quote.is_some()
-                                            && (result.maturity_seconds > u128::from(self.seconds)
-                                                || u128::from(result.liability_deadline)
-                                                    >= u128::from(self.seconds))
-                                    })
-                                }
-                                _ => request.result.as_ref().is_none_or(|r| {
-                                    r.metadata.maturity_seconds > u128::from(self.seconds)
-                                }),
-                            },
-                    ))
-                })
+                .and_then(|n| n.checked_add(clock))
                 .ok_or(Reject::Bounds)?;
         }
         for r in self.entries.values().filter(|r| r.result.is_none()) {
@@ -425,7 +567,6 @@ impl State {
                     },
                     Action::RequestMove => RequestMode::Move(redelegation::MoveRecord {
                         destination: statement.move_destination.ok_or(Reject::Encoding)?,
-                        projection: None,
                         result: None,
                     }),
                     _ => RequestMode::Fixed,

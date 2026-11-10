@@ -1,5 +1,7 @@
 # Delegation entry, exit and settlement
 
+The new S07 development format implements the approved [PR01-H contract](dpos-s07-p6-pr01.md#pr01-h-implementation-continuation): actual post-reward H move settlement, H+1 destination rewards/source attribution, delayed E power and observed E clocks. Historical E-settlement sections below remain evidence for their original profiles; Z1/Z2 remain UNRESOLVED. Ordinary entries/exits and other current CORE profiles retain their stated timing.
+
 ## Funded entry and current formats
 
 S06-P10 adds `Deposit`, `RealizeEntry` and `RefundEntry` to the maintained
@@ -36,7 +38,8 @@ heights. Private plans and guarded writers reserve activation, refund, exit,
 carry, native-output and byte/journal work before admission. The finite CORE
 completion rule does not gate native block progress.
 
-Current claim metadata is v5, statement v7 and staking state codec v10, with the
+Current claim metadata is v7, statement v9 and staking state codec v17 for S07
+(v18 for other current CORE profiles), with the
 matched monetary/claim proof profiles. Earlier encodings refuse without migration
 or reset. Retained historical runs keep their original software and evidence.
 The new closed entry-core descriptor and exact local S06 native permit are
@@ -1346,11 +1349,12 @@ cannot decide either remaining universal inequality. The P6 report records the
 bounded result, checks and publication; it authorizes no policy implementation.
 
 The owner-authorized [P6 / PR01 precedent comparison](dpos-s07-p6-pr01.md)
-separately recommends a precisely specified snapshot-H settlement amendment with
-a source-exposure bridge for approval. It does not require a reachable zero to
-recommend a complete specification, change this runtime policy, or close Z1/Z2.
+specified the snapshot-H settlement amendment with a source-exposure bridge.
+The owner subsequently approved all ten PR01-H deltas for the fresh matched S07
+format; its implementation is recorded in that maintained note. This does not
+close the historical E-settlement Z1/Z2 questions.
 
-### One source obligation, distinct destination entry
+### One source obligation, distinct destination entry (historical E format)
 
 The immutable `MoveResult` stores source metadata/basis once, actual X/C/R,
 both quotes, original nullifier, destination, E block/time and original deadlines.

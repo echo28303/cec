@@ -80,7 +80,6 @@ fn stage(state: &mut State, id: Id, source: Id, destination: Id, units: u64) -> 
         Request {
             mode: RequestMode::Move(MoveRecord {
                 destination,
-                projection: None,
                 result: None,
             }),
             statement: [83; 32],
@@ -132,6 +131,42 @@ fn trade(state: &mut State, statement: &Statement) -> Result<()> {
     state.apply_completion_transition(&before, statement, false)
 }
 
+/// Finalize a reducer-only lot against explicitly synthetic E observation DATA.
+/// No signature, consensus finality or writer persistence is claimed here.
+fn retain_result_data(
+    state: &mut State,
+    mut result: MoveResult,
+    seconds: u64,
+    nanos: u32,
+    block: Id,
+) -> MoveResult {
+    if result.quote.is_some() {
+        result.vector = vector_digest(&state.current);
+        state
+            .history
+            .insert(result.effective_height, state.current.clone());
+        state.blocks.insert(
+            result.effective_height,
+            scheduler::BlockRecord {
+                seconds,
+                nanos,
+                block,
+                evidence_hash: [99; 32],
+                reward_atoms: 0,
+                fee_atoms: 0,
+                authority: result.vector,
+                allocations: BTreeMap::new(),
+            },
+        );
+    }
+    let RequestMode::Move(movement) = &mut state.requests.get_mut(&result.request).unwrap().mode
+    else {
+        unreachable!()
+    };
+    movement.result = Some(result.clone());
+    result
+}
+
 #[test]
 fn s06_p9_nominal_unit_lost_to_h_plus_one_selects_productive_no_move() {
     let (mut state, ids) = component(4);
@@ -178,13 +213,14 @@ fn s06_p9_nominal_unit_lost_to_h_plus_one_selects_productive_no_move() {
         [91; 32],
         None,
         state.config,
+        state.binding(),
     )
     .unwrap();
-    assert_eq!(result.liability_deadline, 0);
-    assert_eq!(result.maturity_seconds, 0);
+    let result = retain_result_data(&mut state, result, EPOCH, 1, [91; 32]);
+    assert!(state.move_activation(request).unwrap().is_none());
     assert!(result.destination_metadata().unwrap().is_none());
-    assert!(result.residual_metadata().unwrap().is_none());
-    let output = result.outputs().unwrap().pop().unwrap();
+    assert!(result.residual_metadata(0).unwrap().is_none());
+    let output = result.outputs(None).unwrap().pop().unwrap();
     let mut expected = pending;
     expected.class = Class::Active;
     expected.reservation = [0; 32];
@@ -409,28 +445,30 @@ fn s06_p9_move_carries_stay_prepaid_until_realization_for_all_shapes() {
             [92; 32],
             quote,
             state.config,
+            state.binding(),
         )
         .unwrap();
+        let result = retain_result_data(&mut state, result, EPOCH + 2, 1, [92; 32]);
+        let activation = state.move_activation(request).unwrap();
         if shape != 0 {
+            let activation = activation.unwrap();
             assert_eq!(
-                result.maturity_seconds,
+                activation.maturity_seconds,
                 u128::from(EPOCH + 2 + state.config.unbonding_seconds + 1)
             );
             assert_eq!(
-                result.liability_deadline,
+                activation.liability_deadline,
                 EPOCH + 2 + state.config.evidence_seconds
             );
+        } else {
+            assert!(activation.is_none());
         }
-        let RequestMode::Move(m) = &mut state.requests.get_mut(&request).unwrap().mode else {
-            unreachable!()
-        };
-        m.result = Some(result.clone());
         // Effective public knowledge, including R=0/NO_MOVE, cannot refund a
         // private realization's promised work or either unknown carry early.
         assert_eq!(state.completion_steps, 7);
         assert_eq!(state.pools[&ids[0]].completion_carries, [0, 1]);
         assert_eq!(state.pools[&ids[1]].completion_carries, [0, 1]);
-        let outputs = result.outputs().unwrap();
+        let outputs = result.outputs(activation).unwrap();
         let realization = transition(&state, Action::RealizeMove, vec![pending], outputs);
         trade(&mut state, &realization).unwrap();
         assert_eq!(state.completion_active, 1);
@@ -471,6 +509,7 @@ fn s06_p9_exact_tail_headroom_and_unknown_destination_refusal() {
         [93; 32],
         None,
         state.config,
+        state.binding(),
     )
     .unwrap();
     let RequestMode::Move(m) = &mut state.requests.get_mut(&request).unwrap().mode else {
@@ -492,7 +531,11 @@ fn s06_p9_exact_tail_headroom_and_unknown_destination_refusal() {
         &state,
         Action::RealizeMove,
         vec![pending.clone()],
-        state.move_result(request).unwrap().outputs().unwrap(),
+        state
+            .move_result(request)
+            .unwrap()
+            .outputs(state.move_activation(request).unwrap())
+            .unwrap(),
     );
     trade(&mut state, &realization).unwrap();
     state.height += 1;
@@ -655,17 +698,16 @@ fn s06_p9_later_evidence_preserves_h_projection_but_guards_current_clearance() {
         [98; 32],
         Some(original.moves[&request].clone()),
         state.config,
+        state.binding(),
     )
     .unwrap();
+    let result = retain_result_data(&mut state, result, EPOCH + 2, 0, [98; 32]);
+    let activation = state.move_activation(request).unwrap().unwrap();
     let destination = result.destination_metadata().unwrap().unwrap();
-    let RequestMode::Move(movement) = &mut state.requests.get_mut(&request).unwrap().mode else {
-        unreachable!()
-    };
-    movement.result = Some(result.clone());
     state.height = EPOCH + 10;
-    state.seconds = u64::try_from(result.maturity_seconds)
+    state.seconds = u64::try_from(activation.maturity_seconds)
         .unwrap()
-        .max(result.liability_deadline)
+        .max(activation.liability_deadline)
         + 1;
     assert_eq!(
         state.check_move_clearance(
@@ -683,8 +725,12 @@ fn s06_p9_later_evidence_preserves_h_projection_but_guards_current_clearance() {
     assert_eq!(state.observed_evidence(), &[evidence]);
     assert_eq!(state.move_result(request).unwrap().quote, result.quote);
     assert_eq!(
-        state.move_result(request).unwrap().liability_deadline,
-        result.liability_deadline
+        state
+            .move_activation(request)
+            .unwrap()
+            .unwrap()
+            .liability_deadline,
+        activation.liability_deadline
     );
 
     // A separate no-observation DATA case isolates the clearance predicate;

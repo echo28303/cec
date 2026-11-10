@@ -89,6 +89,11 @@ impl State {
         // Each retained node could be a historical snapshot root. New children
         // remain covered by an assessed ancestor without enlarging its roots,
         // but a not-yet-selected event may refer to any later canonical cut.
+        // This includes the PR01-H source bridge: its physical destination and
+        // residual roots keep the original noncommission origin, and this
+        // reservation covers that origin at EVERY unassessed validator even
+        // when no current branch remains in the source pool. Reconstructed
+        // historical cuts are not a second serialized snapshot map.
         let mut nodes: BTreeMap<Id, usize> = BTreeMap::new();
         let mut original_pools = BTreeMap::new();
         for branch in book.branches.values() {
@@ -171,6 +176,11 @@ impl State {
 
         // Reservations may concern any movable origin. Prepay parented node
         // bytes and every still-possible event's extra root, before acceptance.
+        // H settlement consumes two reservations into at most two children.
+        // Their 194-byte records and per-validator roots merely replace these
+        // prepaid terms; adding a separate 124-byte bridge term double-counts
+        // the same future group and physical roots. Assessed event groups stay
+        // in actual after E and are never retired with the bridge's height.
         let branch_bytes = product(
             book.reserved_branches,
             bounded_sum([PARENTED_BRANCH, product(unassessed, 32)?], usize::MAX)?,
@@ -253,6 +263,115 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s07_bridge_children_and_retained_events_share_reserved_high_water() {
+        // RESOURCE DATA: actual authenticated four-pool genesis and serialized
+        // monetary records. This does not claim owner-proof move acceptance.
+        let mut state = crate::staking::redelegation_fixture();
+        state.config.local_profile = s07_profile();
+        let mut book = state.initial_monetary_book().unwrap();
+        state.monetary = Some(book.clone());
+        let initial = state.maximum_encoded_bytes().unwrap();
+        assert_eq!(book.origins.len(), 5);
+        assert_eq!(book.encoded_len().unwrap(), 1067);
+        assert_eq!(initial, 11_012_205);
+        assert_eq!(MAX_STATE_BYTES - initial, 5_765_011);
+
+        let (&source, original) = book
+            .branches
+            .iter()
+            .find(|(_, branch)| branch.kind == monetary::BranchKind::Bonded(Role::Delegation))
+            .unwrap();
+        let original = original.clone();
+        let destination = state
+            .pool_ids()
+            .into_iter()
+            .find(|pool| *pool != original.pool)
+            .unwrap();
+        let residual = [221; 32];
+        let moved = [222; 32];
+        book.reserve_branches(2).unwrap();
+        let high_water = state.monetary_reserved_bytes(&book).unwrap();
+        assert_eq!(
+            high_water
+                - state
+                    .monetary_reserved_bytes(state.monetary.as_ref().unwrap())
+                    .unwrap(),
+            2 * (PARENTED_BRANCH + 4 * 32)
+        );
+        book.split_branch(
+            source,
+            residual,
+            moved,
+            Units::new(original.shares.get() / 2).unwrap(),
+            destination,
+            [223; 32],
+            monetary::BranchKind::Bonded(Role::Delegation),
+            true,
+        )
+        .unwrap();
+        // Two physical children replace their prepaid records and future roots
+        // exactly, even though one child's pool differs from its origin's pool.
+        assert_eq!(state.monetary_reserved_bytes(&book).unwrap(), high_water);
+        assert_eq!(
+            book.encode(MAX_STATE_BYTES).unwrap().len(),
+            book.encoded_len().unwrap()
+        );
+
+        let mut source_cut = book.snapshot(original.pool).unwrap();
+        source_cut.basis.insert(original.origin, original.assets);
+        source_cut
+            .scopes
+            .insert(original.origin, BTreeSet::from([residual, moved]));
+        let destination_cut = book.snapshot(destination).unwrap();
+        book.assess_batch(vec![
+            monetary::AssessmentInput {
+                order: monetary::EventOrder {
+                    finalized_height: 8,
+                    identity: [224; 32],
+                },
+                validator: original.pool,
+                reference_height: 6,
+                basis: source_cut.basis,
+                scopes: source_cut.scopes,
+            },
+            monetary::AssessmentInput {
+                order: monetary::EventOrder {
+                    finalized_height: 8,
+                    identity: [225; 32],
+                },
+                validator: destination,
+                reference_height: 6,
+                basis: destination_cut.basis,
+                scopes: destination_cut.scopes,
+            },
+        ])
+        .unwrap();
+        assert!(state.monetary_reserved_bytes(&book).unwrap() <= high_water);
+        state.check_monetary_capacity(&book).unwrap();
+        assert_eq!(book.events.len(), 2);
+
+        // Exercise the real combined guard with the retained overlapping
+        // assessments, rather than testing only a synthetic additive offset.
+        let mut lower = 0;
+        let mut upper = book.limits.branches - book.branches.len();
+        while lower < upper {
+            let middle = lower + (upper - lower + 1) / 2;
+            book.reserved_branches = middle;
+            if state.check_monetary_capacity(&book).is_ok() {
+                lower = middle;
+            } else {
+                upper = middle - 1;
+            }
+        }
+        assert!(lower > 0);
+        book.reserved_branches = lower;
+        state.check_monetary_capacity(&book).unwrap();
+        book.reserved_branches += 1;
+        book.validate().unwrap();
+        assert_eq!(state.check_monetary_capacity(&book), Err(Reject::Bounds));
+    }
 
     #[test]
     fn s07_immutable_zero_rates_do_not_reserve_impossible_commission_origins() {

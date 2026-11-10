@@ -2800,3 +2800,22 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
 mod monetary_state_tests;
 #[path = "s07_evidence_tests.rs"]
 mod s07_evidence_tests;
+
+#[cfg(test)]
+pub(super) fn pr01_fixture() -> State {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    let fixture = FIXTURE.get_or_init(|| build_fixture_count(0, false, 4));
+    State::initialize(
+        &fixture.state.genesis,
+        &fixture.trust,
+        Config {
+            initial_height: 1,
+            protocol_minimum: 2,
+            trust_seconds: TRUST_SECONDS,
+            evidence_seconds: EVIDENCE_SECONDS,
+            unbonding_seconds: UNBONDING_SECONDS,
+            local_profile: s07_profile(),
+        },
+    )
+    .unwrap()
+}

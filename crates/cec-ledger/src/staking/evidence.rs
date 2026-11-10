@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_EVIDENCE_OFFENDERS: usize = 32;
 
 pub fn s07_profile() -> Id {
-    digest(b"CEC/DPoS/S07-QN01/development/v1", &[b"quantized-before-positive-issuance;private-u128;terminal-supported-evidence;permanent-identity-key-exclusion;composed-H+2;historical-origin-debt;conserved-lag-rewards;terminal-commit-and-halt;closed-financial-admission"])
+    digest(b"CEC/DPoS/S07-PR01-H/development/v1", &[b"H-settlement-after-rewards;E-power-and-observed-clocks;H1-destination-rewards;one-height-source-attribution-retained-evidence;dual-first-events;stable-key-final-body;quantized-before-positive-issuance;private-u128;terminal-supported-evidence;permanent-identity-key-exclusion;composed-H+2;historical-origin-debt;conserved-lag-rewards;terminal-commit-and-halt;closed-financial-admission"])
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]

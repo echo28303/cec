@@ -2029,9 +2029,18 @@ fn genuine_queued_security_move_admission_and_positive_completion() {
         quote.cost.checked_add(quote.residual).unwrap(),
         quote.assets
     );
+    let activation = core
+        .ledger
+        .staking()
+        .unwrap()
+        .move_activation(result.request)
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        result.maturity_seconds,
-        u128::from(result.effective_seconds + 604800 + u64::from(result.effective_nanos > 0))
+        activation.maturity_seconds,
+        u128::from(
+            activation.effective_seconds + 604800 + u64::from(activation.effective_nanos > 0)
+        )
     );
     let realization = crate::dpos_move::prepare_dpos_move_realization(
         core.ledger.staking().unwrap(),
@@ -2214,9 +2223,18 @@ fn s07_p5_genuine_destination_exclusion_after_emission() {
     assert_eq!(quote.assets, x);
     assert!(quote.destination_units > Units::ZERO);
     assert_eq!(quote.cost.checked_add(quote.residual).unwrap(), x);
+    let activation = core
+        .ledger
+        .staking()
+        .unwrap()
+        .move_activation(result.request)
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        result.maturity_seconds,
-        u128::from(result.effective_seconds + 604800 + u64::from(result.effective_nanos > 0))
+        activation.maturity_seconds,
+        u128::from(
+            activation.effective_seconds + 604800 + u64::from(activation.effective_nanos > 0)
+        )
     );
     assert!(state.authority_at(7).unwrap() == promised);
     let outputs = state.realized_move_metadata(&pending.metadata).unwrap();
@@ -2792,5 +2810,348 @@ fn qn01_protected_sender_setup_before_signing() {
     qn_sender::private(
         &root.join("setup-result.json"),
         b"{\"status\":\"RELEASED_UNCONFIRMED\",\"real_scalar_escape\":true,\"exact_candidate\":true,\"protected_reopen\":true,\"signed_blocks\":0}",
+    );
+}
+
+/// Fresh matched-format signed COMPONENT integration. Consensus timestamps are
+/// scripted one-second DATA; owner proofs, common transitions and writer reopen
+/// are genuine. No provider, native-network or archive-recovery claim is made.
+#[cfg(feature = "local-fault-tests")]
+#[test]
+#[ignore = "PR01-H genuine owner proofs, signed H/E history and Stage/reopen; primary owns execution"]
+fn genuine_pr01_h_settlement_activation_and_realization() {
+    let started = Instant::now();
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tmp");
+    fs::create_dir_all(&parent).unwrap();
+    let mut nonce = [0; 16];
+    rand_core::OsRng.fill_bytes(&mut nonce);
+    let root = parent
+        .canonicalize()
+        .unwrap()
+        .join(format!("s07-pr01-h-{}", hex::encode(nonce)));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let mut seeds = [[0; 32]; 3];
+    for seed in &mut seeds {
+        rand_core::OsRng.fill_bytes(seed);
+    }
+    let [old, later, operator] = seeds.map(|s| crate::nam_spending_secret(&s).unwrap());
+    let mut core = Core::new_s07_p3(&root, old, later, operator);
+    let initial = core.initial.clone();
+    let source = core.own_pool;
+    let destination = core.foreign_pool;
+    let mut store = fresh(&root.join("owner"), &initial, seeds[0]);
+    assert_eq!(
+        initial.staking().unwrap().config().local_profile,
+        cec_ledger::staking::s07_profile()
+    );
+    assert_eq!(initial.staking().unwrap().config().epoch_blocks(), 5);
+    assert!(!initial.descriptor().network_admission_allowed());
+    core.apply(None); // signed H1, specialized original one-second fixture
+    let entitlement = initial
+        .descriptor()
+        .nam_genesis()
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.pool == source && e.owner == owner(old) && e.role == Role::Delegation)
+        .unwrap()
+        .identity;
+    let source_operator = initial
+        .descriptor()
+        .nam_genesis()
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.pool == source && e.role == Role::SelfBond)
+        .unwrap()
+        .identity;
+    let state = core.ledger.staking().unwrap();
+    let operator_metadata = state.initial_metadata(source_operator).unwrap();
+    let adoption = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        entitlement,
+        old.field(),
+        state.initial_metadata(entitlement).unwrap(),
+        initial.descriptor().nam_context().identity(),
+        FieldBytes::new(core.ledger.root()).unwrap(),
+    )
+    .unwrap();
+    let adopted = commit(&mut core, &mut store, &adoption); // H2
+    let original = claim(&mut store, &adopted, 0);
+    let movement = crate::dpos_move::prepare_dpos_move_request(
+        core.ledger.staking().unwrap(),
+        old,
+        original.clone(),
+        original.metadata.units,
+        destination,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    assert_eq!(&movement.statement.encode().unwrap()[..6], b"DPCS\x09\x00");
+    assert_eq!(
+        &movement.statement.outputs[0].1.encode().unwrap()[..5],
+        b"DPCM\x07"
+    );
+    let (requested, candidate) = prepare(&mut core, &mut store, &movement);
+    // Reuse the genuine proof: a different profile or NAM context cannot own it.
+    for profile in [true, false] {
+        let mut changed = movement.statement.clone();
+        if profile {
+            changed.profile[0] ^= 1;
+        } else {
+            changed.nam_context[0] ^= 1;
+        }
+        let mut bad = candidate.clone();
+        bad.body.kind = cec_nam::operation::Kind::DposClaim {
+            statement: changed.encode().unwrap(),
+        };
+        assert!(core.rejects_candidate(&bad));
+    }
+    core.apply(Some(&candidate)); // accepted RequestMove H3
+    confirm(&mut core, &mut store, &requested, &candidate);
+    let pending = claim(&mut store, &requested, 0);
+    let request = pending.metadata.reservation;
+    core.apply(None); // H4
+    let source_before = core.ledger.staking().unwrap().pool_for(source).unwrap();
+    let destination_before = core
+        .ledger
+        .staking()
+        .unwrap()
+        .pool_for(destination)
+        .unwrap();
+    let stock_before = current_assets(&core);
+    let issued_before = core.ledger.issued();
+    let fees_before = core.ledger.fees();
+    // H5 commits actual post-reward economics and E7 power in one Stage. The
+    // original writer reopens its exact private journal and retries that Stage.
+    core.apply_signed_at(None, 104, 123, None, true);
+    let state = core.ledger.staking().unwrap();
+    let result = state.move_result(request).unwrap().clone();
+    let quote = result.quote.as_ref().unwrap().clone();
+    assert_eq!((result.settled_height, result.effective_height), (5, 7));
+    assert!(result.source == pending.metadata);
+    assert!(quote.assets > Units::ZERO && quote.destination_units > Units::ZERO);
+    assert_eq!(
+        quote.cost.checked_add(quote.residual).unwrap(),
+        quote.assets
+    );
+    let h_funding = state.funding_record(5).unwrap();
+    for (pool, before, backing, supply) in [
+        (
+            source,
+            source_before,
+            quote.source_backing,
+            quote.source_supply,
+        ),
+        (
+            destination,
+            destination_before,
+            quote.destination_backing,
+            quote.destination_supply,
+        ),
+    ] {
+        let allocation = &h_funding.allocations[&pool];
+        let net = Units::from_atoms(allocation.allocation_atoms)
+            .unwrap()
+            .checked_sub(allocation.commission)
+            .unwrap()
+            .checked_add(allocation.cost)
+            .unwrap();
+        assert_eq!(backing, before.backing.checked_add(net).unwrap());
+        assert_eq!(
+            supply,
+            before.supply.checked_add(allocation.minted).unwrap()
+        );
+    }
+    assert_eq!(
+        core.ledger.issued() - issued_before,
+        u128::from(h_funding.reward_atoms)
+    );
+    assert_eq!(
+        current_assets(&core) - stock_before,
+        u128::from(h_funding.reward_atoms) * u128::from(dpos::Q)
+    );
+    assert_eq!(core.ledger.fees(), fees_before);
+    assert_eq!(state.locked_treasury(), Units::ZERO);
+    let promised = state.authority_at(7).unwrap();
+    let body = result.body_identity().unwrap();
+    let destination_metadata = result.destination_metadata().unwrap().unwrap();
+    let destination_h = state.owned_assets(&destination_metadata).unwrap();
+    let operator_h = state.owned_assets(&operator_metadata).unwrap();
+    // Canonical whole-book revaluation can assign one quantum of issuance
+    // rounding to an existing origin; private v and retained R stay exact.
+    assert!(destination_h.get().abs_diff(quote.cost.get()) <= 1);
+    assert!(state.move_activation(request).unwrap().is_none());
+    assert!(
+        crate::dpos_move::prepare_dpos_move_realization(
+            state,
+            old,
+            pending.clone(),
+            initial.descriptor().nam_context().identity(),
+            core.ledger.root()
+        )
+        .is_err()
+    );
+    state.check_completion_horizon(0).unwrap();
+    let maximum = state.maximum_encoded_bytes().unwrap();
+    let actual = state.encode().unwrap().len();
+    assert!(actual <= maximum && maximum <= 16 * 1024 * 1024);
+    eprintln!(
+        "PR01_H_ADMITTED_CAPACITY actual_bytes={actual} reserved_bytes={maximum} cap_bytes={}",
+        16 * 1024 * 1024
+    );
+    // Durable reconstruction owns key/body/vector validation. Mutate retained
+    // bytes only, without modifying any writer or original signed history.
+    let encoded = state.encode().unwrap();
+    let genesis = initial.descriptor().nam_genesis();
+    let trust = cec_nam::genesis::Trust {
+        artifact: genesis.artifact_identity(),
+        proof: genesis.context().proof,
+        policy: genesis.context().policy,
+    };
+    let decode =
+        |bytes: &[u8]| cec_ledger::staking::State::decode(genesis, &trust, state.config(), bytes);
+    let restored = decode(&encoded).unwrap();
+    assert!(restored.move_result(request).unwrap() == &result);
+    assert!(restored.move_activation(request).unwrap().is_none());
+    let quote_bytes = [
+        quote.source_backing,
+        quote.source_supply,
+        quote.destination_backing,
+        quote.destination_supply,
+        quote.assets,
+        quote.destination_units,
+        quote.cost,
+        quote.residual,
+    ]
+    .iter()
+    .flat_map(|q| q.encode())
+    .collect::<Vec<_>>();
+    for (label, needle) in [
+        ("key", result.key.to_vec()),
+        ("vector", result.vector.to_vec()),
+        ("quote/body", quote_bytes),
+    ] {
+        let offset = encoded
+            .windows(needle.len())
+            .position(|b| b == needle.as_slice())
+            .unwrap();
+        let mut changed = encoded.clone();
+        changed[offset] ^= 1;
+        assert!(
+            decode(&changed).is_err(),
+            "altered {label} must refuse durable reconstruction"
+        );
+    }
+    let mut old_format = encoded.clone();
+    old_format[6] = old_format[6].wrapping_sub(1);
+    assert!(decode(&old_format).is_err());
+    core.replay_and_reopen();
+    assert!(core.ledger.staking().unwrap().move_result(request).unwrap() == &result);
+    // H6 is already destination reward ownership, despite absent E and absent
+    // private realization. The source's separate operator interest still earns.
+    core.apply(None);
+    let state = core.ledger.staking().unwrap();
+    assert!(state.owned_assets(&destination_metadata).unwrap() > destination_h);
+    assert!(state.owned_assets(&operator_metadata).unwrap() > operator_h);
+    assert!(state.move_result(request).unwrap() == &result);
+    assert!(state.move_activation(request).unwrap().is_none());
+    assert!(state.realized_move_metadata(&pending.metadata).is_err());
+    assert_eq!(
+        state.move_result(request).unwrap().body_identity().unwrap(),
+        body
+    );
+    state.check_completion_horizon(0).unwrap();
+    let source_at_h1 = state.diagnostics_for(source).unwrap();
+    let destination_at_h1 = state.diagnostics_for(destination).unwrap();
+    let issued_at_h1 = core.ledger.issued();
+    let stock_at_h1 = current_assets(&core);
+    let tree_at_h1 = core.ledger.tree_size();
+    core.apply(None); // E7 only authenticates the original E observation
+    let state = core.ledger.staking().unwrap();
+    assert!(state.move_result(request).unwrap() == &result);
+    assert_eq!(
+        state.move_result(request).unwrap().body_identity().unwrap(),
+        body
+    );
+    assert!(state.authority_at(7).unwrap() == promised);
+    let activation = state.move_activation(request).unwrap().unwrap();
+    assert_eq!(
+        (
+            activation.effective_height,
+            activation.effective_seconds,
+            activation.effective_nanos
+        ),
+        (7, 106, 123)
+    );
+    assert_eq!(activation.liability_deadline, 106 + 6 * 86400);
+    assert_eq!(
+        activation.maturity_seconds,
+        u128::from(106u64 + 7 * 86400 + 1)
+    );
+    let e_funding = state.funding_record(7).unwrap();
+    assert_eq!(
+        core.ledger.issued() - issued_at_h1,
+        u128::from(e_funding.reward_atoms)
+    );
+    assert_eq!(
+        current_assets(&core) - stock_at_h1,
+        u128::from(e_funding.reward_atoms) * u128::from(dpos::Q)
+    );
+    assert_eq!(core.ledger.tree_size(), tree_at_h1);
+    for (pool, before) in [(source, source_at_h1), (destination, destination_at_h1)] {
+        let after = state.diagnostics_for(pool).unwrap();
+        assert_eq!(
+            (
+                after.transfer_in,
+                after.transfer_out,
+                after.delegator_units,
+                after.unbonded
+            ),
+            (
+                before.transfer_in,
+                before.transfer_out,
+                before.delegator_units,
+                before.unbonded
+            )
+        );
+    }
+    let expected = state.realized_move_metadata(&pending.metadata).unwrap();
+    assert_eq!(expected[0].units, quote.destination_units);
+    if quote.residual != Units::ZERO {
+        assert_eq!(expected[1].units, quote.residual);
+        assert_eq!(expected[1].maturity_seconds, activation.maturity_seconds);
+    }
+    let realization = crate::dpos_move::prepare_dpos_move_realization(
+        state,
+        old,
+        pending,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let (realized, candidate) = prepare(&mut core, &mut store, &realization);
+    let mut changed = realization.statement.clone();
+    changed.outputs[0].1.move_lineage[0] ^= 1;
+    let mut bad = candidate.clone();
+    bad.body.kind = cec_nam::operation::Kind::DposClaim {
+        statement: changed.encode().unwrap(),
+    };
+    assert!(core.rejects_candidate(&bad));
+    core.apply(Some(&candidate)); // genuine exact H result realization H8
+    confirm(&mut core, &mut store, &realized, &candidate);
+    for (index, metadata) in expected.iter().enumerate() {
+        assert!(claim(&mut store, &realized, index).metadata == *metadata);
+    }
+    core.replay_and_reopen();
+    assert!(core.ledger.staking().unwrap().move_result(request).unwrap() == &result);
+    core.conservation();
+    assert_eq!(core.proof_count, 3);
+    eprintln!(
+        "PR01_H_SIGNED_COMPONENT_PASS root={} elapsed_ms={} proofs=3 H=5 E=7 realization=8 stage_reopen=true native_provider=NOT_RUN",
+        root.display(),
+        started.elapsed().as_millis()
     );
 }

@@ -1,7 +1,9 @@
 # S07-P6 / PR01 — settle before promising power
 
-**Recommendation for owner approval: PR01-H, snapshot-H economic settlement with
-a one-height source-exposure bridge. PROPOSED ONLY; no runtime change.** Settle
+**PR01-H approved as one complete amendment by the owner on 2026-11-10 UTC.**
+The ten deltas below are the approved specification from `e0861cda212fc36db06fe9486770feb25a6442e0`.
+Implementation applies only to the new matched S07 development format; retained
+E-settlement stores and historical Z1/Z2 are unchanged. Settle
 or refuse a move after H rewards, then derive its E=H+2 power update. Retain
 source accountability through E−1 and the original E-based clearance/maturity.
 Destination ownership earns from H+1. This removes a future move division, but
@@ -101,9 +103,9 @@ actual conversion decision before its power update. Retaining source exposure
 needs the bridge below; this is more than a code reorder and is not copied from
 Cosmos. No new reward ledger, native note, pool cohort or funding source is added.
 
-## One approval-ready amendment: PR01-H
+## Approved amendment: PR01-H
 
-Approve these deltas together for a **fresh matched profile/format only**:
+The owner approved these deltas together for a **fresh matched profile/format only**:
 
 1. **Settle at H.** After the actual H reward/commission/debt phase, visit pending
    moves in original canonical order on a candidate current book. Do not price
@@ -249,3 +251,77 @@ No such amendment tests or activation occurred in PR01. The fresh checks were
 three existing monetary DATA tests for lag/debt priority, partial-exit weight and
 missing-beneficiary refusal, using verified unchanged source/lock/binary bytes.
 They do not prove bridge ingress, the new guard or current general zero safety.
+
+## PR01-H implementation continuation
+
+`pr01::candidate` owns one canonical post-reward H trial. Each accepted trial is
+checked against every previously touched pool after ordinary E exits, without E
+entries. The final candidate is checked again. A later conflicting trial receives
+its typed pre-emission refusal; an earlier accepted trial is never cancelled.
+Ordinary entry projection and final power selection follow actual H economics.
+H01 discards the complete candidate; later H01 preserves committed ownership and
+its missing-E lock.
+
+The minimum is the unchanged registration minimum. The armed-marker path requires
+a surviving same-pool Bonded lag weight after the exit preview. For an unarmed
+pool the post-exit positive anchor already exists before a possible H+1 capture.
+A proper partial exit leaves `ceil(w*(U-v)/U)>=1`; full exits of other branches
+cannot erase it. Incoming E principal is excluded from this argument. Disjoint
+source/destination sets prevent a trial from spending a just-created incoming lot.
+This is the touched-pool invariant; it is not an old-policy Z2 proof.
+
+`MoveResult` retains stable key, request/statement/source/destination, H/E,
+fixed quote, refusal reason and final vector. Physical domains use the key;
+`body_identity` binds final economics. The common root encodes the complete body,
+and chronological replay recomputes it. No timestamp/deadline is stored in the
+lot. `State::move_activation` joins the retained E block and exact authority
+vector; realization and clearance derive their original E-based clocks there.
+Wallet observations distinguish settled/pending activation from realizable.
+Store completion and horizon accounting retain unresolved wait/clock/carry work.
+
+The H+1 snapshot adds fixed X once and normalizes physical coverage within each
+origin. Current destination backing can differ from quoted C after canonical
+Hamilton revaluation by another H lot; root origin/domain/private quantity,
+not an equality to current C, authenticates coverage. The immutable H record and
+replayed historical cut remain available for timely later evidence. Neither E
+nor maturity deletes an assessed obligation.
+
+The bridge's liability roots are already covered by every noncommission origin's
+all-node/all-unassessed-validator reservation and prepaid descendants. Two
+consumed parented-branch reservations become the same two retained children and
+future roots. Removing the speculative quote and encoded clocks leaves the new
+move record below the existing 1108-byte target-request bound, so the shared
+720-byte claim-slot envelope and 16 MiB cap stay unchanged. The existing four-pool
+initial layout reserves 11,012,205 bytes; actual admitted-path measurements and
+focused results are recorded in the P6 implementation report.
+
+Removed from the new S07 path: speculative move quotes, future move K admission,
+E repricing, duplicate E reconstruction and their ledger E-policy-only tests.
+Historical tests/findings remain at their original commits. Other maintained
+non-S07 CORE profiles remain current consumers of their own E policy; their
+projection code is explicitly barred from PR01-H. Their immutable result format
+also derives E observation, without an old-format compatibility reader.
+
+Matched formats are DPCM v7, DPCS v9, S07 CECSTK v17 (other current CORE CECSTK
+v18), with the `S07-PR01-H/development/v1` local profile and the new source-bound
+claim profile. Old/mismatched bytes refuse; no store migration or native permit
+is introduced. Five-block/scripted one-second S07 fixtures remain specialized
+component evidence; no new chain, provider or owner service is launched.
+
+The exact local profile is
+`f5570084872b5ef4f400ff6c7c31aa3c9f2a15c8b7b806eeebd89b939575226a`;
+the claim profile is
+`056d832a2a970214b542fc53d6db7014692315ce5e5f77501a56273a8b2cf552`.
+The S07 observer now selects that local profile and rejects the prior QN01
+binding. Its source/binary lock is rebuilt separately from retained helpers;
+neither the original observer lock nor S06 permits change.
+
+Focused implementation evidence passes: eight signed offline component blocks
+and three genuine owner proofs cover H5 Stage/reopen/exact retry, H6 reward
+ownership, E7 observation and H8 realization. The admitted H state encodes 8,813
+bytes with a combined reservation of 11,012,205 under 16,777,216. Reducer DATA
+checks cover canonical admission, retained bridge attribution, distinct first
+events, H01 and unresolved-E resource locks; codec and helper cutover checks
+reject prior bindings. The P6 report records exact commands/artifacts, corrected
+failures, reused evidence and the bounded independent review. This is scoped
+implementation evidence, not historical Z1/Z2 resolution or whole-S07 acceptance.

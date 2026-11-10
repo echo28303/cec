@@ -761,7 +761,6 @@ impl State {
                 scheduler::Request {
                     mode: scheduler::RequestMode::Move(redelegation::MoveRecord {
                         destination: s.move_destination.ok_or(Reject::Encoding)?,
-                        projection: None,
                         result: None,
                     }),
                     statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),

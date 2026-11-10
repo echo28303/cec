@@ -565,6 +565,12 @@ impl State {
                     return Err(Reject::State);
                 }
                 next.settle_request(id)?;
+                if let RequestMode::Move(movement) =
+                    &mut next.requests.get_mut(&id).ok_or(Reject::State)?.mode
+                {
+                    movement.result.as_mut().ok_or(Reject::State)?.vector =
+                        redelegation::vector_digest(&scheduled.powers);
+                }
                 exits.push(id);
             }
             next.current = scheduled.powers.clone();
@@ -783,39 +789,34 @@ impl State {
                 .filter(|(_, r)| r.effective_height.is_none())
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
-            let entries =
-                entry::projection(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
-            let mut projected = next.clone();
-            if entries.monetary.is_some() {
-                projected.monetary = entries.monetary.clone();
-                projected.pools = entries.accounts.clone();
-            }
-            let projection = redelegation::projection(
-                &projected,
-                &entries.accounts,
-                &next.current,
-                &ids,
-                height,
-            )?;
-            if projection.powers.is_empty() {
-                // No future block exists. Retain every earlier emitted promise
-                // and every still-pending operation exactly as it stands at H;
-                // do not invent H+2 results, refunds or an empty activation.
-                next.halted_no_eligible = true;
-            } else {
-                for id in &entries.refused {
-                    let r = next.entries.get_mut(id).ok_or(Reject::State)?;
-                    r.effective_height = Some(height);
-                    r.result = Some(entry::make_result(
-                        *id,
-                        r,
-                        height,
-                        next.seconds,
-                        next.nanos,
-                        next.blocks[&height].block,
-                        None,
-                    ));
-                    if next.config.local_profile == s07_profile() {
+            if next.config.local_profile == s07_profile() {
+                let candidate =
+                    pr01::candidate(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
+                if candidate.powers.is_empty() {
+                    next.halted_no_eligible = true;
+                } else {
+                    next.pools = candidate.accounts;
+                    next.monetary = Some(candidate.monetary);
+                    for (id, result) in candidate.results {
+                        let request = next.requests.get_mut(&id).ok_or(Reject::State)?;
+                        request.effective_height = Some(result.effective_height);
+                        let RequestMode::Move(movement) = &mut request.mode else {
+                            return Err(Reject::State);
+                        };
+                        movement.result = Some(result);
+                    }
+                    for id in &candidate.entries.refused {
+                        let request = next.entries.get_mut(id).ok_or(Reject::State)?;
+                        request.effective_height = Some(height);
+                        request.result = Some(entry::make_result(
+                            *id,
+                            request,
+                            height,
+                            next.seconds,
+                            next.nanos,
+                            next.blocks[&height].block,
+                            None,
+                        ));
                         let result = next.entries[id]
                             .result
                             .as_ref()
@@ -825,59 +826,130 @@ impl State {
                             state.economic_activate_entry(book, &result)
                         })?;
                     }
-                }
-                for id in &entries.scheduled {
-                    next.entries
-                        .get_mut(id)
-                        .ok_or(Reject::State)?
-                        .effective_height = Some(effective);
-                }
-                let powers = projection.powers;
-                for id in &projection.no_moves {
-                    let r = &next.requests[id];
-                    let result = redelegation::make_result(
-                        *id,
-                        r,
-                        height,
-                        next.seconds,
-                        next.nanos,
-                        next.blocks[&height].block,
-                        None,
-                        next.config,
-                    )?;
-                    let r = next.requests.get_mut(id).ok_or(Reject::State)?;
-                    r.effective_height = Some(height);
-                    let RequestMode::Move(m) = &mut r.mode else {
-                        return Err(Reject::State);
-                    };
-                    m.result = Some(result);
-                    if next.config.local_profile == s07_profile() {
-                        next.update_economic(|_, book| book.release_branches(2))?;
+                    for id in &candidate.entries.scheduled {
+                        next.entries
+                            .get_mut(id)
+                            .ok_or(Reject::State)?
+                            .effective_height = Some(effective);
                     }
-                }
-                for id in &projection.scheduled {
-                    let r = next.requests.get_mut(id).ok_or(Reject::State)?;
-                    r.effective_height = Some(effective);
-                    if let RequestMode::Move(m) = &mut r.mode {
-                        m.projection = Some(projection.moves.get(id).ok_or(Reject::State)?.clone());
+                    for id in &candidate.scheduled {
+                        next.requests
+                            .get_mut(id)
+                            .ok_or(Reject::State)?
+                            .effective_height = Some(effective);
                     }
+                    let powers = candidate.powers;
+                    if next
+                        .schedules
+                        .insert(
+                            effective,
+                            Scheduled {
+                                emitted_height: height,
+                                powers: powers.clone(),
+                                requests: candidate.scheduled,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Reject::Conflict);
+                    }
+                    validator_update = Some(powers);
                 }
-                let ids = projection.scheduled;
-                if next
-                    .schedules
-                    .insert(
-                        effective,
-                        Scheduled {
-                            emitted_height: height,
-                            powers: powers.clone(),
-                            requests: ids,
-                        },
-                    )
-                    .is_some()
-                {
-                    return Err(Reject::Conflict);
+            } else {
+                let entries =
+                    entry::projection(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
+                let mut projected = next.clone();
+                if entries.monetary.is_some() {
+                    projected.monetary = entries.monetary.clone();
+                    projected.pools = entries.accounts.clone();
                 }
-                validator_update = Some(powers);
+                let projection = redelegation::projection(
+                    &projected,
+                    &entries.accounts,
+                    &next.current,
+                    &ids,
+                    height,
+                )?;
+                if projection.powers.is_empty() {
+                    // No future block exists. Retain every earlier emitted promise
+                    // and every still-pending operation exactly as it stands at H;
+                    // do not invent H+2 results, refunds or an empty activation.
+                    next.halted_no_eligible = true;
+                } else {
+                    for id in &entries.refused {
+                        let r = next.entries.get_mut(id).ok_or(Reject::State)?;
+                        r.effective_height = Some(height);
+                        r.result = Some(entry::make_result(
+                            *id,
+                            r,
+                            height,
+                            next.seconds,
+                            next.nanos,
+                            next.blocks[&height].block,
+                            None,
+                        ));
+                        if next.config.local_profile == s07_profile() {
+                            let result = next.entries[id]
+                                .result
+                                .as_ref()
+                                .ok_or(Reject::State)?
+                                .clone();
+                            next.update_economic(|state, book| {
+                                state.economic_activate_entry(book, &result)
+                            })?;
+                        }
+                    }
+                    for id in &entries.scheduled {
+                        next.entries
+                            .get_mut(id)
+                            .ok_or(Reject::State)?
+                            .effective_height = Some(effective);
+                    }
+                    let powers = projection.powers;
+                    for id in &projection.no_moves {
+                        let r = &next.requests[id];
+                        let result = redelegation::make_result(
+                            *id,
+                            r,
+                            height,
+                            next.seconds,
+                            next.nanos,
+                            next.blocks[&height].block,
+                            None,
+                            next.config,
+                            next.binding,
+                        )?;
+                        let r = next.requests.get_mut(id).ok_or(Reject::State)?;
+                        r.effective_height = Some(height);
+                        let RequestMode::Move(m) = &mut r.mode else {
+                            return Err(Reject::State);
+                        };
+                        m.result = Some(result);
+                        if next.config.local_profile == s07_profile() {
+                            next.update_economic(|_, book| book.release_branches(2))?;
+                        }
+                    }
+                    for id in &projection.scheduled {
+                        let r = next.requests.get_mut(id).ok_or(Reject::State)?;
+                        r.effective_height = Some(effective);
+                    }
+                    let ids = projection.scheduled;
+                    if next
+                        .schedules
+                        .insert(
+                            effective,
+                            Scheduled {
+                                emitted_height: height,
+                                powers: powers.clone(),
+                                requests: ids,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Reject::Conflict);
+                    }
+                    validator_update = Some(powers);
+                }
             }
         } else if next
             .serious_events

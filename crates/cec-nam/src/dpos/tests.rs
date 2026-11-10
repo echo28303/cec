@@ -648,7 +648,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     assert_eq!(statement.target_atoms, Some(2));
     assert_eq!(statement.inputs[0].units, statement.outputs[0].1.units);
     let bytes = statement.encode().unwrap();
-    assert_eq!(&bytes[..6], b"DPCS\x08\x00");
+    assert_eq!(&bytes[..6], b"DPCS\x09\x00");
     assert!(Statement::decode(&bytes).unwrap() == *statement);
     for end in 0..bytes.len() {
         assert!(Statement::decode(&bytes[..end]).is_err());
@@ -676,7 +676,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     reserved.target_lineage = [31; 32];
     let lineage_bytes = reserved.encode().unwrap();
     assert_eq!(lineage_bytes.len(), ordinary_size + 32);
-    assert_eq!(&lineage_bytes[..6], b"DPCM\x06\x01");
+    assert_eq!(&lineage_bytes[..6], b"DPCM\x07\x01");
     assert!(Metadata::decode(&lineage_bytes).unwrap() == reserved);
     let mut noncanonical = lineage_bytes.clone();
     noncanonical[ordinary_size..].fill(0);
@@ -852,13 +852,13 @@ fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
         assert_eq!(lock.reserved_slots(), 11);
         assert_eq!(lock.units.get(), if partial { 2 * Q } else { 6 * Q }.into());
         let encoded = statement.encode().unwrap();
-        assert_eq!(&encoded[..6], b"DPCS\x08\x00");
+        assert_eq!(&encoded[..6], b"DPCS\x09\x00");
         assert!(Statement::decode(&encoded).unwrap() == *statement);
         for end in 0..encoded.len() {
             assert!(Statement::decode(&encoded[..end]).is_err());
         }
         let mut old = encoded;
-        old[4] = 5;
+        old[4] = 8;
         assert!(Statement::decode(&old).is_err());
         for destination in [None, Some([0; 32]), Some(statement.inputs[0].pool)] {
             let mut invalid = statement.clone();
@@ -886,7 +886,7 @@ fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
     let encoded = full.encode().unwrap();
     assert_eq!(encoded.len(), MAX_METADATA_BYTES);
     assert_eq!(MAX_METADATA_BYTES, 321);
-    assert_eq!(&encoded[..6], b"DPCM\x06\x03");
+    assert_eq!(&encoded[..6], b"DPCM\x07\x03");
     assert!(Metadata::decode(&encoded).unwrap() == full);
     let split = split_metadata(&full, Units::new(2 * Q).unwrap()).unwrap();
     for output in split {
@@ -898,7 +898,7 @@ fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
     assert_eq!(private.len(), MAX_CLAIM_BYTES);
     assert!(Claim::decode(&private).is_ok());
     let mut old = encoded.clone();
-    old[4] = 3;
+    old[4] = 6;
     assert!(Metadata::decode(&old).is_err());
     let mut zero_lineage = encoded;
     zero_lineage[MAX_METADATA_BYTES - 32..].fill(0);

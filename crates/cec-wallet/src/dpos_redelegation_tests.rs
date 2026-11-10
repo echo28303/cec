@@ -506,15 +506,22 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         .unwrap()
         .clone();
     let quote = result.quote.as_ref().unwrap().clone();
+    let activation = core
+        .ledger
+        .staking()
+        .unwrap()
+        .move_activation(nf)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (
-            result.effective_height,
-            result.effective_seconds,
-            result.effective_nanos
+            activation.effective_height,
+            activation.effective_seconds,
+            activation.effective_nanos
         ),
         (242, 242, 37)
     );
-    assert_eq!(result.maturity_seconds, 242 + 604800 + 1);
+    assert_eq!(activation.maturity_seconds, 242 + 604800 + 1);
     assert_eq!(quote.source_backing, source_before.backing);
     assert_eq!(quote.source_supply.get(), supply(source_before));
     assert_eq!(quote.destination_backing, destination_before.backing);
@@ -628,7 +635,11 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
         move_realization.statement.outputs[0].1 == result.destination_metadata().unwrap().unwrap()
     );
     assert!(
-        move_realization.statement.outputs[1].1 == result.residual_metadata().unwrap().unwrap()
+        move_realization.statement.outputs[1].1
+            == result
+                .residual_metadata(activation.maturity_seconds)
+                .unwrap()
+                .unwrap()
     );
     for field in 0..7 {
         let mut s = move_realization.statement.clone();
@@ -867,7 +878,11 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
     );
     // A later authenticated empty common transition releases optional movement.
     // No guarded financial writer signs this separately labelled reducer DATA.
-    let (ctx, native) = core.next_input(u64::try_from(result.maturity_seconds).unwrap(), 0, vec![]);
+    let (ctx, native) = core.next_input(
+        u64::try_from(activation.maturity_seconds).unwrap(),
+        0,
+        vec![],
+    );
     let crypto = cec_crypto::NativeCrypto::new();
     let prepared = core
         .ledger
@@ -1006,7 +1021,7 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
             "source_asset_quanta":quote.assets.get(),"destination_cost_quanta":quote.cost.get(),"residual_quanta":quote.residual.get(),
             "source_quote_backing":quote.source_backing.get(),"source_quote_supply":quote.source_supply.get(),
             "destination_quote_backing":quote.destination_backing.get(),"destination_quote_supply":quote.destination_supply.get(),
-            "source_deadline":result.liability_deadline,"source_maturity":result.maturity_seconds.to_string(),
+            "source_deadline":activation.liability_deadline,"source_maturity":activation.maturity_seconds.to_string(),
             "destination_exit_effective":exit_result.effective_height,"destination_exit_maturity":exit_result.metadata.maturity_seconds.to_string(),
             "destination_payout_atoms":destination_payout,"destination_carry_quanta":destination_carry.metadata.units.units().unwrap().get(),
             "residual_payout_atoms":residual_payout,"residual_carry_quanta":residual_carry.metadata.units.units().unwrap().get(),
