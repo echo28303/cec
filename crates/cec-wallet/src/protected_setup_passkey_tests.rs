@@ -465,7 +465,10 @@ fn final_method_refusal(
     preview: &crate::native_session::MethodPreview,
 ) {
     assert!(matches!(
-        native.change_method_passkey(session, preview, PASSKEY_SLOT, profile()),
+        observed(
+            "authenticated-final-method-refusal",
+            native.change_method_passkey(session, preview, PASSKEY_SLOT, profile())
+        ),
         Err(WalletError::RecoveryGuarded)
     ));
     assert!(
@@ -576,6 +579,14 @@ impl SelectedCurrentPin {
 /// Its password removal succeeded before the expected-cancel assertion failed;
 /// neither that mutation nor registration A is repeated or rolled back here.
 fn continue_selected(root: &Path) {
+    selected_continuation(root, true);
+}
+/// The retained real-cancellation PASS is reused. This stage admits a new
+/// final-removal action; it neither revives nor extends an earlier preview.
+fn finish_selected(root: &Path) {
+    selected_continuation(root, false);
+}
+fn selected_continuation(root: &Path, check_cancellation: bool) {
     let directory = root.join("wallet");
     let pin = SelectedCurrentPin::load();
     pin.verify(&directory);
@@ -584,7 +595,7 @@ fn continue_selected(root: &Path) {
     let binding = offline.binding();
     let request = request(&directory);
     progress(
-        "Approve the Google PIN prompt for opening the exact retained selected vault. This opening must succeed; deliberate cancellation starts only after the native terminal readiness message. The completed password removal will not run again and no credential is created during this opening.",
+        "Approve the Google PIN prompt for opening the exact retained selected vault. This opening must succeed; instructions for the next action follow in the native terminal. The completed password removal will not run again and no credential is created during this opening.",
     );
     let (mut native, session, status, actual) = opening(&directory)
         .initialize_passkey_checked(
@@ -609,9 +620,15 @@ fn continue_selected(root: &Path) {
     eprintln!(
         "S04_GPM stage=EXACT_SELECTED_CONTINUATION_UNCHANGED_FINANCIAL_CUSTODY_AND_SOLE_PASSKEY PASS prior_cancellation_assertion=FAIL_PRESERVED password_removal=ALREADY_COMMITTED"
     );
-    operator_ready(
-        "Opening succeeded. After pressing Enter here, click Continue on the NEXT CEC ceremony page, then CANCEL the Google PIN prompt without entering a PIN. After cancellation passes, APPROVE the following fresh Google PIN prompt for the SAME original final-method-removal action; native custody must refuse that removal. Press Enter when ready for this cancel-then-approve sequence. Enter no PIN or account information in this terminal.",
-    );
+    if check_cancellation {
+        operator_ready(
+            "Opening succeeded. After pressing Enter here, click Continue on the NEXT CEC ceremony page, then CANCEL the Google PIN prompt without entering a PIN. After cancellation passes, APPROVE the following fresh Google PIN prompt for the SAME original final-method-removal action; native custody must refuse that removal. Press Enter when ready for this cancel-then-approve sequence. Enter no PIN or account information in this terminal.",
+        );
+    } else {
+        progress(
+            "Opening succeeded. The earlier real-cancellation PASS remains retained and will NOT run again. APPROVE the next Google PIN prompt for a NEW final-method-removal action. No further deliberate cancellation is requested. Native custody must refuse removal of its sole method. Enter no PIN or account information in this terminal.",
+        );
+    }
     let preview = native
         .preview_method(
             &session,
@@ -619,26 +636,28 @@ fn continue_selected(root: &Path) {
             MethodChange::RemovePasskey { slot: PASSKEY_SLOT },
         )
         .unwrap();
-    let cancellation = observed(
-        "real-ceremony-cancellation",
-        native.change_method_passkey(&session, &preview, PASSKEY_SLOT, profile()),
-    )
-    .err();
-    assert!(matches!(
-        cancellation,
-        Some(WalletError::Passkey(
-            crate::native_passkey::Error::Cancelled
-                | crate::native_passkey::Error::DeniedOrCancelled
-        ))
-    ));
-    assert!(native.method_display(&session, &preview).is_ok());
-    pin.verify(&directory);
-    eprintln!(
-        "S04_GPM stage=REAL_CEREMONY_CANCELLATION_PRESERVES_CURRENT_SESSION_AND_ORIGINAL_ACTION PASS native_cause={cancellation:?} provider_owned_denial=NOT_INFERRED"
-    );
-    progress(
-        "Real ceremony cancellation passed. Now approve the fresh Google PIN prompt for the same original final-method-removal action; its original 120-second deadline is unchanged.",
-    );
+    if check_cancellation {
+        let cancellation = observed(
+            "real-ceremony-cancellation",
+            native.change_method_passkey(&session, &preview, PASSKEY_SLOT, profile()),
+        )
+        .err();
+        assert!(matches!(
+            cancellation,
+            Some(WalletError::Passkey(
+                crate::native_passkey::Error::Cancelled
+                    | crate::native_passkey::Error::DeniedOrCancelled
+            ))
+        ));
+        assert!(native.method_display(&session, &preview).is_ok());
+        pin.verify(&directory);
+        eprintln!(
+            "S04_GPM stage=REAL_CEREMONY_CANCELLATION_PRESERVES_CURRENT_SESSION_AND_ORIGINAL_ACTION PASS native_cause={cancellation:?} provider_owned_denial=NOT_INFERRED"
+        );
+        progress(
+            "Real ceremony cancellation passed. Now approve the fresh Google PIN prompt for the same original final-method-removal action; its original 120-second deadline is unchanged.",
+        );
+    }
     final_method_refusal(&directory, &mut native, &session, &preview);
     pin.verify(&directory);
     drop(native);
@@ -866,6 +885,7 @@ fn gpm_passkey_financial_custody() {
             "reopen" => reopen(&root),
             "resume" => resume(&root),
             "continue-selected" => continue_selected(&root),
+            "finish-selected" => finish_selected(&root),
             "unavailable" => unavailable(&root),
             _ => panic!("unsupported S04 stage"),
         }
