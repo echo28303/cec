@@ -240,6 +240,12 @@ and one precisely specified prospective lifecycle. It recommends retaining
 observation-only behavior under the accountability requirement; punitive use of
 canonical certificate participation needs an explicit owner policy amendment.
 
+The [S07-P8 client-trust boundary](dpos-s07-p8-client-trust.md) adds a closed
+DEVELOPMENT current-observation reader with five-day expiry, still-valid renewal
+and independently pinned recent-header rebootstrap. Historical replay retains its
+inspection meaning. Operational pin authentication, protected clock/restart
+semantics and wallet integration remain separate OPEN-10 work.
+
 Current S07 state is CECSTK v14/CECMON05 with a fresh S07-H01 profile; old formats are
 rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
 Monetary decode limits bind the immutable genesis population, not the smaller

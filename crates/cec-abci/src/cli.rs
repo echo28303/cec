@@ -1,6 +1,11 @@
 //! Common local CLI startup; all credentials remain in the owner-only writer.
 use crate::{
-    application::CecApplication, genesis::ApplicationGenesis, observer::VerifiedReplay,
+    application::CecApplication,
+    client_trust::{
+        ClientClock, ClientTrust, CurrentObservation, IndependentHeaderPin, SystemClock,
+    },
+    genesis::ApplicationGenesis,
+    observer::VerifiedReplay,
     transport::TransportLimits,
 };
 use cec_core::Id;
@@ -195,6 +200,8 @@ pub struct NodeOptions {
     pub create: bool,
     pub inspect: bool,
     pub replay: bool,
+    pub s07_client_observe: bool,
+    pub s07_development: bool,
 }
 impl NodeOptions {
     pub fn parse(arguments: impl Iterator<Item = String>) -> CliResult<Self> {
@@ -204,12 +211,16 @@ impl NodeOptions {
             create: false,
             inspect: false,
             replay: false,
+            s07_client_observe: false,
+            s07_development: false,
         };
         while let Some(key) = arguments.next() {
             let switch = match key.as_str() {
                 "--create" => Some(&mut result.create),
                 "--inspect" => Some(&mut result.inspect),
                 "--replay" => Some(&mut result.replay),
+                "--s07-client-observe" => Some(&mut result.s07_client_observe),
+                "--s07-development" => Some(&mut result.s07_development),
                 _ => None,
             };
             if let Some(switch) = switch {
@@ -232,6 +243,7 @@ impl NodeOptions {
                 "--height",
                 "--dpos-local-authorization",
                 "--engine-rpc",
+                "--trusted-header",
             ]
             .contains(&key.as_str())
             {
@@ -242,10 +254,58 @@ impl NodeOptions {
                 return Err("duplicate option".into());
             }
         }
-        if result.replay && (result.create || result.inspect) {
+        result.validate_modes()?;
+        Ok(result)
+    }
+    fn validate_modes(&self) -> CliResult<()> {
+        if (self.replay && (self.create || self.inspect))
+            || (self.s07_client_observe && (self.replay || self.create || self.inspect))
+        {
             return Err("incompatible modes".into());
         }
-        Ok(result)
+        if self.s07_development && !self.replay {
+            return Err("--s07-development is restricted to historical --replay".into());
+        }
+        if self.values.contains_key("--trusted-header") && !self.s07_client_observe {
+            return Err("--trusted-header requires --s07-client-observe".into());
+        }
+        if self.s07_client_observe || self.s07_development {
+            if [
+                "--store",
+                "--identity",
+                "--listen",
+                "--engine-rpc",
+                "--dpos-local-authorization",
+            ]
+            .iter()
+            .any(|key| self.values.contains_key(*key))
+            {
+                return Err("S07 public readers do not accept writer, service or local-authorization options".into());
+            }
+            for key in [
+                "--profile",
+                "--genesis",
+                "--genesis-sha256",
+                "--config-hash",
+                "--native-helper",
+                "--blocks",
+                "--height",
+            ] {
+                self.value(key)?;
+            }
+        }
+        if self.s07_client_observe {
+            self.value("--trusted-header")?;
+            self.observation_height()?;
+        }
+        Ok(())
+    }
+    fn observation_height(&self) -> CliResult<u64> {
+        let height: u64 = self.value("--height")?.parse()?;
+        if height == 0 || height.checked_add(1).is_none() {
+            return Err("current S07 state height must be positive and have an F+1 header".into());
+        }
+        Ok(height)
     }
     pub fn value(&self, name: &str) -> CliResult<&str> {
         self.values
@@ -262,6 +322,20 @@ impl NodeOptions {
             .map_err(|_| "invalid identity length")?)
     }
     pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
+        self.validate_modes()?;
+        if self.s07_client_observe || self.s07_development {
+            // Explicit reader-only selection. This loader independently checks
+            // the S07 descriptor, closed admission and pinned native verifier.
+            return Ok(Arc::new(ApplicationGenesis::load_s07_component(
+                self.path("--native-helper")?,
+                self.path("--genesis")?,
+                self.path("--blocks")?,
+                self.id("--genesis-sha256")?,
+                self.id("--config-hash")?,
+                profile.artifacts(),
+                profile.trust(),
+            )?));
+        }
         let authorization = self
             .values
             .get("--dpos-local-authorization")
@@ -284,6 +358,12 @@ impl NodeOptions {
     }
 
     pub fn load_writer(&self, genesis: &ApplicationGenesis) -> CliResult<Arc<DurableWriter>> {
+        if self.s07_client_observe
+            || self.s07_development
+            || genesis.ledger().descriptor().dpos_s07_core()
+        {
+            return Err("S07 DEVELOPMENT readers cannot open a writer".into());
+        }
         let config = WriterConfig {
             database: self.path("--store")?.to_path_buf(),
             identity: self.path("--identity")?.to_path_buf(),
@@ -303,6 +383,10 @@ impl NodeOptions {
         SocketAddr,
         TransportLimits,
     )> {
+        self.validate_modes()?;
+        if self.s07_client_observe || self.s07_development {
+            return Err("S07 DEVELOPMENT readers cannot start a service".into());
+        }
         let profile = NamProfileFiles::load(self.path("--profile")?)?;
         let genesis = self.load_genesis(&profile)?;
         let writer = self.load_writer(&genesis)?;
@@ -326,8 +410,52 @@ impl NodeOptions {
         };
         Ok((application, writer, listen, limits))
     }
+    /// Exact current-observation handler shared with genuine offline tests.
+    /// The injected clock is a test seam; the executable always uses SystemClock.
+    /// Supplying an authenticated genesis avoids deriving public material twice.
+    pub(crate) fn observe_s07_with_clock(
+        &self,
+        genesis: Arc<ApplicationGenesis>,
+        clock: &mut impl ClientClock,
+    ) -> CliResult<CurrentObservation> {
+        self.validate_modes()?;
+        if !self.s07_client_observe {
+            return Err("current observation requires --s07-client-observe".into());
+        }
+        if !genesis.ledger().descriptor().dpos_s07_core()
+            || genesis.ledger().descriptor().network_admission_allowed()
+        {
+            return Err("current observation requires closed S07 DEVELOPMENT genesis".into());
+        }
+        if genesis.engine_sha256() != self.id("--genesis-sha256")?
+            || genesis.ledger().context().config != self.id("--config-hash")?
+        {
+            return Err("S07 observation genesis differs from explicit launch pins".into());
+        }
+        let height = self.observation_height()?;
+        let pin = IndependentHeaderPin::load(self.path("--trusted-header")?)?;
+        if pin.header_height() != height.checked_add(1).ok_or("S07 header height overflow")? {
+            return Err("independent trusted header must be exactly F+1 for --height F".into());
+        }
+        let mut trust = ClientTrust::bootstrap(
+            &genesis,
+            self.path("--native-helper")?,
+            self.path("--genesis")?,
+            self.path("--blocks")?,
+            pin,
+            clock,
+            std::time::Instant::now() + PUBLIC_NATIVE_WAIT,
+        )?;
+        Ok(trust.observe(clock)?)
+    }
     pub fn execute(self) -> CliResult<()> {
-        if self.replay {
+        self.validate_modes()?;
+        if self.s07_client_observe {
+            let profile = NamProfileFiles::load(self.path("--profile")?)?;
+            let genesis = self.load_genesis(&profile)?;
+            let observation = self.observe_s07_with_clock(genesis, &mut SystemClock)?;
+            println!("{}", serde_json::to_string(&observation)?);
+        } else if self.replay {
             let profile = NamProfileFiles::load(self.path("--profile")?)?;
             let genesis = self.load_genesis(&profile)?;
             let replay = VerifiedReplay::replay(

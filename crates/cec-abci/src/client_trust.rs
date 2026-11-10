@@ -1,0 +1,429 @@
+//! Closed S07 client observations. Independent pins and a trustworthy local clock
+//! are explicit inputs; only native verification + CEC replay creates authority.
+use crate::{
+    genesis::ApplicationGenesis,
+    observer::{BlockEvidence, ReplayError, VerifiedReplay},
+};
+use cec_core::{Id, block_context::ConsensusTime};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub const TRUST_SECONDS: i64 = 432_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientTrustError {
+    #[error("S07_CLIENT_INDEPENDENT_TRUST_REQUIRED")]
+    IndependentTrust,
+    #[error("S07_CLIENT_TRUST_CONTEXT_MISMATCH")]
+    Context,
+    #[error("S07_CLIENT_TRUST_CONFLICTING_PIN_OR_REWIND")]
+    Pin,
+    #[error("S07_CLIENT_TRUST_CLOCK_INVALID")]
+    Clock,
+    #[error("S07_CLIENT_TRUST_CLOCK_ROLLBACK")]
+    ClockRollback,
+    #[error("S07_CLIENT_TRUST_FUTURE_ANCHOR")]
+    FutureAnchor,
+    #[error("S07_CLIENT_TRUST_EXPIRED")]
+    Expired,
+    #[error(transparent)]
+    Replay(#[from] ReplayError),
+}
+type Result<T> = std::result::Result<T, ClientTrustError>;
+
+/// Same checked timestamp representation, a different authority: this input is
+/// LOCAL time. It never changes a consensus/economic clock. A hostile clock can
+/// defeat freshness; implementing this trait is not proof of clock security.
+pub trait ClientClock {
+    fn now(&mut self) -> Result<ConsensusTime>;
+}
+pub struct SystemClock;
+impl ClientClock for SystemClock {
+    fn now(&mut self) -> Result<ConsensusTime> {
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ClientTrustError::Clock)?;
+        checked_time(ConsensusTime {
+            seconds: i64::try_from(elapsed.as_secs()).map_err(|_| ClientTrustError::Clock)?,
+            nanos: elapsed.subsec_nanos(),
+        })
+    }
+}
+fn checked_time(time: ConsensusTime) -> Result<ConsensusTime> {
+    time.validate().map_err(|_| ClientTrustError::Clock)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChainIdentity {
+    chain_id: String,
+    engine_genesis_sha256: Id,
+    cec_genesis_hash: Id,
+    descriptor: Id,
+    config_hash: Id,
+    local_profile: Id,
+}
+impl ChainIdentity {
+    fn from_genesis(genesis: &ApplicationGenesis) -> Result<Self> {
+        let ledger = genesis.ledger();
+        let staking = ledger.staking().ok_or(ClientTrustError::Context)?;
+        if !ledger.descriptor().dpos_s07_core()
+            || ledger.descriptor().network_admission_allowed()
+            || staking.config().local_profile != cec_ledger::staking::s07_profile()
+            || staking.config().trust_seconds != TRUST_SECONDS as u64
+        {
+            return Err(ClientTrustError::Context);
+        }
+        Ok(Self {
+            chain_id: ledger.chain_id().to_owned(),
+            engine_genesis_sha256: genesis.engine_sha256(),
+            cec_genesis_hash: ledger.genesis_hash(),
+            descriptor: genesis.initialization_trust().descriptor,
+            config_hash: ledger.context().config,
+            local_profile: staking.config().local_profile,
+        })
+    }
+}
+
+/// Owner-controlled expected public values, authenticated independently of the
+/// history transport. Parsing does NOT authenticate their origin. Each process
+/// invocation must reacquire this independent trust; no saved JSON permit exists.
+#[derive(Clone, Debug)]
+pub struct IndependentHeaderPin {
+    identity: ChainIdentity,
+    header_height: u64,
+    header_hash: Id,
+}
+impl IndependentHeaderPin {
+    pub fn load(path: &Path) -> Result<Self> {
+        let metadata =
+            fs::symlink_metadata(path).map_err(|_| ClientTrustError::IndependentTrust)?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return Err(ClientTrustError::IndependentTrust);
+        }
+        let file = fs::File::open(path).map_err(|_| ClientTrustError::IndependentTrust)?;
+        if !file
+            .metadata()
+            .map_err(|_| ClientTrustError::IndependentTrust)?
+            .is_file()
+        {
+            return Err(ClientTrustError::IndependentTrust);
+        }
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ClientTrustError::IndependentTrust)?;
+        Self::from_json(&bytes)
+    }
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            schema: String,
+            chain_id: String,
+            engine_genesis_sha256: String,
+            cec_genesis_hash: String,
+            descriptor: String,
+            config_hash: String,
+            local_profile: String,
+            header_height: u64,
+            header_hash: String,
+        }
+        if bytes.len() > 4096 {
+            return Err(ClientTrustError::IndependentTrust);
+        }
+        let w: Wire =
+            serde_json::from_slice(bytes).map_err(|_| ClientTrustError::IndependentTrust)?;
+        let id = |value: &str| -> Result<Id> {
+            if value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(ClientTrustError::IndependentTrust);
+            }
+            hex::decode(value)
+                .map_err(|_| ClientTrustError::IndependentTrust)?
+                .try_into()
+                .map_err(|_| ClientTrustError::IndependentTrust)
+        };
+        if w.schema != "cec-s07-independent-header-pin-v1"
+            || w.chain_id.is_empty()
+            || w.chain_id.len() > 128
+            || w.header_height < 2
+            || w.header_height > i64::MAX as u64
+        {
+            return Err(ClientTrustError::IndependentTrust);
+        }
+        Ok(Self {
+            identity: ChainIdentity {
+                chain_id: w.chain_id,
+                engine_genesis_sha256: id(&w.engine_genesis_sha256)?,
+                cec_genesis_hash: id(&w.cec_genesis_hash)?,
+                descriptor: id(&w.descriptor)?,
+                config_hash: id(&w.config_hash)?,
+                local_profile: id(&w.local_profile)?,
+            },
+            header_height: w.header_height,
+            header_hash: id(&w.header_hash)?,
+        })
+    }
+    pub fn header_height(&self) -> u64 {
+        self.header_height
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Anchor {
+    height: u64,
+    hash: Id,
+    time: ConsensusTime,
+    expires: ConsensusTime,
+}
+impl Anchor {
+    // Private: callers cannot turn public/serde-constructible BlockEvidence into
+    // authority. Every call site obtains this header directly from the verifier.
+    fn verified(header: &BlockEvidence) -> Result<Self> {
+        let time = checked_time(header.consensus_time.ok_or(ClientTrustError::Context)?)?;
+        let expires = checked_time(ConsensusTime {
+            seconds: time
+                .seconds
+                .checked_add(TRUST_SECONDS)
+                .ok_or(ClientTrustError::Clock)?,
+            nanos: time.nanos,
+        })?;
+        Ok(Self {
+            height: header.height,
+            hash: header.block_hash,
+            time,
+            expires,
+        })
+    }
+    fn usable(self, now: ConsensusTime) -> Result<()> {
+        checked_time(now)?;
+        if now < self.time {
+            return Err(ClientTrustError::FutureAnchor);
+        }
+        if now >= self.expires {
+            return Err(ClientTrustError::Expired);
+        }
+        Ok(())
+    }
+}
+
+/// Public report DATA, valid at its checked time. Serialization creates no
+/// spending permission or reusable trust capability; future consumers must
+/// recheck the live ClientTrust boundary at each use.
+#[derive(Debug, Serialize)]
+pub struct CurrentObservation {
+    schema: &'static str,
+    status: &'static str,
+    chain_id: String,
+    engine_genesis_sha256: String,
+    cec_genesis_hash: String,
+    descriptor: String,
+    config_hash: String,
+    local_profile: String,
+    state_height: u64,
+    state_hash: String,
+    root: String,
+    anchor_height: u64,
+    anchor_hash: String,
+    anchor_time: ConsensusTime,
+    evaluated_at: ConsensusTime,
+    expires_at: ConsensusTime,
+}
+
+/// Sealed, process-local authorization. No public fields, serde, Clone or
+/// constructor accepts evidence, a caller-owned ledger or a cached report.
+/// Verification happens inside bootstrap/renew/rebootstrap. Restart requires
+/// fresh independent root authentication; durable anti-rollback is not claimed.
+pub struct ClientTrust {
+    identity: ChainIdentity,
+    replay: VerifiedReplay,
+    anchor: Anchor,
+    last_now: ConsensusTime,
+}
+impl ClientTrust {
+    pub fn bootstrap(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let identity = ChainIdentity::from_genesis(genesis)?;
+        if pin.identity != identity {
+            return Err(ClientTrustError::Context);
+        }
+        let before = checked_time(clock.now()?)?;
+        let (replay, anchor) = Self::verify_pin(genesis, helper, engine, blocks, &pin, deadline)?;
+        let mut trust = Self {
+            identity,
+            replay,
+            anchor,
+            last_now: before,
+        };
+        anchor.usable(before)?;
+        let after = trust.read_clock(clock)?;
+        anchor.usable(after)?;
+        Ok(trust)
+    }
+    fn verify_pin(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: &IndependentHeaderPin,
+        deadline: Instant,
+    ) -> Result<(VerifiedReplay, Anchor)> {
+        let replay = VerifiedReplay::replay_until(
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin.header_height - 1,
+            deadline,
+        )?;
+        let header = replay.verify_follow_on_until(genesis, helper, engine, blocks, deadline)?;
+        if header.height != pin.header_height || header.block_hash != pin.header_hash {
+            return Err(ClientTrustError::Pin);
+        }
+        Ok((replay, Anchor::verified(&header)?))
+    }
+    fn read_clock(&mut self, clock: &mut impl ClientClock) -> Result<ConsensusTime> {
+        let now = checked_time(clock.now()?)?;
+        if now < self.last_now {
+            return Err(ClientTrustError::ClockRollback);
+        }
+        self.last_now = now;
+        Ok(now)
+    }
+    fn same_context(&self, genesis: &ApplicationGenesis) -> Result<()> {
+        if ChainIdentity::from_genesis(genesis)? != self.identity {
+            return Err(ClientTrustError::Context);
+        }
+        Ok(())
+    }
+    pub fn observe(&mut self, clock: &mut impl ClientClock) -> Result<CurrentObservation> {
+        let now = self.read_clock(clock)?;
+        self.anchor.usable(now)?;
+        Ok(CurrentObservation {
+            schema: "cec-s07-current-client-observation-v1",
+            status: "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
+            chain_id: self.identity.chain_id.clone(),
+            engine_genesis_sha256: hex::encode(self.identity.engine_genesis_sha256),
+            cec_genesis_hash: hex::encode(self.identity.cec_genesis_hash),
+            descriptor: hex::encode(self.identity.descriptor),
+            config_hash: hex::encode(self.identity.config_hash),
+            local_profile: hex::encode(self.identity.local_profile),
+            state_height: self.replay.ledger().height(),
+            state_hash: hex::encode(self.replay.ledger().state_hash()),
+            root: hex::encode(self.replay.ledger().root()),
+            anchor_height: self.anchor.height,
+            anchor_hash: hex::encode(self.anchor.hash),
+            anchor_time: self.anchor.time,
+            evaluated_at: now,
+            expires_at: self.anchor.expires,
+        })
+    }
+    /// Extend the exact authenticated prefix, while the OLD anchor remains valid
+    /// before and after work. The new deadline derives only from the new header.
+    pub fn renew(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        header_height: u64,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.same_context(genesis)?;
+        let before = self.read_clock(clock)?;
+        self.anchor.usable(before)?;
+        if header_height <= self.anchor.height || header_height > i64::MAX as u64 {
+            return Err(ClientTrustError::Pin);
+        }
+        let work = (|| {
+            let replay = self.replay.extend_until(
+                genesis,
+                helper,
+                engine,
+                blocks,
+                header_height - 1,
+                deadline,
+            )?;
+            // The previously verified F+1 header is part of this extension,
+            // even though the exposed application snapshot stayed at F.
+            if replay
+                .blocks()
+                .iter()
+                .find(|b| b.height == self.anchor.height)
+                .is_none_or(|b| b.block_hash != self.anchor.hash)
+            {
+                return Err(ClientTrustError::Pin);
+            }
+            let header =
+                replay.verify_follow_on_until(genesis, helper, engine, blocks, deadline)?;
+            Ok((replay, Anchor::verified(&header)?))
+        })();
+        let after = self.read_clock(clock)?;
+        self.anchor.usable(after)?;
+        let (replay, anchor) = work?;
+        anchor.usable(after)?;
+        self.replay = replay;
+        self.anchor = anchor;
+        Ok(())
+    }
+    /// Expired trust can recover only via a NEW independent expected pin and
+    /// genuine verification. Keep known context, monotonic clock and fork facts.
+    pub fn rebootstrap(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.same_context(genesis)?;
+        if pin.identity != self.identity {
+            return Err(ClientTrustError::Context);
+        }
+        if pin.header_height < self.anchor.height
+            || pin.header_height == self.anchor.height && pin.header_hash != self.anchor.hash
+        {
+            return Err(ClientTrustError::Pin);
+        }
+        let before = self.read_clock(clock)?;
+        let work = Self::verify_pin(genesis, helper, engine, blocks, &pin, deadline);
+        let after = self.read_clock(clock)?;
+        let (replay, anchor) = work?;
+        anchor.usable(before)?;
+        anchor.usable(after)?;
+        if anchor.height > self.anchor.height
+            && replay
+                .blocks()
+                .iter()
+                .find(|b| b.height == self.anchor.height)
+                .is_none_or(|b| b.block_hash != self.anchor.hash)
+        {
+            return Err(ClientTrustError::Pin);
+        }
+        self.replay = replay;
+        self.anchor = anchor;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "client_trust_tests.rs"]
+mod tests;

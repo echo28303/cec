@@ -1381,7 +1381,7 @@ impl VerifiedReplay {
         }
         Ok(block.clone())
     }
-    fn extend_until(
+    pub(crate) fn extend_until(
         &self,
         genesis: &ApplicationGenesis,
         helper: &Path,
