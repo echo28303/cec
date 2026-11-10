@@ -460,6 +460,13 @@ pub struct WalletStore {
     intent_reservation_failure: Option<(Id, indexed_store::Failpoint)>,
 }
 impl WalletStore {
+    #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+    pub(crate) fn supplied_reconstruction_regression(&mut self, root: &Path) -> Result<()> {
+        crate::indexed_store::pndr_native::supplied_reconstruction_regression(
+            &mut self.engine,
+            root,
+        )
+    }
     #[cfg(test)]
     pub(crate) fn test_unsupported_archive_descriptors(&self, archive: &[u8]) {
         indexed_store::tests::unsupported_archive_descriptors_refuse_before_body(

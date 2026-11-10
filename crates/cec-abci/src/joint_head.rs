@@ -947,6 +947,92 @@ impl OpenedJointHead {
             authenticate,
         )
     }
+    /// Guarded DATA recovery with retained caller custody. The callback must
+    /// authenticate selected ciphertext before durability or reconciliation.
+    pub fn open_guarded_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Guarded,
+            false,
+            None,
+            Some(identity),
+            authenticate,
+        )
+    }
+
+    /// Exact signed successor handoff with supplied custody. All predecessor,
+    /// selected-head and pending-publication checks match the ordinary opener.
+    pub fn open_successor_publication_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authority: Arc<crate::pndr_publication::Authority>,
+        expected_head: Hash,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        let anchor = authority.successor_anchor().ok_or(Error::Stale)?;
+        if anchor.native_binding().head != expected_head {
+            return Err(Error::Stale);
+        }
+        authority
+            .check_owned_predecessor(keyring)
+            .map_err(publication_error)?;
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Enrolled(authority),
+            false,
+            Some(expected_head),
+            Some(identity),
+            authenticate,
+        )
+    }
+
+    /// Resume only the retained initial publication mode with supplied custody.
+    pub fn open_initial_publication_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authority: Arc<crate::pndr_publication::Authority>,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        use crate::pndr_publication::InitialPublicationMarker;
+        let mode = match crate::pndr_publication::initial_publication_marker(keyring)
+            .map_err(publication_error)?
+        {
+            InitialPublicationMarker::Absent => PublicationMode::Local,
+            InitialPublicationMarker::Guarded => PublicationMode::Guarded,
+            InitialPublicationMarker::Enrolled => PublicationMode::Enrolled(authority),
+        };
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            mode,
+            false,
+            None,
+            Some(identity),
+            authenticate,
+        )
+    }
+
     /// Create or resume only this exact purpose-tagged current initialization.
     /// The wrapping identity and writer lock must already be established by the
     /// secret adapter. No old wallet or caller-supplied public state is accepted.
@@ -1082,6 +1168,23 @@ impl OpenedJointHead {
             InitialPublicationMarker::Enrolled => {
                 Self::open_publication(keyring, objects, context, wallet, authority)
             }
+        }
+    }
+    /// Validate the retained guard without creating or repairing it. Used by
+    /// exact supplied-identity import continuation before any object writes.
+    pub fn validate_recovery_guard(keyring: &Path) -> Result<()> {
+        private_dir_chain(keyring)?;
+        crate::pndr_publication::validate_guarded_marker(keyring).map_err(publication_error)
+    }
+    /// Read-only admission for an already enrolled publication. This validates
+    /// the existing marker format without issuing publication authority.
+    pub fn validate_enrolled_publication_marker(keyring: &Path) -> Result<()> {
+        private_dir_chain(keyring)?;
+        match crate::pndr_publication::initial_publication_marker(keyring)
+            .map_err(publication_error)?
+        {
+            crate::pndr_publication::InitialPublicationMarker::Enrolled => Ok(()),
+            _ => Err(Error::Poisoned),
         }
     }
     pub fn initialize_recovery_guard(keyring: &Path) -> Result<()> {

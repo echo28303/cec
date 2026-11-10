@@ -18,6 +18,7 @@ mod s18;
 mod s19;
 mod s26;
 mod s30;
+mod wallet_s01b;
 use delivery::RecipientDelivery;
 
 // Closed failure-only diagnostics. The fixture keeps its existing route gate;
@@ -1462,6 +1463,22 @@ impl Driver {
                 .open(dir.join(format!("{name}.{suffix}")))
                 .map_err(|_| Error::StorageUnavailable)
         };
+        if l::current_local_root(&self.sender.work)
+            .is_some_and(|root| l::is_wallet_s01b_root(&root))
+        {
+            let mut call = wallet_s01b::worker(self, role, paths)?;
+            call.command
+                .stdin(Stdio::null())
+                .stdout(log("stdout")?)
+                .stderr(log("stderr")?);
+            bounded_child(&mut call.command, 120, &dir.join(format!("{name}.exit")))?;
+            l::need(
+                l::read(&dir.join(format!("{name}.stderr")), 4096)?.is_empty()
+                    && l::read(&dir.join(format!("{name}.stdout")), 4096)?.as_slice()
+                        == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes(),
+            )?;
+            return call.finish();
+        }
         let fd = self.owner_worker.as_raw_fd();
         let mut command = Command::new(format!("/proc/self/fd/{fd}"));
         command

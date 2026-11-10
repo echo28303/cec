@@ -78,6 +78,81 @@ pub fn is_nam_s12_root(path: &Path) -> bool {
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 
+/// One fresh protected owner. Static routing does not authenticate enrollment,
+/// current service authority or the native permit.
+pub fn is_wallet_s01b_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT).as_os_str()
+}
+/// Exact files emitted by the two staged provider children. Plans name their
+/// request digest; captures and exit records use a fresh 32-byte random nonce.
+fn is_wallet_s01b_provider_file(path: &Path, root: &Path) -> bool {
+    if path.parent() != Some(root) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(rest) = name.strip_prefix("provider-") else {
+        return false;
+    };
+    let Some((domain, rest)) = rest.split_once('-') else {
+        return false;
+    };
+    let Some((hash, suffix)) = rest.split_once('.') else {
+        return false;
+    };
+    matches!(domain, "0" | "1")
+        && hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(suffix, "plan" | "stdout" | "stderr" | "exit")
+}
+
+fn is_wallet_s01b_path(path: &Path) -> bool {
+    let root = Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT);
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if text
+        .split('/')
+        .skip(1)
+        .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return false;
+    }
+    if path.as_os_str() == root.as_os_str() {
+        return true;
+    }
+    // One original owner, one successor destination and bounded helper inputs.
+    // The provider endpoint remains p/c.sock; the destination is not a new pair.
+    [
+        "p",
+        "w/p",
+        "retained/v/account",
+        "restored/p",
+        "protected-worker",
+        "native",
+    ]
+    .into_iter()
+    .any(|scope| path.starts_with(root.join(scope)))
+        || [
+            "services.plan",
+            "clock",
+            "funding-origin",
+            "service-a",
+            "service-b",
+            "domain-a",
+            "domain-b",
+            "session-a",
+            "provider-setup-plan-p",
+            "provider-setup-inputs-p",
+        ]
+        .into_iter()
+        .any(|name| path.as_os_str() == root.join(name).as_os_str())
+        || is_wallet_s01b_provider_file(path, root)
+}
+
 /// Fresh S06 routing only; native permission and original grants authenticate
 /// independently. Retained DPoS/NAM roots never inherit this selection.
 pub fn is_dpos_s06_root(path: &Path) -> bool {
@@ -113,7 +188,9 @@ pub fn is_bob_same_pair_recovery_root(path: &Path) -> bool {
     is_nam_s12_root(path) || is_dpos_s06_root(path) || is_swaps_local_root(path)
 }
 pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
-    is_bob_same_pair_recovery_root(path) || is_dpos_same_pair_recovery_root(path)
+    is_bob_same_pair_recovery_root(path)
+        || is_dpos_same_pair_recovery_root(path)
+        || is_wallet_s01b_root(path)
 }
 
 pub fn is_dpos_p6_root(path: &Path) -> bool {
@@ -144,6 +221,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
     is_nam_s10_root(path)
         || is_nam_s12_root(path)
         || is_dpos_s06_root(path)
+        || is_wallet_s01b_root(path)
         || is_swaps_local_root(path)
         || is_dpos_i5_root(path)
         || is_dpos_p6_root(path)
@@ -240,6 +318,11 @@ pub fn delivery_object_allowance(path: &Path) -> u32 {
 
 /// Current fresh local lifecycle allocation; no historical state is admitted.
 pub fn current_local_root(path: &Path) -> Option<PathBuf> {
+    if is_wallet_s01b_path(path) {
+        return Some(PathBuf::from(
+            crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
+        ));
+    }
     if !path.is_absolute()
         || !path.components().all(|part| {
             matches!(
@@ -309,6 +392,9 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     })
 }
 pub fn is_s28_capacity_path(path: &Path) -> bool {
+    if is_wallet_s01b_path(path) {
+        return true;
+    }
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
     path.is_absolute()
         && [
@@ -371,7 +457,71 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             )
         })
 }
+/// The S01B private channel is usable only inside its deliberately empty
+/// tmpfs fixture, never from a normal workstation merely naming /dev/shm.
+fn is_wallet_s01b_channel(path: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.parent() != Some(Path::new("/dev/shm"))
+        || !parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                ["cec-protected-", "cec-s01b-worker-"]
+                    .into_iter()
+                    .any(|prefix| {
+                        name.strip_prefix(prefix).is_some_and(|nonce| {
+                            !nonce.is_empty()
+                                && nonce.len() <= 64
+                                && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                    })
+            })
+        || !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 100
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    && !matches!(name, "." | "..")
+            })
+        || Path::new("/home").exists()
+        || Path::new("/run").exists()
+    {
+        return false;
+    }
+    for probe in [
+        Path::new("/"),
+        Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT),
+        parent,
+    ] {
+        let Ok(name) = CString::new(probe.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(name.as_ptr(), &mut info) } != 0
+            || info.f_type != libc::TMPFS_MAGIC
+        {
+            return false;
+        }
+    }
+    std::fs::read_to_string("/proc/net/dev").is_ok_and(|raw| {
+        raw.lines().skip(2).all(|line| {
+            line.split(':')
+                .next()
+                .is_some_and(|name| name.trim() == "lo")
+        })
+    })
+}
 pub fn is_s28_path(path: &Path) -> bool {
+    if is_wallet_s01b_channel(path) {
+        return true;
+    }
     path.is_absolute()
         && current_local_root(path).is_some()
         && path.components().all(|part| {
@@ -1730,6 +1880,88 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn wallet_s01b_has_one_original_and_one_exact_recovery_destination() {
+        let root = Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT);
+        assert!(is_wallet_s01b_root(root));
+        assert!(!is_dpos_s06_root(root) && !is_bob_same_pair_recovery_root(root));
+        assert!(uses_dpos_local_capacity(root) && is_current_same_pair_recovery_root(root));
+        for suffix in [
+            "p/send",
+            "p/sa",
+            "p/rb",
+            "w/p/original",
+            "restored/p/original-inputs",
+            "protected-worker/backend",
+            "retained/v/account/original",
+            "native/pndr-local-authorization.json",
+            "services.plan",
+            "clock",
+        ] {
+            let path = root.join(suffix);
+            assert_eq!(current_local_root(&path).as_deref(), Some(root));
+            assert!(is_s28_capacity_path(&path));
+        }
+        for suffix in [
+            "q/send",
+            "r/sa",
+            "w/q/original",
+            "restored/bob",
+            "restored/q",
+            "w/p/../q",
+            "retained/v/CURRENT",
+            "retained/v/account-other",
+            "p/./send",
+            "p//send",
+        ] {
+            let path = root.join(suffix);
+            assert!(current_local_root(&path).is_none(), "{suffix}");
+            assert!(!is_s28_capacity_path(&path), "{suffix}");
+        }
+        let sibling = PathBuf::from(format!("{}-other/p/send", root.display()));
+        assert!(current_local_root(&sibling).is_none());
+    }
+    #[test]
+    fn wallet_s01b_staged_provider_files_have_exact_domains_hashes_and_suffixes() {
+        let root = Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT);
+        let hash = "0123456789abcdef".repeat(4);
+        // Providers::start emits the plan and captures; finish emits the exit.
+        for domain in 0..=1 {
+            for suffix in ["plan", "stdout", "stderr", "exit"] {
+                let path = root.join(format!("provider-{domain}-{hash}.{suffix}"));
+                assert_eq!(current_local_root(&path).as_deref(), Some(root));
+                assert!(is_s28_path(&path));
+                assert!(is_s28_capacity_path(&path));
+            }
+        }
+        for name in [
+            format!("provider-2-{hash}.plan"),
+            format!("provider-00-{hash}.plan"),
+            format!("provider--{hash}.plan"),
+            format!("provider-0-{}.plan", &hash[..63]),
+            format!("provider-0-{hash}0.plan"),
+            format!("provider-0-{}.plan", hash.to_uppercase()),
+            format!("provider-0-{}.plan", "g".repeat(64)),
+            format!("provider-0-{hash}.plan.bak"),
+            format!("provider-0-{hash}.status"),
+            format!("provider-0-{hash}."),
+            format!("provider-0-{hash}"),
+            "provider-0.plan".to_owned(),
+        ] {
+            let path = root.join(&name);
+            assert!(current_local_root(&path).is_none(), "{name}");
+            assert!(!is_s28_path(&path), "{name}");
+        }
+        let name = format!("provider-0-{hash}.plan");
+        assert!(!is_wallet_s01b_provider_file(
+            &root.join("native").join(&name),
+            root
+        ));
+        let other_root = PathBuf::from(format!("{}-other", root.display()));
+        assert!(current_local_root(&other_root.join(&name)).is_none());
+        assert!(current_local_root(&root.join("unselected").join(&name)).is_none());
+    }
+
     #[test]
     fn swaps_s06_routes_only_the_selected_fresh_root() {
         let root = Path::new(PRIVATE_SWAPS_S06_ROOTS[0]);

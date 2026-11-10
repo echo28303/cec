@@ -31,6 +31,10 @@ pub const S06_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02",
 ];
+/// One fresh protected S01B fixture. The path selects routing DATA only;
+/// original enrollment, native authority and service grants remain mandatory.
+pub const WALLET_W04_W05_S01B_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native";
 /// Finite W03 S03 native account integration scopes; no wildcard enrollment.
 pub const WALLET_W03_S03_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03/r1",
@@ -843,6 +847,9 @@ pub fn verify_local_endpoint_files(
             .chain(SWAPS_S06_ROOTS.iter())
             .any(|run| parent == std::path::Path::new(run))
     });
+    let wallet_s01b = root
+        .parent()
+        .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S01B_ROOT));
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
             .iter()
@@ -855,7 +862,7 @@ pub fn verify_local_endpoint_files(
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
-        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06 || swaps)
+        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06 || swaps || wallet_s01b)
             == (expected_capacity == DposI5Local::identity()),
     )?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
@@ -868,6 +875,10 @@ pub fn verify_local_endpoint_files(
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    let s01b = std::path::Path::new(WALLET_W04_W05_S01B_ROOT).join("p");
+    if endpoint.as_os_str() == s01b.join("c.sock").as_os_str() {
+        return Ok(s01b);
+    }
     // These exact names select DATA routing only. The caller still verifies
     // original enrollment, recovery material and both signed configurations.
     for run in NAM_S10_ROOTS
@@ -1024,6 +1035,31 @@ fn read_endpoint_authority(_: &std::path::Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wallet_s01b_routes_only_the_original_owner_endpoint() {
+        let root = std::path::Path::new(WALLET_W04_W05_S01B_ROOT);
+        assert_eq!(
+            s28_endpoint_root(&root.join("p/c.sock")).unwrap(),
+            root.join("p")
+        );
+        for tail in [
+            "q/c.sock",
+            "r/c.sock",
+            "w/p/c.sock",
+            "restored/p/c.sock",
+            "p/./c.sock",
+            "p/../p/c.sock",
+            "p/c.sock/extra",
+        ] {
+            assert!(s28_endpoint_root(&root.join(tail)).is_err());
+        }
+        assert!(
+            s28_endpoint_root(&std::path::PathBuf::from(format!(
+                "{WALLET_W04_W05_S01B_ROOT}-other/p/c.sock"
+            )))
+            .is_err()
+        );
+    }
     #[test]
     fn nam_s10_transport_endpoint_scope_is_exact_current_original_three() {
         for selected in NAM_S10_ROOTS {

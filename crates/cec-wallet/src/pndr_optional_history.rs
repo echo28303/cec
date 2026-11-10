@@ -72,10 +72,18 @@ fn resolved(path: &Path, creating: bool) -> Result<PathBuf> {
     }
     Ok(checked)
 }
-fn separate(wallet: &mut WalletStore, data: &Path, keys: &Path, creating: bool) -> Result<()> {
-    crate::secret_store::refuse_managed(wallet.joint_head()?.keyring_directory())?;
-    crate::secret_store::refuse_managed(data)?;
-    crate::secret_store::refuse_managed(keys)?;
+fn separate(
+    wallet: &mut WalletStore,
+    data: &Path,
+    keys: &Path,
+    creating: bool,
+    supplied: bool,
+) -> Result<()> {
+    if !supplied {
+        crate::secret_store::refuse_managed(wallet.joint_head()?.keyring_directory())?;
+        crate::secret_store::refuse_managed(data)?;
+        crate::secret_store::refuse_managed(keys)?;
+    }
     let data = resolved(data, creating)?;
     let keys = resolved(keys, creating)?;
     let head = wallet.joint_head()?;
@@ -135,7 +143,24 @@ fn native_command(wallet: &mut WalletStore, command: &Id) -> Result<()> {
 impl OptionalHistory {
     /// Owner opt-in only. No normal wallet open implicitly creates this store.
     pub(crate) fn create(wallet: &mut WalletStore, data: &Path, keys: &Path) -> Result<Self> {
-        separate(wallet, data, keys, true)?;
+        Self::create_material(wallet, data, keys, None)
+    }
+    /// Selected protected owner only; never an implicit startup allocation.
+    pub(crate) fn create_with_identity(
+        wallet: &mut WalletStore,
+        data: &Path,
+        keys: &Path,
+        identity: &age::x25519::Identity,
+    ) -> Result<Self> {
+        Self::create_material(wallet, data, keys, Some(identity))
+    }
+    fn create_material(
+        wallet: &mut WalletStore,
+        data: &Path,
+        keys: &Path,
+        identity: Option<&age::x25519::Identity>,
+    ) -> Result<Self> {
+        separate(wallet, data, keys, true, identity.is_some())?;
         let records = Records {
             schema: SCHEMA.into(),
             wallet: wallet_binding(wallet)?,
@@ -143,7 +168,11 @@ impl OptionalHistory {
         };
         let bytes =
             Zeroizing::new(serde_json::to_vec(&records).map_err(|_| WalletError::Artifact)?);
-        let encrypted = EncryptedStore::create(data, keys, &bytes)?;
+        let encrypted = if let Some(identity) = identity {
+            EncryptedStore::create_with_identity(data, keys, &bytes, identity)?
+        } else {
+            EncryptedStore::create(data, keys, &bytes)?
+        };
         Ok(Self {
             encrypted,
             records,
@@ -152,9 +181,29 @@ impl OptionalHistory {
     }
     /// Missing keyring/head or changed wallet fails closed; no regeneration.
     pub(crate) fn open(wallet: &mut WalletStore, data: &Path, keys: &Path) -> Result<Self> {
-        separate(wallet, data, keys, false)?;
+        Self::open_material(wallet, data, keys, None)
+    }
+    pub(crate) fn open_with_identity(
+        wallet: &mut WalletStore,
+        data: &Path,
+        keys: &Path,
+        identity: &age::x25519::Identity,
+    ) -> Result<Self> {
+        Self::open_material(wallet, data, keys, Some(identity))
+    }
+    fn open_material(
+        wallet: &mut WalletStore,
+        data: &Path,
+        keys: &Path,
+        identity: Option<&age::x25519::Identity>,
+    ) -> Result<Self> {
+        separate(wallet, data, keys, false, identity.is_some())?;
         let expected = wallet_binding(wallet)?;
-        let (encrypted, bytes) = EncryptedStore::open(data, keys)?;
+        let (encrypted, bytes) = if let Some(identity) = identity {
+            EncryptedStore::open_with_identity(data, keys, identity)?
+        } else {
+            EncryptedStore::open(data, keys)?
+        };
         let records: Records = serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
         if records.schema != SCHEMA
             || records.wallet != expected

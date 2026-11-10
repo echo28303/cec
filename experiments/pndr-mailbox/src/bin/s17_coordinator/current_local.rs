@@ -800,6 +800,22 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
     }
+    if let Some(root) =
+        l::current_local_root(&driver.sender.work).filter(|root| l::is_wallet_s01b_root(root))
+    {
+        super::wallet_s01b::admission(&root)?;
+        l::need(
+            driver.sender.work == root.join("p/send")
+                && driver.recipient.work == root.join("p/recv")
+                && driver.recipient.pair.original == driver.sender.pair.original,
+        )?;
+        let base = root.join("p/restore-inputs");
+        return Ok(Some([
+            base.join("original"),
+            base.join("software-backend"),
+            base.join("service-recovery"),
+        ]));
+    }
     if l::current_local_root(&driver.sender.work).is_some_and(|root| w03_staged::is_root(&root)) {
         return w03_staged::recovery_inputs(driver).map(Some);
     }
@@ -861,7 +877,7 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     ]))
 }
 
-fn same_catalog_scope(a: &c::Enrollment, b: &c::Enrollment) -> bool {
+pub(super) fn same_catalog_scope(a: &c::Enrollment, b: &c::Enrollment) -> bool {
     a.pin().network() == b.pin().network()
         && a.pin().service() == b.pin().service()
         && a.pin().public_key() == b.pin().public_key()

@@ -13,12 +13,16 @@ guards. A UI mode (Simple/Advanced/Expert), catalog row, imported package, displ
 balance or cached response confers no authority. W03 supplies no second financial
 engine, generic wallet facade, Tauri command or HTTP/JSON bridge for its libraries.
 
-W04/W05 S01A adds trusted Rust [local custody](LOCAL-CUSTODY.md): real password
-OR slots, explicit unprotected mode, exact method/mode transitions and actual
-protected selected financial initialization/reopen. `protected_setup::ProtectedSetup`
-returns `RecoveryEnrollmentRequired`; it cannot start an actor or claim receiving
-readiness. S01B must adapt the guarded full-owner/recovery and remaining sensitive
-consumers before S02. No new GUI transport or secret getter is provided.
+W04/W05 S01A/S01B adds trusted Rust [local custody](LOCAL-CUSTODY.md): real
+password OR slots, explicit unprotected mode, exact transitions, selected
+financial initialization, original recovery, service protection and protected
+owner/storage consumers. `initialize` remains pre-recovery;
+`enroll → protect → save_recovery` reaches checked material before `start`.
+`SelectedOwner` contains only selected account authority. Actual same-account
+restore and password reopening retain original signed authority and guards.
+S02 must add unlock/action grants; no new GUI transport or secret getter is
+provided by S01B. Runtime and recovery evidence remain scoped to the selected
+local fixture in the S01B support summary.
 
 ## Callable surfaces and build boundaries
 
@@ -367,8 +371,9 @@ contain per-slice scope and failures/continuations.
 
 S01–S08 are implemented staged foundations, not a consumer-ready wallet. DevV1
 source and vectors remain stable; freeze decisions must preserve the exact
-committed byte contract or introduce a reviewed new version. W04/W05 S01A local password custody is implemented through the pre-recovery
-boundary. Mandatory S01B owner/recovery integration, later unlock/action grants,
+committed byte contract or introduce a reviewed new version. W04/W05 S01A/S01B
+local password, selected owner and original recovery custody are implemented.
+S02 unlock/action grants,
 hardware/passkey adapters, recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
 and real-fund use are not qualified/authorized by S09.
 
@@ -403,3 +408,10 @@ must select matching immutable provider/source-including worker provenance;
 current source alone does not update a frozen executable. S09 documentation
 verification starts no services, renews no historical deadline and makes no
 new throughput, payment or recovery claim.
+
+S01B recovery retains the existing archive boundary: owner-local Pause policy,
+client receipts, optional annotations and observation caches are not added to the
+financial recovery archive. Source Pause survives normal password reopen; a
+reconstructed owner with no policy sidecar starts with the existing unpaused
+default. S02 must explicitly decide post-recovery access/policy before granting
+interactive operation, while preserving originals, UNKNOWN and current floors.

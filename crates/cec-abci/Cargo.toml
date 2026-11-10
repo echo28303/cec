@@ -17,6 +17,7 @@ cec-nam = { path = "../cec-nam", version = "=0.1.0" }
 cec-ledger = { path = "../cec-ledger", version = "=0.1.0" }
 cec-store = { path = "../cec-store", version = "=0.1.0" }
 hex.workspace = true
+libc = "=0.2.189"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

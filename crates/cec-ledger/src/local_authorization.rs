@@ -457,7 +457,12 @@ impl LocalPndrAuthorization {
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
         } else if descriptor.dpos_s06_local() {
-            m["schema_version"] == "cec-dpos-s06-local-network-authorization-v3"
+            let schema = if cec_core::pndr_wallet_s01b_binding::verify(&m["pndr_binding"]).is_ok() {
+                "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+            } else {
+                "cec-dpos-s06-local-network-authorization-v3"
+            };
+            m["schema_version"] == schema
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::DposS06Local::identity()
         } else if descriptor.nam_s12_local() {

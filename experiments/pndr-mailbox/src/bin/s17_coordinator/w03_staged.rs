@@ -4,6 +4,9 @@ use super::*;
 pub(super) const TAG: &[u8] = b"PNDRW03STAGE\x01";
 const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
+    if l::is_wallet_s01b_root(root) {
+        return true;
+    }
     pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
         .iter()
         .chain(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
@@ -39,11 +42,20 @@ impl Selection {
                 && hash != [0; 32]
                 && (1..=2).contains(&count),
         )?;
+        if l::is_wallet_s01b_root(&root) {
+            super::super::wallet_s01b::admission(&root)?;
+            // One independently enrolled original; no later peer, renewal or
+            // replacement-device provisioning is authorized by this fixture.
+            l::need(mode == 1 && count == 1)?;
+        }
         let mut owners = Vec::new();
         for _ in 0..count {
             owners.push(r.byte()? as usize);
         }
         r.end()?;
+        if l::is_wallet_s01b_root(&root) {
+            l::need(owners == [0])?;
+        }
         l::need(if mode == 3 {
             owners.len() == 1 && owners[0] < 2
         } else {
@@ -391,8 +403,10 @@ fn provider_paths(s: &Selection) -> (Vec<PathBuf>, Vec<(PathBuf, c::Enrollment)>
     (paths, Vec::new())
 }
 pub(super) fn run(raw: &[u8]) -> Result<()> {
-    let s = Selection::parse(raw)?;
-    l::need(immutable_executable_hash(&s.worker)? == s.hash)?;
+    let s = startup("STAGED_PLAN", || Selection::parse(raw))?;
+    startup("STAGED_ARCHIVE_PIN", || {
+        l::need(immutable_executable_hash(&s.worker)? == s.hash)
+    })?;
     let (roots, mut scopes) = provider_paths(&s);
     if s.mode == 2 {
         // Dedicated service owner: opens no original wallet, kit, backend,
@@ -444,7 +458,10 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         ];
         l::need(domains[0] != domains[1])?;
         for &n in &s.owners {
-            drivers.push(initialize(&s, n, &seeds, domains)?);
+            drivers.push(startup(
+                if n == 0 { "ASSEMBLE_P" } else { "ASSEMBLE_Q" },
+                || initialize(&s, n, &seeds, domains),
+            )?);
         }
     } else {
         drivers.push(imported(&s, s.owners[0])?);
@@ -458,7 +475,9 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         }
     }
     let mut providers = if s.mode == 1 {
-        Some(Providers::start(&s.root, &s.clock, &roots, &scopes)?)
+        Some(startup("STAGED_PROVIDERS", || {
+            Providers::start(&s.root, &s.clock, &roots, &scopes)
+        })?)
     } else {
         None
     };
@@ -486,21 +505,27 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         } else {
             s.imported_owner(n)
         };
-        s30::install_original_admission(d)?;
+        startup("STAGED_ADMISSION", || s30::install_original_admission(d))?;
         if s.mode == 3 {
             normalize_restored_factors(&s, n, d)?;
         }
-        s26::restore_current_startup_inventory(d)?;
-        multi_routes::initialize_staged(d, &l::read(&owner.change, 65536)?, &peers)?;
+        startup(if n == 0 { "INVENTORY_P" } else { "INVENTORY_Q" }, || {
+            s26::restore_current_startup_inventory(d)
+        })?;
+        startup("STAGED_ROUTES", || {
+            multi_routes::initialize_staged(d, &l::read(&owner.change, 65536)?, &peers)
+        })?;
         if s.mode == 1 {
-            s26::protect_keys(
-                d,
-                Some(&l::read(&owner.receive, 65536)?),
-                Some(&l::read(&owner.change, 65536)?),
-            )?;
+            startup(if n == 0 { "KEY_P" } else { "KEY_Q" }, || {
+                s26::protect_keys(
+                    d,
+                    Some(&l::read(&owner.receive, 65536)?),
+                    Some(&l::read(&owner.change, 65536)?),
+                )
+            })?;
         }
         let endpoint = s.root.join(Selection::label(n));
-        listeners.push(s26::listener(&endpoint)?);
+        listeners.push(startup("STAGED_LISTENER", || s26::listener(&endpoint))?);
         s26::stable(
             &endpoint.join("bootstrap-ready"),
             b"CURRENT_LOCAL_REAL_KEY_PROTECTION_READY_NOT_NATIVE_AUTHORITY\n",

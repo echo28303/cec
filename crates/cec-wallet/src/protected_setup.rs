@@ -20,6 +20,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::{Zeroize, Zeroizing};
+#[path = "protected_owner.rs"]
+mod owner;
+pub use owner::{SelectedAnnotations, SelectedOwner};
 
 /// Exact bytes, including short passwords and whitespace. Blank is refused.
 pub enum Protection<'a> {
@@ -109,6 +112,8 @@ struct Material {
     original: Option<Vec<u8>>,
     selected_head: Option<Id>,
     generation: Option<u64>,
+    #[serde(default)]
+    operation: Option<owner::Operational>,
 }
 impl Drop for Material {
     fn drop(&mut self) {
@@ -221,7 +226,9 @@ fn next_payload_phase(data: &Payload) -> Result<&'static [u8]> {
         Some(FinancialPhase::MaterialReady) => Ok(b"financial-preparing"),
         Some(FinancialPhase::Preparing) => Ok(b"head-created"),
         Some(FinancialPhase::HeadCreated) => Ok(b"initialized"),
-        Some(FinancialPhase::Initialized) => Err(WalletError::RecoveryGuarded),
+        Some(FinancialPhase::Initialized) => {
+            owner::next_phase(data.material.as_ref().unwrap().operation.as_ref())
+        }
     }
 }
 fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Result<()> {
@@ -298,6 +305,11 @@ fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Re
                     }
                 }
         }
+        b"operation-keys"
+        | b"operation-backend"
+        | b"operation-enrolled"
+        | b"restore-selected"
+        | b"restore-created" => owner::validate_transition(old, new, phase)?,
         _ => false,
     };
     if !valid {
@@ -707,6 +719,7 @@ impl ProtectedSetup {
                 original: None,
                 selected_head: None,
                 generation: None,
+                operation: None,
             });
             self.save(&data, &current, b"setup-material")?;
         }

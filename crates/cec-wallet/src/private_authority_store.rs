@@ -13,8 +13,10 @@ use std::{
 fn denied() -> io::Error {
     io::Error::other("AUTHORITY_STORE_REFUSED")
 }
-fn root(path: &Path) -> io::Result<()> {
-    cec_abci::local_custody::refuse_legacy(path).map_err(|_| denied())?;
+fn root_inner(path: &Path, protected: bool) -> io::Result<()> {
+    if !protected {
+        cec_abci::local_custody::refuse_legacy(path).map_err(|_| denied())?;
+    }
     for ancestor in path.ancestors() {
         if fs::symlink_metadata(ancestor)?.file_type().is_symlink() {
             return Err(denied());
@@ -26,8 +28,21 @@ fn root(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// An explicit selected-account capability, also implementable by bounded workers.
+/// Authentication must bind the logical selected path even for a staged inode.
+pub trait AuthorityProtection {
+    fn validate_path(&self, path: &Path, max: usize) -> io::Result<()> {
+        self.seal(path, &[], max).map(|_| ())
+    }
+    fn seal(&self, path: &Path, bytes: &[u8], max: usize) -> io::Result<Vec<u8>>;
+    fn open(&self, path: &Path, bytes: &[u8], max: usize) -> io::Result<Vec<u8>>;
+    fn overhead(&self) -> usize;
+}
 pub fn read(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
-    root(path.parent().ok_or_else(denied)?)?;
+    read_raw(path, max, false)
+}
+fn read_raw(path: &Path, max: usize, protected: bool) -> io::Result<Option<Vec<u8>>> {
+    root_inner(path.parent().ok_or_else(denied)?, protected)?;
     let f = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -55,18 +70,79 @@ pub fn read(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
 /// A service loads only a completed floor, under a shared installation lock.
 /// Pending exact bytes are for the installer to resume, never a mixed cohort.
 pub fn read_selected(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
-    root(path.parent().ok_or_else(denied)?)?;
-    if read(path, max)?.is_none() {
-        if read(&path.with_extension("authority-stage"), max)?.is_some() {
+    read_selected_inner(path, max, None)
+}
+pub fn read_protected(
+    path: &Path,
+    max: usize,
+    protection: &dyn AuthorityProtection,
+) -> io::Result<Option<Vec<u8>>> {
+    read_inner(path, path, max, Some(protection))
+}
+fn read_inner(
+    physical: &Path,
+    logical: &Path,
+    max: usize,
+    protection: Option<&dyn AuthorityProtection>,
+) -> io::Result<Option<Vec<u8>>> {
+    if let Some(p) = protection {
+        p.validate_path(logical, max)?;
+    }
+    let limit = max
+        .checked_add(protection.map_or(0, |p| p.overhead()))
+        .ok_or_else(denied)?;
+    read_raw(physical, limit, protection.is_some())?
+        .map(|raw| match protection {
+            Some(p) => p.open(logical, &raw, max),
+            None => Ok(raw),
+        })
+        .transpose()
+}
+pub fn read_selected_protected(
+    path: &Path,
+    max: usize,
+    protection: &dyn AuthorityProtection,
+) -> io::Result<Option<Vec<u8>>> {
+    read_selected_inner(path, max, Some(protection))
+}
+fn read_selected_inner(
+    path: &Path,
+    max: usize,
+    protection: Option<&dyn AuthorityProtection>,
+) -> io::Result<Option<Vec<u8>>> {
+    root_inner(path.parent().ok_or_else(denied)?, protection.is_some())?;
+    if read_inner(path, path, max, protection)?.is_none() {
+        if read_inner(
+            &path.with_extension("authority-stage"),
+            path,
+            max,
+            protection,
+        )?
+        .is_some()
+        {
             return Err(denied());
+        }
+        if protection.is_some() {
+            match fs::symlink_metadata(path.with_extension("authority-lock")) {
+                Ok(_) => return Err(denied()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
         }
         return Ok(None);
     }
     let _lock = selected_lock(path)?;
-    if read(&path.with_extension("authority-stage"), max)?.is_some() {
+    if read_inner(
+        &path.with_extension("authority-stage"),
+        path,
+        max,
+        protection,
+    )?
+    .is_some()
+    {
         return Err(denied());
     }
-    read(path, max)
+    read_inner(path, path, max, protection)
 }
 fn selected_lock(path: &Path) -> io::Result<File> {
     // Installation creates the lock before selecting a floor. Readers must use
@@ -94,19 +170,69 @@ pub fn accept<T>(
     max: usize,
     validate: impl FnOnce(Option<&[u8]>) -> io::Result<T>,
 ) -> io::Result<T> {
+    accept_inner(path, bytes, max, None, validate)
+}
+pub fn accept_protected<T>(
+    path: &Path,
+    bytes: &[u8],
+    max: usize,
+    protection: &dyn AuthorityProtection,
+    validate: impl FnOnce(Option<&[u8]>) -> io::Result<T>,
+) -> io::Result<T> {
+    accept_inner(path, bytes, max, Some(protection), validate)
+}
+fn accept_inner<T>(
+    path: &Path,
+    bytes: &[u8],
+    max: usize,
+    protection: Option<&dyn AuthorityProtection>,
+    validate: impl FnOnce(Option<&[u8]>) -> io::Result<T>,
+) -> io::Result<T> {
     let parent = path.parent().ok_or_else(denied)?;
-    root(parent)?;
+    root_inner(parent, protection.is_some())?;
     if bytes.len() > max {
         return Err(denied());
     }
+    let sealed_candidate = protection.map(|p| p.seal(path, bytes, max)).transpose()?;
     let lock_path = path.with_extension("authority-lock");
-    let lock = OpenOptions::new()
+    let prior_lock = match fs::symlink_metadata(&lock_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if protection.is_some() && !prior_lock {
+        // Never replace the stable exclusion inode for an existing or
+        // undecided install. Authentication/read errors also refuse before
+        // creating anything; they are not evidence of pristine absence.
+        if read_inner(path, path, max, protection)?.is_some()
+            || read_inner(
+                &path.with_extension("authority-stage"),
+                path,
+                max,
+                protection,
+            )?
+            .is_some()
+        {
+            return Err(denied());
+        }
+    }
+    let mut options = OpenOptions::new();
+    options
         .read(true)
         .write(true)
-        .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(lock_path)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    if protection.is_some() {
+        // Existing installation must reopen its original lock. A pristine
+        // first installer may create it exactly once; a concurrent winner
+        // causes refusal and can be observed on explicit re-entry.
+        if !prior_lock {
+            options.create_new(true);
+        }
+    } else {
+        options.create(true);
+    }
+    let lock = options.open(&lock_path)?;
     let m = lock.metadata()?;
     if !m.is_file()
         || m.uid() != unsafe { libc::geteuid() }
@@ -115,10 +241,32 @@ pub fn accept<T>(
     {
         return Err(denied());
     }
-    let retained = read(path, max)?;
+    if protection.is_some() {
+        let selected_lock = fs::symlink_metadata(&lock_path)?;
+        if !selected_lock.is_file()
+            || selected_lock.dev() != m.dev()
+            || selected_lock.ino() != m.ino()
+        {
+            return Err(denied());
+        }
+    }
+    let retained = read_inner(path, path, max, protection)?;
+    if protection.is_some()
+        && prior_lock
+        && retained.is_none()
+        && read_inner(
+            &path.with_extension("authority-stage"),
+            path,
+            max,
+            protection,
+        )?
+        .is_none()
+    {
+        return Err(denied());
+    }
     let checked = validate(retained.as_deref())?;
     let stage = path.with_extension("authority-stage");
-    if let Some(old) = read(&stage, max)? {
+    if let Some(old) = read_inner(&stage, path, max, protection)? {
         if old != bytes {
             return Err(denied());
         }
@@ -140,7 +288,7 @@ pub fn accept<T>(
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&stage)?;
-        f.write_all(bytes)?;
+        f.write_all(sealed_candidate.as_deref().unwrap_or(bytes))?;
         f.sync_all()?;
     }
     if retained.as_deref() != Some(bytes) {
@@ -156,7 +304,7 @@ pub fn accept<T>(
         .open(path)?
         .sync_all()?;
     File::open(parent)?.sync_all()?;
-    if read(path, max)?.as_deref() != Some(bytes) {
+    if read_inner(path, path, max, protection)?.as_deref() != Some(bytes) {
         return Err(denied());
     }
     Ok(checked)

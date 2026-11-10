@@ -102,3 +102,88 @@ Updating this repository does not update ChatGPT project settings.
 > reducing only for a concrete resource constraint. Follow the matching source
 > checkout's AGENTS.md and docs/test-efficiency.md for operational constraints;
 > retained S06 allowances do not authorize unrelated work.
+
+## Protected owner fixture (W04/W05 S01B)
+
+The bounded `scripts/wallet-w04-w05-s01b.py` controller runs one selected owner,
+two real protection domains and the minimum two-block signed history in an
+empty filesystem. It admits the exact new S01B permit, not an old S06 runtime.
+The profile authenticates both 12000 ms and five-block epochs. Validators and
+payments are not launched by this fixture. Use the explicit immutable 17-role
+selection with actual source-including worker provenance; the helper must match
+its compiled known-subset lock, even when current Go source differs.
+
+The controller takes `--roles /absolute/roles.json --seconds 3600`. After a
+corrected component failure, optional `--storage /absolute/cec/.local/s01b-build/NEW`
+selects absent private backing storage; the logical namespace remains fixed.
+It never resets an old financial destination. Preserve failed state and
+diagnose the affected worker/component before another full genesis run.
+A new fresh representative case is not an exact retry of the failed account.
+Only whitelisted public genesis/profile/history inputs are copied out; private
+services, workers and top-level captures stay in verified tmpfs or encrypted
+records. Keep original parent/service deadlines and safe namespace teardown.
+
+The controller retains a failed attempt's private runtime in an exclusive
+mode0700 `/dev/shm/cec-s01b-runtime-*` allocation. This preserves actual service
+keys/stores for stopped diagnosis; only encrypted account paths and admitted
+public files enter ordinary storage. Successful teardown removes only its
+verified owned runtime unless `--retain-runtime` deliberately retains that
+owner-only tmpfs allocation after process cleanup. A retained protection intent must use its original
+service arrangement, never newly generated replacement services.
+
+The explicit `--resume-pre-enrollment --storage EXISTING` route is narrower:
+it authenticates the original permit, unchanged worker pins, saved public
+genesis/history, vault, Catalog receipt and exact request. It requires the
+Initialized financial phase and selected operational keys, with no backend or
+dependent enrollment/service records. It reconciles that same Original rather
+than creating keys or a genesis. Any later phase refuses this loader.
+
+The separate `--resume-enrolled-before-protection` mode requires the exact
+enrolled records/backend, original diagnostics and no later protection or saved
+selection. It opens the actual supplied-key Local state, rejects publication
+markers and completes the existing private audits under writer ownership. It
+preserves legitimate enrollment head/generation changes and never calls initial
+creation again. The protection caller must supply the authenticated original
+self route, even when no other recipient is selected.
+
+Executable/library/workspace mounts use explicit FD APIs. A parent `/proc/.../fd`
+path is not a substitute across user/PID namespaces. Rebuild affected helpers
+and source-including workers after a relevant change; reuse unchanged immutable
+roles and the compatible target. Worktree builds that need bindgen use the
+installed absolute `CLANG_PATH` and `LIBCLANG_PATH`, rather than altering shared
+configuration. All Rust builds retain `CARGO_BUILD_JOBS=16` and `-j 16`.
+The outer private procfs must permit nested bubblewrap UID/GID-map writes;
+remounting it read-only causes a genuine nested-worker refusal. The finite
+`--worker-probe` checks this boundary with real crypto and no host account
+mounts before another integration. Child source-denial mounts remain separate.
+
+Use an optimized caller/verifier for the genuine NAM lifecycle. Repeated debug
+profile/genesis preparation took roughly 130–170 seconds before owner work;
+this is startup evidence, not proof-generation timing. `--release` reuses the
+compatible target and keeps the same authenticated public material and protocol
+bounds. The verifier tmpfs ceiling is 18 GiB to satisfy the unchanged minimum
+17,933,074,432-byte restore maintenance reserve; actual archive input stays
+bounded at 64 MiB. Check host memory headroom before launch and keep the reserve
+check intact.
+Do not repeat the unchanged KDF benchmark for owner/record integration.
+
+S01B restore invocations select a 900-second watchdog beneath the unchanged
+3300-second fixture and 3600-second controller limits. Publication op3 retains
+its full 600-second handler/reply allowance. A 600-second caller invocation
+cannot admit that request after setup has consumed any time; the observed
+588.44-second remainder refused before dispatch. Preserve the staged original
+publication and FENCE on continuation; do not shorten the handler budget.
+
+Completed imports reopen and fully audit their retained guarded DATA; only an
+actually interrupted encrypted import journal uses child resume-import. Preserve
+both distinctions through owner/FENCE continuation. The actual fresh account
+and exact stopped continuations may be selected with the narrow named flags;
+none permits replacing its immutable original worker pins. A worker admission
+fix requires a fresh account with corrected pins. Keep the failed original
+FENCE/candidate guarded, as in the retained S01B attempt04.
+
+Protected catalog discovery uses private tmpfs beneath the authenticated S01B
+endpoint so the pinned provider's original/output namespace check remains intact.
+A reconstructed account uses the existing default for owner-local Pause policy;
+that non-rooted encrypted sidecar is not in the native recovery archive. Verify
+source Pause across its normal password reopen separately from recovered policy.

@@ -102,6 +102,107 @@ fn project_locked(
     history_trust: &Path,
     helpers: &portable::PinnedHelpers,
 ) -> Result<wire::Content> {
+    let mut read = |path: &Path, maximum| setup::read(path, maximum);
+    project_records(
+        account.owner()?,
+        request,
+        env,
+        settings,
+        history_trust,
+        helpers,
+        &mut ProjectionReader {
+            read: &mut read,
+            supplied: false,
+        },
+    )
+}
+
+type RecordReader<'a> = dyn FnMut(&Path, usize) -> Result<Zeroizing<Vec<u8>>> + 'a;
+struct ProjectionReader<'a, 'record> {
+    read: &'a mut RecordReader<'record>,
+    supplied: bool,
+}
+impl ProjectionReader<'_, '_> {
+    fn bytes(&mut self, path: &Path, maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
+        let bytes = (self.read)(path, maximum)?;
+        if bytes.len() > maximum {
+            return Err(WalletError::Limit);
+        }
+        Ok(bytes)
+    }
+    fn pin(
+        &mut self,
+        pin: &crate::pndr_owner_runtime::PinnedFile,
+        maximum: usize,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if !self.supplied {
+            return pin
+                .private_bytes(maximum)
+                .map_err(|_| WalletError::Artifact);
+        }
+        let bytes = self.bytes(&pin.path, maximum)?;
+        if bytes.len() > maximum || hex::encode(Sha256::digest(bytes.as_slice())) != pin.sha256_hex
+        {
+            return Err(WalletError::Artifact);
+        }
+        Ok(bytes)
+    }
+}
+
+/// Trusted selected-account adapter only. The caller holds the actual selected
+/// vault/Catalog/setup custody and supplies exact authenticated logical records.
+/// The returned projection contains original delivery material and READ scopes;
+/// it cannot represent financial seeds, root authority or writable credentials.
+pub(crate) fn protected_project(
+    owner: crate::Id,
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    settings: &ServiceSettings,
+    history_trust: &Path,
+    helpers: &portable::PinnedHelpers,
+    records: &mut RecordReader<'_>,
+) -> Result<wire::Content> {
+    let content = project_records(
+        owner,
+        request,
+        env,
+        settings,
+        history_trust,
+        helpers,
+        &mut ProjectionReader {
+            read: records,
+            supplied: true,
+        },
+    )?;
+    helpers
+        .validate_content(&content)
+        .map_err(|_| WalletError::Artifact)?;
+    Ok(content)
+}
+
+/// Preserve the exact interoperable package, recipient and approved content.
+/// Publication stays under the caller's selected setup lease.
+pub(crate) fn protected_export(
+    content: &wire::Content,
+    recipient: &Recipient,
+    approval: &portable::Preview,
+    helpers: &portable::PinnedHelpers,
+    destination: &Path,
+) -> Result<()> {
+    let package = portable::protect(content, recipient, approval, helpers)
+        .map_err(|_| WalletError::Artifact)?;
+    portable::publish_private(destination, &package).map_err(|_| WalletError::Io)
+}
+
+fn project_records(
+    owner: crate::Id,
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    settings: &ServiceSettings,
+    history_trust: &Path,
+    helpers: &portable::PinnedHelpers,
+    reader: &mut ProjectionReader<'_, '_>,
+) -> Result<wire::Content> {
     let root = &request.directory;
     if settings.original.path != root.join("original")
         || settings.sender_key_cipher.path != root.join("change-key.cipher")
@@ -114,10 +215,7 @@ fn project_locked(
         return Err(WalletError::Request);
     }
     setup::private_directory(&settings.endpoint_root)?;
-    let original_raw = settings
-        .original
-        .private_bytes(160)
-        .map_err(|_| WalletError::Artifact)?;
+    let original_raw = reader.pin(&settings.original, 160)?;
     let original = Original(
         original_raw
             .as_slice()
@@ -133,19 +231,13 @@ fn project_locked(
             env.genesis.ledger().genesis_hash(),
         ]
         .concat()
-        || setup::read(&root.join("identity-ready"), 32)?.as_slice()
+        || reader.bytes(&root.join("identity-ready"), 32)?.as_slice()
             != Sha256::digest(original.0).as_slice()
     {
         return Err(WalletError::Network);
     }
-    let enrollment = settings
-        .enrollment
-        .private_bytes(16384)
-        .map_err(|_| WalletError::Artifact)?;
-    let own_enrollment = settings
-        .receive_enrollment
-        .private_bytes(16384)
-        .map_err(|_| WalletError::Artifact)?;
+    let enrollment = reader.pin(&settings.enrollment, 16384)?;
+    let own_enrollment = reader.pin(&settings.receive_enrollment, 16384)?;
     let (sender, outgoing_refs, change_refs) =
         protection::enrollment_context(&enrollment).map_err(|_| WalletError::Artifact)?;
     let (own_sender, receive_refs, own_change_refs) =
@@ -167,14 +259,8 @@ fn project_locked(
     // Recheck the retained original outward route, without projecting it.
     let mut found_outgoing = false;
     for (route, recipient) in &settings.recipients {
-        let key = recipient
-            .key_cipher
-            .private_bytes(65536)
-            .map_err(|_| WalletError::Artifact)?;
-        let raw = recipient
-            .enrollment
-            .private_bytes(16384)
-            .map_err(|_| WalletError::Artifact)?;
+        let key = reader.pin(&recipient.key_cipher, 65536)?;
+        let raw = reader.pin(&recipient.enrollment, 16384)?;
         let (pair, refs, sender_refs) =
             protection::enrollment_context(&raw).map_err(|_| WalletError::Artifact)?;
         if hex::encode(Sha256::digest(key.as_slice())) != *route
@@ -196,12 +282,16 @@ fn project_locked(
         &original,
         &enrollment,
     )?;
-    if setup::read(&root.join("protection-context"), 32)?.as_slice() != protection_context {
+    if reader
+        .bytes(&root.join("protection-context"), 32)?
+        .as_slice()
+        != protection_context
+    {
         return Err(WalletError::RecoveryGuarded);
     }
-    let secrets = setup::read(&root.join("setup-secrets"), 224)?;
+    let secrets = reader.bytes(&root.join("setup-secrets"), 224)?;
     let seeds_and_roots = original_delivery_factors(&secrets)?;
-    let owner = account.owner()?;
+    drop(secrets);
     let mut deliveries = Vec::with_capacity(2);
     for (index, (cipher_pin, refs, name)) in [
         (
@@ -225,10 +315,8 @@ fn project_locked(
             1,
         )
         .map_err(|_| WalletError::Artifact)?;
-        let cipher = cipher_pin
-            .private_bytes(65536)
-            .map_err(|_| WalletError::Artifact)?;
-        let bundle = setup::read(
+        let cipher = reader.pin(cipher_pin, 65536)?;
+        let bundle = reader.bytes(
             &root.join(name),
             cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
         )?;
@@ -250,11 +338,8 @@ fn project_locked(
             bundle: bundle.to_vec(),
         });
     }
-    let receive_rk = settings
-        .discovery_original
-        .private_bytes(8192)
-        .map_err(|_| WalletError::Artifact)?;
-    let change_rk = setup::read(&settings.endpoint_root.join("sender-original"), 8192)?;
+    let receive_rk = reader.pin(&settings.discovery_original, 8192)?;
+    let change_rk = reader.bytes(&settings.endpoint_root.join("sender-original"), 8192)?;
     let endpoints =
         ["ra", "rb", "sa", "sb"].map(|name| settings.endpoint_root.join(name).join("m.sock"));
     let scopes = helpers
@@ -280,6 +365,60 @@ fn project_locked(
         deliveries,
         scopes,
     })
+}
+
+/// Actual observer cache creation using the independently retained selected key.
+/// The existing observer validates the encrypted interoperable package before
+/// publication; these checks bind it to the authenticated selected account.
+pub(crate) fn observer_create(
+    owner: crate::Id,
+    context: wire::NativeContext,
+    path: &Path,
+    key: cec_disclosure::observation_cache::CacheKey,
+    ciphertext: &[u8],
+    recipient: &portable::Identity,
+    expected: &portable::ImportExpectations,
+    helpers: &portable::PinnedHelpers,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<cec_disclosure::account_observer::Observer> {
+    if expected.owner != owner || expected.context != context {
+        return Err(WalletError::Network);
+    }
+    cec_disclosure::account_observer::Observer::create(
+        path, key, ciphertext, recipient, expected, helpers, genesis,
+    )
+    .map_err(|_| WalletError::Artifact)
+}
+
+/// Reopen authenticates actual selected ciphertext and reconstructs every
+/// cached observation through the maintained native/history verifier. Opaque
+/// cache bytes are never returned as trusted observation results.
+pub(crate) fn observer_reopen(
+    owner: crate::Id,
+    context: wire::NativeContext,
+    path: &Path,
+    key: cec_disclosure::observation_cache::CacheKey,
+    recipient: &portable::Identity,
+    expected: &portable::ImportExpectations,
+    helpers: &portable::PinnedHelpers,
+    reader: &cec_disclosure::account_reader::PinnedReader,
+    histories: &cec_disclosure::account_observer::Histories,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    deadline: std::time::Instant,
+) -> Result<cec_disclosure::account_observer::Observer> {
+    if expected.owner != owner || expected.context != context {
+        return Err(WalletError::Network);
+    }
+    let cache = cec_disclosure::observation_cache::ObservationCache::reopen(
+        path,
+        key,
+        cec_disclosure::account_observer::cache_identity(expected, genesis),
+    )
+    .map_err(|_| WalletError::Artifact)?;
+    cec_disclosure::account_observer::Observer::reopen(
+        cache, recipient, expected, helpers, reader, histories, genesis, deadline,
+    )
+    .map_err(|_| WalletError::Artifact)
 }
 
 fn original_delivery_factors(secrets: &[u8]) -> Result<[(Zeroizing<[u8; 32]>, [u8; 32]); 2]> {

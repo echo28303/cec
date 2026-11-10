@@ -283,14 +283,31 @@ impl PinnedArchiveWorker {
         quarantine: &Path,
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
-        let destination = private_root.parent().ok_or(WalletError::Permissions)?;
-        if !crate::pndr_owner_restore::RecoveryProfile::from_destination(destination)?.is_dpos_s06()
-            || private_root != destination.join("archive-work")
-            || quarantine != destination.join("restored")
-            || backend != destination.join("original-inputs/software-backend")
-            || !crate::pndr_owner_restore::s06_imported_fence_resume(destination)?
-        {
-            return Err(WalletError::Permissions);
+        let destination;
+        if self.protected {
+            destination = Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT);
+            if self.credential.is_none()
+                || self.archive_identity.is_none()
+                || self.import_verifier.is_none()
+                || self.custody_marker.is_none()
+                || pair.capacity != Capacity::DposI5LocalV1
+                || quarantine != destination.join("reconstruction/restored")
+                || !crate::pndr_owner_restore::protected_imported_guarded_resume(destination)?
+            {
+                return Err(WalletError::Permissions);
+            }
+            crate::protected_worker::require_tmpfs(private_root)?;
+        } else {
+            destination = private_root.parent().ok_or(WalletError::Permissions)?;
+            if !crate::pndr_owner_restore::RecoveryProfile::from_destination(destination)?
+                .is_dpos_s06()
+                || private_root != destination.join("archive-work")
+                || quarantine != destination.join("restored")
+                || backend != destination.join("original-inputs/software-backend")
+                || !crate::pndr_owner_restore::s06_imported_fence_resume(destination)?
+            {
+                return Err(WalletError::Permissions);
+            }
         }
         let predecessor =
             crate::pndr_owner_restore::s06_fence_predecessor(pair, current, committed_history)?;
@@ -326,6 +343,33 @@ impl PinnedArchiveWorker {
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
         imported_guarded_archive_context(original, pair, current.statement(), archive_codec)?;
+        if self.protected {
+            let destination = Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT);
+            if self.credential.is_none()
+                || self.archive_identity.is_none()
+                || pair.capacity != Capacity::DposI5LocalV1
+                || quarantine != destination.join("reconstruction/restored")
+                || !crate::pndr_owner_restore::protected_imported_guarded_resume(destination)?
+            {
+                return Err(WalletError::Permissions);
+            }
+            crate::protected_worker::require_tmpfs(private_root)?;
+            // The supplied credential and original identity own the private
+            // opening. Exact signed provider journal, original ciphertext and
+            // selected DATA checks remain in the common decoder.
+            return self.recover_discovered_sender_archive_mode(
+                original,
+                backend,
+                pair,
+                current,
+                committed_history,
+                providers,
+                private_root,
+                quarantine,
+                true,
+                archive_codec,
+            );
+        }
         if pair.capacity == Capacity::S28LocalV1 {
             let destination = Path::new(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT);
             if private_root != destination.join("archive-work")
@@ -374,6 +418,9 @@ impl PinnedArchiveWorker {
         if let Some(recovery) = recovery.as_deref() {
             if backend != recovery.join("original-inputs/software-backend")
                 || !match crate::pndr_owner_restore::RecoveryProfile::from_destination(recovery)? {
+                    // The fresh protected profile is admitted only by the
+                    // selected-custody branch above, never the file route.
+                    crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?
                     }
@@ -516,7 +563,7 @@ impl PinnedArchiveWorker {
         archive_stage!("CODEC", archive_reader_tag(pair.capacity, archive_codec))?;
         archive_stage!(
             "LOCAL_AUTHORITY",
-            s28_archive_authority(private_root, original)
+            s28_archive_authority(self.archive_authority_root(private_root), original)
         )?;
         let maps = archive_stage!("CATALOG", catalog_maps(pair, providers))?;
         for domain in 0..2 {

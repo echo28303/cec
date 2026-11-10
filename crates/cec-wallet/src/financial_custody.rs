@@ -98,32 +98,7 @@ pub fn open_joint_head(
         create_initial,
         authority,
         |selection, material| {
-            let result = (|| {
-                // Compare the retained independent wallet id under the same lease.
-                let retained = secret_store::read_private(&keyring.join("llwr-wallet-id"), 32)?;
-                if retained.as_slice() != selection.wallet_identity() {
-                    return Err(WalletError::JournalRollback);
-                }
-                match selection.private_selection() {
-                    Err(cec_abci::joint_head::Error::InitializationRequired) => {
-                        let raw = secret_store::initial_plaintext_with_identity(wallet, material)?;
-                        let enrolled: EnrollmentContext =
-                            serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
-                        let context = selection.expected_context();
-                        if enrolled.schema != "cec-pndr-offline-fresh-receiver-v1"
-                            || enrolled.network != context.network
-                            || enrolled.config != context.config
-                            || enrolled.genesis != context.genesis
-                            || enrolled.profile != context.profile
-                        {
-                            return Err(WalletError::Network);
-                        }
-                    }
-                    Ok(_) => (),
-                    Err(e) => return Err(crate::indexed_store::joint_error(e)),
-                }
-                IndexedStore::authenticate_opening(selection, material)
-            })();
+            let result = authenticate_selection(wallet, keyring, selection, material);
             result.map_err(|error| {
                 refusal = Some(error);
                 cec_abci::joint_head::Error::Corrupt
@@ -134,6 +109,96 @@ pub fn open_joint_head(
         Ok(head) => Ok(head),
         Err(error) => Err(refusal.unwrap_or_else(|| crate::indexed_store::joint_error(error))),
     }
+}
+
+/// Same trusted ciphertext/context authentication shared by successor and
+/// prospective history paths; no mode-dependent failure can fall back to disk.
+pub(crate) fn authenticate_selection(
+    wallet: &Path,
+    keyring: &Path,
+    selection: &cec_abci::joint_head::OpeningSelection<'_>,
+    material: &x25519::Identity,
+) -> Result<()> {
+    // Compare the retained independent wallet id under the same lease.
+    let retained = secret_store::read_private(&keyring.join("llwr-wallet-id"), 32)?;
+    if retained.as_slice() != selection.wallet_identity() {
+        return Err(WalletError::JournalRollback);
+    }
+    match selection.private_selection() {
+        Err(cec_abci::joint_head::Error::InitializationRequired) => {
+            let raw = secret_store::initial_plaintext_with_identity(wallet, material)?;
+            let enrolled: EnrollmentContext =
+                serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+            let context = selection.expected_context();
+            if enrolled.schema != "cec-pndr-offline-fresh-receiver-v1"
+                || enrolled.network != context.network
+                || enrolled.config != context.config
+                || enrolled.genesis != context.genesis
+                || enrolled.profile != context.profile
+            {
+                return Err(WalletError::Network);
+            }
+        }
+        Ok(_) => (),
+        Err(e) => return Err(crate::indexed_store::joint_error(e)),
+    }
+    IndexedStore::authenticate_opening(selection, material)
+}
+
+pub fn open_successor_joint_head(
+    wallet: &Path,
+    keyring: &Path,
+    context: Context,
+    wallet_id: [u8; 32],
+    identity: &x25519::Identity,
+    authority: Arc<cec_abci::pndr_publication::Authority>,
+    expected_head: [u8; 32],
+) -> Result<OpenedJointHead> {
+    let indexed = wallet.join("indexed-objects-v2");
+    let mut refusal = None;
+    let result = OpenedJointHead::open_successor_publication_custodied(
+        keyring,
+        &indexed.join("objects"),
+        context,
+        wallet_id,
+        identity.clone(),
+        authority,
+        expected_head,
+        |selection, material| {
+            authenticate_selection(wallet, keyring, selection, material).map_err(|error| {
+                refusal = Some(error);
+                cec_abci::joint_head::Error::Corrupt
+            })
+        },
+    );
+    result.map_err(|error| refusal.unwrap_or_else(|| crate::indexed_store::joint_error(error)))
+}
+
+pub fn open_initial_publication_joint_head(
+    wallet: &Path,
+    keyring: &Path,
+    context: Context,
+    wallet_id: [u8; 32],
+    identity: &x25519::Identity,
+    authority: Arc<cec_abci::pndr_publication::Authority>,
+) -> Result<OpenedJointHead> {
+    let indexed = wallet.join("indexed-objects-v2");
+    let mut refusal = None;
+    let result = OpenedJointHead::open_initial_publication_custodied(
+        keyring,
+        &indexed.join("objects"),
+        context,
+        wallet_id,
+        identity.clone(),
+        authority,
+        |selection, material| {
+            authenticate_selection(wallet, keyring, selection, material).map_err(|error| {
+                refusal = Some(error);
+                cec_abci::joint_head::Error::Corrupt
+            })
+        },
+    );
+    result.map_err(|error| refusal.unwrap_or_else(|| crate::indexed_store::joint_error(error)))
 }
 
 #[cfg(test)]

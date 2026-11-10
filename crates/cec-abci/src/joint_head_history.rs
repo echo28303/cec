@@ -60,13 +60,45 @@ impl OpenedHistoryRecovery {
         wallet: Hash,
         authority: Arc<crate::pndr_publication::Authority>,
     ) -> Result<Self> {
-        let mut inner = OpenedJointHead::open_mode(
+        let inner = OpenedJointHead::open_mode(
             keyring,
             objects,
             context,
             wallet,
             PublicationMode::Recovering(authority.clone()),
         )?;
+        Self::from_opened(inner, authority)
+    }
+
+    /// Restricted historical recovery retaining supplied identity, with selected
+    /// ciphertext authenticated under the same lease before any durable retry.
+    pub fn open_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authority: Arc<crate::pndr_publication::Authority>,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        let inner = OpenedJointHead::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Recovering(authority.clone()),
+            false,
+            None,
+            Some(identity),
+            authenticate,
+        )?;
+        Self::from_opened(inner, authority)
+    }
+
+    fn from_opened(
+        mut inner: OpenedJointHead,
+        authority: Arc<crate::pndr_publication::Authority>,
+    ) -> Result<Self> {
         let intent = inner
             .read_history_intent(inner.selected_hash)?
             .ok_or(Error::Stale)?;

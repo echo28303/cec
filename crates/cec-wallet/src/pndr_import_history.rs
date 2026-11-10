@@ -431,23 +431,57 @@ pub(crate) fn reopen(
     genesis: &ApplicationGenesis,
     pages: &Path,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
+    reopen_material(wallet_dir, keyring_dir, genesis, pages, None)
+}
+
+pub(crate) fn reopen_with_identity(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    genesis: &ApplicationGenesis,
+    pages: &Path,
+    identity: &age::x25519::Identity,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    reopen_material(wallet_dir, keyring_dir, genesis, pages, Some(identity))
+}
+
+fn reopen_material(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    genesis: &ApplicationGenesis,
+    pages: &Path,
+    identity: Option<&age::x25519::Identity>,
+) -> Result<(WalletV2, VerifiedIncremental)> {
     let indexed = wallet_dir.join("indexed-objects-v2");
     let identity_path = keyring_dir.join("llwr-wallet-id");
-    let identity = crate::secret_store::read_private(&identity_path, 32)?;
-    let wallet_identity: Id = identity.try_into().map_err(|_| WalletError::Artifact)?;
+    let retained_wallet_id = crate::secret_store::read_private(&identity_path, 32)?;
+    let wallet_identity: Id = retained_wallet_id
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
     let context = genesis.ledger().context();
-    let head = OpenedJointHead::open(
-        keyring_dir,
-        &indexed.join("objects"),
-        Context {
-            network: context.network,
-            config: context.config,
-            genesis: genesis.ledger().genesis_hash(),
-            profile: context.profile,
-        },
-        wallet_identity,
-    )
-    .map_err(|_| WalletError::History)?;
+    let binding = Context {
+        network: context.network,
+        config: context.config,
+        genesis: genesis.ledger().genesis_hash(),
+        profile: context.profile,
+    };
+    let head = match identity {
+        Some(identity) => crate::financial_custody::open_joint_head(
+            wallet_dir,
+            keyring_dir,
+            binding,
+            wallet_identity,
+            identity,
+            false,
+            None,
+        )?,
+        None => OpenedJointHead::open(
+            keyring_dir,
+            &indexed.join("objects"),
+            binding,
+            wallet_identity,
+        )
+        .map_err(|_| WalletError::History)?,
+    };
     let store = WalletStore::open_joint(&indexed, head)?;
     let view = VerifiedIncremental::restore(genesis, store.joint_head()?, pages)
         .map_err(|_| WalletError::History)?;
@@ -922,7 +956,9 @@ pub(crate) fn reopen_publication_with_history(
     paths: &HistoryPaths<'_>,
     authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
-    reopen_publication_with_history_inner(indexed, keyring, wallet, genesis, paths, authority, None)
+    reopen_publication_with_history_inner(
+        indexed, keyring, wallet, genesis, paths, authority, None, None,
+    )
 }
 
 /// Same retained-publication recovery with the caller's existing absolute
@@ -948,6 +984,33 @@ pub(crate) fn reopen_publication_with_history_until(
         paths,
         authority,
         Some(deadline),
+        None,
+    )
+}
+
+/// Exact retained-publication continuation with protected supplied custody.
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) fn reopen_publication_with_history_until_with_identity(
+    indexed: &Path,
+    keyring: &Path,
+    wallet: Id,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+    deadline: Instant,
+    identity: &age::x25519::Identity,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    history_recovery_deadline(Some(deadline))?;
+    let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
+    reopen_publication_with_history_inner(
+        indexed,
+        keyring,
+        wallet,
+        genesis,
+        paths,
+        authority,
+        Some(deadline),
+        Some(identity),
     )
 }
 
@@ -992,6 +1055,7 @@ fn reopen_publication_with_history_inner(
     paths: &HistoryPaths<'_>,
     authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
     deadline: Option<Instant>,
+    identity: Option<&age::x25519::Identity>,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
     history_recovery_deadline(deadline)?;
     let c = genesis.ledger().context();
@@ -1001,15 +1065,36 @@ fn reopen_publication_with_history_inner(
         genesis: genesis.ledger().genesis_hash(),
         profile: c.profile,
     };
-    match OpenedJointHead::open_publication(
-        keyring,
-        &indexed.join("objects"),
-        context.clone(),
-        wallet,
-        authority.clone(),
-    )
-    .inspect_err(|error| history_reopen_joint_failure("OPEN_PUBLICATION", error))
-    {
+    let opened = match identity {
+        Some(identity) => OpenedJointHead::open_custodied(
+            keyring,
+            &indexed.join("objects"),
+            context.clone(),
+            wallet,
+            identity.clone(),
+            false,
+            Some(authority.clone()),
+            |selection, material| {
+                crate::financial_custody::authenticate_selection(
+                    indexed
+                        .parent()
+                        .ok_or(cec_abci::joint_head::Error::Corrupt)?,
+                    keyring,
+                    selection,
+                    material,
+                )
+                .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+            },
+        ),
+        None => OpenedJointHead::open_publication(
+            keyring,
+            &indexed.join("objects"),
+            context.clone(),
+            wallet,
+            authority.clone(),
+        ),
+    };
+    match opened.inspect_err(|error| history_reopen_joint_failure("OPEN_PUBLICATION", error)) {
         Ok(head) => {
             let store = history_stage("OPEN_INDEX", WalletStore::open_joint(indexed, head))?;
             let view = history_stage(
@@ -1028,13 +1113,34 @@ fn reopen_publication_with_history_inner(
         Err(_) => return Err(WalletError::JournalRollback),
     }
     history_recovery_deadline(deadline)?;
-    let recovery = cec_abci::joint_head::OpenedHistoryRecovery::open(
-        keyring,
-        &indexed.join("objects"),
-        context.clone(),
-        wallet,
-        authority,
-    )
+    let recovery = match identity {
+        Some(identity) => cec_abci::joint_head::OpenedHistoryRecovery::open_custodied(
+            keyring,
+            &indexed.join("objects"),
+            context.clone(),
+            wallet,
+            identity.clone(),
+            authority,
+            |selection, material| {
+                crate::financial_custody::authenticate_selection(
+                    indexed
+                        .parent()
+                        .ok_or(cec_abci::joint_head::Error::Corrupt)?,
+                    keyring,
+                    selection,
+                    material,
+                )
+                .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+            },
+        ),
+        None => cec_abci::joint_head::OpenedHistoryRecovery::open(
+            keyring,
+            &indexed.join("objects"),
+            context.clone(),
+            wallet,
+            authority,
+        ),
+    }
     .inspect_err(|error| history_reopen_joint_failure("RECOVERY_OPEN", error))
     .map_err(|_| WalletError::JournalRollback)?;
     let parent = recovery

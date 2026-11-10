@@ -616,6 +616,7 @@ dependencies = [
  "cec-store",
  "ed25519-dalek",
  "hex",
+ "libc",
  "libp2p-identity",
  "prost 0.13.5",
  "serde",

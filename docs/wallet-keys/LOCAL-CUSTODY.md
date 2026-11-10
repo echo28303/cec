@@ -1,11 +1,13 @@
-# Local custody — W04/W05 S01A
+# Local custody — W04/W05 S01A and S01B
 
-S01A implements a new local vault and **selected financial initialization before
-recovery enrollment**. It preserves the S00 supplied-material storage seam and
-existing Catalog/financial encodings. It does not provide a running owner,
-ReadyToReceive, spendability, payment, hardware/passkey enrollment, portable
-recovery or session/action grants. **S01B is mandatory before S02.** Historical
-wallets remain unchanged; there is no conversion or missing-state reset.
+S01A supplies the versioned local vault and selected financial initialization.
+S01B continues the same account through original software recovery enrollment,
+real service protection, checked encrypted recovery material, owner operation and
+same-account guarded restore. These are trusted Rust composition surfaces, not
+session/action grants, a GUI transport, hardware enrollment or public activation.
+S02 remains a separate mandatory unlock/action boundary. Existing Catalog,
+financial journal, archive and portable view encodings retain their contracts.
+Historical file-only wallets remain separate; missing state never selects them.
 
 ## Trusted APIs and ownership
 
@@ -35,10 +37,10 @@ Rust backend composition; no CLI/RPC, serializer or root/key getter is added:
   It cannot continue a password/mode change. Ordinary `open` + `initialize`
   handles an already selected result after a lost reply.
 
-The only successful account state is `State::RecoveryEnrollmentRequired` with
+The initialization-only result remains `State::RecoveryEnrollmentRequired` with
 actual wallet id, head, private generation and verified height. There is no
 `identity-ready`, plaintext `setup-secrets`, recovery credential, original kit or
-owner actor. This status contains no secrets and is not a new GUI wire format.
+owner actor at that boundary. This status contains no secrets and is not a new GUI wire format.
 
 The vault is a private owning module. Its bounded payload codec is private to
 trusted setup: roots/keys are not made Clone/Debug/Serialize API types. Root bytes
@@ -154,7 +156,7 @@ custody path. Current selection/ciphertext/context authentication precedes opene
 durability retries, publication reconciliation and authority attachment.
 Decryption still does not manufacture replay, finality or spending authority.
 
-## Persistent inventory and unsupported consumers
+## Persistent inventory and explicit consumers
 
 New-format ownership is independent of protection mode. Opaque `custody-v1`
 markers bind the vault root, setup and keyring; the retained `vault-v1` directory
@@ -164,19 +166,103 @@ artifacts before effects, even with an injected valid `identity.txt`.
 Whole-directory replay without independent current evidence remains undetectable;
 Catalog and financial anti-rewind/current-selection mechanisms remain separate.
 
-| Material | S01A treatment / explicit S01B obligation |
+| Material | Custody and scope |
 | --- | --- |
-| Root and independent catalog key | Encrypted in vault before Catalog exists. Existing Catalog envelopes/commands/freshness stay unchanged. No plaintext root/catalog-key file. |
-| Original allocation/path, setup request, aggregate, age identity, Original/head | Encrypted in vault, checked against actual Catalog and financial state. No plaintext alternate setup credential or initialization record. |
-| Public/minimal local metadata | Format/id/epoch/mode, opaque slot ids, salts/costs/nonces, generations/commitments/hashes and locks; existing financial wallet id/context/selector/stage descriptors; public history pages. No labels, account inventory, contacts or secret keys in these headers. Unprotected mode explicitly also stores clear DEK. |
-| Recovery backend, archive handoff, standalone kit | **Not created.** `pndr_recovery_kit::{export,checked,materialize}`, owner restore and archive destinations refuse new-format sources/destinations. S01B must protect worker credential handoff and preserve actual Original/trust/factors. |
-| Full setup/startup/restore/handoff | **Unsupported for new format.** Setup lock/read boundaries, owner `start_file/start_inner`, restore entry/shared I/O and handoff begin/finish refuse before workers, directory creation or FENCE. S01B must adapt real selected startup/restore and readiness without reusing the master root in the actor. |
-| Authorities and client/operator records | **Unsupported.** Authority-store root, client context/read/write/binary-output boundaries refuse new-format paths. S01B protects exact records, staged installation, receipts/UNKNOWN, locks and result handling. |
-| Optional annotations | **Unsupported.** Separate optional-history source/destination guards and disk EncryptedStore refuse. S01B must custody its independent identity and sensitive projections. |
-| Viewer/cache/export and portable recovery | Existing selected setup capture guards refuse new-format sources. S01B must adapt sensitive local readers/writers and independently custodied export/cache keys; view/spend/export scope and original cut remain separate. |
-| Legacy development routes | Retain their own plaintext setup/key/recovery files and existing inode/private-path/retry guards in isolated old-format destinations. They are not protected-wallet claims or fallbacks. |
+| Root, independent Catalog key, allocation and setup intent | Vault payload only. Actual original receipt/path, backend association, full 224-byte selected aggregate, financial age identity, wallet id and immutable initialization head remain authenticated. |
+| Independent operational material | Random selected-record key, separate recovery-file key, separate annotation age identity, cache key and exact original 234-byte software credential are committed before their dependent files/effects. They do not derive from a password or a record label. |
+| Owner authority/client/operator records | Selected XChaCha20Poly1305 envelopes bind vault/account/context, exact logical path, closed purpose and size. Canonical inner request hashes and signed authority bytes remain unchanged. Existing authority-stage installation, stable lock, output inode reservation and UNKNOWN-before-effects rules apply. No per-request KDF or master-payload rewrite. |
+| Saved original kit/card and captures | Entire unchanged inner software kit and card are encrypted under separate purposes of the independent recovery-file key. Semantic readback decrypts the actual saved ciphertext. Private worker/service/capture/reconstruction files stay in verified tmpfs or bounded pipes. Ordinary storage receives only encrypted account/artifact/diagnostic records and admitted public metadata. |
+| Full owner/restore/handoff | Explicit in-process selected capabilities carry selected leaf/recovery/wrapping/record authority. The actor never receives root, Catalog key, password, vault DEK, whole vault or its lease. Current signed authority, floors, financial writer and restore guards are checked independently on open. |
+| Optional annotations | Separate supplied identity; no `identity.txt`. Existing opt-in, financial separation, writer inode, uncertain replace and removal semantics remain. Unknown financial commands cannot acquire annotations. |
+| Original account view and observer cache | The original validated delivery-only projection/export format reads the protected aggregate and authenticated service inputs. Independently retained cache keys reach actual Observer/ObservationCache validation and reconstruction. No financial leaf/root is emitted. |
+| Public/minimal metadata | Opaque format/slot/mode identifiers, salts/costs/nonces, generations/commitments/hashes/locks, financial selectors and public history. Unprotected mode explicitly exposes the local vault DEK; its authority, identity, missing-state and financial checks remain the same. |
+| Legacy and unselected consumers | File-only routes still refuse managed state, including valid injected disk identities. Legacy reconstruction retains its own disk identity only outside managed ancestry. W03 whole-root multi-account package continuity, hardware and new portable recovery factors are not added here. |
 
-## Evidence and required next slice
+## Selected owner sequence and recovery dependency
+
+After `initialize`, `ProtectedSetup::enroll` authenticates the same allocation and
+exact setup intent. Nonzero original history is required for this full-owner
+continuation. Independent operational keys are durable before the real worker
+generates a credential; that exact credential is durable before delivery factors,
+owner-authority records or `identity-ready`. Each retained factor is actually
+recovered and checked against Original, context, role, owner and original seed.
+The same existing setup/enrollment and protection engines serve both explicit
+custody modes; no parallel financial engine or compatibility converter is added.
+
+`selected_owner` reauthenticates vault/Catalog and issues `SelectedOwner`.
+`protect` performs the actual current service challenges and publication;
+`save_recovery` saves and semantically checks the actual encrypted kit/card.
+`protection_status` distinguishes the saved-kit step and checked readiness.
+`start` rechecks saved material and supplies only selected capabilities to the
+existing owner. The immutable initial head is not used as a freeze on legitimate
+later private generations. Published reopening still checks current signed
+history/authority and authenticates selected encrypted initialization under its
+real writer before effects.
+
+`runtime_client` uses encrypted context, requests, attempted receipts and private
+outputs. Pause has no financial command ID. A retained attempted request cannot
+be delivered again, even after close/password reopen or loss of its receipt;
+financial UNKNOWN queries keep their original command ID. The current owner
+returns `Refused/RuntimeRefused` with that same ID for an unrecorded command;
+this informational refusal does not rewrite the retained UNKNOWN receipt.
+
+Pause/Resume policy is encrypted, durable owner-local state in
+`keyring/export-jobs-v1/records`. A Pause remains in effect across normal
+same-account password reopen of that retained keyring. These sidecars do not
+select a financial head and are outside the existing native recovery archive
+and original kit/card. A reconstructed keyring with no local policy uses the
+existing unpaused default; password reopen preserves that reconstructed policy
+state. Recovery does not restore the source account's local Pause setting.
+Financial identity, reservations, signing history, recovery guards and signed
+history floors remain subject to their existing archive and recovery checks.
+
+Recovery requires **the existing authenticated vault, its original authenticated
+Catalog/receipt, the saved encrypted original kit/card, matching native/helper
+pins, public genesis/profile and genuine signed history, and the original current
+service arrangement**. The protected artifact is location/account scoped. This
+is not loss-of-vault, password-free, new-factor or freely relocatable recovery.
+`recovery_custody` does not read the original financial wallet/keyring.
+`prepare_restore_records` durably selects one exact destination before creating
+its managed marker. Its independent destination record key and restored association
+remain in that same vault. Reopening also requires the retained destination,
+encrypted financial files, public replay inputs, current signed recovery/service
+authority, restore/FENCE records and stable lock inode. Loss of a selected
+destination or stable lock is guarded.
+
+`SelectedOwner::restore` performs actual saved-file decryption, original semantic
+checks, signed discovery/history and the existing FENCE protocol. Actual target
+reconstruction and its explicit encrypted-journal resume run in the pinned native
+verifier child. It sees only bounded selected input, exact public helper/genesis
+files, a private tmpfs workspace and the new encrypted reconstruction subtree.
+The original account/keyring, master vault, private provider stores and private
+source archive directories are absent. The coordinator retains selected vault
+custody; it independently reopens/audits the encrypted child result before
+ordinary activation. No supplied reconstruction reads or writes `identity.txt`. A completed guarded
+import resumes by freshly authenticating the original archive and reopening all
+retained encrypted DATA with supplied identity and complete audits; it does not
+restart the low-level import journal or confer writer authority.
+
+The verifier's isolated tmpfs has an 18 GiB ceiling. The unchanged restore
+maintenance check reserves at least 17,933,074,432 bytes for emergency completion
+before writing its encrypted journal; the earlier 512 MiB ceiling could not
+admit even this minimal account. Pages are allocated on write, and the archive
+input remains capped at 64 MiB. Larger obligations still refuse when their
+authenticated space requirement exceeds available capacity.
+
+The completed restore issues a private durable association, not an editable
+`OwnerRestoreReport` capability. `configure_restored` selects its exact paths;
+`selected_recovered_owner` issues it again after password reopen. The retained
+FENCE, current services, actual encrypted financial identity, incomplete guards
+and stable runtime lock inode are checked again. Missing/unreadable selected
+records cannot manufacture a replacement owner, delivery or takeover.
+
+`open_current`, annotation methods, original view export and Observer methods
+provide bounded local consumers under the same selected account. They preserve
+actual storage engines and codecs. No CLI/RPC secret getter or session policy is
+introduced. S02 must supply the later unlock/action lifetime and application
+interface without transferring master authority into actors.
+
+## Evidence and next slice
 
 Focused real password/OR/mode/tamper/refusal and interrupted payload/selection
 checks accompany one genuine offline native-genesis integration. The latter uses
@@ -191,10 +277,18 @@ its six source pins match source `256ef9c9499fa6ad8a8559067d3736d3e288e66c`
 and retained build provenance. Current helper source differences are not relabeled
 as that binary's source. No provider/validator, live chain or payment was run.
 
-S01B must integrate the listed guarded consumers through protected custody,
-verify worker/credential enrollment and actual saved recovery, complete full
-owner setup/startup and restore, and protect remaining client/authority/history/
-viewer records. Preserve S01A original commands/material/Original, explicit mode,
-lock order, current financial/replay checks and uncertainty. Demonstrate genuine
-protected ready-owner close/reopen and relevant recovery/retained-operation
-integration before overall S01 completion. S02 remains unauthorized here.
+The S01B implementation adds a bounded representative integration through a
+fresh authenticated 12000 ms / five-block-epoch profile, genuine two-block signed
+history, original worker enrollment, two protection domains, saved encrypted
+material, retained Pause/UNKNOWN behavior, source-denied child reconstruction,
+exact interrupted FENCE resume, restored owner operation and password reopen.
+Its selected helpers and source-including workers are rebuilt/pinned before
+execution. Current S01B execution results and limitations belong to the support
+`reports/CEC-W04-W05/S01B/SUMMARY.md`; the height-zero S01A evidence above remains
+its original narrower claim. No KDF benchmark is repeated merely for S01B.
+
+S02 is the next authorized-by-a-separate-goal slice: bounded unlock/session and
+action grants over these selected capabilities, explicit close/lock/reopen and
+correct cancellation/cleanup. Preserve original commands, receipts, UNKNOWN,
+reservations, current floors and incomplete-restore guards. Do not treat a GUI
+mode, password success, cached readiness or a catalog row as spending authority.

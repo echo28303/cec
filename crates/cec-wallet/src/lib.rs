@@ -80,8 +80,11 @@ pub mod pndr_send_protection;
 pub mod pndr_snapshot;
 mod private_authority_store;
 mod private_network;
+pub mod protected_records;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod protected_setup;
+#[cfg(feature = "pndr-send-candidate")]
+mod protected_worker;
 mod runtime_actor;
 pub mod runtime_client;
 mod runtime_history;
@@ -91,6 +94,13 @@ mod secret_store;
 pub mod swap_owner;
 mod wallet_store;
 mod wallet_v2;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s01b_native;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;

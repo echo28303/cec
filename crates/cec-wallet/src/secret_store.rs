@@ -16,6 +16,8 @@ use zeroize::Zeroizing;
 
 pub const MAX_SECRET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CIPHERTEXT_BYTES: usize = MAX_SECRET_BYTES + 1024 * 1024;
+const SUPPLIED_ANNOTATIONS: &[u8] = b"CEC-PNDR-OPTIONAL-SUPPLIED-IDENTITY-v1\n";
+const SUPPLIED_HEAD_PREFIX: &[u8] = b"CEC-PNDR-OPTIONAL-SUPPLIED-HEAD-v1\n";
 const HEAD_PREFIX: &[u8] = b"CEC-PNDR-OPTIONAL-HISTORY-HEAD-v1\n";
 
 #[cfg(test)]
@@ -331,6 +333,7 @@ pub(crate) struct EncryptedStore {
     identity: x25519::Identity,
     _lock: File,
     current_hash: [u8; 32],
+    supplied: bool,
     poisoned: bool,
     #[cfg(test)]
     failpoint: Option<Failpoint>,
@@ -363,6 +366,7 @@ impl EncryptedStore {
             identity,
             _lock: lock,
             current_hash: [0; 32],
+            supplied: false,
             poisoned: false,
             #[cfg(test)]
             failpoint: None,
@@ -371,15 +375,83 @@ impl EncryptedStore {
         Ok(store)
     }
 
+    /// Trusted optional-data adapter. The independent identity must already be
+    /// retained by the selected vault. It is never persisted beside this store.
+    pub(crate) fn create_with_identity(
+        wallet_dir: &Path,
+        keyring_dir: &Path,
+        plaintext: &[u8],
+        identity: &x25519::Identity,
+    ) -> Result<Self> {
+        if plaintext.len() > MAX_SECRET_BYTES {
+            return Err(WalletError::Limit);
+        }
+        create_private_dir(wallet_dir)?;
+        create_private_dir(keyring_dir)?;
+        separate_locations(wallet_dir, keyring_dir)?;
+        let lock = acquire_lock(keyring_dir, true)?;
+        write_new_sync(
+            &keyring_dir.join("supplied-annotations"),
+            SUPPLIED_ANNOTATIONS,
+        )?;
+        let mut store = Self {
+            wallet_dir: wallet_dir.to_path_buf(),
+            keyring_dir: keyring_dir.to_path_buf(),
+            identity: identity.clone(),
+            _lock: lock,
+            current_hash: [0; 32],
+            supplied: true,
+            poisoned: false,
+            #[cfg(test)]
+            failpoint: None,
+        };
+        store.persist(plaintext, false)?;
+        Ok(store)
+    }
+
+    pub(crate) fn open_with_identity(
+        wallet_dir: &Path,
+        keyring_dir: &Path,
+        identity: &x25519::Identity,
+    ) -> Result<(Self, Zeroizing<Vec<u8>>)> {
+        Self::open_material(wallet_dir, keyring_dir, Some(identity))
+    }
+
     pub fn open(wallet_dir: &Path, keyring_dir: &Path) -> Result<(Self, Zeroizing<Vec<u8>>)> {
-        refuse_managed(wallet_dir)?;
-        refuse_managed(keyring_dir)?;
+        Self::open_material(wallet_dir, keyring_dir, None)
+    }
+
+    fn open_material(
+        wallet_dir: &Path,
+        keyring_dir: &Path,
+        supplied: Option<&x25519::Identity>,
+    ) -> Result<(Self, Zeroizing<Vec<u8>>)> {
+        if supplied.is_none() {
+            refuse_managed(wallet_dir)?;
+            refuse_managed(keyring_dir)?;
+        }
         private_dir(wallet_dir)?;
         private_dir(keyring_dir)?;
         separate_locations(wallet_dir, keyring_dir)?;
         let lock = acquire_lock(keyring_dir, false)?;
-        let identity = read_identity(keyring_dir)?;
-        let current_hash = read_head(keyring_dir)?;
+        let identity = if let Some(identity) = supplied {
+            if read_private(
+                &keyring_dir.join("supplied-annotations"),
+                SUPPLIED_ANNOTATIONS.len(),
+            )? != SUPPLIED_ANNOTATIONS
+                || fs::symlink_metadata(keyring_dir.join("identity.txt")).is_ok()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            identity.clone()
+        } else {
+            match fs::symlink_metadata(keyring_dir.join("supplied-annotations")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err(WalletError::RecoveryGuarded),
+            }
+            read_identity(keyring_dir)?
+        };
+        let current_hash = read_head(keyring_dir, supplied.is_some())?;
         let ciphertext = read_private(&wallet_dir.join("annotations.age"), MAX_CIPHERTEXT_BYTES)?;
         if digest(&ciphertext) != current_hash {
             return Err(WalletError::JournalRollback);
@@ -392,6 +464,7 @@ impl EncryptedStore {
                 identity,
                 _lock: lock,
                 current_hash,
+                supplied: supplied.is_some(),
                 poisoned: false,
                 #[cfg(test)]
                 failpoint: None,
@@ -458,7 +531,12 @@ impl EncryptedStore {
         }
         #[cfg(test)]
         self.trip(Failpoint::AfterCiphertextDurable)?;
-        let mut head = HEAD_PREFIX.to_vec();
+        let mut head = if self.supplied {
+            SUPPLIED_HEAD_PREFIX
+        } else {
+            HEAD_PREFIX
+        }
+        .to_vec();
         head.extend(hash);
         if replace {
             atomic_replace(&self.keyring_dir, "current-head", &head)?;
@@ -475,7 +553,23 @@ impl EncryptedStore {
         if self.poisoned {
             return Err(WalletError::PersistenceUncertain);
         }
-        if read_head(&self.keyring_dir)? != self.current_hash
+        let original = self._lock.metadata().map_err(|_| WalletError::Io)?;
+        let selected = open_private(&self.keyring_dir.join("writer.lock"))?
+            .metadata()
+            .map_err(|_| WalletError::Io)?;
+        if original.dev() != selected.dev() || original.ino() != selected.ino() {
+            return Err(WalletError::JournalRollback);
+        }
+        if self.supplied
+            && (read_private(
+                &self.keyring_dir.join("supplied-annotations"),
+                SUPPLIED_ANNOTATIONS.len(),
+            )? != SUPPLIED_ANNOTATIONS
+                || fs::symlink_metadata(self.keyring_dir.join("identity.txt")).is_ok())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if read_head(&self.keyring_dir, self.supplied)? != self.current_hash
             || digest(&read_private(
                 &self.wallet_dir.join("annotations.age"),
                 MAX_CIPHERTEXT_BYTES,
@@ -510,13 +604,18 @@ fn read_identity(dir: &Path) -> Result<x25519::Identity> {
         .map_err(|_| WalletError::Encryption)
 }
 
-fn read_head(dir: &Path) -> Result<[u8; 32]> {
-    let raw = read_private(&dir.join("current-head"), HEAD_PREFIX.len() + 32)
+fn read_head(dir: &Path, supplied: bool) -> Result<[u8; 32]> {
+    let prefix = if supplied {
+        SUPPLIED_HEAD_PREFIX
+    } else {
+        HEAD_PREFIX
+    };
+    let raw = read_private(&dir.join("current-head"), prefix.len() + 32)
         .map_err(|_| WalletError::JournalRollback)?;
-    if raw.len() != HEAD_PREFIX.len() + 32 || !raw.starts_with(HEAD_PREFIX) {
+    if raw.len() != prefix.len() + 32 || !raw.starts_with(prefix) {
         return Err(WalletError::JournalRollback);
     }
-    raw[HEAD_PREFIX.len()..]
+    raw[prefix.len()..]
         .try_into()
         .map_err(|_| WalletError::JournalRollback)
 }
@@ -765,6 +864,129 @@ mod initial_enrollment_tests {
         create_private_dir(&path).unwrap();
         path
     }
+    #[test]
+    fn supplied_annotations_reopen_refuses_wrong_key_legacy_injection_and_missing_selection() {
+        let root = scratch();
+        let data = root.join("data");
+        let keys = root.join("keys");
+        let identity = x25519::Identity::generate();
+        let mut store =
+            EncryptedStore::create_with_identity(&data, &keys, b"private annotation", &identity)
+                .unwrap();
+        assert!(!keys.join("identity.txt").exists());
+        assert!(matches!(
+            EncryptedStore::open_with_identity(&data, &keys, &identity),
+            Err(WalletError::Busy)
+        ));
+        store.save(b"updated annotation").unwrap();
+        drop(store);
+        assert!(
+            EncryptedStore::open_with_identity(&data, &keys, &x25519::Identity::generate())
+                .is_err()
+        );
+        let (store, actual) = EncryptedStore::open_with_identity(&data, &keys, &identity).unwrap();
+        assert_eq!(actual.as_slice(), b"updated annotation");
+        drop(store);
+        // Correct injected material cannot make the disk-key route supported.
+        write_new_sync(
+            &keys.join("identity.txt"),
+            identity.to_string().expose_secret().as_bytes(),
+        )
+        .unwrap();
+        assert!(EncryptedStore::open(&data, &keys).is_err());
+        assert!(EncryptedStore::open_with_identity(&data, &keys, &identity).is_err());
+        fs::remove_file(keys.join("supplied-annotations")).unwrap();
+        assert!(EncryptedStore::open(&data, &keys).is_err());
+        fs::remove_file(keys.join("identity.txt")).unwrap();
+        assert!(EncryptedStore::open_with_identity(&data, &keys, &identity).is_err());
+        write_new_sync(&keys.join("supplied-annotations"), SUPPLIED_ANNOTATIONS).unwrap();
+        fs::remove_file(data.join("annotations.age")).unwrap();
+        assert!(EncryptedStore::open_with_identity(&data, &keys, &identity).is_err());
+        assert!(EncryptedStore::create_with_identity(&data, &keys, b"reset", &identity).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn supplied_annotations_under_selected_account_keep_legacy_routes_closed() {
+        let root = scratch();
+        write_new_sync(
+            &root.join(cec_abci::local_custody::MARKER),
+            &cec_abci::local_custody::marker_bytes([31; 32]),
+        )
+        .unwrap();
+        let data = root.join("optional-display");
+        let keys = root.join("optional-keys");
+        let identity = x25519::Identity::generate();
+        let mut store =
+            EncryptedStore::create_with_identity(&data, &keys, b"optional", &identity).unwrap();
+        store.save(b"retained display").unwrap();
+        drop(store);
+        let (store, bytes) = EncryptedStore::open_with_identity(&data, &keys, &identity).unwrap();
+        assert_eq!(bytes.as_slice(), b"retained display");
+        drop(store);
+        write_new_sync(
+            &keys.join("identity.txt"),
+            identity.to_string().expose_secret().as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            EncryptedStore::open(&data, &keys),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert!(!root.join("legacy-display").exists());
+        assert!(
+            EncryptedStore::create(
+                &root.join("legacy-display"),
+                &root.join("legacy-keys"),
+                b"no"
+            )
+            .is_err()
+        );
+        assert!(!root.join("legacy-display").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn supplied_annotations_uncertainty_and_writer_inode_never_reset() {
+        let root = scratch();
+        let data = root.join("data");
+        let keys = root.join("keys");
+        let identity = x25519::Identity::generate();
+        let mut store =
+            EncryptedStore::create_with_identity(&data, &keys, b"old", &identity).unwrap();
+        store.fail_once(Failpoint::AfterCiphertextDurable);
+        assert!(matches!(
+            store.save(b"unknown"),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        assert!(matches!(
+            store.save(b"replacement"),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        drop(store);
+        assert!(matches!(
+            EncryptedStore::open_with_identity(&data, &keys, &identity),
+            Err(WalletError::JournalRollback)
+        ));
+        let second = root.join("second-data");
+        let second_keys = root.join("second-keys");
+        let mut store =
+            EncryptedStore::create_with_identity(&second, &second_keys, b"original", &identity)
+                .unwrap();
+        fs::rename(
+            second_keys.join("writer.lock"),
+            second_keys.join("original-lock"),
+        )
+        .unwrap();
+        write_new_sync(&second_keys.join("writer.lock"), b"").unwrap();
+        assert!(matches!(
+            store.save(b"replacement"),
+            Err(WalletError::JournalRollback)
+        ));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn exact_initial_retry_preserves_identity_ciphertext_and_wallet_identity() {
         let root = scratch();

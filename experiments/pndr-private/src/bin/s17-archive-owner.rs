@@ -38,7 +38,9 @@ const DPOS_P11_ROOT: &str =
 // Offline original-factor checking only; no enrollment, sealing or archives.
 const WALLET_W03_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
-const ROOTS: [&str; 28] = [
+const PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native/protected-worker";
+const ROOTS: [&str; 29] = [
+    PROTECTED_ROOT,
     WALLET_W03_S06_ROOT,
     pndr_private::s28_grant::WALLET_W03_S07_ROOTS[0],
     pndr_private::s28_grant::WALLET_W03_S07_ROOTS[1],
@@ -167,6 +169,9 @@ fn inside(path: &Path) -> Result<()> {
 fn parent(path: &Path) -> Result<()> {
     inside(path)?;
     let directory = path.parent().ok_or(Error::Storage)?;
+    if path.starts_with(PROTECTED_ROOT) {
+        protected_isolation()?;
+    }
     for part in directory.ancestors() {
         let meta = fs::symlink_metadata(part).map_err(|_| Error::Storage)?;
         need(
@@ -187,6 +192,36 @@ fn parent(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+// This route is intentionally unusable from a normal host checkout: root and
+// private workspace are tmpfs, PID1 belongs to this new namespace, and the
+// network namespace has only its isolated loopback device.
+fn protected_isolation() -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    for path in [Path::new("/"), Path::new(PROTECTED_ROOT)] {
+        let text = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Storage)?;
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::statfs(text.as_ptr(), &mut stat) } == 0
+                && stat.f_type == libc::TMPFS_MAGIC,
+            Error::Permission,
+        )?;
+    }
+    need(unsafe { libc::getpid() } <= 2, Error::Permission)?;
+    let interfaces = fs::read_to_string("/proc/net/dev").map_err(|_| Error::Permission)?;
+    need(
+        interfaces.lines().skip(2).all(|line| {
+            line.split(':')
+                .next()
+                .is_some_and(|name| name.trim() == "lo")
+        }),
+        Error::Permission,
+    )?;
+    // A private mount root must not accidentally expose the host's mount tree.
+    need(
+        !Path::new("/home").exists() && !Path::new("/run").exists(),
+        Error::Permission,
+    )
 }
 fn read(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
     parent(path)?;
@@ -342,7 +377,8 @@ fn run(raw: &[u8]) -> Result<u8> {
     r.offline_root = offline_scope(tag, role, &original_path, &backend_path)?;
     if local {
         need(
-            i5 == (original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
+            i5 == (original_path.starts_with(PROTECTED_ROOT)
+                || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
                 || original_path.starts_with(NAM_S12_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S12_ROOT)

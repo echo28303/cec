@@ -2721,6 +2721,25 @@ pub(crate) fn import_joint(
     absent_quarantine: &Path,
     known: Option<(u64, &[u8])>,
 ) -> Result<GuardedJointRecovery> {
+    import_joint_mode(
+        original,
+        raw,
+        archive,
+        absent_quarantine,
+        known,
+        false,
+        None,
+    )
+}
+fn import_joint_mode(
+    original: &Original,
+    raw: &[u8],
+    archive: &Path,
+    absent_quarantine: &Path,
+    known: Option<(u64, &[u8])>,
+    resume: bool,
+    supplied: Option<&age::x25519::Identity>,
+) -> Result<GuardedJointRecovery> {
     // Fixed test-only boundary labels; never include original identities,
     // descriptors, archive contents, paths or recovered material in diagnostics.
     macro_rules! import_stage {
@@ -2747,15 +2766,38 @@ pub(crate) fn import_joint(
         eprintln!("PNDR_JOINT_IMPORT_FAILED stage=ARCHIVE_DIGEST_EQUAL");
         return Err(WalletError::Artifact);
     }
-    let engine = import_stage!(
-        "RECONSTRUCT",
-        pndr_native::reconstruct_joint(
-            absent_quarantine,
-            archive,
-            &d.selection,
-            joint_context(original),
-        )
-    );
+    let engine = match (resume, supplied) {
+        (true, Some(identity)) => import_stage!(
+            "RECONSTRUCT_RESUME",
+            pndr_native::resume_reconstruct_joint_with_identity(
+                absent_quarantine,
+                archive,
+                &d.selection,
+                joint_context(original),
+                identity,
+            )
+        ),
+        (false, Some(identity)) => import_stage!(
+            "RECONSTRUCT_SUPPLIED",
+            pndr_native::reconstruct_joint_with_identity(
+                absent_quarantine,
+                archive,
+                &d.selection,
+                joint_context(original),
+                identity,
+            )
+        ),
+        (false, None) => import_stage!(
+            "RECONSTRUCT",
+            pndr_native::reconstruct_joint(
+                absent_quarantine,
+                archive,
+                &d.selection,
+                joint_context(original),
+            )
+        ),
+        (true, None) => return Err(WalletError::RecoveryGuarded),
+    };
     let mut store = import_stage!("FROM_ENGINE", WalletStore::from_joint_engine(engine));
     import_stage!("BINDING", d.check_store(&mut store));
     import_stage!("RUNTIME", audit_joint_runtime(&mut store));
@@ -3354,6 +3396,33 @@ pub(crate) fn audit_retired_pending_nam_archive(
     )
 }
 
+/// Production child import: supplied selected custody is checked before the
+/// native destination changes. Complete reconstruction and audits stay in the
+/// same maintained import engine; successful reply follows released locks.
+pub(crate) fn import_joint_in_worker(
+    original: &Original,
+    raw: &[u8],
+    archive: &Path,
+    target: &Path,
+    identity: &age::x25519::Identity,
+    resume: bool,
+) -> Result<Id> {
+    use age::secrecy::ExposeSecret;
+    let descriptor = JointDescriptor::decode(raw, original)?;
+    if identity.to_string().expose_secret().as_bytes() != descriptor.selection.identity.as_slice() {
+        return Err(WalletError::Encryption);
+    }
+    let recovered =
+        import_joint_mode(original, raw, archive, target, None, resume, Some(identity))?;
+    let selected = recovered
+        .store
+        .joint_head()?
+        .selection_hash()
+        .map_err(|_| WalletError::History)?;
+    drop(recovered);
+    Ok(selected)
+}
+
 /// S13's fresh guarded import binds the authenticated movement's exact native
 /// effect before native reconstruction. Neither the selected service arrangement
 /// nor this successful import supplies genuine public-history completion or a
@@ -3389,16 +3458,53 @@ pub(crate) fn reopen_guarded_joint(
     archive: &Path,
     quarantine: &Path,
 ) -> Result<GuardedJointRecovery> {
+    reopen_guarded_joint_mode(original, raw, archive, quarantine, None)
+}
+fn reopen_guarded_joint_with_identity(
+    original: &Original,
+    raw: &[u8],
+    archive: &Path,
+    quarantine: &Path,
+    identity: &age::x25519::Identity,
+) -> Result<GuardedJointRecovery> {
+    reopen_guarded_joint_mode(original, raw, archive, quarantine, Some(identity))
+}
+fn reopen_guarded_joint_mode(
+    original: &Original,
+    raw: &[u8],
+    archive: &Path,
+    quarantine: &Path,
+    supplied: Option<&age::x25519::Identity>,
+) -> Result<GuardedJointRecovery> {
+    use age::secrecy::ExposeSecret;
     let d = JointDescriptor::decode(raw, original)?;
     if pndr_native::archive_digest(archive)? != (d.inspection.archive, d.archive_length) {
         return Err(WalletError::Artifact);
     }
-    let head = cec_abci::joint_head::OpenedJointHead::open_guarded(
-        &quarantine.join("keyring"),
-        &quarantine.join("data/objects"),
-        joint_context(original),
-        d.selection.wallet,
-    )
+    let head = match supplied {
+        Some(identity) => {
+            if identity.to_string().expose_secret().as_bytes() != d.selection.identity.as_slice() {
+                return Err(WalletError::Encryption);
+            }
+            cec_abci::joint_head::OpenedJointHead::open_guarded_custodied(
+                &quarantine.join("keyring"),
+                &quarantine.join("data/objects"),
+                joint_context(original),
+                d.selection.wallet,
+                identity.clone(),
+                |selection, material| {
+                    crate::indexed_store::IndexedStore::authenticate_opening(selection, material)
+                        .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+                },
+            )
+        }
+        None => cec_abci::joint_head::OpenedJointHead::open_guarded(
+            &quarantine.join("keyring"),
+            &quarantine.join("data/objects"),
+            joint_context(original),
+            d.selection.wallet,
+        ),
+    }
     .map_err(|error| match error {
         cec_abci::joint_head::Error::Busy => WalletError::Busy,
         cec_abci::joint_head::Error::Poisoned => WalletError::PersistenceUncertain,
@@ -3516,6 +3622,13 @@ impl CheckedSenderArchive {
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) struct PinnedArchiveWorker {
     executable: File,
+    protected: bool,
+    credential: Option<crate::protected_worker::OriginalBackendCredential>,
+    authority_root: Option<std::path::PathBuf>,
+    archive_identity: Option<age::x25519::Identity>,
+    import_verifier: Option<std::sync::Arc<cec_abci::pndr_archive::Verifier>>,
+    custody_marker: Option<Id>,
+    runtime_files: std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<File>>,
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl PinnedArchiveWorker {
@@ -3552,7 +3665,189 @@ impl PinnedArchiveWorker {
         if <Id>::from(hash.finalize()) != expected {
             return Err(WalletError::Artifact);
         }
-        Ok(Self { executable })
+        Ok(Self {
+            executable,
+            protected: false,
+            credential: None,
+            authority_root: None,
+            archive_identity: None,
+            import_verifier: None,
+            custody_marker: None,
+            runtime_files: std::collections::BTreeMap::new(),
+        })
+    }
+    /// Explicit protected route, constructed only after selected-account checks.
+    pub(crate) fn pin_protected(path: &Path, expected: Id, authority_root: &Path) -> Result<Self> {
+        let fixture = Path::new(crate::protected_worker::WORKER_NAMESPACE)
+            .parent()
+            .ok_or(WalletError::Permissions)?;
+        if !authority_root.starts_with(fixture)
+            || authority_root
+                .canonicalize()
+                .map_err(|_| WalletError::Permissions)?
+                != authority_root
+        {
+            return Err(WalletError::Permissions);
+        }
+        let mut worker = Self::pin(path, expected)?;
+        worker.runtime_files = cec_abci::pndr_archive::pinned_runtime_libraries(&worker.executable)
+            .map_err(|_| WalletError::Artifact)?;
+        worker.protected = true;
+        worker.authority_root = Some(authority_root.to_path_buf());
+        Ok(worker)
+    }
+    pub(crate) fn select_protected_backend(
+        mut self,
+        credential: crate::protected_worker::OriginalBackendCredential,
+    ) -> Result<Self> {
+        if !self.protected || self.credential.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.credential = Some(credential);
+        Ok(self)
+    }
+    /// Same-account archive opening material, already durably selected before
+    /// any financial destination depends on it. Never learned from the archive.
+    pub(crate) fn select_protected_archive_identity(
+        mut self,
+        identity: age::x25519::Identity,
+    ) -> Result<Self> {
+        if !self.protected || self.credential.is_none() || self.archive_identity.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.archive_identity = Some(identity);
+        Ok(self)
+    }
+    pub(crate) fn select_protected_custody_marker(mut self, vault_id: Id) -> Result<Self> {
+        if !self.protected
+            || vault_id == [0; 32]
+            || self.custody_marker.is_some_and(|prior| prior != vault_id)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.custody_marker = Some(vault_id);
+        Ok(self)
+    }
+    pub(crate) fn select_protected_import_verifier(
+        mut self,
+        verifier: std::sync::Arc<cec_abci::pndr_archive::Verifier>,
+        vault_id: Id,
+    ) -> Result<Self> {
+        if !self.protected
+            || self.credential.is_none()
+            || self.archive_identity.is_none()
+            || self.import_verifier.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self = self.select_protected_custody_marker(vault_id)?;
+        self.import_verifier = Some(verifier);
+        Ok(self)
+    }
+    fn import_recovered_archive(
+        &self,
+        original: &Original,
+        raw: &[u8],
+        archive: &Path,
+        target: &Path,
+        resume: bool,
+    ) -> Result<GuardedJointRecovery> {
+        if !self.protected {
+            return import_joint(original, raw, archive, target, None);
+        }
+        use age::secrecy::ExposeSecret;
+        let verifier = self
+            .import_verifier
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let identity = self
+            .archive_identity
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let descriptor = JointDescriptor::decode(raw, original)?;
+        self.check_protected_archive_identity(&descriptor)?;
+        let archive_bytes = Zeroizing::new(crate::secret_store::read_private(
+            archive,
+            crate::pndr_archive_verifier::ARCHIVE_CAP as usize,
+        )?);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let phase = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = cec_abci::pndr_transport::current_request_deadline()
+            .map_or(phase, |parent| parent.min(phase));
+        let parent = target.parent().ok_or(WalletError::Permissions)?;
+        let marker =
+            cec_abci::local_custody::read_marker(parent).map_err(|_| WalletError::Permissions)?;
+        if marker != self.custody_marker || marker.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let secret = identity.to_string();
+        let selected = if resume {
+            verifier.resume_import_target(
+                parent,
+                original.0,
+                raw,
+                secret.expose_secret().as_bytes(),
+                &archive_bytes,
+                &cancel,
+                deadline,
+            )
+        } else {
+            verifier.import_target(
+                parent,
+                original.0,
+                raw,
+                secret.expose_secret().as_bytes(),
+                &archive_bytes,
+                &cancel,
+                deadline,
+            )
+        }
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        if selected != <Id>::from(Sha256::digest(&descriptor.selection.head)) {
+            return Err(WalletError::JournalRollback);
+        }
+        // Child completion is not authority. The parent independently acquires
+        // the actual writer and authenticates the same ciphertext and audits.
+        reopen_guarded_joint_with_identity(original, raw, archive, target, identity)
+    }
+    fn archive_authority_root<'a>(&'a self, fallback: &'a Path) -> &'a Path {
+        self.authority_root.as_deref().unwrap_or(fallback)
+    }
+    fn check_protected_archive_identity(&self, descriptor: &JointDescriptor) -> Result<()> {
+        use age::secrecy::ExposeSecret;
+        if self.protected {
+            let expected = self
+                .archive_identity
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if expected.to_string().expose_secret().as_bytes()
+                != descriptor.selection.identity.as_slice()
+            {
+                return Err(WalletError::Encryption);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn enroll_protected_original(
+        &self,
+        original: &Original,
+        private_root: &Path,
+    ) -> Result<crate::protected_worker::OriginalBackendCandidate> {
+        if !self.protected || self.credential.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let root = self.new_root(private_root)?;
+        let original_path = root.join("original");
+        let backend = root.join("software-backend");
+        let public = root.join("recovery-public");
+        self.write_private(&original_path, &original.0)?;
+        self.invoke(&root, 1, &[&original_path, &backend])?;
+        self.invoke(&root, 6, &[&original_path, &backend, &public])?;
+        let raw = Zeroizing::new(crate::secret_store::read_private(&backend, 234)?);
+        crate::protected_worker::OriginalBackendCandidate::new(
+            &raw,
+            crate::secret_store::read_private(&public, 1216)?,
+        )
     }
     fn invoke(&self, root: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         if !matches!(role, 1 | 4 | 5 | 6 | 7 | 8) {
@@ -3588,7 +3883,32 @@ impl PinnedArchiveWorker {
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
-        let authority;
+        let mut supplied_paths: Vec<std::path::PathBuf> =
+            paths.iter().map(|p| p.to_path_buf()).collect();
+        if self.protected {
+            crate::protected_worker::require_tmpfs(root)?;
+            if paths.len() < 2 || !paths[0].starts_with(root) {
+                return Err(WalletError::Permissions);
+            }
+            if let Some(credential) = &self.credential {
+                let backend = root.join("selected-backend");
+                // Every invocation has its own input file; role roundtrips may
+                // reuse the directory but never replace an existing secret.
+                match crate::secret_store::read_private(&backend, 234) {
+                    Ok(raw) => {
+                        let raw = Zeroizing::new(raw);
+                        if !credential.matches_staged(&raw) {
+                            return Err(WalletError::Artifact);
+                        }
+                    }
+                    Err(_) if !backend.exists() => credential.stage_new(&backend)?,
+                    Err(error) => return Err(error),
+                }
+                supplied_paths[1] = backend;
+            } else if !paths[1].starts_with(root) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
         let mut selected_paths = Vec::new();
         if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07") {
             if !matches!(role, 2..=5) || paths.len() < 2 {
@@ -3601,19 +3921,39 @@ impl PinnedArchiveWorker {
             } else {
                 cec_core::pndr_publication::Capacity::S28LocalV1
             };
-            if local_archive_capacity(root)? != expected {
+            let authority_root = self.authority_root.as_deref().unwrap_or(root);
+            if local_archive_capacity(authority_root)? != expected {
                 return Err(WalletError::Artifact);
             }
-            authority = s28_archive_authority(root, &original)?;
-            selected_paths.extend_from_slice(&paths[..2]);
-            selected_paths.extend(authority.iter().map(|p| p.as_path()));
-            selected_paths.extend_from_slice(&paths[2..]);
+            let authority = s28_archive_authority(authority_root, &original)?;
+            selected_paths.extend_from_slice(&supplied_paths[..2]);
+            for (index, path) in authority.iter().enumerate() {
+                if self.protected {
+                    let copy = root.join(format!("authority-{role}-{index}"));
+                    let raw = s28_read_authority(path)?;
+                    self.write_private(&copy, &raw)?;
+                    selected_paths.push(copy);
+                } else {
+                    selected_paths.push(path.clone());
+                }
+            }
+            selected_paths.extend_from_slice(&supplied_paths[2..]);
         } else {
-            selected_paths.extend_from_slice(paths);
+            selected_paths.extend_from_slice(&supplied_paths);
         }
         let mut request = tag.to_vec();
         request.push(role);
         for path in selected_paths {
+            let translated;
+            let path = if self.protected {
+                translated = Path::new(crate::protected_worker::WORKER_NAMESPACE).join(
+                    path.strip_prefix(root)
+                        .map_err(|_| WalletError::Permissions)?,
+                );
+                translated.as_path()
+            } else {
+                path.as_path()
+            };
             let raw = path.to_str().ok_or(WalletError::Permissions)?.as_bytes();
             if raw.len() > 1000 {
                 return Err(WalletError::Limit);
@@ -3642,9 +3982,71 @@ impl PinnedArchiveWorker {
         let stdout = new(&stdout_path)?;
         let stderr = new(&stderr_path)?;
         let fd = self.executable.as_raw_fd();
-        let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+        // Open the exact invocation directory before entering the sandbox;
+        // bubblewrap mounts descriptors, never a /proc/self path alias.
+        let workspace = if self.protected {
+            Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                    .open(root)
+                    .map_err(|_| WalletError::Permissions)?,
+            )
+        } else {
+            None
+        };
+        let mut inherited = vec![fd];
+        let mut command = if self.protected {
+            let mut sandbox = Command::new("/usr/bin/bwrap");
+            sandbox.args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--clearenv",
+                "--tmpfs",
+                "/",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+            ]);
+            // Exact independently opened loader/library FILES, never host
+            // library trees; all inherited descriptors have one named mount.
+            for (target, library) in &self.runtime_files {
+                sandbox
+                    .arg("--ro-bind-fd")
+                    .arg(library.as_raw_fd().to_string())
+                    .arg(target);
+                inherited.push(library.as_raw_fd());
+            }
+            sandbox
+                .arg("--ro-bind-fd")
+                .arg(fd.to_string())
+                .arg("/archive-worker");
+            let workspace_fd = workspace
+                .as_ref()
+                .ok_or(WalletError::Permissions)?
+                .as_raw_fd();
+            sandbox
+                .arg("--bind-fd")
+                .arg(workspace_fd.to_string())
+                .arg(crate::protected_worker::WORKER_NAMESPACE);
+            inherited.push(workspace_fd);
+            sandbox
+                .arg("--chdir")
+                .arg(crate::protected_worker::WORKER_NAMESPACE);
+            sandbox.arg("/archive-worker").arg(
+                Path::new(crate::protected_worker::WORKER_NAMESPACE)
+                    .join(format!("{prefix}.request")),
+            );
+            sandbox
+        } else {
+            let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+            command.arg(&request_path);
+            command
+        };
         command
-            .arg(&request_path)
             .env_clear()
             .stdin(Stdio::null())
             .stdout(stdout)
@@ -3673,10 +4075,16 @@ impl PinnedArchiveWorker {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0
-                    || libc::fcntl(fd, libc::F_SETFD, 0) < 0
-                {
+                if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                for descriptor in &inherited {
+                    let flags = libc::fcntl(*descriptor, libc::F_GETFD);
+                    if flags < 0
+                        || libc::fcntl(*descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
@@ -3687,7 +4095,10 @@ impl PinnedArchiveWorker {
         if Instant::now() >= deadline {
             return Err(WalletError::RecoveryGuarded);
         }
-        let mut child = command.spawn().map_err(|_| WalletError::Io)?;
+        let mut child = command.spawn().map_err(|_| {
+            eprintln!("PNDR_ARCHIVE_WORKER_FAILURE role={role} exit=spawn cause=exec");
+            WalletError::Io
+        })?;
         let outcome = loop {
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
             let observed = unsafe {
@@ -3712,22 +4123,55 @@ impl PinnedArchiveWorker {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
+                eprintln!("PNDR_ARCHIVE_WORKER_FAILURE role={role} exit=timeout cause=other");
                 break Err(WalletError::RecoveryGuarded);
             }
             std::thread::sleep(Duration::from_millis(5));
         }?;
-        let stdout = crate::secret_store::read_private(&stdout_path, 4096)?;
-        let stderr = crate::secret_store::read_private(&stderr_path, 4096)?;
+        let read_capture = |path: &Path| {
+            crate::secret_store::read_private(path, 4096)
+                .map(Zeroizing::new)
+                .map_err(|error| {
+                    eprintln!(
+                        "PNDR_ARCHIVE_WORKER_FAILURE role={role} exit={} cause=other",
+                        outcome.code().unwrap_or(-1)
+                    );
+                    error
+                })
+        };
+        let stdout = read_capture(&stdout_path)?;
+        let stderr = read_capture(&stderr_path)?;
+        if outcome.code() != Some(0) {
+            let cause = crate::protected_worker::sandbox_failure_class(&stderr);
+            if let Some(class) = crate::protected_worker::worker_refusal_class(&stdout)
+                .filter(|_| outcome.code() == Some(10))
+            {
+                eprintln!(
+                    "PNDR_ARCHIVE_WORKER_FAILURE role={role} exit=10 cause={cause} worker_refusal_class={class}"
+                );
+            } else {
+                eprintln!(
+                    "PNDR_ARCHIVE_WORKER_FAILURE role={role} exit={} cause={cause}",
+                    outcome.code().unwrap_or(-1)
+                );
+            }
+        }
         if outcome.code() == Some(10)
             && stderr.is_empty()
-            && stdout == b"S17_ARCHIVE_OWNER_REFUSED_CLASS=6\n"
+            && stdout.as_slice() == b"S17_ARCHIVE_OWNER_REFUSED_CLASS=6\n"
         {
             return Err(WalletError::Encryption);
         }
         if outcome.code() != Some(0)
             || !stderr.is_empty()
-            || stdout != format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes()
+            || stdout.as_slice() != format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes()
         {
+            if outcome.code() == Some(0) {
+                eprintln!(
+                    "PNDR_ARCHIVE_WORKER_FAILURE role={role} exit=0 cause={}",
+                    crate::protected_worker::sandbox_failure_class(&stderr)
+                );
+            }
             return Err(WalletError::RecoveryGuarded);
         }
         Ok(())
@@ -3799,10 +4243,10 @@ impl PinnedArchiveWorker {
         let limit = match capacity {
             cec_core::pndr_publication::Capacity::S28LocalV1
             | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
-                if local_archive_capacity(private_root)? != capacity {
+                if local_archive_capacity(self.archive_authority_root(private_root))? != capacity {
                     return Err(WalletError::Artifact);
                 }
-                s28_archive_authority(private_root, original)?;
+                s28_archive_authority(self.archive_authority_root(private_root), original)?;
                 cec_core::pndr_publication::S28Local::CONTROL_PLAINTEXT_BYTES
             }
         };
@@ -3864,10 +4308,10 @@ impl PinnedArchiveWorker {
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<Zeroizing<Vec<u8>>> {
         {
-            if local_archive_capacity(private_root)? != capacity {
+            if local_archive_capacity(self.archive_authority_root(private_root))? != capacity {
                 return Err(WalletError::Artifact);
             }
-            s28_archive_authority(private_root, original)?;
+            s28_archive_authority(self.archive_authority_root(private_root), original)?;
         }
         if cipher.is_empty() || cipher.len() > capacity.max_object() {
             return Err(WalletError::Limit);
@@ -4021,7 +4465,12 @@ impl PinnedArchiveWorker {
             .and_then(|f| f.sync_all())
             .map_err(|_| WalletError::Io)
     }
-    fn new_root(&self, parent: &Path) -> Result<std::path::PathBuf> {
+    fn new_root(&self, parent: &Path) -> Result<crate::protected_worker::WorkerRoot> {
+        if self.protected {
+            return Ok(crate::protected_worker::WorkerRoot::Memory(
+                crate::protected_worker::MemoryWorkspace::new()?,
+            ));
+        }
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         let m = std::fs::symlink_metadata(parent).map_err(|_| WalletError::Permissions)?;
         if !m.is_dir()
@@ -4041,7 +4490,7 @@ impl PinnedArchiveWorker {
                 .map_err(|_| WalletError::Crypto)?;
             let path = parent.join(format!("archive-owner-{}", hex::encode(nonce)));
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(path),
+                Ok(()) => return Ok(crate::protected_worker::WorkerRoot::Retained(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
                 Err(_) => return Err(WalletError::Io),
             }
@@ -4069,10 +4518,10 @@ impl PinnedArchiveWorker {
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
         {
-            if local_archive_capacity(private_root)? != capacity {
+            if local_archive_capacity(self.archive_authority_root(private_root))? != capacity {
                 return Err(WalletError::Artifact);
             }
-            s28_archive_authority(private_root, original)?;
+            s28_archive_authority(self.archive_authority_root(private_root), original)?;
         }
         if selected.is_some_and(|native| {
             !matches!(native.command_kind, 1 | 2 | 3)
@@ -4133,8 +4582,10 @@ impl PinnedArchiveWorker {
             &descriptor,
             DESCRIPTOR_CAP,
         )?);
+        let authenticated_descriptor = JointDescriptor::decode(&raw, original)?;
+        self.check_protected_archive_identity(&authenticated_descriptor)?;
         if let Some(native) = selected {
-            let descriptor = JointDescriptor::decode(&raw, original)?;
+            let descriptor = authenticated_descriptor;
             if Sha256::digest(&descriptor.selection.head).as_slice() != native.head
                 || descriptor.inspection.archive != native.archive_digest
                 || descriptor.archive_length != native.archive_length
@@ -4143,12 +4594,31 @@ impl PinnedArchiveWorker {
             }
         }
         let guarded = if resume_existing {
-            // This explicit resume path independently decrypted the original
-            // archive above. Reopen only that exact selected DATA; never run
-            // reconstruction against a nonempty recovery destination.
-            reopen_guarded_joint(original, &raw, &archive, quarantine)?
+            // The caller authenticated this completed imported-guard phase;
+            // fresh original decryption and descriptor/native checks above are
+            // still mandatory. This resumes owner recovery, not an interrupted
+            // low-level import journal: acquire and audit the exact retained
+            // DATA instead of reconstructing over an existing destination.
+            if self.protected {
+                let identity = self
+                    .archive_identity
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                let parent = quarantine.parent().ok_or(WalletError::Permissions)?;
+                let marker = cec_abci::local_custody::read_marker(parent)
+                    .map_err(|_| WalletError::Permissions)?;
+                if self.import_verifier.is_none()
+                    || marker.is_none()
+                    || marker != self.custody_marker
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                reopen_guarded_joint_with_identity(original, &raw, &archive, quarantine, identity)?
+            } else {
+                reopen_guarded_joint(original, &raw, &archive, quarantine)?
+            }
         } else {
-            import_joint(original, &raw, &archive, quarantine, None)?
+            self.import_recovered_archive(original, &raw, &archive, quarantine, false)?
         };
         if let Some(native) = selected {
             let head = guarded.store.joint_head()?;
@@ -4201,10 +4671,10 @@ impl PinnedArchiveWorker {
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
         {
-            if local_archive_capacity(private_root)? != capacity {
+            if local_archive_capacity(self.archive_authority_root(private_root))? != capacity {
                 return Err(WalletError::Artifact);
             }
-            s28_archive_authority(private_root, original)?;
+            s28_archive_authority(self.archive_authority_root(private_root), original)?;
         }
         if capsule.is_empty()
             || capsule.len() > 5623
@@ -4289,26 +4759,35 @@ impl PinnedArchiveWorker {
             "DESCRIPTOR_READ",
             crate::secret_store::read_private(&descriptor_path, DESCRIPTOR_CAP,)
         ));
-        if !audit_stage!(
+        let checked_descriptor = audit_stage!(
             "DESCRIPTOR_DECODE",
             JointDescriptor::decode(&descriptor, original)
-        )
-        .selection
-        .same(&selected)
-        {
+        );
+        self.check_protected_archive_identity(&checked_descriptor)?;
+        if !checked_descriptor.selection.same(&selected) {
             #[cfg(test)]
             eprintln!("PNDR_SENDER_ARCHIVE_AUDIT_FAILED stage=DESCRIPTOR_SELECTION");
             return Err(WalletError::JournalRollback);
         }
+        let audit_target = if self.protected {
+            Some(crate::protected_worker::MemoryWorkspace::new()?)
+        } else {
+            None
+        };
+        if let Some(scope) = audit_target.as_ref() {
+            let marker = self.custody_marker.ok_or(WalletError::RecoveryGuarded)?;
+            self.write_private(
+                &scope.path().join(cec_abci::local_custody::MARKER),
+                &cec_abci::local_custody::marker_bytes(marker),
+            )?;
+        }
+        let quarantine = audit_target.as_ref().map_or_else(
+            || root.join("quarantine"),
+            |scope| scope.path().join("restored"),
+        );
         let mut recovered = audit_stage!(
             "IMPORT",
-            import_joint(
-                original,
-                &descriptor,
-                &archive_path,
-                &root.join("quarantine"),
-                None,
-            )
+            self.import_recovered_archive(original, &descriptor, &archive_path, &quarantine, false)
         );
         if audit_stage!(
             "RECOVERED_LOCAL_STATE_READ",
@@ -4668,6 +5147,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         return Err(WalletError::Permissions);
     }
     [
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
         cec_core::pndr_p6_binding::RUN_ROOT,
         cec_core::pndr_p7_binding::RUN_ROOT,
@@ -4716,7 +5196,11 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
 fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Capacity> {
     let run = s28_archive_run(path)?;
     Ok(
-        if run == Path::new(cec_core::pndr_p6_binding::RUN_ROOT)
+        if run
+            == Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native",
+            )
+            || run == Path::new(cec_core::pndr_p6_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
@@ -6149,4 +6633,271 @@ fn same_pair_i5_archive_keeps_original_provider_authority() {
     assert!(!replacement_archive_projection(Path::new(
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03"
     )));
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod protected_worker_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires freshly pinned S01B worker and authorized fixture namespace"]
+    fn real_protected_original_worker_roundtrip_and_refusals() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("CEC_S01B_ARCHIVE_WORKER").expect("worker path"),
+        );
+        let expected: Id =
+            hex::decode(std::env::var("CEC_S01B_ARCHIVE_WORKER_SHA256").expect("worker sha"))
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let retained_root =
+            std::env::var_os("CEC_S01B_ARCHIVE_WORKER_ROOT").map(std::path::PathBuf::from);
+        let authority = retained_root.as_deref().unwrap_or_else(|| {
+            Path::new(crate::protected_worker::WORKER_NAMESPACE)
+                .parent()
+                .unwrap()
+        });
+        let worker = PinnedArchiveWorker::pin_protected(&path, expected, authority).unwrap();
+        let mut original = Original([0; 160]);
+        for (index, field) in original.0.chunks_mut(32).enumerate() {
+            field.fill(index as u8 + 1);
+        }
+        let candidate = worker
+            .enroll_protected_original(&original, authority)
+            .unwrap();
+        assert_eq!(candidate.custody_bytes().len(), 234);
+        let public = candidate.recovery_public_key().to_vec();
+        // In the application the selected vault commit occurs at this handoff.
+        let credential = crate::protected_worker::OriginalBackendCredential::from_custody(
+            candidate.custody_bytes(),
+        )
+        .unwrap();
+        let worker = worker.select_protected_backend(credential).unwrap();
+        let forbidden_disk_backend = Path::new("/source-account-is-unavailable/software-backend");
+        assert_eq!(
+            worker
+                .recovery_public_key(&original, forbidden_disk_backend, authority)
+                .unwrap(),
+            public
+        );
+        let contact = worker
+            .protect_owner_record(
+                &original,
+                forbidden_disk_backend,
+                b"original-contact-authority",
+                authority,
+            )
+            .unwrap();
+        assert_eq!(
+            worker
+                .open_owner_record(&original, forbidden_disk_backend, &contact, authority)
+                .unwrap()
+                .as_slice(),
+            b"original-contact-authority"
+        );
+        for role in [1, 2] {
+            let note = cec_crypto::pndr_nd1::Context::new(
+                [1; 32],
+                [2; 32],
+                [3; 32],
+                [4; 32],
+                cec_crypto::pndr_nd1::Purpose::Delivery,
+                role,
+                1,
+            )
+            .unwrap();
+            let mut owner = [0; 32];
+            owner[0] = 1;
+            let seed = [role + 40; 32];
+            let protected = worker
+                .protect_delivery_key(
+                    &original,
+                    forbidden_disk_backend,
+                    &note,
+                    owner,
+                    &seed,
+                    authority,
+                )
+                .unwrap();
+            let recovered = worker
+                .recover_delivery_key(
+                    &original,
+                    forbidden_disk_backend,
+                    &protected.ciphertext,
+                    authority,
+                )
+                .unwrap();
+            assert_eq!(*recovered.seed, seed);
+            assert_eq!(recovered.note.encode().as_slice(), note.encode().as_slice());
+            assert_eq!(recovered.recovery_public, public);
+        }
+        let mut wrong = Original(original.0);
+        wrong.0[0] ^= 1;
+        assert!(
+            worker
+                .recovery_public_key(&wrong, forbidden_disk_backend, authority)
+                .is_err()
+        );
+        let mut tampered = contact.clone();
+        tampered[30] ^= 1;
+        assert!(
+            worker
+                .open_owner_record(&original, forbidden_disk_backend, &tampered, authority)
+                .is_err()
+        );
+        let wrong_context = cec_crypto::pndr_nd1::Context::new(
+            [9; 32],
+            [2; 32],
+            [3; 32],
+            [4; 32],
+            cec_crypto::pndr_nd1::Purpose::Delivery,
+            1,
+            1,
+        )
+        .unwrap();
+        let mut owner = [0; 32];
+        owner[0] = 1;
+        assert!(
+            worker
+                .protect_delivery_key(
+                    &original,
+                    forbidden_disk_backend,
+                    &wrong_context,
+                    owner,
+                    &[42; 32],
+                    authority
+                )
+                .is_err()
+        );
+    }
+}
+
+/// Exercise the actual denied production importer against a live selected
+/// native source, including its exact encrypted-journal continuation. This is
+/// called by the fresh S01B fixture; it creates no substitute history authority.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn check_protected_child_import_continuation(
+    source: &mut WalletStore,
+    verifier: &cec_abci::pndr_archive::Verifier,
+    identity: &age::x25519::Identity,
+    vault_id: Id,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    use age::secrecy::ExposeSecret;
+    if vault_id == [0; 32] {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let workspace = crate::protected_worker::MemoryWorkspace::new()?;
+    let archive_path = workspace.path().join("archive");
+    let original = joint_enrollment(source)?;
+    let descriptor = export_joint(source, &original, &archive_path)?.encode()?;
+    let checked = JointDescriptor::decode(&descriptor, &original)?;
+    if identity.to_string().expose_secret().as_bytes() != checked.selection.identity.as_slice() {
+        return Err(WalletError::Encryption);
+    }
+    let archive = Zeroizing::new(crate::secret_store::read_private(
+        &archive_path,
+        crate::pndr_archive_verifier::ARCHIVE_CAP as usize,
+    )?);
+    let before = selected_financial_data(source)?;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let new_target = || -> Result<crate::protected_worker::MemoryWorkspace> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let target = crate::protected_worker::MemoryWorkspace::new()?;
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(target.path().join(cec_abci::local_custody::MARKER))
+            .map_err(|_| WalletError::Io)?;
+        marker
+            .write_all(&cec_abci::local_custody::marker_bytes(vault_id))
+            .and_then(|_| marker.sync_all())
+            .map_err(|_| WalletError::Io)?;
+        Ok(target)
+    };
+    let fresh = new_target()?;
+    let secret = identity.to_string();
+    let head = verifier
+        .import_target(
+            fresh.path(),
+            original.0,
+            &descriptor,
+            secret.expose_secret().as_bytes(),
+            &archive,
+            &cancel,
+            deadline,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    if head != <Id>::from(Sha256::digest(&checked.selection.head)) {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut imported = reopen_guarded_joint_with_identity(
+        &original,
+        &descriptor,
+        &archive_path,
+        &fresh.path().join("restored"),
+        identity,
+    )?;
+    if selected_financial_data(&mut imported.store)? != before {
+        return Err(WalletError::JournalRollback);
+    }
+    drop(imported);
+    let interrupted = new_target()?;
+    pndr_native::prepare_interrupted_child_import_fixture(
+        &mut source.engine,
+        &archive_path,
+        interrupted.path(),
+    )?;
+    let resumed = verifier
+        .resume_import_target(
+            interrupted.path(),
+            original.0,
+            &descriptor,
+            secret.expose_secret().as_bytes(),
+            &archive,
+            &cancel,
+            deadline,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    if resumed != head {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut imported = reopen_guarded_joint_with_identity(
+        &original,
+        &descriptor,
+        &archive_path,
+        &interrupted.path().join("restored"),
+        identity,
+    )?;
+    if selected_financial_data(&mut imported.store)? != before {
+        return Err(WalletError::JournalRollback);
+    }
+    drop(imported);
+    let refused = new_target()?;
+    let wrong = age::x25519::Identity::generate().to_string();
+    if verifier
+        .import_target(
+            refused.path(),
+            original.0,
+            &descriptor,
+            wrong.expose_secret().as_bytes(),
+            &archive,
+            &cancel,
+            deadline,
+        )
+        .is_ok()
+        || refused
+            .path()
+            .join("restored")
+            .try_exists()
+            .map_err(|_| WalletError::Io)?
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    if selected_financial_data(source)? != before {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(())
 }

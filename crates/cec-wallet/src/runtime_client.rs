@@ -20,7 +20,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const RECORD_BYTES: usize = 128 * 1024;
+pub(crate) const RECORD_BYTES: usize = 128 * 1024;
 const REQUEST_SCHEMA: &str = "cec-wallet-runtime-client-request-v1";
 const RECEIPT_SCHEMA: &str = "cec-wallet-runtime-client-receipt-v1";
 const CONTEXT_SCHEMA: &str = "cec-wallet-runtime-client-context-v1";
@@ -216,6 +216,7 @@ pub struct RuntimeClient {
     state: PathBuf,
     socket_hash: String,
     public_budget: Option<cec_swap_core::public_store::SharedRoleBudget>,
+    protection: Option<crate::protected_records::SelectedRecordKey>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -251,9 +252,11 @@ pub struct PrivateOutput {
     original: Metadata,
     // Keep the created inode alive until publication, including after unlink.
     _original_file: File,
+    protection: Option<crate::protected_records::SelectedRecordKey>,
 }
 impl PrivateOutput {
     pub fn reserve(path: &Path, result: &OperatorResult) -> Result<Self> {
+        cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
         let parent = path.parent().ok_or(ClientError::PrivatePath)?;
         private_directory(parent)?;
         let leaf = path.file_name().ok_or(ClientError::PrivatePath)?;
@@ -265,12 +268,51 @@ impl PrivateOutput {
             path: path.into(),
             original,
             _original_file: original_file,
+            protection: None,
+        })
+    }
+    pub fn reserve_protected(
+        path: &Path,
+        result: &OperatorResult,
+        protection: crate::protected_records::SelectedRecordKey,
+    ) -> Result<Self> {
+        private_directory(path.parent().ok_or(ClientError::PrivatePath)?)?;
+        let bytes = protection
+            .seal(
+                path,
+                crate::protected_records::RecordPurpose::OperatorResult,
+                &encode(result)?,
+                RECORD_BYTES,
+            )
+            .map_err(|_| ClientError::Context)?;
+        let (original_file, original) = new_file_owned_inner(path, &bytes, true)?;
+        Ok(Self {
+            path: path.into(),
+            original,
+            _original_file: original_file,
+            protection: Some(protection),
         })
     }
     pub fn finish(self, result: &OperatorResult) -> Result<()> {
-        let bytes = encode(result).map_err(|_| ClientError::UnknownQueryOriginal)?;
-        replace_own_file(&self.path, &self.original, &bytes)
-            .map_err(|_| ClientError::UnknownQueryOriginal)
+        let inner = encode(result).map_err(|_| ClientError::UnknownQueryOriginal)?;
+        let bytes = match &self.protection {
+            Some(p) => p
+                .seal(
+                    &self.path,
+                    crate::protected_records::RecordPurpose::OperatorResult,
+                    &inner,
+                    RECORD_BYTES,
+                )
+                .map_err(|_| ClientError::UnknownQueryOriginal)?,
+            None => inner,
+        };
+        replace_file_inner(
+            &self.path,
+            &self.original,
+            &bytes,
+            self.protection.is_some(),
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)
     }
 }
 
@@ -310,6 +352,8 @@ pub fn disclosure_export(
     preview_digest: [u8; 32],
     destination: &Path,
 ) -> Result<()> {
+    cec_abci::local_custody::refuse_legacy(destination).map_err(|_| ClientError::PrivatePath)?;
+    new_private_binary_path(destination)?;
     let mut response = runtime_ipc::call(
         socket,
         TypedRuntimeCommand::DisclosureExport {
@@ -324,6 +368,44 @@ pub fn disclosure_export(
         .take()
         .ok_or(ClientError::Context)?;
     PrivateBinaryOutput::write(destination, &export.record)
+}
+
+/// Selected local custody; deliberate interoperable exports use the explicit
+/// plaintext export API instead.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn disclosure_export_protected(
+    socket: &Path,
+    selector: crate::pndr_disclosure::DisclosureSelector,
+    preview_digest: [u8; 32],
+    destination: &Path,
+    protection: crate::protected_records::SelectedRecordKey,
+) -> Result<()> {
+    let output = ProtectedBinaryOutput::reserve(destination, protection)?;
+    let mut response = runtime_ipc::call(
+        socket,
+        TypedRuntimeCommand::DisclosureExport {
+            selector,
+            preview_digest,
+        },
+    )
+    .map_err(|_| ClientError::Io)?;
+    direct_disclosure_status(&response)?;
+    let export = response
+        .disclosure_export
+        .take()
+        .ok_or(ClientError::Context)?;
+    let record = cec_disclosure::SelectedOutputDisclosureV1::decode(&export.record)
+        .map_err(|_| ClientError::Invalid)?;
+    if usize::from(record.output_index) >= cec_nam::note::OUTPUTS
+        || record
+            .encode()
+            .map_err(|_| ClientError::Invalid)?
+            .as_slice()
+            != export.record
+    {
+        return Err(ClientError::Invalid);
+    }
+    output.finish(&export.record)
 }
 
 /// Preview is a public consent description. It contains no opening, nullifier
@@ -370,6 +452,29 @@ pub fn control_generate(
     request: crate::pndr_control::ControlRequest,
     preview_digest: [u8; 32],
     destination: &Path,
+) -> Result<()> {
+    cec_abci::local_custody::refuse_legacy(destination).map_err(|_| ClientError::PrivatePath)?;
+    new_private_binary_path(destination)?;
+    control_generate_inner(socket, request, preview_digest, destination, None)
+}
+#[cfg(feature = "pndr-send-candidate")]
+pub fn control_generate_protected(
+    socket: &Path,
+    request: crate::pndr_control::ControlRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+    protection: crate::protected_records::SelectedRecordKey,
+) -> Result<()> {
+    let output = ProtectedBinaryOutput::reserve(destination, protection)?;
+    control_generate_inner(socket, request, preview_digest, destination, Some(output))
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn control_generate_inner(
+    socket: &Path,
+    request: crate::pndr_control::ControlRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+    output: Option<ProtectedBinaryOutput>,
 ) -> Result<()> {
     use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
     use rand_core::RngCore;
@@ -455,7 +560,10 @@ pub fn control_generate(
                 {
                     return Err(ClientError::Context);
                 }
-                PrivateControlOutput::write(destination, &job.attachment)?;
+                match output {
+                    Some(output) => output.finish(&job.attachment)?,
+                    None => PrivateControlOutput::write(destination, &job.attachment)?,
+                };
                 cancel.armed = false;
                 return Ok(());
             }
@@ -470,13 +578,33 @@ pub struct PrivateControlOutput;
 #[cfg(feature = "pndr-send-candidate")]
 impl PrivateControlOutput {
     pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        Self::write_inner(path, bytes, None)
+    }
+    pub fn write_protected(
+        path: &Path,
+        bytes: &[u8],
+        protection: &crate::protected_records::SelectedRecordKey,
+    ) -> Result<()> {
+        Self::write_inner(path, bytes, Some(protection))
+    }
+    fn write_inner(
+        path: &Path,
+        bytes: &[u8],
+        protection: Option<&crate::protected_records::SelectedRecordKey>,
+    ) -> Result<()> {
         let attachment =
             cec_disclosure::control::Attachment::decode(bytes).map_err(|_| ClientError::Invalid)?;
         let canonical = attachment.encode().map_err(|_| ClientError::Invalid)?;
         if canonical.as_slice() != bytes {
             return Err(ClientError::Invalid);
         }
-        write_private_binary(path, bytes)
+        match protection {
+            Some(p) => {
+                let output = ProtectedBinaryOutput::reserve(path, p.clone())?;
+                output.finish(bytes)
+            }
+            None => write_private_binary(path, bytes),
+        }
     }
 }
 
@@ -520,8 +648,23 @@ pub fn snapshot_generate(
     preview_digest: [u8; 32],
     destination: &Path,
 ) -> Result<()> {
+    cec_abci::local_custody::refuse_legacy(destination).map_err(|_| ClientError::PrivatePath)?;
+    new_private_binary_path(destination)?;
     let bytes = collect_snapshot(socket, request, preview_digest)?;
     PrivateSnapshotOutput::write(destination, &bytes)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub fn snapshot_generate_protected(
+    socket: &Path,
+    request: crate::pndr_snapshot::SnapshotRequest,
+    preview_digest: [u8; 32],
+    destination: &Path,
+    protection: crate::protected_records::SelectedRecordKey,
+) -> Result<()> {
+    let output = ProtectedBinaryOutput::reserve(destination, protection)?;
+    let bytes = collect_snapshot(socket, request, preview_digest)?;
+    output.finish(&bytes)
 }
 
 /// Collect the approved snapshot privately, then encrypt and publish with a
@@ -535,6 +678,9 @@ pub fn snapshot_generate_encrypted(
     destination: &Path,
     audit_key_destination: &Path,
 ) -> Result<()> {
+    cec_abci::local_custody::refuse_legacy(destination).map_err(|_| ClientError::PrivatePath)?;
+    cec_abci::local_custody::refuse_legacy(audit_key_destination)
+        .map_err(|_| ClientError::PrivatePath)?;
     let outputs = PrivateGrantOutputs::preflight(destination, audit_key_destination)?;
     let bytes = collect_snapshot(socket, request, preview_digest)?;
     let grant =
@@ -695,13 +841,33 @@ pub struct PrivateSnapshotOutput;
 #[cfg(feature = "pndr-send-candidate")]
 impl PrivateSnapshotOutput {
     pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        Self::write_inner(path, bytes, None)
+    }
+    pub fn write_protected(
+        path: &Path,
+        bytes: &[u8],
+        protection: &crate::protected_records::SelectedRecordKey,
+    ) -> Result<()> {
+        Self::write_inner(path, bytes, Some(protection))
+    }
+    fn write_inner(
+        path: &Path,
+        bytes: &[u8],
+        protection: Option<&crate::protected_records::SelectedRecordKey>,
+    ) -> Result<()> {
         let bundle =
             cec_disclosure::snapshot::Bundle::decode(bytes).map_err(|_| ClientError::Invalid)?;
         let canonical = bundle.encode().map_err(|_| ClientError::Invalid)?;
         if canonical.as_slice() != bytes {
             return Err(ClientError::Invalid);
         }
-        write_private_binary(path, bytes)
+        match protection {
+            Some(p) => {
+                let output = ProtectedBinaryOutput::reserve(path, p.clone())?;
+                output.finish(bytes)
+            }
+            None => write_private_binary(path, bytes),
+        }
     }
 }
 
@@ -711,6 +877,20 @@ pub struct PrivateBinaryOutput;
 #[cfg(feature = "pndr-send-candidate")]
 impl PrivateBinaryOutput {
     pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        Self::write_inner(path, bytes, None)
+    }
+    pub fn write_protected(
+        path: &Path,
+        bytes: &[u8],
+        protection: &crate::protected_records::SelectedRecordKey,
+    ) -> Result<()> {
+        Self::write_inner(path, bytes, Some(protection))
+    }
+    fn write_inner(
+        path: &Path,
+        bytes: &[u8],
+        protection: Option<&crate::protected_records::SelectedRecordKey>,
+    ) -> Result<()> {
         use cec_disclosure::SelectedOutputDisclosureV1;
         let record = SelectedOutputDisclosureV1::decode(bytes).map_err(|_| ClientError::Invalid)?;
         if usize::from(record.output_index) >= cec_nam::note::OUTPUTS {
@@ -720,7 +900,13 @@ impl PrivateBinaryOutput {
         if canonical.as_slice() != bytes {
             return Err(ClientError::Invalid);
         }
-        write_private_binary(path, bytes)
+        match protection {
+            Some(p) => {
+                let output = ProtectedBinaryOutput::reserve(path, p.clone())?;
+                output.finish(bytes)
+            }
+            None => write_private_binary(path, bytes),
+        }
     }
 }
 
@@ -847,6 +1033,53 @@ fn write_private_binary(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A protected local binary result has an authenticated UNKNOWN reservation
+/// before owner work and replaces only that still-open inode.
+#[cfg(feature = "pndr-send-candidate")]
+pub struct ProtectedBinaryOutput {
+    path: PathBuf,
+    original: Metadata,
+    _file: File,
+    protection: crate::protected_records::SelectedRecordKey,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl ProtectedBinaryOutput {
+    pub fn reserve(
+        path: &Path,
+        protection: crate::protected_records::SelectedRecordKey,
+    ) -> Result<Self> {
+        new_private_binary_path(path)?;
+        let sealed = protection
+            .seal(
+                path,
+                crate::protected_records::RecordPurpose::BinaryOutput,
+                b"CEC_BINARY_RESULT_UNKNOWN_V1",
+                RECORD_BYTES,
+            )
+            .map_err(|_| ClientError::Context)?;
+        let (file, original) = new_file_owned_inner(path, &sealed, true)?;
+        Ok(Self {
+            path: path.into(),
+            original,
+            _file: file,
+            protection,
+        })
+    }
+    fn finish(self, bytes: &[u8]) -> Result<()> {
+        let sealed = self
+            .protection
+            .seal(
+                &self.path,
+                crate::protected_records::RecordPurpose::BinaryOutput,
+                bytes,
+                RECORD_BYTES,
+            )
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        replace_file_inner(&self.path, &self.original, &sealed, true)
+            .map_err(|_| ClientError::UnknownQueryOriginal)
+    }
+}
+
 fn owner() -> u32 {
     unsafe { libc::geteuid() }
 }
@@ -884,8 +1117,22 @@ fn private_directory(path: &Path) -> Result<Metadata> {
 }
 
 pub fn read_private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
-    if !path.is_absolute() || maximum == 0 || maximum > RECORD_BYTES {
+    read_file_inner(path, maximum, false)
+}
+fn read_file_inner(path: &Path, maximum: usize, protected: bool) -> Result<Vec<u8>> {
+    if !protected {
+        cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
+    }
+    if !path.is_absolute()
+        || maximum == 0
+        || maximum
+            > RECORD_BYTES
+                + if protected {
+                    crate::protected_records::OVERHEAD
+                } else {
+                    0
+                }
+    {
         return Err(ClientError::PrivateFile);
     }
     let mut file = OpenOptions::new()
@@ -933,8 +1180,20 @@ fn new_file(path: &Path, bytes: &[u8]) -> Result<Metadata> {
 pub use cec_swap_core::store::retention_measurement;
 
 fn new_file_owned(path: &Path, bytes: &[u8]) -> Result<(File, Metadata)> {
-    cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
-    if bytes.len() > RECORD_BYTES {
+    new_file_owned_inner(path, bytes, false)
+}
+fn new_file_owned_inner(path: &Path, bytes: &[u8], protected: bool) -> Result<(File, Metadata)> {
+    if !protected {
+        cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
+    }
+    if bytes.len()
+        > RECORD_BYTES
+            + if protected {
+                crate::protected_records::OVERHEAD
+            } else {
+                0
+            }
+    {
         return Err(ClientError::Invalid);
     }
     #[cfg(feature = "local-fault-tests")]
@@ -957,11 +1216,21 @@ fn new_file_owned(path: &Path, bytes: &[u8]) -> Result<(File, Metadata)> {
     Ok((file, metadata))
 }
 fn replace_own_file(path: &Path, expected: &Metadata, bytes: &[u8]) -> Result<()> {
-    cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
+    replace_file_inner(path, expected, bytes, false)
+}
+fn replace_file_inner(
+    path: &Path,
+    expected: &Metadata,
+    bytes: &[u8],
+    protected: bool,
+) -> Result<()> {
+    if !protected {
+        cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
+    }
     let mut temporary = path.as_os_str().to_os_string();
     temporary.push(format!(".reply-{}", random_id()?));
     let temporary = PathBuf::from(temporary);
-    new_file(&temporary, bytes)?;
+    new_file_owned_inner(&temporary, bytes, protected)?;
     let current = fs::symlink_metadata(path).map_err(|_| ClientError::Io)?;
     if !current.is_file()
         || current.uid() != owner()
@@ -1015,9 +1284,63 @@ fn validate_confirmation_observation_response(
 impl RuntimeClient {
     /// The daemon is admitted separately. This opens only client-private data.
     pub fn open(socket: &Path, state: &Path) -> Result<Self> {
-        Self::open_inner(socket, state, None)
+        Self::open_inner(socket, state, None, None)
     }
 
+    /// Scoped custody supplied only after selected-account authentication.
+    pub fn open_protected(
+        socket: &Path,
+        state: &Path,
+        protection: crate::protected_records::SelectedRecordKey,
+    ) -> Result<Self> {
+        Self::open_inner(socket, state, None, Some(protection))
+    }
+    fn read_record(&self, path: &Path, maximum: usize) -> Result<Vec<u8>> {
+        match &self.protection {
+            Some(p) => p
+                .open(
+                    path,
+                    crate::protected_records::RecordPurpose::RuntimeRecord,
+                    &read_file_inner(path, maximum + crate::protected_records::OVERHEAD, true)?,
+                    maximum,
+                )
+                .map(|v| v.to_vec())
+                .map_err(|_| ClientError::Context),
+            None => read_private_file(path, maximum),
+        }
+    }
+    fn new_record(&self, path: &Path, bytes: &[u8]) -> Result<Metadata> {
+        match &self.protection {
+            Some(p) => {
+                let sealed = p
+                    .seal(
+                        path,
+                        crate::protected_records::RecordPurpose::RuntimeRecord,
+                        bytes,
+                        RECORD_BYTES,
+                    )
+                    .map_err(|_| ClientError::Context)?;
+                new_file_owned_inner(path, &sealed, true).map(|(_, m)| m)
+            }
+            None => new_file(path, bytes),
+        }
+    }
+    fn replace_record(&self, path: &Path, original: &Metadata, bytes: &[u8]) -> Result<()> {
+        match &self.protection {
+            Some(p) => {
+                let sealed = p
+                    .seal(
+                        path,
+                        crate::protected_records::RecordPurpose::RuntimeRecord,
+                        bytes,
+                        RECORD_BYTES,
+                    )
+                    .map_err(|_| ClientError::Context)?;
+                replace_file_inner(path, original, &sealed, true)
+            }
+            None => replace_own_file(path, original, bytes),
+        }
+    }
     /// Retain ordinary client DATA under the original role's public allowance.
     /// This constructor grants no native or financial execution authority and
     /// can only spend Routine capacity, including the complete receipt sequence.
@@ -1026,15 +1349,16 @@ impl RuntimeClient {
         state: &Path,
         budget: cec_swap_core::public_store::SharedRoleBudget,
     ) -> Result<Self> {
-        Self::open_inner(socket, state, Some(budget))
+        Self::open_inner(socket, state, Some(budget), None)
     }
 
     fn open_inner(
         socket: &Path,
         state: &Path,
         public_budget: Option<cec_swap_core::public_store::SharedRoleBudget>,
+        protection: Option<crate::protected_records::SelectedRecordKey>,
     ) -> Result<Self> {
-        let encoded = Self::encoded_query_context(socket, state)?;
+        let encoded = Self::encoded_context_inner(socket, state, protection.is_some())?;
         use std::os::unix::ffi::OsStrExt;
         let socket_hash = hash(socket.as_os_str().as_bytes());
         let context_path = state.join("context.json");
@@ -1042,11 +1366,49 @@ impl RuntimeClient {
             Self::reserve_metadata(budget, &context_path, encoded.len() as u64, 1)?;
         }
         if !context_path.exists() {
-            new_file(&context_path, &encoded)?;
-        }
-        let actual: ContextRecord =
-            serde_json::from_slice(&read_private_file(&context_path, 4096)?)
+            if protection.is_some()
+                && fs::read_dir(state)
+                    .map_err(|_| ClientError::Io)?
+                    .next()
+                    .is_some()
+            {
+                return Err(ClientError::Context);
+            }
+            let bytes = protection
+                .as_ref()
+                .map(|p| {
+                    p.seal(
+                        &context_path,
+                        crate::protected_records::RecordPurpose::RuntimeRecord,
+                        &encoded,
+                        4096,
+                    )
+                })
+                .transpose()
                 .map_err(|_| ClientError::Context)?;
+            new_file_owned_inner(
+                &context_path,
+                bytes.as_deref().unwrap_or(&encoded),
+                protection.is_some(),
+            )?;
+        }
+        let actual: ContextRecord = serde_json::from_slice(&match &protection {
+            Some(p) => p
+                .open(
+                    &context_path,
+                    crate::protected_records::RecordPurpose::RuntimeRecord,
+                    &read_file_inner(
+                        &context_path,
+                        4096 + crate::protected_records::OVERHEAD,
+                        true,
+                    )?,
+                    4096,
+                )
+                .map_err(|_| ClientError::Context)?
+                .to_vec(),
+            None => read_private_file(&context_path, 4096)?,
+        })
+        .map_err(|_| ClientError::Context)?;
         if actual.schema != CONTEXT_SCHEMA
             || actual.socket_path_sha256_hex != socket_hash
             || actual.owner_uid != owner()
@@ -1058,6 +1420,7 @@ impl RuntimeClient {
             state: state.into(),
             socket_hash,
             public_budget,
+            protection,
         })
     }
 
@@ -1066,8 +1429,14 @@ impl RuntimeClient {
     /// after authenticating its separate portable-recovery capability. These
     /// bytes alone grant no recovery or reserve authority.
     pub fn encoded_query_context(socket: &Path, state: &Path) -> Result<Vec<u8>> {
-        for path in [socket, state] {
-            cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
+        Self::encoded_context_inner(socket, state, false)
+    }
+    fn encoded_context_inner(socket: &Path, state: &Path, protected: bool) -> Result<Vec<u8>> {
+        if !protected {
+            for path in [socket, state] {
+                cec_abci::local_custody::refuse_legacy(path)
+                    .map_err(|_| ClientError::PrivatePath)?;
+            }
         }
         private_directory(state)?;
         let parent = socket.parent().ok_or(ClientError::PrivatePath)?;
@@ -1110,7 +1479,19 @@ impl RuntimeClient {
             if path.parent() != Some(self.state.as_path()) {
                 return Err(ClientError::PublicBudget);
             }
-            Self::reserve_metadata(budget, path, bytes, files)?;
+            let overhead = if self.protection.is_some() {
+                files.saturating_mul(crate::protected_records::OVERHEAD as u64)
+            } else {
+                0
+            };
+            Self::reserve_metadata(
+                budget,
+                path,
+                bytes
+                    .checked_add(overhead)
+                    .ok_or(ClientError::PublicLimit)?,
+                files,
+            )?;
         }
         Ok(())
     }
@@ -1210,7 +1591,7 @@ impl RuntimeClient {
         let path = self.request_path(&record.local_request_id)?;
         let bytes = encode(&record)?;
         self.reserve_public_metadata(&path, bytes.len() as u64, 1)?;
-        if let Err(error) = new_file(&path, &bytes) {
+        if let Err(error) = self.new_record(&path, &bytes) {
             // An identical simultaneous tap can win create_new. Never replace
             // its bytes; compare the retained exact request instead.
             if stable_id.is_some() {
@@ -1226,15 +1607,14 @@ impl RuntimeClient {
     }
 
     pub fn retain_private_request(&self, path: &Path) -> Result<RetainedCommand> {
-        let request =
-            runtime_ipc::decode_request(&read_private_file(path, runtime_ipc::MAX_FRAME)?)
-                .map_err(|_| ClientError::Invalid)?;
+        let request = runtime_ipc::decode_request(&self.read_record(path, runtime_ipc::MAX_FRAME)?)
+            .map_err(|_| ClientError::Invalid)?;
         self.retain(request.command)
     }
 
     pub fn load(&self, local_request_id: &str) -> Result<RetainedCommand> {
         private_directory(&self.state)?;
-        let raw = read_private_file(&self.request_path(local_request_id)?, RECORD_BYTES)?;
+        let raw = self.read_record(&self.request_path(local_request_id)?, RECORD_BYTES)?;
         let record: RequestRecord =
             serde_json::from_slice(&raw).map_err(|_| ClientError::Invalid)?;
         #[cfg(feature = "pndr-send-candidate")]
@@ -1266,7 +1646,7 @@ impl RuntimeClient {
     }
 
     pub fn load_retained_file(&self, path: &Path) -> Result<RetainedCommand> {
-        let record: RequestRecord = serde_json::from_slice(&read_private_file(path, RECORD_BYTES)?)
+        let record: RequestRecord = serde_json::from_slice(&self.read_record(path, RECORD_BYTES)?)
             .map_err(|_| ClientError::Invalid)?;
         if self.request_path(&record.local_request_id)?.as_os_str() != path.as_os_str() {
             return Err(ClientError::Context);
@@ -1283,6 +1663,9 @@ impl RuntimeClient {
         let lock_path = self
             .state
             .join(format!("{}.delivery.lock", retained.local_request_id()));
+        if self.protection.is_some() && fs::symlink_metadata(&lock_path).is_ok() {
+            return Err(ClientError::AlreadyAttempted);
+        }
         self.reserve_public_metadata(&lock_path, 0, 1)?;
         #[cfg(feature = "local-fault-tests")]
         let measurement =
@@ -1306,6 +1689,10 @@ impl RuntimeClient {
         // SAFETY: flock borrows a live owner-private regular-file descriptor.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(ClientError::Busy);
+        }
+        if self.protection.is_some() {
+            lock.sync_all().map_err(|_| ClientError::Io)?;
+            sync_directory(&self.state)?;
         }
         let receipt_path = self.receipt_path(retained.local_request_id())?;
         match fs::symlink_metadata(&receipt_path) {
@@ -1331,7 +1718,7 @@ impl RuntimeClient {
                 .ok_or(ClientError::PublicLimit)?,
             2,
         )?;
-        let original = new_file(&receipt_path, &original_bytes)?;
+        let original = self.new_record(&receipt_path, &original_bytes)?;
         #[cfg(feature = "pndr-local-network-candidate")]
         let confirmation_lookup = match &current.record.request.command {
             TypedRuntimeCommand::Staking {
@@ -1350,7 +1737,7 @@ impl RuntimeClient {
         }
         receipt.response = response.clone();
         let bytes = encode(&receipt).map_err(|_| ClientError::UnknownQueryOriginal)?;
-        replace_own_file(&receipt_path, &original, &bytes)
+        self.replace_record(&receipt_path, &original, &bytes)
             .map_err(|_| ClientError::UnknownQueryOriginal)?;
         Ok(response)
     }
@@ -1430,7 +1817,7 @@ impl RuntimeClient {
         else {
             return Err(ClientError::Invalid);
         };
-        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+        let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
             &self.receipt_path(current.local_request_id())?,
             RECORD_BYTES,
         )?)
@@ -1483,7 +1870,7 @@ impl RuntimeClient {
             } if adopt => original,
             _ => return Err(ClientError::Invalid),
         };
-        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+        let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
             &self.receipt_path(current.local_request_id())?,
             RECORD_BYTES,
         )?)
@@ -1613,14 +2000,14 @@ impl RuntimeClient {
         if plan != expected_plan {
             return Err(ClientError::Context);
         }
-        let request_raw = read_private_file(
+        let request_raw = self.read_record(
             &self.request_path(current.local_request_id())?,
             RECORD_BYTES,
         )?;
         if request_raw != encode(&current.record)? {
             return Err(ClientError::Context);
         }
-        let receipt_raw = read_private_file(
+        let receipt_raw = self.read_record(
             &self.receipt_path(current.local_request_id())?,
             RECORD_BYTES,
         )?;
@@ -1659,7 +2046,7 @@ impl RuntimeClient {
         let marker = match fs::symlink_metadata(&path) {
             Ok(_) => {
                 let saved: StakingSubmissionCorrection =
-                    serde_json::from_slice(&read_private_file(&path, RECORD_BYTES)?)
+                    serde_json::from_slice(&self.read_record(&path, RECORD_BYTES)?)
                         .map_err(|_| ClientError::Invalid)?;
                 if saved.schema != "cec-wallet-staking-submission-correction-v1"
                     || saved.correction_id != correction_id
@@ -1717,11 +2104,11 @@ impl RuntimeClient {
         {
             return Err(ClientError::Context);
         }
-        if read_private_file(
+        if self.read_record(
             &self.request_path(current.local_request_id())?,
             RECORD_BYTES,
         )? != request_raw
-            || read_private_file(
+            || self.read_record(
                 &self.receipt_path(current.local_request_id())?,
                 RECORD_BYTES,
             )? != receipt_raw
@@ -1742,10 +2129,10 @@ impl RuntimeClient {
         };
         let bytes = encode(&binding)?;
         self.reserve_public_metadata(&path, bytes.len() as u64, 1)?;
-        if let Err(error) = new_file(&path, &bytes) {
+        if let Err(error) = self.new_record(&path, &bytes) {
             // Another caller may have consumed the same single attempt. It may
             // only be observed; never turn a create-new collision into dispatch.
-            if let Ok(existing) = read_private_file(&path, RECORD_BYTES) {
+            if let Ok(existing) = self.read_record(&path, RECORD_BYTES) {
                 if existing == bytes {
                     let observed = self.query_original(&current)?;
                     if observed.status == ResponseStatus::Unknown {
@@ -1922,7 +2309,7 @@ impl RuntimeClient {
         if command_id != current.local_request_id() {
             return Err(ClientError::Context);
         }
-        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+        let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
             &self.receipt_path(current.local_request_id())?,
             RECORD_BYTES,
         )?)
@@ -2021,7 +2408,7 @@ impl RuntimeClient {
         if command_id != current.local_request_id() {
             return Err(ClientError::Context);
         }
-        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+        let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
             &self.receipt_path(current.local_request_id())?,
             RECORD_BYTES,
         )?)
@@ -2145,7 +2532,16 @@ impl RuntimeClient {
         preview_digest: [u8; 32],
         destination: &Path,
     ) -> Result<()> {
-        disclosure_export(&self.socket, selector, preview_digest, destination)
+        match &self.protection {
+            Some(p) => disclosure_export_protected(
+                &self.socket,
+                selector,
+                preview_digest,
+                destination,
+                p.clone(),
+            ),
+            None => disclosure_export(&self.socket, selector, preview_digest, destination),
+        }
     }
     pub fn pause(&self) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::Pause)
@@ -2211,6 +2607,137 @@ mod tests {
                 }
             }
         }
+    }
+    fn protected_key(fixture: &Fixture) -> crate::protected_records::SelectedRecordKey {
+        crate::protected_records::SelectedRecordKey::from_persisted(
+            [71; 32],
+            [72; 32],
+            [73; 32],
+            [74; 32],
+            &fixture.directory,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn protected_client_unknown_reopen_retains_inner_original_and_refuses_missing_receipt_redelivery()
+     {
+        let fixture = Fixture::new();
+        let key = protected_key(&fixture);
+        let state = fixture.directory.join("state");
+        let client = RuntimeClient::open_protected(&fixture.socket(), &state, key.clone()).unwrap();
+        #[cfg(feature = "pndr-send-candidate")]
+        let action = TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::Refund {
+                command_id: "ab".repeat(16),
+                trade_id_hex: "11".repeat(32),
+                fee: 7,
+            },
+        };
+        #[cfg(not(feature = "pndr-send-candidate"))]
+        let action = command();
+        let retained = client.retain(action).unwrap();
+        let raw = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&raw).is_err());
+        let response = client.deliver_once(&retained).unwrap();
+        assert!(matches!(response.status, ResponseStatus::Unknown));
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        let receipt_bytes = fs::read(&receipt_path).unwrap();
+        let reopened = RuntimeClient::open_protected(&fixture.socket(), &state, key).unwrap();
+        let original = reopened.load(retained.local_request_id()).unwrap();
+        assert_eq!(original.request_sha256_hex(), retained.request_sha256_hex());
+        assert!(matches!(
+            reopened.deliver_once(&original),
+            Err(ClientError::AlreadyAttempted)
+        ));
+        // Actual IPC lookup asks only the saved original ID and doesn't mutate UNKNOWN.
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let expected = retained.command_id().unwrap().to_owned();
+        let peer = std::thread::spawn(move || {
+            let request = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(&request.command, TypedRuntimeCommand::CommandStatus { command_id } if command_id==&expected)
+            );
+            request.reply.send(unknown(Some(&expected))).unwrap();
+        });
+        assert!(matches!(
+            reopened.query_original(&original).unwrap().status,
+            ResponseStatus::Unknown
+        ));
+        peer.join().unwrap();
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
+        fs::remove_file(&receipt_path).unwrap();
+        assert!(matches!(
+            reopened.deliver_once(&original),
+            Err(ClientError::AlreadyAttempted)
+        ));
+        let wrong = crate::protected_records::SelectedRecordKey::from_persisted(
+            [75; 32],
+            [72; 32],
+            [73; 32],
+            [74; 32],
+            &fixture.directory,
+        )
+        .unwrap();
+        assert!(RuntimeClient::open_protected(&fixture.socket(), &state, wrong).is_err());
+    }
+    #[test]
+    fn protected_operator_reservation_retains_unknown_and_owns_original_inode() {
+        let fixture = Fixture::new();
+        let key = protected_key(&fixture);
+        let client = RuntimeClient::open_protected(
+            &fixture.socket(),
+            &fixture.directory.join("state"),
+            key.clone(),
+        )
+        .unwrap();
+        let retained = client.retain(command()).unwrap();
+        let result = OperatorResult::before_delivery(&client, &retained).unwrap();
+        let success_path = fixture.directory.join("completed-operator");
+        PrivateOutput::reserve_protected(&success_path, &result, key.clone())
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        let completed = key
+            .open(
+                &success_path,
+                crate::protected_records::RecordPurpose::OperatorResult,
+                &fs::read(&success_path).unwrap(),
+                RECORD_BYTES,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<OperatorResult>(&completed)
+                .unwrap()
+                .local_request_id,
+            retained.local_request_id()
+        );
+        let path = fixture.directory.join("operator");
+        let output = PrivateOutput::reserve_protected(&path, &result, key.clone()).unwrap();
+        let raw = fs::read(&path).unwrap();
+        let inner = key
+            .open(
+                &path,
+                crate::protected_records::RecordPurpose::OperatorResult,
+                &raw,
+                RECORD_BYTES,
+            )
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<OperatorResult>(&inner)
+                .unwrap()
+                .response
+                .status,
+            ResponseStatus::Unknown
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"unrelated retained evidence").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            output.finish(&result),
+            Err(ClientError::UnknownQueryOriginal)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated retained evidence");
     }
     fn command() -> TypedRuntimeCommand {
         TypedRuntimeCommand::CommandStatus {
@@ -2383,6 +2910,30 @@ mod tests {
             },
         };
         let bytes = record.encode().unwrap();
+        let key = protected_key(&fixture);
+        let protected = fixture.directory.join("protected-selected.cecvsp");
+        PrivateBinaryOutput::write_protected(&protected, &bytes, &key).unwrap();
+        let sealed = fs::read(&protected).unwrap();
+        assert_ne!(sealed, bytes.as_slice());
+        assert_eq!(
+            key.open(
+                &protected,
+                crate::protected_records::RecordPurpose::BinaryOutput,
+                &sealed,
+                RECORD_BYTES
+            )
+            .unwrap()
+            .as_slice(),
+            bytes.as_slice()
+        );
+        assert!(PrivateBinaryOutput::write_protected(&protected, &bytes, &key).is_err());
+        let pending = fixture.directory.join("pending-selected.cecvsp");
+        let output = ProtectedBinaryOutput::reserve(&pending, key.clone()).unwrap();
+        fs::remove_file(&pending).unwrap();
+        fs::write(&pending, b"unrelated").unwrap();
+        fs::set_permissions(&pending, Permissions::from_mode(0o600)).unwrap();
+        assert!(output.finish(&bytes).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"unrelated");
         let destination = fixture.directory.join("selected.cecvsp");
         PrivateBinaryOutput::write(&destination, &bytes).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), bytes.as_slice());
