@@ -520,3 +520,21 @@ deadline, I/O timeout and response-validation causes never authorize automatic
 credential replacement. Diagnostics added after a lost cause cannot establish
 that cause retroactively. An intent without a usable original registration
 receipt remains guarded; it is not authority for another makeCredential call.
+
+
+The owner-selected second USB key (AAGUID
+`d7781e5d-e353-46aa-afe2-3ca49f13332a`, getInfo firmwareVersion `329476`)
+completed validated registration. Its original descriptor/intent is retained;
+assertion/readback and financial-custody qualification remain pending. The
+explicit fixture continuation uses `CEC_S03_CONTINUE_REGISTERED_CREATE=1` with
+that same private root. It validates the exact original intent and metadata,
+reuses public genesis and calls `resume_registered_hardware_create` only; it
+never reenrolls or accepts already progressed CURRENT/CANDIDATE for creation.
+
+The native PIN prompt states that each ceremony needs PIN entry. Local empty,
+invalid-UTF8 or overlong input has a typed `PinInput` cause before any PIN
+submission. An authenticator assertion's PIN prerequisite preserves its scalar
+status separately. Neither an empty entry nor a device error changes mode or
+selects a different credential. A failed assertion retains a known descriptor
+for exact continuation; only a definitely pre-creation failure can abandon an
+empty enrollment reservation.

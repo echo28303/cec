@@ -480,7 +480,8 @@ ordinary hmac-secret, USB HID, touch and existing Client PIN verification. The P
 belongs only in the trusted hidden native terminal prompt. Errors distinguish
 absence, unsupported capability, PIN prerequisite/rejection/block, cancellation,
 deadline, I/O, wrong credential/context and uncertain enrollment (with redacted
-stage/cause and optional scalar provider status) without exposing
+stage/cause and optional scalar provider status), and distinguish local PIN
+input refusal from authenticator PIN status, without exposing
 PINs, credential IDs, provider outputs or keys. Never automatically retry PINs or
 an uncertain registration. A pending candidate resumes only its original saved
 descriptor, mutation and generation, with fresh CURRENT and candidate verification.

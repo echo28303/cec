@@ -67,6 +67,13 @@ pub enum EnrollmentCause {
     Unknown,
 }
 
+/// Local prompt rejection, before any PIN is submitted to the authenticator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinInputProblem {
+    Empty,
+    InvalidUtf8,
+    TooLong,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("native security-key provider unavailable")]
@@ -77,6 +84,10 @@ pub enum Error {
     Unsupported,
     #[error("security key needs an existing configured Client PIN")]
     PinPrerequisite,
+    #[error("security-key PIN input rejected locally ({problem:?}); no PIN was submitted")]
+    PinInput { problem: PinInputProblem },
+    #[error("security-key assertion PIN prerequisite refused (CTAP status {status})")]
+    AssertionPinPrerequisite { status: i32 },
     #[error("security-key PIN rejected; no retry was attempted")]
     PinInvalid,
     #[error("security-key PIN blocked")]
@@ -117,7 +128,9 @@ impl Error {
         let cause = match self {
             Self::PinInvalid => EnrollmentCause::PinInvalid,
             Self::PinBlocked => EnrollmentCause::PinBlocked,
-            Self::PinPrerequisite => EnrollmentCause::PinPrerequisite,
+            Self::PinPrerequisite
+            | Self::PinInput { .. }
+            | Self::AssertionPinPrerequisite { .. } => EnrollmentCause::PinPrerequisite,
             Self::Denied => EnrollmentCause::Denied,
             Self::Cancelled => EnrollmentCause::Cancelled,
             Self::Deadline => EnrollmentCause::Deadline,
@@ -149,6 +162,7 @@ impl Error {
             Self::Absent
                 | Self::Unsupported
                 | Self::PinPrerequisite
+                | Self::PinInput { .. }
                 | Self::PromptUnavailable
                 | Self::Cancelled
                 | Self::Deadline
@@ -607,7 +621,7 @@ fn prompt_pin(control: &Control) -> Result<Zeroizing<Vec<u8>>> {
         }
     }
     let _restore = Restore(fd, old);
-    tty.write_all(b"CEC local vault: enter existing security-key PIN (hidden; one attempt; Esc/Ctrl-C cancels): ")
+    tty.write_all(b"CEC local vault: enter existing security-key PIN for this ceremony (hidden; required each ceremony; Esc/Ctrl-C cancels): ")
         .map_err(|_| Error::PromptUnavailable)?;
     tty.flush().map_err(|_| Error::PromptUnavailable)?;
     let mut pin = Zeroizing::new(Vec::with_capacity(64));
@@ -638,18 +652,34 @@ fn prompt_pin(control: &Control) -> Result<Zeroizing<Vec<u8>>> {
             }
             b => {
                 if pin.len() >= 63 {
-                    return Err(Error::PinPrerequisite);
+                    return Err(Error::PinInput {
+                        problem: PinInputProblem::TooLong,
+                    });
                 }
                 pin.push(b);
             }
         }
     }
+    validate_pin_input(&pin)?;
     let _ = tty.write_all(b"\nTouch the security key when it flashes.\n");
-    if pin.is_empty() || std::str::from_utf8(&pin).is_err() {
-        return Err(Error::PinPrerequisite);
-    }
     pin.push(0);
     Ok(pin)
+}
+
+fn validate_pin_input(pin: &[u8]) -> Result<()> {
+    let problem = if pin.is_empty() {
+        Some(PinInputProblem::Empty)
+    } else if pin.len() > 63 {
+        Some(PinInputProblem::TooLong)
+    } else if std::str::from_utf8(pin).is_err() {
+        Some(PinInputProblem::InvalidUtf8)
+    } else {
+        None
+    };
+    match problem {
+        Some(problem) => Err(Error::PinInput { problem }),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +765,41 @@ mod tests {
         assert!(m.key_for(&d, [8; 32]).is_ok());
         m.retire();
         assert_eq!(m.key_for(&d, [8; 32]).err(), Some(Error::StaleContext));
+    }
+    #[test]
+    fn local_pin_input_refusal_is_distinct_from_capability_and_ctap_status() {
+        assert_eq!(
+            validate_pin_input(&[]),
+            Err(Error::PinInput {
+                problem: PinInputProblem::Empty
+            })
+        );
+        assert_eq!(
+            validate_pin_input(&[0xff]),
+            Err(Error::PinInput {
+                problem: PinInputProblem::InvalidUtf8
+            })
+        );
+        assert_eq!(
+            validate_pin_input(&[b'x'; 64]),
+            Err(Error::PinInput {
+                problem: PinInputProblem::TooLong
+            })
+        );
+        assert!(validate_pin_input(b"test-only-valid-input").is_ok());
+        assert!(
+            Error::PinInput {
+                problem: PinInputProblem::Empty
+            }
+            .creation_definitely_not_occurred()
+        );
+        assert!(
+            !Error::AssertionPinPrerequisite { status: 0x36 }.creation_definitely_not_occurred()
+        );
+        assert_ne!(
+            Error::PinPrerequisite,
+            Error::AssertionPinPrerequisite { status: 0x36 }
+        );
     }
     #[test]
     fn enrollment_uncertainty_keeps_redacted_phase_cause_and_provider_status() {

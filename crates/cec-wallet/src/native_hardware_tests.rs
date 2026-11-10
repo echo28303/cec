@@ -310,23 +310,76 @@ fn load_expected(root: &Path) -> Expected {
     serde_json::from_slice(&fs::read(root.join("expected-private.json")).unwrap()).unwrap()
 }
 
-fn enroll(root: &Path) {
-    let offline = Offline::new(root, true);
+fn enroll(root: &Path, resume_registered: bool) {
     let directory = root.join("wallet");
+    // Continuation accepts only the original known registration, before any
+    // vault payload exists. Loading the offline fixture must not rewrite its
+    // original public genesis or enroll another device credential.
+    let retained = resume_registered.then(|| {
+        let genesis = fs::read(root.join("engine-genesis.json")).unwrap();
+        let intent = fs::read(directory.join("vault-v1/HARDWARE-INTENT")).unwrap();
+        assert_eq!(
+            intent.len(),
+            128,
+            "exact canonical registered-create intent"
+        );
+        let operation: Id = intent[96..128].try_into().unwrap();
+        assert!(
+            operation == [9; 32],
+            "original allocation operation required"
+        );
+        let bytes = fs::read(directory.join("vault-v1/HARDWARE-DESCRIPTOR")).unwrap();
+        let descriptor = ProtectedSetup::locked_enrollment_descriptor(
+            &directory,
+            VAULT,
+            [0; 32],
+            0,
+            HARDWARE_SLOT,
+            operation,
+        )
+        .unwrap();
+        assert!(descriptor.encode() == bytes);
+        (genesis, bytes)
+    });
+    let offline = Offline::new(root, !resume_registered);
     let device = hint();
     let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
     let _registered_lifecycle = opening.lifecycle_handle();
-    let (native, _session) = opening
-        .create_hardware(
+    let (native, _session) = if resume_registered {
+        // Existing native preflight refuses CURRENT/CANDIDATE or any other
+        // progressed state before an assertion or possible root generation.
+        opening.resume_registered_hardware_create(
             HARDWARE_SLOT,
             device.clone(),
             [9; 32],
             [3; 32],
             "S03 physical offline",
         )
-        .unwrap();
+    } else {
+        opening.create_hardware(
+            HARDWARE_SLOT,
+            device.clone(),
+            [9; 32],
+            [3; 32],
+            "S03 physical offline",
+        )
+    }
+    .unwrap();
     drop(native);
-    eprintln!("S03_PHYSICAL stage=DIRECT_HARDWARE_CREATE_AND_SAVED_READBACK PASS");
+    if let Some((genesis, descriptor)) = &retained {
+        assert!(fs::read(root.join("engine-genesis.json")).unwrap() == *genesis);
+        assert!(
+            ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, HARDWARE_SLOT, false)
+                .unwrap()
+                .encode()
+                == *descriptor
+        );
+        eprintln!(
+            "S03_PHYSICAL stage=EXACT_REGISTERED_CREATE_AND_SAVED_READBACK_CONTINUATION PASS"
+        );
+    } else {
+        eprintln!("S03_PHYSICAL stage=DIRECT_HARDWARE_CREATE_AND_SAVED_READBACK PASS");
+    }
     let binding = offline.binding();
     let request = request(&directory);
     let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
@@ -384,6 +437,15 @@ fn enroll(root: &Path) {
     matches_expected(&financial(&wallet, &binding, &request), &expected);
     drop(wallet);
     drop(password);
+    if let Some((genesis, descriptor)) = &retained {
+        assert!(fs::read(root.join("engine-genesis.json")).unwrap() == *genesis);
+        assert!(
+            ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, HARDWARE_SLOT, false)
+                .unwrap()
+                .encode()
+                == *descriptor
+        );
+    }
     eprintln!("S03_PHYSICAL stage=PASSWORD_OR_ALTERNATIVE PASS");
 }
 fn reopen(root: &Path) {
@@ -717,8 +779,8 @@ fn resume(root: &Path) {
 
 /// Controller executes each phase in an independent process with an empty
 /// environment. Only retained encrypted/public fixture paths cross processes.
-/// Failure preserves the exact state and stops; rerunning this selector refuses
-/// an existing root rather than enrolling replacements or erasing evidence.
+/// Failure preserves the exact state and stops. An existing root is accepted
+/// only with explicit registered-create continuation, which cannot reenroll.
 #[test]
 #[ignore = "physical USB key effects and trusted terminal interaction; explicit CEC_S03_PHYSICAL=1 only"]
 fn physical_hardware_financial_custody() {
@@ -727,27 +789,48 @@ fn physical_hardware_financial_custody() {
         std::env::var_os("CEC_S03_STORAGE").expect("fresh absolute private storage path"),
     );
     assert!(root.is_absolute());
+    let resume_registered = match std::env::var_os("CEC_S03_CONTINUE_REGISTERED_CREATE") {
+        None => false,
+        Some(value) => {
+            assert_eq!(value, "1", "explicit registered-create continuation only");
+            true
+        }
+    };
     if let Some(stage) = std::env::var_os("CEC_S03_STAGE") {
         setup::private_directory(&root).unwrap();
         match stage.to_str().unwrap() {
-            "enroll" => enroll(&root),
+            "enroll" => {
+                assert!(!resume_registered);
+                enroll(&root, false);
+            }
+            "resume-registered-create" => {
+                assert!(resume_registered);
+                enroll(&root, true);
+            }
             "reopen" => reopen(&root),
             "resume" => resume(&root),
             _ => panic!("unsupported physical fixture stage"),
         }
         return;
     }
-    assert!(
-        !root.exists(),
-        "refuse reuse of retained physical fixture or failed candidate"
-    );
     let helper =
         PathBuf::from(std::env::var_os("CEC_S01A_NATIVE_HELPER").expect("pinned helper path"));
     assert!(helper.is_absolute());
-    crate::secret_store::create_private_dir(&root).unwrap();
-    for stage in ["enroll", "reopen", "resume"] {
+    let stages = if resume_registered {
+        setup::private_directory(&root).unwrap();
+        ["resume-registered-create", "reopen", "resume"]
+    } else {
+        assert!(
+            !root.exists(),
+            "refuse reuse of retained physical fixture or failed candidate"
+        );
+        crate::secret_store::create_private_dir(&root).unwrap();
+        ["enroll", "reopen", "resume"]
+    };
+    for stage in stages {
         eprintln!("S03_PHYSICAL stage={stage} START");
-        let status = ProcessCommand::new(std::env::current_exe().unwrap())
+        let mut command = ProcessCommand::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 SELECTOR,
@@ -762,9 +845,11 @@ fn physical_hardware_financial_custody() {
             .env("CEC_S01A_NATIVE_HELPER", &helper)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .unwrap();
+            .stderr(Stdio::inherit());
+        if resume_registered {
+            command.env("CEC_S03_CONTINUE_REGISTERED_CREATE", "1");
+        }
+        let status = command.status().unwrap();
         assert!(
             status.success(),
             "physical stage failed; retain original state without automatic retry"

@@ -953,6 +953,10 @@ fn assertion(
             let _ = (api.fido_dev_cancel)(device.0.p);
             return Err(Error::Cancelled);
         }
+        control.check()?;
+        if matches!(r, 0x35..=0x38) {
+            return Err(Error::AssertionPinPrerequisite { status: r });
+        }
         call(control, r)?;
         if (api.fido_assert_count)(assertion.p) != 1
             || (api.fido_assert_flags)(assertion.p, 0) & 5 != 5
