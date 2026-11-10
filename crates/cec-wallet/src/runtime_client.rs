@@ -6,6 +6,7 @@
 //! Each immutable request has direct opaque-file-ID lookup. There is no global
 //! record scan, all-history memory cache, or lifetime command-count limit.
 
+use crate::interactive_authority::{ActionClass, InteractiveAuthority, Session, WireAuthorization};
 use crate::runtime_ipc::{
     self, ReceivedSpendabilityPayload, ResponseCode, ResponseStatus, RuntimeRequest,
     RuntimeResponse, StatusPayload, TypedRuntimeCommand,
@@ -18,6 +19,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const RECORD_BYTES: usize = 128 * 1024;
@@ -40,6 +42,7 @@ pub enum ClientError {
     RuntimeRefused,
     PublicLimit,
     PublicBudget,
+    Authorization,
 }
 impl std::fmt::Display for ClientError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -57,6 +60,7 @@ impl std::fmt::Display for ClientError {
             Self::RuntimeRefused => "RUNTIME_CLIENT_RUNTIME_REFUSED",
             Self::PublicLimit => "RUNTIME_CLIENT_PUBLIC_STORAGE_LIMIT",
             Self::PublicBudget => "RUNTIME_CLIENT_PUBLIC_STORAGE_AUTHORITY",
+            Self::Authorization => "RUNTIME_CLIENT_INTERACTIVE_AUTHORIZATION",
         })
     }
 }
@@ -203,11 +207,28 @@ impl RetainedCommand {
     pub fn local_request_id(&self) -> &str {
         &self.record.local_request_id
     }
+    pub(crate) fn command(&self) -> &TypedRuntimeCommand {
+        &self.record.request.command
+    }
     pub fn command_id(&self) -> Option<&str> {
         self.record.request.command.command_id()
     }
     pub fn request_sha256_hex(&self) -> &str {
         &self.record.request_sha256_hex
+    }
+}
+
+#[derive(Clone)]
+struct ManagedSession {
+    authority: Arc<InteractiveAuthority>,
+    session: Session,
+    identity: [u8; 32],
+}
+impl ManagedSession {
+    fn check(&self) -> Result<()> {
+        self.authority
+            .check_session(&self.session)
+            .map_err(|_| ClientError::Authorization)
     }
 }
 
@@ -217,6 +238,7 @@ pub struct RuntimeClient {
     socket_hash: String,
     public_budget: Option<cec_swap_core::public_store::SharedRoleBudget>,
     protection: Option<crate::protected_records::SelectedRecordKey>,
+    managed: Option<ManagedSession>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -253,6 +275,7 @@ pub struct PrivateOutput {
     // Keep the created inode alive until publication, including after unlink.
     _original_file: File,
     protection: Option<crate::protected_records::SelectedRecordKey>,
+    managed: Option<ManagedSession>,
 }
 impl PrivateOutput {
     pub fn reserve(path: &Path, result: &OperatorResult) -> Result<Self> {
@@ -269,9 +292,10 @@ impl PrivateOutput {
             original,
             _original_file: original_file,
             protection: None,
+            managed: None,
         })
     }
-    pub fn reserve_protected(
+    pub(crate) fn reserve_protected(
         path: &Path,
         result: &OperatorResult,
         protection: crate::protected_records::SelectedRecordKey,
@@ -291,9 +315,13 @@ impl PrivateOutput {
             original,
             _original_file: original_file,
             protection: Some(protection),
+            managed: None,
         })
     }
     pub fn finish(self, result: &OperatorResult) -> Result<()> {
+        if let Some(managed) = &self.managed {
+            managed.check()?;
+        }
         let inner = encode(result).map_err(|_| ClientError::UnknownQueryOriginal)?;
         let bytes = match &self.protection {
             Some(p) => p
@@ -306,6 +334,9 @@ impl PrivateOutput {
                 .map_err(|_| ClientError::UnknownQueryOriginal)?,
             None => inner,
         };
+        if let Some(managed) = &self.managed {
+            managed.check()?;
+        }
         replace_file_inner(
             &self.path,
             &self.original,
@@ -426,15 +457,21 @@ struct ControlCancellation<'a> {
     socket: &'a Path,
     token: [u8; 32],
     armed: bool,
+    managed: Option<&'a RuntimeClient>,
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl Drop for ControlCancellation<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = runtime_ipc::call(
-                self.socket,
-                TypedRuntimeCommand::ControlCancel { token: self.token },
-            );
+            let command = TypedRuntimeCommand::ControlCancel { token: self.token };
+            match self.managed {
+                Some(client) => {
+                    let _ = client.managed_call(command, None);
+                }
+                None => {
+                    let _ = runtime_ipc::call(self.socket, command);
+                }
+            }
         }
         zeroize::Zeroize::zeroize(&mut self.token);
     }
@@ -476,7 +513,6 @@ fn control_generate_inner(
     destination: &Path,
     output: Option<ProtectedBinaryOutput>,
 ) -> Result<()> {
-    use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
     use rand_core::RngCore;
     let mut token = [0; 32];
     rand_core::OsRng
@@ -489,21 +525,49 @@ fn control_generate_inner(
         socket,
         token,
         armed: true,
+        managed: None,
     };
+    let bytes = collect_control_inner(request, preview_digest, token, |command, deadline| {
+        runtime_ipc::call_guarded(socket, command, || {
+            (std::time::Instant::now() < deadline)
+                .then_some(())
+                .ok_or(runtime_ipc::IpcError::Io)
+        })
+        .map_err(|error| match error {
+            runtime_ipc::IpcError::Io => ClientError::Io,
+            _ => ClientError::Invalid,
+        })
+    })?;
+    match output {
+        Some(output) => output.finish(&bytes)?,
+        None => PrivateControlOutput::write(destination, &bytes)?,
+    }
+    cancel.armed = false;
+    Ok(())
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn collect_control_inner(
+    request: crate::pndr_control::ControlRequest,
+    preview_digest: [u8; 32],
+    token: [u8; 32],
+    mut call: impl FnMut(TypedRuntimeCommand, Instant) -> Result<RuntimeResponse>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
     let deadline = std::time::Instant::now() + CONTROL_LIFETIME;
-    let started = runtime_ipc::call(
-        socket,
+    let started = call(
         TypedRuntimeCommand::ControlStart {
             request: request.clone(),
             preview_digest,
             token,
         },
+        deadline,
     );
     match started {
         // Delivery/reply loss cannot authorize another Start. Reconcile only
         // the exact original token; a retained refusal is still a refusal.
         Ok(response) if response.status == ResponseStatus::Unknown => (),
-        Err(runtime_ipc::IpcError::Io) => (),
+        Err(ClientError::Io | ClientError::UnknownQueryOriginal) => (),
         Err(_) => return Err(ClientError::Io),
         Ok(mut response) => {
             direct_disclosure_status(&response)?;
@@ -520,15 +584,7 @@ fn control_generate_inner(
         if std::time::Instant::now() >= deadline {
             return Err(ClientError::Deferred);
         }
-        let collected = runtime_ipc::call_guarded(
-            socket,
-            TypedRuntimeCommand::ControlCollect { token },
-            || {
-                (std::time::Instant::now() < deadline)
-                    .then_some(())
-                    .ok_or(runtime_ipc::IpcError::Io)
-            },
-        );
+        let collected = call(TypedRuntimeCommand::ControlCollect { token }, deadline);
         if std::time::Instant::now() >= deadline {
             return Err(ClientError::Deferred);
         }
@@ -537,7 +593,7 @@ fn control_generate_inner(
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
-            Err(runtime_ipc::IpcError::Io) => {
+            Err(ClientError::Io | ClientError::UnknownQueryOriginal) => {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
@@ -545,7 +601,7 @@ fn control_generate_inner(
             Ok(response) => response,
         };
         direct_disclosure_status(&response)?;
-        let job = response.control_job.take().ok_or(ClientError::Context)?;
+        let mut job = response.control_job.take().ok_or(ClientError::Context)?;
         if !job.valid_for(&token) || job.preview_digest != preview_digest {
             return Err(ClientError::Context);
         }
@@ -560,12 +616,7 @@ fn control_generate_inner(
                 {
                     return Err(ClientError::Context);
                 }
-                match output {
-                    Some(output) => output.finish(&job.attachment)?,
-                    None => PrivateControlOutput::write(destination, &job.attachment)?,
-                };
-                cancel.armed = false;
-                return Ok(());
+                return Ok(zeroize::Zeroizing::new(std::mem::take(&mut job.attachment)));
             }
             ControlJobState::Pending => std::thread::sleep(std::time::Duration::from_millis(50)),
             ControlJobState::Cancelled => return Err(ClientError::RuntimeRefused),
@@ -624,15 +675,21 @@ struct SnapshotCancellation<'a> {
     socket: &'a Path,
     token: [u8; 32],
     armed: bool,
+    managed: Option<&'a RuntimeClient>,
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl Drop for SnapshotCancellation<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = runtime_ipc::call(
-                self.socket,
-                TypedRuntimeCommand::SnapshotCancel { token: self.token },
-            );
+            let command = TypedRuntimeCommand::SnapshotCancel { token: self.token };
+            match self.managed {
+                Some(client) => {
+                    let _ = client.managed_call(command, None);
+                }
+                None => {
+                    let _ = runtime_ipc::call(self.socket, command);
+                }
+            }
         }
         zeroize::Zeroize::zeroize(&mut self.token);
     }
@@ -695,7 +752,6 @@ fn collect_snapshot(
     request: crate::pndr_snapshot::SnapshotRequest,
     preview_digest: [u8; 32],
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
     use rand_core::RngCore;
     let mut token = [0; 32];
     rand_core::OsRng
@@ -708,17 +764,31 @@ fn collect_snapshot(
         socket,
         token,
         armed: true,
+        managed: None,
     };
+    let result = collect_snapshot_inner(request, preview_digest, token, |command| {
+        runtime_ipc::call(socket, command).map_err(|_| ClientError::Io)
+    });
+    if result.is_ok() {
+        cancel.armed = false;
+    }
+    result
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn collect_snapshot_inner(
+    request: crate::pndr_snapshot::SnapshotRequest,
+    preview_digest: [u8; 32],
+    token: [u8; 32],
+    mut call: impl FnMut(TypedRuntimeCommand) -> Result<RuntimeResponse>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use crate::pndr_control::{CONTROL_LIFETIME, ControlJobState};
     let deadline = std::time::Instant::now() + CONTROL_LIFETIME;
-    let mut response = runtime_ipc::call(
-        socket,
-        TypedRuntimeCommand::SnapshotStart {
-            request: request.clone(),
-            preview_digest,
-            token,
-        },
-    )
-    .map_err(|_| ClientError::Io)?;
+    let mut response = call(TypedRuntimeCommand::SnapshotStart {
+        request: request.clone(),
+        preview_digest,
+        token,
+    })?;
     direct_disclosure_status(&response)?;
     let job = response.snapshot_job.take().ok_or(ClientError::Context)?;
     if !job.valid_for(&token)
@@ -731,9 +801,7 @@ fn collect_snapshot(
         if std::time::Instant::now() >= deadline {
             return Err(ClientError::Deferred);
         }
-        let mut response =
-            runtime_ipc::call(socket, TypedRuntimeCommand::SnapshotCollect { token })
-                .map_err(|_| ClientError::Io)?;
+        let mut response = call(TypedRuntimeCommand::SnapshotCollect { token })?;
         direct_disclosure_status(&response)?;
         let mut job = response.snapshot_job.take().ok_or(ClientError::Context)?;
         if !job.valid_for(&token) || job.preview_digest != preview_digest {
@@ -754,7 +822,6 @@ fn collect_snapshot(
                 {
                     return Err(ClientError::Context);
                 }
-                cancel.armed = false;
                 return Ok(zeroize::Zeroizing::new(std::mem::take(&mut job.bundle)));
             }
             ControlJobState::Pending => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -1033,6 +1100,19 @@ fn write_private_binary(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Narrow native export sink for the already encrypted fixed-snapshot envelope.
+/// The coordinator binds its destination and rechecks interaction before calling.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn write_native_encrypted_snapshot(path: &Path, ciphertext: &[u8]) -> Result<()> {
+    if ciphertext.len() <= 8
+        || ciphertext.len() > cec_disclosure::grant::MAX_GRANT_BYTES
+        || !ciphertext.starts_with(b"CECVAG01")
+    {
+        return Err(ClientError::Invalid);
+    }
+    write_private_binary(path, ciphertext)
+}
+
 /// A protected local binary result has an authenticated UNKNOWN reservation
 /// before owner work and replaces only that still-open inode.
 #[cfg(feature = "pndr-send-candidate")]
@@ -1282,21 +1362,242 @@ fn validate_confirmation_observation_response(
 }
 
 impl RuntimeClient {
+    /// Mandatory native session authority; only the coordinator can supply it.
+    pub(crate) fn open_protected_managed(
+        socket: &Path,
+        state: &Path,
+        protection: crate::protected_records::SelectedRecordKey,
+        authority: Arc<InteractiveAuthority>,
+        session: Session,
+    ) -> Result<Self> {
+        authority
+            .check_session(&session)
+            .map_err(|_| ClientError::Authorization)?;
+        let mut identity = [0; 32];
+        OsRng
+            .try_fill_bytes(&mut identity)
+            .map_err(|_| ClientError::Entropy)?;
+        Self::open_inner(
+            socket,
+            state,
+            None,
+            Some(protection),
+            Some(ManagedSession {
+                authority,
+                session,
+                identity,
+            }),
+        )
+    }
+
+    /// Process-local client binding; never persisted or accepted as authority.
+    pub(crate) fn managed_identity(&self) -> Result<[u8; 32]> {
+        self.check_live()?;
+        self.managed
+            .as_ref()
+            .map(|m| m.identity)
+            .ok_or(ClientError::Authorization)
+    }
+
+    pub(crate) fn check_live(&self) -> Result<()> {
+        if let Some(managed) = &self.managed {
+            managed.check()?;
+        }
+        Ok(())
+    }
+
+    fn check_delivery_authorization(
+        &self,
+        command: &TypedRuntimeCommand,
+        authorization: Option<&WireAuthorization>,
+    ) -> Result<()> {
+        let Some(managed) = &self.managed else {
+            return Ok(());
+        };
+        if crate::interactive_authority::classify(command) == ActionClass::Cleanup {
+            return Ok(());
+        }
+        managed.check()?;
+        match crate::interactive_authority::classify(command) {
+            ActionClass::Read => Ok(()),
+            ActionClass::Ordinary | ActionClass::Sensitive => {
+                let wire = authorization.ok_or(ClientError::Authorization)?;
+                managed
+                    .authority
+                    .check_runtime_grant(wire, command)
+                    .map_err(|_| ClientError::Authorization)
+            }
+            ActionClass::Cleanup => Ok(()),
+            ActionClass::Denied => Err(ClientError::Authorization),
+        }
+    }
+
+    fn call_runtime(&self, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
+        self.managed_call(command, None)
+    }
+
+    /// Native selected output adapters use this after binding their owned sink.
+    /// Mutations never mint approval here; the caller supplies the exact grant.
+    pub(crate) fn managed_call(
+        &self,
+        command: TypedRuntimeCommand,
+        authorization: Option<&WireAuthorization>,
+    ) -> Result<RuntimeResponse> {
+        self.managed_call_guarded(command, authorization, || Ok(()))
+    }
+
+    fn managed_call_guarded(
+        &self,
+        command: TypedRuntimeCommand,
+        authorization: Option<&WireAuthorization>,
+        mut guard: impl FnMut() -> runtime_ipc::Result<()>,
+    ) -> Result<RuntimeResponse> {
+        let Some(managed) = &self.managed else {
+            return runtime_ipc::call_guarded(&self.socket, command, guard)
+                .map_err(|_| ClientError::UnknownQueryOriginal);
+        };
+        let cleanup = crate::interactive_authority::classify(&command) == ActionClass::Cleanup;
+        if cleanup {
+            return runtime_ipc::call(&self.socket, command)
+                .map_err(|_| ClientError::UnknownQueryOriginal);
+        }
+        self.check_delivery_authorization(&command, authorization)?;
+        let read_wire;
+        let wire = match authorization {
+            Some(wire) => wire,
+            None => {
+                read_wire = managed
+                    .authority
+                    .session_wire(&managed.session)
+                    .map_err(|_| ClientError::Authorization)?;
+                &read_wire
+            }
+        };
+        let response = runtime_ipc::call_authorized_guarded(&self.socket, command, wire, || {
+            guard()?;
+            managed
+                .check()
+                .map_err(|_| runtime_ipc::IpcError::Permissions)
+        })
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        managed
+            .authority
+            .publish_session(&managed.session, || response)
+            .map_err(|_| ClientError::Authorization)
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn collect_control_authorized(
+        &self,
+        request: crate::pndr_control::ControlRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+        authorization: &WireAuthorization,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.managed_identity()?;
+        let mut cancel = ControlCancellation {
+            socket: &self.socket,
+            token,
+            armed: true,
+            managed: Some(self),
+        };
+        let mut start = true;
+        let result = collect_control_inner(request, preview_digest, token, |command, deadline| {
+            let wire = if start {
+                start = false;
+                Some(authorization)
+            } else {
+                None
+            };
+            self.managed_call_guarded(command, wire, || {
+                (Instant::now() < deadline)
+                    .then_some(())
+                    .ok_or(runtime_ipc::IpcError::Io)
+            })
+        });
+        self.check_live()?;
+        if result.is_ok() {
+            cancel.armed = false;
+        }
+        result
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn collect_snapshot_authorized(
+        &self,
+        request: crate::pndr_snapshot::SnapshotRequest,
+        preview_digest: [u8; 32],
+        token: [u8; 32],
+        authorization: &WireAuthorization,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.managed_identity()?;
+        let mut cancel = SnapshotCancellation {
+            socket: &self.socket,
+            token,
+            armed: true,
+            managed: Some(self),
+        };
+        let mut start = true;
+        let result = collect_snapshot_inner(request, preview_digest, token, |command| {
+            let wire = if start {
+                start = false;
+                Some(authorization)
+            } else {
+                None
+            };
+            self.managed_call(command, wire)
+        });
+        self.check_live()?;
+        if result.is_ok() {
+            cancel.armed = false;
+        }
+        result
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn write_native_control(&self, path: &Path, attachment: &[u8]) -> Result<()> {
+        self.managed_identity()?;
+        let key = self.protection.as_ref().ok_or(ClientError::Authorization)?;
+        self.check_live()?;
+        PrivateControlOutput::write_protected(path, attachment, key)
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn write_native_disclosure(&self, path: &Path, record: &[u8]) -> Result<()> {
+        self.managed_identity()?;
+        let key = self.protection.as_ref().ok_or(ClientError::Authorization)?;
+        self.check_live()?;
+        PrivateBinaryOutput::write_protected(path, record, key)
+    }
+
+    /// Reserve the final operator result with this same revocable projection.
+    pub fn reserve_output(&self, path: &Path, result: &OperatorResult) -> Result<PrivateOutput> {
+        self.check_live()?;
+        let mut output = match &self.protection {
+            Some(key) => PrivateOutput::reserve_protected(path, result, key.clone())?,
+            None => PrivateOutput::reserve(path, result)?,
+        };
+        output.managed = self.managed.clone();
+        self.check_live()?;
+        Ok(output)
+    }
+
     /// The daemon is admitted separately. This opens only client-private data.
     pub fn open(socket: &Path, state: &Path) -> Result<Self> {
-        Self::open_inner(socket, state, None, None)
+        Self::open_inner(socket, state, None, None, None)
     }
 
     /// Scoped custody supplied only after selected-account authentication.
-    pub fn open_protected(
+    pub(crate) fn open_protected(
         socket: &Path,
         state: &Path,
         protection: crate::protected_records::SelectedRecordKey,
     ) -> Result<Self> {
-        Self::open_inner(socket, state, None, Some(protection))
+        Self::open_inner(socket, state, None, Some(protection), None)
     }
     fn read_record(&self, path: &Path, maximum: usize) -> Result<Vec<u8>> {
-        match &self.protection {
+        self.check_live()?;
+        let bytes = match &self.protection {
             Some(p) => p
                 .open(
                     path,
@@ -1307,9 +1608,12 @@ impl RuntimeClient {
                 .map(|v| v.to_vec())
                 .map_err(|_| ClientError::Context),
             None => read_private_file(path, maximum),
-        }
+        }?;
+        self.check_live()?;
+        Ok(bytes)
     }
     fn new_record(&self, path: &Path, bytes: &[u8]) -> Result<Metadata> {
+        self.check_live()?;
         match &self.protection {
             Some(p) => {
                 let sealed = p
@@ -1320,12 +1624,14 @@ impl RuntimeClient {
                         RECORD_BYTES,
                     )
                     .map_err(|_| ClientError::Context)?;
+                self.check_live()?;
                 new_file_owned_inner(path, &sealed, true).map(|(_, m)| m)
             }
             None => new_file(path, bytes),
         }
     }
     fn replace_record(&self, path: &Path, original: &Metadata, bytes: &[u8]) -> Result<()> {
+        self.check_live()?;
         match &self.protection {
             Some(p) => {
                 let sealed = p
@@ -1336,6 +1642,7 @@ impl RuntimeClient {
                         RECORD_BYTES,
                     )
                     .map_err(|_| ClientError::Context)?;
+                self.check_live()?;
                 replace_file_inner(path, original, &sealed, true)
             }
             None => replace_own_file(path, original, bytes),
@@ -1349,7 +1656,7 @@ impl RuntimeClient {
         state: &Path,
         budget: cec_swap_core::public_store::SharedRoleBudget,
     ) -> Result<Self> {
-        Self::open_inner(socket, state, Some(budget), None)
+        Self::open_inner(socket, state, Some(budget), None, None)
     }
 
     fn open_inner(
@@ -1357,7 +1664,11 @@ impl RuntimeClient {
         state: &Path,
         public_budget: Option<cec_swap_core::public_store::SharedRoleBudget>,
         protection: Option<crate::protected_records::SelectedRecordKey>,
+        managed: Option<ManagedSession>,
     ) -> Result<Self> {
+        if let Some(gate) = &managed {
+            gate.check()?;
+        }
         let encoded = Self::encoded_context_inner(socket, state, protection.is_some())?;
         use std::os::unix::ffi::OsStrExt;
         let socket_hash = hash(socket.as_os_str().as_bytes());
@@ -1415,12 +1726,16 @@ impl RuntimeClient {
         {
             return Err(ClientError::Context);
         }
+        if let Some(gate) = &managed {
+            gate.check()?;
+        }
         Ok(Self {
             socket: socket.into(),
             state: state.into(),
             socket_hash,
             public_budget,
             protection,
+            managed,
         })
     }
 
@@ -1509,13 +1824,16 @@ impl RuntimeClient {
         Ok(self.state.join(format!("{id}.receipt.json")))
     }
     pub fn request_file(&self, retained: &RetainedCommand) -> Result<PathBuf> {
+        self.check_live()?;
         self.request_path(retained.local_request_id())
     }
     pub fn receipt_file(&self, retained: &RetainedCommand) -> Result<PathBuf> {
+        self.check_live()?;
         self.receipt_path(retained.local_request_id())
     }
 
     pub fn retain(&self, command: TypedRuntimeCommand) -> Result<RetainedCommand> {
+        self.check_live()?;
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(
             &command,
@@ -1603,6 +1921,7 @@ impl RuntimeClient {
             }
             return Err(error);
         }
+        self.check_live()?;
         Ok(RetainedCommand { record })
     }
 
@@ -1613,6 +1932,7 @@ impl RuntimeClient {
     }
 
     pub fn load(&self, local_request_id: &str) -> Result<RetainedCommand> {
+        self.check_live()?;
         private_directory(&self.state)?;
         let raw = self.read_record(&self.request_path(local_request_id)?, RECORD_BYTES)?;
         let record: RequestRecord =
@@ -1642,6 +1962,7 @@ impl RuntimeClient {
         {
             return Err(ClientError::Context);
         }
+        self.check_live()?;
         Ok(RetainedCommand { record })
     }
 
@@ -1656,6 +1977,24 @@ impl RuntimeClient {
 
     /// One delivery attempt per retained local action; no automatic retransmit.
     pub fn deliver_once(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
+        self.deliver_once_inner(retained, None)
+    }
+
+    /// An explicit exact approval is ephemeral and never changes retained bytes.
+    pub fn deliver_once_authorized(
+        &self,
+        retained: &RetainedCommand,
+        authorization: &WireAuthorization,
+    ) -> Result<RuntimeResponse> {
+        self.deliver_once_inner(retained, Some(authorization))
+    }
+
+    fn deliver_once_inner(
+        &self,
+        retained: &RetainedCommand,
+        authorization: Option<&WireAuthorization>,
+    ) -> Result<RuntimeResponse> {
+        self.check_delivery_authorization(retained.command(), authorization)?;
         let current = self.load(retained.local_request_id())?;
         if current.record.request_sha256_hex != retained.record.request_sha256_hex {
             return Err(ClientError::Context);
@@ -1726,7 +2065,8 @@ impl RuntimeClient {
             } => Some(plan.clone()),
             _ => None,
         };
-        let response = runtime_ipc::call(&self.socket, current.record.request.command)
+        let response = self
+            .managed_call(current.record.request.command, authorization)
             .unwrap_or_else(|_| unknown(retained.command_id()));
         #[cfg(feature = "pndr-local-network-candidate")]
         if let Some(plan) = confirmation_lookup {
@@ -1739,7 +2079,13 @@ impl RuntimeClient {
         let bytes = encode(&receipt).map_err(|_| ClientError::UnknownQueryOriginal)?;
         self.replace_record(&receipt_path, &original, &bytes)
             .map_err(|_| ClientError::UnknownQueryOriginal)?;
-        Ok(response)
+        match &self.managed {
+            Some(managed) => managed
+                .authority
+                .publish_session(&managed.session, || response)
+                .map_err(|_| ClientError::Authorization),
+            None => Ok(response),
+        }
     }
 
     pub fn query_original(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
@@ -1752,31 +2098,27 @@ impl RuntimeClient {
             if let crate::dpos_owner::Command::LookupConfirmation { plan } = operation {
                 // Repeat this exact informational read after a lost response.
                 // Never substitute Status or execute private Confirm effects.
-                let response = runtime_ipc::call(
-                    &self.socket,
-                    TypedRuntimeCommand::Staking {
+                let response = self
+                    .call_runtime(TypedRuntimeCommand::Staking {
                         operation: crate::dpos_owner::Command::LookupConfirmation {
                             plan: plan.clone(),
                         },
-                    },
-                )
-                .map_err(|_| ClientError::UnknownQueryOriginal)?;
+                    })
+                    .map_err(|_| ClientError::UnknownQueryOriginal)?;
                 validate_confirmation_observation_response(plan, &response)?;
                 return Ok(response);
             }
             // The encrypted owner's retained plans/candidates answer uncertainty.
             // Query never repeats preparation, proof dispatch or submission.
-            return runtime_ipc::call(
-                &self.socket,
-                TypedRuntimeCommand::Staking {
+            return self
+                .call_runtime(TypedRuntimeCommand::Staking {
                     operation: if operation.prepares_plan() {
                         operation.preparation_lookup().ok_or(ClientError::Invalid)?
                     } else {
                         crate::dpos_owner::Command::Status
                     },
-                },
-            )
-            .map_err(|_| ClientError::UnknownQueryOriginal);
+                })
+                .map_err(|_| ClientError::UnknownQueryOriginal);
         }
         let id = retained.command_id().ok_or(ClientError::Invalid)?;
         #[cfg(feature = "pndr-send-candidate")]
@@ -1791,15 +2133,13 @@ impl RuntimeClient {
             &current.record.request.command,
             TypedRuntimeCommand::ContactPayment { .. }
         ) {
-            return runtime_ipc::call(
-                &self.socket,
-                TypedRuntimeCommand::ContactPayment {
+            return self
+                .call_runtime(TypedRuntimeCommand::ContactPayment {
                     operation: crate::pndr_api::Command::Query {
                         command_id: id.into(),
                     },
-                },
-            )
-            .map_err(|_| ClientError::UnknownQueryOriginal);
+                })
+                .map_err(|_| ClientError::UnknownQueryOriginal);
         }
         self.command_status(id)
     }
@@ -1908,13 +2248,11 @@ impl RuntimeClient {
         if !continuation_allowed() {
             return Err(ClientError::UnknownQueryOriginal);
         }
-        let observation = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::Staking {
+        let observation = self
+            .call_runtime(TypedRuntimeCommand::Staking {
                 operation: crate::dpos_owner::Command::LookupConfirmation { plan: plan.clone() },
-            },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            })
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
         validate_confirmation_observation_response(&plan, &observation)?;
         if observation.status != ResponseStatus::Observed
             || observation.staking.as_ref().unwrap()["completed"] == true
@@ -1926,13 +2264,11 @@ impl RuntimeClient {
         if !continuation_allowed() {
             return Err(ClientError::UnknownQueryOriginal);
         }
-        let response = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::Staking {
+        let response = self
+            .call_runtime(TypedRuntimeCommand::Staking {
                 operation: crate::dpos_owner::Command::Confirm { plan: plan.clone() },
-            },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            })
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
         if response
             .staking
             .as_ref()
@@ -2084,13 +2420,11 @@ impl RuntimeClient {
         if terminal {
             return Ok(observed);
         }
-        let checked = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::Staking {
+        let checked = self
+            .call_runtime(TypedRuntimeCommand::Staking {
                 operation: crate::dpos_owner::Command::Check { plan: plan.clone() },
-            },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            })
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
         let candidate = checked.staking.as_ref().ok_or(ClientError::Context)?;
         if checked.status != ResponseStatus::Observed
             || checked.error_code.is_some()
@@ -2150,13 +2484,11 @@ impl RuntimeClient {
             }
             return Err(error);
         }
-        let response = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::Staking {
+        let response = self
+            .call_runtime(TypedRuntimeCommand::Staking {
                 operation: crate::dpos_owner::Command::Submit { plan: plan.clone() },
-            },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            })
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
         if matches!(
             response.status,
             ResponseStatus::Accepted | ResponseStatus::Observed
@@ -2177,28 +2509,22 @@ impl RuntimeClient {
     }
 
     pub fn command_status(&self, command_id: &str) -> Result<RuntimeResponse> {
-        runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::CommandStatus {
-                command_id: command_id.into(),
-            },
-        )
+        self.call_runtime(TypedRuntimeCommand::CommandStatus {
+            command_id: command_id.into(),
+        })
         .map_err(|_| ClientError::UnknownQueryOriginal)
     }
     pub fn status(&self) -> Result<RuntimeResponse> {
-        runtime_ipc::call(&self.socket, TypedRuntimeCommand::Status)
+        self.call_runtime(TypedRuntimeCommand::Status)
             .map_err(|_| ClientError::UnknownQueryOriginal)
     }
     /// Informational polling has no financial intent to retain. A lost reply
     /// leaves only this same read unresolved; callers must not infer completion.
     #[cfg(feature = "pndr-local-network-candidate")]
     pub fn staking_status(&self) -> Result<RuntimeResponse> {
-        runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::Staking {
-                operation: crate::dpos_owner::Command::Status,
-            },
-        )
+        self.call_runtime(TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Status,
+        })
         .map_err(|_| ClientError::UnknownQueryOriginal)
     }
     /// A real backend status DTO, never a default "synced" interpretation of
@@ -2237,11 +2563,9 @@ impl RuntimeClient {
         ) {
             return Err(ClientError::Invalid);
         }
-        let response = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::ContactPayment { operation },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        let response = self
+            .call_runtime(TypedRuntimeCommand::ContactPayment { operation })
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
         match response.status {
             ResponseStatus::Observed => response
                 .contact_payment
@@ -2264,11 +2588,8 @@ impl RuntimeClient {
         if !operation.valid() {
             return Err(ClientError::Invalid);
         }
-        runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::ContactPayment { operation },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)
+        self.call_runtime(TypedRuntimeCommand::ContactPayment { operation })
+            .map_err(|_| ClientError::UnknownQueryOriginal)
     }
 
     /// Retain the exact quote under a caller-stable ID before delivery. Obtain
@@ -2333,15 +2654,13 @@ impl RuntimeClient {
     ) -> Result<RuntimeResponse> {
         let original = self.validate_original_contact_attempt(retained)?;
         let command_id = original.command_id().ok_or(ClientError::Invalid)?;
-        let response = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::ContactPayment {
+        let response = self
+            .call_runtime(TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Continue {
                     command_id: command_id.into(),
                 },
-            },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            })
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
         if response
             .contact_payment
             .as_ref()
@@ -2419,15 +2738,13 @@ impl RuntimeClient {
         {
             return Err(ClientError::Context);
         }
-        let response = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::Swap {
+        let response = self
+            .call_runtime(TypedRuntimeCommand::Swap {
                 operation: crate::swap_owner::Command::Continue {
                     command_id: command_id.clone(),
                 },
-            },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            })
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
         if matches!(
             response.status,
             ResponseStatus::Accepted | ResponseStatus::Observed
@@ -2440,6 +2757,7 @@ impl RuntimeClient {
 
     #[cfg(feature = "pndr-send-candidate")]
     pub fn new_contact_command_id(&self) -> Result<String> {
+        self.check_live()?;
         random_id()
     }
 
@@ -2500,13 +2818,11 @@ impl RuntimeClient {
         self.retain(TypedRuntimeCommand::Sync)
     }
     pub fn received_spendability(&self, tx_id_hex: &str) -> Result<ReceivedSpendabilityPayload> {
-        let response = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::ReceivedSpendability {
+        let response = self
+            .call_runtime(TypedRuntimeCommand::ReceivedSpendability {
                 tx_id_hex: tx_id_hex.into(),
-            },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            })
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
         match response.status {
             ResponseStatus::Observed => response
                 .received_spendability
@@ -2523,7 +2839,13 @@ impl RuntimeClient {
         &self,
         selector: crate::pndr_disclosure::DisclosureSelector,
     ) -> Result<crate::pndr_disclosure::DisclosurePreview> {
-        disclosure_preview(&self.socket, selector)
+        let mut response =
+            self.call_runtime(TypedRuntimeCommand::DisclosurePreview { selector })?;
+        direct_disclosure_status(&response)?;
+        response
+            .disclosure_preview
+            .take()
+            .ok_or(ClientError::Context)
     }
     #[cfg(feature = "pndr-send-candidate")]
     pub fn disclosure_export(
@@ -2532,6 +2854,10 @@ impl RuntimeClient {
         preview_digest: [u8; 32],
         destination: &Path,
     ) -> Result<()> {
+        self.check_live()?;
+        if self.managed.is_some() {
+            return Err(ClientError::Authorization);
+        }
         match &self.protection {
             Some(p) => disclosure_export_protected(
                 &self.socket,
@@ -2551,6 +2877,11 @@ impl RuntimeClient {
     }
     pub fn stop(&self) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::Stop)
+    }
+
+    /// Cleanup remains available after revocation, with no private disk reads.
+    pub fn emergency_stop(&self) -> Result<RuntimeResponse> {
+        self.call_runtime(TypedRuntimeCommand::Stop)
     }
 }
 
@@ -2618,6 +2949,98 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn managed_client_requires_exact_approval_and_revokes_private_boundaries() {
+        let fixture = Fixture::new();
+        let key = protected_key(&fixture);
+        let state = fixture.directory.join("state");
+        let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let stamp = authority.authentication_stamp().unwrap();
+        let session = authority.open_session_if(&stamp).unwrap();
+        let client = RuntimeClient::open_protected_managed(
+            &fixture.socket(),
+            &state,
+            key.clone(),
+            authority.clone(),
+            session.clone(),
+        )
+        .unwrap();
+        let retained = client.pause().unwrap();
+        let canonical = encode(&retained.record.request).unwrap();
+        let request_path = client.request_file(&retained).unwrap();
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        let original = fs::read(&request_path).unwrap();
+        assert!(matches!(
+            client.deliver_once(&retained),
+            Err(ClientError::Authorization)
+        ));
+        assert!(!receipt_path.exists());
+        assert!(
+            !state
+                .join(format!("{}.delivery.lock", retained.local_request_id()))
+                .exists()
+        );
+        let wrong_preview = authority
+            .preview_runtime(&session, &TypedRuntimeCommand::Resume)
+            .unwrap();
+        let wrong = authority
+            .approve_ordinary(&session, &wrong_preview)
+            .unwrap();
+        assert!(matches!(
+            client.deliver_once_authorized(&retained, &wrong),
+            Err(ClientError::Authorization)
+        ));
+        assert!(!receipt_path.exists());
+        let preview = authority
+            .preview_runtime(&session, retained.command())
+            .unwrap();
+        let wire = authority.approve_ordinary(&session, &preview).unwrap();
+        let result = OperatorResult::before_delivery(&client, &retained).unwrap();
+        let output_path = fixture.directory.join("managed-result");
+        let output = client.reserve_output(&output_path, &result).unwrap();
+        let output_before = fs::read(&output_path).unwrap();
+        // Missing IPC still retains the original exact UNKNOWN before dispatch.
+        assert!(matches!(
+            client
+                .deliver_once_authorized(&retained, &wire)
+                .unwrap()
+                .status,
+            ResponseStatus::Unknown
+        ));
+        assert_eq!(fs::read(&request_path).unwrap(), original);
+        assert_eq!(encode(&retained.record.request).unwrap(), canonical);
+        let receipt_before = fs::read(&receipt_path).unwrap();
+        authority.revoke();
+        assert!(matches!(client.pause(), Err(ClientError::Authorization)));
+        assert!(matches!(
+            client.load(retained.local_request_id()),
+            Err(ClientError::Authorization)
+        ));
+        assert!(client.status().is_err());
+        assert!(client.query_original(&retained).is_err());
+        assert!(matches!(
+            output.finish(&result),
+            Err(ClientError::Authorization)
+        ));
+        assert_eq!(fs::read(&output_path).unwrap(), output_before);
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+        assert_eq!(fs::read(&request_path).unwrap(), original);
+        let stamp = authority.authentication_stamp().unwrap();
+        let fresh = authority.open_session_if(&stamp).unwrap();
+        let reopened =
+            RuntimeClient::open_protected_managed(&fixture.socket(), &state, key, authority, fresh)
+                .unwrap();
+        assert_eq!(
+            reopened
+                .load(retained.local_request_id())
+                .unwrap()
+                .request_sha256_hex(),
+            retained.request_sha256_hex()
+        );
+        assert!(client.load(retained.local_request_id()).is_err());
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    }
+
     #[test]
     fn protected_client_unknown_reopen_retains_inner_original_and_refuses_missing_receipt_redelivery()
      {

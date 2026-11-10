@@ -184,6 +184,78 @@ struct Policy {
     paused: bool,
     generation: u64,
 }
+fn owner_policy_id(network: Id, genesis: Id, owner: Id) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-PNDR-S25-OWNER-POLICY\x01");
+    hash.update(network);
+    hash.update(genesis);
+    hash.update(owner);
+    hash.finalize().into()
+}
+fn load_owner_policy(store: &mut crate::wallet_store::WalletStore, id: Id) -> Result<Policy> {
+    let policy = match store.runtime_job_record(id)? {
+        Some(raw) => serde_json::from_slice::<Policy>(&raw).map_err(|_| WalletError::Artifact)?,
+        None => Policy {
+            schema: "cec-pndr-s25-owner-policy-v1".into(),
+            paused: false,
+            generation: 0,
+        },
+    };
+    if policy.schema != "cec-pndr-s25-owner-policy-v1" {
+        return Err(WalletError::Artifact);
+    }
+    Ok(policy)
+}
+pub(crate) fn read_owner_policy(
+    store: &mut crate::wallet_store::WalletStore,
+    network: Id,
+    genesis: Id,
+    owner: Id,
+) -> Result<(bool, u64)> {
+    let p = load_owner_policy(store, owner_policy_id(network, genesis, owner))?;
+    Ok((p.paused, p.generation))
+}
+pub(crate) fn set_owner_paused(
+    store: &mut crate::wallet_store::WalletStore,
+    network: Id,
+    genesis: Id,
+    owner: Id,
+    expected_generation: u64,
+    paused: bool,
+) -> Result<()> {
+    let id = owner_policy_id(network, genesis, owner);
+    let mut p = load_owner_policy(store, id)?;
+    if p.generation != expected_generation {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    p.paused = paused;
+    p.generation = p.generation.checked_add(1).ok_or(WalletError::Limit)?;
+    let bytes = serde_json::to_vec(&p).map_err(|_| WalletError::Artifact)?;
+    store.runtime_job_write(id, &bytes, false)
+}
+#[cfg(test)]
+static CONFIRMED_RESERVATION_HOLD: std::sync::Mutex<
+    Option<([u8; 16], Arc<std::sync::atomic::AtomicBool>)>,
+> = std::sync::Mutex::new(None);
+/// A single exact test request can stop after genuine durable reservation,
+/// without dispatching a proof or changing any production admission rule.
+#[cfg(test)]
+pub(crate) fn test_hold_confirmed(command: [u8; 16]) -> Arc<std::sync::atomic::AtomicBool> {
+    let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *CONFIRMED_RESERVATION_HOLD.lock().unwrap() = Some((command, signal.clone()));
+    signal
+}
+#[cfg(test)]
+fn test_confirmed_held(command: [u8; 16]) -> bool {
+    let held = CONFIRMED_RESERVATION_HOLD.lock().unwrap();
+    if let Some((id, signal)) = held.as_ref() {
+        if *id == command {
+            signal.store(true, std::sync::atomic::Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Begin,
@@ -366,6 +438,8 @@ enum RequestWork {
     Discovery,
 }
 pub(crate) struct PndrOwnerBackend {
+    authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
+    authorization: Option<crate::interactive_authority::WireAuthorization>,
     wallet: WalletV2,
     view: VerifiedIncremental,
     contact: ContactRuntime,
@@ -1288,7 +1362,12 @@ mod protection_responsiveness_tests {
             ),
         ] {
             let (reply, observed) = mpsc::sync_channel(1);
-            lane.send(ActorMessage { command, reply }).unwrap();
+            lane.send(ActorMessage {
+                command,
+                reply,
+                authorization: None,
+            })
+            .unwrap();
             assert!(
                 observed
                     .recv_timeout(Duration::from_secs(1))
@@ -1306,6 +1385,12 @@ mod protection_responsiveness_tests {
     }
 }
 impl PndrOwnerBackend {
+    pub(crate) fn require_authority(
+        &mut self,
+        gate: Arc<crate::interactive_authority::InteractiveAuthority>,
+    ) {
+        self.authority = Some(gate);
+    }
     pub(crate) fn new(
         mut wallet: WalletV2,
         mut view: VerifiedIncremental,
@@ -1409,27 +1494,16 @@ impl PndrOwnerBackend {
         };
         wallet.store.private_transport_pin(private)?;
         wallet.refresh_view(&mut view)?;
-        let mut hash = Sha256::new();
-        hash.update(b"CEC-PNDR-S25-OWNER-POLICY\x01");
-        hash.update(contact.context.network);
-        hash.update(contact.context.genesis);
-        hash.update(contact.own_root);
-        let policy_id = hash.finalize().into();
-        let policy = match wallet.store.runtime_job_record(policy_id)? {
-            Some(raw) => {
-                serde_json::from_slice::<Policy>(&raw).map_err(|_| WalletError::Artifact)?
-            }
-            None => Policy {
-                schema: "cec-pndr-s25-owner-policy-v1".into(),
-                paused: false,
-                generation: 0,
-            },
-        };
-        if policy.schema != "cec-pndr-s25-owner-policy-v1" {
-            return Err(WalletError::Artifact);
-        }
+        let policy_id = owner_policy_id(
+            contact.context.network,
+            contact.context.genesis,
+            contact.own_root,
+        );
+        let policy = load_owner_policy(&mut wallet.store, policy_id)?;
         // Reopen never infers permission to sign or release from a retained row.
         Ok(Self {
+            authority: None,
+            authorization: None,
             wallet,
             view,
             contact,
@@ -4203,6 +4277,14 @@ impl Backend for PndrOwnerBackend {
             && !self.request_discover_requested
             && self.discovery_counts.is_none()
     }
+    fn authorization_gate(
+        &self,
+    ) -> Option<Arc<crate::interactive_authority::InteractiveAuthority>> {
+        self.authority.clone()
+    }
+    fn set_authorization(&mut self, wire: Option<crate::interactive_authority::WireAuthorization>) {
+        self.authorization = wire;
+    }
     fn execute(
         &mut self,
         request: RuntimeRequest,
@@ -4308,6 +4390,14 @@ impl Backend for PndrOwnerBackend {
             }
             return Err(terminal_backend_error("execute_before_refresh", &error));
         }
+        // Refresh above may wait on the selected CURRENT service. Consume exact
+        // authority only after it returns, immediately before real admission.
+        if self.authority.as_ref().is_some_and(|gate| {
+            gate.admit_runtime(self.authorization.as_ref(), &request.command)
+                .is_err()
+        }) {
+            return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+        }
         let result = self.commands(request.command);
         if recovery_targeted && result.is_err() {
             // A refused attempt on the authorized command also exhausts the
@@ -4357,6 +4447,9 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         pool: Pool,
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
+        if self.authority.as_ref().is_some_and(|gate| !gate.active()) {
+            return Ok(None);
+        }
         // Expiry clears queued witnesses even while ordinary proof work is paused.
         self.control_jobs.expire();
         self.snapshot_jobs.expire();
@@ -4506,6 +4599,10 @@ impl Backend for PndrOwnerBackend {
                     }
                 }
                 if pending.phase != Phase::ProofReady {
+                    return Ok(None);
+                }
+                #[cfg(test)]
+                if test_confirmed_held(pending.operation.command) {
                     return Ok(None);
                 }
                 let capacity = proof_stage("PREFLIGHT_BEFORE_DISPATCH", || {
@@ -4951,6 +5048,10 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
     ) -> std::result::Result<Apply, ActorError> {
+        if self.authority.as_ref().is_some_and(|gate| !gate.active()) {
+            self.cancel_all_durable(DeferReason::Stopping)?;
+            return Ok(Apply::StaleRetained);
+        }
         if ticket.scope == TicketScope::Snapshot {
             let mut jobs = std::mem::take(&mut self.snapshot_jobs);
             jobs.apply_worker(ticket, result, self);
@@ -5329,6 +5430,22 @@ impl Backend for PndrOwnerBackend {
         // Results arriving during pause remain bound and may be retained by the
         // actor. Stop invalidates tickets, preserving all durable locks/bytes.
         if reason == DeferReason::Stopping {
+            #[cfg(test)]
+            if let Some(pending) = &self.pending {
+                let mut held = CONFIRMED_RESERVATION_HOLD.lock().unwrap();
+                if held
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == pending.operation.command)
+                {
+                    held.take();
+                }
+            }
+            // Lock uses the same safe deferral without persisting Pause. Retire
+            // process-local scan requests so unlock cannot restart old scans.
+            self.discover_requested = false;
+            self.request_discover_requested = false;
+            self.discovery_counts = None;
+            self.last_discovery = None;
             self.owner_recovery = None;
             self.inflight = None;
             #[cfg(feature = "pndr-local-network-candidate")]
@@ -5339,6 +5456,8 @@ impl Backend for PndrOwnerBackend {
             self.staking_inflight = None;
             let work = self.request_work.take();
             self.defer_request_work(work);
+            self.discover_requested = false;
+            self.request_discover_requested = false;
             self.defer_pending(&WalletError::RecoveryGuarded);
         }
         Ok(())

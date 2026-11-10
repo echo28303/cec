@@ -20,8 +20,9 @@ owner/storage consumers. `initialize` remains pre-recovery;
 `enroll → protect → save_recovery` reaches checked material before `start`.
 `SelectedOwner` contains only selected account authority. Actual same-account
 restore and password reopening retain original signed authority and guards.
-S02 must add unlock/action grants; no new GUI transport or secret getter is
-provided by S01B. Runtime and recovery evidence remain scoped to the selected
+S02 now supplies the native unlock/action boundary described in
+[LOCAL-CUSTODY](LOCAL-CUSTODY.md#s02-native-interaction-and-exact-actions); no visual
+GUI or ordinary secret getter is added. Runtime and recovery evidence remain scoped to the selected
 local fixture in the S01B support summary.
 
 ## Callable surfaces and build boundaries
@@ -126,6 +127,8 @@ client data for an already admitted daemon. `contact_payment(Command)` handles
 contact inspection/verification, quotes/estimates, activity and request inspection.
 It refuses financial Confirm/Supply/Contribute/Reserve/Continue/CreateRequest and
 Discover; use the retained-command methods or `discover_contact_payments(32)`.
+For a managed S02 session, VerifyContact and Discover also require the retained
+exact-command approval path; the read convenience methods do not supply consent.
 The Discover DTO validates 1–32, but the current owner handler executes exactly
 `MAX_ACTIVITY == 32`; it is not arbitrary-page discovery. Receiving bundles
 come from protected setup; `VerifyContact` is an explicit trust event, not
@@ -373,8 +376,8 @@ S01–S08 are implemented staged foundations, not a consumer-ready wallet. DevV1
 source and vectors remain stable; freeze decisions must preserve the exact
 committed byte contract or introduce a reviewed new version. W04/W05 S01A/S01B
 local password, selected owner and original recovery custody are implemented.
-S02 unlock/action grants,
-hardware/passkey adapters, recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
+S02 native unlock/action grants are implemented; hardware/passkey adapters,
+recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
 and real-fund use are not qualified/authorized by S09.
 
 At the selected support baseline:
@@ -413,5 +416,47 @@ S01B recovery retains the existing archive boundary: owner-local Pause policy,
 client receipts, optional annotations and observation caches are not added to the
 financial recovery archive. Source Pause survives normal password reopen; a
 reconstructed owner with no policy sidecar starts with the existing unpaused
-default. S02 must explicitly decide post-recovery access/policy before granting
-interactive operation, while preserving originals, UNKNOWN and current floors.
+default. S02 requires fresh recovered-owner authentication and an exact explicit native
+Start displaying that actual policy, with ordinary Pause available first. Original
+commands, UNKNOWN and current floors remain unchanged.
+
+
+## S03 factor adapter handoff from S02
+
+Use `native_session::NativeWallet` as the application owner. Call `begin_open`
+before presenting a factor prompt and register its OpeningLifecycle immediately.
+The consuming NativeOpening methods perform authentication and atomic publication;
+raw synchronous factories are crate-private. Raw SelectedOwner
+construction and consumers are crate-private. The host selects the actual
+account/context, starts the owner explicitly, and receives only opaque native
+session/preview/action/consumer handles plus reviewed private projections.
+Ordinary payments approve the full current command once under a live session;
+sensitive outputs use their native destination-bound preview and fresh CURRENT
+factor. `WireAuthorization` is opaque, has no public Serde implementation and
+cannot authorize a changed action or destination. Do not bridge a raw RuntimeResponse
+union wholesale to a renderer; fixed outputs stay in their native consumers.
+
+Future factor adapters must complete the same original challenge/session/config
+binding after actual enrolled-method verification. Cancellation, unavailable
+hardware and failed authentication must leave another valid session intact.
+The gate rechecks CURRENT and interactive generation after asynchronous work;
+late success cannot undo Lock. Do not create a recently-authenticated timer,
+replace exact approval with factor success, expose prospective factor bytes, or
+use a renderer boolean to call the authenticated native path. S03 must implement
+its real enrollment/verification; a named unsupported factor is denied today.
+
+Bind native lifecycle notifications to `NativeLifecycle::notify` immediately,
+including while a factor prompt is open; service `finish_pending_cleanup` and
+respect cleanup status. Multiple wallet windows are counted natively. Default
+session timers remain absent. The current tests exercise the adapter and native
+Linux processes; actual OS event/clipboard subscriptions require their own
+observed evidence. A trusted secret sink must be finite, nonblocking, avoid gate
+reentry, close reveal on revoke and conditionally clean only its own clipboard
+content. Native output/Observer/annotation close methods free ephemeral handles
+without deleting retained private evidence.
+
+Normal reopen uses original client records and query-first continuation. It
+never treats missing replies, locked windows or failed prompts as cancellation,
+refund or authority for replacement IDs. Recovery remains existing-vault dependent;
+only fresh authenticated recovered selection plus actual-policy preview and
+explicit Start admits new interaction. Pause is a separate operational choice.

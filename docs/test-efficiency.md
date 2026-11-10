@@ -161,10 +161,14 @@ Use an optimized caller/verifier for the genuine NAM lifecycle. Repeated debug
 profile/genesis preparation took roughly 130–170 seconds before owner work;
 this is startup evidence, not proof-generation timing. `--release` reuses the
 compatible target and keeps the same authenticated public material and protocol
-bounds. The verifier tmpfs ceiling is 18 GiB to satisfy the unchanged minimum
-17,933,074,432-byte restore maintenance reserve; actual archive input stays
-bounded at 64 MiB. Check host memory headroom before launch and keep the reserve
-check intact.
+bounds. The verifier tmpfs ceiling is 20 GiB: the unchanged initial maintenance
+reserve is 17,933,074,432 bytes, and one ordinary reservation's completion
+allowance raises the requirement to 20,973,223,936 bytes. The former 18 GiB limit
+rejected that otherwise valid candidate; a stopped comparison of the exact
+archive through the original verifier confirmed acceptance at 20 GiB. Actual
+archive input stays bounded at 64 MiB and tmpfs allocates only written pages.
+Check host memory headroom before launch and keep the reserve checks intact;
+larger obligations still refuse if they exceed the finite workspace.
 Do not repeat the unchanged KDF benchmark for owner/record integration.
 
 S01B restore invocations select a 900-second watchdog beneath the unchanged
@@ -187,3 +191,34 @@ endpoint so the pinned provider's original/output namespace check remains intact
 A reconstructed account uses the existing default for owner-local Pause policy;
 that non-rooted encrypted sidecar is not in the native recovery archive. Verify
 source Pause across its normal password reopen separately from recovered policy.
+
+### S02 session and ordinary-reservation fixture
+
+`scripts/wallet-w04-w05-s02.py --roles /absolute/s02-roles.json --storage
+/absolute/cec/.local/s02-build/NEW --seconds 3600` selects one fresh native case.
+The storage directory must be absent. Its distinct S02 permit authenticates
+12000 ms blocks and five-block epochs; the fixed S01B logical sandbox namespace
+is only an ABI, backed by new private state and new identities. Never repin or
+reset an earlier S01B/S02 attempt. The controller preserves encrypted backing
+and private service runtime after teardown, including successful runs.
+
+The case obtains a real quote, admits the exact retained Confirm and reaches
+actual durable input reservation before a test-only scheduling latch stops
+proof dispatch. It locks/joins, reopens and queries the original, checking that
+intent, input locks, request and receipt remain unchanged. This demonstrates
+session admission and reservation preservation, not a proof or payment campaign.
+The same selected owner covers scoped view/recovery export and encrypted
+Observer-corruption refusal, plus the real selected public-repair wrapper, before
+actor startup. The separate `--case recovered-start` case uses its own fresh
+storage and exercises actual restore/FENCE, current authentication, reconstructed
+policy display and explicit Start. Run it for changes to that boundary; it is
+not a prerequisite for unrelated ordinary-payment edits.
+
+Use optimized wallet-test and verifier roles with explicit per-role source
+provenance. Rebuild changed roles only; unchanged provider/private/history/Go
+helpers retain their original immutable build identities after checking their
+actual consumed source and locks. The provider audit-reuse baseline and all
+fresh audits, authority, response limits and WAL requirements above still apply.
+Keep the 3300-second inner and 3600-second outer budgets; diagnose the first
+failed stage before any new attempt. A missed completion report after real
+reservation calls for reconciliation of that original, not another Confirm.

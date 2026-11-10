@@ -1508,7 +1508,7 @@ impl ProtectedSetup {
     }
     /// Commit independent operational keys and the actual original backend
     /// credential before any dependent delivery factors or authority records.
-    pub fn enroll(
+    pub(crate) fn enroll(
         &mut self,
         current: Credential<'_>,
         binding: &AccountBinding,
@@ -1605,7 +1605,7 @@ impl ProtectedSetup {
     }
     /// Reauthenticate the same Catalog receipt and setup intent. Current signed
     /// financial progress is checked by the storage/service opening engine.
-    pub fn selected_owner(
+    pub(crate) fn selected_owner(
         &self,
         current: Credential<'_>,
         binding: &AccountBinding,
@@ -1654,7 +1654,7 @@ impl ProtectedSetup {
 
     /// Reauthenticate retained vault/Catalog and the actual saved encrypted kit.
     /// This does not read the original financial wallet or keyring.
-    pub fn recovery_custody(
+    pub(crate) fn recovery_custody(
         &self,
         current: Credential<'_>,
         binding: &AccountBinding,
@@ -1673,9 +1673,31 @@ impl ProtectedSetup {
         selected.check_saved_recovery()?;
         Ok(selected)
     }
+    /// Exact native Restore admission already occurred. Issue only the selected
+    /// leaf so the coordinator can drop master custody before the unchanged
+    /// restore engine's saved-kit semantic worker and financial effects.
+    pub(crate) fn recovery_custody_for_action(
+        &self,
+        current: Credential<'_>,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<SelectedOwner> {
+        self.vault
+            .authenticate_current(current.unlock())
+            .map_err(vault_error)?;
+        let data = self.load()?;
+        self.authenticate_selected(&data, binding, request, env)?;
+        let selected = self.issue(&data, binding)?;
+        if !selected.enrolled {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(selected)
+    }
+
     /// Password reopen of the actual completed same-account restore. Current
     /// signed writer authority and encrypted financial state are rechecked on open.
-    pub fn selected_recovered_owner(
+    pub(crate) fn selected_recovered_owner(
         &self,
         current: Credential<'_>,
         binding: &AccountBinding,
@@ -1708,7 +1730,7 @@ impl ProtectedSetup {
     }
     /// Select one durable same-account recovery destination before creating it.
     /// Loss of an already-created destination is guarded, never a fresh restore.
-    pub fn prepare_restore_records(
+    pub(crate) fn prepare_restore_records(
         &mut self,
         current: Credential<'_>,
         binding: &AccountBinding,
@@ -1877,7 +1899,7 @@ impl SelectedOwner {
         })
     }
     /// Challenge real service protection and bind the original receiving routes.
-    pub fn protect(
+    pub(crate) fn protect(
         &self,
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
@@ -1895,7 +1917,7 @@ impl SelectedOwner {
     }
     /// Open the same selected owner for bounded local storage operations. This
     /// acquires the existing financial writer and rechecks live signed authority.
-    pub fn open_current(
+    pub(crate) fn open_current(
         &self,
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
@@ -1935,7 +1957,7 @@ impl SelectedOwner {
             },
         })
     }
-    pub fn save_recovery(
+    pub(crate) fn save_recovery(
         &self,
         enrollment: &setup::ProtectedEnrollment,
         output: &Path,
@@ -1996,6 +2018,151 @@ impl SelectedOwner {
         )?;
         Ok(report)
     }
+    /// Exact authenticated saved recovery source, without returning kit material.
+    /// The hash remains native correlation data and grants no recovery authority.
+    pub(crate) fn saved_recovery_binding(&self) -> Result<Id> {
+        let selection_raw = self.read(&self.directory.join("saved-recovery-selection"), 8192)?;
+        let selection: SavedSelection =
+            serde_json::from_slice(&selection_raw).map_err(|_| WalletError::RecoveryGuarded)?;
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-S02-SAVED-RECOVERY-v1");
+        hash.update(self.interaction_scope());
+        hash.update(selection_raw.as_slice());
+        for (path, maximum) in [
+            (
+                &selection.kit,
+                3 * 1024 * 1024 + crate::protected_records::OVERHEAD,
+            ),
+            (&selection.card, 233 + crate::protected_records::OVERHEAD),
+        ] {
+            // Selected path admission is mandatory even for these ciphertexts.
+            if !path.starts_with(&self.directory) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            setup::private_directory(path.parent().ok_or(WalletError::Permissions)?)?;
+            let bytes = Zeroizing::new(crate::secret_store::read_private(path, maximum)?);
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes.as_slice());
+        }
+        Ok(hash.finalize().into())
+    }
+
+    /// Rewrap only the saved original kit/card for this selected account. The
+    /// current path-bound envelope format permits destinations under this same
+    /// authenticated custody root; this is not a portable plaintext export.
+    pub(crate) fn export_saved_recovery(
+        &self,
+        expected_source: Id,
+        output: &Path,
+        card: &Path,
+        validate_destination: impl Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
+        if self.saved_recovery_binding()? != expected_source || output == card {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_saved_recovery()?;
+        let selection: SavedSelection = serde_json::from_slice(
+            &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        let trust = crate::pndr_recovery_kit::KitTrust {
+            original: self.original.0,
+            receive_root: self.secrets[128..160].try_into().unwrap(),
+            change_root: self.secrets[192..224].try_into().unwrap(),
+            required_until: selection.until,
+            transport: crate::pndr_recovery_kit::TransportMode::Off,
+        };
+        self.with_kit_custody(&trust, |custody| {
+            use crate::protected_records::{OVERHEAD, RecordPurpose};
+            let paths = [
+                (
+                    &selection.kit,
+                    output,
+                    RecordPurpose::RecoveryKit,
+                    3 * 1024 * 1024,
+                ),
+                (&selection.card, card, RecordPurpose::RecoveryCard, 233),
+            ];
+            // Refuse either existing/substituted destination before publishing.
+            for (_, destination, _, maximum) in &paths {
+                validate_destination(destination)?;
+                custody
+                    .records
+                    .validate_path(destination, *maximum)
+                    .map_err(|_| WalletError::RecoveryGuarded)?;
+                if fs::symlink_metadata(destination).is_ok() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            for (source, destination, purpose, maximum) in paths {
+                let saved = Zeroizing::new(crate::secret_store::read_private(
+                    source,
+                    maximum + OVERHEAD,
+                )?);
+                let plain = custody
+                    .records
+                    .open(source, purpose, &saved, maximum)
+                    .map_err(|_| WalletError::Encryption)?;
+                let sealed = custody
+                    .records
+                    .seal(destination, purpose, &plain, maximum)
+                    .map_err(|_| WalletError::Encryption)?;
+                validate_destination(destination)?;
+                write_metadata(destination, &sealed)?;
+            }
+            // Success still requires the original semantic/worker saved-file check.
+            crate::pndr_recovery_kit::SoftwareRecoveryKitV1::check_protected(
+                custody,
+                &crate::pndr_recovery_kit::ArchiveWorkerPin {
+                    path: selection.worker.clone(),
+                    sha256: selection.worker_sha,
+                },
+                output,
+                card,
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Bind recovery to this actual saved original, never a caller-selected
+    /// replacement file or current-device reconstruction.
+    pub(crate) fn check_native_recovery_request(
+        &self,
+        request: &crate::pndr_owner_restore::OwnerRestoreRequest,
+        card: &Path,
+    ) -> Result<()> {
+        let selection: SavedSelection = serde_json::from_slice(
+            &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        if request.kit.kit != selection.kit
+            || card != selection.card
+            || request.kit.worker.path != selection.worker
+            || request.kit.worker.sha256 != selection.worker_sha
+            || request.kit.trust.required_until != selection.until
+            || request.kit.trust.transport != crate::pndr_recovery_kit::TransportMode::Off
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for name in [
+            "protection-context",
+            "saved-kit-exported",
+            "saved-kit-checked",
+        ] {
+            if self.read(&self.directory.join(name), 32)?.as_slice() != selection.context {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        if self
+            .read(&self.directory.join("protection-ready"), 32)?
+            .as_slice()
+            != Sha256::digest(self.original.0).as_slice()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.with_kit_custody(&request.kit.trust, |_| Ok(()))
+    }
+
     #[cfg(test)]
     pub(crate) fn retained_recovery_trust(&self) -> Result<crate::pndr_recovery_kit::KitTrust> {
         self.check_saved_recovery()?;
@@ -2055,7 +2222,7 @@ impl SelectedOwner {
     }
     /// Durable readiness after this genuine protection handle and actual saved
     /// encrypted material have been checked. This is not a future health promise.
-    pub fn protection_status(
+    pub(crate) fn protection_status(
         &self,
         enrollment: &setup::ProtectedEnrollment,
     ) -> Result<setup::SetupStatus> {
@@ -2214,10 +2381,11 @@ impl SelectedOwner {
             )?,
         )
     }
-    pub fn start(
-        self,
+    pub(crate) fn start_managed(
+        &self,
         config: crate::pndr_owner_runtime::OwnerRuntimeConfig,
         deadline: Instant,
+        authority: std::sync::Arc<crate::interactive_authority::InteractiveAuthority>,
     ) -> crate::pndr_owner_runtime::Result<crate::pndr_owner_runtime::OwnerRuntimeHandle> {
         (if self.restored.is_some() {
             self.restored_check_ready()
@@ -2225,9 +2393,34 @@ impl SelectedOwner {
             self.check_saved_recovery()
         })
         .map_err(|_| crate::pndr_owner_runtime::Error::PrivateState)?;
-        crate::pndr_owner_runtime::OwnerRuntimeHandle::start_protected(config, self, deadline)
+        crate::pndr_owner_runtime::OwnerRuntimeHandle::start_protected(
+            config, self, deadline, authority,
+        )
     }
-    pub fn runtime_client(
+    #[cfg(test)]
+    pub(crate) fn start(
+        self,
+        config: crate::pndr_owner_runtime::OwnerRuntimeConfig,
+        deadline: Instant,
+    ) -> crate::pndr_owner_runtime::Result<crate::pndr_owner_runtime::OwnerRuntimeHandle> {
+        let authority = crate::interactive_authority::InteractiveAuthority::new(
+            self.interaction_scope(),
+            true,
+            [0; 32],
+        )
+        .map_err(|_| crate::pndr_owner_runtime::Error::PrivateState)?;
+        self.start_managed(config, deadline, authority)
+    }
+    pub(crate) fn interaction_scope(&self) -> Id {
+        let mut h = Sha256::new();
+        h.update(b"CEC-S02-Selected-Interaction-v1");
+        h.update(self.vault_id);
+        h.update(self.association);
+        h.update(self.context);
+        h.update(self.request_digest);
+        h.finalize().into()
+    }
+    pub(crate) fn runtime_client(
         &self,
         socket: &Path,
         state: &Path,

@@ -45,6 +45,7 @@ fn fixture_with_commission(
         selected_policy,
         Fixture::new(public[0]),
         None,
+        None,
     )
     .0
 }
@@ -56,6 +57,7 @@ pub(crate) fn fixture_with_shared(public: &[Id; 4], artifacts: Arc<Artifacts>) -
         false,
         None,
         Fixture::new_with_artifacts(public[0], artifacts),
+        None,
         None,
     )
     .0
@@ -81,7 +83,28 @@ pub(crate) fn fixture_with_native_keys_and_plan(
         None,
         Fixture::new_with_artifacts(public[0], artifacts),
         Some(native),
+        None,
     )
+}
+/// Assign the existing 1000-atomic liquid allocation prospectively, before
+/// genesis and partition authorization are signed. No monetary totals change.
+pub(crate) fn fixture_with_native_keys_and_liquid_owner(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    liquid_owner: Id,
+) -> Fixture {
+    fixture_from_base(
+        public,
+        false,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        Some(FieldBytes::new(liquid_owner).unwrap()),
+    )
+    .0
 }
 fn fixture_from_base(
     public: &[Id; 4],
@@ -91,12 +114,18 @@ fn fixture_from_base(
     selected_policy: Option<ResourcePolicy>,
     base: Fixture,
     native_keys: Option<&[SigningKey; 4]>,
+    liquid_owner: Option<FieldBytes>,
 ) -> (Fixture, gp::Plan) {
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
     let original = base.genesis.allocations();
     let mut allocations = original.allocations().to_vec();
     for a in &mut allocations {
+        if a.asset == NATIVE && a.ordinal == 0 {
+            if let Some(owner) = liquid_owner {
+                a.owner = owner;
+            }
+        }
         if a.asset == NATIVE && a.ordinal == 1 {
             a.amount = 30 * gp::TRILLION - 1000;
         }

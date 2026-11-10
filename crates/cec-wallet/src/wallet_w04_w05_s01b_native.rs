@@ -34,10 +34,10 @@ mod signed_fixture;
 
 const AUTHORIZATION_SCHEMA: &str = "cec-wallet-w04-w05-s01b-local-network-authorization-v1";
 const HISTORY_ADDRESS: &str = "127.0.0.1:29201";
-fn root() -> &'static Path {
+pub(crate) fn root() -> &'static Path {
     Path::new(binding::RUN_ROOT)
 }
-fn random() -> Id {
+pub(crate) fn random() -> Id {
     let mut value = [0; 32];
     OsRng.fill_bytes(&mut value);
     value
@@ -51,10 +51,10 @@ fn id(value: &Value) -> Id {
         .try_into()
         .unwrap()
 }
-fn directory(path: &Path) {
+pub(crate) fn directory(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
 }
-fn write(path: &Path, bytes: &[u8]) {
+pub(crate) fn write(path: &Path, bytes: &[u8]) {
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -65,7 +65,7 @@ fn write(path: &Path, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
     file.sync_all().unwrap();
 }
-fn save(path: &Path, value: &Value) {
+pub(crate) fn save(path: &Path, value: &Value) {
     write(path, &serde_json::to_vec(value).unwrap());
 }
 fn tmpfs(path: &Path) {
@@ -87,7 +87,7 @@ fn retained_runtime_resume() -> bool {
     .into_iter()
     .any(|name| std::env::var(name).as_deref() == Ok("1"))
 }
-fn isolation() {
+pub(crate) fn isolation() {
     assert_eq!(std::env::var("CEC_S01B_ISOLATED").as_deref(), Ok("1"));
     assert!(unsafe { libc::getpid() } <= 2);
     tmpfs(Path::new("/"));
@@ -132,14 +132,17 @@ impl Role {
         }
     }
 }
-fn roles() -> BTreeMap<String, Role> {
+pub(crate) fn roles() -> BTreeMap<String, Role> {
+    selected_roles("cec-wallet-w04-w05-s01b-artifacts-v1")
+}
+pub(crate) fn selected_roles(schema: &str) -> BTreeMap<String, Role> {
     let path = PathBuf::from(
         std::env::var_os("CEC_S01B_ROLES").expect("explicit current artifact selection"),
     );
     let bytes = fs::read(path).unwrap();
     assert!(bytes.len() <= 262144);
     let selected: Selection = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(selected.schema, "cec-wallet-w04-w05-s01b-artifacts-v1");
+    assert_eq!(selected.schema, schema);
     assert!(!selected.source_files_sha256.is_empty());
     for role in selected.roles.values() {
         assert!(role.path.is_absolute());
@@ -381,6 +384,12 @@ impl NativeFixture {
     /// generic Go signed-history driver is used with a freshly authenticated
     /// 12-second/five-block profile; no S07/S06 runtime permit is reused.
     pub(crate) fn build(roles: BTreeMap<String, Role>, owner: Id) -> Self {
+        Self::build_kind(roles, owner, false)
+    }
+    pub(crate) fn build_s02(roles: BTreeMap<String, Role>, owner: Id) -> Self {
+        Self::build_kind(roles, owner, true)
+    }
+    fn build_kind(roles: BTreeMap<String, Role>, owner: Id, s02: bool) -> Self {
         let native = root().join("native");
         directory(&native);
         let public = native.join("public");
@@ -392,11 +401,35 @@ impl NativeFixture {
             .each_ref()
             .map(|key| key.verifying_key().to_bytes());
         let artifacts = Arc::new(cec_nam::proof::Artifacts::derive().unwrap());
-        let mut fixture = financial_fixture::financial_handover::fixture_with_native_keys(
-            &public_keys,
-            artifacts.clone(),
-            &native_keys,
-        );
+        let mut fixture = if s02 {
+            financial_fixture::financial_handover::fixture_with_native_keys_and_liquid_owner(
+                &public_keys,
+                artifacts.clone(),
+                &native_keys,
+                owner,
+            )
+        } else {
+            financial_fixture::financial_handover::fixture_with_native_keys(
+                &public_keys,
+                artifacts.clone(),
+                &native_keys,
+            )
+        };
+        if s02 {
+            let opening = fixture.genesis.opening(0).unwrap();
+            assert_eq!(opening.owner.bytes(), owner);
+            assert_eq!(opening.amount, 1000);
+        }
+        let binding_schema = if s02 {
+            cec_core::pndr_wallet_s02_binding::SCHEMA
+        } else {
+            binding::SCHEMA
+        };
+        let authorization_schema = if s02 {
+            cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA
+        } else {
+            AUTHORIZATION_SCHEMA
+        };
         drop(cec_keys);
         let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
         descriptor["schema_version"] = json!("cec-network-dpos-s06-local-v3");
@@ -438,10 +471,14 @@ impl NativeFixture {
                 )
             })
             .collect::<serde_json::Map<_, _>>();
-        let selected = json!({"schema_version":binding::SCHEMA,"restored_owner_root":binding::RESTORED_OWNER_ROOT,
+        let selected = json!({"schema_version":binding_schema,"restored_owner_root":binding::RESTORED_OWNER_ROOT,
             "capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
             "owners":[{"owner":"alice","owner_key_hex":hex::encode(owner),"owner_root":binding::OWNER_ROOT,"endpoint_root":root().join("p")}],"workers":workers});
-        binding::verify(&selected).unwrap();
+        if s02 {
+            cec_core::pndr_wallet_s02_binding::verify(&selected).unwrap();
+        } else {
+            binding::verify(&selected).unwrap();
+        }
         let validators_root = native.join("validators");
         directory(&validators_root);
         let nodes = initial.descriptor().members().iter().enumerate().map(|(index, member)| {
@@ -480,7 +517,7 @@ impl NativeFixture {
             "policy":hex::encode(fixture.trust.genesis.policy),"descriptor":hex::encode(fixture.trust.descriptor)}),
         );
         let context = initial.context();
-        let authorization = json!({"schema_version":AUTHORIZATION_SCHEMA,"run_id":hex::encode(&random()[..16]),
+        let authorization = json!({"schema_version":authorization_schema,"run_id":hex::encode(&random()[..16]),
             "network_id_hex":hex::encode(context.network),"config_hash_hex":hex::encode(context.config),
             "genesis_hash_hex":hex::encode(initial.genesis_hash()),"engine_genesis_sha256_hex":initialized["genesis_sha256"],
             "proof_profile_id_hex":hex::encode(artifacts.identity()),"genesis_artifact_hex":hex::encode(fixture.trust.genesis.artifact),
@@ -546,9 +583,9 @@ impl NativeFixture {
         let history_trust = native.join("history-trust");
         save(
             &history_trust,
-            &json!({"schema":crate::pndr_owner_restore::WALLET_S01B_HISTORY_SOURCE_SCHEMA,
+            &json!({"schema":if s02 { crate::pndr_owner_restore::WALLET_S02_HISTORY_SOURCE_SCHEMA } else { crate::pndr_owner_restore::WALLET_S01B_HISTORY_SOURCE_SCHEMA },
             "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,
-                "profile":"wallet-w04-w05-s01b-local-v1", "source":{"schema":crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA,
+                "profile":if s02 { "wallet-w04-w05-s02-local-v1" } else { "wallet-w04-w05-s01b-local-v1" }, "source":{"schema":crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA,
                 "engine_genesis_sha256_hex":hex::encode(genesis.engine_sha256()),"address":HISTORY_ADDRESS},
                 "genesis_artifact_hex":hex::encode(fixture.trust.genesis.artifact),"proof_hex":hex::encode(fixture.trust.genesis.proof),
                 "policy_hex":hex::encode(fixture.trust.genesis.policy),"descriptor_hex":hex::encode(fixture.trust.descriptor),
@@ -620,7 +657,7 @@ impl NativeFixture {
     }
 }
 
-struct ServiceProcess(
+pub(crate) struct ServiceProcess(
     Child,
     PathBuf,
     crate::protected_records::SelectedRecordKey,
@@ -774,7 +811,10 @@ fn selected_pin(
     }
 }
 impl NativeFixture {
-    fn services(&self, selected: &crate::protected_setup::SelectedOwner) -> ServiceProcess {
+    pub(crate) fn services(
+        &self,
+        selected: &crate::protected_setup::SelectedOwner,
+    ) -> ServiceProcess {
         let resume = retained_runtime_resume();
         let staging = root().join("w");
         if !resume {
@@ -846,7 +886,10 @@ impl NativeFixture {
         );
         process
     }
-    fn history_service(&self, selected: &crate::protected_setup::SelectedOwner) -> ServiceProcess {
+    pub(crate) fn history_service(
+        &self,
+        selected: &crate::protected_setup::SelectedOwner,
+    ) -> ServiceProcess {
         let manifest = self.history.join("manifest.json");
         let digest = hex::encode(hash(&fs::read(&manifest).unwrap()));
         let label = if retained_runtime_resume() {
@@ -876,7 +919,7 @@ impl NativeFixture {
         }
         process
     }
-    fn settings(
+    pub(crate) fn settings(
         &self,
         selected: &crate::protected_setup::SelectedOwner,
     ) -> crate::pndr_owner_runtime::ServiceSettings {
@@ -898,7 +941,7 @@ impl NativeFixture {
             "archive_verifier":self.roles["verifier"].pin(),"envelope_worker":self.roles["envelope"].pin(),"provider_worker":self.roles["provider"].pin(),
             "current_discovery_worker":self.roles["current_discovery"].pin(),"required_until":112+cec_core::pndr_publication::S28Local::FUNDED_SECONDS-1})).unwrap()
     }
-    fn config(
+    pub(crate) fn config(
         &self,
         selected: &crate::protected_setup::SelectedOwner,
         card: &crate::pndr_recovery_kit::KitTrust,
@@ -987,7 +1030,7 @@ fn audit_durable(selected: &crate::protected_setup::SelectedOwner) {
         .unwrap();
 }
 
-fn healthy(report: &crate::pndr_owner_runtime::OwnerRuntimeReport) {
+pub(crate) fn healthy(report: &crate::pndr_owner_runtime::OwnerRuntimeReport) {
     assert!(matches!(
         report.outcome,
         crate::pndr_owner_runtime::OwnerOutcome::Stopped

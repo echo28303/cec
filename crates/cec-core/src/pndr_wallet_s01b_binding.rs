@@ -21,13 +21,18 @@ pub fn restored_owner_root(root: &Path) -> Option<PathBuf> {
 }
 
 pub fn verify(value: &Value) -> Result<Binding> {
+    verify_layout(value, SCHEMA)
+}
+
+/// Shared exact sandbox layout; each caller retains its own permit purpose.
+pub(crate) fn verify_layout(value: &Value, schema: &str) -> Result<Binding> {
     let mut original = value.clone();
     let fields = original.as_object_mut().ok_or(Error::Malformed)?;
     if fields
         .remove("schema_version")
         .as_ref()
         .and_then(Value::as_str)
-        != Some(SCHEMA)
+        != Some(schema)
         || fields
             .remove("restored_owner_root")
             .as_ref()

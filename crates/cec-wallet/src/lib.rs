@@ -23,12 +23,15 @@ pub mod dpos_p7_journey;
 pub mod fee_estimator;
 pub mod financial_custody;
 mod indexed_store;
+pub mod interactive_authority;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 mod local_vault;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_native;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_session;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
@@ -101,6 +104,20 @@ mod wallet_v2;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s01b_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s02_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s02_recovery_native;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;

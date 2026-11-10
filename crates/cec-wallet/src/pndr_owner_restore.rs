@@ -581,7 +581,9 @@ impl RecoveryProfile {
     }
     fn from_history(profile: &str) -> Option<Self> {
         match profile {
-            "wallet-w04-w05-s01b-local-v1" => Some(Self::WalletW04W05S01b),
+            "wallet-w04-w05-s01b-local-v1" | "wallet-w04-w05-s02-local-v1" => {
+                Some(Self::WalletW04W05S01b)
+            }
             "dpos-p10-local-v1" => Some(Self::ReserveP10),
             "dpos-p11-local-v1" => Some(Self::ShareP11),
             _ => None,
@@ -693,6 +695,14 @@ impl RecoveryProfile {
             | Self::SwapsS04R14
             | Self::SwapsS04R15
             | Self::SwapsS04R16 => cec_core::pndr_swaps_s04_binding::verify(value),
+            // These two separately authenticated purposes deliberately share
+            // the exact isolated layout. Unknown purposes still fail the strict
+            // S01B decoder; no input is converted or treated as legacy DATA.
+            Self::WalletW04W05S01b
+                if value["schema_version"] == cec_core::pndr_wallet_s02_binding::SCHEMA =>
+            {
+                cec_core::pndr_wallet_s02_binding::verify(value)
+            }
             Self::WalletW04W05S01b => cec_core::pndr_wallet_s01b_binding::verify(value),
             Self::ReserveP10 => cec_core::pndr_p10_binding::verify(value),
             Self::ShareP11 => cec_core::pndr_p11_binding::verify(value),
@@ -757,7 +767,7 @@ impl RecoveryProfile {
     pub(crate) fn history(self, raw: &[u8], original: &[u8; 160]) -> Result<P10HistorySourceV1> {
         match self {
             Self::WalletW04W05S01b => {
-                let value = WalletS01bHistorySourceV1::decode(raw, original)?;
+                let value = decode_protected_wallet_history(raw, original)?;
                 Ok(P10HistorySourceV1 {
                     schema: value.schema,
                     history: value.history,
@@ -3409,11 +3419,14 @@ fn restore_mode(
     )?;
     let nam = current_history.profile == "nam-local-v1";
     let s12 = current_history.profile == "nam-s12-local-v1";
-    let s01b = current_history.profile == "wallet-w04-w05-s01b-local-v1";
-    if s01b != protected.is_some() {
+    let protected_wallet = matches!(
+        current_history.profile.as_str(),
+        "wallet-w04-w05-s01b-local-v1" | "wallet-w04-w05-s02-local-v1"
+    );
+    if protected_wallet != protected.is_some() {
         return restore_stage("RESTORE_EARLY_GUARD", Err(WalletError::RecoveryGuarded));
     }
-    let s06 = current_history.profile == "dpos-s06-local-v3" || s01b;
+    let s06 = current_history.profile == "dpos-s06-local-v3" || protected_wallet;
     let swaps_s04 = current_history.profile == "swaps-s04-local-v1";
     let swaps_s05 = current_history.profile == "swaps-s05-local-v1";
     let swaps_s06 = current_history.profile == "swaps-s06-local-v1";
@@ -3738,7 +3751,7 @@ fn restore_mode(
     // path reaches the report/actor only after genuine verification completes.
     let pages = if let Some(pages) = imported_replay_pages {
         pages
-    } else if s06 && !s01b && resume_writer {
+    } else if s06 && !protected_wallet && resume_writer {
         s06_replay_pages(&request.destination, true)?
     } else if (recovery || nam) && resume_writer {
         // Cache location DATA only. The provider FENCE/currentness, exact
@@ -4668,7 +4681,7 @@ fn restore_mode(
                 .collect(),
         )
     };
-    if s06 && !s01b {
+    if s06 && !protected_wallet {
         restore_stage(
             "S06_MIXED_SUFFIX_AUDIT",
             crate::wallet_store::pndr_recovery::audit_s06_mixed_recovery(
@@ -4760,7 +4773,7 @@ fn restore_mode(
             })(&mut reopened.store, &mut reopened_view, &genesis),
         )?;
     }
-    if s06 && !s01b {
+    if s06 && !protected_wallet {
         restore_stage(
             "S06_MIXED_DISK_AUDIT",
             crate::wallet_store::pndr_recovery::audit_s06_mixed_recovery(
@@ -6192,8 +6205,41 @@ pub struct WalletS01bHistorySourceV1 {
     pub history_helper_sha256_hex: String,
     pub binding: serde_json::Value,
 }
+pub const WALLET_S02_HISTORY_SOURCE_SCHEMA: &str =
+    "cec-pndr-original-wallet-w04-w05-s02-history-source-v1";
 pub const WALLET_S01B_HISTORY_SOURCE_SCHEMA: &str =
     "cec-pndr-original-wallet-w04-w05-s01b-history-source-v1";
+/// Closed dispatch for the two authenticated protected-wallet purposes sharing
+/// one isolated layout. Each keeps its own history/profile/permit binding.
+fn decode_protected_wallet_history(
+    raw: &[u8],
+    original: &[u8; 160],
+) -> Result<NamS12HistorySourceV1> {
+    if raw.len() > MAX_HISTORY_SOURCE_BYTES {
+        return Err(WalletError::Limit);
+    }
+    let value: NamS12HistorySourceV1 =
+        serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+    match value.schema.as_str() {
+        WALLET_S02_HISTORY_SOURCE_SCHEMA => validate_original_pair_history(
+            &value,
+            original,
+            WALLET_S02_HISTORY_SOURCE_SCHEMA,
+            "wallet-w04-w05-s02-local-v1",
+            cec_core::pndr_wallet_s02_binding::verify,
+        )?,
+        WALLET_S01B_HISTORY_SOURCE_SCHEMA => validate_original_pair_history(
+            &value,
+            original,
+            WALLET_S01B_HISTORY_SOURCE_SCHEMA,
+            "wallet-w04-w05-s01b-local-v1",
+            cec_core::pndr_wallet_s01b_binding::verify,
+        )?,
+        _ => return Err(WalletError::Network),
+    }
+    Ok(value)
+}
+
 impl WalletS01bHistorySourceV1 {
     pub fn decode(raw: &[u8], original: &[u8; 160]) -> Result<Self> {
         if raw.len() > MAX_HISTORY_SOURCE_BYTES {
@@ -6493,8 +6539,10 @@ impl CurrentHistorySourceV2 {
         if schema["schema"] == SWAPS_S04_HISTORY_SOURCE_SCHEMA {
             return Ok(SwapsS04HistorySourceV1::decode(raw, original)?.history);
         }
-        if schema["schema"] == WALLET_S01B_HISTORY_SOURCE_SCHEMA {
-            return Ok(WalletS01bHistorySourceV1::decode(raw, original)?.history);
+        if schema["schema"] == WALLET_S02_HISTORY_SOURCE_SCHEMA
+            || schema["schema"] == WALLET_S01B_HISTORY_SOURCE_SCHEMA
+        {
+            return Ok(decode_protected_wallet_history(raw, original)?.history);
         }
         if schema["schema"] == DPOS_S06_HISTORY_SOURCE_SCHEMA {
             return Ok(DposS06HistorySourceV3::decode(raw, original)?.history);
@@ -6518,6 +6566,7 @@ impl CurrentHistorySourceV2 {
                 | "nam-s12-local-v1"
                 | "dpos-s06-local-v3"
                 | "wallet-w04-w05-s01b-local-v1"
+                | "wallet-w04-w05-s02-local-v1"
                 | "swaps-s04-local-v1"
                 | "swaps-s05-local-v1"
                 | "swaps-s06-local-v1"
@@ -6561,6 +6610,7 @@ impl CurrentHistorySourceV2 {
                     | "dpos-p11-local-v1"
                     | "dpos-s06-local-v3"
                     | "wallet-w04-w05-s01b-local-v1"
+                    | "wallet-w04-w05-s02-local-v1"
                     | "swaps-s04-local-v1"
                     | "swaps-s05-local-v1"
                     | "swaps-s06-local-v1"
@@ -6583,6 +6633,7 @@ impl CurrentHistorySourceV2 {
         let s10 = self.profile == "nam-s10-local-v1";
         let s12 = self.profile == "nam-s12-local-v1";
         let s01b = self.profile == "wallet-w04-w05-s01b-local-v1";
+        let s02 = self.profile == "wallet-w04-w05-s02-local-v1";
         let s06 = self.profile == "dpos-s06-local-v3";
         let swaps_s04 = self.profile == "swaps-s04-local-v1";
         let swaps_s05 = self.profile == "swaps-s05-local-v1";
@@ -6592,7 +6643,9 @@ impl CurrentHistorySourceV2 {
         let p9 = self.profile == "dpos-p9-local-v1";
         let p10 = self.profile == "dpos-p10-local-v1";
         let p11 = self.profile == "dpos-p11-local-v1";
-        let expected_schema = if s01b {
+        let expected_schema = if s02 {
+            cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA
+        } else if s01b {
             "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
         } else if swaps_s06 {
             "cec-swaps-s06-local-network-authorization-v1"
@@ -6629,6 +6682,7 @@ impl CurrentHistorySourceV2 {
                         || s12
                         || s06
                         || s01b
+                        || s02
                         || swaps_s04
                         || swaps_s05
                         || swaps_s06
@@ -6646,7 +6700,10 @@ impl CurrentHistorySourceV2 {
         {
             return Err(WalletError::Network);
         }
-        if s01b {
+        if s02 {
+            cec_core::pndr_wallet_s02_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+        } else if s01b {
             cec_core::pndr_wallet_s01b_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
         } else if swaps_s06 {
@@ -6768,6 +6825,53 @@ mod original_i5_history_tests {
                 serde_json::json!(cec_api::encode(&cec_core::cj::encode(&wrong).unwrap()));
             assert!(decode(&changed).is_err());
         }
+        let layout = RecoveryProfile::from_destination(Path::new(RESTORED_OWNER_ROOT)).unwrap();
+        let mut s02 = valid.clone();
+        s02["schema"] = serde_json::json!(WALLET_S02_HISTORY_SOURCE_SCHEMA);
+        s02["history"]["profile"] = serde_json::json!("wallet-w04-w05-s02-local-v1");
+        s02["binding"]["schema_version"] =
+            serde_json::json!(cec_core::pndr_wallet_s02_binding::SCHEMA);
+        let mut s02_permit = permit.clone();
+        s02_permit["schema_version"] =
+            serde_json::json!(cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA);
+        s02_permit["pndr_binding"] = s02["binding"].clone();
+        s02["history"]["local_authorization_b64"] =
+            serde_json::json!(cec_api::encode(&cec_core::cj::encode(&s02_permit).unwrap()));
+        let s02_raw = serde_json::to_vec(&s02).unwrap();
+        assert!(layout.history(&s02_raw, &original).is_ok());
+        assert!(layout.binding(&s02["binding"]).is_ok());
+        assert!(CurrentHistorySourceV2::decode(&s02_raw, &original).is_ok());
+        assert!(
+            decode(&s02).is_err(),
+            "S01B-specific decoder accepted S02 purpose"
+        );
+        assert!(
+            layout
+                .history(&serde_json::to_vec(&valid).unwrap(), &original)
+                .is_ok()
+        );
+        let mut mixed = s02.clone();
+        mixed["schema"] = serde_json::json!(WALLET_S01B_HISTORY_SOURCE_SCHEMA);
+        assert!(
+            layout
+                .history(&serde_json::to_vec(&mixed).unwrap(), &original)
+                .is_err()
+        );
+        let mut mixed = s02.clone();
+        mixed["history"]["local_authorization_b64"] =
+            valid["history"]["local_authorization_b64"].clone();
+        assert!(
+            layout
+                .history(&serde_json::to_vec(&mixed).unwrap(), &original)
+                .is_err()
+        );
+        let mut mixed = s02;
+        mixed["binding"] = valid["binding"].clone();
+        assert!(
+            layout
+                .history(&serde_json::to_vec(&mixed).unwrap(), &original)
+                .is_err()
+        );
         let mut changed = valid;
         changed["binding"]["owners"][0]["owner_root"] =
             serde_json::json!(format!("{RUN_ROOT}/w/p"));

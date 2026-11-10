@@ -120,6 +120,7 @@ fn local_api_endpoint(
                     | "cec-swaps-s05-local-network-authorization-v1"
                     | "cec-dpos-s06-local-network-authorization-v3"
                     | "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+                    | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
                     | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
@@ -222,6 +223,12 @@ impl CheckedLocalSelection {
                 cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
                 if permit.manifest()["schema_version"]
+                    == "cec-wallet-w04-w05-s02-local-network-authorization-v1"
+                {
+                    cec_core::pndr_wallet_s02_binding::verify(&permit.manifest()["pndr_binding"])
+                        .map_err(|_| Error::Configuration)?;
+                    "cec-wallet-w04-w05-s02-local-network-authorization-v1"
+                } else if permit.manifest()["schema_version"]
                     == "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
                 {
                     cec_core::pndr_wallet_s01b_binding::verify(&permit.manifest()["pndr_binding"])
@@ -779,7 +786,7 @@ fn check_selected_runtime_workers_with_custody(
     }
     if recovery && config.restored_indexed_directory.is_some() {
         if let Some(selected) = custody.filter(|selected| selected.restored_inputs().is_some()) {
-            check_protected_s01b_restored_runtime(genesis, config, selected)?;
+            check_protected_wallet_restored_runtime(genesis, config, selected)?;
         } else {
             let layout = crate::pndr_owner_services::recovery_same_pair_restore_layout;
             let restored = layout(
@@ -832,11 +839,30 @@ fn check_selected_runtime_workers_with_custody(
     Ok(())
 }
 
+/// The two named protected-wallet purposes share one isolated layout. The
+/// authorization purpose and its binding must agree; unknown or mixed inputs
+/// never select a predecessor/legacy interpretation.
+#[cfg(feature = "pndr-local-network-candidate")]
+fn protected_wallet_binding(
+    manifest: &serde_json::Value,
+) -> Result<cec_core::pndr_wallet_s01b_binding::Binding> {
+    match manifest["schema_version"].as_str() {
+        Some("cec-wallet-w04-w05-s01b-local-network-authorization-v1") => {
+            cec_core::pndr_wallet_s01b_binding::verify(&manifest["pndr_binding"])
+        }
+        Some(cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA) => {
+            cec_core::pndr_wallet_s02_binding::verify(&manifest["pndr_binding"])
+        }
+        _ => return Err(Error::Configuration),
+    }
+    .map_err(|_| Error::Configuration)
+}
+
 /// The completed protected restore has its own authenticated geometry and
 /// encrypted original inputs. Only its issued capability can select this route;
 /// caller-declared restored paths never alter the legacy reconstruction checks.
 #[cfg(feature = "pndr-local-network-candidate")]
-fn check_protected_s01b_restored_runtime(
+fn check_protected_wallet_restored_runtime(
     genesis: &ApplicationGenesis,
     config: &OwnerRuntimeConfig,
     selected: &dyn ProtectedRuntimeCustody,
@@ -848,14 +874,10 @@ fn check_protected_s01b_restored_runtime(
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    if !descriptor.dpos_s06_local()
-        || permit.manifest()["schema_version"]
-            != "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
-    {
+    if !descriptor.dpos_s06_local() {
         return Err(Error::Configuration);
     }
-    let binding = cec_core::pndr_wallet_s01b_binding::verify(&permit.manifest()["pndr_binding"])
-        .map_err(|_| Error::Configuration)?;
+    let binding = protected_wallet_binding(permit.manifest())?;
     let dest = Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT);
     let inputs = dest.join("owner");
     if selected.directory() != dest
@@ -902,9 +924,21 @@ fn check_protected_s01b_restored_runtime(
     let raw = selected
         .read_pin(&pin, crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES)
         .map_err(|_| Error::Configuration)?;
-    let history = crate::pndr_owner_restore::WalletS01bHistorySourceV1::decode(&raw, &original)
+    let history = crate::pndr_owner_restore::RecoveryProfile::from_destination(dest)
+        .and_then(|layout| layout.history(&raw, &original))
         .map_err(|_| Error::Configuration)?;
-    if history.binding != permit.manifest()["pndr_binding"]
+    let original_authorization = history
+        .history
+        .authorization()
+        .map_err(|_| Error::Configuration)?;
+    let original_permit = cec_core::cj::parse(
+        &original_authorization,
+        crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+    )
+    .map_err(|_| Error::Configuration)?;
+    protected_wallet_binding(&original_permit)?;
+    if original_permit["schema_version"] != permit.manifest()["schema_version"]
+        || original_permit["pndr_binding"] != permit.manifest()["pndr_binding"]
         || config.history_helper.path != history.history_helper_path
         || config.history_helper.sha256_hex != history.history_helper_sha256_hex
     {
@@ -1159,14 +1193,24 @@ fn check_runtime_writer_context(
             .ok_or(Error::Configuration)?;
         if selected.directory() != config.owner_root
             || !descriptor.dpos_s06_local()
-            || permit.manifest()["schema_version"]
-                != "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+            || !matches!(
+                permit.manifest()["schema_version"].as_str(),
+                Some(
+                    "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+                        | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
+                )
+            )
         {
             return Err(Error::Configuration);
         }
-        let binding =
+        let binding = if permit.manifest()["schema_version"]
+            == "cec-wallet-w04-w05-s02-local-network-authorization-v1"
+        {
+            cec_core::pndr_wallet_s02_binding::verify(&permit.manifest()["pndr_binding"])
+        } else {
             cec_core::pndr_wallet_s01b_binding::verify(&permit.manifest()["pndr_binding"])
-                .map_err(|_| Error::Configuration)?;
+        }
+        .map_err(|_| Error::Configuration)?;
         let owner = binding
             .owners
             .iter()
@@ -1189,9 +1233,13 @@ impl OwnerRuntimeHandle {
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
     pub(crate) fn start_protected(
         config: OwnerRuntimeConfig,
-        selected: crate::protected_setup::SelectedOwner,
+        selected: &crate::protected_setup::SelectedOwner,
         deadline: Instant,
+        authority: Arc<crate::interactive_authority::InteractiveAuthority>,
     ) -> Result<Self> {
+        if !authority.has_configuration_check() {
+            return Err(Error::Configuration);
+        }
         Self::start_inner_with_custody(
             config,
             Some(deadline),
@@ -1201,7 +1249,8 @@ impl OwnerRuntimeHandle {
             None,
             crate::pndr_owner_setup::SetupIdentity::Legacy,
             None,
-            Some(&selected),
+            Some(selected),
+            Some(authority),
         )
     }
     pub fn start_file(configuration: &Path) -> Result<Self> {
@@ -1379,6 +1428,7 @@ impl OwnerRuntimeHandle {
             identity,
             restored,
             None,
+            None,
         )
     }
 
@@ -1392,7 +1442,11 @@ impl OwnerRuntimeHandle {
         identity: crate::pndr_owner_setup::SetupIdentity<'_>,
         restored: Option<&dyn RestoredIdentity>,
         protected: Option<&dyn ProtectedRuntimeCustody>,
+        authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
     ) -> Result<Self> {
+        if protected.is_some() != authority.is_some() {
+            return Err(Error::Configuration);
+        }
         if let Some(selected) = protected {
             selected.check_config(&config).map_err(|_| {
                 #[cfg(test)]
@@ -1573,6 +1627,7 @@ impl OwnerRuntimeHandle {
                     Some(
                         "cec-dpos-s06-local-network-authorization-v3"
                             | "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+                            | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
                     )
                 ) {
                     ApplicationGenesis::load_dpos_s06_local_with_cancel
@@ -1994,7 +2049,7 @@ impl OwnerRuntimeHandle {
             .requests
             .map(|request| request.checked(context.network))
             .transpose()?;
-        let backend = PndrOwnerBackend::new(
+        let mut backend = PndrOwnerBackend::new(
             wallet,
             view,
             contact,
@@ -2028,6 +2083,9 @@ impl OwnerRuntimeHandle {
             eprintln!("PNDR_OWNER_STARTUP stage=BACKEND_NEW class={_error}");
             Error::Wallet
         })?;
+        if let Some(authority) = authority {
+            backend.require_authority(authority);
+        }
         let actor = if let Some(recovery) = recovery {
             // Keep the owner error classification while the actor owns both
             // bound endpoints and the backend's startup-cancellation guard.
@@ -2067,6 +2125,11 @@ impl OwnerRuntimeHandle {
         self.actor.as_ref().is_none_or(RuntimeActor::is_finished)
     }
 
+    pub(crate) fn request_stop(&self) {
+        if let Some(actor) = &self.actor {
+            actor.request_stop();
+        }
+    }
     pub fn stop(mut self) -> Result<OwnerRuntimeReport> {
         let report = self
             .actor
@@ -2123,6 +2186,32 @@ fn finish(report: ActorReport) -> OwnerRuntimeReport {
 #[cfg(test)]
 mod archive_codec_settings_tests {
     use super::*;
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn protected_restored_worker_binding_keeps_exact_named_purpose() {
+        use cec_core::pndr_wallet_s01b_binding::{
+            OWNER_ROOT, RESTORED_OWNER_ROOT, ROLES, RUN_ROOT, abi,
+        };
+        let mut manifest = serde_json::json!({"schema_version":cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA,
+            "pndr_binding":{"schema_version":cec_core::pndr_wallet_s02_binding::SCHEMA,"restored_owner_root":RESTORED_OWNER_ROOT,
+            "capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
+            "owners":[{"owner":"alice","owner_key_hex":hex::encode([1;32]),"owner_root":OWNER_ROOT,"endpoint_root":format!("{RUN_ROOT}/p")}],
+            "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),serde_json::json!({
+                "path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()}});
+        assert!(protected_wallet_binding(&manifest).is_ok());
+        manifest["schema_version"] =
+            serde_json::json!("cec-wallet-w04-w05-s01b-local-network-authorization-v1");
+        assert!(protected_wallet_binding(&manifest).is_err());
+        manifest["pndr_binding"]["schema_version"] =
+            serde_json::json!(cec_core::pndr_wallet_s01b_binding::SCHEMA);
+        assert!(protected_wallet_binding(&manifest).is_ok());
+        manifest["schema_version"] =
+            serde_json::json!(cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA);
+        assert!(protected_wallet_binding(&manifest).is_err());
+        manifest["schema_version"] = serde_json::json!("unsupported-protected-wallet-purpose");
+        assert!(protected_wallet_binding(&manifest).is_err());
+    }
 
     #[cfg(feature = "pndr-local-network-candidate")]
     #[test]

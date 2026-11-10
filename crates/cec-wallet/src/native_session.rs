@@ -1,0 +1,1221 @@
+//! Trusted native application boundary over selected custody. Interactive
+//! handles are ephemeral; financial identities, commands and receipts are not.
+pub use crate::interactive_authority::{ActionPreview, Session, WireAuthorization};
+use crate::{
+    Result, WalletError,
+    interactive_authority::{ActionClass, InteractiveAuthority, LocalAction, classify},
+    pndr_owner_runtime::{
+        OwnerRuntimeConfig, OwnerRuntimeHandle, OwnerRuntimeReport, ServiceSettings,
+    },
+    pndr_owner_setup as setup,
+    protected_setup::{Credential, MethodChange, ProtectedSetup, SelectedOwner},
+    runtime_client::RuntimeClient,
+    runtime_ipc::TypedRuntimeCommand,
+    wallet_accounts::AccountBinding,
+};
+use cec_core::Id;
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+#[path = "native_session_open.rs"]
+mod opening;
+pub use opening::{NativeOpening, OpeningLifecycle};
+#[path = "native_session_recovery.rs"]
+mod recovery;
+pub use recovery::{RecoveryAction, RecoveryExportAction};
+#[path = "native_session_repair.rs"]
+mod repair;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) use repair::verify_native_selected_public_repair;
+#[path = "native_secret_output.rs"]
+mod secret_output;
+pub use repair::{PublicHistoryRepairOutcome, PublicHistoryRepairPlan};
+#[path = "native_session_views.rs"]
+mod views;
+pub use secret_output::{
+    AuditOutputAction, AuditOutputDescription, AuditOutputMode, ControlAction, DisclosureAction,
+    FixedSnapshotAction, NativeSecretSink, SnapshotKeyHandle,
+};
+use views::NativeViews;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) use views::verify_native_selected_views;
+pub use views::{AccountViewAction, AnnotationHandle, ObserverHandle, ObserverSummary};
+
+fn refused<T>(_: T) -> WalletError {
+    WalletError::RecoveryGuarded
+}
+fn configuration(generation: u64) -> Id {
+    Sha256::digest(generation.to_le_bytes()).into()
+}
+fn random() -> Result<Id> {
+    let mut id = [0; 32];
+    OsRng
+        .try_fill_bytes(&mut id)
+        .map_err(|_| WalletError::Entropy)?;
+    Ok(id)
+}
+fn vault_scope(directory: &Path, id: Id) -> Id {
+    use std::os::unix::ffi::OsStrExt;
+    let mut h = Sha256::new();
+    h.update(b"CEC-S02-Vault-Interaction-v1");
+    h.update(id);
+    h.update(directory.as_os_str().as_bytes());
+    h.finalize().into()
+}
+/// No session timer is imposed. Action processing is separately bounded to 120s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SessionTimers {
+    pub idle: Option<Duration>,
+    pub maximum: Option<Duration>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecycleEvent {
+    ManualLock,
+    ScreenLock,
+    SessionSwitch,
+    Sleep,
+    Hibernate,
+    Restart,
+    WindowOpened,
+    WindowClosed,
+    Minimize,
+    ApplicationSwitch,
+    ScreenUnlock,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalProtection {
+    PasswordProtected,
+    Unprotected,
+}
+/// Native host state only. It deliberately contains no account/private projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InteractionStatus {
+    pub active: bool,
+    pub protection: LocalProtection,
+    pub cleanup_failed: bool,
+    pub cleanup_pending: bool,
+}
+
+/// Trusted native event endpoint. This is a backend hook, not an OS
+/// subscription. A revoking event immediately conceals/revokes and requests
+/// actor shutdown. The host then services finish_pending_cleanup to join and
+/// release its remaining selected handles, even if a factor callback is late.
+#[derive(Clone)]
+pub struct NativeLifecycle {
+    authority: Arc<InteractiveAuthority>,
+    windows: Arc<AtomicU16>,
+}
+impl NativeLifecycle {
+    pub fn notify(&self, event: LifecycleEvent) -> Result<bool> {
+        let revoke = match event {
+            LifecycleEvent::WindowOpened => {
+                self.windows
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        n.checked_add(1).filter(|n| *n <= 64)
+                    })
+                    .map_err(|_| WalletError::Limit)?;
+                false
+            }
+            LifecycleEvent::WindowClosed => {
+                self.windows
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        Some(n.saturating_sub(1))
+                    })
+                    .map_err(|_| WalletError::Limit)?
+                    <= 1
+            }
+            LifecycleEvent::Minimize
+            | LifecycleEvent::ApplicationSwitch
+            | LifecycleEvent::ScreenUnlock => false,
+            LifecycleEvent::ManualLock
+            | LifecycleEvent::ScreenLock
+            | LifecycleEvent::SessionSwitch
+            | LifecycleEvent::Sleep
+            | LifecycleEvent::Hibernate
+            | LifecycleEvent::Restart => true,
+        };
+        if revoke {
+            self.authority.revoke();
+        }
+        Ok(revoke)
+    }
+}
+
+/// One coordinator and one selected account. Master custody exists only in
+/// lexical authentication/mutation calls, never in this struct or the actor.
+pub struct NativeWallet {
+    pub(crate) directory: PathBuf,
+    pub(crate) vault_id: Id,
+    pub(crate) authority: Arc<InteractiveAuthority>,
+    pub(crate) selected: Option<SelectedOwner>,
+    runtime: Option<OwnerRuntimeHandle>,
+    pub(crate) configuration_generation: u64,
+    pub(crate) views: NativeViews,
+    protected: bool,
+    recovered: bool,
+    recovery_only: bool,
+    windows: Arc<AtomicU16>,
+    cleanup_failed: bool,
+    method: Option<StagedMethod>,
+}
+impl NativeWallet {
+    fn from_authenticated(
+        directory: &Path,
+        vault_id: Id,
+        generation: u64,
+        protected: bool,
+        selected: Option<SelectedOwner>,
+        recovered: bool,
+        configuration_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(Self, Session)> {
+        let scope = selected.as_ref().map_or_else(
+            || vault_scope(directory, vault_id),
+            SelectedOwner::interaction_scope,
+        );
+        let authority = InteractiveAuthority::new(scope, protected, configuration(generation))
+            .map_err(refused)?;
+        authority
+            .bind_configuration_check(configuration_check)
+            .map_err(refused)?;
+        let stamp = authority.authentication_stamp().map_err(refused)?;
+        let session = authority.open_session_if(&stamp).map_err(refused)?;
+        Ok((
+            Self {
+                directory: directory.into(),
+                vault_id,
+                authority,
+                selected,
+                runtime: None,
+                configuration_generation: generation,
+                views: NativeViews::default(),
+                protected,
+                recovered,
+                recovery_only: false,
+                windows: Arc::new(AtomicU16::new(1)),
+                cleanup_failed: false,
+                method: None,
+            },
+            session,
+        ))
+    }
+    pub(crate) fn open(
+        directory: &Path,
+        vault_id: Id,
+        current: Credential<'_>,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<(Self, Session)> {
+        let setup = ProtectedSetup::open(directory, vault_id, borrow_credential(&current))?;
+        let selected = setup.selected_owner(current, binding, request, env)?;
+        let generation = setup.generation();
+        let protected = setup.is_protected()?;
+        let configuration_check = setup.configuration_check()?;
+        drop(setup);
+        Self::from_authenticated(
+            directory,
+            vault_id,
+            generation,
+            protected,
+            Some(selected),
+            false,
+            configuration_check,
+        )
+    }
+    /// Method management also works before operational enrollment. This session
+    /// cannot issue owner/client/view capabilities because none is selected.
+    pub(crate) fn open_methods(
+        directory: &Path,
+        vault_id: Id,
+        current: Credential<'_>,
+    ) -> Result<(Self, Session)> {
+        let setup = ProtectedSetup::open(directory, vault_id, current)?;
+        let generation = setup.generation();
+        let protected = setup.is_protected()?;
+        let configuration_check = setup.configuration_check()?;
+        drop(setup);
+        Self::from_authenticated(
+            directory,
+            vault_id,
+            generation,
+            protected,
+            None,
+            false,
+            configuration_check,
+        )
+    }
+    /// Explicit native recovery of an already admitted method mutation after
+    /// close/restart. Fresh CURRENT authentication plus exact candidate readback
+    /// is required. No candidate/original result means refusal, never a new write.
+    /// Returns a new method-only session; old interactions cannot be resurrected.
+    pub(crate) fn resume_interrupted_method(
+        directory: &Path,
+        vault_id: Id,
+        mutation: Id,
+        expected_generation: u64,
+        current: Credential<'_>,
+        change: MethodChange<'_>,
+    ) -> Result<(Self, Session)> {
+        let setup = ProtectedSetup::resume_retained_method(
+            directory,
+            vault_id,
+            mutation,
+            expected_generation,
+            current,
+            change,
+        )?;
+        let generation = setup.generation();
+        let protected = setup.is_protected()?;
+        let check = setup.configuration_check()?;
+        drop(setup);
+        Self::from_authenticated(
+            directory, vault_id, generation, protected, None, false, check,
+        )
+    }
+    /// Actual completed restore selection, never an editable restore report.
+    /// This grants no Start; the separate policy preview and native choice do.
+    pub(crate) fn open_recovered(
+        directory: &Path,
+        vault_id: Id,
+        current: Credential<'_>,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<(Self, Session)> {
+        let setup = ProtectedSetup::open(directory, vault_id, borrow_credential(&current))?;
+        let selected = setup.selected_recovered_owner(current, binding, request, env)?;
+        let generation = setup.generation();
+        let protected = setup.is_protected()?;
+        let configuration_check = setup.configuration_check()?;
+        drop(setup);
+        Self::from_authenticated(
+            directory,
+            vault_id,
+            generation,
+            protected,
+            Some(selected),
+            true,
+            configuration_check,
+        )
+    }
+    pub fn timers(&self) -> SessionTimers {
+        SessionTimers::default()
+    }
+    pub fn interaction_status(&self) -> InteractionStatus {
+        InteractionStatus {
+            active: self.authority.active(),
+            protection: if self.protected {
+                LocalProtection::PasswordProtected
+            } else {
+                LocalProtection::Unprotected
+            },
+            cleanup_failed: self.cleanup_failed,
+            cleanup_pending: !self.authority.active()
+                && (self.selected.is_some() || self.runtime.is_some() || self.method.is_some()),
+        }
+    }
+    pub(crate) fn selected(&self, session: &Session) -> Result<&SelectedOwner> {
+        self.authority.check_session(session).map_err(refused)?;
+        self.selected.as_ref().ok_or(WalletError::RecoveryGuarded)
+    }
+    pub fn runtime_client(
+        &self,
+        session: &Session,
+        socket: &Path,
+        state: &Path,
+    ) -> Result<RuntimeClient> {
+        if self.recovery_only {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected(session)?;
+        RuntimeClient::open_protected_managed(
+            socket,
+            state,
+            selected.records().clone(),
+            self.authority.clone(),
+            session.clone(),
+        )
+        .map_err(refused)
+    }
+    /// Called only for an explicit native Start. Recovered custody additionally
+    /// requires its actual policy preview and fresh action authentication.
+    pub fn start(
+        &mut self,
+        session: &Session,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.recovered || self.recovery_only || self.runtime.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.start_selected(session, config, deadline)
+    }
+    fn start_selected(
+        &mut self,
+        session: &Session,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+    ) -> Result<()> {
+        let selected = self.selected(session)?;
+        let handle = selected
+            .start_managed(config, deadline, self.authority.clone())
+            .map_err(refused)?;
+        if self.authority.check_session(session).is_err() {
+            let _ = handle.stop();
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.runtime = Some(handle);
+        Ok(())
+    }
+    /// Preview binds the entire canonical typed command, including the original
+    /// identifier and full native quote, rather than a renderer display digest.
+    pub fn preview_command(
+        &self,
+        session: &Session,
+        command: &TypedRuntimeCommand,
+    ) -> Result<ActionPreview> {
+        self.selected(session)?;
+        if classify(command) != ActionClass::Ordinary {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority
+            .preview_runtime(session, command)
+            .map_err(refused)
+    }
+    pub fn approve(&self, session: &Session, preview: &ActionPreview) -> Result<WireAuthorization> {
+        self.authority
+            .approve_ordinary(session, preview)
+            .map_err(refused)
+    }
+    /// Native enrolled-factor callback for one exact action. Failures leave any
+    /// other valid session intact. Lock wins if it occurs during authentication.
+    pub fn authorize_sensitive(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        current: Credential<'_>,
+    ) -> Result<WireAuthorization> {
+        self.authority.check_session(session).map_err(refused)?;
+        let setup = ProtectedSetup::open(&self.directory, self.vault_id, current)?;
+        if setup.generation() != self.configuration_generation
+            || setup.is_protected()? != self.protected
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        drop(setup);
+        self.authority
+            .approve_sensitive_authenticated(session, preview)
+            .map_err(refused)
+    }
+    /// Explicit unprotected consent is still exact and single use. A failed
+    /// password can never reach this route by fallback.
+    pub fn confirm_unprotected_sensitive(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+    ) -> Result<WireAuthorization> {
+        if self.protected {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority
+            .approve_sensitive_confirmed(session, preview)
+            .map_err(refused)
+    }
+    /// Revoke and conceal first, then stop/join before releasing selected keys.
+    pub fn lock(&mut self) -> Result<Option<OwnerRuntimeReport>> {
+        self.authority.revoke();
+        self.views.clear();
+        self.method = None;
+        let stopped = self
+            .runtime
+            .take()
+            .map(OwnerRuntimeHandle::stop)
+            .transpose();
+        self.selected = None;
+        match stopped {
+            Ok(report) => {
+                self.cleanup_failed = report.as_ref().is_some_and(|r| r.terminal_error.is_some());
+                if self.cleanup_failed {
+                    Err(WalletError::RecoveryGuarded)
+                } else {
+                    Ok(report)
+                }
+            }
+            Err(_) => {
+                self.cleanup_failed = true;
+                Err(WalletError::RecoveryGuarded)
+            }
+        }
+    }
+    pub fn close(mut self) -> Result<Option<OwnerRuntimeReport>> {
+        self.lock()
+    }
+    /// Clone this into the native event adapter before an asynchronous factor
+    /// ceremony. Revocation never waits for that ceremony or borrows its owner.
+    pub fn lifecycle_handle(&self) -> NativeLifecycle {
+        NativeLifecycle {
+            authority: self.authority.clone(),
+            windows: self.windows.clone(),
+        }
+    }
+    /// Trusted synchronous host hook: revoke/conceal, then join owned workers.
+    pub fn lifecycle(&mut self, event: LifecycleEvent) -> Result<Option<OwnerRuntimeReport>> {
+        if self.lifecycle_handle().notify(event)? {
+            self.lock()
+        } else {
+            Ok(None)
+        }
+    }
+    /// The host calls this after an asynchronous lifecycle notification or any
+    /// guarded operation. Pending cleanup never claims that selected keys died.
+    pub fn finish_pending_cleanup(&mut self) -> Result<Option<OwnerRuntimeReport>> {
+        if !self.authority.active() {
+            self.lock()
+        } else {
+            Ok(None)
+        }
+    }
+}
+impl Drop for NativeWallet {
+    fn drop(&mut self) {
+        let _ = self.lock();
+    }
+}
+fn borrow_credential<'a>(current: &'a Credential<'a>) -> Credential<'a> {
+    match current {
+        Credential::Unprotected => Credential::Unprotected,
+        Credential::Password { slot, password } => Credential::Password {
+            slot: *slot,
+            password,
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodKind {
+    AddPassword,
+    ReplacePassword,
+    RemovePassword,
+    Protect,
+    Unprotect,
+}
+pub struct MethodPreview {
+    id: Id,
+    approval: ActionPreview,
+    kind: MethodKind,
+    slot: Option<[u8; 16]>,
+    expected_generation: u64,
+}
+impl MethodPreview {
+    pub fn authorization_preview(&self) -> &ActionPreview {
+        &self.approval
+    }
+}
+pub struct MethodDescription {
+    pub kind: MethodKind,
+    pub slot: Option<[u8; 16]>,
+    pub expected_generation: u64,
+}
+impl NativeWallet {
+    pub fn method_display(
+        &self,
+        session: &Session,
+        action: &MethodPreview,
+    ) -> Result<MethodDescription> {
+        self.authority.check_session(session).map_err(refused)?;
+        if self.method.as_ref().is_none_or(|m| m.id != action.id) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority
+            .publish_session(session, || MethodDescription {
+                kind: action.kind,
+                slot: action.slot,
+                expected_generation: action.expected_generation,
+            })
+            .map_err(refused)
+    }
+}
+enum OwnedMethod {
+    Add([u8; 16], Zeroizing<Vec<u8>>),
+    Replace([u8; 16], Zeroizing<Vec<u8>>),
+    Remove([u8; 16]),
+    Protect([u8; 16], Zeroizing<Vec<u8>>),
+    Unprotect,
+}
+impl OwnedMethod {
+    fn capture(change: MethodChange<'_>) -> Result<Self> {
+        let password = |p: &[u8]| -> Result<Zeroizing<Vec<u8>>> {
+            if p.is_empty() || p.len() > 1024 {
+                return Err(WalletError::Request);
+            }
+            Ok(Zeroizing::new(p.to_vec()))
+        };
+        Ok(match change {
+            MethodChange::AddPassword { slot, password: p } => Self::Add(slot, password(p)?),
+            MethodChange::ReplacePassword { slot, password: p } => {
+                Self::Replace(slot, password(p)?)
+            }
+            MethodChange::RemovePassword { slot } => Self::Remove(slot),
+            MethodChange::Protect { slot, password: p } => Self::Protect(slot, password(p)?),
+            MethodChange::Unprotect => Self::Unprotect,
+        })
+    }
+    fn borrowed(&self) -> MethodChange<'_> {
+        match self {
+            Self::Add(slot, password) => MethodChange::AddPassword {
+                slot: *slot,
+                password,
+            },
+            Self::Replace(slot, password) => MethodChange::ReplacePassword {
+                slot: *slot,
+                password,
+            },
+            Self::Remove(slot) => MethodChange::RemovePassword { slot: *slot },
+            Self::Protect(slot, password) => MethodChange::Protect {
+                slot: *slot,
+                password,
+            },
+            Self::Unprotect => MethodChange::Unprotect,
+        }
+    }
+    fn projection(&self) -> (MethodKind, Option<[u8; 16]>) {
+        match self {
+            Self::Add(s, _) => (MethodKind::AddPassword, Some(*s)),
+            Self::Replace(s, _) => (MethodKind::ReplacePassword, Some(*s)),
+            Self::Remove(s) => (MethodKind::RemovePassword, Some(*s)),
+            Self::Protect(s, _) => (MethodKind::Protect, Some(*s)),
+            Self::Unprotect => (MethodKind::Unprotect, None),
+        }
+    }
+}
+struct StagedMethod {
+    id: Id,
+    mutation: Id,
+    generation: u64,
+    change: OwnedMethod,
+    deadline: Instant,
+    attempted: bool,
+}
+impl NativeWallet {
+    pub fn preview_method(
+        &mut self,
+        session: &Session,
+        mutation: Id,
+        change: MethodChange<'_>,
+    ) -> Result<MethodPreview> {
+        self.authority.check_session(session).map_err(refused)?;
+        if self
+            .method
+            .as_ref()
+            .is_some_and(|m| m.attempted || m.deadline > Instant::now())
+        {
+            return Err(WalletError::Busy);
+        }
+        let change = OwnedMethod::capture(change)?;
+        let (kind, slot) = change.projection();
+        let id = random()?;
+        // Random opaque request identity selects the wiping exact native input.
+        // No password hash, password commitment or guess oracle is exposed.
+        let approval = self
+            .authority
+            .preview_local(session, LocalAction::MethodChange, &id)
+            .map_err(refused)?;
+        self.method = Some(StagedMethod {
+            id,
+            mutation,
+            generation: self.configuration_generation,
+            change,
+            deadline: Instant::now() + Duration::from_secs(120),
+            attempted: false,
+        });
+        Ok(MethodPreview {
+            id,
+            approval,
+            kind,
+            slot,
+            expected_generation: self.configuration_generation,
+        })
+    }
+    pub fn cancel_method(&mut self, session: &Session, preview: &MethodPreview) -> Result<()> {
+        self.authority.check_session(session).map_err(refused)?;
+        if self
+            .method
+            .as_ref()
+            .is_none_or(|m| m.id != preview.id || m.attempted)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.method = None;
+        Ok(())
+    }
+    /// Fresh CURRENT password B can replace forgotten A. No master custody is
+    /// retained after success/failure. An interrupted candidate remains exact.
+    pub fn change_method(
+        &mut self,
+        session: &Session,
+        preview: &MethodPreview,
+        current: Credential<'_>,
+    ) -> Result<()> {
+        self.authority.check_session(session).map_err(refused)?;
+        let stage = self
+            .method
+            .as_ref()
+            .filter(|m| m.id == preview.id && !m.attempted && m.deadline > Instant::now())
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let mut setup =
+            ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
+        if setup.generation() != stage.generation || setup.is_protected()? != self.protected {
+            return Err(WalletError::JournalRollback);
+        }
+        let grant = self
+            .authority
+            .approve_sensitive_authenticated(session, &preview.approval)
+            .map_err(refused)?;
+        self.authority
+            .consume_local(&grant, LocalAction::MethodChange, &stage.id)
+            .map_err(refused)?;
+        let stage = self.method.as_mut().unwrap();
+        stage.attempted = true;
+        setup.change_method(
+            stage.mutation,
+            stage.generation,
+            current,
+            stage.change.borrowed(),
+        )?;
+        let generation = setup.generation();
+        let protected = setup.is_protected()?;
+        drop(setup);
+        self.configuration_generation = generation;
+        self.protected = protected;
+        self.authority
+            .configuration_changed(configuration(generation), protected);
+        self.lock()?;
+        Ok(())
+    }
+    /// In-process reconciliation consumes no second mutation authorization and
+    /// uses only the already admitted exact original bytes and mutation ID.
+    pub fn resume_method(
+        &mut self,
+        session: &Session,
+        preview: &MethodPreview,
+        current: Credential<'_>,
+    ) -> Result<()> {
+        // This is original-only continuation: a guarded CANDIDATE can revoke
+        // interaction, but cannot revoke the already admitted exact mutation.
+        // Fresh CURRENT authentication and exact candidate verification remain
+        // inside resume_method. Explicit close drops this in-memory request.
+        let _ = session;
+        let stage = self
+            .method
+            .as_ref()
+            .filter(|m| m.id == preview.id && m.attempted)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let setup = ProtectedSetup::resume_method(
+            &self.directory,
+            self.vault_id,
+            stage.mutation,
+            stage.generation,
+            current,
+            stage.change.borrowed(),
+        )?;
+        let generation = setup.generation();
+        let protected = setup.is_protected()?;
+        drop(setup);
+        self.configuration_generation = generation;
+        self.protected = protected;
+        self.authority
+            .configuration_changed(configuration(generation), protected);
+        self.lock()?;
+        Ok(())
+    }
+}
+
+/// Exact reconstructed policy, not a restored preference or an acknowledgment.
+pub struct RecoveredStart {
+    session: Session,
+    approval: ActionPreview,
+    binding: Id,
+    paused: bool,
+    generation: u64,
+    pause_first: bool,
+}
+pub struct RecoveredPolicy {
+    pub paused: bool,
+    pub local_pause_was_not_restored: bool,
+    pub pause_first: bool,
+}
+impl RecoveredStart {
+    pub fn authorization_preview(&self) -> &ActionPreview {
+        &self.approval
+    }
+}
+impl NativeWallet {
+    pub fn recovered_start_display(
+        &self,
+        session: &Session,
+        action: &RecoveredStart,
+    ) -> Result<RecoveredPolicy> {
+        self.authority
+            .check_session(&action.session)
+            .map_err(refused)?;
+        self.authority
+            .publish_session(session, || RecoveredPolicy {
+                paused: action.paused,
+                local_pause_was_not_restored: true,
+                pause_first: action.pause_first,
+            })
+            .map_err(refused)
+    }
+    pub fn recovered_start_preview(
+        &self,
+        session: &Session,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        pause_first: bool,
+        deadline: Instant,
+    ) -> Result<RecoveredStart> {
+        if !self.recovered || self.runtime.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected(session)?;
+        let mut current = selected.open_current(request, env, settings, deadline)?;
+        let context = env.genesis.ledger().context();
+        // The engine keys local policy by its receiving contact root, not by
+        // the distinct financial-note owner derived from the account seed.
+        let owner = selected.secrets()[128..160]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let (paused, generation) = crate::pndr_owner_backend::read_owner_policy(
+            &mut current.wallet.store,
+            context.network,
+            env.genesis.ledger().genesis_hash(),
+            owner,
+        )?;
+        let mut h = Sha256::new();
+        h.update(selected.interaction_scope());
+        h.update(generation.to_le_bytes());
+        h.update([u8::from(paused), u8::from(pause_first)]);
+        let binding: Id = h.finalize().into();
+        let approval = self
+            .authority
+            .preview_local(session, LocalAction::RecoveryStart, &binding)
+            .map_err(refused)?;
+        self.authority
+            .publish_session(session, || RecoveredStart {
+                session: session.clone(),
+                approval,
+                binding,
+                paused,
+                generation,
+                pause_first,
+            })
+            .map_err(refused)
+    }
+    pub fn start_recovered(
+        &mut self,
+        session: &Session,
+        action: RecoveredStart,
+        authorization: &WireAuthorization,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !self.recovered || self.runtime.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority
+            .check_session(&action.session)
+            .map_err(refused)?;
+        let selected = self.selected(session)?;
+        let mut current = selected.open_current(request, env, settings, deadline)?;
+        let context = env.genesis.ledger().context();
+        let genesis = env.genesis.ledger().genesis_hash();
+        let owner = selected.secrets()[128..160]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        if crate::pndr_owner_backend::read_owner_policy(
+            &mut current.wallet.store,
+            context.network,
+            genesis,
+            owner,
+        )? != (action.paused, action.generation)
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        self.authority
+            .consume_local(authorization, LocalAction::RecoveryStart, &action.binding)
+            .map_err(refused)?;
+        if action.pause_first {
+            crate::pndr_owner_backend::set_owner_paused(
+                &mut current.wallet.store,
+                context.network,
+                genesis,
+                owner,
+                action.generation,
+                true,
+            )?;
+        }
+        drop(current);
+        let config = self.selected(session)?.configure_restored(config)?;
+        self.start_selected(session, config, deadline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protected_setup::Protection;
+    use std::os::unix::fs::PermissionsExt;
+    fn root() -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("cec-s02-native-{}", hex::encode(random().unwrap())));
+        std::fs::create_dir(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        p.join("vault")
+    }
+    #[test]
+    fn native_password_alternative_exact_replacement_and_lifecycle() {
+        let root = root();
+        let id = random().unwrap();
+        let a = [1; 16];
+        let b = [2; 16];
+        let a_old = || Credential::Password {
+            slot: a,
+            password: b"forgotten A",
+        };
+        let b_current = || Credential::Password {
+            slot: b,
+            password: b"B",
+        };
+        let a_new = || Credential::Password {
+            slot: a,
+            password: b"new A",
+        };
+        let initial = ProtectedSetup::create(
+            &root,
+            id,
+            Protection::Password {
+                slot: a,
+                password: b"forgotten A",
+            },
+            random().unwrap(),
+            random().unwrap(),
+            "native exact method test",
+        )
+        .unwrap();
+        let owner = initial.public_owner().unwrap();
+        drop(initial);
+        let (mut wallet, session) = NativeWallet::open_methods(&root, id, a_old()).unwrap();
+        assert_eq!(
+            wallet.timers(),
+            SessionTimers {
+                idle: None,
+                maximum: None
+            }
+        );
+        let add = wallet
+            .preview_method(
+                &session,
+                random().unwrap(),
+                MethodChange::AddPassword {
+                    slot: b,
+                    password: b"B",
+                },
+            )
+            .unwrap();
+        assert!(
+            wallet
+                .authorize_sensitive(
+                    &session,
+                    add.authorization_preview(),
+                    Credential::Password {
+                        slot: a,
+                        password: b"wrong"
+                    }
+                )
+                .is_err()
+        );
+        assert!(wallet.interaction_status().active);
+        wallet.change_method(&session, &add, a_old()).unwrap();
+        assert!(!wallet.interaction_status().active);
+        drop(wallet);
+        let (mut wallet, session) = NativeWallet::open_methods(&root, id, b_current()).unwrap();
+        let replace = wallet
+            .preview_method(
+                &session,
+                random().unwrap(),
+                MethodChange::ReplacePassword {
+                    slot: a,
+                    password: b"new A",
+                },
+            )
+            .unwrap();
+        wallet
+            .change_method(&session, &replace, b_current())
+            .unwrap();
+        drop(wallet);
+        assert!(ProtectedSetup::open(&root, id, a_old()).is_err());
+        for credential in [a_new(), b_current()] {
+            let setup = ProtectedSetup::open(&root, id, credential).unwrap();
+            assert_eq!(setup.public_owner().unwrap(), owner);
+        }
+        let (mut wallet, session) = NativeWallet::open_methods(&root, id, a_new()).unwrap();
+        for event in [
+            LifecycleEvent::Minimize,
+            LifecycleEvent::ApplicationSwitch,
+            LifecycleEvent::ScreenUnlock,
+            LifecycleEvent::WindowOpened,
+            LifecycleEvent::WindowClosed,
+        ] {
+            wallet.lifecycle(event).unwrap();
+            assert!(wallet.interaction_status().active);
+        }
+        let late = wallet
+            .preview_method(
+                &session,
+                random().unwrap(),
+                MethodChange::RemovePassword { slot: a },
+            )
+            .unwrap();
+        wallet.lifecycle(LifecycleEvent::WindowClosed).unwrap();
+        assert!(!wallet.interaction_status().active);
+        assert!(
+            wallet
+                .authorize_sensitive(&session, late.authorization_preview(), b_current())
+                .is_err()
+        );
+        drop(wallet);
+        // Reopen cannot reuse the old process/session even with the same vault.
+        let (mut wallet, fresh) = NativeWallet::open_methods(&root, id, b_current()).unwrap();
+        assert!(wallet.authority.check_session(&session).is_err());
+        let unprotect = wallet
+            .preview_method(&fresh, random().unwrap(), MethodChange::Unprotect)
+            .unwrap();
+        wallet
+            .change_method(&fresh, &unprotect, b_current())
+            .unwrap();
+        drop(wallet);
+        assert!(
+            NativeWallet::open_methods(
+                &root,
+                id,
+                Credential::Password {
+                    slot: a,
+                    password: b""
+                }
+            )
+            .is_err()
+        );
+        let (mut wallet, unprotected) =
+            NativeWallet::open_methods(&root, id, Credential::Unprotected).unwrap();
+        assert_eq!(
+            wallet.interaction_status().protection,
+            LocalProtection::Unprotected
+        );
+        let protect = wallet
+            .preview_method(
+                &unprotected,
+                random().unwrap(),
+                MethodChange::Protect {
+                    slot: a,
+                    password: b"restored protection",
+                },
+            )
+            .unwrap();
+        wallet
+            .change_method(&unprotected, &protect, Credential::Unprotected)
+            .unwrap();
+        drop(wallet);
+        let setup = ProtectedSetup::open(
+            &root,
+            id,
+            Credential::Password {
+                slot: a,
+                password: b"restored protection",
+            },
+        )
+        .unwrap();
+        assert_eq!(setup.public_owner().unwrap(), owner);
+        drop(setup);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn exact_interrupted_method_and_external_configuration_invalidate_sessions() {
+        let root = root();
+        let id = random().unwrap();
+        let slot = [4; 16];
+        let current = || Credential::Password {
+            slot,
+            password: b"A",
+        };
+        drop(
+            ProtectedSetup::create(
+                &root,
+                id,
+                Protection::Password {
+                    slot,
+                    password: b"A",
+                },
+                random().unwrap(),
+                random().unwrap(),
+                "exact method continuation",
+            )
+            .unwrap(),
+        );
+        let (mut wallet, session) = NativeWallet::open_methods(&root, id, current()).unwrap();
+        let preview = wallet
+            .preview_method(
+                &session,
+                random().unwrap(),
+                MethodChange::AddPassword {
+                    slot: [5; 16],
+                    password: b"B",
+                },
+            )
+            .unwrap();
+        crate::local_vault::fail_next_selection();
+        assert!(wallet.change_method(&session, &preview, current()).is_err());
+        assert!(!wallet.interaction_status().active);
+        wallet.resume_method(&session, &preview, current()).unwrap();
+        drop(wallet);
+        let (mut pending, pending_session) =
+            NativeWallet::open_methods(&root, id, current()).unwrap();
+        let mutation = random().unwrap();
+        let generation = pending.configuration_generation;
+        let action = pending
+            .preview_method(
+                &pending_session,
+                mutation,
+                MethodChange::AddPassword {
+                    slot: [6; 16],
+                    password: b"C",
+                },
+            )
+            .unwrap();
+        crate::local_vault::fail_next_selection();
+        assert!(
+            pending
+                .change_method(&pending_session, &action, current())
+                .is_err()
+        );
+        pending.close().unwrap();
+        assert!(
+            NativeWallet::resume_interrupted_method(
+                &root,
+                id,
+                random().unwrap(),
+                generation,
+                current(),
+                MethodChange::AddPassword {
+                    slot: [6; 16],
+                    password: b"C"
+                }
+            )
+            .is_err()
+        );
+        let (resumed, resumed_session) = NativeWallet::resume_interrupted_method(
+            &root,
+            id,
+            mutation,
+            generation,
+            current(),
+            MethodChange::AddPassword {
+                slot: [6; 16],
+                password: b"C",
+            },
+        )
+        .unwrap();
+        assert!(resumed.authority.check_session(&pending_session).is_err());
+        assert!(resumed.authority.check_session(&resumed_session).is_ok());
+        drop(resumed);
+        assert!(
+            NativeWallet::resume_interrupted_method(
+                &root,
+                id,
+                random().unwrap(),
+                generation + 1,
+                current(),
+                MethodChange::AddPassword {
+                    slot: [7; 16],
+                    password: b"new unauthorized"
+                }
+            )
+            .is_err()
+        );
+        let (wallet, stale) = NativeWallet::open_methods(&root, id, current()).unwrap();
+        let mut other = ProtectedSetup::open(&root, id, current()).unwrap();
+        other
+            .change_method(
+                random().unwrap(),
+                other.generation(),
+                current(),
+                MethodChange::ReplacePassword {
+                    slot: [5; 16],
+                    password: b"new B",
+                },
+            )
+            .unwrap();
+        drop(other);
+        assert!(wallet.authority.check_session(&stale).is_err());
+        assert!(!wallet.interaction_status().active);
+        drop(wallet);
+        let reopened = ProtectedSetup::open(
+            &root,
+            id,
+            Credential::Password {
+                slot: [5; 16],
+                password: b"new B",
+            },
+        )
+        .unwrap();
+        drop(reopened);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn native_lifecycle_revokes_without_pause_or_session_timer() {
+        let root = root();
+        let id = random().unwrap();
+        drop(
+            ProtectedSetup::create(
+                &root,
+                id,
+                Protection::Unprotected,
+                random().unwrap(),
+                random().unwrap(),
+                "events",
+            )
+            .unwrap(),
+        );
+        for event in [
+            LifecycleEvent::ManualLock,
+            LifecycleEvent::ScreenLock,
+            LifecycleEvent::SessionSwitch,
+            LifecycleEvent::Sleep,
+            LifecycleEvent::Hibernate,
+            LifecycleEvent::Restart,
+        ] {
+            let (mut wallet, session) =
+                NativeWallet::open_methods(&root, id, Credential::Unprotected).unwrap();
+            assert_eq!(wallet.timers(), SessionTimers::default());
+            wallet.lifecycle(event).unwrap();
+            assert!(wallet.authority.check_session(&session).is_err());
+        }
+        let (wallet, session) =
+            NativeWallet::open_methods(&root, id, Credential::Unprotected).unwrap();
+        let escaped = wallet.authority.clone();
+        drop(wallet);
+        assert!(escaped.check_session(&session).is_err());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+}

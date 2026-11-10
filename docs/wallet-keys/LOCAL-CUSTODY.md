@@ -1,11 +1,11 @@
-# Local custody — W04/W05 S01A and S01B
+# Local custody — W04/W05 S01A, S01B and S02
 
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
 real service protection, checked encrypted recovery material, owner operation and
-same-account guarded restore. These are trusted Rust composition surfaces, not
-session/action grants, a GUI transport, hardware enrollment or public activation.
-S02 remains a separate mandatory unlock/action boundary. Existing Catalog,
+same-account guarded restore. S02 supplies the mandatory native session/action boundary over these trusted
+Rust custody primitives. It adds no visual GUI, hardware enrollment or public
+activation. Existing Catalog,
 financial journal, archive and portable view encodings retain their contracts.
 Historical file-only wallets remain separate; missing state never selects them.
 
@@ -258,9 +258,9 @@ records cannot manufacture a replacement owner, delivery or takeover.
 
 `open_current`, annotation methods, original view export and Observer methods
 provide bounded local consumers under the same selected account. They preserve
-actual storage engines and codecs. No CLI/RPC secret getter or session policy is
-introduced. S02 must supply the later unlock/action lifetime and application
-interface without transferring master authority into actors.
+actual storage engines and codecs. The application reaches these consumers through S02 opaque session/action
+handles; raw selected constructors and consumers are crate-private. No CLI/RPC
+secret getter or master authority is transferred into actors.
 
 ## Evidence and next slice
 
@@ -287,8 +287,131 @@ execution. Current S01B execution results and limitations belong to the support
 `reports/CEC-W04-W05/S01B/SUMMARY.md`; the height-zero S01A evidence above remains
 its original narrower claim. No KDF benchmark is repeated merely for S01B.
 
-S02 is the next authorized-by-a-separate-goal slice: bounded unlock/session and
-action grants over these selected capabilities, explicit close/lock/reopen and
-correct cancellation/cleanup. Preserve original commands, receipts, UNKNOWN,
-reservations, current floors and incomplete-restore guards. Do not treat a GUI
-mode, password success, cached readiness or a catalog row as spending authority.
+
+## S02 native interaction and exact actions
+
+[`native_session::NativeWallet`](../../crates/cec-wallet/src/native_session.rs)
+is the application boundary. `begin_open` creates a cancellable native opening
+before any prompt/KDF. Its consuming `open` authenticates CURRENT and the selected
+account, then drops `ProtectedSetup` before returning a `Session`. The host routes
+Lock/close notifications to its `OpeningLifecycle` even while authentication is
+pending; completion atomically attaches the selected gate or refuses late success.
+After completion that same endpoint revokes the exact resulting wallet. The coordinator
+retains selected operational custody only. `open_methods` permits method
+management before enrollment and cannot issue owner/client/view capabilities.
+`open_recovery` is a separate, inactive recovery dialogue. `open_recovered`
+authenticates the durable completed association; a report cannot start an actor.
+Session, preview, grant and selected-consumer handles have no ordinary secret
+serialization or Debug implementation. Native transport encodes a separate
+private ephemeral envelope; `RuntimeRequest`, stable IDs, request hashes and
+receipt formats are unchanged.
+
+Idle and maximum-session timers default to **None/None**. The trusted
+`NativeLifecycle` adapter handles manual/screen lock, session switch, sleep,
+hibernation, last-window close and restart. Minimize, app switch and a mere
+screen-unlock notification grant no new authority. Multiple-window counting is
+native. `lifecycle_handle().notify(...)` can revoke while a factor callback is
+pending; the host must service `finish_pending_cleanup` to join and release its
+remaining handles. `lifecycle` performs that cleanup synchronously. Revocation
+conceals native outputs first; managed actors durably defer and automatically
+stop/join. `InteractionStatus.cleanup_pending/cleanup_failed` reports incomplete
+cleanup without exposing account data or claiming key erasure. Explicit close
+and Drop use the same path. These are native adapter hooks; actual desktop event
+subscriptions and OS clipboard operation are not qualified by the harness.
+
+A session is bound to the selected vault/account/context, random process
+identity, interactive generation and CURRENT configuration. Its bounded native
+CURRENT matcher detects external selection changes, CANDIDATE and missing or
+replaced stable locks without another KDF. Financial progress and job-policy
+counters are separate. A failed/cancelled factor leaves another still-valid
+session and all existing original jobs intact; late callbacks cannot undo Lock.
+
+Ordinary exact confirmation uses `preview_command` and `approve`, then
+`RuntimeClient::deliver_once_authorized`. The preview binds the entire canonical
+command, original ID and full quote. It does not require a fresh factor for each
+payment. Sensitive generic runtime previews refuse: use the destination-bound
+account-view, recovery, fixed disclosure/control/snapshot or native audit-output
+methods. Their opaque preview needs `authorize_sensitive` with a fresh CURRENT
+method, or explicit `confirm_unprotected_sensitive` in genuine unprotected mode.
+One-use pending actions have a 120-second processing allowance and a 32-entry
+bound. Admitted work does not obtain a reusable recently-authenticated window.
+Private Control/Snapshot collection tokens are generation/kind/original-bound,
+expire, and retire on terminal collection/cancellation; completed exports do not
+permanently exhaust a live session.
+
+Direct IPC, actor dispatch before any cache, backend admission after current
+checks, and final private response publication enforce the same authority.
+Managed late-response caching is disabled. Lock and exact admission are ordered
+under one short native mutex; prompts, network waits and proofs run outside it.
+Private channel delivery and each nonblocking IPC write quantum share the revoke
+boundary. Receipt persistence survives a lost/locked reply, but its final private
+projection is withheld. Stop remains a public minimal emergency control.
+
+Pause remains the existing durable operational policy, separate from Lock.
+Lock neither writes Pause nor releases inputs. UNKNOWN-before-dispatch, durable
+workflow admission and actual reservation remain distinct. Original bytes, IDs,
+receipts, locks, signing history, signed floors and FENCE/incomplete guards remain
+retained. Query only the original after reopen; continuation needs a new exact
+approval for that original route and cannot resend Confirm or replace terms.
+
+`preview_method` holds prospective password bytes in bounded wiping storage
+behind a random action reference; previews expose no password-derived guess
+oracle. `change_method` fresh-authenticates the exact native selection and uses
+the existing candidate readback/selection engine. Another enrolled password can
+replace a forgotten one without changing root/account identity or other slots.
+A successful change retires interaction; reopen authenticates the new CURRENT.
+`resume_method` continues only its in-memory admitted original;
+`resume_interrupted_method` after restart additionally requires an actual retained
+candidate or matching selected result, fresh CURRENT authentication and exact
+original mutation/bytes. An absent attempt cannot become a new mutation.
+
+Selected Observer and annotation objects stay inside the coordinator behind
+opaque handles. Every operation and projection checks the session. Their explicit
+close methods free ephemeral slots and never delete retained evidence. Account
+view export reprojects actual content and binds recipient, generation and an
+owned destination. Recovery export reencrypts only the original saved kit/card
+under existing scoped purposes and checks the actual saved files. It remains
+existing-vault and location dependent, not a portable/loss-of-vault recovery route.
+Recovery admission binds the complete original request, saved source bytes,
+workers, context, deadline and destination. Master custody drops before the
+unchanged source-denied restore/FENCE worker; completion retires old interaction.
+
+A recovered owner keeps the engine's absent-Pause **unpaused** default. A fresh
+opening's `open_recovered`, actual gated policy display, fresh action authentication and an
+explicit `start_recovered` are required. The native preview states that local
+Pause was not restored; `pause_first` writes only the existing ordinary Pause
+policy before Start. No report auto-start, archive extension or acknowledgement
+ledger is added.
+
+Fixed snapshots use the existing independent age audit key and canonical bounded
+encoding. `audit_output` sends it directly to a trusted native reveal/copy sink;
+no plaintext key getter/result DTO exists. Reveal closes on revoke. Clipboard
+cleanup is conditional on still owning the content and is best effort.
+`close_audit_outputs` dismisses native outputs without locking;
+`forget_snapshot_key` drops only a selected ephemeral key after the host has
+handled its intended use. Both preserve encrypted exports. A new copy/reveal
+needs another exact fresh-authenticated action. Root/spending keys and arbitrary
+files are not selectable outputs.
+
+## S02 bounded public history repair
+
+`prepare_public_history_repair` captures an opaque checkpoint from actual
+selected authenticated state. `repair_public_history` reopens that exact state
+and permits only a missing public `commit-H.json` beside its unchanged retained
+block. Existing cache/body exclusion, finite download budgets and Linux
+no-clobber publication apply. A durable per-height marker is written before fetch,
+so failure/restart cannot silently renew the automatic allowance. Native/common
+replay must reproduce the original context/head/root/native anchor. Full replay
+is bounded to 2048 blocks; larger histories remain guarded for an explicit
+diagnostic decision. This path never advances a private financial head.
+
+Conflicting, corrupt, symlinked/hard-linked originals refuse without replacement.
+Private Observer evidence, vault/Catalog/keys, notes, UNKNOWN/receipts,
+reservations, authority/signing history and incomplete restores are not public
+caches and are never reset. The repair has Linux publication semantics; it is
+not a cross-platform qualification.
+
+Current S02 checks, predecessor reuse, native-run limits and exact publication
+identities are recorded in the support `reports/CEC-W04-W05/S02/SUMMARY.md`.
+S03 receives these exact-action and factor-completion seams; no S03 factor is
+implemented or admitted by S02.

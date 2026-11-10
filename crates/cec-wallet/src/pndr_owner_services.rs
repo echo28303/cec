@@ -1683,8 +1683,13 @@ impl PndrOwnerServices {
                     .descriptor()
                     .local_pndr_authorization()
                     .is_some_and(|permit| {
-                        permit.manifest()["pndr_binding"]["schema_version"]
-                            == cec_core::pndr_wallet_s01b_binding::SCHEMA
+                        matches!(
+                            permit.manifest()["pndr_binding"]["schema_version"].as_str(),
+                            Some(
+                                cec_core::pndr_wallet_s01b_binding::SCHEMA
+                                    | cec_core::pndr_wallet_s02_binding::SCHEMA
+                            )
+                        )
                     })
             {
                 // The independently authenticated original permit selects the
@@ -1697,7 +1702,7 @@ impl PndrOwnerServices {
                     .local_pndr_authorization()
                     .ok_or(WalletError::Network)?;
                 let binding =
-                    cec_core::pndr_wallet_s01b_binding::verify(&permit.manifest()["pndr_binding"])
+                    cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
                         .map_err(|_| WalletError::Network)?;
                 let owner = binding.owners.first().ok_or(WalletError::Network)?;
                 let source = self.config.owner_root == owner.owner_root

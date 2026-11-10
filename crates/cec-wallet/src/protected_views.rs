@@ -107,7 +107,7 @@ impl SelectedOwner {
 
     /// Preview the exact original delivery projection after selected setup
     /// authentication. No financial seed or root is included in its content.
-    pub fn account_view_preview(
+    pub(crate) fn account_view_preview(
         &self,
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
@@ -123,7 +123,7 @@ impl SelectedOwner {
 
     /// Reproject under the original setup lease and publish only the exact
     /// approved recipient/content pair. Existing destinations always refuse.
-    pub fn account_view_export(
+    pub(crate) fn account_view_export(
         &self,
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
@@ -142,7 +142,7 @@ impl SelectedOwner {
     /// Create the real encrypted observer cache after validating the selected
     /// owner's interoperable package. The independent cache key is never saved
     /// beside the cache or derived from delivery/financial material.
-    pub fn observer_create(
+    pub(crate) fn observer_create(
         &self,
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
@@ -169,7 +169,7 @@ impl SelectedOwner {
 
     /// Authenticate the selected encrypted cache and reconstruct its retained
     /// evidence through native/history verification before returning observations.
-    pub fn observer_reopen(
+    pub(crate) fn observer_reopen(
         &self,
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
@@ -224,7 +224,7 @@ impl SelectedOwner {
     }
     /// Owner opt-in only. The allocation stays outside the financial wallet and
     /// keyring; the selected independent annotation identity is never persisted.
-    pub fn annotations_create(
+    pub(crate) fn annotations_create(
         &self,
         current: &mut CurrentWallet,
         data: &Path,
@@ -247,7 +247,7 @@ impl SelectedOwner {
     }
     /// Reopen the selected optional allocation without regenerating missing keys
     /// or resetting a missing, stale, corrupt or uncertain current selection.
-    pub fn annotations_open(
+    pub(crate) fn annotations_open(
         &self,
         current: &mut CurrentWallet,
         data: &Path,
@@ -279,7 +279,7 @@ impl SelectedAnnotations {
         }
         selected.annotations_wallet(current)
     }
-    pub fn annotate(
+    pub(crate) fn annotate(
         &mut self,
         selected: &SelectedOwner,
         current: &mut CurrentWallet,
@@ -291,7 +291,7 @@ impl SelectedAnnotations {
         self.history
             .annotate(&mut current.wallet.store, id, command, text)
     }
-    pub fn read(
+    pub(crate) fn read(
         &mut self,
         selected: &SelectedOwner,
         current: &mut CurrentWallet,
@@ -302,7 +302,7 @@ impl SelectedAnnotations {
     }
     /// Remove only an optional annotation identified by its annotation id. No
     /// financial object, pathname or caller-provided class can be deleted.
-    pub fn remove(
+    pub(crate) fn remove(
         &mut self,
         selected: &SelectedOwner,
         current: &mut CurrentWallet,

@@ -533,10 +533,15 @@ impl ProtectedSetup {
     pub fn generation(&self) -> u64 {
         self.vault.generation()
     }
+    pub(crate) fn configuration_check(
+        &self,
+    ) -> Result<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
+        self.vault.configuration_check().map_err(vault_error)
+    }
     pub fn is_protected(&self) -> Result<bool> {
         self.vault.is_protected().map_err(vault_error)
     }
-    pub fn change_method(
+    pub(crate) fn change_method(
         &mut self,
         mutation: Id,
         expected_generation: u64,
@@ -554,7 +559,7 @@ impl ProtectedSetup {
     }
     /// Reconcile the same interrupted configuration change. No initialization
     /// restart, factor fallback, or replacement operation is selected.
-    pub fn resume_method(
+    pub(crate) fn resume_method(
         directory: &Path,
         id: Id,
         mutation: Id,
@@ -565,6 +570,33 @@ impl ProtectedSetup {
         setup::private_directory(directory)?;
         require_marker(directory, id)?;
         let vault = vault::Vault::resume(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            mutation,
+            expected_generation,
+            current.unlock(),
+            change.change(),
+        )
+        .map_err(vault_error)?;
+        let this = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        this.load()?;
+        Ok(this)
+    }
+    pub(crate) fn resume_retained_method(
+        directory: &Path,
+        id: Id,
+        mutation: Id,
+        expected_generation: u64,
+        current: Credential<'_>,
+        change: MethodChange<'_>,
+    ) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        let vault = vault::Vault::resume_retained(
             &directory.join(VAULT_DIRECTORY),
             id,
             mutation,

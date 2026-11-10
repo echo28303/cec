@@ -118,7 +118,7 @@ fn lock_identity(file: &File) -> Result<RuntimeLock> {
 impl SelectedOwner {
     /// Restore this original account using its actual saved encrypted artifacts.
     /// This explicitly depends on the authenticated source vault custody.
-    pub fn restore(
+    pub(crate) fn restore(
         mut self,
         request: OwnerRestoreRequest,
         trust: &KitTrust,

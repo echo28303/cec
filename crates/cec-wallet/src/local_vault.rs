@@ -710,6 +710,25 @@ impl Vault {
         vault.apply(mutation, expected_generation, current, change)?;
         Ok(vault)
     }
+    /// A native restart continuation must find the original candidate or its
+    /// already selected result. It cannot turn an absent attempt into a write.
+    pub(crate) fn resume_retained(
+        dir: &Path,
+        id: [u8; 32],
+        mutation: [u8; 32],
+        expected_generation: u64,
+        current: Unlock<'_>,
+        change: Change<'_>,
+    ) -> Result<Self> {
+        let mut vault = Self::open_inner(dir, id, &current, true)?;
+        if !exists(dir, "CANDIDATE")?
+            && (vault.envelope.mutation != mutation || vault.envelope.base != expected_generation)
+        {
+            return Err(Error::Stale);
+        }
+        vault.apply(mutation, expected_generation, current, change)?;
+        Ok(vault)
+    }
     /// Resume only an exact payload mutation. The trusted typed caller owns
     /// initialization-phase and identity checks; it sees authenticated bytes
     /// before the shared exact mutation path can select the candidate.
@@ -770,6 +789,34 @@ impl Vault {
     }
     pub(crate) fn generation(&self) -> u64 {
         self.envelope.generation
+    }
+    /// A bounded public-envelope selection pin, containing no key or lease.
+    /// It detects external CURRENT changes, pending mutation and lock loss
+    /// without another password derivation on each interactive operation.
+    pub(crate) fn configuration_check(
+        &self,
+    ) -> Result<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
+        self.is_protected()?;
+        let directory = self.dir.clone();
+        let selected = self.selected_hash;
+        let metadata = io(self.lock.metadata())?;
+        let identity = (metadata.dev(), metadata.ino());
+        Ok(std::sync::Arc::new(move || {
+            let check = || -> Result<bool> {
+                crate::secret_store::private_dir(&directory).map_err(|_| Error::Invalid)?;
+                let lock = io(fs::symlink_metadata(directory.join("LOCK")))?;
+                if !lock.is_file()
+                    || lock.file_type().is_symlink()
+                    || lock.nlink() != 1
+                    || (lock.dev(), lock.ino()) != identity
+                    || exists(&directory, "CANDIDATE")?
+                {
+                    return Ok(false);
+                }
+                Ok(<[u8; 32]>::from(Sha256::digest(read(&directory, "CURRENT")?)) == selected)
+            };
+            check().unwrap_or(false)
+        }))
     }
     pub(crate) fn is_protected(&self) -> Result<bool> {
         self.check_lock()?;

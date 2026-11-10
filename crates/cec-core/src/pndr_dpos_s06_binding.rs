@@ -95,6 +95,9 @@ fn verify_w03_s07(value: &Value) -> Result<Binding> {
         .ok_or(Error::InvalidAuthorization)
 }
 pub fn verify(value: &Value) -> Result<Binding> {
+    if value["schema_version"] == crate::pndr_wallet_s02_binding::SCHEMA {
+        return crate::pndr_wallet_s02_binding::verify(value);
+    }
     if value.get("schema_version").is_some() {
         return crate::pndr_wallet_s01b_binding::verify(value);
     }
