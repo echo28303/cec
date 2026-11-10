@@ -113,7 +113,8 @@ accounting, original failures and reuse are recorded in support
 cloned-host rollback or remote fencing. The test-only H5 continuation authenticates
 exact retained P3 genesis/history and original keys before appending H6–H8;
 it recovers the original candidate/RC from guarded financial dependencies without
-new proofs, prior-block signing or another Stage interruption. This grants no
+new proofs, regeneration of earlier blocks or another Stage interruption. Normal
+LastCommit signing retains the exact prior canonical votes. This grants no
 operational signer restart or public recovery route.
 
 The specialized offline one-second scripted S07 fixture is deliberately retained
