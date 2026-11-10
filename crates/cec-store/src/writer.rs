@@ -1334,6 +1334,23 @@ impl State {
                         continue;
                     }
 
+                    if cec_nam::dpos::admin::Rotate::is_request(receipt) {
+                        let request = cec_nam::dpos::admin::Rotate::decode(receipt)
+                            .map_err(|_| StoreError::Integrity)?;
+                        let state = self.ledger.staking().ok_or(StoreError::Integrity)?;
+                        if !state.config().rotation()
+                            || state
+                                .rotation_receipt()
+                                .is_none_or(|r| r.request != request)
+                            || request.context != self.ledger.descriptor().retirement_context(state)
+                        {
+                            return Err(StoreError::Integrity);
+                        }
+                        self.ledger.descriptor().check_rotation_state(state)?;
+                        // Exact control bytes are already in the authenticated
+                        // Stage/ledger records; there is no financial RC index.
+                        continue;
+                    }
                     if cec_core::conditional::FeeGroup::is_group(receipt) {
                         let group = cec_core::conditional::FeeGroup::decode(receipt)?;
                         let target = cec_nam::operation::Candidate::decode(&group.target)

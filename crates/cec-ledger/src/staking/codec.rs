@@ -4,6 +4,7 @@ use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
 const MAGIC: &[u8; 8] = b"CECSTK\x12\x00";
+const ROTATION_MAGIC: &[u8; 8] = b"CECSTK\x14\x00";
 const S08_MAGIC: &[u8; 8] = b"CECSTK\x13\x00";
 const S07_MAGIC: &[u8; 8] = b"CECSTK\x11\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -203,7 +204,9 @@ impl State {
         } else {
             0
         };
-        base.checked_add(if self.config.retirement() {
+        base.checked_add(if self.config.rotation() {
+            extra.checked_add(1024).ok_or(Reject::Bounds)?
+        } else if self.config.retirement() {
             extra
                 .checked_add(512 + MAX_CLAIMS * 4)
                 .ok_or(Reject::Bounds)?
@@ -216,7 +219,9 @@ impl State {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.validate_durable()?;
-        let mut b = if self.config.retirement() {
+        let mut b = if self.config.rotation() {
+            ROTATION_MAGIC
+        } else if self.config.retirement() {
             S08_MAGIC
         } else if self.config.pr01_h() {
             S07_MAGIC
@@ -512,6 +517,20 @@ impl State {
                 }
             }
         }
+        if self.config.rotation() {
+            b.push(u8::from(self.rotation.is_some()));
+            if let Some(r) = &self.rotation {
+                b.extend(r.request.encode().map_err(|_| Reject::Encoding)?);
+                u64b(&mut b, r.accepted_height);
+                b.extend(r.accepted_operation.to_le_bytes());
+                for h in [r.emitted_height, r.effective_height] {
+                    b.push(u8::from(h.is_some()));
+                    if let Some(h) = h {
+                        u64b(&mut b, h);
+                    }
+                }
+            }
+        }
         if b.len() > MAX_STATE_BYTES {
             return Err(Reject::Bounds);
         }
@@ -527,7 +546,9 @@ impl State {
         }
         let mut r = Reader { b, pos: 0 };
         if r.take(8)?
-            != if config.retirement() {
+            != if config.rotation() {
+                ROTATION_MAGIC
+            } else if config.retirement() {
                 S08_MAGIC
             } else if config.pr01_h() {
                 S07_MAGIC
@@ -955,6 +976,18 @@ impl State {
                 effective_height: if r.boolean()? { Some(r.u64()?) } else { None },
             });
         }
+        if config.rotation() && r.boolean()? {
+            s.rotation = Some(RotationReceipt {
+                request: cec_nam::dpos::admin::Rotate::decode(
+                    r.take(cec_nam::dpos::admin::ROTATION_BYTES)?,
+                )
+                .map_err(|_| Reject::Encoding)?,
+                accepted_height: r.u64()?,
+                accepted_operation: r.u32()?,
+                emitted_height: if r.boolean()? { Some(r.u64()?) } else { None },
+                effective_height: if r.boolean()? { Some(r.u64()?) } else { None },
+            });
+        }
         if r.pos != b.len() {
             return Err(Reject::Encoding);
         }
@@ -1066,6 +1099,7 @@ impl State {
     }
     pub(super) fn validate_durable(&self) -> Result<()> {
         self.validate_retirement()?;
+        self.validate_rotation()?;
         self.replay_durable(&BTreeSet::new(), None).map(|_| ())
     }
 

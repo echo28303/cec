@@ -173,10 +173,15 @@ impl RootMembership for PreloadedRoot {
     }
 }
 #[derive(Clone)]
+pub(crate) enum CheckedAdmin {
+    Retire(cec_nam::dpos::admin::CheckedRetire),
+    Rotate(cec_nam::dpos::admin::CheckedRotate),
+}
+#[derive(Clone)]
 pub struct CheckedEntry {
     pub(crate) id: Id,
     pub(crate) fee_group: Option<cec_core::conditional::FeeGroup>,
-    pub(crate) retirement: Option<cec_nam::dpos::admin::CheckedRetire>,
+    pub(crate) admin: Option<CheckedAdmin>,
     pub(crate) payments: Vec<VerifiedPayment>,
 }
 impl CheckedEntry {
@@ -424,7 +429,26 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return Ok(CheckedEntry {
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
-                retirement: Some(checked),
+                admin: Some(CheckedAdmin::Retire(checked)),
+                payments: vec![],
+            });
+        }
+        if cec_nam::dpos::admin::Rotate::is_request(body) {
+            let request = cec_nam::dpos::admin::Rotate::decode(body).map_err(LedgerError::Nam)?;
+            let state = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
+            let keys = self
+                .descriptor
+                .members()
+                .iter()
+                .map(|m| m.cec_public_key)
+                .collect::<Vec<_>>();
+            let checked = state
+                .check_rotation(&request, self.descriptor.retirement_context(&state), &keys)
+                .map_err(LedgerError::Staking)?;
+            return Ok(CheckedEntry {
+                id: request.identity().map_err(LedgerError::Nam)?,
+                fee_group: None,
+                admin: Some(CheckedAdmin::Rotate(checked)),
                 payments: vec![],
             });
         }
@@ -435,7 +459,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         Ok(CheckedEntry {
             id: *p.tx_id(),
             fee_group: None,
-            retirement: None,
+            admin: None,
             payments: vec![p],
         })
     }
@@ -608,16 +632,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update((entry.len() as u32).to_le_bytes());
             input.update(entry);
             let checked = check(self, i, entry)?;
-            if let Some(retirement) = &checked.retirement {
+            if let Some(admin) = &checked.admin {
                 if !native_authenticated {
                     return Err(LedgerError::UnsupportedKind);
                 }
-                effects
+                let state = effects
                     .staking
                     .as_mut()
-                    .ok_or(LedgerError::UnsupportedKind)?
-                    .accept_retirement(retirement, operation_position)
-                    .map_err(LedgerError::Staking)?;
+                    .ok_or(LedgerError::UnsupportedKind)?;
+                match admin {
+                    CheckedAdmin::Retire(r) => state.accept_retirement(r, operation_position),
+                    CheckedAdmin::Rotate(r) => state.accept_rotation(r, operation_position),
+                }
+                .map_err(LedgerError::Staking)?;
                 operation_position = operation_position
                     .checked_add(1)
                     .ok_or(LedgerError::Arithmetic)?;
@@ -729,7 +756,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 )
                 .ok_or(LedgerError::Arithmetic)?;
             let entry_usage = self.entry_resources(entry, &checked)?;
-            if !checked.payments().is_empty() || checked.retirement.is_some() {
+            if !checked.payments().is_empty() || checked.admin.is_some() {
                 fee_rates.push([
                     checked.offered_fee()?,
                     self.descriptor

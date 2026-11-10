@@ -15,6 +15,9 @@ pub struct BlockRequest<'a> {
     pub height: u64,
     pub app_hash: [u8; 32],
     pub entries: &'a [Vec<u8>],
+    pub previous_validators: Option<&'a [cec_ledger::NativePower]>,
+    pub current_validators: Option<&'a [cec_ledger::NativePower]>,
+    pub next_validators: Option<&'a [cec_ledger::NativePower]>,
     pub current_powers: Option<&'a [u64]>,
     pub next_powers: Option<&'a [u64]>,
     pub time: Option<(u64, u32)>,
@@ -30,6 +33,9 @@ impl<'a> BlockRequest<'a> {
             height,
             app_hash,
             entries,
+            previous_validators: None,
+            current_validators: None,
+            next_validators: None,
             current_powers: None,
             next_powers: None,
             time: None,
@@ -47,6 +53,15 @@ impl<'a> BlockRequest<'a> {
             "entries_hex": self.entries.iter().map(hex::encode).collect::<Vec<_>>(),
             "evidence_case": self.evidence_case,
         });
+        for (name, rows) in [
+            ("previous_validators", self.previous_validators),
+            ("current_validators", self.current_validators),
+            ("next_validators", self.next_validators),
+        ] {
+            if let Some(rows) = rows {
+                request[name]=json!(rows.iter().map(|p|json!({"consensus_key_hex":hex::encode(p.consensus),"power":p.power})).collect::<Vec<_>>());
+            }
+        }
         if let Some(powers) = self.current_powers {
             request["current_powers"] = json!(powers);
         }

@@ -986,7 +986,7 @@ impl State {
             }
         }
         if let Some(receipt) = &next.retirement {
-            let h = next.retirement_snapshot(receipt.accepted_height)?;
+            let h = next.routine_snapshot_including(receipt.accepted_height)?;
             let emitted = next.history.contains_key(&(h + 2))
                 || next
                     .schedules
@@ -1000,6 +1000,7 @@ impl State {
                 receipt.effective_height = Some(h + 2);
             }
         }
+        next.observe_rotation()?;
         next.validate()?;
         let effects = BlockEffects {
             validator_update,

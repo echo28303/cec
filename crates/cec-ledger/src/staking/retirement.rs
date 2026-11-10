@@ -10,9 +10,9 @@ pub fn s08_profile() -> Id {
     ])
 }
 /// The complete M01/PR01-H/funded-entry/evidence semantic bundle, explicitly
-/// selected by two closed identities. This does not grant network admission.
+/// selected by a finite set of closed identities. This does not grant network admission.
 pub fn pr01_h_profile(profile: Id) -> bool {
-    profile == s07_profile() || profile == s08_profile()
+    profile == s07_profile() || profile == s08_profile() || profile == rotation_profile()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl State {
             .as_ref()
             .is_some_and(|r| r.request.pool == pool)
     }
-    pub(super) fn retirement_snapshot(&self, accepted: u64) -> Result<u64> {
+    pub(super) fn routine_snapshot_including(&self, accepted: u64) -> Result<u64> {
         let offset = accepted
             .checked_sub(self.config.initial_height)
             .ok_or(Reject::Context)?;
@@ -47,7 +47,7 @@ impl State {
         self.retirement.as_ref().is_some_and(|r| {
             r.request.pool == pool
                 && self
-                    .retirement_snapshot(r.accepted_height)
+                    .routine_snapshot_including(r.accepted_height)
                     .is_ok_and(|h| height >= h)
         })
     }
@@ -163,7 +163,7 @@ impl State {
         {
             return Err(Reject::Context);
         }
-        let h = self.retirement_snapshot(r.accepted_height)?;
+        let h = self.routine_snapshot_including(r.accepted_height)?;
         let emitted = self.history.get(&(h + 2)).is_some()
             || self
                 .schedules

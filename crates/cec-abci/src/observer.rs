@@ -220,14 +220,57 @@ impl ReplayWork {
 /// neither Deserialize nor possession of a copied value restores replay authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct KeyedPower {
+    consensus_key_hex: String,
+    power: u64,
+}
+fn keyed_native(rows: &[KeyedPower]) -> Result<Vec<NativePower>, ReplayError> {
+    if rows.is_empty() || rows.len() > 4 {
+        return Err(ReplayError::Evidence);
+    }
+    let mut previous = None;
+    let mut total = 0u64;
+    let mut powers = Vec::new();
+    for row in rows {
+        let consensus = id(&row.consensus_key_hex)?;
+        if consensus == [0; 32] || row.power == 0 || previous.is_some_and(|p| p >= consensus) {
+            return Err(ReplayError::Evidence);
+        }
+        previous = Some(consensus);
+        total = total.checked_add(row.power).ok_or(ReplayError::Evidence)?;
+        powers.push(NativePower {
+            consensus,
+            power: row.power,
+        });
+    }
+    if total > i64::MAX as u64 / 8 {
+        return Err(ReplayError::Evidence);
+    }
+    Ok(powers)
+}
+fn null_powers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    Ok(Option::<Vec<u64>>::deserialize(d)?.unwrap_or_default())
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct NativePrefix {
     schema: String,
     height: u64,
     genesis_sha256: String,
     chain_id: String,
     validators_hash_hex: String,
+    #[serde(deserialize_with = "null_powers")]
     current_powers: Vec<u64>,
+    #[serde(deserialize_with = "null_powers")]
     next_powers: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    current_validators: Vec<KeyedPower>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    next_validators: Vec<KeyedPower>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_validators: Vec<KeyedPower>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rotation_used_keys_hex: Vec<String>,
     next_validators_hash_hex: String,
     consensus_hash_hex: String,
     block_version: u64,
@@ -247,7 +290,13 @@ impl NativePrefix {
         }
     }
     fn validate(&self, genesis: &ApplicationGenesis) -> Result<(), ReplayError> {
-        if self.schema != "cec-native-prefix-v2"
+        let rotation = genesis.native_power_mode() == NativePowerMode::S08Rotation;
+        if self.schema
+            != if rotation {
+                "cec-native-rotation-prefix-v1"
+            } else {
+                "cec-native-prefix-v2"
+            }
             || self.height > i64::MAX as u64
             || self.genesis_sha256 != hex::encode(genesis.engine_sha256())
             || self.chain_id != genesis.ledger().chain_id()
@@ -258,13 +307,59 @@ impl NativePrefix {
         }
         let mode = genesis.native_power_mode();
         let width = genesis.ledger().descriptor().members().len();
-        check_power_transition(
-            &self.current_powers,
-            &self.next_powers,
-            width,
-            mode,
-            self.height == 0,
-        )?;
+        if rotation {
+            if !self.current_powers.is_empty() || !self.next_powers.is_empty() {
+                return Err(ReplayError::Evidence);
+            }
+            let current = keyed_native(&self.current_validators)?;
+            let next = keyed_native(&self.next_validators)?;
+            let previous = keyed_native(&self.previous_validators)?;
+            let used = self
+                .rotation_used_keys_hex
+                .iter()
+                .map(|k| id(k))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !(4..=5).contains(&used.len())
+                || used.windows(2).any(|w| w[0] >= w[1])
+                || genesis
+                    .ledger()
+                    .descriptor()
+                    .members()
+                    .iter()
+                    .any(|m| !used.contains(&m.comet_public_key))
+                || current
+                    .iter()
+                    .chain(&next)
+                    .chain(&previous)
+                    .any(|p| !used.contains(&p.consensus))
+            {
+                return Err(ReplayError::Evidence);
+            }
+            if self.height == 0 {
+                let wanted = staking_native_powers(
+                    genesis.ledger().staking().ok_or(ReplayError::Evidence)?,
+                    1,
+                )?;
+                if used.len() != 4 || current != wanted || next != wanted || previous != wanted {
+                    return Err(ReplayError::Evidence);
+                }
+            }
+        } else {
+            if !self.current_validators.is_empty()
+                || !self.next_validators.is_empty()
+                || !self.previous_validators.is_empty()
+                || !self.rotation_used_keys_hex.is_empty()
+            {
+                return Err(ReplayError::Evidence);
+            }
+            check_power_transition(
+                &self.current_powers,
+                &self.next_powers,
+                width,
+                mode,
+                self.height == 0,
+            )?;
+        }
         id(&self.next_validators_hash_hex)?;
         id(&self.validators_hash_hex)?;
         id(&self.consensus_hash_hex)?;
@@ -447,7 +542,14 @@ impl NativePrefix {
         data: &crate::joint_head::RetainedReplay,
         genesis: &ApplicationGenesis,
     ) -> Result<Self, ReplayError> {
+        if genesis.native_power_mode() == NativePowerMode::S08Rotation {
+            return Err(ReplayError::Evidence);
+        }
         let prefix = Self {
+            current_validators: vec![],
+            next_validators: vec![],
+            previous_validators: vec![],
+            rotation_used_keys_hex: vec![],
             schema: "cec-native-prefix-v2".into(),
             current_powers: data.current_powers.clone(),
             next_powers: data.next_powers.clone(),
@@ -572,6 +674,7 @@ fn check_power_vector(
     if powers.len() != width
         || width == 0
         || match mode {
+            NativePowerMode::S08Rotation => true, // keyed lane only; no original-slot arrays
             NativePowerMode::S07Evidence => width != 4 || !(1..=4).contains(&active),
             NativePowerMode::S06Subset => width != 4 || !(3..=4).contains(&active),
             NativePowerMode::Fixed => active != width,
@@ -1003,6 +1106,9 @@ pub(crate) fn replay_batch_controlled(
                 || block.prefix.results_hash_hex != block.native_post_results_hash_hex
                 || block.prefix.validators_hash_hex != block.native_validators_hash_hex
                 || block.prefix.current_powers != prefix.next_powers
+                || (genesis.native_power_mode() == NativePowerMode::S08Rotation
+                    && (block.prefix.current_validators != prefix.next_validators
+                        || block.prefix.previous_validators != prefix.current_validators))
                 || block.prefix.validators_hash_hex != prefix.next_validators_hash_hex
                 || block.validator_bytes > 64 * 1024 * 1024
                 || block.native_evidence.len() > cec_ledger::staking::MAX_CLAIMS
@@ -1056,16 +1162,24 @@ pub(crate) fn replay_batch_controlled(
             // Evidence is explicit at every height. The helper recomputes the
             // block's EvidenceHash before emitting this authenticated summary.
             let native = NativeBlockInput {
-                current: native_powers(
-                    &wanted,
-                    &block.prefix.current_powers,
-                    genesis.native_power_mode(),
-                )?,
-                next: native_powers(
-                    &wanted,
-                    &block.prefix.next_powers,
-                    genesis.native_power_mode(),
-                )?,
+                current: if genesis.native_power_mode() == NativePowerMode::S08Rotation {
+                    keyed_native(&block.prefix.current_validators)?
+                } else {
+                    native_powers(
+                        &wanted,
+                        &block.prefix.current_powers,
+                        genesis.native_power_mode(),
+                    )?
+                },
+                next: if genesis.native_power_mode() == NativePowerMode::S08Rotation {
+                    keyed_native(&block.prefix.next_validators)?
+                } else {
+                    native_powers(
+                        &wanted,
+                        &block.prefix.next_powers,
+                        genesis.native_power_mode(),
+                    )?
+                },
                 evidence_hash: id(&block.native_evidence_hash_hex)?,
                 evidence: if genesis.ledger().staking().is_some() {
                     block

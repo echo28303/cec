@@ -84,6 +84,7 @@ pub(crate) enum NativePowerMode {
     Fixed,
     S06Subset,
     S07Evidence,
+    S08Rotation,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +93,7 @@ enum ObserverProfile {
     S06,
     S07,
     S08,
+    S08Rotation,
     SwapsS04,
 }
 
@@ -1078,6 +1080,26 @@ impl ApplicationGenesis {
             ObserverProfile::S08,
         )
     }
+    pub fn load_rotation_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S08Rotation,
+        )
+    }
     fn load_evidence_component(
         helper: &Path,
         engine_genesis: &Path,
@@ -1257,6 +1279,9 @@ impl ApplicationGenesis {
             ObserverProfile::S08 => {
                 NativeExecutable::pin_s08_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::S08Rotation => {
+                NativeExecutable::pin_rotation_controlled(helper, cancel.clone(), deadline)?
+            }
         });
         let mut process = NativeProcess::spawn_pinned(
             &native_executable,
@@ -1295,13 +1320,23 @@ impl ApplicationGenesis {
         )?;
         check_control(&cancel, deadline)?;
         if matches!(observer, ObserverProfile::SwapsS04) != ledger.descriptor().swaps_local()
-            || matches!(observer, ObserverProfile::S07 | ObserverProfile::S08)
-                != ledger.descriptor().dpos_s07_core()
+            || matches!(
+                observer,
+                ObserverProfile::S07 | ObserverProfile::S08 | ObserverProfile::S08Rotation
+            ) != ledger.descriptor().dpos_s07_core()
             || matches!(observer, ObserverProfile::S08)
                 != ledger
                     .descriptor()
                     .staking_config()
                     .is_some_and(|c| c.retirement())
+        {
+            return Err(BootstrapError::Contract);
+        }
+        if matches!(observer, ObserverProfile::S08Rotation)
+            != ledger
+                .descriptor()
+                .staking_config()
+                .is_some_and(|c| c.rotation())
         {
             return Err(BootstrapError::Contract);
         }
@@ -1468,6 +1503,16 @@ impl ApplicationGenesis {
     }
     pub(crate) fn native_power_mode(&self) -> NativePowerMode {
         match self.native_executable.as_ref() {
+            Some(executable)
+                if executable.rotation()
+                    && self
+                        .ledger
+                        .descriptor()
+                        .staking_config()
+                        .is_some_and(|c| c.rotation()) =>
+            {
+                NativePowerMode::S08Rotation
+            }
             Some(executable)
                 if executable.s07_evidence() && self.ledger.descriptor().dpos_s07_core() =>
             {

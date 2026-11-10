@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	stded "crypto/ed25519"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -33,19 +34,22 @@ import (
 // All four original identity slots stay present. These are scripted COMPONENT inputs,
 // not a live validator-set transition or a new evidence verification boundary.
 type s07BlockRequest struct {
-	Op                 string   `json:"op"`
-	Height             int64    `json:"height"`
-	Header             string   `json:"header_app_hash_hex"`
-	Entries            []string `json:"entries_hex"`
-	Evidence           string   `json:"evidence_case"`
-	Current            []uint64 `json:"current_powers,omitempty"`
-	Next               []uint64 `json:"next_powers,omitempty"`
-	Seconds            *int64   `json:"time_seconds,omitempty"`
-	Nanos              int      `json:"time_nanos,omitempty"`
-	Reference          int64    `json:"reference_height,omitempty"`
-	Conflicting        int64    `json:"conflicting_height,omitempty"`
-	DuplicateConsensus string   `json:"duplicate_consensus_hex,omitempty"`
-	RetainedEvidence   string   `json:"retained_evidence_hash_hex,omitempty"`
+	Op                 string              `json:"op"`
+	Height             int64               `json:"height"`
+	Header             string              `json:"header_app_hash_hex"`
+	Entries            []string            `json:"entries_hex"`
+	Evidence           string              `json:"evidence_case"`
+	CurrentKeyed       []evidenceValidator `json:"current_validators,omitempty"`
+	NextKeyed          []evidenceValidator `json:"next_validators,omitempty"`
+	PreviousKeyed      []evidenceValidator `json:"previous_validators,omitempty"`
+	Current            []uint64            `json:"current_powers,omitempty"`
+	Next               []uint64            `json:"next_powers,omitempty"`
+	Seconds            *int64              `json:"time_seconds,omitempty"`
+	Nanos              int                 `json:"time_nanos,omitempty"`
+	Reference          int64               `json:"reference_height,omitempty"`
+	Conflicting        int64               `json:"conflicting_height,omitempty"`
+	DuplicateConsensus string              `json:"duplicate_consensus_hex,omitempty"`
+	RetainedEvidence   string              `json:"retained_evidence_hash_hex,omitempty"`
 }
 
 func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
@@ -60,6 +64,10 @@ func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
 	hash := block.Block.ValidatorsHash
 	if at != height {
 		hash = block.Block.NextValidatorsHash
+	}
+	if checkRotationGenesis(f.genesis) == nil {
+		set, _, err := loadRotationValidators(filepath.Join(f.root, "blocks"), height, hash, nil)
+		return set, err
 	}
 	set, _, err := loadNextValidatorsMode(filepath.Join(f.root, "blocks"), height, f.genesis, hash, checkKnownSubsetGenesis(f.genesis) == nil)
 	return set, err
@@ -373,7 +381,19 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if err != nil || f.height == 0 && !bytes.Equal(appHash, f.genesis.AppHash) {
 		return nil, errors.New("S07_HEADER_APP_HASH")
 	}
+	rotation := checkRotationGenesis(f.genesis) == nil
 	current := f.roster
+	if rotation {
+		if request.Current != nil || request.Next != nil || request.CurrentKeyed == nil || request.NextKeyed == nil || request.PreviousKeyed == nil {
+			return nil, errors.New("S08_KEYED_AUTHORITY_REQUIRED")
+		}
+		current, err = setForKeyed(request.CurrentKeyed)
+		if err != nil || !bytes.Equal(current.Hash(), f.roster.Hash()) {
+			return nil, errors.New("S08_CURRENT_AUTHORITY")
+		}
+	} else if request.CurrentKeyed != nil || request.NextKeyed != nil || request.PreviousKeyed != nil {
+		return nil, errors.New("S08_KEYED_MODE_REQUIRED")
+	}
 	if request.Current != nil {
 		current, err = s07SetForPowers(f.genesis, request.Current)
 		if err != nil || !bytes.Equal(current.Hash(), f.roster.Hash()) {
@@ -385,6 +405,26 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		next, err = s07SetForPowers(f.genesis, request.Next)
 		if err != nil {
 			return nil, err
+		}
+	}
+	if rotation {
+		next, err = setForKeyed(request.NextKeyed)
+		if err != nil {
+			return nil, err
+		}
+		history, err := s08FixtureKeyHistory(f)
+		if err != nil {
+			return nil, err
+		}
+		if err := history.transition(current, next); err != nil {
+			return nil, err
+		}
+		for _, set := range []*types.ValidatorSet{current, next} {
+			for _, v := range set.Validators {
+				if f.keys[string(v.Address)] == nil {
+					return nil, errors.New("S08_SIGNER_MISSING")
+				}
+			}
 		}
 	}
 	if checkKnownSubsetGenesis(f.genesis) == nil {
@@ -401,6 +441,12 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		}
 		results[i] = &abci.ExecTxResult{}
 	}
+	if rotation && request.Height == 1 {
+		previous, err := setForKeyed(request.PreviousKeyed)
+		if err != nil || !bytes.Equal(previous.Hash(), current.Hash()) {
+			return nil, errors.New("S08_INITIAL_PREVIOUS_AUTHORITY")
+		}
+	}
 	last := f.previousCommit
 	timestamp := f.genesis.GenesisTime
 	if request.Height > 1 {
@@ -411,6 +457,12 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		previousVals, err := s07RosterAt(f, request.Height-1)
 		if err != nil {
 			return nil, err
+		}
+		if rotation {
+			expected, err := setForKeyed(request.PreviousKeyed)
+			if err != nil || !bytes.Equal(expected.Hash(), previousVals.Hash()) {
+				return nil, errors.New("S08_PREVIOUS_AUTHORITY")
+			}
 		}
 		if request.Seconds != nil {
 			timestamp = time.Unix(*request.Seconds, int64(request.Nanos)).UTC()
@@ -482,7 +534,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	}
 	f.height, f.previousID, f.previousCommit, f.previousResults, f.roster = request.Height, id, commit, types.NewResults(results).Hash(), next
 	history := newEvidenceHistory(true)
-	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, checkKnownSubsetGenesis(f.genesis) == nil, history); err != nil {
+	if err := runFromCapabilityHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, checkKnownSubsetGenesis(f.genesis) == nil, rotation, history); err != nil {
 		return nil, err
 	}
 	return map[string]interface{}{"op": "block", "height": f.height, "block_hash_hex": hex.EncodeToString(id.Hash), "time_seconds": block.Time.Unix(), "time_nanos": block.Time.Nanosecond(), "evidence_hash_hex": digest(block.EvidenceHash), "native_evidence": history.lastRows, "native_age_context": s07NativeAgeContext(f, history)}, nil
@@ -500,11 +552,14 @@ func s07Finish(t *testing.T, f *s03Fixture, raw []byte) (interface{}, error) {
 	subset := checkKnownSubsetGenesis(f.genesis) == nil
 	genesis, blocks := filepath.Join(f.root, "engine-genesis.json"), filepath.Join(f.root, "blocks")
 	var full, suffix bytes.Buffer
-	if err := runFromMode(genesis, f.genesisSHA, blocks, f.height, nil, &full, subset); err != nil {
+	replay := func(prefix *nativePrefix, out io.Writer) error {
+		return runFromCapabilityHistory(genesis, f.genesisSHA, blocks, f.height, prefix, out, subset, checkRotationGenesis(f.genesis) == nil, newEvidenceHistory(prefix == nil))
+	}
+	if err := replay(nil, &full); err != nil {
 		return nil, fmt.Errorf("S07_NATIVE_FULL_VERIFICATION height=%d subset=%t: %w", f.height, subset, err)
 	}
 	prefix := llwrSuffixPrefix(t, full.Bytes(), f.height-1)
-	if err := runFromMode(genesis, f.genesisSHA, blocks, f.height, &prefix, &suffix, subset); err != nil {
+	if err := replay(&prefix, &suffix); err != nil {
 		return nil, fmt.Errorf("S07_NATIVE_SUFFIX_VERIFICATION prefix_height=%d height=%d subset=%t: %w", prefix.Height, f.height, subset, err)
 	}
 	last := llwrSuffixPrefix(t, full.Bytes(), f.height)
@@ -548,7 +603,7 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		var response interface{}
 		switch op.Op {
 		case "init":
-			response, err = f.init(raw)
+			response, err = s08FixtureInit(&f, raw)
 			if err == nil {
 				response.(map[string]interface{})["native_evidence_params"] = s07NativeEvidenceParams(&f)
 			}
@@ -1768,4 +1823,75 @@ func TestS07P12SignedSingletonReaderPaths(t *testing.T) {
 			t.Fatal("small-set signature/quorum refusal missing", tc)
 		}
 	}
+}
+
+// The fifth signer is retained only in memory and never enters initial genesis.
+// Historical S07/swaps init shapes and capabilities remain unchanged.
+func s08FixtureInit(f *s03Fixture, raw []byte) (interface{}, error) {
+	var fields map[string]json.RawMessage
+	if llwrDecode(raw, &fields) != nil {
+		return nil, errors.New("S08_INIT_SHAPE")
+	}
+	successorRaw, hasSuccessor := fields["successor_seed_hex"]
+	if !hasSuccessor {
+		return f.init(raw)
+	}
+	var successor string
+	if json.Unmarshal(successorRaw, &successor) != nil {
+		return nil, errors.New("S08_SUCCESSOR_SEED")
+	}
+	seed, err := llwrHex(successor, 32)
+	successor = ""
+	if err != nil || len(seed) != 32 {
+		clear(seed)
+		return nil, errors.New("S08_SUCCESSOR_SEED")
+	}
+	defer clear(seed)
+	key := ed25519.PrivKey(stded.NewKeyFromSeed(seed))
+	retained := false
+	defer func() {
+		if !retained {
+			clear(key)
+		}
+	}()
+	delete(fields, "successor_seed_hex")
+	stripped, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(stripped)
+	result, err := f.init(stripped)
+	if err != nil {
+		return nil, err
+	}
+	if checkRotationGenesis(f.genesis) != nil {
+		return nil, errors.New("S08_SUCCESSOR_REQUIRES_ROTATION_PROFILE")
+	}
+	address := string(key.PubKey().Address())
+	if _, exists := f.keys[address]; exists {
+		return nil, errors.New("S08_SUCCESSOR_DUPLICATE")
+	}
+	f.keys[address] = key
+	retained = true
+	result.(map[string]interface{})["successor_public_key_hex"] = hex.EncodeToString(key.PubKey().Bytes())
+	return result, nil
+}
+func s08FixtureKeyHistory(f *s03Fixture) (*rotationKeyHistory, error) {
+	h := newRotationKeyHistory(f.genesis)
+	initial := make([]*types.Validator, len(f.genesis.Validators))
+	for i, v := range f.genesis.Validators {
+		initial[i] = types.NewValidator(v.PubKey, v.Power)
+	}
+	previous := types.NewValidatorSet(initial)
+	for height := int64(1); height <= f.height; height++ {
+		next, err := s07RosterAt(f, height+1)
+		if err != nil {
+			return nil, err
+		}
+		if err := h.transition(previous, next); err != nil {
+			return nil, err
+		}
+		previous = next
+	}
+	return h, nil
 }

@@ -99,8 +99,10 @@ impl NetworkDescriptor {
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
+        let rotation_core = v["schema_version"] == "cec-network-dpos-s08-rotation-core-v1";
         let s08_core = v["schema_version"] == "cec-network-dpos-s08-retirement-core-v1";
-        let s07_core = s08_core || v["schema_version"] == "cec-network-dpos-s07-core-v1";
+        let s07_core =
+            rotation_core || s08_core || v["schema_version"] == "cec-network-dpos-s07-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
         let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
         let share_recovery = v["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
@@ -189,6 +191,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if rotation_core {
+                        crate::staking::rotation_profile()
                     } else if s08_core {
                         crate::staking::s08_profile()
                     } else if s07_core {
@@ -508,6 +512,50 @@ impl NetworkDescriptor {
             profile: self.profile_id(),
             state_binding: state.binding(),
         }
+    }
+    /// Immutable stable-pool -> original financial slot, derived only from the
+    /// authenticated original descriptor and bootstrap registrations.
+    pub fn financial_pool_slots(&self) -> Result<Vec<Id>> {
+        if !self.staking.is_some_and(|c| c.rotation())
+            || self.members.len() != 4
+            || self.genesis.partition().pools().len() != 4
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        let mut seen = BTreeSet::new();
+        self.members
+            .iter()
+            .map(|m| {
+                let mut pools = self.genesis.partition().pools().iter().filter(|p| {
+                    p.selected
+                        && !p.registration.paused
+                        && !p.registration.retired
+                        && p.registration.consensus == m.comet_public_key
+                });
+                let pool = pools
+                    .next()
+                    .ok_or(LedgerError::Descriptor)?
+                    .registration
+                    .pool;
+                if pools.next().is_some() || !seen.insert(pool) {
+                    return Err(LedgerError::Descriptor);
+                }
+                Ok(pool)
+            })
+            .collect()
+    }
+    pub fn check_rotation_state(&self, state: &crate::staking::State) -> Result<()> {
+        if let Some(r) = state.rotation_receipt() {
+            if r.request.context != self.retirement_context(state)
+                || self
+                    .members
+                    .iter()
+                    .any(|m| m.cec_public_key == r.request.new_key)
+            {
+                return Err(LedgerError::Descriptor);
+            }
+        }
+        Ok(())
     }
     pub fn dpos_enabled(&self) -> bool {
         self.staking.is_some()

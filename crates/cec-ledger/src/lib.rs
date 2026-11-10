@@ -350,15 +350,27 @@ pub fn cec_roster(
     let snapshot = staking
         .authority_snapshot(height)
         .map_err(LedgerError::Staking)?;
+    let slots = if staking.config().rotation() {
+        Some(descriptor.financial_pool_slots()?)
+    } else {
+        None
+    };
     let mut matched = std::collections::BTreeSet::new();
     let keys = descriptor
         .members()
         .iter()
-        .map(|member| {
+        .enumerate()
+        .map(|(slot, member)| {
             let power = snapshot
                 .powers
                 .iter()
-                .find(|p| p.consensus == member.comet_public_key)
+                .find(|p| {
+                    slots
+                        .as_ref()
+                        .map_or(p.consensus == member.comet_public_key, |pools| {
+                            p.pool == pools[slot]
+                        })
+                })
                 .map(|p| {
                     matched.insert(p.pool);
                     p.power
@@ -1228,6 +1240,18 @@ impl Ledger {
                 return Err(LedgerError::UnsupportedKind);
             }
             return cec_nam::dpos::admin::Retire::decode(body)
+                .and_then(|r| r.identity())
+                .map_err(LedgerError::Nam);
+        }
+        if cec_nam::dpos::admin::Rotate::is_request(body) {
+            if !self
+                .descriptor
+                .staking_config()
+                .is_some_and(|c| c.rotation())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            return cec_nam::dpos::admin::Rotate::decode(body)
                 .and_then(|r| r.identity())
                 .map_err(LedgerError::Nam);
         }

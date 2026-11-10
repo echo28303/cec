@@ -3,6 +3,9 @@
 //! This has no owner, consensus, asset-issuer, recovery or monetary authority.
 use crate::{Id, Reader, Reject, Result, digest, genesis_partition::Registration};
 use ed25519_dalek::{Signature, VerifyingKey};
+#[path = "admin_rotation.rs"]
+mod rotation;
+pub use rotation::{CheckedRotate, ROTATION_BYTES, Rotate};
 
 const TAG: &[u8; 8] = b"CECRET01";
 pub const REQUEST_BYTES: usize = 8 + 8 * 32 + 1 + 8 + 64;
@@ -23,7 +26,7 @@ mod tests {
     use crate::note::FieldBytes;
     use ed25519_dalek::{Signer, SigningKey};
 
-    fn fixture() -> (Retire, Registration, SigningKey) {
+    pub(super) fn fixture() -> (Retire, Registration, SigningKey) {
         let admin = SigningKey::from_bytes(&[41; 32]);
         let consensus = SigningKey::from_bytes(&[42; 32]);
         let r = Registration {

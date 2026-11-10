@@ -938,6 +938,7 @@ impl PagedLedger {
                 bytes,
             )
             .map_err(LedgerError::Staking)?;
+            descriptor.check_rotation_state(&state)?;
             if state
                 .retirement_receipt()
                 .is_some_and(|r| r.request.context != descriptor.retirement_context(&state))

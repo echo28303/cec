@@ -288,6 +288,12 @@ fn signed_public_files(root: &Path, height: u64) -> crate::Result<BTreeMap<Strin
     Ok(files)
 }
 
+#[derive(Clone, Copy)]
+enum AdminMode {
+    None,
+    Retire,
+    Rotate,
+}
 pub(super) struct Core {
     pub ledger: Ledger,
     pub initial: Ledger,
@@ -303,7 +309,8 @@ pub(super) struct Core {
     journal: Vec<(BlockContext, Vec<Vec<u8>>, NativeBlockInput)>,
     pub state_hashes: BTreeMap<u64, [u8; 32]>,
     signed: Option<SignedState>,
-    retirement_admins: BTreeMap<[u8; 32], SigningKey>,
+    rotation_successor: Option<SigningKey>,
+    operator_admins: BTreeMap<[u8; 32], SigningKey>,
 }
 
 pub(super) fn field(n: u64) -> FieldBytes {
@@ -677,7 +684,7 @@ impl Core {
         s07_principal: u64,
         s07_self_bond: u64,
     ) -> Self {
-        Self::new_mode_with_retirement(
+        Self::new_mode_with_admin(
             root,
             own,
             foreign,
@@ -690,12 +697,12 @@ impl Core {
             s07,
             s07_principal,
             s07_self_bond,
-            false,
+            AdminMode::None,
         )
     }
     /// Same specialized signed fixture and clocks, fresh identities and format.
     pub fn new_s08(root: &Path, old: FieldBytes, later: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode_with_retirement(
+        Self::new_mode_with_admin(
             root,
             old,
             operator,
@@ -708,10 +715,32 @@ impl Core {
             Some(later),
             1,
             100_000_000,
-            true,
+            AdminMode::Retire,
         )
     }
-    fn new_mode_with_retirement(
+    pub fn new_s08_rotation(
+        root: &Path,
+        old: FieldBytes,
+        later: FieldBytes,
+        operator: FieldBytes,
+    ) -> Self {
+        Self::new_mode_with_admin(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            1,
+            100_000_000,
+            AdminMode::Rotate,
+        )
+    }
+    fn new_mode_with_admin(
         root: &Path,
         own: FieldBytes,
         foreign: FieldBytes,
@@ -724,8 +753,26 @@ impl Core {
         s07: Option<FieldBytes>,
         s07_principal: u64,
         s07_self_bond: u64,
-        retirement: bool,
+        admin: AdminMode,
     ) -> Self {
+        let retirement = matches!(admin, AdminMode::Retire);
+        let rotation = matches!(admin, AdminMode::Rotate);
+        let rotation_successor = if rotation {
+            let mut seed = [0; 32];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
+            let key = SigningKey::from_bytes(&seed);
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(root.join("successor-consensus.key"))
+                .unwrap();
+            file.write_all(&seed).unwrap();
+            file.sync_all().unwrap();
+            Some(key)
+        } else {
+            None
+        };
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
             .collect::<Vec<_>>();
@@ -904,11 +951,19 @@ impl Core {
         } else {
             vec![]
         };
-        let retirement_admins = if retirement {
+        let operator_admins = if retirement || rotation {
             order
                 .iter()
                 .map(|(pool, admin, _)| {
-                    let path = root.join(format!("retirement-admin-{}.key", hex::encode(pool)));
+                    let path = root.join(format!(
+                        "{}-{}.key",
+                        if rotation {
+                            "operator-admin"
+                        } else {
+                            "retirement-admin"
+                        },
+                        hex::encode(pool)
+                    ));
                     let mut file = std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -1046,10 +1101,10 @@ impl Core {
         let g = Genesis::authenticate(&bytes, &trust).unwrap();
         let roster = g.partition().pools().iter().filter(|p| p.selected).zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
         let descriptor = cj::encode(&serde_json::json!({
-            "schema_version":if retirement {"cec-network-dpos-s08-retirement-core-v1"} else if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
+            "schema_version":if rotation {"cec-network-dpos-s08-rotation-core-v1"} else if retirement {"cec-network-dpos-s08-retirement-core-v1"} else if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
             "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},
-            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if retirement {cec_ledger::staking::s08_profile()} else if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
+            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if rotation {cec_ledger::staking::rotation_profile()} else if retirement {cec_ledger::staking::s08_profile()} else if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
         })).unwrap();
         let trust = InitializationTrust {
             genesis: trust,
@@ -1100,13 +1155,38 @@ impl Core {
             })).collect::<Vec<_>>();
             let mut driver =
                 SignedDriver::with_timeout(&binary, &public_root, Duration::from_secs(1200));
-            let init = driver.call(serde_json::json!({"op":"init", "chain_id":unbound.chain_id(), "app_state_hex":hex::encode(app.encode().unwrap()), "app_hash_hex":hex::encode(unbound.state_hash()), "validators":validators}));
+            let mut init_request = serde_json::json!({"op":"init", "chain_id":unbound.chain_id(), "app_state_hex":hex::encode(app.encode().unwrap()), "app_hash_hex":hex::encode(unbound.state_hash()), "validators":validators});
+            if let Some(key) = &rotation_successor {
+                init_request["successor_seed_hex"] = serde_json::json!(hex::encode(key.to_bytes()));
+                for old in &native_signers {
+                    let mut file = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(root.join(format!(
+                            "native-consensus-{}.key",
+                            hex::encode(old.verifying_key().to_bytes())
+                        )))
+                        .unwrap();
+                    file.write_all(&old.to_bytes()).unwrap();
+                    file.sync_all().unwrap();
+                }
+            }
+            let init = driver.call(init_request);
+            if let Some(key) = &rotation_successor {
+                assert_eq!(
+                    init["successor_public_key_hex"],
+                    hex::encode(key.verifying_key().to_bytes())
+                );
+            }
             drop(native_signers);
             let engine_sha = hex::decode(init["genesis_sha256"].as_str().unwrap())
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let load = if retirement {
+            let load = if rotation {
+                ApplicationGenesis::load_rotation_component
+            } else if retirement {
                 ApplicationGenesis::load_s08_component
             } else {
                 ApplicationGenesis::load_s07_component
@@ -1194,7 +1274,8 @@ impl Core {
             journal: vec![],
             state_hashes: BTreeMap::new(),
             signed,
-            retirement_admins,
+            operator_admins,
+            rotation_successor,
         }
     }
     /// Observe only the completed S07 33-block component. Replay the public
@@ -1284,6 +1365,12 @@ impl Core {
         .unwrap();
         assert!(unbound.descriptor().dpos_s07_core());
         let load = if unbound
+            .descriptor()
+            .staking_config()
+            .is_some_and(|c| c.rotation())
+        {
+            ApplicationGenesis::load_rotation_component
+        } else if unbound
             .descriptor()
             .staking_config()
             .is_some_and(|c| c.retirement())
@@ -1397,7 +1484,8 @@ impl Core {
             root: root.to_path_buf(),
             journal: vec![],
             state_hashes,
-            retirement_admins: BTreeMap::new(),
+            rotation_successor: None,
+            operator_admins: BTreeMap::new(),
             signed: Some(SignedState {
                 driver: None,
                 genesis,
@@ -1543,8 +1631,38 @@ impl Core {
             journal,
             state_hashes,
             signed: None,
-            retirement_admins: BTreeMap::new(),
+            rotation_successor: None,
+            operator_admins: BTreeMap::new(),
         }
+    }
+    pub fn rotation_request(&self, pool: [u8; 32]) -> cec_nam::dpos::admin::Rotate {
+        let state = self.ledger.staking().unwrap();
+        assert!(state.config().rotation());
+        let old = self
+            .initial
+            .staking()
+            .unwrap()
+            .consensus_at(pool, 1)
+            .unwrap()
+            .unwrap();
+        let new = self.rotation_successor.as_ref().unwrap();
+        let mut request_id = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request_id);
+        let mut r = cec_nam::dpos::admin::Rotate {
+            context: self.ledger.descriptor().retirement_context(state),
+            pool,
+            old_key: old,
+            new_key: new.verifying_key().to_bytes(),
+            request_id,
+            sequence: 1,
+            admin_signature: [0; 64],
+            possession: [0; 64],
+        };
+        r.admin_signature = self.operator_admins[&pool]
+            .sign(&r.admin_message().unwrap())
+            .to_bytes();
+        r.possession = new.sign(&r.possession_message().unwrap()).to_bytes();
+        r
     }
     pub fn retirement_request(&self, pool: [u8; 32]) -> cec_nam::dpos::admin::Retire {
         let state = self.ledger.staking().unwrap();
@@ -1569,7 +1687,7 @@ impl Core {
             sequence: 1,
             signature: [0; 64],
         };
-        request.signature = self.retirement_admins[&pool]
+        request.signature = self.operator_admins[&pool]
             .sign(&request.message().unwrap())
             .to_bytes();
         request
@@ -1792,12 +1910,42 @@ impl Core {
                 })
                 .collect::<Vec<_>>()
         };
-        let current = powers(height);
-        let next = powers(height + 1);
+        let rotation = self.ledger.staking().unwrap().config().rotation();
+        let current = if rotation { vec![] } else { powers(height) };
+        let next = if rotation { vec![] } else { powers(height + 1) };
+        let keyed = |at| {
+            let mut values = self
+                .ledger
+                .staking()
+                .unwrap()
+                .authority_at(at)
+                .unwrap()
+                .into_iter()
+                .map(|p| NativePower {
+                    consensus: p.consensus,
+                    power: p.power,
+                })
+                .collect::<Vec<_>>();
+            values.sort_by_key(|p| p.consensus);
+            values
+        };
+        let keyed_current = if rotation { keyed(height) } else { vec![] };
+        let keyed_next = if rotation { keyed(height + 1) } else { vec![] };
+        let keyed_previous = if rotation {
+            keyed(if height == 1 { 1 } else { height - 1 })
+        } else {
+            vec![]
+        };
         let signed = self.signed.as_mut().expect("S07 signed mode");
         let mut request = SignedBlockRequest::new(height, self.ledger.state_hash(), &entries);
-        request.current_powers = Some(&current);
-        request.next_powers = Some(&next);
+        if rotation {
+            request.previous_validators = Some(&keyed_previous);
+            request.current_validators = Some(&keyed_current);
+            request.next_validators = Some(&keyed_next);
+        } else {
+            request.current_powers = Some(&current);
+            request.next_powers = Some(&next);
+        }
         request.time = Some((seconds, nanos));
         request.retained_evidence_hash = retained;
         if let Some(evidence) = evidence {
@@ -2373,7 +2521,9 @@ impl Core {
             },
             descriptor: cec_ledger::descriptor_digest(initial.bytes()),
         };
-        let load = if initial.staking_config().is_some_and(|c| c.retirement()) {
+        let load = if initial.staking_config().is_some_and(|c| c.rotation()) {
+            ApplicationGenesis::load_rotation_component
+        } else if initial.staking_config().is_some_and(|c| c.retirement()) {
             ApplicationGenesis::load_s08_component
         } else {
             ApplicationGenesis::load_s07_component
@@ -2852,3 +3002,10 @@ pub(super) fn stage_child() -> bool {
 ))]
 #[path = "dpos_s08_retirement_tests.rs"]
 mod s08_retirement_tests;
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_s08_rotation_tests.rs"]
+mod s08_rotation_tests;

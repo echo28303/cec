@@ -15,6 +15,7 @@ mod registry;
 mod reserve;
 mod retirement;
 mod rewards;
+mod rotation;
 mod scheduler;
 mod target;
 #[cfg(test)]
@@ -44,6 +45,7 @@ pub use retirement::{RetirementReceipt, pr01_h_profile, s08_profile};
 pub use rewards::{
     CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
 };
+pub use rotation::{RotationReceipt, rotation_profile};
 pub use scheduler::{
     BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitDimension, ExitResult,
     ObservedEvidence, PoolAccrual as PoolFunding, TerminalHalt, TerminalHaltReason,
@@ -73,6 +75,9 @@ impl Config {
     /// Explicit finite allowlist; never infer economics from committee size.
     pub fn pr01_h(self) -> bool {
         pr01_h_profile(self.local_profile)
+    }
+    pub fn rotation(self) -> bool {
+        self.local_profile == rotation_profile()
     }
     pub fn retirement(self) -> bool {
         self.local_profile == s08_profile()
@@ -200,6 +205,7 @@ pub struct State {
     requests: BTreeMap<Id, scheduler::Request>,
     entries: BTreeMap<Id, entry::EntryRecord>,
     retirement: Option<RetirementReceipt>,
+    rotation: Option<RotationReceipt>,
     height: u64,
     seconds: u64,
     nanos: u32,
@@ -329,6 +335,14 @@ impl State {
         {
             return Err(Reject::Bounds);
         }
+        if config.rotation()
+            && (pools.len() != 4
+                || pools
+                    .iter()
+                    .any(|p| !p.selected || p.registration.paused || p.registration.retired))
+        {
+            return Err(Reject::Bounds);
+        }
         let binding = digest(
             b"CEC/DPoS/local-state/v1",
             &[
@@ -425,6 +439,7 @@ impl State {
             requests: BTreeMap::new(),
             entries: BTreeMap::new(),
             retirement: None,
+            rotation: None,
             height: config.initial_height - 1,
             seconds: 0,
             nanos: 0,
@@ -483,6 +498,7 @@ impl State {
             .and_then(|n| n.checked_add(self.history.len()))
             .and_then(|n| n.checked_add(self.evidence.len()))
             .and_then(|n| n.checked_add(usize::from(self.retirement.is_some())))
+            .and_then(|n| n.checked_add(usize::from(self.rotation.is_some())))
             .and_then(|n| {
                 n.checked_add(
                     self.pools
@@ -497,7 +513,8 @@ impl State {
             u64::try_from(self.requests.len() + self.entries.len()).map_err(|_| Reject::Bounds)?;
         let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
         Ok(cec_nam::fees::ResourceUsage {
-            auth_signatures: u64::from(self.retirement.is_some()),
+            auth_signatures: u64::from(self.retirement.is_some())
+                + 2 * u64::from(self.rotation.is_some()),
             // Fixed checkpoint framing is added by the common caller. These
             // are mandatory native authority/evidence records, not tx bytes.
             decode_items: 4u64
@@ -723,6 +740,9 @@ impl State {
         d
     }
     fn validate_fixed_members(&self, powers: &[Power]) -> Result<()> {
+        self.validate_members(powers, None)
+    }
+    fn validate_members(&self, powers: &[Power], height: Option<u64>) -> Result<()> {
         registry::validate(powers)?;
         let pools = self.genesis.partition().pools();
         if (!self.config.funded_entry()
@@ -739,7 +759,22 @@ impl State {
             || powers.iter().any(|power| {
                 !pools.iter().any(|p| {
                     p.registration.pool == power.pool
-                        && p.registration.consensus == power.consensus
+                        && power.consensus
+                            == height
+                                .filter(|_| self.config.rotation())
+                                .and_then(|height| {
+                                    self.rotation
+                                        .as_ref()
+                                        .filter(|r| {
+                                            r.request.pool == power.pool
+                                                && r.emitted_height.is_some()
+                                                && self
+                                                    .routine_snapshot_including(r.accepted_height)
+                                                    .is_ok_and(|h| height >= h + 2)
+                                        })
+                                        .map(|r| r.request.new_key)
+                                })
+                                .unwrap_or(p.registration.consensus)
                         && p.selected
                         && p.power > 0
                         && !p.registration.paused
@@ -813,12 +848,12 @@ impl State {
             }
         }
         if self.config.native_financial() || self.config.reserve_withdrawal() {
-            self.validate_fixed_members(&self.current)?;
-            for powers in self.history.values() {
-                self.validate_fixed_members(powers)?;
+            self.validate_members(&self.current, Some(self.height))?;
+            for (height, powers) in &self.history {
+                self.validate_members(powers, Some(*height))?;
             }
-            for scheduled in self.schedules.values() {
-                self.validate_fixed_members(&scheduled.powers)?;
+            for (height, scheduled) in &self.schedules {
+                self.validate_members(&scheduled.powers, Some(*height))?;
             }
         }
         if self.config.funded_entry() && !self.config.pr01_h() {

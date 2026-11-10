@@ -92,7 +92,10 @@ impl State {
     }
     pub(super) fn key_excluded_at(&self, consensus: Id, height: u64) -> bool {
         self.serious_events.values().any(|event| {
-            event.historical_consensus == consensus && event.finalized_height <= height
+            event.finalized_height <= height
+                && (event.historical_consensus == consensus
+                    || self.config.rotation()
+                        && self.used_consensus_keys().get(&consensus) == Some(&event.validator))
         })
     }
     pub(super) fn exclude_tombstones(&self, powers: &mut Vec<Power>, height: u64) {
@@ -101,6 +104,7 @@ impl State {
                 && !self.key_excluded_at(power.consensus, height)
                 && !self.retired_for_selection(power.pool, height)
         });
+        self.rotate_selection(powers, height);
     }
     pub fn evidence_verdicts(&self) -> &[FinalizedEvidenceVerdict] {
         &self.evidence_verdicts
