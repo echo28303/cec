@@ -59,7 +59,7 @@ impl State {
     /// returned amount includes the outer u32 byte-string prefix. Every count
     /// prefix for carries and partitioned pools is already in encoded_len().
     pub(super) fn monetary_reserved_bytes(&self, book: &MonetaryBook) -> Result<usize> {
-        if self.config.local_profile != s07_profile() {
+        if !self.config.pr01_h() {
             return Err(Reject::Authorization);
         }
         let actual = book.encoded_len()?;

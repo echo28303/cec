@@ -630,6 +630,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             payments.push(self.verify(crypto, &addition.payment)?);
         }
         Ok(CheckedEntry {
+            retirement: None,
             id,
             payments,
             fee_group: Some(group),
@@ -676,6 +677,8 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     + receipt.publish.certificate().signature_count()) as u64,
                 6,
             )
+        } else if checked.retirement.is_some() {
+            (1, 9)
         } else {
             (0, 1)
         };

@@ -1,6 +1,7 @@
 //! Maintained bounded DPoS claim association and Q4096 arithmetic.
 //! Proof verification establishes ownership and data binding. Native economic
 //! authority, live nullifier consumption and durable effects belong to the ledger.
+pub mod admin;
 mod claim;
 mod gadget;
 mod proof;

@@ -274,15 +274,39 @@ impl NativeExecutable {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s07-evidence-lock.json"),
+        )
+    }
+    /// Fresh retirement input contract; historical S07 helper pins stay intact.
+    pub fn pin_s08_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s08-retirement-lock.json"),
+        )
+    }
+    fn pin_evidence_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        bytes: &[u8],
+    ) -> Result<Self, NativeError> {
         #[derive(Deserialize)]
         struct EvidenceLock {
             #[serde(flatten)]
             build: BuildLock,
             capability: String,
         }
-        let lock: EvidenceLock = serde_json::from_slice(include_bytes!(
-            "../../../artifacts/abci-observer-s07-evidence-lock.json"
-        ))?;
+        let lock: EvidenceLock = serde_json::from_slice(bytes)?;
         lock.build.validate()?;
         if lock.capability != "cec-dpos-s07-evidence-v1" {
             return Err(NativeError::BinaryPin);

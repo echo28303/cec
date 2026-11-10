@@ -91,6 +91,7 @@ enum ObserverProfile {
     Original,
     S06,
     S07,
+    S08,
     SwapsS04,
 }
 
@@ -1045,6 +1046,48 @@ impl ApplicationGenesis {
         artifacts: Arc<Artifacts>,
         trusted: &InitializationTrust,
     ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S07,
+        )
+    }
+    /// Fresh closed retirement format with an independently matched helper pin.
+    pub fn load_s08_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S08,
+        )
+    }
+    fn load_evidence_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        observer: ObserverProfile,
+    ) -> Result<Self, BootstrapError> {
         let mut genesis = Self::load_nam_with_observer(
             helper,
             engine_genesis,
@@ -1054,7 +1097,7 @@ impl ApplicationGenesis {
             trusted,
             Arc::new(AtomicBool::new(false)),
             Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
-            ObserverProfile::S07,
+            observer,
         )?;
         if !genesis.ledger.descriptor().dpos_s07_core()
             || genesis.ledger.descriptor().network_admission_allowed()
@@ -1211,6 +1254,9 @@ impl ApplicationGenesis {
             ObserverProfile::S07 => {
                 NativeExecutable::pin_s07_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::S08 => {
+                NativeExecutable::pin_s08_controlled(helper, cancel.clone(), deadline)?
+            }
         });
         let mut process = NativeProcess::spawn_pinned(
             &native_executable,
@@ -1249,7 +1295,13 @@ impl ApplicationGenesis {
         )?;
         check_control(&cancel, deadline)?;
         if matches!(observer, ObserverProfile::SwapsS04) != ledger.descriptor().swaps_local()
-            || matches!(observer, ObserverProfile::S07) != ledger.descriptor().dpos_s07_core()
+            || matches!(observer, ObserverProfile::S07 | ObserverProfile::S08)
+                != ledger.descriptor().dpos_s07_core()
+            || matches!(observer, ObserverProfile::S08)
+                != ledger
+                    .descriptor()
+                    .staking_config()
+                    .is_some_and(|c| c.retirement())
         {
             return Err(BootstrapError::Contract);
         }

@@ -289,18 +289,18 @@ impl State {
             || request == [0; 32]
             || units == Units::ZERO
             || units > input.units
-            || (self.config.local_profile != s07_profile()
-                && self.evidence_status() != EvidenceStatus::Complete)
+            || (!self.config.pr01_h() && self.evidence_status() != EvidenceStatus::Complete)
             || (!self.current.iter().any(|p| p.pool == input.pool)
                 && !self.is_tombstoned(input.pool))
             || !self.current.iter().any(|p| p.pool == destination)
+            || self.is_retired(destination)
             || self.is_tombstoned(destination)
             || self.consensus_key_tombstoned(self.account(destination)?.consensus)
         {
             return Err(Reject::Authorization);
         }
         self.check_cohort(input)?;
-        let clear = if self.config.local_profile == s07_profile() {
+        let clear = if self.config.pr01_h() {
             self.claim_evidence_clear(input, self.height)?
         } else {
             true
@@ -487,10 +487,7 @@ pub(super) fn projection(
     ids: &[Id],
     height: u64,
 ) -> Result<RequestProjection> {
-    if state.config.local_profile == s07_profile()
-        || state.monetary.is_some()
-        || ids.windows(2).any(|w| w[0] >= w[1])
-    {
+    if state.config.pr01_h() || state.monetary.is_some() || ids.windows(2).any(|w| w[0] >= w[1]) {
         return Err(Reject::State);
     }
     let mut out = RequestProjection {
@@ -648,7 +645,7 @@ pub(super) fn make_result(
     let RequestMode::Move(m) = &r.mode else {
         return Err(Reject::State);
     };
-    let effective = if quote.is_some() && config.local_profile == s07_profile() {
+    let effective = if quote.is_some() && config.pr01_h() {
         height.checked_add(2).ok_or(Reject::Bounds)?
     } else {
         height
@@ -714,7 +711,7 @@ impl State {
         if r.finished() || r.effective_height != Some(self.height) {
             return Err(Reject::State);
         }
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             return Err(Reject::State);
         }
         let result = {

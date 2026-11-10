@@ -1,5 +1,9 @@
 # S08 entry contract: operator-authorized retirement
 
+The subsequent owner-authorized S08-P1 construction is maintained in
+[authenticated routine retirement](dpos-s08-retirement.md). The P13 inventory
+and its original execution boundary below remain historical context.
+
 **Design/work order only; S08 execution is not authorized by P13.** This inventory
 is bound to source [3d3cef0beda6c6c63e4371ffeacd07f62d7b9849][source] and support
 [39c1cea80e34cd0e82effe73b3ddfa5c4a458e01][support]. The [S07 handoff](dpos-s07-handoff.md)

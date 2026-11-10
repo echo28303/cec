@@ -938,6 +938,12 @@ impl PagedLedger {
                 bytes,
             )
             .map_err(LedgerError::Staking)?;
+            if state
+                .retirement_receipt()
+                .is_some_and(|r| r.request.context != descriptor.retirement_context(&state))
+            {
+                return corrupt();
+            }
             if state.height() != head.height()
                 || state.funded_subsidy_atoms() != registry.native().future_issued
                 || head.height() > 0

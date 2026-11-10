@@ -1522,12 +1522,13 @@ func TestS07P12AuthenticatedSubsetCountsAndRefusals(t *testing.T) {
 	}
 	s07 := withProfile("cec-network-dpos-s07-core-v1", s07KnownSubsetProfile)
 	s06 := withProfile("cec-network-dpos-s06-local-v3", s06KnownSubsetProfile)
+	s08 := withProfile("cec-network-dpos-s08-retirement-core-v1", s08RetirementProfile)
 	for _, mode := range []struct {
 		name    string
 		genesis *types.GenesisDoc
 		subset  bool
 		minimum int
-	}{{"S07", s07, true, 1}, {"S06", s06, true, 3}, {"fixed", s07, false, 4}} {
+	}{{"S08", s08, true, 1}, {"S07", s07, true, 1}, {"S06", s06, true, 3}, {"fixed", s07, false, 4}} {
 		t.Run(mode.name, func(t *testing.T) {
 			for mask := 0; mask < 16; mask++ {
 				powers, count := make([]uint64, 4), 0
@@ -1573,6 +1574,8 @@ func TestS07P12AuthenticatedSubsetCountsAndRefusals(t *testing.T) {
 		})
 	}
 	for _, g := range []*types.GenesisDoc{
+		withProfile("cec-network-dpos-s08-retirement-core-v1", s07KnownSubsetProfile),
+		withProfile("cec-network-dpos-s07-core-v1", s08RetirementProfile),
 		withProfile("cec-network-dpos-s07-core-v1", s06KnownSubsetProfile),
 		withProfile("cec-network-dpos-s06-local-v3", s07KnownSubsetProfile),
 		withProfile("cec-network-dpos-s07-core-v0", s07KnownSubsetProfile),

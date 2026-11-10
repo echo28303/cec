@@ -13,6 +13,7 @@ mod pr01;
 mod redelegation;
 mod registry;
 mod reserve;
+mod retirement;
 mod rewards;
 mod scheduler;
 mod target;
@@ -39,6 +40,7 @@ pub use participation::{ParticipationSlot, ParticipationWindow};
 pub use redelegation::{MoveActivation, MoveQuote, MoveRefusal, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
+pub use retirement::{RetirementReceipt, pr01_h_profile, s08_profile};
 pub use rewards::{
     CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
 };
@@ -68,10 +70,17 @@ pub struct Config {
     pub local_profile: Id,
 }
 impl Config {
+    /// Explicit finite allowlist; never infer economics from committee size.
+    pub fn pr01_h(self) -> bool {
+        pr01_h_profile(self.local_profile)
+    }
+    pub fn retirement(self) -> bool {
+        self.local_profile == s08_profile()
+    }
     /// Epoch cadence is authenticated by the selected local profile identity.
     /// Selected fast profiles use five blocks; others retain 240 blocks.
     pub fn epoch_blocks(self) -> u64 {
-        if self.local_profile == s07_profile() {
+        if self.pr01_h() {
             5
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity() {
             cec_core::pndr_s28_capacity::SwapsS06Local::EPOCH_BLOCKS
@@ -82,7 +91,7 @@ impl Config {
         }
     }
     pub fn funded_entry(self) -> bool {
-        self.local_profile == s07_profile()
+        self.pr01_h()
             || self.local_profile == funded_entry_core_profile()
             || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
     }
@@ -133,7 +142,7 @@ impl Config {
             || self.local_profile == reserve_core_profile()
     }
     fn commission_enabled(self) -> bool {
-        self.local_profile == s07_profile()
+        self.pr01_h()
             || self.local_profile == commission_core_profile()
             || self.financial_handover()
     }
@@ -149,7 +158,7 @@ impl Config {
             || self.protocol_minimum == 0
             || (self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && self.local_profile != commission_core_profile()
-                && self.local_profile != s07_profile()
+                && !self.pr01_h()
                 && !self.financial_handover()
                 && self.local_profile != cec_core::pndr_s28_capacity::DposP3Local::identity())
             || (self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
@@ -159,7 +168,7 @@ impl Config {
                     self.unbonding_seconds,
                 )
                 .is_none())
-            || (self.local_profile == s07_profile()
+            || (self.pr01_h()
                 && (self.trust_seconds != TRUST_SECONDS
                     || self.evidence_seconds != EVIDENCE_SECONDS
                     || self.unbonding_seconds != UNBONDING_SECONDS))
@@ -190,6 +199,7 @@ pub struct State {
     completion_unrequested: u32,
     requests: BTreeMap<Id, scheduler::Request>,
     entries: BTreeMap<Id, entry::EntryRecord>,
+    retirement: Option<RetirementReceipt>,
     height: u64,
     seconds: u64,
     nanos: u32,
@@ -414,6 +424,7 @@ impl State {
             completion_unrequested: 0,
             requests: BTreeMap::new(),
             entries: BTreeMap::new(),
+            retirement: None,
             height: config.initial_height - 1,
             seconds: 0,
             nanos: 0,
@@ -432,7 +443,7 @@ impl State {
             transient_move_flows: BTreeMap::new(),
             transient_entry_units: BTreeMap::new(),
         };
-        if config.local_profile == s07_profile() {
+        if config.pr01_h() {
             state.monetary = Some(state.initial_monetary_book()?);
         }
         state.validate()?;
@@ -471,6 +482,7 @@ impl State {
             .and_then(|n| n.checked_add(self.schedules.len()))
             .and_then(|n| n.checked_add(self.history.len()))
             .and_then(|n| n.checked_add(self.evidence.len()))
+            .and_then(|n| n.checked_add(usize::from(self.retirement.is_some())))
             .and_then(|n| {
                 n.checked_add(
                     self.pools
@@ -485,6 +497,7 @@ impl State {
             u64::try_from(self.requests.len() + self.entries.len()).map_err(|_| Reject::Bounds)?;
         let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
         Ok(cec_nam::fees::ResourceUsage {
+            auth_signatures: u64::from(self.retirement.is_some()),
             // Fixed checkpoint framing is added by the common caller. These
             // are mandatory native authority/evidence records, not tx bytes.
             decode_items: 4u64
@@ -587,7 +600,7 @@ impl State {
             target_lineage: [0; 32],
             move_lineage: [0; 32],
             exposures: vec![cec_nam::dpos::Exposure::new(
-                if self.config.local_profile == s07_profile() {
+                if self.config.pr01_h() {
                     // Economic funding origin, already public in Adopt. It is
                     // distinct for separate funding, including the same owner.
                     // No owner key or future claim nullifier enters this book.
@@ -715,12 +728,7 @@ impl State {
         if (!self.config.funded_entry()
             && powers.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS)
             || (self.config.funded_entry()
-                && !(if self.config.local_profile == s07_profile() {
-                    1..=4
-                } else {
-                    3..=4
-                })
-                .contains(&powers.len()))
+                && !(if self.config.pr01_h() { 1..=4 } else { 3..=4 }).contains(&powers.len()))
             || (if self.config.funded_entry() {
                 pools.iter().filter(|p| p.selected).count() != 4
             } else if self.config.reserve_withdrawal() {
@@ -750,9 +758,7 @@ impl State {
         self.reserved_slots as usize + self.reserve_record_slots()
     }
     fn claim_reserved_slots(&self, metadata: &Metadata) -> u32 {
-        if self.config.local_profile == s07_profile()
-            && metadata.class == Class::Mature
-            && metadata.units == Units::ZERO
+        if self.config.pr01_h() && metadata.class == Class::Mature && metadata.units == Units::ZERO
         {
             0
         } else {
@@ -766,7 +772,7 @@ impl State {
             self.check_completion_horizon(0)?;
         }
         if self.halted_no_eligible
-            && (self.config.local_profile != s07_profile()
+            && (!self.config.pr01_h()
                 || self.in_progress.is_some()
                 || !self.blocks.contains_key(&self.height))
         {
@@ -815,7 +821,7 @@ impl State {
                 self.validate_fixed_members(&scheduled.powers)?;
             }
         }
-        if self.config.funded_entry() && self.config.local_profile != s07_profile() {
+        if self.config.funded_entry() && !self.config.pr01_h() {
             let mut subset = None;
             for powers in self
                 .history
@@ -856,8 +862,7 @@ impl State {
                 .as_ref()
                 .and_then(|book| book.penalty_outflows.get(id))
                 .map_or(0, |value| u128::from(value.get()));
-            if (self.config.local_profile != s07_profile()
-                && p.operator.checked_add(p.delegation)? != p.pool.supply)
+            if (!self.config.pr01_h() && p.operator.checked_add(p.delegation)? != p.pool.supply)
                 || assets.checked_add(outflow) != Some(funded)
             {
                 return Err(Reject::State);
@@ -902,7 +907,7 @@ impl State {
             }
         }
         if let Some(book) = &self.monetary {
-            if self.config.local_profile != s07_profile() {
+            if !self.config.pr01_h() {
                 return Err(Reject::State);
             }
             book.validate()?;
@@ -915,7 +920,7 @@ impl State {
             total = total
                 .checked_add(u128::from(book.treasury.get()))
                 .ok_or(Reject::Bounds)?;
-        } else if self.config.local_profile == s07_profile() {
+        } else if self.config.pr01_h() {
             return Err(Reject::State);
         }
         if total > u128::from(cec_nam::dpos::MAX) {

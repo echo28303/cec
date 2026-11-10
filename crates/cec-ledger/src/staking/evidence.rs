@@ -97,7 +97,9 @@ impl State {
     }
     pub(super) fn exclude_tombstones(&self, powers: &mut Vec<Power>, height: u64) {
         powers.retain(|power| {
-            !self.excluded_at(power.pool, height) && !self.key_excluded_at(power.consensus, height)
+            !self.excluded_at(power.pool, height)
+                && !self.key_excluded_at(power.consensus, height)
+                && !self.retired_for_selection(power.pool, height)
         });
     }
     pub fn evidence_verdicts(&self) -> &[FinalizedEvidenceVerdict] {
@@ -136,7 +138,7 @@ impl State {
         evidence: &[ObservedEvidence],
         records: &[EvidenceVerdict],
     ) -> Result<()> {
-        if self.config.local_profile != s07_profile() || records.len() != evidence.len() {
+        if !self.config.pr01_h() || records.len() != evidence.len() {
             return Err(Reject::Authorization);
         }
         let mut records = records.to_vec();
@@ -344,7 +346,7 @@ impl State {
             .collect())
     }
     pub(super) fn validate_serious_evidence(&self) -> Result<()> {
-        if self.config.local_profile != s07_profile() {
+        if !self.config.pr01_h() {
             return if self.evidence_verdicts.is_empty() && self.serious_events.is_empty() {
                 Ok(())
             } else {

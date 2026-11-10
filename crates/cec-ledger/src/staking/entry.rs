@@ -107,6 +107,7 @@ pub struct EntryRecord {
     pub statement: Id,
     pub pending: Metadata,
     pub accepted_height: u64,
+    pub accepted_operation: u32,
     pub effective_height: Option<u64>,
     pub result: Option<EntryResult>,
     pub realized_height: Option<u64>,
@@ -123,7 +124,8 @@ impl State {
     ) -> Result<Metadata> {
         let principal = principal.into().units()?;
         let p = self.account(pool)?;
-        if self.is_tombstoned(pool)
+        if self.is_retired(pool)
+            || self.is_tombstoned(pool)
             || self.consensus_key_tombstoned(p.consensus)
             || (p.pool.supply != Units::ZERO && p.pool.backing == Units::ZERO)
         {
@@ -346,6 +348,7 @@ impl State {
                 statement,
                 pending,
                 accepted_height: self.height,
+                accepted_operation: 0,
                 effective_height: None,
                 result: None,
                 realized_height: None,
@@ -353,7 +356,7 @@ impl State {
             },
         );
         self.consumed.insert(source);
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             let record = self.entries.get(&source).ok_or(Reject::State)?.clone();
             self.update_economic(|state, book| state.economic_accept_entry(book, source, &record))?;
         }
@@ -384,7 +387,7 @@ impl State {
                 block,
                 Some(quote),
             ));
-            if self.config.local_profile == s07_profile() {
+            if self.config.pr01_h() {
                 let result = self.entries[&id]
                     .result
                     .as_ref()
@@ -529,7 +532,7 @@ pub(super) fn projection(
                 .get(),
         ))
         .ok_or(Reject::Bounds)?;
-    if (state.config.local_profile == s07_profile()) != out.monetary.is_some() {
+    if (state.config.pr01_h()) != out.monetary.is_some() {
         return Err(Reject::State);
     }
     let gross = u128::from(cec_nam::dpos::MAX)

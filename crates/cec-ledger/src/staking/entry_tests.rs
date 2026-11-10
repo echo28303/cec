@@ -43,7 +43,7 @@ fn statement(s: &State, action: Action, input: Vec<Metadata>, output: Vec<Metada
         payout_commitment: None,
     }
 }
-fn accept(s: &mut State, pool: Id, principal: u64, tag: u8) -> Metadata {
+pub(super) fn accept(s: &mut State, pool: Id, principal: u64, tag: u8) -> Metadata {
     let source = [tag; 32];
     let pending = s
         .pending_entry_metadata(
@@ -260,6 +260,7 @@ fn s06_p10_empty_book_new_history_keeps_old_held_and_depleted_refuses() {
     let r = entry::EntryRecord {
         statement: [72; 32],
         pending: pending.clone(),
+        accepted_operation: 0,
         accepted_height: 239,
         effective_height: Some(242),
         result: None,
@@ -310,6 +311,7 @@ fn s06_p10_historical_entry_and_exit_units_net_wide_before_current_bounds() {
         let mut record = entry::EntryRecord {
             statement: [tag + 1; 32],
             pending: pending.clone(),
+            accepted_operation: 0,
             accepted_height: 1,
             effective_height: Some(2),
             result: None,

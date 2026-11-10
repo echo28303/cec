@@ -119,7 +119,7 @@ impl State {
             return Err(Reject::Authorization);
         }
         self.check_cohort(input)?;
-        let (backing, supply) = if self.config.local_profile == s07_profile() {
+        let (backing, supply) = if self.config.pr01_h() {
             (self.owned_assets(input)?, input.units)
         } else {
             let p = self.account(input.pool)?.pool;

@@ -500,9 +500,7 @@ impl State {
         {
             return Err(Reject::Conflict);
         }
-        if self.config.local_profile == s07_profile()
-            && economic_credit.kind == CommissionKind::Reserve
-        {
+        if self.config.pr01_h() && economic_credit.kind == CommissionKind::Reserve {
             self.update_economic(|state, book| {
                 state.economic_reserve_credit(book, &economic_credit)
             })?;
@@ -514,7 +512,7 @@ impl State {
         if p.commission.rate_carry >= COMMISSION_SCALE
             || p.commission.claimed_units > p.commission.minted
             || p.commission.credits.len() > MAX_CLAIMS
-            || (self.config.local_profile != s07_profile() && p.pool.backing < p.pool.supply)
+            || (!self.config.pr01_h() && p.pool.backing < p.pool.supply)
         {
             return Err(Reject::State);
         }

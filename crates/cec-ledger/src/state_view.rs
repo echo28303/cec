@@ -176,6 +176,7 @@ impl RootMembership for PreloadedRoot {
 pub struct CheckedEntry {
     pub(crate) id: Id,
     pub(crate) fee_group: Option<cec_core::conditional::FeeGroup>,
+    pub(crate) retirement: Option<cec_nam::dpos::admin::CheckedRetire>,
     pub(crate) payments: Vec<VerifiedPayment>,
 }
 impl CheckedEntry {
@@ -414,6 +415,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         outer.finish()?;
+        if cec_nam::dpos::admin::Retire::is_request(body) {
+            let request = cec_nam::dpos::admin::Retire::decode(body).map_err(LedgerError::Nam)?;
+            let state = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
+            let checked = state
+                .check_retirement(&request, self.descriptor.retirement_context(&state))
+                .map_err(LedgerError::Staking)?;
+            return Ok(CheckedEntry {
+                id: request.identity().map_err(LedgerError::Nam)?,
+                fee_group: None,
+                retirement: Some(checked),
+                payments: vec![],
+            });
+        }
         if cec_core::conditional::FeeGroup::is_group(body) {
             return self.validate_fee_group(crypto, body);
         }
@@ -421,6 +435,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         Ok(CheckedEntry {
             id: *p.tx_id(),
             fee_group: None,
+            retirement: None,
             payments: vec![p],
         })
     }
@@ -588,10 +603,25 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update(native.identity()?);
         }
         input.update((entries.len() as u32).to_le_bytes());
+        let mut operation_position = 0u32;
         for (i, entry) in entries.iter().enumerate() {
             input.update((entry.len() as u32).to_le_bytes());
             input.update(entry);
             let checked = check(self, i, entry)?;
+            if let Some(retirement) = &checked.retirement {
+                if !native_authenticated {
+                    return Err(LedgerError::UnsupportedKind);
+                }
+                effects
+                    .staking
+                    .as_mut()
+                    .ok_or(LedgerError::UnsupportedKind)?
+                    .accept_retirement(retirement, operation_position)
+                    .map_err(LedgerError::Staking)?;
+                operation_position = operation_position
+                    .checked_add(1)
+                    .ok_or(LedgerError::Arithmetic)?;
+            }
             // Immutable checked evidence never substitutes for mutable eligibility.
             for (component_index, p) in checked.payments().iter().enumerate() {
                 check_swap_eligibility(self.view, self.descriptor, p)?;
@@ -673,13 +703,12 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         staking
                             .apply_checked_at_operation(
                                 claim,
-                                effects
-                                    .payments
-                                    .len()
-                                    .checked_add(component_index)
-                                    .ok_or(LedgerError::Arithmetic)?
-                                    .try_into()
-                                    .map_err(|_| LedgerError::Arithmetic)?,
+                                operation_position
+                                    .checked_add(
+                                        u32::try_from(component_index)
+                                            .map_err(|_| LedgerError::Arithmetic)?,
+                                    )
+                                    .ok_or(LedgerError::Arithmetic)?,
                             )
                             .map_err(LedgerError::Staking)?;
                     }
@@ -694,8 +723,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .checked_add(p.fee() as u128)
                     .ok_or(LedgerError::Arithmetic)?;
             }
+            operation_position = operation_position
+                .checked_add(
+                    u32::try_from(checked.payments().len()).map_err(|_| LedgerError::Arithmetic)?,
+                )
+                .ok_or(LedgerError::Arithmetic)?;
             let entry_usage = self.entry_resources(entry, &checked)?;
-            if !checked.payments().is_empty() {
+            if !checked.payments().is_empty() || checked.retirement.is_some() {
                 fee_rates.push([
                     checked.offered_fee()?,
                     self.descriptor

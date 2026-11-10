@@ -167,7 +167,7 @@ impl State {
         })
     }
     pub(super) fn security_transition_at(&self, height: u64) -> bool {
-        self.config.local_profile == s07_profile()
+        self.config.pr01_h()
             && self
                 .serious_events
                 .values()
@@ -297,7 +297,7 @@ impl State {
         self.requests.get(&request)?.result.as_ref()
     }
     pub fn evidence_status(&self) -> EvidenceStatus {
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             return if self.evidence.iter().all(|observed| {
                 self.evidence_verdicts.iter().any(|record| {
                     record.finalized_height == observed.finalized_height
@@ -501,8 +501,8 @@ impl State {
         }) {
             return Err(Reject::Context);
         }
-        if (self.config.local_profile == s07_profile() && !evidence.is_empty() && checked.is_none())
-            || (self.config.local_profile != s07_profile() && checked.is_some())
+        if (self.config.pr01_h() && !evidence.is_empty() && checked.is_none())
+            || (!self.config.pr01_h() && checked.is_some())
         {
             return Err(Reject::Authorization);
         }
@@ -530,8 +530,7 @@ impl State {
                 || e.offense_seconds > seconds
                 || next.evidence.iter().any(|old| {
                     old.identity == e.identity
-                        && (next.config.local_profile != s07_profile()
-                            || old.finalized_height == height)
+                        && (!next.config.pr01_h() || old.finalized_height == height)
                 })
                 || next.evidence.len() >= MAX_CLAIMS
             {
@@ -622,7 +621,7 @@ impl State {
             return self.settle_move(id);
         }
         let quote = self.account(r.pending.pool)?.pool;
-        let (pool, assets, result) = if self.config.local_profile == s07_profile() {
+        let (pool, assets, result) = if self.config.pr01_h() {
             let mut book = self.monetary.clone().ok_or(Reject::State)?;
             let result = self.economic_exit(
                 &mut book,
@@ -789,7 +788,7 @@ impl State {
                 .filter(|(_, r)| r.effective_height.is_none())
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
-            if next.config.local_profile == s07_profile() {
+            if next.config.pr01_h() {
                 let candidate =
                     pr01::candidate(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
                 if candidate.powers.is_empty() {
@@ -888,7 +887,7 @@ impl State {
                             next.blocks[&height].block,
                             None,
                         ));
-                        if next.config.local_profile == s07_profile() {
+                        if next.config.pr01_h() {
                             let result = next.entries[id]
                                 .result
                                 .as_ref()
@@ -925,7 +924,7 @@ impl State {
                             return Err(Reject::State);
                         };
                         m.result = Some(result);
-                        if next.config.local_profile == s07_profile() {
+                        if next.config.pr01_h() {
                             next.update_economic(|_, book| book.release_branches(2))?;
                         }
                     }
@@ -986,6 +985,21 @@ impl State {
                 validator_update = Some(powers);
             }
         }
+        if let Some(receipt) = &next.retirement {
+            let h = next.retirement_snapshot(receipt.accepted_height)?;
+            let emitted = next.history.contains_key(&(h + 2))
+                || next
+                    .schedules
+                    .get(&(h + 2))
+                    .is_some_and(|s| s.emitted_height == h);
+            let receipt = next.retirement.as_mut().ok_or(Reject::State)?;
+            if emitted && receipt.emitted_height.is_none() {
+                receipt.emitted_height = Some(h);
+            }
+            if emitted && height >= h + 2 && receipt.effective_height.is_none() {
+                receipt.effective_height = Some(h + 2);
+            }
+        }
         next.validate()?;
         let effects = BlockEffects {
             validator_update,
@@ -998,7 +1012,7 @@ impl State {
         Ok(effects)
     }
     pub fn closure_metadata(&self, input: &Metadata) -> Result<Metadata> {
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             return self.economic_closure_at(input, self.height, self.seconds, false);
         }
         self.closure_metadata_at(
@@ -1016,7 +1030,7 @@ impl State {
             return Err(Reject::Context);
         }
         let block = self.blocks.get(&height).ok_or(Reject::Context)?;
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             return self.economic_closure_at(input, height, block.seconds, true);
         }
         self.closure_metadata_at(
@@ -1126,7 +1140,7 @@ pub(super) fn exit_result(
     let mut metadata = r.pending.clone();
     metadata.class = Class::Exit;
     metadata.reservation = [0; 32];
-    if config.local_profile == s07_profile() {
+    if config.pr01_h() {
         // Authenticated existing request identity disambiguates equal-value
         // same-origin exits; its earlier lineage remains in request.pending.
         metadata.target_lineage = id;

@@ -36,7 +36,7 @@ impl State {
         pending.reservation = request;
         pending.encode()?;
         let pending = pending.clone();
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             let mut book = self.monetary.clone().ok_or(Reject::State)?;
             for (id, request) in self.requests.iter().filter(|(_, r)| {
                 self.economically_pending(r)
@@ -167,8 +167,7 @@ impl State {
                 || !self.consumed.contains(&result.identity)
                 || !self.consumed.contains(&result.source)
                 || (m.target_lineage != [0; 32]
-                    && !(self.config.local_profile == s07_profile()
-                        && matches!(m.class, Class::Exit | Class::Resolved)))
+                    && !(self.config.pr01_h() && matches!(m.class, Class::Exit | Class::Resolved)))
                 || (matches!(m.class, Class::BondedReserve | Class::ReserveReserved)
                     && m.effective_height != result.origin_height)
             {
@@ -182,7 +181,7 @@ impl State {
         if self.check_entry_cohort(m)? {
             return Ok(());
         }
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             if let Ok(origin) = self.entitlement(e.history) {
                 if origin.pool != m.pool
                     || origin.role != m.role
@@ -196,7 +195,7 @@ impl State {
             }
         }
         if e.history == p.cohort {
-            return if self.config.local_profile == s07_profile() {
+            return if self.config.pr01_h() {
                 // A shared pre-P2 pool cohort cannot identify which original
                 // economic interest owns a fixed debt or a later deposit.
                 Err(Reject::Context)
@@ -255,7 +254,7 @@ impl State {
             .ok_or(Reject::Authorization)
     }
     pub fn redeemed_metadata(&self, input: &Metadata) -> Result<(Metadata, u64)> {
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             if input.class != Class::Resolved {
                 return Err(Reject::Authorization);
             }
@@ -285,7 +284,7 @@ impl State {
         input: &Metadata,
         height: u64,
     ) -> Result<(Metadata, u64)> {
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             if input.class != Class::Resolved {
                 return Err(Reject::Authorization);
             }
@@ -549,7 +548,7 @@ impl State {
             if outputs != expected || s.payout_atoms != payout {
                 return Err(Reject::Context);
             }
-            if self.config.local_profile == s07_profile() {
+            if self.config.pr01_h() {
                 for output in &outputs {
                     if output.class.is_shares()
                         || matches!(output.class, Class::Reserved | Class::MoveReserved)
@@ -611,7 +610,7 @@ impl State {
         commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
         cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
         self.check_completion_statement(s)?;
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             let count = self.economic_reservation_count(s)?;
             let mut book = self.monetary.clone().ok_or(Reject::State)?;
             book.reserve_branches(count)?;
@@ -721,9 +720,15 @@ impl State {
                 digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
                 s.outputs[0].1.clone(),
             )?;
+            if next.config.retirement() {
+                next.entries
+                    .get_mut(&s.entitlement)
+                    .ok_or(Reject::State)?
+                    .accepted_operation = operation_index.ok_or(Reject::Context)?;
+            }
         } else if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_reserve_statement(s)?;
-            if next.config.local_profile == s07_profile() && s.action == Action::CaptureReserve {
+            if next.config.pr01_h() && s.action == Action::CaptureReserve {
                 let result = next
                     .reserve_result(
                         s.reserve_selection.ok_or(Reject::Encoding)?.pool,
@@ -869,7 +874,7 @@ impl State {
         if !matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_completion_transition(self, s, false)?;
         }
-        if next.config.local_profile == s07_profile() {
+        if next.config.pr01_h() {
             use monetary_state::{EconomicDebit, EconomicDebitKind};
             let count = self.economic_reservation_count(s)?;
             let kind = if count != 0 {

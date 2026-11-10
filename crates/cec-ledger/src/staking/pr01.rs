@@ -96,7 +96,7 @@ pub(super) fn candidate(
     ids: &[Id],
     height: u64,
 ) -> Result<Candidate> {
-    if state.config.local_profile != s07_profile()
+    if !state.config.pr01_h()
         || ids.windows(2).any(|w| w[0] >= w[1])
         || entry_ids.windows(2).any(|w| w[0] >= w[1])
     {

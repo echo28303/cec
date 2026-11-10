@@ -303,6 +303,7 @@ pub(super) struct Core {
     journal: Vec<(BlockContext, Vec<Vec<u8>>, NativeBlockInput)>,
     pub state_hashes: BTreeMap<u64, [u8; 32]>,
     signed: Option<SignedState>,
+    retirement_admins: BTreeMap<[u8; 32], SigningKey>,
 }
 
 pub(super) fn field(n: u64) -> FieldBytes {
@@ -676,6 +677,55 @@ impl Core {
         s07_principal: u64,
         s07_self_bond: u64,
     ) -> Self {
+        Self::new_mode_with_retirement(
+            root,
+            own,
+            foreign,
+            delegation,
+            reserve,
+            inactive,
+            move_mode,
+            fee_funding,
+            entry,
+            s07,
+            s07_principal,
+            s07_self_bond,
+            false,
+        )
+    }
+    /// Same specialized signed fixture and clocks, fresh identities and format.
+    pub fn new_s08(root: &Path, old: FieldBytes, later: FieldBytes, operator: FieldBytes) -> Self {
+        Self::new_mode_with_retirement(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            1,
+            100_000_000,
+            true,
+        )
+    }
+    fn new_mode_with_retirement(
+        root: &Path,
+        own: FieldBytes,
+        foreign: FieldBytes,
+        delegation: bool,
+        reserve: bool,
+        inactive: bool,
+        move_mode: bool,
+        fee_funding: bool,
+        entry: bool,
+        s07: Option<FieldBytes>,
+        s07_principal: u64,
+        s07_self_bond: u64,
+        retirement: bool,
+    ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
             .collect::<Vec<_>>();
@@ -741,7 +791,7 @@ impl Core {
         } else {
             100_000_000
         };
-        let allocations = [
+        let mut allocations = vec![
             Allocation {
                 asset: NATIVE,
                 ordinal: 0,
@@ -767,6 +817,15 @@ impl Core {
                 owner: owner(field(44)),
             },
         ];
+        if retirement {
+            allocations[2].amount -= 10;
+            allocations.push(Allocation {
+                asset: NATIVE,
+                ordinal: 4,
+                amount: 10,
+                owner: owner(s07.expect("S08 liquid fixture owner")),
+            });
+        }
         let allocation_bytes = supply::encode_allocations(&allocations).unwrap();
         let input = GenesisConfig {
             bootstrap: &bootstrap,
@@ -804,6 +863,11 @@ impl Core {
             instructions: vec![],
             finalizer_signature: [0; 64],
         };
+        if retirement {
+            plan.config
+                .classes
+                .push(gp::AllocationClass::PublicRecipient);
+        }
         let rc = plan
             .registration_context(
                 ordinary.allocations(),
@@ -839,6 +903,25 @@ impl Core {
                 .collect::<Vec<_>>()
         } else {
             vec![]
+        };
+        let retirement_admins = if retirement {
+            order
+                .iter()
+                .map(|(pool, admin, _)| {
+                    let path = root.join(format!("retirement-admin-{}.key", hex::encode(pool)));
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                        .unwrap();
+                    file.write_all(&admin.to_bytes()).unwrap();
+                    file.sync_all().unwrap();
+                    (*pool, admin.clone())
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
         };
         for (rank, (_, operator, consensus)) in order.into_iter().enumerate() {
             let paused = inactive && rank == 1;
@@ -963,10 +1046,10 @@ impl Core {
         let g = Genesis::authenticate(&bytes, &trust).unwrap();
         let roster = g.partition().pools().iter().filter(|p| p.selected).zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
         let descriptor = cj::encode(&serde_json::json!({
-            "schema_version":if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
+            "schema_version":if retirement {"cec-network-dpos-s08-retirement-core-v1"} else if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
             "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},
-            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
+            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if retirement {cec_ledger::staking::s08_profile()} else if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
         })).unwrap();
         let trust = InitializationTrust {
             genesis: trust,
@@ -1023,7 +1106,12 @@ impl Core {
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let genesis = ApplicationGenesis::load_s07_component(
+            let load = if retirement {
+                ApplicationGenesis::load_s08_component
+            } else {
+                ApplicationGenesis::load_s07_component
+            };
+            let genesis = load(
                 &helper,
                 &public_root.join("engine-genesis.json"),
                 &public_root.join("blocks"),
@@ -1106,6 +1194,7 @@ impl Core {
             journal: vec![],
             state_hashes: BTreeMap::new(),
             signed,
+            retirement_admins,
         }
     }
     /// Observe only the completed S07 33-block component. Replay the public
@@ -1194,7 +1283,16 @@ impl Core {
         )
         .unwrap();
         assert!(unbound.descriptor().dpos_s07_core());
-        let genesis = ApplicationGenesis::load_s07_component(
+        let load = if unbound
+            .descriptor()
+            .staking_config()
+            .is_some_and(|c| c.retirement())
+        {
+            ApplicationGenesis::load_s08_component
+        } else {
+            ApplicationGenesis::load_s07_component
+        };
+        let genesis = load(
             &helper,
             &public_root.join("engine-genesis.json"),
             &public_root.join("blocks"),
@@ -1299,6 +1397,7 @@ impl Core {
             root: root.to_path_buf(),
             journal: vec![],
             state_hashes,
+            retirement_admins: BTreeMap::new(),
             signed: Some(SignedState {
                 driver: None,
                 genesis,
@@ -1444,7 +1543,36 @@ impl Core {
             journal,
             state_hashes,
             signed: None,
+            retirement_admins: BTreeMap::new(),
         }
+    }
+    pub fn retirement_request(&self, pool: [u8; 32]) -> cec_nam::dpos::admin::Retire {
+        let state = self.ledger.staking().unwrap();
+        assert!(state.config().retirement());
+        let registration = &self
+            .ledger
+            .descriptor()
+            .nam_genesis()
+            .partition()
+            .pools()
+            .iter()
+            .find(|p| p.registration.pool == pool)
+            .unwrap()
+            .registration;
+        let mut request_id = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request_id);
+        let mut request = cec_nam::dpos::admin::Retire {
+            context: self.ledger.descriptor().retirement_context(state),
+            pool,
+            consensus: registration.consensus,
+            request_id,
+            sequence: 1,
+            signature: [0; 64],
+        };
+        request.signature = self.retirement_admins[&pool]
+            .sign(&request.message().unwrap())
+            .to_bytes();
+        request
     }
     pub fn share(&self, pool: [u8; 32], secret: FieldBytes) -> Witness {
         let s = self.ledger.staking().unwrap();
@@ -1624,8 +1752,19 @@ impl Core {
         retained: Option<[u8; 32]>,
         interrupt: bool,
     ) -> serde_json::Value {
-        let started = Instant::now();
         let entries = self.certified_entries(candidate);
+        self.apply_signed_entries_at(entries, seconds, nanos, evidence, retained, interrupt)
+    }
+    pub fn apply_signed_entries_at(
+        &mut self,
+        entries: Vec<Vec<u8>>,
+        seconds: u64,
+        nanos: u32,
+        evidence: Option<SignedEvidence<'_>>,
+        retained: Option<[u8; 32]>,
+        interrupt: bool,
+    ) -> serde_json::Value {
+        let started = Instant::now();
         let height = self.ledger.height() + 1;
         // Fixture vectors retain genesis-key order. Zero removes an original
         // key; it never fabricates a minimum power or permits an unknown key.
@@ -2234,7 +2373,12 @@ impl Core {
             },
             descriptor: cec_ledger::descriptor_digest(initial.bytes()),
         };
-        let imported = ApplicationGenesis::load_s07_component(
+        let load = if initial.staking_config().is_some_and(|c| c.retirement()) {
+            ApplicationGenesis::load_s08_component
+        } else {
+            ApplicationGenesis::load_s07_component
+        };
+        let imported = load(
             &signed.helper,
             &directory.join("engine-genesis.json"),
             &directory.join("blocks"),
@@ -2700,3 +2844,11 @@ pub(super) fn stage_child() -> bool {
     assert_eq!(writer.snapshot().unwrap().state_hash(), ledger.state_hash());
     std::process::exit(73);
 }
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_s08_retirement_tests.rs"]
+mod s08_retirement_tests;

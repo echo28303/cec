@@ -36,8 +36,7 @@ impl Domain {
     fn select(d: &NetworkDescriptor) -> Result<Self> {
         if d.dpos_s06_local()
             || (d.staking_config().is_some_and(|c| {
-                c.local_profile == cec_ledger::staking::funded_entry_core_profile()
-                    || c.local_profile == cec_ledger::staking::s07_profile()
+                c.local_profile == cec_ledger::staking::funded_entry_core_profile() || c.pr01_h()
             }) && !d.network_admission_allowed())
         {
             return Ok(Self::FundedEntry);
@@ -852,7 +851,7 @@ fn opening_summary(
         "predecessor":s.commission_selection.map(|v|v.predecessor),"through_height":s.commission_selection.map(|v|v.through_height),
         "consumed_claim_nullifiers":s.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>()
     });
-    let monetary = state.config().local_profile == cec_ledger::staking::s07_profile();
+    let monetary = state.config().pr01_h();
     let current = !state.claim_spent(nf.bytes());
     if monetary {
         // Accepted ancestors keep their original metadata and proof bytes.
@@ -1705,7 +1704,7 @@ pub(crate) fn audit_commission_inventory(
             &mut owned_notes,
         )?;
     }
-    let monetary = state.config().local_profile == cec_ledger::staking::s07_profile();
+    let monetary = state.config().pr01_h();
     let held_penalties = state.held_penalty_outflows();
     let penalty_outflows = state.penalty_outflows();
     if monetary {

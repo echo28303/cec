@@ -1216,6 +1216,21 @@ impl Ledger {
         state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).entry_payment(raw)
     }
     pub fn entry_id(&self, raw: &[u8]) -> Result<Id> {
+        let mut reader = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
+        let body = reader.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
+        reader.finish()?;
+        if cec_nam::dpos::admin::Retire::is_request(body) {
+            if !self
+                .descriptor
+                .staking_config()
+                .is_some_and(|c| c.retirement())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            return cec_nam::dpos::admin::Retire::decode(body)
+                .and_then(|r| r.identity())
+                .map_err(LedgerError::Nam);
+        }
         let payment = self.entry_payment(raw)?;
         self.descriptor.payment_id(payment)
     }

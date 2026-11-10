@@ -99,7 +99,8 @@ impl NetworkDescriptor {
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
-        let s07_core = v["schema_version"] == "cec-network-dpos-s07-core-v1";
+        let s08_core = v["schema_version"] == "cec-network-dpos-s08-retirement-core-v1";
+        let s07_core = s08_core || v["schema_version"] == "cec-network-dpos-s07-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
         let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
         let share_recovery = v["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
@@ -188,6 +189,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if s08_core {
+                        crate::staking::s08_profile()
                     } else if s07_core {
                         crate::staking::s07_profile()
                     } else if core_entry {
@@ -492,8 +495,19 @@ impl NetworkDescriptor {
     }
     /// Maintained-core evidence policy; this does not grant native admission.
     pub fn dpos_s07_core(&self) -> bool {
-        self.staking
-            .is_some_and(|c| c.local_profile == crate::staking::s07_profile())
+        self.staking.is_some_and(|c| c.pr01_h())
+    }
+    pub fn retirement_context(
+        &self,
+        state: &crate::staking::State,
+    ) -> cec_nam::dpos::admin::Context {
+        cec_nam::dpos::admin::Context {
+            network: self.network_id(),
+            genesis: self.genesis.artifact_identity(),
+            configuration: self.configuration_id(),
+            profile: self.profile_id(),
+            state_binding: state.binding(),
+        }
     }
     pub fn dpos_enabled(&self) -> bool {
         self.staking.is_some()

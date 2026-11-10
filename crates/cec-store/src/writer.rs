@@ -1315,6 +1315,25 @@ impl State {
                     let receipt = outer.bytes(limits.max_frame_bytes)?;
                     outer.finish()?;
 
+                    if cec_nam::dpos::admin::Retire::is_request(receipt) {
+                        let request = cec_nam::dpos::admin::Retire::decode(receipt)
+                            .map_err(|_| StoreError::Integrity)?;
+                        let staking = self.ledger.staking().ok_or(StoreError::Integrity)?;
+                        if !staking.config().retirement()
+                            || staking
+                                .retirement_receipt()
+                                .is_none_or(|r| r.request != request)
+                            || request.context
+                                != self.ledger.descriptor().retirement_context(staking)
+                        {
+                            return Err(StoreError::Integrity);
+                        }
+                        // The exact checked operation is retained in the Stage/
+                        // checkpoint event and authenticated staking receipt.
+                        // It creates no financial RC or payment-receipt row.
+                        continue;
+                    }
+
                     if cec_core::conditional::FeeGroup::is_group(receipt) {
                         let group = cec_core::conditional::FeeGroup::decode(receipt)?;
                         let target = cec_nam::operation::Candidate::decode(&group.target)

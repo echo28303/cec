@@ -4,6 +4,7 @@ use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
 const MAGIC: &[u8; 8] = b"CECSTK\x12\x00";
+const S08_MAGIC: &[u8; 8] = b"CECSTK\x13\x00";
 const S07_MAGIC: &[u8; 8] = b"CECSTK\x11\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
@@ -192,7 +193,7 @@ impl State {
             },
             self.config.epoch_blocks(),
         )?;
-        let extra = if self.config.local_profile == s07_profile() {
+        let extra = if self.config.pr01_h() {
             monetary_capacity::s07_evidence_capacity_bytes(self.pools.len())?
                 .checked_add(
                     self.monetary_reserved_bytes(self.monetary.as_ref().ok_or(Reject::State)?)?,
@@ -202,14 +203,22 @@ impl State {
         } else {
             0
         };
-        base.checked_add(extra)
-            .filter(|n| *n <= MAX_STATE_BYTES)
-            .ok_or(Reject::Bounds)
+        base.checked_add(if self.config.retirement() {
+            extra
+                .checked_add(512 + MAX_CLAIMS * 4)
+                .ok_or(Reject::Bounds)?
+        } else {
+            extra
+        })
+        .filter(|n| *n <= MAX_STATE_BYTES)
+        .ok_or(Reject::Bounds)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.validate_durable()?;
-        let mut b = if self.config.local_profile == s07_profile() {
+        let mut b = if self.config.retirement() {
+            S08_MAGIC
+        } else if self.config.pr01_h() {
             S07_MAGIC
         } else {
             MAGIC
@@ -375,6 +384,9 @@ impl State {
             b.extend(r.statement);
             bytes(&mut b, &r.pending.encode()?)?;
             u64b(&mut b, r.accepted_height);
+            if self.config.retirement() {
+                b.extend(r.accepted_operation.to_le_bytes());
+            }
             for height in [r.effective_height, r.realized_height, r.refunded_height] {
                 b.push(u8::from(height.is_some()));
                 if let Some(h) = height {
@@ -464,7 +476,7 @@ impl State {
             b.extend(assessed.deadline_nanos.to_le_bytes());
             b.push(u8::from(assessed.timely));
         }
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             b.push(u8::from(self.halted_no_eligible));
             count(&mut b, self.evidence_verdicts.len())?;
             for row in &self.evidence_verdicts {
@@ -486,6 +498,20 @@ impl State {
                 encode_economic_debit(&mut b, debit);
             }
         }
+        if self.config.retirement() {
+            b.push(u8::from(self.retirement.is_some()));
+            if let Some(r) = &self.retirement {
+                b.extend(r.request.encode().map_err(|_| Reject::Encoding)?);
+                u64b(&mut b, r.accepted_height);
+                b.extend(r.accepted_operation.to_le_bytes());
+                for h in [r.emitted_height, r.effective_height] {
+                    b.push(u8::from(h.is_some()));
+                    if let Some(h) = h {
+                        u64b(&mut b, h);
+                    }
+                }
+            }
+        }
         if b.len() > MAX_STATE_BYTES {
             return Err(Reject::Bounds);
         }
@@ -501,7 +527,9 @@ impl State {
         }
         let mut r = Reader { b, pos: 0 };
         if r.take(8)?
-            != if config.local_profile == s07_profile() {
+            != if config.retirement() {
+                S08_MAGIC
+            } else if config.pr01_h() {
                 S07_MAGIC
             } else {
                 MAGIC
@@ -727,6 +755,7 @@ impl State {
             let statement = r.id()?;
             let pending = r.metadata()?;
             let accepted_height = r.u64()?;
+            let accepted_operation = if config.retirement() { r.u32()? } else { 0 };
             let effective_height = if r.boolean()? { Some(r.u64()?) } else { None };
             let realized_height = if r.boolean()? { Some(r.u64()?) } else { None };
             let refunded_height = if r.boolean()? { Some(r.u64()?) } else { None };
@@ -762,6 +791,7 @@ impl State {
                         statement,
                         pending,
                         accepted_height,
+                        accepted_operation,
                         effective_height,
                         result,
                         realized_height,
@@ -879,7 +909,7 @@ impl State {
             }
             s.evidence.push(observed);
         }
-        if config.local_profile == s07_profile() {
+        if config.pr01_h() {
             s.halted_no_eligible = r.boolean()?;
             let n = r.count(MAX_CLAIMS)?;
             for _ in 0..n {
@@ -912,6 +942,18 @@ impl State {
                 previous = Some(order);
                 s.monetary_debits.push(debit);
             }
+        }
+        if config.retirement() && r.boolean()? {
+            s.retirement = Some(RetirementReceipt {
+                request: cec_nam::dpos::admin::Retire::decode(
+                    r.take(cec_nam::dpos::admin::REQUEST_BYTES)?,
+                )
+                .map_err(|_| Reject::Encoding)?,
+                accepted_height: r.u64()?,
+                accepted_operation: r.u32()?,
+                emitted_height: if r.boolean()? { Some(r.u64()?) } else { None },
+                effective_height: if r.boolean()? { Some(r.u64()?) } else { None },
+            });
         }
         if r.pos != b.len() {
             return Err(Reject::Encoding);
@@ -1015,7 +1057,7 @@ impl State {
     }
     fn authority_history_slots(&self) -> usize {
         history_slots(self.config.epoch_blocks())
-            + if self.config.local_profile == s07_profile() {
+            + if self.config.pr01_h() {
                 // Each selected identity can add only its first E01 correction.
                 self.pools.len().min(MAX_EVIDENCE_OFFENDERS)
             } else {
@@ -1023,6 +1065,7 @@ impl State {
             }
     }
     pub(super) fn validate_durable(&self) -> Result<()> {
+        self.validate_retirement()?;
         self.replay_durable(&BTreeSet::new(), None).map(|_| ())
     }
 
@@ -1036,7 +1079,7 @@ impl State {
         monetary::MonetaryBook,
         BTreeMap<(Id, u64), monetary::Snapshot>,
     )> {
-        if self.config.local_profile != s07_profile() || requested_cuts.is_empty() {
+        if !self.config.pr01_h() || requested_cuts.is_empty() {
             return Err(Reject::Context);
         }
         let stop = requested_cuts
@@ -1140,7 +1183,7 @@ impl State {
                 },
             );
         }
-        let mut monetary = if self.config.local_profile == s07_profile() {
+        let mut monetary = if self.config.pr01_h() {
             Some(self.initial_monetary_book()?)
         } else {
             None
@@ -1294,6 +1337,7 @@ impl State {
                         *source,
                     )?
                 || !self.blocks.contains_key(&r.accepted_height)
+                || !self.entry_precedes_retirement(r)
                 || self.excluded_at(r.pending.pool, r.accepted_height)
                 || self.key_excluded_at(self.account(r.pending.pool)?.consensus, r.accepted_height)
                 || r.realized_height.is_some_and(|h| {
@@ -1310,7 +1354,7 @@ impl State {
                 return Err(Reject::State);
             }
         }
-        if self.config.local_profile == s07_profile() {
+        if self.config.pr01_h() {
             if self.monetary_debits.len() > self.commitments.len()
                 || self.monetary_debits.len() > MAX_CLAIMS
             {
@@ -2011,9 +2055,7 @@ impl State {
         }
         for (id, r) in &self.requests {
             let decided = match &r.mode {
-                RequestMode::Move(_) if self.config.local_profile == s07_profile() => {
-                    assigned.contains_key(id)
-                }
+                RequestMode::Move(_) if self.config.pr01_h() => assigned.contains_key(id),
                 _ => r.effective_height.is_some_and(|h| h <= self.height),
             };
             if r.effective_height != assigned.get(id).copied()
@@ -2064,7 +2106,7 @@ impl State {
             if e.identity == [0; 32]
                 || !seen.insert((
                     e.identity,
-                    if self.config.local_profile == s07_profile() {
+                    if self.config.pr01_h() {
                         e.finalized_height
                     } else {
                         0

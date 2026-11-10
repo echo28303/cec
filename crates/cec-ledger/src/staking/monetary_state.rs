@@ -84,7 +84,7 @@ impl State {
     ) -> Result<(Units, Units, Pool)> {
         use cec_nam::dpos::Action;
         let steps = end_height.checked_sub(self.height).ok_or(Reject::Bounds)?;
-        if self.config.local_profile != s07_profile()
+        if !self.config.pr01_h()
             || self.in_progress.is_some()
             || !(1..=9).contains(&steps)
             || exit.action != Action::RequestExit
@@ -1018,7 +1018,7 @@ impl State {
     }
 
     pub(super) fn claim_evidence_clear(&self, metadata: &Metadata, height: u64) -> Result<bool> {
-        if self.config.local_profile != s07_profile() {
+        if !self.config.pr01_h() {
             return Ok(!self.evidence.iter().any(|e| e.finalized_height <= height));
         }
         self.check_cohort(metadata)?;
@@ -1455,7 +1455,7 @@ impl State {
         m: &Metadata,
         remaining: usize,
     ) -> Result<Vec<EconomicPortion>> {
-        if self.config.local_profile != s07_profile() || remaining == 0 || m.exposures.len() != 1 {
+        if !self.config.pr01_h() || remaining == 0 || m.exposures.len() != 1 {
             return Err(Reject::Context);
         }
         let exposure = &m.exposures[0];

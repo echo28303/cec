@@ -38,6 +38,7 @@ const maxFileBytes int64 = 64 * 1024 * 1024
 const maxReplayBatch int64 = 2048
 const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
+const s08RetirementProfile = "0f87207ec325ca4551d2c959aa888e4374e1671ebe331e39f2d78966560a684c"
 const s07KnownSubsetProfile = "f5570084872b5ef4f400ff6c7c31aa3c9f2a15c8b7b806eeebd89b939575226a"
 const s06KnownSubsetProfile = "7a2ae76220e95f0ca91ad3cd6234b697ed0b53a5502e4dc3704ba5e6bdabffde"
 
@@ -77,6 +78,8 @@ func subsetCapabilityFor(genesis *types.GenesisDoc) (knownSubsetCapability, erro
 	switch {
 	case descriptor.Schema == "cec-network-dpos-s06-local-v3" && descriptor.Staking.Profile == s06KnownSubsetProfile:
 		capability = s06SubsetCapability
+	case descriptor.Schema == "cec-network-dpos-s08-retirement-core-v1" && descriptor.Staking.Profile == s08RetirementProfile:
+		capability = s07EvidenceCapability
 	case descriptor.Schema == "cec-network-dpos-s07-core-v1" && descriptor.Staking.Profile == s07KnownSubsetProfile:
 		capability = s07EvidenceCapability
 	default:
