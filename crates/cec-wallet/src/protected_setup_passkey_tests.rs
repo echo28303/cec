@@ -389,9 +389,17 @@ fn enroll(root: &Path) {
 fn reopen(root: &Path) {
     let directory = root.join("wallet");
     let expected = load_expected(root);
+    progress(
+        "Approve the financial-reopening GPM prompt first. This prompt must succeed; the deliberate cancellation check begins only after the separate native terminal readiness message.",
+    );
     let (mut native, session, actual) = initialize(root, PASSKEY_SLOT);
     matches_expected(&actual, &expected);
     eprintln!("S04_GPM stage=SEPARATE_PROCESS_PASSKEY_ONLY_FINANCIAL_CUSTODY PASS");
+    // Readiness precedes the action preview, so this bounded operator wait
+    // consumes none of the original sensitive action's 120-second allowance.
+    operator_ready(
+        "Financial reopening succeeded. The NEXT GPM prompt is the deliberate cancellation check: CANCEL that exact one prompt; do not approve verification. After cancellation finishes, APPROVE the following fresh prompt for the SAME password-removal action. Press Enter when ready for this cancel-then-approve sequence. Enter no PIN or account information here.",
+    );
     let preview = native
         .preview_method(
             &session,
@@ -432,6 +440,9 @@ fn reopen(root: &Path) {
     );
     drop(native);
     eprintln!("S04_GPM stage=FRESH_EXACT_SENSITIVE_ACTION_AND_REPLAY_REFUSAL PASS");
+    progress(
+        "Approve the next passkey opening, then approve a fresh assertion for the final-method-removal check. Authentication should succeed; native custody must refuse removal of its sole remaining method.",
+    );
     let (mut native, session) = opening(&directory)
         .open_methods_passkey(PASSKEY_SLOT, profile())
         .unwrap();
@@ -451,6 +462,9 @@ fn reopen(root: &Path) {
     );
     drop(native);
     eprintln!("S04_GPM stage=AUTHENTICATED_FINAL_METHOD_REFUSAL PASS");
+    progress(
+        "Approve the original passkey opening for the one AddPasskey interruption. Then approve CURRENT authentication, registration of the dedicated second GPM credential, and its first derivation. The fixture deliberately stops before saved-candidate readback.",
+    );
     let (mut native, session) = opening(&directory)
         .open_methods_passkey(PASSKEY_SLOT, profile())
         .unwrap();
@@ -596,7 +610,9 @@ fn unavailable(root: &Path) {
     let (mut native, session) = opening(&directory)
         .open_methods_passkey(PASSKEY_SLOT, profile())
         .unwrap();
-    confirm_provider_unavailable();
+    operator_ready(
+        "Independently observe the selected GPM provider unavailable without account/security changes or credential deletion. Record that observation separately. Press Enter only after observing it; enter no account information here.",
+    );
     let preview = native
         .preview_method(
             &session,
@@ -632,7 +648,7 @@ fn unavailable(root: &Path) {
     );
 }
 
-fn confirm_provider_unavailable() {
+fn operator_ready(message: &str) {
     use std::{
         io::Write,
         os::fd::AsRawFd,
@@ -643,13 +659,13 @@ fn confirm_provider_unavailable() {
         .write(true)
         .open("/dev/tty")
         .expect("trusted operator terminal");
-    writeln!(tty, "Independently observe the selected GPM provider unavailable without account/security changes or credential deletion. Record that observation separately. Press Enter only after observing it; enter no account information here.").unwrap();
+    writeln!(tty, "{message}").unwrap();
     tty.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         assert!(
             Instant::now() < deadline,
-            "observation wait expired; no sensitive action admitted"
+            "operator readiness wait expired; no sensitive action admitted"
         );
         let mut poll = libc::pollfd {
             fd: tty.as_raw_fd(),
@@ -668,9 +684,9 @@ fn confirm_provider_unavailable() {
         );
         assert!(
             matches!(byte[0], b'\n' | b'\r'),
-            "only Enter belongs in observation confirmation"
+            "only Enter belongs in operator readiness confirmation"
         );
-        assert!(Instant::now() < deadline, "observation wait expired");
+        assert!(Instant::now() < deadline, "operator readiness wait expired");
         break;
     }
 }

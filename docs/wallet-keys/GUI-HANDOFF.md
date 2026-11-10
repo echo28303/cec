@@ -532,10 +532,16 @@ and a fresh exact action. Component checks, virtual authenticators and retained
 S03 hardware evidence cannot supply that claim. Portable package enrollment,
 destination recovery and S05 remain outside this local adapter.
 
-S04's first actual GPM registration was cancelled at initial provider PIN setup;
+S04's first intended GPM registration was cancelled at initial provider PIN setup;
 no usable receipt or custody selection exists, and provider creation remains
 UNKNOWN. Keep that original intent and profile private. Redacted stage/cause
 diagnostics added afterward cannot reconstruct its original native cause. A new
 independent enrollment requires explicit authority rather than automatic retry.
 GPM setup/readiness and the required real decryption/financial cases remain
 unqualified; see the support S04 report before building on this adapter.
+
+The subsequent USB/NFC-key browser-PRF result is retained separately and does not
+qualify GPM. Its successful password removal at an expected-cancel check remains
+committed; a fixture assertion cannot roll it back. Fresh GPM qualification uses
+a new private wallet, with USB-key absence and an explicit pre-cancel operator
+barrier. The earlier custody and failed evidence remain retained.

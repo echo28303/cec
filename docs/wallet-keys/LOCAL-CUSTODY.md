@@ -660,8 +660,8 @@ or revoke copied backups. Final-method removal refuses unless the existing
 explicit Unprotect transition is selected. Local enrollment confers no portable
 package or destination recovery authority. S05 remains separate.
 
-The first real S04 registration was cancelled when GPM requested initial PIN
-setup. No usable receipt, CANDIDATE, CURRENT, root or financial account was saved.
+The first intended GPM registration was cancelled at an initial provider PIN
+setup prompt; its named provider identity was not established. No usable receipt, CANDIDATE, CURRENT, root or financial account was saved.
 Its original native cause and provider-side creation remain UNKNOWN; the owner's
 prompt/cancellation observation is separate. That retained intent cannot authorize
 another credential. The support S04 report records the exact stopped attempt.
@@ -686,3 +686,11 @@ duplicate-aware object validation (4096 bytes, depth8, 32 entries per container,
 remain covered by signature/hash/AAD. This does not make broker completion DTOs
 extensible; their closed phase schemas remain unchanged. See
 [WebAuthn collected client data](https://www.w3.org/TR/webauthn-3/#dictdef-collectedclientdata).
+
+A later operator-confirmed USB/NFC-key run demonstrated the browser-PRF and
+financial-constructor path, but does not qualify GPM. Its expected cancellation
+was actually approved, so the original temporary-password removal completed
+before the assertion stopped the fixture; it is not repeated or rolled back.
+The genuine fixture now pauses for an Enter-only operator readiness message
+before admitting that cancellation action. Stage labels alone never establish
+provider identity; correlate the actual provider choice and bounded observations.
