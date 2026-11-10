@@ -1113,17 +1113,25 @@ impl WalletStore {
         command: [u8; 16],
         native: Id,
     ) -> Result<OwnerRecoveryBinding> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let binding =
+                frozen.swap_claim_recovery_binding_data(&context, wallet, command, native)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(binding);
+        }
+        // Unsupported/component readers retain the original live-joint
+        // requirement; a historical reader cannot fabricate a selected head.
         let head = self.joint_head()?;
         let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
         let context = head.expected_context().clone();
-        let preparation = self.owner_recovery_preparation_scoped(
-            command,
-            native,
-            &context,
-            wallet,
-            RecoveryScope::SwapClaim,
-        )?;
-        self.owner_recovery_unsigned(&native)?;
+        let preparation =
+            self.swap_claim_recovery_binding_preparation_rows(command, native, &context, wallet)?;
         Ok(OwnerRecoveryBinding {
             command,
             native_command: native,
@@ -1133,6 +1141,25 @@ impl WalletStore {
                 .selection_hash()
                 .map_err(|_| WalletError::History)?,
         })
+    }
+    fn swap_claim_recovery_binding_preparation_rows(
+        &mut self,
+        command: [u8; 16],
+        native: Id,
+        context: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<Id> {
+        let preparation = self.owner_recovery_preparation_scoped(
+            command,
+            native,
+            context,
+            wallet,
+            RecoveryScope::SwapClaim,
+        )?;
+        // This finite DATA guard includes all partial frame namespaces; it
+        // never signs, releases locks or checks a fabricated writable reader.
+        self.owner_recovery_unsigned(&native)?;
+        Ok(preparation)
     }
     pub(crate) fn pndr_swap_claim_recovery_original(
         &mut self,
@@ -3286,6 +3313,28 @@ pub(crate) fn swap_claim_recovery_data(
     data.swap_claim_recovery_data_rows(native, Some(wallet))
 }
 
+/// Binding DATA uses the exact captured live selection. Only the caller's
+/// final identical-head check can return this observation to a live effect.
+pub(crate) fn swap_claim_recovery_binding_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    source_head: Id,
+    command: [u8; 16],
+    native: Id,
+) -> Result<OwnerRecoveryBinding> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    let preparation =
+        data.swap_claim_recovery_binding_preparation_rows(command, native, context, wallet)?;
+    Ok(OwnerRecoveryBinding {
+        command,
+        native_command: native,
+        preparation,
+        source_head,
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3369,6 +3418,34 @@ pub(crate) mod tests {
         if fault == 6 {
             // An orphan Unit4 must not hide its missing retained Unit3 parent.
             rows.retain(|(key, _)| !key.starts_with(SWAP_CLAIM_UNKNOWN_REISSUE));
+        }
+        if fault == 7 {
+            let prefix = CurrentIndexKey::new(b"swap-monitor-state/")?;
+            let (mut key, bytes) = rows
+                .iter()
+                .find(|(key, _)| key.starts_with(prefix.as_bytes()))
+                .cloned()
+                .ok_or(WalletError::Request)?;
+            *key.last_mut().ok_or(WalletError::Request)? ^= 1;
+            rows.push((key, bytes));
+        }
+        if fault == 8 || fault == 9 {
+            let (_, bytes) = rows
+                .iter()
+                .find(|(key, _)| key.starts_with(SWAP_CLAIM_UNIT4_REISSUE))
+                .ok_or(WalletError::Request)?;
+            let row: SwapClaimRecoveryUnit4Reissue = decode(bytes)?;
+            let native = row.consumed.grant.base.binding.native_command;
+            if fault == 8 {
+                // An incomplete retained frame set without an outbox is still
+                // unsigned-history refusal, never absence of output work.
+                let mut frame_key = key(b"p/nam-send-frames/", &native);
+                frame_key.extend([0, 2]);
+                rows.push((frame_key, encode(&vec![1u8])?.to_vec()));
+            } else {
+                let dispatch_key = current_key(PROOF_DISPATCH, &native)?;
+                rows.retain(|(key, _)| key.as_slice() != dispatch_key.as_bytes());
+            }
         }
         let (directory, mut reader) = indexed_store::tests::workflow_audit_snapshot(
             encode(&store.metadata)?.to_vec(),
@@ -3456,6 +3533,66 @@ pub(crate) mod tests {
             assert!(row == store.swap_monitor(trade)?);
         }
         Ok(row)
+    }
+    fn claim_projection_frozen_case(
+        store: &mut WalletStore,
+        wallet: Id,
+        grant: &SwapClaimRecoveryGrant,
+        fault: u8,
+    ) -> Result<()> {
+        let expected = store.swap_claim_recovery_projection(
+            grant.trade,
+            grant.prior_completion_digest,
+            &grant.completion,
+        )?;
+        claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+            let actual = frozen.swap_claim_recovery_projection_data(
+                context,
+                wallet,
+                grant.trade,
+                grant.prior_completion_digest,
+                &grant.completion,
+            )?;
+            assert!(actual == expected);
+            Ok(())
+        })
+    }
+    fn claim_audit_frozen_case(store: &mut WalletStore, wallet: Id, fault: u8) -> Result<()> {
+        store.audit_swap_owner()?;
+        claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+            frozen.audit_swap_owner_data(context, wallet)
+        })
+    }
+    fn claim_binding_frozen_case(
+        store: &mut WalletStore,
+        wallet: Id,
+        command: [u8; 16],
+        native: Id,
+        fault: u8,
+    ) -> Result<()> {
+        let source = store.workflow_context()?;
+        let context = cec_abci::joint_head::Context {
+            network: source.network,
+            config: source.config,
+            profile: source.profile,
+            genesis: source.genesis,
+        };
+        let expected = store.owner_recovery_preparation_scoped(
+            command,
+            native,
+            &context,
+            wallet,
+            RecoveryScope::SwapClaim,
+        )?;
+        claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+            let selected = frozen.selection_hash();
+            let binding =
+                frozen.swap_claim_recovery_binding_data(context, wallet, command, native)?;
+            assert!(binding.command == command && binding.native_command == native);
+            assert_eq!(binding.preparation, expected);
+            assert_eq!(binding.source_head, selected);
+            Ok(())
+        })
     }
     fn claim_recovery_snapshot_case(
         store: &mut WalletStore,
@@ -3704,6 +3841,7 @@ pub(crate) mod tests {
             .unwrap();
         store.commit(batch).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).unwrap().is_some());
+        assert!(claim_binding_frozen_case(store, wallet, old.policy.command, native, 0).is_err());
         assert_eq!(
             store.pndr_swap_claim_recovery_presence(&native).unwrap(),
             (true, false)
@@ -4099,12 +4237,22 @@ pub(crate) mod tests {
         for fault in 0..4 {
             let result = claim_presence_frozen_case(store, wallet, &native, fault);
             let monitor = claim_monitor_frozen_case(store, wallet, &trade.id, fault);
+            let projection = claim_projection_frozen_case(store, wallet, &unit4_grant, fault);
+            let audit = claim_audit_frozen_case(store, wallet, fault);
+            let binding =
+                claim_binding_frozen_case(store, wallet, old.policy.command, native, fault);
             if fault == 0 {
                 assert_eq!(result.unwrap(), (true, true));
                 assert!(monitor.unwrap().is_some());
+                projection.unwrap();
+                audit.unwrap();
+                binding.unwrap();
             } else {
                 assert!(result.is_err());
                 assert!(monitor.is_err());
+                assert!(projection.is_err());
+                assert!(audit.is_err());
+                assert!(binding.is_err());
             }
         }
         assert_eq!(
@@ -4123,6 +4271,9 @@ pub(crate) mod tests {
         assert!(claim_permit_frozen_case(store, &unit4_permit, &operation, 5).is_err());
         assert!(claim_presence_frozen_case(store, wallet, &native, 6).is_err());
         assert!(claim_monitor_frozen_case(store, wallet, &trade.id, 6).is_err());
+        assert!(claim_audit_frozen_case(store, wallet, 7).is_err());
+        assert!(claim_binding_frozen_case(store, wallet, old.policy.command, native, 8).is_err());
+        assert!(claim_binding_frozen_case(store, wallet, old.policy.command, native, 9).is_err());
         assert!(
             store
                 .select_swap_claim_unit4(&final_grant, unit4_grant.clone(), [126; 32])

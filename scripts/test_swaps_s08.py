@@ -2172,6 +2172,84 @@ class Unit4ContinuationTests(unittest.TestCase):
                 (root/owner['predecessor_grant_file']).unlink();journey.require_c1_env(env)
                 with self.assertRaises(FileNotFoundError):journey.unit4_selection()
 
+    def test_unit4_software_correction_routes_only_new_software_and_retry_preserves_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,_=self.scaffold(root)
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_stopped',return_value=selected['context']['stopped']):parent=journey.start_unit4(selected)
+            roles=copy.deepcopy(selected['roles']);roles['wallet_test']=dict(path='/objects/fixed-sdk',sha256_hex='fixed-sdk');roles['supplemental_verifier']=dict(path='/objects/fixed-auditor',sha256_hex='fixed-auditor')
+            save('metadata-failure.json',dict(scope='new metadata actor only',proof_jobs_started=0,prior_financial_outcome='UNKNOWN'))
+            stopped=dict(native_records=240,cleanup_sha256='normal-metadata-stop')
+            value=dict(schema='cec-swaps-s08-unit4-execution-correction-v1',root=str(root),original_selection_sha256=journey.sha(root/journey.UNIT4_SELECTION),
+                supplement_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT),owner_decision_sha256=journey.sha(root/journey.UNIT4_DECISION),
+                context=dict(stopped=stopped,retained_files={'metadata-failure.json':journey.sha(root/'metadata-failure.json')}),roles=roles,supplemental_verifier=roles['supplemental_verifier'])
+            save(journey.UNIT4_EXECUTION,value);original_clock=(root/journey.UNIT4_SUPPLEMENT).read_bytes();calls=[]
+            class Capture:
+                deadline_ns=parent['action_deadline_monotonic_ns']
+                def call(self,label,argv,env,**options):
+                    calls.append(env);folder=root/'capture';folder.mkdir(exist_ok=True);(folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored SWAPS_S08_PHASE_PASS');return folder
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_retry_stopped',return_value=stopped):
+                journey.unit4_execution();journey.phase(Capture(),roles,'unit4-recovery-preflight');env=calls[-1];journey.require_c1_env(env)
+                self.assertEqual(env['CEC_SWAPS_S08_UNIT4_EXECUTION_CORRECTION'],str(root/journey.UNIT4_EXECUTION))
+                manifest=dict(unit4_selection_sha256=journey.sha(root/journey.UNIT4_SELECTION),parent_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT),
+                    deadline_monotonic_ns=parent['action_deadline_monotonic_ns'],unit4_execution_sha256=journey.sha(root/journey.UNIT4_EXECUTION))
+                journey.require_service_selection(manifest)
+                with self.assertRaises(RuntimeError):journey.require_service_selection(dict(manifest,unit4_execution_sha256='crossed'))
+                for key in ('original_selection_sha256','supplement_sha256','owner_decision_sha256'):
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.unit4_execution(dict(value,**{key:'crossed'}))
+                for role in ('verifier','provider','escrow'):
+                    bad=copy.deepcopy(value);bad['roles'][role]=roles['wallet_test']
+                    with self.subTest(role=role),self.assertRaises(RuntimeError):journey.unit4_execution(bad)
+                self.assertEqual(journey.retry_unit4(selected),parent)
+                retry=journey.read(root/'s08-unit4-retry-normal-metadata-stop.json');self.assertEqual(retry['started_monotonic_ns'],parent['started_monotonic_ns']);self.assertEqual(retry['action_deadline_monotonic_ns'],parent['action_deadline_monotonic_ns'])
+                with self.assertRaises(FileExistsError):journey.retry_unit4(selected)
+                with mock.patch.object(journey,'publish_selection') as publish:
+                    with self.assertRaisesRegex(RuntimeError,'ONE_SOFTWARE_CORRECTION'):journey.publish_unit4_execution(root/'unused.json')
+                    publish.assert_not_called()
+                (root/'metadata-failure.json').unlink();journey.require_c1_env(env)
+                with self.assertRaises(FileNotFoundError):journey.unit4_execution()
+                with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']):
+                    with self.assertRaises(RuntimeError):journey.unit4_execution(check_retained=False)
+            self.assertEqual((root/journey.UNIT4_SUPPLEMENT).read_bytes(),original_clock)
+
+    def test_unit4_retry_inventory_includes_controller_and_private_sdk_from_retained_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,_=self.scaffold(root)
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_stopped',return_value=selected['context']['stopped']):parent=journey.start_unit4(selected)
+            save(journey.UNIT4_FIRST_STOPPED,dict(absent_owned_pids=[90000001,90000002]))
+            save('cleanup-new-metadata.json',dict(scope='S08-UNIT4-CONTINUATION',cleanup_finished_monotonic_ns=1,native_stop_complete=True,success=False,cleanup_overrun_seconds=0,
+                original_parent_deadline_ns=parent['deadline_monotonic_ns'],owned_children=[]))
+            baseline=dict(absent_pids=[],native_records=240,closed_ports=[])
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'unit3_stopped',return_value=baseline):
+                result=journey.unit4_retry_stopped();self.assertEqual(result['absent_pids'],[90000001,90000002])
+
+    def test_unit4_correction_requires_actual_metadata_unknown_normal_zero_job_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,_=self.scaffold(root)
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_stopped',return_value=selected['context']['stopped']):parent=journey.start_unit4(selected)
+            prefix='core/service-view/root/s08-unit4-recovery-preflight';capture='captures/s08-unit4-recovery-preflight'
+            actor=dict(outcome='stopped',proof_jobs_started=0,network_jobs_started=0);save(prefix+'-actor.json',actor);save(prefix+'-config.json',dict(pinned=True))
+            request='restored/bob/owner/client/e0515b49a804c5874085b6553c55eec6.request.json';delivery=request.replace('.request.json','.receipt.json')
+            asked=dict(local_request_id='exact',request_sha256_hex='request-sha',request=dict(command=dict(operation=dict(op='monitor_recovery_check',trade_id_hex=journey.C1_TRADE))))
+            reply=dict(status='unknown',error_code='QUERY_COMMAND',swap=None);save(request,asked);save(prefix+'-after.json',reply)
+            save(delivery,dict(local_request_id='exact',request_sha256_hex='request-sha',phase='delivery_attempted_unknown',response=reply))
+            os.utime(root/request,ns=(10**12,10**12));os.utime(root/(prefix+'-after.json'),ns=(1420020000000,1420020000000))
+            save(capture+'/wait.json',dict(actual_exit=101,completed_without_native_ready=False,timed_out=False))
+            for name in ('stderr','stdout','process.json'):save(capture+'/'+name,dict(retained='actual phase'))
+            save('stop.json',dict(normal=True));stopped=dict(native_records=240,absent_pids=[],closed_ports=[],cleanup_file='stop.json',cleanup_sha256=journey.sha(root/'stop.json'))
+            save(journey.UNIT4_FIRST_STOPPED,dict(schema='cec-swaps-s08-unit4-first-preflight-stopped-v1',status='PASS',selection_sha256=journey.sha(root/journey.UNIT4_SELECTION),supplement_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT),
+                retained_files_unchanged=True,financial_outcome='UNKNOWN_PRIOR_UNIT3',unit4_financial_command_issued=False,unit4_reissue_consumption='NOT_REACHED_PREFLIGHT_FAILED',
+                native_records=240,absent_owned_pids=[],closed_ports=[],owner_endpoints_absent=True,cleanup_file='stop.json',cleanup_sha256=stopped['cleanup_sha256'],metadata_actor_sha256=journey.sha(root/(prefix+'-actor.json'))))
+            save('core/service-view/root/unit4-consumption-reconciliation.json',dict(selection_sha256=journey.sha(root/journey.UNIT4_SELECTION),supplement_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT),source_bound=True,owner_actor_started=False,
+                financial_command_issued=False,consumed_grant_digest_hex=selected['predecessor_grant_digest_hex'],original_outbox_tx_hex=None,escrow_winner_hex=None,original_fee_spent_by_hex=None))
+            save('.local/CEC-SWAPS/S08/build/c2r/run-unit4-continuation-01-result.json',dict(actual_exit=1))
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'C',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_retry_stopped',return_value=stopped):
+                context=journey.unit4_execution_context();self.assertEqual(context['metadata_reply_limit_seconds'],420);self.assertEqual(context['measured_reply_wait_ns'],420020000000)
+                self.assertEqual(context['prior_financial_outcome'],'UNKNOWN');self.assertIn(str(root/'.local/CEC-SWAPS/S08/build/c2r/run-unit4-continuation-01-result.json'),context['retained_files'])
+                save(prefix+'-actor.json',dict(actor,proof_jobs_started=1))
+                with self.assertRaises(RuntimeError):journey.unit4_execution_context()
+                save(prefix+'-actor.json',actor);save('unit4-proof-recovery-grant.json',dict(unused='routing file only'))
+                with self.assertRaisesRegex(RuntimeError,'NO_EMITTED_GRANT_OR_CONTINUE'):journey.unit4_execution_context()
+
     def test_unit4_preflight_requires_fresh_actual_unit3_query_before_new_capability(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);save,selected,_=self.scaffold(root)

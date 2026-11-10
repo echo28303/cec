@@ -789,7 +789,12 @@ then may the exact original pass current policy, service, reservation, writer
 and clock guards and append at most one separately retained fourth-unit child.
 The complete linked chain and each mode remain in audits and recovery
 snapshots. The final expiry check precedes atomic consumption. No further unit
-or renewal is implied.
+or renewal is implied. One explicit append-only software correction may replace
+the selected wallet, SDK and current supplemental verifier after a metadata-only
+failure and verified normal zero-worker stop, while this fourth-unit capability
+remains unused. It binds the failed query, reply, actor, cleanup and stopped
+inventory, preserves the first selection and clock, and repeats fresh guards
+before use. A consumed fourth-unit row always refuses another capability.
 
 Successful Claim completion still requires the exact 40-CEC payout, only that
 payout paying 39 CEC to Alice plus fee 1, and the original three-effect
@@ -806,8 +811,13 @@ including expiry after the permit DATA traversal. The complete read-only
 monitor selector uses one such scope for original, successor, completion and
 recovery projection, retaining its final current-head check. Both scheduler
 deadline checks remain independent; sharing DATA within each check does not
-reuse authorization between them. Administrative recovery and the independent
-pre-/post-preparation service checks remain unchanged.
+reuse authorization between them. Standalone recovery projection, complete
+swap-owner closure audit and recovery-binding DATA traversal use finite selected
+scopes as well; the binding's source head comes from that exact checked
+selection. Every orphan, preparation, dispatch, unsigned and partial-frame check
+remains. History refresh, accepted-root witness reconstruction, service admission
+and effect guards remain separate live boundaries. Administrative recovery and
+the independent pre-/post-preparation service checks remain unchanged.
 
 ## Selected S04 local scope and evidence boundary
 

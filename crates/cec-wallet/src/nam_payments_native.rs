@@ -554,7 +554,41 @@ fn select_swaps_s08_unit4_workers(root: &Path, roles: &mut Value) -> Check<bool>
         serde_json::from_slice(&read(&root.join(prior_path), 1 << 20)?),
         "S08_UNIT4_PREVIOUS_SOFTWARE_DATA",
     )?;
-    let chosen = swaps_s08_c1_authority_worker_roles(&prior["roles"], &selected)?;
+    let mut chosen = swaps_s08_c1_authority_worker_roles(&prior["roles"], &selected)?;
+    let correction_path = root.join("s08-exact-original-unit4-execution-correction.json");
+    if let Some(explicit) = std::env::var_os("CEC_SWAPS_S08_UNIT4_EXECUTION_CORRECTION") {
+        need(
+            Path::new(&explicit) == correction_path,
+            "S08_UNIT4_EXACT_SOFTWARE_CORRECTION",
+        )?;
+        let correction: Value = ck(
+            serde_json::from_slice(&read(&correction_path, 1 << 20)?),
+            "S08_UNIT4_SOFTWARE_CORRECTION",
+        )?;
+        need(
+            correction["schema"] == "cec-swaps-s08-unit4-execution-correction-v1"
+                && correction["root"] == selected["root"]
+                && correction["original_selection_sha256"]
+                    == hex::encode(Sha256::digest(read(
+                        &root.join("s08-exact-original-unit4-selection.json"),
+                        1 << 20,
+                    )?))
+                && correction["supplement_sha256"]
+                    == hex::encode(Sha256::digest(read(
+                        &root.join("s08-exact-original-unit4-started.json"),
+                        65536,
+                    )?))
+                && correction["owner_decision_sha256"] == selected["owner_decision_sha256"],
+            "S08_UNIT4_CORRECTION_NEVER_RENEWS_CLOCK",
+        )?;
+        chosen = swaps_s08_c1_authority_worker_roles(&chosen, &correction)?;
+    } else {
+        need(
+            !correction_path.exists(),
+            "S08_UNIT4_SOFTWARE_CORRECTION_EXPLICIT_REQUIRED",
+        )?;
+    }
+
     need(
         chosen["verifier"]["sha256_hex"]
             == "6b2a74acd9f84ba782a5982d902701e5907b1ac1fcc52dfb75c0303f9d5f1287",

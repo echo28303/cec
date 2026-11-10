@@ -4105,19 +4105,24 @@ impl PndrOwnerBackend {
         {
             return Err(WalletError::Busy);
         }
-        let row = self
-            .wallet
-            .store
-            .swap_claim_recovery_projection(trade, prior, &completion)?;
+        let row = proof_stage("RECOVERY_CHECK_PROJECTION", || {
+            self.wallet
+                .store
+                .swap_claim_recovery_projection(trade, prior, &completion)
+        })?;
         self.check_monitor_completion(&row)?;
         if !row.permits_action(self.services.trusted_now()?, self.view.height()) {
             return Err(WalletError::RecoveryGuarded);
         }
         let deadline =
             history_observation_deadline(self.config.observation_deadline, Instant::now())?;
-        self.services
-            .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
-        if !self.reconcile_monitor_original(&row)? {
+        proof_stage("RECOVERY_CHECK_HISTORY", || {
+            self.services
+                .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)
+        })?;
+        if !proof_stage("RECOVERY_CHECK_RECONCILE", || {
+            self.reconcile_monitor_original(&row)
+        })? {
             return Err(WalletError::RecoveryGuarded);
         }
         let creation = self
@@ -4127,21 +4132,26 @@ impl PndrOwnerBackend {
             .ok_or(WalletError::RecoveryGuarded)?;
         self.wallet
             .pndr_check_saved_creation(&creation, self.services.trusted_now()?)?;
-        self.check_original_recovery_reservation(&row)?;
-        let capacity = self.services.preflight_full_workflow(
-            &mut self.wallet,
-            row.native_command,
-            self.services.send_publication_bound(),
-        )?;
+        proof_stage("RECOVERY_CHECK_RESERVATION", || {
+            self.check_original_recovery_reservation(&row)
+        })?;
+        let capacity = proof_stage("RECOVERY_CHECK_SERVICE", || {
+            self.services.preflight_full_workflow(
+                &mut self.wallet,
+                row.native_command,
+                self.services.send_publication_bound(),
+            )
+        })?;
         if !capacity.service_credit_authorization_verified {
             return Err(WalletError::RecoveryGuarded);
         }
         self.check_monitor_completion(&row)?;
-        let mut response = self.monitor_response(&row)?;
-        let binding = self
-            .wallet
-            .store
-            .pndr_swap_claim_recovery_binding(row.policy.command, row.native_command)?;
+        let mut response = proof_stage("RECOVERY_CHECK_RESPONSE", || self.monitor_response(&row))?;
+        let binding = proof_stage("RECOVERY_CHECK_BINDING", || {
+            self.wallet
+                .store
+                .pndr_swap_claim_recovery_binding(row.policy.command, row.native_command)
+        })?;
         let monitor = &mut response.swap.as_mut().ok_or(WalletError::Artifact)?["monitor"];
         monitor["recovery_completion"] =
             serde_json::to_value(&completion).map_err(|_| WalletError::Artifact)?;
@@ -4158,7 +4168,9 @@ impl PndrOwnerBackend {
         &mut self,
         row: &crate::swap_monitor::MonitorData,
     ) -> Result<bool> {
-        self.wallet.store.audit_swap_owner()?;
+        proof_stage("RECONCILE_SWAP_AUDIT", || {
+            self.wallet.store.audit_swap_owner()
+        })?;
         let mut cursor = None;
         let mut examined = 0usize;
         loop {

@@ -1556,6 +1556,26 @@ impl WalletStore {
         prior: Id,
         completion: &crate::swap_monitor::CompletionGrant,
     ) -> Result<crate::swap_monitor::MonitorData> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let row = frozen
+                .swap_claim_recovery_projection_data(&context, wallet, trade, prior, completion)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(row);
+        }
+        self.swap_claim_recovery_projection_rows(trade, prior, completion)
+    }
+    fn swap_claim_recovery_projection_rows(
+        &mut self,
+        trade: Id,
+        prior: Id,
+        completion: &crate::swap_monitor::CompletionGrant,
+    ) -> Result<crate::swap_monitor::MonitorData> {
         let old = self
             .swap_monitor_completion(&trade)?
             .ok_or(WalletError::RecoveryGuarded)?;
@@ -3051,6 +3071,20 @@ impl WalletStore {
     /// outbox dependencies; this joins their exact typed swap association.
     pub(crate) fn audit_swap_owner(&mut self) -> Result<()> {
         self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            frozen.audit_swap_owner_data(&context, wallet)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(());
+        }
+        self.audit_swap_owner_rows()
+    }
+    fn audit_swap_owner_rows(&mut self) -> Result<()> {
+        self.ensure_committed()?;
         let mut expected: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for p in [RESERVATION, EXPOSURE, HANDOFF] {
             expected.insert(p.to_vec(), BTreeSet::new());
@@ -3449,6 +3483,35 @@ pub(crate) fn swap_monitor_data(
         return Err(WalletError::History);
     }
     Ok(row)
+}
+
+/// A prospective projection is immutable DATA; its live use separately checks
+/// current authority, history, clocks, reservations and service admission.
+pub(crate) fn swap_claim_recovery_projection_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    trade: Id,
+    prior: Id,
+    completion: &crate::swap_monitor::CompletionGrant,
+) -> Result<crate::swap_monitor::MonitorData> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    if completion.authority.wallet != wallet {
+        return Err(WalletError::History);
+    }
+    data.swap_claim_recovery_projection_rows(trade, prior, completion)
+}
+
+/// Complete finite swap closure DATA audit, including orphan rows. This reader
+/// cannot acquire a writer, contact providers or authorize an effect.
+pub(crate) fn audit_swap_owner_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+) -> Result<()> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    data.audit_swap_owner_rows()
 }
 
 #[cfg(test)]

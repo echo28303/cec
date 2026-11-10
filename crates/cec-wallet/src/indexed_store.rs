@@ -260,6 +260,72 @@ impl FrozenExport {
             trade,
         )
     }
+    /// Finite prospective recovery projection from this immutable selection.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_claim_recovery_projection_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        trade: Hash,
+        prior: Hash,
+        completion: &crate::swap_monitor::CompletionGrant,
+    ) -> Result<crate::swap_monitor::MonitorData> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::swap_owner_store::swap_claim_recovery_projection_data(
+            self.reader,
+            context,
+            wallet,
+            trade,
+            prior,
+            completion,
+        )
+    }
+    /// Complete swap closure audit on immutable DATA; the live caller still
+    /// owns the identical selected-head check after this consuming read.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn audit_swap_owner_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+    ) -> Result<()> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::swap_owner_store::audit_swap_owner_data(self.reader, context)
+    }
+    /// Exact preparation/dispatch/unsigned DATA, bound to this captured head.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_claim_recovery_binding_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        command: [u8; 16],
+        native: Hash,
+    ) -> Result<crate::wallet_store::pndr_workflow_store::OwnerRecoveryBinding> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        let selected = self.selection_hash();
+        crate::wallet_store::pndr_workflow_store::swap_claim_recovery_binding_data(
+            self.reader,
+            context,
+            wallet,
+            selected,
+            command,
+            native,
+        )
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.
