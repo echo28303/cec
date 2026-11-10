@@ -11,7 +11,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 /// Copy public native history only: no owner, key, writer or private journal.
-fn copy_public(source: &Path, destination: &Path, tip: u64) {
+pub(super) fn copy_public(source: &Path, destination: &Path, tip: u64) {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(destination)

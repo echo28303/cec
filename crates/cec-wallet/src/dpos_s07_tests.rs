@@ -21,6 +21,13 @@ use std::{
 #[path = "dpos_s07_p10_tests.rs"]
 mod p10;
 
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_s07_p11_tests.rs"]
+mod p11;
+
 /// Falsifies the general emitted-move guarantee with actual funded fees and a
 /// first post-emission source event. PASS here means the defect was reproduced;
 /// no post-emission fallback or successful conversion is asserted.
@@ -2873,6 +2880,77 @@ fn genuine_pr01_h_settlement_activation_and_realization() {
         .unwrap()
         .join(format!("s07-pr01-h-{}", hex::encode(nonce)));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let Pr01HMove {
+        mut core,
+        mut store,
+        secret: old,
+        pending,
+        result,
+        ..
+    } = prepare_pr01_h_move(&root, true, true);
+    let initial = core.initial.clone();
+    let request = pending.metadata.reservation;
+    let quote = result.quote.as_ref().unwrap();
+    let body = result.body_identity().unwrap();
+    let state = core.ledger.staking().unwrap();
+    let activation = state.move_activation(request).unwrap().unwrap();
+    let expected = state.realized_move_metadata(&pending.metadata).unwrap();
+    assert_eq!(expected[0].units, quote.destination_units);
+    if quote.residual != Units::ZERO {
+        assert_eq!(expected[1].units, quote.residual);
+        assert_eq!(expected[1].maturity_seconds, activation.maturity_seconds);
+    }
+    let realization = crate::dpos_move::prepare_dpos_move_realization(
+        state,
+        old,
+        pending,
+        initial.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let (realized, candidate) = prepare(&mut core, &mut store, &realization);
+    let mut changed = realization.statement.clone();
+    changed.outputs[0].1.move_lineage[0] ^= 1;
+    let mut bad = candidate.clone();
+    bad.body.kind = cec_nam::operation::Kind::DposClaim {
+        statement: changed.encode().unwrap(),
+    };
+    assert!(core.rejects_candidate(&bad));
+    core.apply(Some(&candidate)); // genuine exact H result realization H8
+    confirm(&mut core, &mut store, &realized, &candidate);
+    for (index, metadata) in expected.iter().enumerate() {
+        assert!(claim(&mut store, &realized, index).metadata == *metadata);
+    }
+    core.replay_and_reopen();
+    assert!(core.ledger.staking().unwrap().move_result(request).unwrap() == &result);
+    core.conservation();
+    assert_eq!(core.proof_count, 3);
+    eprintln!(
+        "PR01_H_SIGNED_COMPONENT_PASS root={} elapsed_ms={} proofs=3 H=5 E=7 realization=8 stage_reopen=true native_provider=NOT_RUN",
+        root.display(),
+        started.elapsed().as_millis()
+    );
+}
+
+/// Reuse the exact funded move prefix; no copied move implementation or second
+/// owner journey. P6 retains its format/reopen checks and H Stage; P11 places its
+/// sole Stage at the first source assessment instead.
+struct Pr01HMove {
+    core: Core,
+    store: WalletStore,
+    secret: FieldBytes,
+    pending: dpos::Claim,
+    result: cec_ledger::staking::MoveResult,
+    operator_metadata: Metadata,
+    source_operator: [u8; 32],
+    source_backing_at_h: Units,
+    source_basis_at_h1: Units,
+    moved_at_h: Units,
+    moved_at_h1: Units,
+    operator_at_h: Units,
+    operator_at_h1: Units,
+}
+fn prepare_pr01_h_move(root: &Path, interrupt_at_h: bool, check_formats: bool) -> Pr01HMove {
     let mut seeds = [[0; 32]; 3];
     for seed in &mut seeds {
         rand_core::OsRng.fill_bytes(seed);
@@ -2938,19 +3016,21 @@ fn genuine_pr01_h_settlement_activation_and_realization() {
         b"DPCM\x07"
     );
     let (requested, candidate) = prepare(&mut core, &mut store, &movement);
-    // Reuse the genuine proof: a different profile or NAM context cannot own it.
-    for profile in [true, false] {
-        let mut changed = movement.statement.clone();
-        if profile {
-            changed.profile[0] ^= 1;
-        } else {
-            changed.nam_context[0] ^= 1;
+    if check_formats {
+        // Reuse the genuine proof: a different profile or NAM context cannot own it.
+        for profile in [true, false] {
+            let mut changed = movement.statement.clone();
+            if profile {
+                changed.profile[0] ^= 1;
+            } else {
+                changed.nam_context[0] ^= 1;
+            }
+            let mut bad = candidate.clone();
+            bad.body.kind = cec_nam::operation::Kind::DposClaim {
+                statement: changed.encode().unwrap(),
+            };
+            assert!(core.rejects_candidate(&bad));
         }
-        let mut bad = candidate.clone();
-        bad.body.kind = cec_nam::operation::Kind::DposClaim {
-            statement: changed.encode().unwrap(),
-        };
-        assert!(core.rejects_candidate(&bad));
     }
     core.apply(Some(&candidate)); // accepted RequestMove H3
     confirm(&mut core, &mut store, &requested, &candidate);
@@ -2969,7 +3049,7 @@ fn genuine_pr01_h_settlement_activation_and_realization() {
     let fees_before = core.ledger.fees();
     // H5 commits actual post-reward economics and E7 power in one Stage. The
     // original writer reopens its exact private journal and retries that Stage.
-    core.apply_signed_at(None, 104, 123, None, true);
+    core.apply_signed_at(None, 104, 123, None, interrupt_at_h);
     let state = core.ledger.staking().unwrap();
     let result = state.move_result(request).unwrap().clone();
     let quote = result.quote.as_ref().unwrap().clone();
@@ -3038,61 +3118,73 @@ fn genuine_pr01_h_settlement_activation_and_realization() {
         .is_err()
     );
     state.check_completion_horizon(0).unwrap();
-    let maximum = state.maximum_encoded_bytes().unwrap();
-    let actual = state.encode().unwrap().len();
-    assert!(actual <= maximum && maximum <= 16 * 1024 * 1024);
-    eprintln!(
-        "PR01_H_ADMITTED_CAPACITY actual_bytes={actual} reserved_bytes={maximum} cap_bytes={}",
-        16 * 1024 * 1024
-    );
-    // Durable reconstruction owns key/body/vector validation. Mutate retained
-    // bytes only, without modifying any writer or original signed history.
-    let encoded = state.encode().unwrap();
-    let genesis = initial.descriptor().nam_genesis();
-    let trust = cec_nam::genesis::Trust {
-        artifact: genesis.artifact_identity(),
-        proof: genesis.context().proof,
-        policy: genesis.context().policy,
-    };
-    let decode =
-        |bytes: &[u8]| cec_ledger::staking::State::decode(genesis, &trust, state.config(), bytes);
-    let restored = decode(&encoded).unwrap();
-    assert!(restored.move_result(request).unwrap() == &result);
-    assert!(restored.move_activation(request).unwrap().is_none());
-    let quote_bytes = [
-        quote.source_backing,
-        quote.source_supply,
-        quote.destination_backing,
-        quote.destination_supply,
-        quote.assets,
-        quote.destination_units,
-        quote.cost,
-        quote.residual,
-    ]
-    .iter()
-    .flat_map(|q| q.encode())
-    .collect::<Vec<_>>();
-    for (label, needle) in [
-        ("key", result.key.to_vec()),
-        ("vector", result.vector.to_vec()),
-        ("quote/body", quote_bytes),
-    ] {
-        let offset = encoded
-            .windows(needle.len())
-            .position(|b| b == needle.as_slice())
-            .unwrap();
-        let mut changed = encoded.clone();
-        changed[offset] ^= 1;
-        assert!(
-            decode(&changed).is_err(),
-            "altered {label} must refuse durable reconstruction"
+    if check_formats {
+        let maximum = state.maximum_encoded_bytes().unwrap();
+        let actual = state.encode().unwrap().len();
+        assert!(actual <= maximum && maximum <= 16 * 1024 * 1024);
+        eprintln!(
+            "PR01_H_ADMITTED_CAPACITY actual_bytes={actual} reserved_bytes={maximum} cap_bytes={}",
+            16 * 1024 * 1024
         );
+        // Durable reconstruction owns key/body/vector validation. Mutate retained
+        // bytes only, without modifying any writer or original signed history.
+        let encoded = state.encode().unwrap();
+        let genesis = initial.descriptor().nam_genesis();
+        let trust = cec_nam::genesis::Trust {
+            artifact: genesis.artifact_identity(),
+            proof: genesis.context().proof,
+            policy: genesis.context().policy,
+        };
+        let decode = |bytes: &[u8]| {
+            cec_ledger::staking::State::decode(genesis, &trust, state.config(), bytes)
+        };
+        let restored = decode(&encoded).unwrap();
+        assert!(restored.move_result(request).unwrap() == &result);
+        assert!(restored.move_activation(request).unwrap().is_none());
+        let quote_bytes = [
+            quote.source_backing,
+            quote.source_supply,
+            quote.destination_backing,
+            quote.destination_supply,
+            quote.assets,
+            quote.destination_units,
+            quote.cost,
+            quote.residual,
+        ]
+        .iter()
+        .flat_map(|q| q.encode())
+        .collect::<Vec<_>>();
+        for (label, needle) in [
+            ("key", result.key.to_vec()),
+            ("vector", result.vector.to_vec()),
+            ("quote/body", quote_bytes),
+        ] {
+            let offset = encoded
+                .windows(needle.len())
+                .position(|b| b == needle.as_slice())
+                .unwrap();
+            let mut changed = encoded.clone();
+            changed[offset] ^= 1;
+            assert!(
+                decode(&changed).is_err(),
+                "altered {label} must refuse durable reconstruction"
+            );
+        }
+        let mut old_format = encoded.clone();
+        old_format[6] = old_format[6].wrapping_sub(1);
+        assert!(decode(&old_format).is_err());
+        core.replay_and_reopen();
+        assert!(core.ledger.staking().unwrap().move_result(request).unwrap() == &result);
     }
-    let mut old_format = encoded.clone();
-    old_format[6] = old_format[6].wrapping_sub(1);
-    assert!(decode(&old_format).is_err());
-    core.replay_and_reopen();
-    assert!(core.ledger.staking().unwrap().move_result(request).unwrap() == &result);
+    let source_backing_at_h = core
+        .ledger
+        .staking()
+        .unwrap()
+        .pool_for(source)
+        .unwrap()
+        .backing;
+    let source_basis_at_h1 = source_backing_at_h.checked_add(quote.assets).unwrap();
+    assert_eq!(source_basis_at_h1, quote.source_backing);
     // H6 is already destination reward ownership, despite absent E and absent
     // private realization. The source's separate operator interest still earns.
     core.apply(None);
@@ -3107,8 +3199,29 @@ fn genuine_pr01_h_settlement_activation_and_realization() {
         body
     );
     state.check_completion_horizon(0).unwrap();
+    let moved_at_h1 = state.owned_assets(&destination_metadata).unwrap();
+    let operator_at_h1 = state.owned_assets(&operator_metadata).unwrap();
     let source_at_h1 = state.diagnostics_for(source).unwrap();
     let destination_at_h1 = state.diagnostics_for(destination).unwrap();
+    let h1_funding = state.funding_record(result.settled_height + 1).unwrap();
+    assert_eq!(
+        operator_at_h1,
+        operator_h
+            .checked_add(
+                Units::from_atoms(h1_funding.allocations[&source].allocation_atoms).unwrap()
+            )
+            .unwrap()
+    );
+    assert_eq!(operator_at_h1, source_at_h1.backing);
+    assert_eq!(
+        state.pool_for(destination).unwrap().supply,
+        quote
+            .destination_supply
+            .checked_add(quote.destination_units)
+            .unwrap()
+            .checked_add(h1_funding.allocations[&destination].minted)
+            .unwrap()
+    );
     let issued_at_h1 = core.ledger.issued();
     let stock_at_h1 = current_assets(&core);
     let tree_at_h1 = core.ledger.tree_size();
@@ -3161,40 +3274,19 @@ fn genuine_pr01_h_settlement_activation_and_realization() {
             )
         );
     }
-    let expected = state.realized_move_metadata(&pending.metadata).unwrap();
-    assert_eq!(expected[0].units, quote.destination_units);
-    if quote.residual != Units::ZERO {
-        assert_eq!(expected[1].units, quote.residual);
-        assert_eq!(expected[1].maturity_seconds, activation.maturity_seconds);
-    }
-    let realization = crate::dpos_move::prepare_dpos_move_realization(
-        state,
-        old,
+    Pr01HMove {
+        core,
+        store,
+        secret: old,
         pending,
-        initial.descriptor().nam_context().identity(),
-        core.ledger.root(),
-    )
-    .unwrap();
-    let (realized, candidate) = prepare(&mut core, &mut store, &realization);
-    let mut changed = realization.statement.clone();
-    changed.outputs[0].1.move_lineage[0] ^= 1;
-    let mut bad = candidate.clone();
-    bad.body.kind = cec_nam::operation::Kind::DposClaim {
-        statement: changed.encode().unwrap(),
-    };
-    assert!(core.rejects_candidate(&bad));
-    core.apply(Some(&candidate)); // genuine exact H result realization H8
-    confirm(&mut core, &mut store, &realized, &candidate);
-    for (index, metadata) in expected.iter().enumerate() {
-        assert!(claim(&mut store, &realized, index).metadata == *metadata);
+        result,
+        operator_metadata,
+        source_operator,
+        source_backing_at_h,
+        source_basis_at_h1,
+        moved_at_h: destination_h,
+        moved_at_h1,
+        operator_at_h: operator_h,
+        operator_at_h1,
     }
-    core.replay_and_reopen();
-    assert!(core.ledger.staking().unwrap().move_result(request).unwrap() == &result);
-    core.conservation();
-    assert_eq!(core.proof_count, 3);
-    eprintln!(
-        "PR01_H_SIGNED_COMPONENT_PASS root={} elapsed_ms={} proofs=3 H=5 E=7 realization=8 stage_reopen=true native_provider=NOT_RUN",
-        root.display(),
-        started.elapsed().as_millis()
-    );
 }

@@ -2038,6 +2038,13 @@ impl Core {
         assert_eq!(old_writers.len(), active_writer_count(&old));
         assert_eq!(new_writers.len(), active_writer_count(&new));
         let transition = old_writers[0].handover_transition().unwrap();
+        if self.signed.is_some() {
+            eprintln!(
+                "S07 financial_handover old={old_height} new={new_height} reports={} acknowledgements={}",
+                old_writers.len(),
+                new_writers.len()
+            );
+        }
         let reports = old_writers
             .iter()
             .map(|w| w.seal_financial(&transition).unwrap())

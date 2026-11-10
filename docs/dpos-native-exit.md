@@ -257,6 +257,12 @@ offline history. It preserves terminal adjudication and E-based owner rights;
 finalized inclusion after the CEC cutoff does not create a new serious-event
 penalty from that late-only proof. This is not live censorship qualification.
 
+The [P11 source H+1 exposure journey](dpos-s07-p11-move-exposure.md) demonstrates
+one genuine timely source proof finalized after E reaching already-moved
+collateral, original owner realization/clocks, and four-to-three exclusion/duty
+with independently authenticated F10/F11 history. It makes no wider verifier or
+whole-S07 acceptance claim.
+
 Current S07 state is CECSTK v14/CECMON05 with a fresh S07-H01 profile; old formats are
 rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
 Monetary decode limits bind the immutable genesis population, not the smaller
