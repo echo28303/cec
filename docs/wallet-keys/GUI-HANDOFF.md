@@ -556,3 +556,13 @@ prompt. The following fresh assertion for the same exact action must succeed
 within its original deadline. Preserve typed cancellation ambiguity and record
 the owner's actual UI observation separately; either closed cancellation label
 is valid refusal evidence, while unexpected success must be reconciled.
+
+
+S04's local Linux Chrome157/GPM route is qualified at the scope recorded in the
+support S04 report: actual saved readback, separate-process genuine financial
+reopening, fresh exact authority, cancellation/refusal, local removal and the
+one exact interrupted AddPasskey continuation. The controlled signed-out profile
+proved refusal when the enrolled GPM credential was not offered; it did not test
+a provider outage. All owned processes stopped; failed/UNKNOWN history and the
+private GPM profile remain retained. S05 can use this tested local method contract;
+portable enrollment/destination decryption remain separate work.

@@ -715,3 +715,26 @@ session/action remain unchanged. The CEC page sends cancellation and a failure
 completion concurrently, so its native error label alone does not identify which
 UI the owner cancelled. Record that observation separately. An unexpected valid
 assertion still fails a cancellation check and requires outcome reconciliation.
+
+
+S04 local qualification completed on 2026-11-10 for Linux Mint22.3,
+kernel7.0.0-42-generic/x86_64, official Chrome157.0.8103.50 and owner-confirmed
+Google Password Manager in the dedicated controlled profile. Actual PRF output
+unwrapped the saved candidate, then a separate process reopened genuine selected
+financial custody in `RecoveryEnrollmentRequired` state. Direct passkey-only
+creation, password OR access, fresh exact actions, session-preserving cancellation,
+authenticated final-slot refusal, one interrupted AddPasskey/exact candidate
+continuation and scoped local removal preserving the original passkey passed.
+A separate signed-out-profile check observed only phone/security-key options and
+no enrolled GPM credential; ambiguous native `DeniedOrCancelled` preserved CURRENT
+and the valid session. This is controlled credential unavailability, not a claim
+of provider service outage. No phone/security-key alternative was selected.
+
+The earlier GPM01 UNKNOWN intent, USB-route result and failed GPM03 observations
+remain retained. Completed password removal was reconciled rather than repeated;
+passing continuation does not relabel those failures. The S04 support report
+records exact callers, source identities, commands and limits. Chrome/profile
+isolation, trusted broker code and actual unwrap are part of this development
+qualification; no native-only GPM API, external audit, exclusive production RP,
+actual sync destination, portable recovery or OS-event subscription claim follows.
+Owned processes are stopped and private provider state is retained. Stop before S05.
