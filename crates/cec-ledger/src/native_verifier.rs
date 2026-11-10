@@ -262,6 +262,7 @@ enum ObserverExecution {
     S06KnownSubset,
     SwapsS04FixedFour,
     S07Evidence,
+    S08Rotation,
 }
 pub struct NativeExecutable {
     file: File,
@@ -274,19 +275,57 @@ impl NativeExecutable {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s07-evidence-lock.json"),
+        )
+    }
+    /// Fresh retirement input contract; historical S07 helper pins stay intact.
+    pub fn pin_s08_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s08-retirement-lock.json"),
+        )
+    }
+    pub fn pin_rotation_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s08-rotation-lock.json"),
+        )
+    }
+    fn pin_evidence_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        bytes: &[u8],
+    ) -> Result<Self, NativeError> {
         #[derive(Deserialize)]
         struct EvidenceLock {
             #[serde(flatten)]
             build: BuildLock,
             capability: String,
         }
-        let lock: EvidenceLock = serde_json::from_slice(include_bytes!(
-            "../../../artifacts/abci-observer-s07-evidence-lock.json"
-        ))?;
+        let lock: EvidenceLock = serde_json::from_slice(bytes)?;
         lock.build.validate()?;
-        if lock.capability != "cec-dpos-s07-evidence-v1" {
-            return Err(NativeError::BinaryPin);
-        }
+        let execution = match lock.capability.as_str() {
+            "cec-dpos-s07-evidence-v1" => ObserverExecution::S07Evidence,
+            "cec-dpos-s08-rotation-v1" => ObserverExecution::S08Rotation,
+            _ => return Err(NativeError::BinaryPin),
+        };
         let mut work = VerifierPinWork::default();
         let file = inspect_executable_controlled(
             binary,
@@ -295,10 +334,7 @@ impl NativeExecutable {
             &cancel,
             deadline,
         )?;
-        Ok(Self {
-            file,
-            execution: ObserverExecution::S07Evidence,
-        })
+        Ok(Self { file, execution })
     }
     pub fn pin_controlled(
         binary: &Path,
@@ -369,6 +405,12 @@ impl NativeExecutable {
     }
     pub fn s06_subset(&self) -> bool {
         matches!(self.execution, ObserverExecution::S06KnownSubset)
+    }
+    pub fn rotation(&self) -> bool {
+        matches!(self.execution, ObserverExecution::S08Rotation)
+    }
+    pub fn evidence_history(&self) -> bool {
+        self.s07_evidence() || self.rotation()
     }
     pub fn s07_evidence(&self) -> bool {
         matches!(self.execution, ObserverExecution::S07Evidence)
@@ -454,7 +496,15 @@ impl NativeProcess {
         if live_evidence && !executable.s07_evidence() {
             return Err(NativeError::Protocol);
         }
-        if executable.s07_evidence()
+        if executable.rotation()
+            && arguments.iter().any(|a| {
+                *a == std::ffi::OsStr::new("--inspect-finalized-block")
+                    || *a == std::ffi::OsStr::new("--verify-finalized-evidence")
+            })
+        {
+            return Err(NativeError::Protocol);
+        }
+        if executable.evidence_history()
             && !arguments.iter().any(|a| {
                 [
                     "--verify-evidence",
@@ -478,7 +528,9 @@ impl NativeProcess {
             return Err(NativeError::Protocol);
         }
         let mut selected_arguments = arguments.to_vec();
-        if executable.s06_subset() || executable.s07_evidence() {
+        if executable.rotation() {
+            selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-s08-rotation"));
+        } else if executable.s06_subset() || executable.s07_evidence() {
             selected_arguments.push(std::ffi::OsStr::new("--s06-known-subset"));
         }
         Self::spawn_inspected(

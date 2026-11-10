@@ -350,15 +350,27 @@ pub fn cec_roster(
     let snapshot = staking
         .authority_snapshot(height)
         .map_err(LedgerError::Staking)?;
+    let slots = if staking.config().rotation() {
+        Some(descriptor.financial_pool_slots()?)
+    } else {
+        None
+    };
     let mut matched = std::collections::BTreeSet::new();
     let keys = descriptor
         .members()
         .iter()
-        .map(|member| {
+        .enumerate()
+        .map(|(slot, member)| {
             let power = snapshot
                 .powers
                 .iter()
-                .find(|p| p.consensus == member.comet_public_key)
+                .find(|p| {
+                    slots
+                        .as_ref()
+                        .map_or(p.consensus == member.comet_public_key, |pools| {
+                            p.pool == pools[slot]
+                        })
+                })
                 .map(|p| {
                     matched.insert(p.pool);
                     p.power
@@ -1216,6 +1228,33 @@ impl Ledger {
         state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).entry_payment(raw)
     }
     pub fn entry_id(&self, raw: &[u8]) -> Result<Id> {
+        let mut reader = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
+        let body = reader.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
+        reader.finish()?;
+        if cec_nam::dpos::admin::Retire::is_request(body) {
+            if !self
+                .descriptor
+                .staking_config()
+                .is_some_and(|c| c.retirement())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            return cec_nam::dpos::admin::Retire::decode(body)
+                .and_then(|r| r.identity())
+                .map_err(LedgerError::Nam);
+        }
+        if cec_nam::dpos::admin::Rotate::is_request(body) {
+            if !self
+                .descriptor
+                .staking_config()
+                .is_some_and(|c| c.rotation())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            return cec_nam::dpos::admin::Rotate::decode(body)
+                .and_then(|r| r.identity())
+                .map_err(LedgerError::Nam);
+        }
         let payment = self.entry_payment(raw)?;
         self.descriptor.payment_id(payment)
     }

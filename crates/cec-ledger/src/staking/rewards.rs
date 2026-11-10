@@ -78,10 +78,10 @@ impl CommissionCredit {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Commission {
-    pub minted: Units,
+    pub minted: Shares,
     pub reserve: Units,
-    pub claimed_units: Units,
-    pub claimed_reserve: Units,
+    pub claimed_units: Shares,
+    pub claimed_reserve: Shares,
     pub rate_carry: u32,
     pub reserve_predecessor: u64,
     pub reserve_results: BTreeMap<Id, ReserveResult>,
@@ -90,10 +90,10 @@ pub(super) struct Commission {
 impl Default for Commission {
     fn default() -> Self {
         Self {
-            minted: Units::ZERO,
+            minted: Shares::ZERO,
             reserve: Units::ZERO,
-            claimed_units: Units::ZERO,
-            claimed_reserve: Units::ZERO,
+            claimed_units: Shares::ZERO,
+            claimed_reserve: Shares::ZERO,
             rate_carry: 0,
             reserve_predecessor: 0,
             reserve_results: BTreeMap::new(),
@@ -118,16 +118,7 @@ pub(super) fn accrue(
     rate: u32,
     carry: u32,
 ) -> Result<Accrual> {
-    accrue_inner(pool, reserve, gross, rate, carry, false)
-}
-pub(super) fn accrue_net(
-    pool: Pool,
-    reserve: Units,
-    gross: Units,
-    rate: u32,
-    carry: u32,
-) -> Result<Accrual> {
-    accrue_inner(pool, reserve, gross, rate, carry, true)
+    accrue_inner(pool, reserve, gross, rate, carry)
 }
 /// Only the S07 reducer's authenticated removal-lag path may use this quote.
 /// A zero book has no finite conversion price: preserve the operator-owned
@@ -170,11 +161,10 @@ fn accrue_inner(
     gross: Units,
     rate: u32,
     carry: u32,
-    net_partition: bool,
 ) -> Result<Accrual> {
     if pool.supply == Units::ZERO
         || pool.backing == Units::ZERO
-        || (!net_partition && pool.backing < pool.supply)
+        || pool.backing < pool.supply
         || rate > COMMISSION_SCALE
         || carry >= COMMISSION_SCALE
     {
@@ -262,18 +252,18 @@ impl State {
         }
         self.credit_at(pool, kind, self.completed_height(), true)
     }
-    pub(super) fn minted_through(&self, pool: Id, through: u64) -> Result<Units> {
+    pub(super) fn minted_through(&self, pool: Id, through: u64) -> Result<Shares> {
         if through < self.config.initial_height - 1 || through > self.completed_height() {
             return Err(Reject::Context);
         }
         if through == self.config.initial_height - 1 {
-            return Ok(Units::ZERO);
+            return Ok(Shares::ZERO);
         }
         let mut records = self.blocks.range(self.config.initial_height..=through);
         if records.clone().count() as u64 != through + 1 - self.config.initial_height {
             return Err(Reject::Context);
         }
-        records.try_fold(Units::ZERO, |sum, (_, b)| {
+        records.try_fold(Shares::ZERO, |sum, (_, b)| {
             sum.checked_add(
                 b.allocations
                     .get(&pool)
@@ -320,7 +310,7 @@ impl State {
                 if through != self.completed_height() {
                     return Err(Reject::Authorization);
                 }
-                p.commission.reserve
+                p.commission.reserve.into()
             }
         };
         if units == Units::ZERO {
@@ -376,7 +366,7 @@ impl State {
         kind: CommissionKind,
         from: u64,
         through: u64,
-        units: Units,
+        units: Shares,
         after_reward: bool,
         reserve_predecessor: u64,
     ) -> Result<Id> {
@@ -510,9 +500,7 @@ impl State {
         {
             return Err(Reject::Conflict);
         }
-        if self.config.local_profile == s07_profile()
-            && economic_credit.kind == CommissionKind::Reserve
-        {
+        if self.config.pr01_h() && economic_credit.kind == CommissionKind::Reserve {
             self.update_economic(|state, book| {
                 state.economic_reserve_credit(book, &economic_credit)
             })?;
@@ -524,12 +512,12 @@ impl State {
         if p.commission.rate_carry >= COMMISSION_SCALE
             || p.commission.claimed_units > p.commission.minted
             || p.commission.credits.len() > MAX_CLAIMS
-            || (self.config.local_profile != s07_profile() && p.pool.backing < p.pool.supply)
+            || (!self.config.pr01_h() && p.pool.backing < p.pool.supply)
         {
             return Err(Reject::State);
         }
-        let mut shares = Units::ZERO;
-        let mut reserve = Units::ZERO;
+        let mut shares = Shares::ZERO;
+        let mut reserve = Shares::ZERO;
         for (id, c) in &p.commission.credits {
             if *id != c.identity
                 || !self.consumed.contains(id)
@@ -574,7 +562,7 @@ impl State {
         }
         for kind in [CommissionKind::Shares, CommissionKind::Reserve] {
             let mut prior = self.config.initial_height - 1;
-            let mut prior_minted = Units::ZERO;
+            let mut prior_minted = Shares::ZERO;
             let mut ordered = p
                 .commission
                 .credits
@@ -588,7 +576,7 @@ impl State {
                 }
                 if kind == CommissionKind::Shares {
                     let total = self.blocks.range(..=c.through_height).try_fold(
-                        Units::ZERO,
+                        Shares::ZERO,
                         |sum, (_, b)| {
                             sum.checked_add(
                                 b.allocations
@@ -611,7 +599,7 @@ impl State {
             .reserve_results
             .values()
             .filter(|r| r.realized_height.is_some())
-            .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.amount))?;
+            .try_fold(Shares::ZERO, |sum, r| sum.checked_add(r.amount))?;
         if shares != p.commission.claimed_units
             || reserve.checked_add(realized)? != p.commission.claimed_reserve
         {
@@ -630,7 +618,7 @@ mod lag_tests {
         let u = |n| Units::new(n).unwrap();
         let zero = Pool::new(u(0), u(0)).unwrap();
         assert_eq!(
-            accrue_net(zero, u(3), u(10), COMMISSION_SCALE / 4, 0),
+            accrue(zero, u(3), u(10), COMMISSION_SCALE / 4, 0),
             Err(Reject::State)
         );
         let first = accrue_lag(zero, u(3), u(10), COMMISSION_SCALE / 4, 0).unwrap();

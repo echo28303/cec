@@ -505,16 +505,12 @@ impl State {
                 if result.source != *pending || result.statement != statement {
                     return None;
                 }
-                if result.quote.is_none() {
-                    let mut source = pending.clone();
-                    source.class = cec_nam::dpos::Class::Active;
-                    source.reservation = [0; 32];
-                    source.move_lineage = result.identity().ok()?;
-                    return Some(vec![source]);
-                }
-                let mut outputs = vec![result.destination_metadata().ok()??];
-                outputs.extend(result.residual_metadata().ok()?);
-                Some(outputs)
+                // The retained request is authenticated above. Reconstruct at
+                // the current committed height, including already realized
+                // requests, while preserving the successful lot's E clock lock.
+                staking
+                    .historical_realized_move_metadata(pending, staking.height())
+                    .ok()
             },
             &|tx, deposit| {
                 let pending = &deposit.outputs.first()?.1;

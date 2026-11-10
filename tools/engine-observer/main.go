@@ -2,6 +2,7 @@
 // signature. It never reads a node database, signer key or wallet. The separate
 // live ABCI inspection mode fetches only an explicitly selected loopback RPC.
 // Build this exact file inside the pinned, dependency-repaired engine module.
+// The separately selected S08 rotation capability is offline only.
 // The Rust parent verifies CEC genesis and independently replays these entries.
 package main
 
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
+	"github.com/cometbft/cometbft/crypto/ed25519"
 	engineevidence "github.com/cometbft/cometbft/evidence"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	rpctypes "github.com/cometbft/cometbft/rpc/core/types"
@@ -38,12 +40,31 @@ const maxFileBytes int64 = 64 * 1024 * 1024
 const maxReplayBatch int64 = 2048
 const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
-const s07KnownSubsetProfile = "33179f94119c324234d91e64f1ff12428e82c229ce14c7c8ed3b9c04c4ae77c7"
+const s08RotationProfile = "3a98cf7febbcd61ba462ccab9a8bb74575dcfc0d00fad63033eca86a6e4316e8"
+const s08RetirementProfile = "0f87207ec325ca4551d2c959aa888e4374e1671ebe331e39f2d78966560a684c"
+const s07KnownSubsetProfile = "f5570084872b5ef4f400ff6c7c31aa3c9f2a15c8b7b806eeebd89b939575226a"
 const s06KnownSubsetProfile = "7a2ae76220e95f0ca91ad3cd6234b697ed0b53a5502e4dc3704ba5e6bdabffde"
 
 // The reviewed execution capability is explicit, and the frozen public
-// genesis must independently select exactly this original four-key S06 cohort.
-func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
+// genesis must independently select an exact supported original four-key cohort.
+type knownSubsetCapability uint8
+
+const (
+	s06SubsetCapability knownSubsetCapability = iota + 1
+	s07EvidenceCapability
+	s08RotationCapability
+)
+
+// The caller can select the closed subset lane, but only the authenticated
+// descriptor selects its membership rule. No count or power vector selects it.
+func subsetCapabilityFor(genesis *types.GenesisDoc) (knownSubsetCapability, error) {
+	return nativeCapabilityFor(genesis, false)
+}
+func checkRotationGenesis(genesis *types.GenesisDoc) error {
+	_, err := nativeCapabilityFor(genesis, true)
+	return err
+}
+func nativeCapabilityFor(genesis *types.GenesisDoc, rotation bool) (knownSubsetCapability, error) {
 	var wrapper struct {
 		Schema     string `json:"schema_version"`
 		Descriptor string `json:"network_descriptor_hex"`
@@ -58,39 +79,88 @@ func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
 		} `json:"staking"`
 	}
 	if genesis == nil || len(genesis.Validators) != 4 || json.Unmarshal(genesis.AppState, &wrapper) != nil || wrapper.Schema != "cec-engine-app-state-nam-v1" || len(wrapper.Descriptor) > 2*1024*1024 {
-		return errors.New("S06 known-subset genesis required")
+		return 0, errors.New("known-subset four-key genesis required")
 	}
 	raw, err := hex.DecodeString(wrapper.Descriptor)
 	if err != nil || hex.EncodeToString(raw) != wrapper.Descriptor || json.Unmarshal(raw, &descriptor) != nil || len(descriptor.Roster) != 4 {
-		return errors.New("known-subset descriptor required")
+		return 0, errors.New("known-subset descriptor required")
 	}
-	if !(descriptor.Schema == "cec-network-dpos-s06-local-v3" && descriptor.Staking.Profile == s06KnownSubsetProfile) && !(descriptor.Schema == "cec-network-dpos-s07-core-v1" && descriptor.Staking.Profile == s07KnownSubsetProfile) {
-		return errors.New("S06 known-subset descriptor required")
+	var capability knownSubsetCapability
+	switch {
+	case rotation && descriptor.Schema == "cec-network-dpos-s08-rotation-core-v1" && descriptor.Staking.Profile == s08RotationProfile:
+		capability = s08RotationCapability
+	case rotation:
+		return 0, errors.New("rotation schema/profile mismatch")
+	case descriptor.Schema == "cec-network-dpos-s06-local-v3" && descriptor.Staking.Profile == s06KnownSubsetProfile:
+		capability = s06SubsetCapability
+	case descriptor.Schema == "cec-network-dpos-s08-retirement-core-v1" && descriptor.Staking.Profile == s08RetirementProfile:
+		capability = s07EvidenceCapability
+	case descriptor.Schema == "cec-network-dpos-s07-core-v1" && descriptor.Staking.Profile == s07KnownSubsetProfile:
+		capability = s07EvidenceCapability
+	default:
+		return 0, errors.New("known-subset schema/profile mismatch")
 	}
 	keys := make(map[string]bool)
+	var total int64
 	for _, member := range genesis.Validators {
-		keys[hex.EncodeToString(member.PubKey.Bytes())] = true
+		if member.PubKey == nil || member.PubKey.Type() != "ed25519" || len(member.PubKey.Bytes()) != 32 || member.Power < 1 || member.Power > types.MaxTotalVotingPower-total {
+			return 0, errors.New("invalid original genesis key/power")
+		}
+		total += member.Power
+		key := hex.EncodeToString(member.PubKey.Bytes())
+		if keys[key] {
+			return 0, errors.New("duplicate original genesis key")
+		}
+		keys[key] = true
 	}
 	for _, member := range descriptor.Roster {
 		if !keys[member.Consensus] {
-			return errors.New("S06 original genesis key mismatch")
+			return 0, errors.New("original genesis key mismatch")
 		}
 		delete(keys, member.Consensus)
 	}
 	if len(keys) != 0 {
-		return errors.New("S06 original genesis key mismatch")
+		return 0, errors.New("original genesis key mismatch")
 	}
-	return nil
+	return capability, nil
 }
 
-func knownSubsetTransition(old, next *types.ValidatorSet) error {
-	if old == nil || next == nil || len(old.Validators) < 3 || len(old.Validators) > 4 || len(next.Validators) < 3 || len(next.Validators) > len(old.Validators) {
-		return errors.New("invalid S06 known-subset transition")
+func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
+	_, err := subsetCapabilityFor(genesis)
+	return err
+}
+
+func (capability knownSubsetCapability) acceptsCount(count int) bool {
+	switch capability {
+	case s06SubsetCapability:
+		return count >= 3 && count <= 4
+	case s07EvidenceCapability, s08RotationCapability:
+		return count >= 1 && count <= 4
+	default:
+		return false
+	}
+}
+
+func knownSubsetTransition(genesis *types.GenesisDoc, old, next *types.ValidatorSet) error {
+	capability, err := subsetCapabilityFor(genesis)
+	if err != nil {
+		return err
+	}
+	if old == nil || next == nil || !capability.acceptsCount(len(old.Validators)) || !capability.acceptsCount(len(next.Validators)) || len(next.Validators) > len(old.Validators) {
+		return errors.New("invalid known-subset transition")
+	}
+	// Historical live-RPC sets also enter here. Bind every key and power back
+	// to its original slot before checking monotonic exclusion.
+	for _, set := range []*types.ValidatorSet{old, next} {
+		original, err := setForPowersMode(genesis, powersFor(genesis, set), true)
+		if err != nil || !bytes.Equal(original.Hash(), set.Hash()) {
+			return errors.New("known-subset original key/power mismatch")
+		}
 	}
 	for _, member := range next.Validators {
 		_, prior := old.GetByAddress(member.Address)
 		if prior == nil || !bytes.Equal(prior.PubKey.Bytes(), member.PubKey.Bytes()) {
-			return errors.New("S06 removed genesis key cannot return")
+			return errors.New("removed genesis key cannot return")
 		}
 	}
 	return nil
@@ -224,23 +294,27 @@ type verifiedBlock struct {
 // Reloaded genesis binds every static native parameter; signatures authenticate
 // only the suffix and do not independently authenticate a caller's prefix.
 type nativePrefix struct {
-	CurrentPowers      []uint64 `json:"current_powers"`
-	NextPowers         []uint64 `json:"next_powers"`
-	NextValidatorsHash string   `json:"next_validators_hash_hex"`
-	Schema             string   `json:"schema"`
-	Height             int64    `json:"height"`
-	GenesisSHA         string   `json:"genesis_sha256"`
-	ChainID            string   `json:"chain_id"`
-	ValidatorsHash     string   `json:"validators_hash_hex"`
-	ConsensusHash      string   `json:"consensus_hash_hex"`
-	BlockVersion       uint64   `json:"block_version"`
-	AppVersion         uint64   `json:"app_version"`
-	BlockHash          string   `json:"block_hash_hex"`
-	PartSetTotal       uint32   `json:"part_set_total"`
-	PartSetHash        string   `json:"part_set_hash_hex"`
-	TimeSeconds        int64    `json:"time_seconds"`
-	TimeNanos          int32    `json:"time_nanos"`
-	ResultsHash        string   `json:"results_hash_hex"`
+	CurrentValidators  []evidenceValidator `json:"current_validators,omitempty"`
+	NextValidators     []evidenceValidator `json:"next_validators,omitempty"`
+	PreviousValidators []evidenceValidator `json:"previous_validators,omitempty"`
+	RotationUsedKeys   []string            `json:"rotation_used_keys_hex,omitempty"`
+	CurrentPowers      []uint64            `json:"current_powers"`
+	NextPowers         []uint64            `json:"next_powers"`
+	NextValidatorsHash string              `json:"next_validators_hash_hex"`
+	Schema             string              `json:"schema"`
+	Height             int64               `json:"height"`
+	GenesisSHA         string              `json:"genesis_sha256"`
+	ChainID            string              `json:"chain_id"`
+	ValidatorsHash     string              `json:"validators_hash_hex"`
+	ConsensusHash      string              `json:"consensus_hash_hex"`
+	BlockVersion       uint64              `json:"block_version"`
+	AppVersion         uint64              `json:"app_version"`
+	BlockHash          string              `json:"block_hash_hex"`
+	PartSetTotal       uint32              `json:"part_set_total"`
+	PartSetHash        string              `json:"part_set_hash_hex"`
+	TimeSeconds        int64               `json:"time_seconds"`
+	TimeNanos          int32               `json:"time_nanos"`
+	ResultsHash        string              `json:"results_hash_hex"`
 }
 
 func prefixFor(genesis *types.GenesisDoc, validators *types.ValidatorSet, sha string, height int64, id types.BlockID, timestamp time.Time, results []byte) nativePrefix {
@@ -301,6 +375,9 @@ func prefixState(prefix nativePrefix, genesis *types.GenesisDoc, validators *typ
 }
 func prefixStateMode(prefix nativePrefix, genesis *types.GenesisDoc, validators *types.ValidatorSet, sha string, subset bool) (types.BlockID, time.Time, []byte, error) {
 	empty := types.BlockID{}
+	if prefix.CurrentValidators != nil || prefix.NextValidators != nil || prefix.PreviousValidators != nil || prefix.RotationUsedKeys != nil {
+		return empty, time.Time{}, nil, errors.New("keyed rotation prefix requires rotation capability")
+	}
 	if prefix.Schema != "cec-native-prefix-v2" || prefix.Height < 1 || prefix.GenesisSHA != sha || prefix.ChainID != genesis.ChainID ||
 		prefix.ConsensusHash != hex.EncodeToString(genesis.ConsensusParams.Hash()) ||
 		prefix.BlockVersion != version.BlockProtocol || prefix.AppVersion != genesis.ConsensusParams.Version.App || prefix.PartSetTotal == 0 ||
@@ -311,12 +388,15 @@ func prefixStateMode(prefix nativePrefix, genesis *types.GenesisDoc, validators 
 	if err != nil || prefix.ValidatorsHash != hex.EncodeToString(current.Hash()) {
 		return empty, time.Time{}, nil, errors.New("invalid prefix current authority")
 	}
+	if prefix.Height == 1 && !bytes.Equal(current.Hash(), validators.Hash()) {
+		return empty, time.Time{}, nil, errors.New("prefix initial authority differs from genesis")
+	}
 	next, err := setForPowersMode(genesis, prefix.NextPowers, subset)
 	if err != nil || prefix.NextValidatorsHash != hex.EncodeToString(next.Hash()) {
 		return empty, time.Time{}, nil, errors.New("invalid prefix next authority")
 	}
 	if subset {
-		if err := knownSubsetTransition(current, next); err != nil {
+		if err := knownSubsetTransition(genesis, current, next); err != nil {
 			return empty, time.Time{}, nil, err
 		}
 	}
@@ -354,8 +434,11 @@ func setForPowers(genesis *types.GenesisDoc, powers []uint64) (*types.ValidatorS
 	return setForPowersMode(genesis, powers, false)
 }
 func setForPowersMode(genesis *types.GenesisDoc, powers []uint64, subset bool) (*types.ValidatorSet, error) {
+	var capability knownSubsetCapability
 	if subset {
-		if err := checkKnownSubsetGenesis(genesis); err != nil {
+		var err error
+		capability, err = subsetCapabilityFor(genesis)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -375,8 +458,8 @@ func setForPowersMode(genesis *types.GenesisDoc, powers []uint64, subset bool) (
 		total += power
 		vals = append(vals, types.NewValidator(key.PubKey, int64(power)))
 	}
-	if subset && len(vals) < 3 {
-		return nil, errors.New("S06 requires at least three original validators")
+	if subset && !capability.acceptsCount(len(vals)) {
+		return nil, errors.New("active original validator count refused by schema/profile")
 	}
 	return types.NewValidatorSet(vals), nil
 }
@@ -387,6 +470,14 @@ func loadNextValidatorsMode(directory string, height int64, genesis *types.Genes
 	return loadNextValidatorsModeRecorded(directory, height, genesis, hash, subset, nil)
 }
 func loadNextValidatorsModeRecorded(directory string, height int64, genesis *types.GenesisDoc, hash []byte, subset bool, record func([]byte) error) (*types.ValidatorSet, uint64, error) {
+	var capability knownSubsetCapability
+	if subset {
+		var err error
+		capability, err = subsetCapabilityFor(genesis)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	raw, err := readBounded(filepath.Join(directory, fmt.Sprintf("validators-%d.json", height)))
 	if err != nil {
 		return nil, 0, err
@@ -395,7 +486,7 @@ func loadNextValidatorsModeRecorded(directory string, height int64, genesis *typ
 	if err = decodeResult(raw, &result); err != nil {
 		return nil, 0, err
 	}
-	if result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || (result.Count != len(genesis.Validators) && !(subset && result.Count == 3)) || result.Count > maxValidators {
+	if result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || (result.Count != len(genesis.Validators) && !(subset && capability.acceptsCount(result.Count))) || result.Count > maxValidators {
 		return nil, 0, errors.New("incomplete exact-height native validators export")
 	}
 	byKey := make(map[string]uint64)
@@ -711,6 +802,9 @@ func runFromMode(genesisFile, expectedGenesisSHA, blockDirectory string, endHeig
 	return runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, prefix, out, subset, newEvidenceHistory(prefix == nil))
 }
 func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer, subset bool, history *evidenceHistory) error {
+	return runFromCapabilityHistory(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, prefix, out, subset, false, history)
+}
+func runFromCapabilityHistory(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer, subset, rotation bool, history *evidenceHistory) error {
 	startHeight := int64(0)
 	if prefix != nil {
 		startHeight = prefix.Height
@@ -734,6 +828,18 @@ func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, 
 	if err := history.accountClosureBytes(int64(len(rawGenesis))); err != nil {
 		return err
 	}
+	if rotation {
+		if subset {
+			return errors.New("crossed native capabilities")
+		}
+		if err := checkRotationGenesis(genesis); err != nil {
+			return err
+		}
+	}
+	var keyHistory *rotationKeyHistory
+	if rotation {
+		keyHistory = newRotationKeyHistory(genesis)
+	}
 	if subset {
 		if err := checkKnownSubsetGenesis(genesis); err != nil {
 			return err
@@ -748,7 +854,21 @@ func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, 
 	var previousID types.BlockID
 	previousTime := genesis.GenesisTime
 	previousResults := types.NewResults(nil).Hash()
-	if prefix != nil {
+	if prefix != nil && rotation {
+		previousID, previousTime, previousResults, err = rotationPrefixState(*prefix, genesis, validators, expectedGenesisSHA)
+		if err != nil {
+			return err
+		}
+		previousValidators, _ = setForKeyed(prefix.CurrentValidators)
+		nextValidators, _ = setForKeyed(prefix.NextValidators)
+		keyHistory, err = rotationHistoryFromPrefix(genesis, *prefix, nextValidators)
+		if err != nil {
+			return err
+		}
+	} else if prefix != nil {
+		if prefix.CurrentValidators != nil || prefix.NextValidators != nil || prefix.PreviousValidators != nil || prefix.RotationUsedKeys != nil {
+			return errors.New("rotation prefix in original-key mode")
+		}
 		previousID, previousTime, previousResults, err = prefixStateMode(*prefix, genesis, validators, expectedGenesisSHA, subset)
 		if err != nil {
 			return err
@@ -762,7 +882,23 @@ func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, 
 			return err
 		}
 	}
-	startPrefix := prefixForSets(genesis, previousValidators, nextValidators, expectedGenesisSHA, startHeight, previousID, previousTime, previousResults)
+	makePrefix := func(current, next, previous *types.ValidatorSet, h int64, id types.BlockID, at time.Time, results []byte) nativePrefix {
+		p := prefixForSets(genesis, current, next, expectedGenesisSHA, h, id, at, results)
+		if rotation {
+			p.Schema = "cec-native-rotation-prefix-v1"
+			p.CurrentPowers = nil
+			p.NextPowers = nil
+			p.CurrentValidators = evidenceSetWire(current)
+			p.NextValidators = evidenceSetWire(next)
+			p.PreviousValidators = evidenceSetWire(previous)
+			p.RotationUsedKeys = keyHistory.keys()
+		}
+		return p
+	}
+	startPrefix := makePrefix(previousValidators, nextValidators, previousValidators, startHeight, previousID, previousTime, previousResults)
+	if rotation && prefix != nil {
+		startPrefix.PreviousValidators = prefix.PreviousValidators
+	}
 	start := map[string]interface{}{"schema": "cec-native-observer-start-v2", "genesis_sha256": digest(rawGenesis), "chain_id": genesis.ChainID,
 		"engine_public_keys_hex": publicKeys, "equal_power": genesis.Validators[0].Power, "end_height": endHeight,
 		"prefix": startPrefix, "genesis_bytes": uint64(len(rawGenesis))}
@@ -806,7 +942,13 @@ func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, 
 		validators = nextValidators
 		var validatorBytes uint64
 		if !bytes.Equal(block.NextValidatorsHash, validators.Hash()) {
-			nextValidators, validatorBytes, err = loadNextValidatorsModeRecorded(blockDirectory, height+1, genesis, block.NextValidatorsHash, subset, func(raw []byte) error {
+			load := func(record func([]byte) error) (*types.ValidatorSet, uint64, error) {
+				if rotation {
+					return loadRotationValidators(blockDirectory, height+1, block.NextValidatorsHash, record)
+				}
+				return loadNextValidatorsModeRecorded(blockDirectory, height+1, genesis, block.NextValidatorsHash, subset, record)
+			}
+			nextValidators, validatorBytes, err = load(func(raw []byte) error {
 				if err := history.accountClosureBytes(int64(len(raw))); err != nil {
 					return err
 				}
@@ -817,8 +959,13 @@ func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, 
 				return err
 			}
 		}
+		if rotation {
+			if err := keyHistory.transition(validators, nextValidators); err != nil {
+				return err
+			}
+		}
 		if subset {
-			if err := knownSubsetTransition(validators, nextValidators); err != nil {
+			if err := knownSubsetTransition(genesis, validators, nextValidators); err != nil {
 				return err
 			}
 		}
@@ -910,7 +1057,7 @@ func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, 
 			BlockBytes      uint64       `json:"block_bytes"`
 			CommitBytes     uint64       `json:"commit_bytes"`
 			CommitsVerified uint64       `json:"commits_verified"`
-		}{verified, prefixForSets(genesis, validators, nextValidators, expectedGenesisSHA, height, blockID, block.Time, previousResults), uint64(len(blockBytes)), uint64(len(commitBytes)), func() uint64 {
+		}{verified, makePrefix(validators, nextValidators, previousValidators, height, blockID, block.Time, previousResults), uint64(len(blockBytes)), uint64(len(commitBytes)), func() uint64 {
 			if height == 1 {
 				return 1
 			}
@@ -976,12 +1123,12 @@ func evidenceSetWire(set *types.ValidatorSet) []evidenceValidator {
 // containing block. Hash links authenticate canonical ancestry; each fresh set
 // export must match that header and verify every prior commit signature. A
 // truncated snapshot is never treated as complete committed-evidence history.
-func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fetch func(int64) (*rpctypes.ResultBlock, error), fetchVals func(int64) (*types.ValidatorSet, error)) (*evidenceHistory, error) {
+func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fetch func(int64) (*rpctypes.ResultBlock, error), fetchVals func(int64) (*types.ValidatorSet, error), current *types.ValidatorSet, subset bool) (*evidenceHistory, error) {
 	if len(block.Evidence.Evidence) == 0 || block.Height > maxReplayBatch {
 		return nil, nil
 	}
 	history := newEvidenceHistory(true)
-	next := block
+	next, nextValidators := block, current
 	for height := block.Height - 1; height >= 1; height-- {
 		result, err := fetch(height)
 		if err != nil {
@@ -998,6 +1145,11 @@ func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fet
 		vals, err := fetchVals(height)
 		if err != nil {
 			return nil, err
+		}
+		if subset {
+			if err := knownSubsetTransition(genesis, vals, nextValidators); err != nil {
+				return nil, err
+			}
 		}
 		if !bytes.Equal(vals.Hash(), prior.ValidatorsHash) || vals.VerifyCommit(genesis.ChainID, next.LastBlockID, height, next.LastCommit) != nil {
 			return nil, errors.New("evidence historical authority mismatch")
@@ -1020,7 +1172,7 @@ func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fet
 		for _, e := range prior.Evidence.Evidence {
 			history.committed[string(e.Hash())] = true
 		}
-		next = prior
+		next, nextValidators = prior, vals
 	}
 	return history, nil
 }
@@ -1153,7 +1305,7 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 	if err != nil || digest(raw) != sha {
 		return errors.New("engine genesis digest mismatch")
 	}
-	genesis, _, err := loadGenesis(raw)
+	genesis, initialValidators, err := loadGenesis(raw)
 	if err != nil {
 		return err
 	}
@@ -1227,6 +1379,9 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 	if err != nil {
 		return err
 	}
+	if height == 1 && !bytes.Equal(current.Hash(), initialValidators.Hash()) {
+		return errors.New("initial finalized authority differs from genesis")
+	}
 	next, err := setForPowersMode(genesis, authority.Next, subset)
 	if err != nil {
 		return err
@@ -1243,11 +1398,11 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 		}
 	}
 	if subset {
-		if err := knownSubsetTransition(current, next); err != nil {
+		if err := knownSubsetTransition(genesis, current, next); err != nil {
 			return err
 		}
 		if last != nil {
-			if err := knownSubsetTransition(last, current); err != nil {
+			if err := knownSubsetTransition(genesis, last, current); err != nil {
 				return err
 			}
 		}
@@ -1362,7 +1517,7 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 				return err
 			}
 			if subset {
-				if err := knownSubsetTransition(last, current); err != nil {
+				if err := knownSubsetTransition(genesis, last, current); err != nil {
 					return err
 				}
 			}
@@ -1384,7 +1539,7 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 			return errors.New("invalid finalized median timestamp")
 		}
 	}
-	history, err := finalizedEvidenceHistory(block, genesis, fetch, fetchVals)
+	history, err := finalizedEvidenceHistory(block, genesis, fetch, fetchVals, current, subset)
 	if err != nil {
 		return err
 	}
@@ -1423,11 +1578,28 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	seconds := flags.Int64("time-seconds", 0, "ABCI finalized seconds")
 	nanos := flags.Int("time-nanos", 0, "ABCI finalized nanos")
 	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
+	rotation := flags.Bool("cec-dpos-s08-rotation", false, "reviewed finite offline S08 key-rotation capability")
 	subset := flags.Bool("s06-known-subset", false, "reviewed S06 original-key subset verifier capability")
 	verifyEvidence := flags.Bool("verify-evidence", false, "verify complete retained signed public evidence closure from genesis")
 	verifyFinalizedEvidence := flags.Bool("verify-finalized-evidence", false, "verify exact ABCI-finalized evidence using bounded live signed history")
 	if flags.Parse(arguments) != nil || flags.NArg() != 0 {
 		return errors.New("invalid observer arguments")
+	}
+	if *rotation {
+		if *subset || *verifyFinalizedEvidence || *finalized || *rpc != "" || *blockHash != "" || *seconds != 0 || *nanos != 0 {
+			return errors.New("rotation is a separate offline-only capability")
+		}
+		raw, err := readBounded(*genesis)
+		if err != nil || digest(raw) != *genesisSHA {
+			return errors.New("rotation genesis digest mismatch")
+		}
+		doc, _, err := loadGenesis(raw)
+		if err != nil {
+			return err
+		}
+		if err := checkRotationGenesis(doc); err != nil {
+			return err
+		}
 	}
 	if *verifyFinalizedEvidence {
 		if *verifyEvidence || *inspect || *inspectPrefixOnly || *finalized || *suffix || *streamV2 || *blocks != "" {
@@ -1438,6 +1610,14 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	if *verifyEvidence {
 		if *inspect || *inspectPrefixOnly || *finalized || *suffix || *streamV2 || *rpc != "" || *blockHash != "" || *seconds != 0 || *nanos != 0 {
 			return errors.New("invalid evidence closure mode")
+		}
+		if *rotation {
+			history := newEvidenceHistory(true)
+			history.boundedClosure = true
+			if err := runFromCapabilityHistory(*genesis, *genesisSHA, *blocks, *height, nil, io.Discard, false, true, history); err != nil {
+				return err
+			}
+			return writeCheckedEvidenceBatch(output, *genesisSHA, history.lastBlock, hex.EncodeToString(history.closure.Sum(nil)), history.lastRows, history.lastCurrent, history.lastNext)
 		}
 		return verifyEvidenceClosure(*genesis, *genesisSHA, *blocks, *height, output, *subset)
 	}
@@ -1485,7 +1665,11 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		if *inspect || *height != 0 || *blocks != "" || *suffix || *streamV2 {
 			err = errors.New("prefix inspection does not accept replay arguments")
 		} else {
-			err = inspectPrefix(*genesis, *genesisSHA, output)
+			if *rotation {
+				err = inspectRotationPrefix(*genesis, *genesisSHA, output)
+			} else {
+				err = inspectPrefix(*genesis, *genesisSHA, output)
+			}
 		}
 	} else if *inspect {
 		if *height != 0 || *blocks != "" || *suffix || *streamV2 {
@@ -1501,7 +1685,11 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 			prefix, err = decodePrefix(input)
 		}
 		if err == nil {
-			err = runFromMode(*genesis, *genesisSHA, *blocks, *height, prefix, output, *subset)
+			if *rotation {
+				err = runFromCapabilityHistory(*genesis, *genesisSHA, *blocks, *height, prefix, output, false, true, newEvidenceHistory(prefix == nil))
+			} else {
+				err = runFromMode(*genesis, *genesisSHA, *blocks, *height, prefix, output, *subset)
+			}
 		}
 	}
 	return err
@@ -1511,4 +1699,232 @@ func main() {
 		fmt.Fprintln(os.Stderr, "native observer failed:", err)
 		os.Exit(1)
 	}
+}
+
+// Keyed authority is confined to the separately selected offline rotation lane.
+// These rows authenticate native signatures and hashes. Rust independently joins
+// them to checked application schedules; an export never authorizes a rotation.
+func setForKeyed(rows []evidenceValidator) (*types.ValidatorSet, error) {
+	if len(rows) < 1 || len(rows) > 4 {
+		return nil, errors.New("rotation authority count")
+	}
+	vals := make([]*types.Validator, len(rows))
+	var total int64
+	last := ""
+	for i, row := range rows {
+		raw, err := hex.DecodeString(row.ConsensusKey)
+		if err != nil || len(raw) != ed25519.PubKeySize || hex.EncodeToString(raw) != row.ConsensusKey || row.ConsensusKey <= last || row.Power < 1 || row.Power > types.MaxTotalVotingPower-total {
+			return nil, errors.New("invalid canonical keyed authority")
+		}
+		total += row.Power
+		last = row.ConsensusKey
+		vals[i] = types.NewValidator(ed25519.PubKey(raw), row.Power)
+	}
+	return types.NewValidatorSet(vals), nil
+}
+
+type rotationKeyHistory struct{ used, removed map[string]bool }
+
+func newRotationKeyHistory(genesis *types.GenesisDoc) *rotationKeyHistory {
+	h := &rotationKeyHistory{used: make(map[string]bool), removed: make(map[string]bool)}
+	for _, v := range genesis.Validators {
+		h.used[hex.EncodeToString(v.PubKey.Bytes())] = true
+	}
+	return h
+}
+func (h *rotationKeyHistory) keys() []string {
+	keys := make([]string, 0, len(h.used))
+	for key := range h.used {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+func (h *rotationKeyHistory) transition(old, next *types.ValidatorSet) error {
+	if old == nil || next == nil {
+		return errors.New("missing rotation authority")
+	}
+	oldRows, nextRows := evidenceSetWire(old), evidenceSetWire(next)
+	if _, err := setForKeyed(oldRows); err != nil {
+		return err
+	}
+	if _, err := setForKeyed(nextRows); err != nil {
+		return err
+	}
+	if len(nextRows) > len(oldRows) {
+		return errors.New("rotation cannot expand native membership")
+	}
+	oldKeys, nextKeys := make(map[string]bool), make(map[string]bool)
+	for _, row := range oldRows {
+		if !h.used[row.ConsensusKey] {
+			return errors.New("unknown current rotation key")
+		}
+		oldKeys[row.ConsensusKey] = true
+	}
+	added := 0
+	for _, row := range nextRows {
+		nextKeys[row.ConsensusKey] = true
+		if !oldKeys[row.ConsensusKey] {
+			added++
+			if h.removed[row.ConsensusKey] {
+				return errors.New("retired native key cannot return")
+			}
+		}
+	}
+	if added > 1 {
+		return errors.New("only one native successor is allowed")
+	}
+	// Validate against a copy before updating retained history on success.
+	used := make(map[string]bool)
+	for key := range h.used {
+		used[key] = true
+	}
+	for key := range nextKeys {
+		used[key] = true
+	}
+	if len(used) > 5 {
+		return errors.New("rotation native key-history budget exceeded")
+	}
+	h.used = used
+	for key := range oldKeys {
+		if !nextKeys[key] {
+			h.removed[key] = true
+		}
+	}
+	return nil
+}
+func rotationHistoryFromPrefix(genesis *types.GenesisDoc, p nativePrefix, next *types.ValidatorSet) (*rotationKeyHistory, error) {
+	h := newRotationKeyHistory(genesis)
+	if len(p.RotationUsedKeys) < 4 || len(p.RotationUsedKeys) > 5 {
+		return nil, errors.New("rotation prefix key-history count")
+	}
+	seen := make(map[string]bool)
+	last := ""
+	for _, key := range p.RotationUsedKeys {
+		raw, err := hex.DecodeString(key)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != key || key <= last {
+			return nil, errors.New("rotation prefix key-history encoding")
+		}
+		seen[key] = true
+		last = key
+	}
+	for key := range h.used {
+		if !seen[key] {
+			return nil, errors.New("rotation prefix lost original key history")
+		}
+	}
+	h.used = seen
+	for _, rows := range [][]evidenceValidator{p.CurrentValidators, p.NextValidators, p.PreviousValidators} {
+		if _, err := setForKeyed(rows); err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if !seen[row.ConsensusKey] {
+				return nil, errors.New("rotation prefix lost used key")
+			}
+		}
+	}
+	activeNext := make(map[string]bool)
+	for _, row := range evidenceSetWire(next) {
+		activeNext[row.ConsensusKey] = true
+	}
+	for key := range seen {
+		if !activeNext[key] {
+			h.removed[key] = true
+		}
+	}
+	return h, nil
+}
+func rotationPrefixState(p nativePrefix, genesis *types.GenesisDoc, initial *types.ValidatorSet, sha string) (types.BlockID, time.Time, []byte, error) {
+	fail := func() (types.BlockID, time.Time, []byte, error) {
+		return types.BlockID{}, time.Time{}, nil, errors.New("rotation prefix authority/context mismatch")
+	}
+	if checkRotationGenesis(genesis) != nil || p.Schema != "cec-native-rotation-prefix-v1" || len(p.CurrentPowers) != 0 || len(p.NextPowers) != 0 {
+		return fail()
+	}
+	current, err := setForKeyed(p.CurrentValidators)
+	if err != nil || p.ValidatorsHash != hex.EncodeToString(current.Hash()) {
+		return fail()
+	}
+	next, err := setForKeyed(p.NextValidators)
+	if err != nil || p.NextValidatorsHash != hex.EncodeToString(next.Hash()) {
+		return fail()
+	}
+	h, err := rotationHistoryFromPrefix(genesis, p, next)
+	if err != nil {
+		return fail()
+	}
+	if err := h.transition(current, next); err != nil {
+		return fail()
+	}
+	if p.Height == 1 && !bytes.Equal(current.Hash(), initial.Hash()) {
+		return fail()
+	}
+	// Reuse the existing exact static context/hash/time decoder with genesis
+	// authority only; the actual changing keyed sets were validated above.
+	p.Schema = "cec-native-prefix-v2"
+	p.CurrentValidators = nil
+	p.NextValidators = nil
+	p.PreviousValidators = nil
+	p.RotationUsedKeys = nil
+	p.CurrentPowers, p.NextPowers = powersFor(genesis, initial), powersFor(genesis, initial)
+	p.ValidatorsHash, p.NextValidatorsHash = hex.EncodeToString(initial.Hash()), hex.EncodeToString(initial.Hash())
+	return prefixStateMode(p, genesis, initial, sha, false)
+}
+func loadRotationValidators(directory string, height int64, expected []byte, record func([]byte) error) (*types.ValidatorSet, uint64, error) {
+	raw, err := readBounded(filepath.Join(directory, fmt.Sprintf("validators-%d.json", height)))
+	if err != nil {
+		return nil, 0, err
+	}
+	var result rpctypes.ResultValidators
+	if decodeResult(raw, &result) != nil || result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || result.Count < 1 || result.Count > 4 {
+		return nil, 0, errors.New("incomplete exact-height rotation validator export")
+	}
+	rows := make([]evidenceValidator, 0, result.Count)
+	for _, v := range result.Validators {
+		if v == nil || v.PubKey == nil || v.PubKey.Type() != "ed25519" || len(v.PubKey.Bytes()) != 32 || !bytes.Equal(v.Address, v.PubKey.Address()) {
+			return nil, 0, errors.New("invalid rotation validator export")
+		}
+		rows = append(rows, evidenceValidator{hex.EncodeToString(v.PubKey.Bytes()), v.VotingPower})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].ConsensusKey < rows[j].ConsensusKey })
+	set, err := setForKeyed(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !bytes.Equal(set.Hash(), expected) {
+		return nil, 0, errors.New("rotation validator export does not match signed header")
+	}
+	if record != nil {
+		if err := record(raw); err != nil {
+			return nil, 0, err
+		}
+	}
+	return set, uint64(len(raw)), nil
+}
+func inspectRotationPrefix(file, sha string, out io.Writer) error {
+	raw, err := readBounded(file)
+	if err != nil || digest(raw) != sha {
+		return errors.New("rotation genesis digest mismatch")
+	}
+	genesis, initial, err := loadGenesis(raw)
+	if err != nil {
+		return err
+	}
+	if err := checkRotationGenesis(genesis); err != nil {
+		return err
+	}
+	p := prefixFor(genesis, initial, sha, 0, types.BlockID{}, genesis.GenesisTime, types.NewResults(nil).Hash())
+	p.Schema = "cec-native-rotation-prefix-v1"
+	p.CurrentPowers = nil
+	p.NextPowers = nil
+	p.CurrentValidators = evidenceSetWire(initial)
+	p.NextValidators = evidenceSetWire(initial)
+	p.PreviousValidators = evidenceSetWire(initial)
+	p.RotationUsedKeys = newRotationKeyHistory(genesis).keys()
+	return json.NewEncoder(out).Encode(struct {
+		Schema       string       `json:"schema"`
+		Prefix       nativePrefix `json:"prefix"`
+		GenesisBytes uint64       `json:"genesis_bytes"`
+	}{"cec-native-prefix-inspection-v1", p, uint64(len(raw))})
 }

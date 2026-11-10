@@ -2684,14 +2684,7 @@ impl PndrOwnerServices {
                 .try_into()
                 .map_err(|_| WalletError::Artifact)?,
         );
-        let context = self.genesis.ledger().context();
-        if original.0[..32] != context.network
-            || original.0[32..64] != context.config
-            || original.0[64..96] != context.profile
-            || original.0[96..128] != self.genesis.ledger().genesis_hash()
-        {
-            return Err(WalletError::Network);
-        }
+        check_protection_original(&self.genesis, &original)?;
         Ok(original)
     }
 
@@ -3881,104 +3874,21 @@ impl PndrOwnerServices {
         } else if usize::from(response.take(1)?[0]) != planned {
             return Err(WalletError::Artifact);
         }
-        let mut prepaid = [0u64; 4];
-        let mut charge_upper = [0u64; 4];
-        for index in 0..4 {
-            prepaid[index] = response.u64().inspect_err(|_| {
-                if dpos_diagnostic {
-                    eprintln!("PNDR_CAPACITY stage=CAPACITY_PREPAID_DECODE class=DECODE scope_index={index}");
-                }
-            })?;
-            charge_upper[index] = response.u64().inspect_err(|_| {
-                if dpos_diagnostic {
-                    eprintln!("PNDR_CAPACITY stage=CAPACITY_CHARGE_DECODE class=DECODE scope_index={index}");
-                }
-            })?;
-            let objects = response.u64().inspect_err(|_| {
-                if dpos_diagnostic {
-                    eprintln!("PNDR_CAPACITY stage=CAPACITY_OBJECT_COUNT_DECODE class=DECODE scope_index={index}");
-                }
-            })?;
-            let sets = response.u64().inspect_err(|_| {
-                if dpos_diagnostic {
-                    eprintln!("PNDR_CAPACITY stage=CAPACITY_SET_COUNT_DECODE class=DECODE scope_index={index}");
-                }
-            })?;
-            let bytes = response.u64().inspect_err(|_| {
-                if dpos_diagnostic {
-                    eprintln!("PNDR_CAPACITY stage=CAPACITY_BYTE_COUNT_DECODE class=DECODE scope_index={index}");
-                }
-            })?;
-            let completion_records = response.u64().inspect_err(|_| {
-                if dpos_diagnostic {
-                    eprintln!("PNDR_CAPACITY stage=CAPACITY_COMPLETION_COUNT_DECODE class=DECODE scope_index={index}");
-                }
-            })?;
-            let sender = index % 2 == 0;
-            if sender_only && !sender {
-                if [
-                    prepaid[index],
-                    charge_upper[index],
-                    objects,
-                    sets,
-                    bytes,
-                    completion_records,
-                ] != [0; 6]
-                {
-                    if dpos_diagnostic {
-                        eprintln!("PNDR_CAPACITY stage=CAPACITY_UNUSED_SCOPE class=ARTIFACT");
-                    }
-                    return Err(WalletError::Artifact);
-                }
-                continue;
-            }
-            if prepaid[index] == 0
-                || charge_upper[index] > prepaid[index]
-                || completion_records < 64
-                || if current_local && sender {
-                    objects == 0 || objects > sender_members_upper as u64
-                } else {
-                    if sender {
-                        objects != sender_members_upper as u64
-                    } else {
-                        objects < (selected.len() + 1) as u64
-                            || objects > pair.capacity.max_members() as u64
-                    }
-                }
-                || if completion.is_some() && !sender {
-                    !completion_recipient_usage(
-                        objects,
-                        sets,
-                        bytes,
-                        recipient_bytes,
-                        (selected.len() + 1) as u64,
-                    )
-                } else if current_local && sender {
-                    sets == 0 || sets > sender_sets_upper as u64
-                } else {
-                    if sender {
-                        sets != sender_sets_upper as u64
-                    } else {
-                        sets == 0 || sets > pair.capacity.max_sets() as u64
-                    }
-                }
-                || bytes
-                    > if sender {
-                        sender_bytes_upper
-                    } else {
-                        S28Local::PROTECTED_BYTES
-                    }
-                || (!sender && bytes < recipient_bytes)
-            {
-                eprintln!(
-                    "PNDR_CAPACITY stage=SERVICE_BUDGET class=LIMIT scope_index={index} prepaid_missing={} charge_exceeds_prepaid={} objects={objects} sets={sets} bytes={bytes} completion_records={completion_records} members_upper={sender_members_upper} sets_upper={sender_sets_upper} bytes_upper={sender_bytes_upper} recipient_members={} recipient_bytes={recipient_bytes}",
-                    prepaid[index] == 0,
-                    charge_upper[index] > prepaid[index],
-                    selected.len() + 1,
-                );
-                return Err(WalletError::Limit);
-            }
-        }
+        let (prepaid, charge_upper) = check_capacity_services(
+            &mut response,
+            pair.capacity,
+            current_local,
+            completion.is_some(),
+            sender_only,
+            selected.len(),
+            recipient_bytes,
+            WorkflowCapacityBudget {
+                sender_members_upper,
+                sender_sets_upper,
+                sender_bytes_upper,
+            },
+            dpos_diagnostic,
+        )?;
         response.end().inspect_err(|_| {
             if dpos_diagnostic {
                 eprintln!("PNDR_CAPACITY stage=CAPACITY_END_DECODE class=DECODE");
@@ -4643,382 +4553,44 @@ impl PndrOwnerServices {
         } else {
             None
         };
-        let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
-        if pair.original != self.original()?.0 {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        let endpoint = self.config.endpoint_root.join("c.sock");
-        let copies = Zeroizing::new(guarded(protection::coordinator_request_for_capacity(
-            &endpoint,
-            24,
-            &[],
-            pair.capacity,
-        ))?);
-        let mut decoder = pndr_recovery::Decoder::new(&copies);
-        let count = inventory_count(&mut decoder, pair.capacity)?;
-        if count == 0 || count > pair.capacity.max_members() {
-            return Err(WalletError::Limit);
-        }
-        let mut inventory = Vec::new();
-        for _ in 0..count {
-            let kind = decoder.take(1)?[0];
-            if kind > 2 {
-                return Err(WalletError::Artifact);
-            }
-            let maximum = if kind == 1 {
-                S28Local::ARCHIVE_CHUNK_BYTES
-            } else {
-                pair.capacity.max_object()
-            };
-            inventory.push((kind, decoder.blob(maximum)?.to_vec()));
-        }
-        decoder.end()?;
-        let latest = inventory
-            .iter()
-            .rposition(|(kind, _)| *kind == 0)
-            .ok_or(WalletError::Artifact)?;
-        let parts = inventory
-            .iter()
-            .skip(latest + 1)
-            .take_while(|(kind, _)| *kind == 1)
-            .map(|(_, bytes)| bytes.clone())
-            .collect::<Vec<_>>();
-        let archive = self.archive.audit_existing_sender_archive_for_codec(
-            &mut wallet.store,
-            &self.original()?,
-            &self.config.recovery_backend,
+        let original = self.original()?;
+        let material = prepare_protection_material(
+            &ProtectionMaterialContext {
+                archive: &self.archive,
+                genesis: &self.genesis,
+                original: &original,
+                endpoint: &self.config.endpoint_root.join("c.sock"),
+                recovery_backend: &self.config.recovery_backend,
+                owner_root: &self.config.owner_root,
+                archive_codec: self.config.archive_codec,
+                recipients: &self.config.recipients,
+                sender_key_cipher: &self.config.sender_key_cipher,
+                protected: self.protected.as_ref(),
+            },
+            wallet,
             command,
-            &inventory[latest].1,
-            &parts,
-            &self.config.owner_root,
-            pair.capacity,
-            self.config.archive_codec,
+            snapshot,
+            &enrollment,
+            nam_source.as_ref(),
+            nam_selection,
         )?;
-        #[cfg(test)]
-        eprintln!("PNDR_PROTECTION_PREPARE frames-and-keys");
-        let outbox = wallet
-            .store
-            .pndr_outbox(&command)?
-            .ok_or(WalletError::UnknownOperation)?;
-        let frames = wallet
-            .store
-            .pndr_frames(&command)?
-            .ok_or(WalletError::Artifact)?;
-        let request = wallet
-            .store
-            .pndr_send_request(&command)?
-            .ok_or(WalletError::Artifact)?;
-        if frames.len() != outbox.outputs.len() {
-            return Err(WalletError::Artifact);
-        }
-        let mut nodes = Vec::new();
-        let mut objects = BTreeMap::<Scope, Vec<(Scope, Vec<u8>)>>::new();
-        let mut add = |scope: Scope,
-                       role: Role,
-                       bytes: &[u8],
-                       generation: u64,
-                       ancestors: Vec<usize>|
-         -> Result<usize> {
-            let index = nodes.len();
-            nodes.push(Dependency {
-                scope,
-                role,
-                digest: Sha256::digest(bytes).into(),
-                length: u32::try_from(bytes.len()).map_err(|_| WalletError::Limit)?,
-                generation,
-                ancestors,
-            });
-            objects
-                .entry(scope)
-                .or_default()
-                .push((scope, bytes.to_vec()));
-            Ok(index)
-        };
-        let mut enrollments = BTreeMap::<Id, Vec<u8>>::new();
-        let mut ancestors = BTreeMap::<Scope, usize>::new();
-        for leg in &request.legs {
-            let route = leg.recipient.recovery_locator;
-            let scope = Scope::Recipient(route);
-            if ancestors.contains_key(&scope) {
-                continue;
-            }
-            let config = self
-                .config
-                .recipients
-                .get(&route)
-                .ok_or(WalletError::RecoveryGuarded)
-                .inspect_err(|_error| {
-                    #[cfg(test)]
-                    eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_CONFIG class={_error:?}");
-                })?;
-            let configured = self.read_record(&config.enrollment, 16384)?;
-            let enrolled = if let Some(selected) = nam_selection {
-                Zeroizing::new(
-                    nam_selected_route_enrollment(
-                        &configured,
-                        &enrollment,
-                        &selected.original_enrollment,
-                        route,
-                        selected.original_recipient_locator,
-                    )
-                    .inspect_err(|_error| {
-                        #[cfg(test)]
-                        eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_ORIGINAL_JOIN class={_error:?}");
-                    })?
-                    .to_vec(),
-                )
-            } else {
-                configured
-            };
-            let (route_pair, refs, sender_refs) = guarded(
-                protection::enrollment_context(&enrolled).inspect_err(|_error| {
-                    #[cfg(test)]
-                    eprintln!(
-                        "PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_CONTEXT class={_error:?}"
-                    );
-                }),
-            )?;
-            let (_, _, base_sender) = guarded(
-                protection::enrollment_context(&enrollment).inspect_err(|_error| {
-                    #[cfg(test)]
-                    eprintln!(
-                        "PNDR_PROTECTION_PREPARE_FAILED stage=SENDER_CONTEXT class={_error:?}"
-                    );
-                }),
-            )?;
-            if route_pair != pair
-                || sender_refs != base_sender
-                || refs.directory != leg.recipient.directory
-                || refs.arrangement != leg.recipient.arrangement
-                || refs.policy != leg.recipient.receiving_policy
-            {
-                #[cfg(test)]
-                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_REFS class=RecoveryGuarded");
-                return Err(WalletError::RecoveryGuarded);
-            }
-            let key = self.read_record(&config.key_cipher, 65536)?;
-            if <Id>::from(Sha256::digest(key.as_slice())) != route {
-                return Err(WalletError::Artifact);
-            }
-            let generation = nd1::Context::decode(&leg.recipient.context)
-                .map_err(|_| WalletError::Artifact)?
-                .generation();
-            ancestors.insert(
-                scope,
-                add(scope, Role::RecoveryKey, &key, generation, vec![])?,
-            );
-            enrollments.insert(route, enrolled.to_vec());
-        }
-        let sender_generation = nd1::Context::decode(&request.change_context)
-            .map_err(|_| WalletError::Artifact)?
-            .generation();
-        let sender_key = self.read_record(&self.config.sender_key_cipher, 65536)?;
-        if <Id>::from(Sha256::digest(sender_key.as_slice())) != request.sender_recovery_locator {
-            return Err(WalletError::Artifact);
-        }
-        ancestors.insert(
-            Scope::Sender,
-            add(
-                Scope::Sender,
-                Role::RecoveryKey,
-                &sender_key,
-                sender_generation,
-                vec![],
-            )?,
-        );
-        for (index, (frame, output)) in frames.iter().zip(&outbox.outputs).enumerate() {
-            current_output_frame(&frame.note, output.role)?;
-            let (scope, generation) = match (output.role, output.leg) {
-                (1 | 3, Some(index)) => {
-                    let leg = request.legs.get(index).ok_or(WalletError::Artifact)?;
-                    (
-                        Scope::Recipient(leg.recipient.recovery_locator),
-                        nd1::Context::decode(&leg.recipient.context)
-                            .map_err(|_| WalletError::Artifact)?
-                            .generation(),
-                    )
-                }
-                (2, None) => (Scope::Sender, sender_generation),
-                _ => return Err(WalletError::Artifact),
-            };
-            let role = if output.role == 3 {
-                let package = cec_crypto::pndr_escrow::ParticipantPackage::decode(&output.payload)
-                    .map_err(|_| WalletError::Artifact)?;
-                let plan = request.swap.as_ref().ok_or(WalletError::Artifact)?;
-                let intent = wallet.store.intent_data(&command)?;
-                let trade = wallet.store.check_swap_plan(&intent, plan)?;
-                let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
-                    .map_err(|_| WalletError::Artifact)?;
-                let leg = request
-                    .legs
-                    .get(output.leg.ok_or(WalletError::Artifact)?)
-                    .ok_or(WalletError::Artifact)?;
-                if plan.branch()? != cec_nam::swap::Branch::Funding
-                    || &package.opening().intent().context
-                        != self.genesis.ledger().descriptor().nam_context()
-                    || package.opening().intent().native_bindings
-                        != self
-                            .genesis
-                            .ledger()
-                            .descriptor()
-                            .swap_native_bindings()
-                            .map_err(|_| WalletError::Network)?
-                    || package.candidate() != outbox.tx
-                    || usize::from(package.output_index()) != index
-                    || candidate.body.outputs.get(index) != Some(&package.commitment())
-                    || package.commitment().bytes() != trade.escrow
-                    || package.consumption().bytes() != trade.consumption
-                    || cec_api::encode(
-                        &package
-                            .opening()
-                            .intent()
-                            .encode()
-                            .map_err(|_| WalletError::Artifact)?,
-                    ) != trade.intent
-                    || package.association().recipient != leg.recipient.owner()?
-                    || package.association().generation != generation
-                    || package.association().delivery_key
-                        != nd1::key_id(&leg.recipient.key).map_err(|_| WalletError::Artifact)?
-                    || package.association().recovery_key
-                        != nd1::key_id(&leg.recipient.recovery_key)
-                            .map_err(|_| WalletError::Artifact)?
-                {
-                    return Err(WalletError::Artifact);
-                }
-                Role::Escrow
-            } else {
-                Role::Note
-            };
-            add(
-                scope,
-                role,
-                &frame.note,
-                generation,
-                vec![*ancestors.get(&scope).ok_or(WalletError::Artifact)?],
-            )?;
-        }
-        for (kind, bytes) in &inventory {
-            add(
-                Scope::Sender,
-                match kind {
-                    0 => Role::OwnerCapsule,
-                    1 => Role::FinancialArchive,
-                    2 => Role::OwnerControl,
-                    _ => return Err(WalletError::Artifact),
-                },
-                bytes,
-                1,
-                vec![],
-            )?;
-        }
-        let obligation = Obligation {
-            command,
-            candidate: Sha256::digest(&outbox.bytes).into(),
-            local_state: archive.local_state(),
-            outputs: frames
-                .iter()
-                .zip(&outbox.outputs)
-                .enumerate()
-                .map(|(index, (frame, output))| {
-                    let scope = match (output.role, output.leg) {
-                        (1 | 3, Some(leg)) => Scope::Recipient(
-                            request
-                                .legs
-                                .get(leg)
-                                .ok_or(WalletError::Artifact)?
-                                .recipient
-                                .recovery_locator,
-                        ),
-                        (2, None) => Scope::Sender,
-                        _ => return Err(WalletError::Artifact),
-                    };
-                    Ok(OutputBinding {
-                        index: u16::try_from(index).map_err(|_| WalletError::Limit)?,
-                        scope,
-                        digest: Sha256::digest(&frame.note).into(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            nodes,
-        };
-        let original_sender = match (&nam_source, nam_selection) {
-            (Some(source), Some(selected)) => Some(
-                NamOriginalSenderBinding::new(
-                    source,
-                    &self.original()?,
-                    selected,
-                    &request,
-                    &sender_key,
-                    &obligation,
-                )
-                .inspect_err(|_error| {
-                    #[cfg(test)]
-                    eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ORIGINAL_SENDER_BINDING class={_error:?}");
-                })?,
-            ),
-            _ => None,
-        };
-        guarded(
-            obligation
-                .identity_for_capacity(pair.capacity)
-                .inspect_err(|_error| {
-                    #[cfg(test)]
-                    eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=OBLIGATION class={_error:?}");
-                }),
-        )?;
-        // Route zero explicitly selects the sender scope in the coordinator;
-        // it never denotes a recipient, note, mailbox or enrollment obligation.
-        if enrollments.is_empty() {
-            enrollments.insert([0; 32], enrollment.to_vec());
-        }
-        let sender_objects = objects.get(&Scope::Sender).ok_or(WalletError::Artifact)?;
-        let mut uploads = Vec::new();
-        for route in enrollments.keys() {
-            let mut selected = if *route == [0; 32] {
-                Vec::new()
-            } else {
-                objects
-                    .get(&Scope::Recipient(*route))
-                    .ok_or(WalletError::Artifact)?
-                    .clone()
-            };
-            selected.extend(sender_objects.iter().cloned());
-            let upload = encode_protection_upload(&selected, pair.capacity)?;
-            uploads.push(ProtectionUpload {
-                endpoint: endpoint.clone(),
-                capacity: pair.capacity,
-                route: *route,
-                command,
-                upload: Zeroizing::new(upload),
-            });
-        }
-        let source = guarded(
-            protection::SocketProtectionSource::enrolled_routes(
-                endpoint,
-                &enrollments,
-                obligation,
-                archive.clone(),
-                self.config.clock.clone(),
-                self.config.required_until,
-            )
-            .inspect_err(|_error| {
-                #[cfg(test)]
-                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ENROLLED_ROUTES class={_error:?}");
-            }),
-        )?;
-        snapshot
-            .check(
-                ProtectionSnapshot::capture(wallet, command).inspect_err(|_error| {
-                    #[cfg(test)]
-                    eprintln!(
-                        "PNDR_PROTECTION_PREPARE_FAILED stage=SNAPSHOT_CAPTURE class={_error:?}"
-                    );
-                })?,
-            )
-            .inspect_err(|_error| {
-                #[cfg(test)]
-                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=SNAPSHOT_EQUAL class={_error:?}");
-            })?;
+        let PreparedProtectionMaterial {
+            snapshot,
+            archive,
+            obligation,
+            enrollments,
+            uploads,
+            original_sender,
+            ..
+        } = material;
+        let source = guarded(protection::SocketProtectionSource::enrolled_routes(
+            self.config.endpoint_root.join("c.sock"),
+            &enrollments,
+            obligation,
+            archive.clone(),
+            self.config.clock.clone(),
+            self.config.required_until,
+        ))?;
         Ok(ProtectionJob::Upload {
             snapshot,
             uploads,
@@ -5975,6 +5547,653 @@ mod discovery_payload_tests {
         object.extend(((Capacity::S28LocalV1.max_object() + 1) as u32).to_be_bytes());
         assert!(decode_discovery(&object, Capacity::S28LocalV1).is_err());
     }
+}
+
+fn check_protection_original(genesis: &ApplicationGenesis, original: &Original) -> Result<()> {
+    let context = genesis.ledger().context();
+    if original.0[..32] != context.network
+        || original.0[32..64] != context.config
+        || original.0[64..96] != context.profile
+        || original.0[96..128] != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+
+// Shared decoder and capacity bounds for routed and in-process scalar admission.
+fn check_capacity_services(
+    response: &mut pndr_recovery::Decoder<'_>,
+    capacity: Capacity,
+    current_local: bool,
+    completing: bool,
+    sender_only: bool,
+    recipient_count: usize,
+    recipient_bytes: u64,
+    budget: WorkflowCapacityBudget,
+    dpos_diagnostic: bool,
+) -> Result<([u64; 4], [u64; 4])> {
+    let WorkflowCapacityBudget {
+        sender_members_upper,
+        sender_sets_upper,
+        sender_bytes_upper,
+    } = budget;
+    let mut prepaid = [0u64; 4];
+    let mut charge_upper = [0u64; 4];
+    for index in 0..4 {
+        prepaid[index] = response.u64().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!(
+                    "PNDR_CAPACITY stage=CAPACITY_PREPAID_DECODE class=DECODE scope_index={index}"
+                );
+            }
+        })?;
+        charge_upper[index] = response.u64().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!(
+                    "PNDR_CAPACITY stage=CAPACITY_CHARGE_DECODE class=DECODE scope_index={index}"
+                );
+            }
+        })?;
+        let objects = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_OBJECT_COUNT_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
+        let sets = response.u64().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!(
+                    "PNDR_CAPACITY stage=CAPACITY_SET_COUNT_DECODE class=DECODE scope_index={index}"
+                );
+            }
+        })?;
+        let bytes = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_BYTE_COUNT_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
+        let completion_records = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_COMPLETION_COUNT_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
+        let sender = index % 2 == 0;
+        if sender_only && !sender {
+            if [
+                prepaid[index],
+                charge_upper[index],
+                objects,
+                sets,
+                bytes,
+                completion_records,
+            ] != [0; 6]
+            {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_UNUSED_SCOPE class=ARTIFACT");
+                }
+                return Err(WalletError::Artifact);
+            }
+            continue;
+        }
+        if prepaid[index] == 0
+            || charge_upper[index] > prepaid[index]
+            || completion_records < 64
+            || if current_local && sender {
+                objects == 0 || objects > sender_members_upper as u64
+            } else {
+                if sender {
+                    objects != sender_members_upper as u64
+                } else {
+                    objects < (recipient_count + 1) as u64
+                        || objects > capacity.max_members() as u64
+                }
+            }
+            || if completing && !sender {
+                !completion_recipient_usage(
+                    objects,
+                    sets,
+                    bytes,
+                    recipient_bytes,
+                    (recipient_count + 1) as u64,
+                )
+            } else if current_local && sender {
+                sets == 0 || sets > sender_sets_upper as u64
+            } else {
+                if sender {
+                    sets != sender_sets_upper as u64
+                } else {
+                    sets == 0 || sets > capacity.max_sets() as u64
+                }
+            }
+            || bytes
+                > if sender {
+                    sender_bytes_upper
+                } else {
+                    S28Local::PROTECTED_BYTES
+                }
+            || (!sender && bytes < recipient_bytes)
+        {
+            eprintln!(
+                "PNDR_CAPACITY stage=SERVICE_BUDGET class=LIMIT scope_index={index} prepaid_missing={} charge_exceeds_prepaid={} objects={objects} sets={sets} bytes={bytes} completion_records={completion_records} members_upper={sender_members_upper} sets_upper={sender_sets_upper} bytes_upper={sender_bytes_upper} recipient_members={} recipient_bytes={recipient_bytes}",
+                prepaid[index] == 0,
+                charge_upper[index] > prepaid[index],
+                recipient_count + 1,
+            );
+            return Err(WalletError::Limit);
+        }
+    }
+    Ok((prepaid, charge_upper))
+}
+/// Explicit inputs for one ordinary recipient under an already authenticated
+/// original enrollment. This selects DATA and workers, never a protection verdict.
+pub(crate) struct ScalarProtectionInputs<'a> {
+    pub(crate) genesis: &'a ApplicationGenesis,
+    pub(crate) original: &'a Original,
+    pub(crate) enrollment: &'a Path,
+    pub(crate) endpoint: &'a Path,
+    pub(crate) recipient_key_cipher: &'a Path,
+    pub(crate) sender_key_cipher: &'a Path,
+    pub(crate) archive_worker: &'a PinnedArchiveWorker,
+    pub(crate) recovery_backend: &'a Path,
+    pub(crate) owner_root: &'a Path,
+    pub(crate) archive_codec: ArchiveCodec,
+    pub(crate) clock: &'a Path,
+    pub(crate) required_until: u64,
+}
+
+/// Shares the maintained inventory/archive/key/frame/obligation builder with
+/// routed services, then uploads and independently challenges the scalar pair.
+pub(crate) fn prepare_scalar_protection(
+    wallet: &mut WalletV2,
+    command: Id,
+    inputs: ScalarProtectionInputs<'_>,
+) -> Result<(CheckedSenderArchive, protection::CheckedProtection)> {
+    check_protection_original(inputs.genesis, inputs.original)?;
+    let request = wallet
+        .store
+        .pndr_send_request(&command)?
+        .ok_or(WalletError::UnknownOperation)?;
+    if request.legs.len() != 1 || request.swap.is_some() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let route = request.legs[0].recipient.recovery_locator;
+    if route == [0; 32] {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let enrollment = read(inputs.enrollment, 16384)?;
+    let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+    if pair.capacity != Capacity::DposI5LocalV1
+        || local_codec_capacity(inputs.archive_codec) != pair.capacity
+    {
+        return Err(WalletError::Network);
+    }
+    let clock = read(inputs.clock, 8)?;
+    let now = u64::from_be_bytes(
+        clock
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?,
+    );
+    check_workflow_horizon(
+        now,
+        inputs.required_until,
+        request.legs[0].recipient.until,
+        request.sender_until,
+    )?;
+    let recipients = BTreeMap::from([(
+        route,
+        RecipientServiceConfig {
+            enrollment: inputs.enrollment.to_path_buf(),
+            key_cipher: inputs.recipient_key_cipher.to_path_buf(),
+        },
+    )]);
+    let snapshot = ProtectionSnapshot::capture(wallet, command)?;
+    let material = prepare_protection_material(
+        &ProtectionMaterialContext {
+            archive: inputs.archive_worker,
+            genesis: inputs.genesis,
+            original: inputs.original,
+            endpoint: inputs.endpoint,
+            recovery_backend: inputs.recovery_backend,
+            owner_root: inputs.owner_root,
+            archive_codec: inputs.archive_codec,
+            recipients: &recipients,
+            sender_key_cipher: inputs.sender_key_cipher,
+            protected: None,
+        },
+        wallet,
+        command,
+        snapshot,
+        &enrollment,
+        None,
+        None,
+    )?;
+    if material.enrollments.len() != 1
+        || material.uploads.len() != 1
+        || material.original_sender.is_some()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut source = guarded(protection::ScalarProtectionSource::enrolled(
+        inputs.endpoint.to_path_buf(),
+        &enrollment,
+        material.obligation,
+        material.archive.clone(),
+        inputs.clock.to_path_buf(),
+        inputs.required_until,
+    ))?;
+    let upload = &material.uploads[0];
+    if upload.route != route {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let response = guarded(protection::coordinator_request_for_capacity(
+        inputs.endpoint,
+        34,
+        &upload.upload,
+        material.capacity,
+    ))?;
+    if response != b"PNDRS23UPLOAD\x01" {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    // A successful upload is only an ACK. Genuine challenged catalogs, signed
+    // protection receipts, both ciphertext copies and archive closure are checked.
+    let checked = guarded(source.refresh())?;
+    material
+        .snapshot
+        .check(ProtectionSnapshot::capture(wallet, command)?)?;
+    Ok((material.archive, checked))
+}
+
+struct ProtectionMaterialContext<'a> {
+    archive: &'a PinnedArchiveWorker,
+    genesis: &'a ApplicationGenesis,
+    original: &'a Original,
+    endpoint: &'a Path,
+    recovery_backend: &'a Path,
+    owner_root: &'a Path,
+    archive_codec: ArchiveCodec,
+    recipients: &'a BTreeMap<Id, RecipientServiceConfig>,
+    sender_key_cipher: &'a Path,
+    protected: Option<&'a ProtectedServiceState>,
+}
+struct PreparedProtectionMaterial {
+    snapshot: ProtectionSnapshot,
+    archive: CheckedSenderArchive,
+    obligation: Obligation,
+    enrollments: BTreeMap<Id, Vec<u8>>,
+    uploads: Vec<ProtectionUpload>,
+    original_sender: Option<NamOriginalSenderBinding>,
+    capacity: Capacity,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_protection_material(
+    ctx: &ProtectionMaterialContext<'_>,
+    wallet: &mut WalletV2,
+    command: Id,
+    snapshot: ProtectionSnapshot,
+    enrollment: &[u8],
+    nam_source: Option<&crate::pndr_owner_restore::NamHistorySourceV1>,
+    nam_selection: Option<&crate::pndr_owner_replacement::SelectedArrangement>,
+) -> Result<PreparedProtectionMaterial> {
+    let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+    if pair.original != ctx.original.0 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let endpoint = ctx.endpoint.to_path_buf();
+    let copies = Zeroizing::new(guarded(protection::coordinator_request_for_capacity(
+        &endpoint,
+        24,
+        &[],
+        pair.capacity,
+    ))?);
+    let mut decoder = pndr_recovery::Decoder::new(&copies);
+    let count = inventory_count(&mut decoder, pair.capacity)?;
+    if count == 0 || count > pair.capacity.max_members() {
+        return Err(WalletError::Limit);
+    }
+    let mut inventory = Vec::new();
+    for _ in 0..count {
+        let kind = decoder.take(1)?[0];
+        if kind > 2 {
+            return Err(WalletError::Artifact);
+        }
+        let maximum = if kind == 1 {
+            S28Local::ARCHIVE_CHUNK_BYTES
+        } else {
+            pair.capacity.max_object()
+        };
+        inventory.push((kind, decoder.blob(maximum)?.to_vec()));
+    }
+    decoder.end()?;
+    let latest = inventory
+        .iter()
+        .rposition(|(kind, _)| *kind == 0)
+        .ok_or(WalletError::Artifact)?;
+    let parts = inventory
+        .iter()
+        .skip(latest + 1)
+        .take_while(|(kind, _)| *kind == 1)
+        .map(|(_, bytes)| bytes.clone())
+        .collect::<Vec<_>>();
+    let archive = ctx.archive.audit_existing_sender_archive_for_codec(
+        &mut wallet.store,
+        ctx.original,
+        &ctx.recovery_backend,
+        command,
+        &inventory[latest].1,
+        &parts,
+        &ctx.owner_root,
+        pair.capacity,
+        ctx.archive_codec,
+    )?;
+    #[cfg(test)]
+    eprintln!("PNDR_PROTECTION_PREPARE frames-and-keys");
+    let outbox = wallet
+        .store
+        .pndr_outbox(&command)?
+        .ok_or(WalletError::UnknownOperation)?;
+    let frames = wallet
+        .store
+        .pndr_frames(&command)?
+        .ok_or(WalletError::Artifact)?;
+    let request = wallet
+        .store
+        .pndr_send_request(&command)?
+        .ok_or(WalletError::Artifact)?;
+    if frames.len() != outbox.outputs.len() {
+        return Err(WalletError::Artifact);
+    }
+    let mut nodes = Vec::new();
+    let mut objects = BTreeMap::<Scope, Vec<(Scope, Vec<u8>)>>::new();
+    let mut add = |scope: Scope,
+                   role: Role,
+                   bytes: &[u8],
+                   generation: u64,
+                   ancestors: Vec<usize>|
+     -> Result<usize> {
+        let index = nodes.len();
+        nodes.push(Dependency {
+            scope,
+            role,
+            digest: Sha256::digest(bytes).into(),
+            length: u32::try_from(bytes.len()).map_err(|_| WalletError::Limit)?,
+            generation,
+            ancestors,
+        });
+        objects
+            .entry(scope)
+            .or_default()
+            .push((scope, bytes.to_vec()));
+        Ok(index)
+    };
+    let mut enrollments = BTreeMap::<Id, Vec<u8>>::new();
+    let mut ancestors = BTreeMap::<Scope, usize>::new();
+    for leg in &request.legs {
+        let route = leg.recipient.recovery_locator;
+        let scope = Scope::Recipient(route);
+        if ancestors.contains_key(&scope) {
+            continue;
+        }
+        let config = ctx
+            .recipients
+            .get(&route)
+            .ok_or(WalletError::RecoveryGuarded)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_CONFIG class={_error:?}");
+            })?;
+        let configured = read_service_record(ctx.protected, &config.enrollment, 16384)?;
+        let enrolled = if let Some(selected) = nam_selection {
+            Zeroizing::new(
+                nam_selected_route_enrollment(
+                    &configured,
+                    &enrollment,
+                    &selected.original_enrollment,
+                    route,
+                    selected.original_recipient_locator,
+                )
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!(
+                        "PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_ORIGINAL_JOIN class={_error:?}"
+                    );
+                })?
+                .to_vec(),
+            )
+        } else {
+            configured
+        };
+        let (route_pair, refs, sender_refs) = guarded(
+            protection::enrollment_context(&enrolled).inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_CONTEXT class={_error:?}");
+            }),
+        )?;
+        let (_, _, base_sender) = guarded(
+            protection::enrollment_context(&enrollment).inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=SENDER_CONTEXT class={_error:?}");
+            }),
+        )?;
+        if route_pair != pair
+            || sender_refs != base_sender
+            || refs.directory != leg.recipient.directory
+            || refs.arrangement != leg.recipient.arrangement
+            || refs.policy != leg.recipient.receiving_policy
+        {
+            #[cfg(test)]
+            eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_REFS class=RecoveryGuarded");
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let key = read_service_record(ctx.protected, &config.key_cipher, 65536)?;
+        if <Id>::from(Sha256::digest(key.as_slice())) != route {
+            return Err(WalletError::Artifact);
+        }
+        let generation = nd1::Context::decode(&leg.recipient.context)
+            .map_err(|_| WalletError::Artifact)?
+            .generation();
+        ancestors.insert(
+            scope,
+            add(scope, Role::RecoveryKey, &key, generation, vec![])?,
+        );
+        enrollments.insert(route, enrolled.to_vec());
+    }
+    let sender_generation = nd1::Context::decode(&request.change_context)
+        .map_err(|_| WalletError::Artifact)?
+        .generation();
+    let sender_key = read_service_record(ctx.protected, ctx.sender_key_cipher, 65536)?;
+    if <Id>::from(Sha256::digest(sender_key.as_slice())) != request.sender_recovery_locator {
+        return Err(WalletError::Artifact);
+    }
+    ancestors.insert(
+        Scope::Sender,
+        add(
+            Scope::Sender,
+            Role::RecoveryKey,
+            &sender_key,
+            sender_generation,
+            vec![],
+        )?,
+    );
+    for (index, (frame, output)) in frames.iter().zip(&outbox.outputs).enumerate() {
+        current_output_frame(&frame.note, output.role)?;
+        let (scope, generation) = match (output.role, output.leg) {
+            (1 | 3, Some(index)) => {
+                let leg = request.legs.get(index).ok_or(WalletError::Artifact)?;
+                (
+                    Scope::Recipient(leg.recipient.recovery_locator),
+                    nd1::Context::decode(&leg.recipient.context)
+                        .map_err(|_| WalletError::Artifact)?
+                        .generation(),
+                )
+            }
+            (2, None) => (Scope::Sender, sender_generation),
+            _ => return Err(WalletError::Artifact),
+        };
+        let role = if output.role == 3 {
+            let package = cec_crypto::pndr_escrow::ParticipantPackage::decode(&output.payload)
+                .map_err(|_| WalletError::Artifact)?;
+            let plan = request.swap.as_ref().ok_or(WalletError::Artifact)?;
+            let intent = wallet.store.intent_data(&command)?;
+            let trade = wallet.store.check_swap_plan(&intent, plan)?;
+            let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
+                .map_err(|_| WalletError::Artifact)?;
+            let leg = request
+                .legs
+                .get(output.leg.ok_or(WalletError::Artifact)?)
+                .ok_or(WalletError::Artifact)?;
+            if plan.branch()? != cec_nam::swap::Branch::Funding
+                || &package.opening().intent().context
+                    != ctx.genesis.ledger().descriptor().nam_context()
+                || package.opening().intent().native_bindings
+                    != ctx
+                        .genesis
+                        .ledger()
+                        .descriptor()
+                        .swap_native_bindings()
+                        .map_err(|_| WalletError::Network)?
+                || package.candidate() != outbox.tx
+                || usize::from(package.output_index()) != index
+                || candidate.body.outputs.get(index) != Some(&package.commitment())
+                || package.commitment().bytes() != trade.escrow
+                || package.consumption().bytes() != trade.consumption
+                || cec_api::encode(
+                    &package
+                        .opening()
+                        .intent()
+                        .encode()
+                        .map_err(|_| WalletError::Artifact)?,
+                ) != trade.intent
+                || package.association().recipient != leg.recipient.owner()?
+                || package.association().generation != generation
+                || package.association().delivery_key
+                    != nd1::key_id(&leg.recipient.key).map_err(|_| WalletError::Artifact)?
+                || package.association().recovery_key
+                    != nd1::key_id(&leg.recipient.recovery_key)
+                        .map_err(|_| WalletError::Artifact)?
+            {
+                return Err(WalletError::Artifact);
+            }
+            Role::Escrow
+        } else {
+            Role::Note
+        };
+        add(
+            scope,
+            role,
+            &frame.note,
+            generation,
+            vec![*ancestors.get(&scope).ok_or(WalletError::Artifact)?],
+        )?;
+    }
+    for (kind, bytes) in &inventory {
+        add(
+            Scope::Sender,
+            match kind {
+                0 => Role::OwnerCapsule,
+                1 => Role::FinancialArchive,
+                2 => Role::OwnerControl,
+                _ => return Err(WalletError::Artifact),
+            },
+            bytes,
+            1,
+            vec![],
+        )?;
+    }
+    let obligation = Obligation {
+        command,
+        candidate: Sha256::digest(&outbox.bytes).into(),
+        local_state: archive.local_state(),
+        outputs: frames
+            .iter()
+            .zip(&outbox.outputs)
+            .enumerate()
+            .map(|(index, (frame, output))| {
+                let scope = match (output.role, output.leg) {
+                    (1 | 3, Some(leg)) => Scope::Recipient(
+                        request
+                            .legs
+                            .get(leg)
+                            .ok_or(WalletError::Artifact)?
+                            .recipient
+                            .recovery_locator,
+                    ),
+                    (2, None) => Scope::Sender,
+                    _ => return Err(WalletError::Artifact),
+                };
+                Ok(OutputBinding {
+                    index: u16::try_from(index).map_err(|_| WalletError::Limit)?,
+                    scope,
+                    digest: Sha256::digest(&frame.note).into(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        nodes,
+    };
+    let original_sender = match (&nam_source, nam_selection) {
+        (Some(source), Some(selected)) => Some(
+            NamOriginalSenderBinding::new(
+                source,
+                ctx.original,
+                selected,
+                &request,
+                &sender_key,
+                &obligation,
+            )
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!(
+                    "PNDR_PROTECTION_PREPARE_FAILED stage=ORIGINAL_SENDER_BINDING class={_error:?}"
+                );
+            })?,
+        ),
+        _ => None,
+    };
+    guarded(
+        obligation
+            .identity_for_capacity(pair.capacity)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=OBLIGATION class={_error:?}");
+            }),
+    )?;
+    // Route zero explicitly selects the sender scope in the coordinator;
+    // it never denotes a recipient, note, mailbox or enrollment obligation.
+    if enrollments.is_empty() {
+        enrollments.insert([0; 32], enrollment.to_vec());
+    }
+    let sender_objects = objects.get(&Scope::Sender).ok_or(WalletError::Artifact)?;
+    let mut uploads = Vec::new();
+    for route in enrollments.keys() {
+        let mut selected = if *route == [0; 32] {
+            Vec::new()
+        } else {
+            objects
+                .get(&Scope::Recipient(*route))
+                .ok_or(WalletError::Artifact)?
+                .clone()
+        };
+        selected.extend(sender_objects.iter().cloned());
+        let upload = encode_protection_upload(&selected, pair.capacity)?;
+        uploads.push(ProtectionUpload {
+            endpoint: endpoint.clone(),
+            capacity: pair.capacity,
+            route: *route,
+            command,
+            upload: Zeroizing::new(upload),
+        });
+    }
+    snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+    Ok(PreparedProtectionMaterial {
+        snapshot,
+        archive,
+        obligation,
+        enrollments,
+        uploads,
+        original_sender,
+        capacity: pair.capacity,
+    })
 }
 
 fn encode_protection_upload(objects: &[(Scope, Vec<u8>)], capacity: Capacity) -> Result<Vec<u8>> {
@@ -7687,4 +7906,150 @@ mod selected_service_custody_tests {
         drop(root);
         assert!(!path.exists());
     }
+}
+
+/// Fresh scalar admission uses the same provider projection and response bounds
+/// as the resident owner. It reserves completion space before payment proving.
+pub(crate) fn preflight_scalar_capacity(
+    wallet: &mut WalletV2,
+    command: Id,
+    authority: &Authority,
+    inputs: ScalarProtectionInputs<'_>,
+) -> Result<()> {
+    check_protection_original(inputs.genesis, inputs.original)?;
+    let request = wallet
+        .store
+        .pndr_send_request(&command)?
+        .ok_or(WalletError::UnknownOperation)?;
+    if request.legs.len() != 1 || request.swap.is_some() || request.completion_reserve < 32768 {
+        return Err(WalletError::Request);
+    }
+    let enrollment = read(inputs.enrollment, 16384)?;
+    let (pair, refs, sender_refs) = guarded(protection::enrollment_context(&enrollment))?;
+    let leg = &request.legs[0].recipient;
+    let recipient_key = read(inputs.recipient_key_cipher, 65536)?;
+    let sender_key = read(inputs.sender_key_cipher, 65536)?;
+    if pair.original != inputs.original.0
+        || pair.capacity != Capacity::DposI5LocalV1
+        || local_codec_capacity(inputs.archive_codec) != pair.capacity
+        || <Id>::from(Sha256::digest(&recipient_key)) != leg.recovery_locator
+        || <Id>::from(Sha256::digest(&sender_key)) != request.sender_recovery_locator
+        || (refs.directory, refs.arrangement, refs.policy)
+            != (leg.directory, leg.arrangement, leg.receiving_policy)
+        || (
+            sender_refs.directory,
+            sender_refs.arrangement,
+            sender_refs.policy,
+        ) != (
+            request.sender_directory,
+            request.sender_arrangement,
+            request.sender_receiving_policy,
+        )
+    {
+        #[cfg(test)]
+        eprintln!("PNDR_SCALAR_CAPACITY refused=ENROLLMENT_BINDING");
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let now = u64::from_be_bytes(
+        read(inputs.clock, 8)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?,
+    );
+    check_workflow_horizon(now, inputs.required_until, leg.until, request.sender_until)?;
+    let copies = guarded(protection::coordinator_request_for_capacity(
+        inputs.endpoint,
+        24,
+        &[],
+        pair.capacity,
+    ))
+    .inspect_err(|_| {
+        #[cfg(test)]
+        eprintln!("PNDR_SCALAR_CAPACITY refused=INVENTORY");
+    })?;
+    let mut decoder = pndr_recovery::Decoder::new(&copies);
+    let count = inventory_count(&mut decoder, pair.capacity)?;
+    if count > pair.capacity.max_members() {
+        return Err(WalletError::Limit);
+    }
+    let mut observed = 0;
+    for _ in 0..count {
+        match decoder.take(1)?[0] {
+            0 => observed += 1,
+            1 | 2 => (),
+            _ => return Err(WalletError::Artifact),
+        }
+        decoder.blob(pair.capacity.max_object())?;
+    }
+    decoder.end()?;
+    let remaining = S28Local::MAX_SEND_PUBLICATIONS;
+    let budget = s28_capacity_budget(observed + remaining)?;
+    let mut body = capacity_request_prefix(pair.capacity, true, CapacityStage::Fresh)?;
+    body.push(remaining as u8);
+    body.extend((recipient_key.len() as u32).to_be_bytes());
+    body.extend((sender_key.len() as u32).to_be_bytes());
+    body.extend(inputs.required_until.to_be_bytes());
+    body.extend(request.completion_reserve.to_be_bytes());
+    body.push(1);
+    body.push(u8::try_from(request.changes.len()).map_err(|_| WalletError::Limit)?);
+    let raw = guarded(protection::coordinator_request_for_capacity(
+        inputs.endpoint,
+        35,
+        &body,
+        pair.capacity,
+    ))
+    .inspect_err(|_| {
+        #[cfg(test)]
+        eprintln!("PNDR_SCALAR_CAPACITY refused=WORKFLOW");
+    })?;
+    let mut response = pndr_recovery::Decoder::new(&raw);
+    if response.take(b"PNDRCURRENTCAPR\x02".len())? != b"PNDRCURRENTCAPR\x02"
+        || response.array::<32>()? != pair.capacity.identity()
+    {
+        return Err(WalletError::Artifact);
+    }
+    let origin = response.u64()?;
+    if !checked_s28_funding_coverage(origin, inputs.required_until)
+        || response.array::<32>()? != pair.identity().map_err(|_| WalletError::Artifact)?
+    {
+        return Err(WalletError::Artifact);
+    }
+    let reported = response.u64()?;
+    let fresh = u64::from_be_bytes(
+        read(inputs.clock, 8)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?,
+    );
+    if !checked_s28_admission_time(origin, now, reported, fresh)
+        || response.u64()? != inputs.required_until
+    {
+        #[cfg(test)]
+        eprintln!("PNDR_SCALAR_CAPACITY refused=ADMISSION_TIME");
+        return Err(WalletError::RecoveryGuarded);
+    }
+    check_current_capacity_counts(&mut response, observed, remaining, false)?;
+    check_capacity_services(
+        &mut response,
+        pair.capacity,
+        true,
+        false,
+        false,
+        1,
+        recipient_key.len() as u64 + 2048,
+        budget,
+        false,
+    )?;
+    response.end()?;
+    wallet
+        .store
+        .install_local_capacity(authority, pair.capacity)?;
+    wallet
+        .store
+        .prepare_export()?
+        .check_s28_completion_reserve(
+            S28Local::MAX_SEND_GENERATIONS,
+            S28Local::MAX_SEND_GENERATIONS * S28Local::GENERATION_GROWTH_OBJECTS,
+        )?;
+    Ok(())
 }

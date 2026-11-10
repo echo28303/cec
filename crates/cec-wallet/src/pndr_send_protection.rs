@@ -727,6 +727,7 @@ pub(crate) trait ProtectionSource: Send {
 }
 struct RecipientProtectionSource {
     endpoint: std::path::PathBuf,
+    routed: bool,
     route: Id,
     pair: Pair,
     recipient_pair: Pair,
@@ -763,6 +764,7 @@ impl RecipientProtectionSource {
         r.end()?;
         Ok(Self {
             endpoint,
+            routed: true,
             route,
             pair,
             recipient_pair,
@@ -790,15 +792,19 @@ impl ProtectionSource for RecipientProtectionSource {
                 .map_err(|_| Error::Authority)?;
         }
         let request = challenges.concat();
-        let raw = coordinator_route_request(
-            &self.endpoint,
-            self.route,
-            self.obligation.command,
-            21,
-            &request,
-            self.pair.capacity,
-        )
-        .inspect_err(|_error| {
+        let response = if self.routed {
+            coordinator_route_request(
+                &self.endpoint,
+                self.route,
+                self.obligation.command,
+                21,
+                &request,
+                self.pair.capacity,
+            )
+        } else {
+            coordinator_request_for_capacity(&self.endpoint, 21, &request, self.pair.capacity)
+        };
+        let raw = response.inspect_err(|_error| {
             #[cfg(test)]
             eprintln!("PNDR_PROTECTION_FAILURE stage=CHILD_TRANSPORT subop=21 class={_error:?}");
         })?;
@@ -874,6 +880,48 @@ impl ProtectionSource for RecipientProtectionSource {
         })?;
         self.floors = next;
         Ok(checked)
+    }
+}
+/// A single enrolled receiving pair uses the same complete challenged evidence
+/// validator as routed sends. The scalar coordinator repeats this exact
+/// coverage at ESCAPE; no aggregate route registration is needed.
+pub(crate) struct ScalarProtectionSource(RecipientProtectionSource);
+impl ScalarProtectionSource {
+    pub(crate) fn enrolled(
+        endpoint: std::path::PathBuf,
+        enrollment: &[u8],
+        obligation: Obligation,
+        archive: crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        clock: std::path::PathBuf,
+        until: u64,
+    ) -> Result<Self> {
+        let routes = obligation
+            .nodes
+            .iter()
+            .filter_map(|node| match node.scope {
+                Scope::Recipient(route) => Some(route),
+                Scope::Sender => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if routes.len() != 1 || routes.contains(&[0; 32]) {
+            return Err(Error::Domain);
+        }
+        let mut source = RecipientProtectionSource::enrolled(
+            endpoint,
+            *routes.first().unwrap(),
+            enrollment,
+            obligation,
+            archive,
+            clock,
+            until,
+        )?;
+        source.routed = false;
+        Ok(Self(source))
+    }
+}
+impl ProtectionSource for ScalarProtectionSource {
+    fn refresh(&mut self) -> Result<CheckedProtection> {
+        self.0.refresh()
     }
 }
 /// All routes share one sender, financial archive and release obligation. Each
@@ -1243,6 +1291,28 @@ pub(crate) fn coordinator_request_for_capacity(
     {
         return Err(Error::Incomplete);
     }
+    let request_limit = S28Local::MAX_INVENTORY_BYTES;
+    if body.len() > request_limit {
+        return Err(Error::Incomplete);
+    }
+    let timeout = coordinator_timeout(
+        if op == 45 {
+            *body.get(32).ok_or(Error::Incomplete)?
+        } else {
+            op
+        },
+        capacity,
+    );
+    if let Some(result) = cec_abci::pndr_transport::in_process_request(
+        endpoint,
+        op,
+        body,
+        capacity,
+        S28Local::MAX_INVENTORY_BYTES,
+        timeout,
+    ) {
+        return result.map_err(|_| Error::Authority);
+    }
     if capacity == Capacity::DposI5LocalV1 {
         cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_archive_codec(
             endpoint,
@@ -1261,18 +1331,6 @@ pub(crate) fn coordinator_request_for_capacity(
         crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(endpoint)
             .map_err(|_| Error::Authority)?;
     }
-    let request_limit = { S28Local::MAX_INVENTORY_BYTES };
-    if body.len() > request_limit {
-        return Err(Error::Incomplete);
-    }
-    let timeout = coordinator_timeout(
-        if op == 45 {
-            *body.get(32).ok_or(Error::Incomplete)?
-        } else {
-            op
-        },
-        capacity,
-    );
     if let Some(deadline) = coordinator_s06_fence_deadline(endpoint, op, capacity) {
         // Original-pair takeover authenticates the complete inventory before
         // and after FENCE. Keep the restore invocation's original expiry;
@@ -2945,21 +3003,25 @@ mod evidence_wire_tests {
             );
             let remaining = coordinator_budget_until(original).unwrap();
             assert!(remaining > Duration::from_secs(120) && remaining <= Duration::from_secs(300));
+            let p_endpoint = Path::new(root).join("p/c.sock");
+            // S07/S08 W03 original-operator fixtures deliberately use p;
+            // other retained fixture families still admit only q.
+            let p_expected = if cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
+                .contains(&root)
+                || cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.contains(&root)
+            {
+                Some(original)
+            } else {
+                None
+            };
+            assert_eq!(
+                coordinator_s06_fence_deadline(&p_endpoint, 33, Capacity::DposI5LocalV1),
+                p_expected
+            );
             for (path, op, capacity) in [
-                (
-                    Path::new(root).join("p/c.sock"),
-                    33,
-                    Capacity::DposI5LocalV1,
-                ),
                 (endpoint.join(".."), 33, Capacity::DposI5LocalV1),
                 (
-                    Path::new(root).parent().unwrap().join(
-                        if cec_core::pndr_swaps_s04_binding::ROOTS.contains(&root) {
-                            "r13/q/c.sock"
-                        } else {
-                            "r3/q/c.sock"
-                        },
-                    ),
+                    std::path::PathBuf::from(format!("{root}-unselected")).join("q/c.sock"),
                     33,
                     Capacity::DposI5LocalV1,
                 ),
@@ -2967,7 +3029,12 @@ mod evidence_wire_tests {
                 (endpoint.clone(), 41, Capacity::DposI5LocalV1),
                 (endpoint.clone(), 33, Capacity::S28LocalV1),
             ] {
-                assert_eq!(coordinator_s06_fence_deadline(&path, op, capacity), None);
+                assert_eq!(
+                    coordinator_s06_fence_deadline(&path, op, capacity),
+                    None,
+                    "root={root} path={} op={op}",
+                    path.display()
+                );
             }
             let _cannot_widen = coordinator_request_scope(original + Duration::from_secs(300));
             assert_eq!(

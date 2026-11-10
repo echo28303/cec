@@ -1,0 +1,409 @@
+//! Retained DATA constrains freshly verified P8 authority; it never restores it.
+use super::{guard_store::ClientGuardFiles, *};
+
+const RECORD_SCHEMA: &str = "cec-s07-client-continuity-record-v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardMode {
+    Create,
+    Open,
+    Recover,
+}
+
+/// No authority constructor consumes this decoded record. Only exact facts are
+/// compared to a new private verifier result. Expiry is deliberately not stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    schema: String,
+    revision: u64,
+    identity: ChainIdentity,
+    anchor_height: u64,
+    anchor_hash: Id,
+    anchor_time: ConsensusTime,
+    state_height: u64,
+    state_hash: Id,
+    time_floor: ConsensusTime,
+}
+impl Record {
+    fn validate(&self, identity: &ChainIdentity) -> Result<()> {
+        if self.schema != RECORD_SCHEMA
+            || self.revision == 0
+            || self.anchor_height < 2
+            || self.anchor_height > i64::MAX as u64
+            || self.state_height.checked_add(1) != Some(self.anchor_height)
+        {
+            return Err(ClientGuardError::Corrupt.into());
+        }
+        if &self.identity != identity {
+            return Err(ClientTrustError::Context);
+        }
+        checked_time(self.anchor_time).map_err(|_| ClientGuardError::Corrupt)?;
+        checked_time(self.time_floor).map_err(|_| ClientGuardError::Corrupt)?;
+        checked_time(ConsensusTime {
+            seconds: self
+                .anchor_time
+                .seconds
+                .checked_add(TRUST_SECONDS)
+                .ok_or(ClientGuardError::Corrupt)?,
+            nanos: self.anchor_time.nanos,
+        })
+        .map_err(|_| ClientGuardError::Corrupt)?;
+        if self.time_floor < self.anchor_time {
+            return Err(ClientGuardError::Corrupt.into());
+        }
+        Ok(())
+    }
+    fn decode(raw: &[u8], identity: &ChainIdentity) -> Result<Self> {
+        if raw.len() > super::guard_store::MAX_PAYLOAD_BYTES {
+            return Err(ClientGuardError::Limit.into());
+        }
+        let record: Self = serde_json::from_slice(raw).map_err(|_| ClientGuardError::Corrupt)?;
+        record.validate(identity)?;
+        if record.encode()?.as_slice() != raw {
+            return Err(ClientGuardError::Corrupt.into());
+        }
+        Ok(record)
+    }
+    fn encode(&self) -> Result<Vec<u8>> {
+        let raw = serde_json::to_vec(self).map_err(|_| ClientGuardError::Corrupt)?;
+        if raw.len() > super::guard_store::MAX_PAYLOAD_BYTES {
+            return Err(ClientGuardError::Limit.into());
+        }
+        Ok(raw)
+    }
+    fn from_trust(trust: &ClientTrust, revision: u64, floor: ConsensusTime) -> Result<Self> {
+        let record = Self {
+            schema: RECORD_SCHEMA.into(),
+            revision,
+            identity: trust.identity.clone(),
+            anchor_height: trust.anchor.height,
+            anchor_hash: trust.anchor.hash,
+            anchor_time: trust.anchor.time,
+            state_height: trust.replay.ledger().height(),
+            state_hash: trust.replay.ledger().state_hash(),
+            time_floor: floor,
+        };
+        record.validate(&trust.identity)?;
+        Ok(record)
+    }
+    fn next_revision(&self) -> Result<u64> {
+        self.revision
+            .checked_add(1)
+            .ok_or_else(|| ClientGuardError::Limit.into())
+    }
+    fn same_facts(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.anchor_height == other.anchor_height
+            && self.anchor_hash == other.anchor_hash
+            && self.anchor_time == other.anchor_time
+            && self.state_height == other.state_height
+            && self.state_hash == other.state_hash
+    }
+    /// State hash covers the complete old F state, including its tree root.
+    /// Public BlockEvidence/report values never enter this private function.
+    fn enforce(
+        &self,
+        identity: &ChainIdentity,
+        replay: &VerifiedReplay,
+        anchor: Anchor,
+    ) -> Result<()> {
+        self.validate(identity)?;
+        if anchor.height < self.anchor_height {
+            return Err(ClientTrustError::Pin);
+        }
+        if anchor.height == self.anchor_height {
+            if anchor.hash != self.anchor_hash
+                || anchor.time != self.anchor_time
+                || replay.ledger().height() != self.state_height
+                || replay.ledger().state_hash() != self.state_hash
+            {
+                return Err(ClientTrustError::Pin);
+            }
+        } else {
+            let earlier = replay
+                .blocks()
+                .iter()
+                .find(|b| b.height == self.anchor_height)
+                .ok_or(ClientTrustError::Pin)?;
+            let state = replay
+                .blocks()
+                .iter()
+                .find(|b| b.height == self.state_height)
+                .ok_or(ClientTrustError::Pin)?;
+            if earlier.block_hash != self.anchor_hash
+                || earlier.consensus_time != Some(self.anchor_time)
+                || state.state_hash != self.state_hash
+            {
+                return Err(ClientTrustError::Pin);
+            }
+        }
+        Ok(())
+    }
+    fn check_pending(&self, pending: &Self) -> Result<()> {
+        if pending.identity != self.identity
+            || pending.time_floor < self.time_floor
+            || pending.anchor_height < self.anchor_height
+        {
+            return Err(ClientGuardError::Corrupt.into());
+        }
+        // Exact already-selected staged bytes are a retry, not another revision.
+        if self == pending {
+            return Ok(());
+        }
+        if pending.revision != self.next_revision()? {
+            return Err(ClientGuardError::Corrupt.into());
+        }
+        if pending.anchor_height == self.anchor_height && !self.same_facts(pending) {
+            return Err(ClientGuardError::Corrupt.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ContinuityReceipt {
+    schema: &'static str,
+    revision: u64,
+    durable_time_floor: ConsensusTime,
+}
+
+/// Retain valid sampled progress for a completed refusal. A transient final
+/// success sample is deliberately not claimed durable; its report uses committed C.
+struct FloorClock<'a, C: ClientClock> {
+    source: &'a mut C,
+    floor: Option<ConsensusTime>,
+    high: Option<ConsensusTime>,
+}
+impl<C: ClientClock> ClientClock for FloorClock<'_, C> {
+    fn now(&mut self) -> Result<ConsensusTime> {
+        let now = checked_time(self.source.now()?)?;
+        if self.floor.is_some_and(|t| now < t) || self.high.is_some_and(|t| now < t) {
+            return Err(ClientTrustError::ClockRollback);
+        }
+        self.high = Some(now);
+        Ok(now)
+    }
+}
+fn retain_clock(
+    files: &mut ClientGuardFiles,
+    selected: &mut Record,
+    high: Option<ConsensusTime>,
+) -> Result<()> {
+    if let Some(time) = high {
+        if time > selected.time_floor {
+            let mut next = selected.clone();
+            next.revision = selected.next_revision()?;
+            next.time_floor = time;
+            files.select(&next.encode()?)?;
+            *selected = next;
+        } else {
+            // Re-entry can follow a selection whose directory sync was
+            // uncertain. Equal floor still needs a durable acknowledgment;
+            // with no stage this only resyncs the identical selected bytes.
+            files.recover_exact(&selected.encode()?)?;
+        }
+    }
+    Ok(())
+}
+
+fn require_fresh_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(ClientGuardError::Existing.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ClientGuardError::Io(error).into()),
+    }
+}
+fn refuse<T>(
+    files: &mut ClientGuardFiles,
+    selected: &mut Record,
+    high: Option<ConsensusTime>,
+    error: ClientTrustError,
+) -> Result<T> {
+    // A storage failure takes precedence over promising durable refusal progress.
+    retain_clock(files, selected, high)?;
+    Err(error)
+}
+
+/// Each call opens fresh ownership, requires an independent pin and internally
+/// verifies native history. No guard bytes instantiate ClientTrust or a report.
+pub fn guarded_observe(
+    genesis: &ApplicationGenesis,
+    helper: &Path,
+    engine: &Path,
+    blocks: &Path,
+    pin: IndependentHeaderPin,
+    clock: &mut impl ClientClock,
+    deadline: Instant,
+    guard_path: &Path,
+    mode: GuardMode,
+) -> Result<CurrentObservation> {
+    let identity = ChainIdentity::from_genesis(genesis)?;
+    if mode == GuardMode::Create {
+        // An existing instance belongs to open/recovery, including its clock
+        // frontier. Refuse create before sampling any time for that instance.
+        require_fresh_path(guard_path)?;
+        let mut monitored = FloorClock {
+            source: clock,
+            floor: None,
+            high: None,
+        };
+        let verified: Result<(ClientTrust, CurrentObservation, Record)> = (|| {
+            let mut trust = ClientTrust::bootstrap(
+                genesis,
+                helper,
+                engine,
+                blocks,
+                pin,
+                &mut monitored,
+                deadline,
+            )?;
+            let report = trust.observe(&mut monitored)?;
+            let record = Record::from_trust(&trust, 1, report.evaluated_at)?;
+            Ok((trust, report, record))
+        })();
+        let (trust, report, record) = match verified {
+            Ok(value) => value,
+            Err(error) => {
+                // If another creator won while verification ran, report the
+                // existing-instance boundary rather than a completed trust
+                // refusal whose clock was never committed to that instance.
+                require_fresh_path(guard_path)?;
+                return Err(error);
+            }
+        };
+        // Exclusive creation follows all independent verification and P8 checks.
+        let files = ClientGuardFiles::create(guard_path, &record.encode()?)?;
+        return finish(files, record, trust, report, &mut monitored);
+    }
+
+    let mut files = ClientGuardFiles::open(guard_path)?;
+    let retained = files
+        .selected()
+        .map(|raw| Record::decode(raw, &identity))
+        .transpose()?;
+    let staged = files
+        .pending()
+        .map(|raw| Record::decode(raw, &identity))
+        .transpose()?;
+    if let (Some(old), Some(pending)) = (&retained, &staged) {
+        old.check_pending(pending)?;
+    }
+    if staged.is_some() && mode != GuardMode::Recover {
+        return Err(ClientGuardError::Recovery.into());
+    }
+    if retained.is_none() && staged.is_none() {
+        return Err(ClientGuardError::Missing.into());
+    }
+    if retained.is_none() && staged.as_ref().is_some_and(|r| r.revision != 1) {
+        return Err(ClientGuardError::Corrupt.into());
+    }
+    let floor = staged
+        .as_ref()
+        .map(|r| r.time_floor)
+        .into_iter()
+        .chain(retained.as_ref().map(|r| r.time_floor))
+        .max();
+    let mut monitored = FloorClock {
+        source: clock,
+        floor,
+        high: None,
+    };
+
+    let (mut selected, mut trust) = if mode == GuardMode::Recover && staged.is_some() {
+        let exact = staged
+            .as_ref()
+            .or(retained.as_ref())
+            .ok_or(ClientGuardError::Missing)?;
+        if pin.identity != identity
+            || pin.header_height != exact.anchor_height
+            || pin.header_hash != exact.anchor_hash
+        {
+            return Err(ClientGuardError::Recovery.into());
+        }
+        let before = monitored.now()?;
+        // Historical verification can resolve exact staged constraint bytes even
+        // after expiry. It cannot grant current authority: finish_bootstrap and
+        // observe still enforce every P8 freshness check after durable recovery.
+        let verified = ClientTrust::verify_pin(genesis, helper, engine, blocks, &pin, deadline);
+        let (replay, anchor) = match verified {
+            Ok(value) => value,
+            Err(_) => return Err(ClientGuardError::Uncertain.into()),
+        };
+        if exact.enforce(&identity, &replay, anchor).is_err()
+            || retained
+                .as_ref()
+                .is_some_and(|old| old.enforce(&identity, &replay, anchor).is_err())
+        {
+            return Err(ClientGuardError::Uncertain.into());
+        }
+        let mut selected = exact.clone();
+        files.recover_exact(&selected.encode()?)?;
+        let result =
+            ClientTrust::finish_bootstrap(identity, replay, anchor, before, &mut monitored);
+        let trust = match result {
+            Ok(value) => value,
+            Err(error) => return refuse(&mut files, &mut selected, monitored.high, error),
+        };
+        (selected, trust)
+    } else {
+        let mut selected = retained.ok_or(ClientGuardError::Missing)?;
+        if mode == GuardMode::Recover
+            && (pin.identity != identity
+                || pin.header_height != selected.anchor_height
+                || pin.header_hash != selected.anchor_hash)
+        {
+            return Err(ClientGuardError::Recovery.into());
+        }
+        // With no actual stage, exact recovery is a normal fresh verification
+        // attempt. Its failures retain valid clock progress like normal open.
+        let result = ClientTrust::bootstrap(
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            &mut monitored,
+            deadline,
+        );
+        let trust = match result {
+            Ok(value) => value,
+            Err(error) => return refuse(&mut files, &mut selected, monitored.high, error),
+        };
+        if let Err(error) = selected.enforce(&identity, &trust.replay, trust.anchor) {
+            return refuse(&mut files, &mut selected, monitored.high, error);
+        }
+        (selected, trust)
+    };
+    let report = match trust.observe(&mut monitored) {
+        Ok(value) => value,
+        Err(error) => return refuse(&mut files, &mut selected, monitored.high, error),
+    };
+    let next = Record::from_trust(&trust, selected.next_revision()?, report.evaluated_at)?;
+    files.select(&next.encode()?)?;
+    finish(files, next, trust, report, &mut monitored)
+}
+
+fn finish<C: ClientClock>(
+    mut files: ClientGuardFiles,
+    mut selected: Record,
+    mut trust: ClientTrust,
+    mut report: CurrentObservation,
+    clock: &mut FloorClock<'_, C>,
+) -> Result<CurrentObservation> {
+    // One transient check after durability. Its successful time is not the
+    // reported/committed evaluation C and does not trigger another fsync loop.
+    if let Err(error) = trust.observe(clock) {
+        return refuse(&mut files, &mut selected, clock.high, error);
+    }
+    report.continuity = Some(ContinuityReceipt {
+        schema: "cec-s07-client-continuity-v1",
+        revision: selected.revision,
+        durable_time_floor: selected.time_floor,
+    });
+    Ok(report)
+}
+
+#[cfg(test)]
+#[path = "client_continuity_tests.rs"]
+mod tests;

@@ -94,7 +94,7 @@ fn s06_p6_target_offline_retained_branch_and_archived_selection() {
     let lock = stage_target(
         &mut s,
         original.clone(),
-        original.units.atoms_and_carry().0 / 2,
+        original.units.units().unwrap().atoms_and_carry().0 / 2,
         id,
     );
     let selection = s.target_selection(id).unwrap().clone();
@@ -176,7 +176,7 @@ fn s06_p6_target_no_excess_return_horizon_and_role_gates() {
     let lock = stage_target(
         &mut s,
         original.clone(),
-        original.units.atoms_and_carry().0,
+        original.units.units().unwrap().atoms_and_carry().0,
         id,
     );
     s.finish_finalized(0, 0).unwrap();
@@ -219,8 +219,12 @@ fn s06_p6_target_no_excess_return_horizon_and_role_gates() {
         .identity;
     let operator = s.initial_metadata(self_id).unwrap();
     assert!(
-        s.requested_target_metadata(&operator, operator.units.atoms_and_carry().0, [94; 32])
-            .is_ok()
+        s.requested_target_metadata(
+            &operator,
+            operator.units.units().unwrap().atoms_and_carry().0,
+            [94; 32]
+        )
+        .is_ok()
     );
     let mut wrong = operator.clone();
     wrong.role = Role::Delegation;
@@ -249,7 +253,7 @@ fn s06_p6_target_optional_capacity_exact_fit_and_overflow() {
     let f = target_fixture();
     let mut s = f.state.clone();
     let input = s.initial_metadata(f.delegator).unwrap();
-    let target = input.units.atoms_and_carry().0 / 2;
+    let target = input.units.units().unwrap().atoms_and_carry().0 / 2;
     let id = scalar(91).bytes();
     let output = s
         .requested_target_metadata(&input, target, id)
@@ -338,4 +342,24 @@ fn s06_p6_target_accepted_commission_source_preserves_historical_prefix() {
         after.commission_materialized_units
     );
     assert_eq!(before.operator_units, after.operator_units);
+}
+
+// This checks a private-prefix selector with an intermediate above u128, not
+// an authenticated entitlement or permission to bypass per-origin exact splits.
+#[test]
+fn qn01_private_target_prefix_ceil_without_wide_product() {
+    let wide = cec_nam::dpos::MAX_CLAIM_SHARES;
+    let units = Shares::new(wide);
+    let (retained, withdrawn) =
+        target::select_private_target(Units::from_atoms(3).unwrap(), units, units, 1).unwrap();
+    assert_eq!(retained.get(), wide.div_ceil(3));
+    assert_eq!(retained.checked_add(withdrawn).unwrap(), units);
+    assert_eq!(
+        target::select_private_target(Units::ZERO, units, units, 1).unwrap(),
+        (units, Shares::ZERO)
+    );
+    assert_eq!(
+        target::select_private_target(Units::from_atoms(3).unwrap(), units, units, 0).unwrap(),
+        (Shares::ZERO, units)
+    );
 }

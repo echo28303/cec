@@ -11,6 +11,7 @@ use std::{
 mod controls;
 pub(super) mod current_local;
 pub(super) mod delivery;
+pub(crate) mod in_process;
 mod multi_routes;
 pub(super) mod preflight;
 mod publication;
@@ -1420,9 +1421,20 @@ impl Driver {
     }
     fn invoke_owner(&self, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
-        let mut plan = match self.sender.pair.capacity {
-            w::Capacity::DposI5LocalV1 => b"PNDRS17A\x07".to_vec(),
-            w::Capacity::S28LocalV1 => b"PNDRS17A\x06".to_vec(),
+        let mut plan = if let Some((root, session)) = pndr_mailbox::in_process::component_binding()
+        {
+            l::need(
+                self.sender.pair.capacity == w::Capacity::DposI5LocalV1 && (2..=5).contains(&role),
+            )?;
+            let mut plan = b"PNDRS17A\x08".to_vec();
+            path_blob(&mut plan, &root)?;
+            plan.extend(session);
+            plan
+        } else {
+            match self.sender.pair.capacity {
+                w::Capacity::DposI5LocalV1 => b"PNDRS17A\x07".to_vec(),
+                w::Capacity::S28LocalV1 => b"PNDRS17A\x06".to_vec(),
+            }
         };
         plan.push(role);
         path_blob(&mut plan, &self.sender.original)?;
@@ -1481,6 +1493,9 @@ impl Driver {
         }
         let fd = self.owner_worker.as_raw_fd();
         let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+        if let Some((root, session)) = pndr_mailbox::in_process::component_binding() {
+            command.arg("--in-process").arg(root).arg(hex_id(&session));
+        }
         command
             .arg(input)
             .env_clear()
@@ -2535,8 +2550,7 @@ impl Driver {
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         let capacity_diagnostic = (self.sender.pair.capacity == w::Capacity::DposI5LocalV1
             || s30::is_nam_replacement(self))
-            && op == 45
-            && body.get(32) == Some(&35);
+            && (op == 35 || (op == 45 && body.get(32) == Some(&35)));
         let _capacity_scope = capacity_diagnostic.then(preflight::Scope::enter);
         let timed = self.replacement.is_none()
             && l::current_local_root(&self.sender.work).is_some_and(|root| s30::is_root(&root));
@@ -2730,9 +2744,16 @@ impl Driver {
                     eprintln!("S17_ESCAPE_STAGE=1");
                     Error::Invalid
                 })?;
+                let started = Instant::now();
                 let coverage =
                     multi_routes::coverage(self, intent.obligation, intent.command, intent.until)
                         .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=2"))?;
+                if pndr_mailbox::in_process::component_binding().is_some() {
+                    eprintln!(
+                        "S07_QN01_STAGE fresh_coverage_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                }
                 if coverage != intent.coverage {
                     eprintln!("S17_ESCAPE_STAGE=3");
                     return Err(Error::ImmutableConflict);
@@ -2741,6 +2762,7 @@ impl Driver {
                     .writer
                     .as_ref()
                     .ok_or(Error::Denied)?;
+                let started = Instant::now();
                 let response = self
                     .sender
                     .call(
@@ -2751,6 +2773,12 @@ impl Driver {
                         body,
                     )
                     .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=4"))?;
+                if pndr_mailbox::in_process::component_binding().is_some() {
+                    eprintln!(
+                        "S07_QN01_STAGE durable_escape_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                }
                 if self.lose_escape_ack {
                     self.lose_escape_ack = false;
                     self.omit_reply = true;

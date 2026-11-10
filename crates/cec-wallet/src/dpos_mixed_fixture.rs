@@ -288,6 +288,12 @@ fn signed_public_files(root: &Path, height: u64) -> crate::Result<BTreeMap<Strin
     Ok(files)
 }
 
+#[derive(Clone, Copy)]
+enum AdminMode {
+    None,
+    Retire,
+    Rotate,
+}
 pub(super) struct Core {
     pub ledger: Ledger,
     pub initial: Ledger,
@@ -303,6 +309,8 @@ pub(super) struct Core {
     journal: Vec<(BlockContext, Vec<Vec<u8>>, NativeBlockInput)>,
     pub state_hashes: BTreeMap<u64, [u8; 32]>,
     signed: Option<SignedState>,
+    rotation_successor: Option<SigningKey>,
+    operator_admins: BTreeMap<[u8; 32], SigningKey>,
 }
 
 pub(super) fn field(n: u64) -> FieldBytes {
@@ -347,6 +355,163 @@ fn active_writer_count(roster: &Roster) -> usize {
 }
 
 impl Core {
+    /// Real protected owner initialization from this component's independently
+    /// authenticated genesis and signed public inputs. This never converts the
+    /// fixture's public replay into a private authority capability.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn protected_owner(
+        &self,
+        root: &Path,
+        seed: [u8; 32],
+    ) -> (
+        crate::wallet_v2::WalletV2,
+        cec_abci::incremental::VerifiedIncremental,
+    ) {
+        self.protected_owner_at(root, seed, self.ledger.height())
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn protected_owner_at(
+        &self,
+        root: &Path,
+        seed: [u8; 32],
+        height: u64,
+    ) -> (
+        crate::wallet_v2::WalletV2,
+        cec_abci::incremental::VerifiedIncremental,
+    ) {
+        assert!(height <= self.ledger.height());
+        let signed = self.signed.as_ref().expect("signed component");
+        let engine = signed.public_root.join("engine-genesis.json");
+        let blocks = signed.public_root.join("blocks");
+        let pages = root.join("public-pages");
+        crate::pndr_import_history::create_fresh_local_network_until(
+            &root.join("wallet"),
+            &root.join("keyring"),
+            zeroize::Zeroizing::new(seed),
+            &signed.genesis,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &signed.helper,
+                engine_genesis: &engine,
+                blocks: &blocks,
+                pages: &pages,
+            },
+            height,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(120),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn advance_protected_owner(
+        &self,
+        root: &Path,
+        wallet: &mut crate::wallet_v2::WalletV2,
+    ) -> cec_abci::incremental::VerifiedIncremental {
+        let signed = self.signed.as_ref().expect("signed component");
+        crate::pndr_import_history::advance_until(
+            wallet,
+            &signed.genesis,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &signed.helper,
+                engine_genesis: &signed.public_root.join("engine-genesis.json"),
+                blocks: &signed.public_root.join("blocks"),
+                pages: &root.join("public-pages"),
+            },
+            self.ledger.height(),
+            Instant::now() + Duration::from_secs(120),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn reopen_protected_owner(
+        &self,
+        root: &Path,
+    ) -> (
+        crate::wallet_v2::WalletV2,
+        cec_abci::incremental::VerifiedIncremental,
+    ) {
+        let signed = self.signed.as_ref().expect("signed component");
+        crate::pndr_import_history::reopen(
+            &root.join("wallet"),
+            &root.join("keyring"),
+            &signed.genesis,
+            &root.join("public-pages"),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn signed_genesis(&self) -> &ApplicationGenesis {
+        &self.signed.as_ref().expect("signed component").genesis
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn restore_protected_owner(
+        &self,
+        root: &Path,
+        wallet: &crate::wallet_v2::WalletV2,
+    ) -> cec_abci::incremental::VerifiedIncremental {
+        cec_abci::incremental::VerifiedIncremental::restore(
+            self.signed_genesis(),
+            wallet.store.joint_head().unwrap(),
+            &root.join("public-pages"),
+        )
+        .unwrap()
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn reopen_published_owner(
+        &self,
+        root: &Path,
+        identity: cec_core::Id,
+        authority: Arc<cec_abci::pndr_publication::Authority>,
+    ) -> (
+        crate::wallet_v2::WalletV2,
+        cec_abci::incremental::VerifiedIncremental,
+    ) {
+        let signed = self.signed.as_ref().unwrap();
+        crate::pndr_import_history::reopen_publication_with_history(
+            &root.join("wallet/indexed-objects-v2"),
+            &root.join("keyring"),
+            identity,
+            &signed.genesis,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &signed.helper,
+                engine_genesis: &signed.public_root.join("engine-genesis.json"),
+                blocks: &signed.public_root.join("blocks"),
+                pages: &root.join("public-pages"),
+            },
+            authority,
+        )
+        .unwrap()
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn verify_guarded_owner(
+        &self,
+        guarded: super::pndr_recovery::GuardedJointRecovery,
+        destination: &Path,
+    ) -> super::pndr_recovery::HistoryBoundJointRecovery {
+        let signed = self.signed.as_ref().unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(destination)
+            .unwrap();
+        // All monetary history comes from the archive's complete source closure.
+        // Genesis and the verifier are independently selected; no source cache,
+        // wallet or private opening is available to this importer.
+        guarded
+            .verify_history(
+                &signed.genesis,
+                &destination.join("public"),
+                &signed.helper,
+                &signed.public_root.join("engine-genesis.json"),
+                &destination.join("no-external-blocks"),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(120),
+            )
+            .unwrap()
+    }
+
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
         Self::new_mode(
             root, own, foreign, false, false, false, false, false, false, None,
@@ -519,6 +684,95 @@ impl Core {
         s07_principal: u64,
         s07_self_bond: u64,
     ) -> Self {
+        Self::new_mode_with_admin(
+            root,
+            own,
+            foreign,
+            delegation,
+            reserve,
+            inactive,
+            move_mode,
+            fee_funding,
+            entry,
+            s07,
+            s07_principal,
+            s07_self_bond,
+            AdminMode::None,
+        )
+    }
+    /// Same specialized signed fixture and clocks, fresh identities and format.
+    pub fn new_s08(root: &Path, old: FieldBytes, later: FieldBytes, operator: FieldBytes) -> Self {
+        Self::new_mode_with_admin(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            1,
+            100_000_000,
+            AdminMode::Retire,
+        )
+    }
+    pub fn new_s08_rotation(
+        root: &Path,
+        old: FieldBytes,
+        later: FieldBytes,
+        operator: FieldBytes,
+    ) -> Self {
+        Self::new_mode_with_admin(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            1,
+            100_000_000,
+            AdminMode::Rotate,
+        )
+    }
+    fn new_mode_with_admin(
+        root: &Path,
+        own: FieldBytes,
+        foreign: FieldBytes,
+        delegation: bool,
+        reserve: bool,
+        inactive: bool,
+        move_mode: bool,
+        fee_funding: bool,
+        entry: bool,
+        s07: Option<FieldBytes>,
+        s07_principal: u64,
+        s07_self_bond: u64,
+        admin: AdminMode,
+    ) -> Self {
+        let retirement = matches!(admin, AdminMode::Retire);
+        let rotation = matches!(admin, AdminMode::Rotate);
+        let rotation_successor = if rotation {
+            let mut seed = [0; 32];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
+            let key = SigningKey::from_bytes(&seed);
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(root.join("successor-consensus.key"))
+                .unwrap();
+            file.write_all(&seed).unwrap();
+            file.sync_all().unwrap();
+            Some(key)
+        } else {
+            None
+        };
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
             .collect::<Vec<_>>();
@@ -584,7 +838,7 @@ impl Core {
         } else {
             100_000_000
         };
-        let allocations = [
+        let mut allocations = vec![
             Allocation {
                 asset: NATIVE,
                 ordinal: 0,
@@ -610,6 +864,15 @@ impl Core {
                 owner: owner(field(44)),
             },
         ];
+        if retirement {
+            allocations[2].amount -= 10;
+            allocations.push(Allocation {
+                asset: NATIVE,
+                ordinal: 4,
+                amount: 10,
+                owner: owner(s07.expect("S08 liquid fixture owner")),
+            });
+        }
         let allocation_bytes = supply::encode_allocations(&allocations).unwrap();
         let input = GenesisConfig {
             bootstrap: &bootstrap,
@@ -647,6 +910,11 @@ impl Core {
             instructions: vec![],
             finalizer_signature: [0; 64],
         };
+        if retirement {
+            plan.config
+                .classes
+                .push(gp::AllocationClass::PublicRecipient);
+        }
         let rc = plan
             .registration_context(
                 ordinary.allocations(),
@@ -682,6 +950,33 @@ impl Core {
                 .collect::<Vec<_>>()
         } else {
             vec![]
+        };
+        let operator_admins = if retirement || rotation {
+            order
+                .iter()
+                .map(|(pool, admin, _)| {
+                    let path = root.join(format!(
+                        "{}-{}.key",
+                        if rotation {
+                            "operator-admin"
+                        } else {
+                            "retirement-admin"
+                        },
+                        hex::encode(pool)
+                    ));
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                        .unwrap();
+                    file.write_all(&admin.to_bytes()).unwrap();
+                    file.sync_all().unwrap();
+                    (*pool, admin.clone())
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
         };
         for (rank, (_, operator, consensus)) in order.into_iter().enumerate() {
             let paused = inactive && rank == 1;
@@ -806,10 +1101,10 @@ impl Core {
         let g = Genesis::authenticate(&bytes, &trust).unwrap();
         let roster = g.partition().pools().iter().filter(|p| p.selected).zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
         let descriptor = cj::encode(&serde_json::json!({
-            "schema_version":if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
+            "schema_version":if rotation {"cec-network-dpos-s08-rotation-core-v1"} else if retirement {"cec-network-dpos-s08-retirement-core-v1"} else if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
             "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},
-            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
+            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if rotation {cec_ledger::staking::rotation_profile()} else if retirement {cec_ledger::staking::s08_profile()} else if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
         })).unwrap();
         let trust = InitializationTrust {
             genesis: trust,
@@ -860,13 +1155,43 @@ impl Core {
             })).collect::<Vec<_>>();
             let mut driver =
                 SignedDriver::with_timeout(&binary, &public_root, Duration::from_secs(1200));
-            let init = driver.call(serde_json::json!({"op":"init", "chain_id":unbound.chain_id(), "app_state_hex":hex::encode(app.encode().unwrap()), "app_hash_hex":hex::encode(unbound.state_hash()), "validators":validators}));
+            let mut init_request = serde_json::json!({"op":"init", "chain_id":unbound.chain_id(), "app_state_hex":hex::encode(app.encode().unwrap()), "app_hash_hex":hex::encode(unbound.state_hash()), "validators":validators});
+            if let Some(key) = &rotation_successor {
+                init_request["successor_seed_hex"] = serde_json::json!(hex::encode(key.to_bytes()));
+                for old in &native_signers {
+                    let mut file = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(root.join(format!(
+                            "native-consensus-{}.key",
+                            hex::encode(old.verifying_key().to_bytes())
+                        )))
+                        .unwrap();
+                    file.write_all(&old.to_bytes()).unwrap();
+                    file.sync_all().unwrap();
+                }
+            }
+            let init = driver.call(init_request);
+            if let Some(key) = &rotation_successor {
+                assert_eq!(
+                    init["successor_public_key_hex"],
+                    hex::encode(key.verifying_key().to_bytes())
+                );
+            }
             drop(native_signers);
             let engine_sha = hex::decode(init["genesis_sha256"].as_str().unwrap())
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let genesis = ApplicationGenesis::load_s07_component(
+            let load = if rotation {
+                ApplicationGenesis::load_rotation_component
+            } else if retirement {
+                ApplicationGenesis::load_s08_component
+            } else {
+                ApplicationGenesis::load_s07_component
+            };
+            let genesis = load(
                 &helper,
                 &public_root.join("engine-genesis.json"),
                 &public_root.join("blocks"),
@@ -949,6 +1274,8 @@ impl Core {
             journal: vec![],
             state_hashes: BTreeMap::new(),
             signed,
+            operator_admins,
+            rotation_successor,
         }
     }
     /// Observe only the completed S07 33-block component. Replay the public
@@ -963,10 +1290,48 @@ impl Core {
     pub fn observe_s07_p4_obstruction(source: &Path, root: &Path) -> Self {
         Self::observe_s07_prefix(source, root, 11, 12)
     }
+    /// Finish P10 public verification after a collector failure, preserving its
+    /// completed financial history. Never open a signer, owner or writer store.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_p10(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 11, 12)
+    }
+    /// P12's saved F11 cut and signed H12, read from public files only.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_p12(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 11, 12)
+    }
+    #[cfg(feature = "local-fault-tests")]
+    pub fn signed_replay(&self) -> &VerifiedReplay {
+        self.signed
+            .as_ref()
+            .expect("signed component")
+            .replay
+            .as_ref()
+            .unwrap()
+    }
+    /// Observe the completed QN01 financial component without reopening any
+    /// validator writer or producing another signature, proof or payment.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_qn01(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 15, 15)
+    }
+    /// Observe the failed sender-join prefix, without opening any signer.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_qn01_sender_prefix(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 5, 5)
+    }
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_qn01_sender_confirmation(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 7, 7)
+    }
     #[cfg(feature = "local-fault-tests")]
     fn observe_s07_prefix(source: &Path, root: &Path, height: u64, files_height: u64) -> Self {
         use sha2::{Digest, Sha256};
-        assert!(matches!((height, files_height), (33, 33) | (11, 12)));
+        assert!(matches!(
+            (height, files_height),
+            (33, 33) | (11, 12) | (15, 15) | (5, 5) | (7, 7)
+        ));
         for name in ["descriptor.json", "genesis.bin", "pins.json"] {
             std::fs::write(
                 root.join(name),
@@ -999,7 +1364,22 @@ impl Core {
         )
         .unwrap();
         assert!(unbound.descriptor().dpos_s07_core());
-        let genesis = ApplicationGenesis::load_s07_component(
+        let load = if unbound
+            .descriptor()
+            .staking_config()
+            .is_some_and(|c| c.rotation())
+        {
+            ApplicationGenesis::load_rotation_component
+        } else if unbound
+            .descriptor()
+            .staking_config()
+            .is_some_and(|c| c.retirement())
+        {
+            ApplicationGenesis::load_s08_component
+        } else {
+            ApplicationGenesis::load_s07_component
+        };
+        let genesis = load(
             &helper,
             &public_root.join("engine-genesis.json"),
             &public_root.join("blocks"),
@@ -1104,6 +1484,8 @@ impl Core {
             root: root.to_path_buf(),
             journal: vec![],
             state_hashes,
+            rotation_successor: None,
+            operator_admins: BTreeMap::new(),
             signed: Some(SignedState {
                 driver: None,
                 genesis,
@@ -1249,7 +1631,66 @@ impl Core {
             journal,
             state_hashes,
             signed: None,
+            rotation_successor: None,
+            operator_admins: BTreeMap::new(),
         }
+    }
+    pub fn rotation_request(&self, pool: [u8; 32]) -> cec_nam::dpos::admin::Rotate {
+        let state = self.ledger.staking().unwrap();
+        assert!(state.config().rotation());
+        let old = self
+            .initial
+            .staking()
+            .unwrap()
+            .consensus_at(pool, 1)
+            .unwrap()
+            .unwrap();
+        let new = self.rotation_successor.as_ref().unwrap();
+        let mut request_id = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request_id);
+        let mut r = cec_nam::dpos::admin::Rotate {
+            context: self.ledger.descriptor().retirement_context(state),
+            pool,
+            old_key: old,
+            new_key: new.verifying_key().to_bytes(),
+            request_id,
+            sequence: 1,
+            admin_signature: [0; 64],
+            possession: [0; 64],
+        };
+        r.admin_signature = self.operator_admins[&pool]
+            .sign(&r.admin_message().unwrap())
+            .to_bytes();
+        r.possession = new.sign(&r.possession_message().unwrap()).to_bytes();
+        r
+    }
+    pub fn retirement_request(&self, pool: [u8; 32]) -> cec_nam::dpos::admin::Retire {
+        let state = self.ledger.staking().unwrap();
+        assert!(state.config().retirement());
+        let registration = &self
+            .ledger
+            .descriptor()
+            .nam_genesis()
+            .partition()
+            .pools()
+            .iter()
+            .find(|p| p.registration.pool == pool)
+            .unwrap()
+            .registration;
+        let mut request_id = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request_id);
+        let mut request = cec_nam::dpos::admin::Retire {
+            context: self.ledger.descriptor().retirement_context(state),
+            pool,
+            consensus: registration.consensus,
+            request_id,
+            sequence: 1,
+            signature: [0; 64],
+        };
+        request.signature = self.operator_admins[&pool]
+            .sign(&request.message().unwrap())
+            .to_bytes();
+        request
     }
     pub fn share(&self, pool: [u8; 32], secret: FieldBytes) -> Witness {
         let s = self.ledger.staking().unwrap();
@@ -1378,8 +1819,70 @@ impl Core {
         evidence: Option<SignedEvidence<'_>>,
         interrupt: bool,
     ) {
-        let started = Instant::now();
+        self.apply_signed_selected(candidate, seconds, nanos, evidence, None, interrupt);
+    }
+
+    /// P10 materializes and verifies public misconduct before delayed inclusion.
+    /// This does not insert a verdict or produce a Rust authority token.
+    pub fn materialize_signed_evidence(
+        &mut self,
+        evidence: SignedEvidence<'_>,
+    ) -> serde_json::Value {
+        self.signed
+            .as_mut()
+            .expect("S07 signed mode")
+            .driver
+            .as_mut()
+            .expect("fixture still live")
+            .call(serde_json::json!({
+                "op":"materialize_evidence", "evidence_case":evidence.case,
+                "reference_height":evidence.reference_height,
+                "duplicate_consensus_hex":evidence.duplicate_consensus.map(hex::encode),
+            }))
+    }
+
+    /// Include exactly the previously materialized canonical proof, not a newly
+    /// constructed backdated proof. The ordinary verifier still owns admission.
+    pub fn apply_signed_retained_at(
+        &mut self,
+        candidate: &Candidate,
+        seconds: u64,
+        nanos: u32,
+        native_evidence_hash: [u8; 32],
+        interrupt: bool,
+    ) -> serde_json::Value {
+        self.apply_signed_selected(
+            Some(candidate),
+            seconds,
+            nanos,
+            None,
+            Some(native_evidence_hash),
+            interrupt,
+        )
+    }
+
+    fn apply_signed_selected(
+        &mut self,
+        candidate: Option<&Candidate>,
+        seconds: u64,
+        nanos: u32,
+        evidence: Option<SignedEvidence<'_>>,
+        retained: Option<[u8; 32]>,
+        interrupt: bool,
+    ) -> serde_json::Value {
         let entries = self.certified_entries(candidate);
+        self.apply_signed_entries_at(entries, seconds, nanos, evidence, retained, interrupt)
+    }
+    pub fn apply_signed_entries_at(
+        &mut self,
+        entries: Vec<Vec<u8>>,
+        seconds: u64,
+        nanos: u32,
+        evidence: Option<SignedEvidence<'_>>,
+        retained: Option<[u8; 32]>,
+        interrupt: bool,
+    ) -> serde_json::Value {
+        let started = Instant::now();
         let height = self.ledger.height() + 1;
         // Fixture vectors retain genesis-key order. Zero removes an original
         // key; it never fabricates a minimum power or permits an unknown key.
@@ -1407,13 +1910,44 @@ impl Core {
                 })
                 .collect::<Vec<_>>()
         };
-        let current = powers(height);
-        let next = powers(height + 1);
+        let rotation = self.ledger.staking().unwrap().config().rotation();
+        let current = if rotation { vec![] } else { powers(height) };
+        let next = if rotation { vec![] } else { powers(height + 1) };
+        let keyed = |at| {
+            let mut values = self
+                .ledger
+                .staking()
+                .unwrap()
+                .authority_at(at)
+                .unwrap()
+                .into_iter()
+                .map(|p| NativePower {
+                    consensus: p.consensus,
+                    power: p.power,
+                })
+                .collect::<Vec<_>>();
+            values.sort_by_key(|p| p.consensus);
+            values
+        };
+        let keyed_current = if rotation { keyed(height) } else { vec![] };
+        let keyed_next = if rotation { keyed(height + 1) } else { vec![] };
+        let keyed_previous = if rotation {
+            keyed(if height == 1 { 1 } else { height - 1 })
+        } else {
+            vec![]
+        };
         let signed = self.signed.as_mut().expect("S07 signed mode");
         let mut request = SignedBlockRequest::new(height, self.ledger.state_hash(), &entries);
-        request.current_powers = Some(&current);
-        request.next_powers = Some(&next);
+        if rotation {
+            request.previous_validators = Some(&keyed_previous);
+            request.current_validators = Some(&keyed_current);
+            request.next_validators = Some(&keyed_next);
+        } else {
+            request.current_powers = Some(&current);
+            request.next_powers = Some(&next);
+        }
         request.time = Some((seconds, nanos));
+        request.retained_evidence_hash = retained;
         if let Some(evidence) = evidence {
             request.evidence_case = evidence.case;
             request.reference_height = Some(evidence.reference_height);
@@ -1512,6 +2046,7 @@ impl Core {
             stage_started.elapsed().as_millis(),
             started.elapsed().as_millis()
         );
+        answer
     }
 
     /// One signed empty suffix whose application is expected to fail. Keep the
@@ -1804,6 +2339,13 @@ impl Core {
         assert_eq!(old_writers.len(), active_writer_count(&old));
         assert_eq!(new_writers.len(), active_writer_count(&new));
         let transition = old_writers[0].handover_transition().unwrap();
+        if self.signed.is_some() {
+            eprintln!(
+                "S07 financial_handover old={old_height} new={new_height} reports={} acknowledgements={}",
+                old_writers.len(),
+                new_writers.len()
+            );
+        }
         let reports = old_writers
             .iter()
             .map(|w| w.seal_financial(&transition).unwrap())
@@ -1979,7 +2521,14 @@ impl Core {
             },
             descriptor: cec_ledger::descriptor_digest(initial.bytes()),
         };
-        let imported = ApplicationGenesis::load_s07_component(
+        let load = if initial.staking_config().is_some_and(|c| c.rotation()) {
+            ApplicationGenesis::load_rotation_component
+        } else if initial.staking_config().is_some_and(|c| c.retirement()) {
+            ApplicationGenesis::load_s08_component
+        } else {
+            ApplicationGenesis::load_s07_component
+        };
+        let imported = load(
             &signed.helper,
             &directory.join("engine-genesis.json"),
             &directory.join("blocks"),
@@ -2445,3 +2994,18 @@ pub(super) fn stage_child() -> bool {
     assert_eq!(writer.snapshot().unwrap().state_hash(), ledger.state_hash());
     std::process::exit(73);
 }
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_s08_retirement_tests.rs"]
+mod s08_retirement_tests;
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_s08_rotation_tests.rs"]
+mod s08_rotation_tests;

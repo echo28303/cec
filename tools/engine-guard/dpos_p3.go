@@ -22,7 +22,7 @@ const swapsS04Profile = "968a4e68738f477c14daefefb0b3dddc338fb4be1d32c20e9c81bc2
 
 const dposS06Profile = "7a2ae76220e95f0ca91ad3cd6234b697ed0b53a5502e4dc3704ba5e6bdabffde"
 
-const dposS07Profile = "33179f94119c324234d91e64f1ff12428e82c229ce14c7c8ed3b9c04c4ae77c7"
+const dposS07Profile = "0a9eba0c778daede235681cb10439fbe4a9167146fd83c8444c5354fe5b6f2cb"
 
 const namS12Profile = "c8bdc86927bd1bbb08e22e8a629e4b5a5fa92c215a546cf5b825ea832f99a866"
 

@@ -1462,6 +1462,8 @@ mod s13;
 
 #[path = "s17_coordinator/mod.rs"]
 mod s17;
+pub use s17::in_process::{InProcessCoordinator, Inputs as InProcessInputs};
+
 pub fn s17_main() {
     s17::main()
 }

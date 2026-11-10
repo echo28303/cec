@@ -27,7 +27,7 @@ pub(crate) fn prepare_dpos_move_request(
     state: &State,
     secret: FieldBytes,
     input: Claim,
-    units: Units,
+    units: impl Into<cec_nam::dpos::Shares>,
     destination: Id,
     context: Id,
     native_root: Id,

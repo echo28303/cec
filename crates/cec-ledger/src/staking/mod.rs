@@ -9,10 +9,13 @@ mod monetary;
 mod monetary_capacity;
 mod monetary_state;
 mod participation;
+mod pr01;
 mod redelegation;
 mod registry;
 mod reserve;
+mod retirement;
 mod rewards;
+mod rotation;
 mod scheduler;
 mod target;
 #[cfg(test)]
@@ -21,7 +24,7 @@ mod tests;
 pub use accountant::ClaimEffects;
 use cec_nam::{
     Id, digest,
-    dpos::{Class, Metadata, Pool, Reject, Result, Units},
+    dpos::{Class, Metadata, Pool, Reject, Result, Shares, Units},
     genesis::{Genesis, Trust},
     genesis_partition::{Entitlement, Role},
     note::FieldBytes,
@@ -35,12 +38,14 @@ pub use evidence::{
 };
 pub use monetary_state::MonetaryAssessment;
 pub use participation::{ParticipationSlot, ParticipationWindow};
-pub use redelegation::{MoveQuote, MoveResult};
+pub use redelegation::{MoveActivation, MoveQuote, MoveRefusal, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
+pub use retirement::{RetirementReceipt, pr01_h_profile, s08_profile};
 pub use rewards::{
     CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
 };
+pub use rotation::{RotationReceipt, rotation_profile};
 pub use scheduler::{
     BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitDimension, ExitResult,
     ObservedEvidence, PoolAccrual as PoolFunding, TerminalHalt, TerminalHaltReason,
@@ -50,6 +55,7 @@ pub use target::{TargetSelection, select_target_units};
 
 pub const MAX_CLAIMS: usize = 4096;
 pub const MAX_BLOCKS: usize = cec_core::pndr_s28_capacity::DposI5Local::MAX_NATIVE_HEIGHT as usize;
+const _: () = assert!(MAX_BLOCKS <= cec_nam::dpos::MAX_CLAIMS);
 pub const EPOCH: u64 = 240;
 pub const TRUST_SECONDS: u64 = 432000;
 pub const EVIDENCE_SECONDS: u64 = 518400;
@@ -66,10 +72,20 @@ pub struct Config {
     pub local_profile: Id,
 }
 impl Config {
+    /// Explicit finite allowlist; never infer economics from committee size.
+    pub fn pr01_h(self) -> bool {
+        pr01_h_profile(self.local_profile)
+    }
+    pub fn rotation(self) -> bool {
+        self.local_profile == rotation_profile()
+    }
+    pub fn retirement(self) -> bool {
+        self.local_profile == s08_profile()
+    }
     /// Epoch cadence is authenticated by the selected local profile identity.
     /// Selected fast profiles use five blocks; others retain 240 blocks.
     pub fn epoch_blocks(self) -> u64 {
-        if self.local_profile == s07_profile() {
+        if self.pr01_h() {
             5
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity() {
             cec_core::pndr_s28_capacity::SwapsS06Local::EPOCH_BLOCKS
@@ -80,7 +96,7 @@ impl Config {
         }
     }
     pub fn funded_entry(self) -> bool {
-        self.local_profile == s07_profile()
+        self.pr01_h()
             || self.local_profile == funded_entry_core_profile()
             || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
     }
@@ -131,7 +147,7 @@ impl Config {
             || self.local_profile == reserve_core_profile()
     }
     fn commission_enabled(self) -> bool {
-        self.local_profile == s07_profile()
+        self.pr01_h()
             || self.local_profile == commission_core_profile()
             || self.financial_handover()
     }
@@ -147,7 +163,7 @@ impl Config {
             || self.protocol_minimum == 0
             || (self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && self.local_profile != commission_core_profile()
-                && self.local_profile != s07_profile()
+                && !self.pr01_h()
                 && !self.financial_handover()
                 && self.local_profile != cec_core::pndr_s28_capacity::DposP3Local::identity())
             || (self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
@@ -157,7 +173,7 @@ impl Config {
                     self.unbonding_seconds,
                 )
                 .is_none())
-            || (self.local_profile == s07_profile()
+            || (self.pr01_h()
                 && (self.trust_seconds != TRUST_SECONDS
                     || self.evidence_seconds != EVIDENCE_SECONDS
                     || self.unbonding_seconds != UNBONDING_SECONDS))
@@ -188,6 +204,8 @@ pub struct State {
     completion_unrequested: u32,
     requests: BTreeMap<Id, scheduler::Request>,
     entries: BTreeMap<Id, entry::EntryRecord>,
+    retirement: Option<RetirementReceipt>,
+    rotation: Option<RotationReceipt>,
     height: u64,
     seconds: u64,
     nanos: u32,
@@ -220,8 +238,8 @@ struct PoolAccount {
     minimum: u64,
     initial_assets: Units,
     pool: Pool,
-    operator: Units,
-    delegation: Units,
+    operator: Shares,
+    delegation: Shares,
     commission: rewards::Commission,
     held: Units,
     paid_native: u128,
@@ -232,14 +250,14 @@ struct PoolAccount {
     completion_carries: [u32; 2],
 }
 impl PoolAccount {
-    fn role_units(&self, role: Role) -> Units {
+    fn role_units(&self, role: Role) -> Shares {
         match role {
             Role::SelfBond => self.operator,
             Role::Delegation => self.delegation,
         }
     }
     /// One role debit for projection, effective execution and durable replay.
-    fn debit_role(&mut self, role: Role, units: Units) -> Result<()> {
+    fn debit_role(&mut self, role: Role, units: impl Into<Shares>) -> Result<()> {
         let current = match role {
             Role::SelfBond => &mut self.operator,
             Role::Delegation => &mut self.delegation,
@@ -258,16 +276,16 @@ pub struct Diagnostics {
     pub unbonded: Units,
     pub pending_principal: Units,
     pub effective_deposits: u128,
-    pub operator_units: Units,
+    pub operator_units: Shares,
     /// Historical share-unit flow, derived from immutable effective exit results.
     pub effective_operator_exited_units: u128,
-    pub delegator_units: Units,
+    pub delegator_units: Shares,
     pub transfer_in: u128,
     pub transfer_out: u128,
-    pub commission_units: Units,
+    pub commission_units: Shares,
     pub commission_reserve: Units,
-    pub commission_materialized_units: Units,
-    pub commission_materialized_reserve: Units,
+    pub commission_materialized_units: Shares,
+    pub commission_materialized_reserve: Shares,
     pub commission_pending_reserve: Units,
     pub reserve_predecessor: u64,
     pub commission_rate_carry: u32,
@@ -314,6 +332,14 @@ impl State {
                         !p.selected && (!p.registration.paused || p.self_bond == 0 || p.power == 0)
                     })))
             || (!config.reward_only() && !config.commission_enabled() && pools.len() != 1)
+        {
+            return Err(Reject::Bounds);
+        }
+        if config.rotation()
+            && (pools.len() != 4
+                || pools
+                    .iter()
+                    .any(|p| !p.selected || p.registration.paused || p.registration.retired))
         {
             return Err(Reject::Bounds);
         }
@@ -366,8 +392,8 @@ impl State {
                     minimum: config.protocol_minimum.max(r.self_bond_minimum),
                     initial_assets: total,
                     pool: Pool::new(total, total)?,
-                    operator,
-                    delegation,
+                    operator: operator.into(),
+                    delegation: delegation.into(),
                     commission: rewards::Commission::default(),
                     held: Units::ZERO,
                     paid_native: 0,
@@ -412,6 +438,8 @@ impl State {
             completion_unrequested: 0,
             requests: BTreeMap::new(),
             entries: BTreeMap::new(),
+            retirement: None,
+            rotation: None,
             height: config.initial_height - 1,
             seconds: 0,
             nanos: 0,
@@ -430,7 +458,7 @@ impl State {
             transient_move_flows: BTreeMap::new(),
             transient_entry_units: BTreeMap::new(),
         };
-        if config.local_profile == s07_profile() {
+        if config.pr01_h() {
             state.monetary = Some(state.initial_monetary_book()?);
         }
         state.validate()?;
@@ -469,6 +497,8 @@ impl State {
             .and_then(|n| n.checked_add(self.schedules.len()))
             .and_then(|n| n.checked_add(self.history.len()))
             .and_then(|n| n.checked_add(self.evidence.len()))
+            .and_then(|n| n.checked_add(usize::from(self.retirement.is_some())))
+            .and_then(|n| n.checked_add(usize::from(self.rotation.is_some())))
             .and_then(|n| {
                 n.checked_add(
                     self.pools
@@ -483,6 +513,8 @@ impl State {
             u64::try_from(self.requests.len() + self.entries.len()).map_err(|_| Reject::Bounds)?;
         let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
         Ok(cec_nam::fees::ResourceUsage {
+            auth_signatures: u64::from(self.retirement.is_some())
+                + 2 * u64::from(self.rotation.is_some()),
             // Fixed checkpoint framing is added by the common caller. These
             // are mandatory native authority/evidence records, not tx bytes.
             decode_items: 4u64
@@ -578,14 +610,14 @@ impl State {
             pool: e.pool,
             role: e.role,
             class: Class::Active,
-            units: Units::from_atoms(e.amount)?,
+            units: Units::from_atoms(e.amount)?.into(),
             effective_height: self.config.initial_height,
             maturity_seconds: 0,
             reservation: [0; 32],
             target_lineage: [0; 32],
             move_lineage: [0; 32],
             exposures: vec![cec_nam::dpos::Exposure::new(
-                if self.config.local_profile == s07_profile() {
+                if self.config.pr01_h() {
                     // Economic funding origin, already public in Adopt. It is
                     // distinct for separate funding, including the same owner.
                     // No owner key or future claim nullifier enters this book.
@@ -708,17 +740,15 @@ impl State {
         d
     }
     fn validate_fixed_members(&self, powers: &[Power]) -> Result<()> {
+        self.validate_members(powers, None)
+    }
+    fn validate_members(&self, powers: &[Power], height: Option<u64>) -> Result<()> {
         registry::validate(powers)?;
         let pools = self.genesis.partition().pools();
         if (!self.config.funded_entry()
             && powers.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS)
             || (self.config.funded_entry()
-                && !(if self.config.local_profile == s07_profile() {
-                    1..=4
-                } else {
-                    3..=4
-                })
-                .contains(&powers.len()))
+                && !(if self.config.pr01_h() { 1..=4 } else { 3..=4 }).contains(&powers.len()))
             || (if self.config.funded_entry() {
                 pools.iter().filter(|p| p.selected).count() != 4
             } else if self.config.reserve_withdrawal() {
@@ -729,7 +759,22 @@ impl State {
             || powers.iter().any(|power| {
                 !pools.iter().any(|p| {
                     p.registration.pool == power.pool
-                        && p.registration.consensus == power.consensus
+                        && power.consensus
+                            == height
+                                .filter(|_| self.config.rotation())
+                                .and_then(|height| {
+                                    self.rotation
+                                        .as_ref()
+                                        .filter(|r| {
+                                            r.request.pool == power.pool
+                                                && r.emitted_height.is_some()
+                                                && self
+                                                    .routine_snapshot_including(r.accepted_height)
+                                                    .is_ok_and(|h| height >= h + 2)
+                                        })
+                                        .map(|r| r.request.new_key)
+                                })
+                                .unwrap_or(p.registration.consensus)
                         && p.selected
                         && p.power > 0
                         && !p.registration.paused
@@ -748,9 +793,7 @@ impl State {
         self.reserved_slots as usize + self.reserve_record_slots()
     }
     fn claim_reserved_slots(&self, metadata: &Metadata) -> u32 {
-        if self.config.local_profile == s07_profile()
-            && metadata.class == Class::Mature
-            && metadata.units == Units::ZERO
+        if self.config.pr01_h() && metadata.class == Class::Mature && metadata.units == Units::ZERO
         {
             0
         } else {
@@ -764,7 +807,7 @@ impl State {
             self.check_completion_horizon(0)?;
         }
         if self.halted_no_eligible
-            && (self.config.local_profile != s07_profile()
+            && (!self.config.pr01_h()
                 || self.in_progress.is_some()
                 || !self.blocks.contains_key(&self.height))
         {
@@ -805,15 +848,15 @@ impl State {
             }
         }
         if self.config.native_financial() || self.config.reserve_withdrawal() {
-            self.validate_fixed_members(&self.current)?;
-            for powers in self.history.values() {
-                self.validate_fixed_members(powers)?;
+            self.validate_members(&self.current, Some(self.height))?;
+            for (height, powers) in &self.history {
+                self.validate_members(powers, Some(*height))?;
             }
-            for scheduled in self.schedules.values() {
-                self.validate_fixed_members(&scheduled.powers)?;
+            for (height, scheduled) in &self.schedules {
+                self.validate_members(&scheduled.powers, Some(*height))?;
             }
         }
-        if self.config.funded_entry() && self.config.local_profile != s07_profile() {
+        if self.config.funded_entry() && !self.config.pr01_h() {
             let mut subset = None;
             for powers in self
                 .history
@@ -854,8 +897,7 @@ impl State {
                 .as_ref()
                 .and_then(|book| book.penalty_outflows.get(id))
                 .map_or(0, |value| u128::from(value.get()));
-            if (self.config.local_profile != s07_profile()
-                && p.operator.checked_add(p.delegation)? != p.pool.supply)
+            if (!self.config.pr01_h() && p.operator.checked_add(p.delegation)? != p.pool.supply)
                 || assets.checked_add(outflow) != Some(funded)
             {
                 return Err(Reject::State);
@@ -874,7 +916,7 @@ impl State {
                             && r.pending.pool == *id
                             && r.pending.role == role
                     })
-                    .try_fold(Units::ZERO, |u, r| u.checked_add(r.pending.units))?;
+                    .try_fold(Shares::ZERO, |u, r| u.checked_add(r.pending.units))?;
                 if reserved > p.role_units(role) {
                     return Err(Reject::State);
                 }
@@ -900,7 +942,7 @@ impl State {
             }
         }
         if let Some(book) = &self.monetary {
-            if self.config.local_profile != s07_profile() {
+            if !self.config.pr01_h() {
                 return Err(Reject::State);
             }
             book.validate()?;
@@ -913,7 +955,7 @@ impl State {
             total = total
                 .checked_add(u128::from(book.treasury.get()))
                 .ok_or(Reject::Bounds)?;
-        } else if self.config.local_profile == s07_profile() {
+        } else if self.config.pr01_h() {
             return Err(Reject::State);
         }
         if total > u128::from(cec_nam::dpos::MAX) {
@@ -928,4 +970,9 @@ impl State {
 #[cfg(test)]
 fn redelegation_fixture() -> State {
     tests::redelegation_fixture()
+}
+
+#[cfg(test)]
+fn pr01_fixture() -> State {
+    tests::pr01_fixture()
 }

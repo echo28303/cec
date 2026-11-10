@@ -18,6 +18,49 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub const RUN_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
+// Preserve the existing numeric representation in its supported range while
+// keeping lifetime flow exact even after repeated recycling exceeds u64 stock.
+pub(crate) fn lifetime_value(value: u128) -> serde_json::Value {
+    u64::try_from(value)
+        .map(serde_json::Value::from)
+        .unwrap_or_else(|_| value.to_string().into())
+}
+
+// Small quantities keep their existing JSON number representation. Wide
+// private counters use exact canonical decimal strings through Value-based IPC.
+mod private_quantity {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Ok(value) = u64::try_from(*value) {
+            serializer.serialize_u64(value)
+        } else {
+            serializer.serialize_str(&value.to_string())
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Quantity {
+            Small(u64),
+            Wide(String),
+        }
+        let value = match Quantity::deserialize(deserializer)? {
+            Quantity::Small(value) => u128::from(value),
+            Quantity::Wide(value) => {
+                let n = value.parse::<u128>().map_err(D::Error::custom)?;
+                if n.to_string() != value || n <= u128::from(u64::MAX) {
+                    return Err(D::Error::custom("noncanonical private quantity"));
+                }
+                n
+            }
+        };
+        if value > cec_nam::dpos::MAX_CLAIM_SHARES {
+            return Err(D::Error::custom("private quantity out of range"));
+        }
+        Ok(value)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -47,7 +90,8 @@ pub enum Command {
     Move {
         fee: u64,
         claim: String,
-        units: u64,
+        #[serde(with = "private_quantity")]
+        units: u128,
         destination: String,
     },
     RealizeMove {
@@ -87,12 +131,14 @@ pub enum Command {
     Split {
         fee: u64,
         claim: String,
-        units: u64,
+        #[serde(with = "private_quantity")]
+        units: u128,
     },
     Request {
         fee: u64,
         claim: String,
-        units: u64,
+        #[serde(with = "private_quantity")]
+        units: u128,
     },
     /// Full withdrawal of one realized captured asset claim; core/archive only.
     WithdrawReserve {
@@ -246,9 +292,14 @@ impl Command {
                 units,
                 destination,
                 ..
-            } => identity(claim) && identity(destination) && *units > 0,
+            } => {
+                identity(claim)
+                    && identity(destination)
+                    && *units > 0
+                    && *units <= dpos::MAX_CLAIM_SHARES
+            }
             Self::Split { claim, units, .. } | Self::Request { claim, units, .. } => {
-                identity(claim) && *units > 0
+                identity(claim) && *units > 0 && *units <= dpos::MAX_CLAIM_SHARES
             }
             Self::RealizeEntry { claim, .. }
             | Self::RefundEntry { claim, .. }
@@ -288,7 +339,7 @@ struct ClaimPreparationTerms {
     action: Action,
     fee: u64,
     claim: Id,
-    units: Option<u64>,
+    units: Option<u128>,
     destination: Option<Id>,
 }
 impl ClaimPreparationTerms {
@@ -722,7 +773,7 @@ pub struct CommissionSummary {
     pub pool: String,
     pub predecessor: u64,
     pub through_height: u64,
-    pub units: u64,
+    pub units: Value,
     pub quote: String,
 }
 fn id(value: &str) -> Result<Id> {
@@ -1139,7 +1190,7 @@ fn summary(
             pool: hex::encode(s.outputs[0].1.pool),
             predecessor: selection.predecessor,
             through_height: selection.through_height,
-            units: s.outputs[0].1.units.get(),
+            units: lifetime_value(s.outputs[0].1.units.get()),
             quote: hex::encode(s.entitlement),
         }),
         reserve_selection: s.reserve_selection.map(|selection| ReserveSummary {
@@ -1228,7 +1279,7 @@ pub(crate) fn continuation_witness(
     secret: FieldBytes,
     mut inputs: Vec<dpos::Claim>,
     action: Action,
-    units: Option<u64>,
+    units: Option<u128>,
     context: Id,
     native_root: Id,
 ) -> Result<Witness> {
@@ -1245,7 +1296,7 @@ pub(crate) fn continuation_witness(
         Action::Split => (
             checked(dpos::split_metadata(
                 &first.metadata,
-                checked(Units::new(units.ok_or(WalletError::Request)?))?,
+                dpos::Shares::new(units.ok_or(WalletError::Request)?),
             ))?,
             0,
         ),
@@ -1258,7 +1309,7 @@ pub(crate) fn continuation_witness(
             (
                 checked(state.requested_metadata(
                     &first.metadata,
-                    checked(Units::new(units.ok_or(WalletError::Request)?))?,
+                    dpos::Shares::new(units.ok_or(WalletError::Request)?),
                     nf.bytes(),
                 ))?,
                 0,
@@ -1287,11 +1338,14 @@ pub(crate) fn continuation_witness(
                 secret.field(),
             ))?;
             (
-                checked(state.requested_target_metadata(
-                    &first.metadata,
-                    units.ok_or(WalletError::Request)?,
-                    nf.bytes(),
-                ))?,
+                checked(
+                    state.requested_target_metadata(
+                        &first.metadata,
+                        u64::try_from(units.ok_or(WalletError::Request)?)
+                            .map_err(|_| WalletError::Request)?,
+                        nf.bytes(),
+                    ),
+                )?,
                 0,
             )
         }
@@ -1352,7 +1406,7 @@ pub(crate) fn continuation_witness(
             memberships,
             secret.field(),
             outputs.into_iter().next().ok_or(WalletError::Request)?,
-            units.ok_or(WalletError::Request)?,
+            u64::try_from(units.ok_or(WalletError::Request)?).map_err(|_| WalletError::Request)?,
             context,
             native_root,
         ));
@@ -1958,7 +2012,7 @@ impl DposOwnerContext<'_> {
             {
                 return Err(WalletError::History);
             }
-            claims.push(json!({"claim":hex::encode(cm.bytes()),"class":c.metadata.class as u8,"units":c.metadata.units.get(),"pool":hex::encode(c.metadata.pool),"effective_height":c.metadata.effective_height,"exposures":c.metadata.exposures.iter().map(|e|json!({"history":hex::encode(e.history),"basis":e.basis.get(),"accounted":e.accounted.get(),"paid":e.paid.get(),"debt":e.debt.get()})).collect::<Vec<_>>(),"locked":self.wallet.store.dpos_claim_locked(&nf.bytes())?}));
+            claims.push(json!({"claim":hex::encode(cm.bytes()),"class":c.metadata.class as u8,"units":lifetime_value(c.metadata.units.get()),"pool":hex::encode(c.metadata.pool),"effective_height":c.metadata.effective_height,"exposures":c.metadata.exposures.iter().map(|e|json!({"history":hex::encode(e.history),"basis":lifetime_value(e.basis.get()),"accounted":e.accounted.get(),"paid":e.paid.get(),"debt":e.debt.get()})).collect::<Vec<_>>(),"locked":self.wallet.store.dpos_claim_locked(&nf.bytes())?}));
         }
         let mut plans = Vec::new();
         for plan in self.wallet.store.dpos_plans()? {
@@ -2269,7 +2323,9 @@ impl DposOwnerContext<'_> {
                 }
                 let units = match command {
                     Command::Split { units, .. } | Command::Request { units, .. } => Some(units),
-                    Command::WithdrawAboveTarget { target_atoms, .. } => Some(target_atoms),
+                    Command::WithdrawAboveTarget { target_atoms, .. } => {
+                        Some(u128::from(target_atoms))
+                    }
                     _ => None,
                 };
                 continuation_witness(
@@ -3234,7 +3290,7 @@ mod s06_command_tests {
             } else {
                 Class::Active
             },
-            units,
+            units: units.into(),
             effective_height: 1,
             maturity_seconds: 0,
             reservation: if entry { source } else { [0; 32] },
@@ -3278,7 +3334,7 @@ mod s06_command_tests {
                 Command::Request {
                     fee: 0,
                     claim: hex::encode(cm.bytes()),
-                    units: requested.get(),
+                    units: u128::from(requested.get()),
                 },
             )
         };
@@ -3346,6 +3402,39 @@ mod s06_command_tests {
             let wrong_owner = crate::nam_spending_secret(&[8; 32]).unwrap();
             assert!(retained_claim_preparation(vec![plan.clone()], &terms, wrong_owner).is_err());
             assert_eq!(serde_json::to_vec(&plan).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn qn01_private_quantity_json_remains_exact() {
+        let amount = cec_nam::dpos::MAX_CLAIM_SHARES;
+        for units in [1, u128::from(u64::MAX), amount] {
+            let command = Command::Request {
+                fee: 0,
+                claim: hex::encode([6; 32]),
+                units,
+            };
+            assert!(command.valid());
+            let value = serde_json::to_value(&command).unwrap();
+            assert_eq!(value["units"], lifetime_value(units));
+            let decoded: Command = serde_json::from_value(value).unwrap();
+            let Command::Request { units: actual, .. } = decoded else {
+                panic!()
+            };
+            assert_eq!(actual, units);
+        }
+        for value in [
+            "01".to_string(),
+            "1".to_string(),
+            "-1".to_string(),
+            (amount + 1).to_string(),
+        ] {
+            assert!(
+                serde_json::from_value::<Command>(
+                    json!({"op":"request","fee":0,"claim":hex::encode([6;32]),"units":value})
+                )
+                .is_err()
+            );
         }
     }
 
@@ -3468,7 +3557,7 @@ mod s06_command_tests {
             pool: [1; 32],
             role: cec_nam::genesis_partition::Role::Delegation,
             class: Class::PendingEntry,
-            units: principal,
+            units: principal.into(),
             effective_height: 1,
             maturity_seconds: 0,
             reservation: source,
@@ -3602,7 +3691,7 @@ mod s06_command_tests {
             pool: [1; 32],
             role: cec_nam::genesis_partition::Role::SelfBond,
             class: Class::Active,
-            units,
+            units: units.into(),
             effective_height: 1,
             maturity_seconds: 0,
             reservation: [0; 32],
@@ -3662,7 +3751,7 @@ mod s06_command_tests {
             &changed
         ));
         changed = metadata.clone();
-        changed.units = Units::from_atoms(5).unwrap();
+        changed.units = Units::from_atoms(5).unwrap().into();
         assert!(!adopt_terms_match(
             statement,
             7,

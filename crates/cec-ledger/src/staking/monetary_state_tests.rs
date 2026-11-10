@@ -29,7 +29,7 @@ fn initial() -> State {
     .unwrap()
 }
 
-fn u(value: u64) -> Units {
+fn u(value: impl TryInto<u64>) -> Units {
     Units::new(value).unwrap()
 }
 
@@ -179,7 +179,7 @@ fn state_before_seventh_block() -> (State, Metadata, Metadata) {
 fn stage_exit(
     state: &mut State,
     input: &Metadata,
-    units: Units,
+    units: impl Into<Shares>,
     tag: u8,
     operation: u32,
 ) -> Metadata {
@@ -300,121 +300,121 @@ fn s07_component_exit_move_forecast_is_exact_bounded_and_read_only() {
 }
 
 #[test]
-#[cfg(feature = "local-fault-tests")]
-fn s07_state_scheduled_positive_partial_and_full_moves_replay_original_source() {
-    const REWARD: u64 = 1_000_000_000_000;
+fn pr01_h_partial_and_full_settlement_replay_and_bridge() {
     for partial in [false, true] {
-        let (mut state, old, _) = state_before_seventh_block();
-        begin(&mut state, 7, 7);
-        finish(&mut state, REWARD);
+        let mut state = initial();
+        let old = state
+            .initial_metadata(monetary_fixture().delegator)
+            .unwrap();
         let destination = state
             .pool_ids()
             .into_iter()
-            .find(|pool| state.commission_rate(*pool).unwrap() == 100_000)
+            .find(|p| *p != old.pool)
             .unwrap();
-        // Bounded public COMPONENT DATA selects a positive residual before
-        // staging either request. No signer, proof, or retained state is used.
-        let mut selected = None;
-        for offset in 1..=64 {
-            let exit_units = u(old.units.get() / 3 + offset);
-            let outputs = state
-                .requested_metadata(&old, exit_units, scalar(41).bytes())
-                .unwrap();
-            let exit = statement(
-                &state,
-                Action::RequestExit,
-                41,
-                vec![old.clone()],
-                outputs.clone(),
-            );
-            let (_, remaining_assets, pool) = state
-                .s07_component_exit_move_forecast(&exit, 16, REWARD, destination)
-                .unwrap();
-            let active = outputs[0].clone();
-            let move_units = if partial {
-                u(active.units.get() / 2 + 1)
-            } else {
-                active.units
-            };
-            let assets = u(
-                (u128::from(remaining_assets.get()) * u128::from(move_units.get())
-                    / u128::from(active.units.get())) as u64,
-            );
-            let units = u((u128::from(assets.get()) * u128::from(pool.supply.get())
-                / u128::from(pool.backing.get())) as u64);
-            let (_, entry) = pool.deposit_units(units, assets).unwrap();
-            if entry.carry > Units::ZERO {
-                selected = Some((exit_units, active, move_units, assets, entry.carry));
-                break;
-            }
-        }
-        let (exit_units, active, move_units, expected_assets, expected_residual) =
-            selected.expect("positive residual among bounded public inputs");
-        begin(&mut state, 8, 8);
-        stage_exit(&mut state, &old, exit_units, 41, 0);
-        finish(&mut state, REWARD);
-        for height in 9..=12 {
-            begin(&mut state, height, height);
-            finish(&mut state, REWARD);
-        }
-        begin(&mut state, 13, 13);
-        let move_id = scalar(42).bytes();
-        let outputs = state
-            .requested_move_metadata(&active, move_units, destination, move_id)
+        begin(&mut state, 1, 1);
+        let units = if partial {
+            u(old.units.get() / 2 + 1)
+        } else {
+            old.units.units().unwrap()
+        };
+        let pending = stage_move_data(&mut state, &old, units, destination, 41)
+            .pop()
             .unwrap();
-        assert_eq!(outputs.len(), if partial { 2 } else { 1 });
-        let pending = outputs.last().unwrap().clone();
-        let mut claim = statement(&state, Action::RequestMove, 42, vec![active], outputs);
-        claim.move_destination = Some(destination);
-        state.check(&claim).unwrap();
-        let before = state.clone();
-        state.requests.insert(
-            move_id,
-            Request {
-                mode: RequestMode::Move(redelegation::MoveRecord {
-                    destination,
-                    projection: None,
-                    result: None,
-                }),
-                statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
-                pending: pending.clone(),
-                requested_height: 13,
-                requested_seconds: 13,
-                effective_height: None,
-                result: None,
-                realized: false,
-            },
+        finish(&mut state, 1_000_000);
+        for h in 2..=5 {
+            begin(&mut state, h, h);
+            finish(&mut state, 1_000_000);
+        }
+        let result = state.move_result(pending.reservation).unwrap().clone();
+        let q = result.quote.as_ref().unwrap();
+        assert_eq!((result.settled_height, result.effective_height), (5, 7));
+        assert_eq!(q.cost.checked_add(q.residual).unwrap(), q.assets);
+        assert!(q.destination_units > Units::ZERO);
+        assert!(state.realized_move_metadata(&pending).is_err());
+        assert!(
+            state
+                .move_activation(pending.reservation)
+                .unwrap()
+                .is_none()
         );
-        reserve_for_statement(&mut state, &claim, 0);
-        apply_claim_data(&mut state, &before, &claim);
-        finish(&mut state, REWARD);
-        for height in 14..=16 {
-            begin(&mut state, height, height);
-            finish(&mut state, REWARD);
-        }
-        assert_eq!(state.requests[&move_id].effective_height, Some(17));
-        let before_book = state.monetary.clone().unwrap();
-        let lower = state.economic_lower_assets(&before_book, &pending).unwrap();
-        begin(&mut state, 17, 17);
-        let result = state.move_result(move_id).unwrap();
-        let quote = result.quote.as_ref().unwrap();
-        assert_eq!(quote.assets, expected_assets);
-        assert_eq!(quote.residual, expected_residual);
-        assert!(quote.residual > Units::ZERO);
-        // A retained final result must not change valuation of the earlier
-        // source book. Current inventory still follows both resulting branches.
+        let vector = state.schedules[&7].powers.clone();
+        let body = result.body_identity().unwrap();
+        let bytes = state.encode().unwrap();
+        assert!(state.finish_finalized(1_000_000, 0).is_err());
+        assert_eq!(state.encode().unwrap(), bytes);
+        reopen(&state);
+        begin(&mut state, 6, 6);
+        let book = state.monetary.as_ref().unwrap();
+        let normal = book.snapshot(old.pool).unwrap();
+        let bridge = state
+            .economic_snapshot(book, old.pool, 6, &state.current)
+            .unwrap();
+        let origin = old.exposures[0].history;
         assert_eq!(
-            state.economic_lower_assets(&before_book, &pending),
-            Ok(lower)
+            bridge.basis[&origin],
+            normal
+                .basis
+                .get(&origin)
+                .copied()
+                .unwrap_or(Units::ZERO)
+                .checked_add(q.assets)
+                .unwrap()
+        );
+        let dest = book.snapshot(destination).unwrap();
+        assert_eq!(dest.basis[&origin], q.cost);
+        assert_eq!(
+            bridge.scopes[&origin].len(),
+            usize::from(partial) + 1 + usize::from(q.residual != Units::ZERO)
         );
         assert_eq!(
-            state.economic_assets(&before_book, &pending),
-            Err(Reject::Context)
+            book.stock().unwrap(),
+            state.monetary.as_ref().unwrap().stock().unwrap()
         );
-        assert!(state.owned_assets(&pending).unwrap() > Units::ZERO);
-        finish(&mut state, REWARD);
-        // Encode/decode replays H15's projection and E17's conversion from
-        // original source ownership although self already holds the final lot.
+        finish(&mut state, 0);
+        reopen(&state);
+        let before_e = state.monetary.clone().unwrap();
+        begin(&mut state, 7, 7);
+        assert!(state.monetary.as_ref().unwrap() == &before_e); // no E move debit/issue
+        assert_eq!(state.current, vector);
+        assert_eq!(
+            state
+                .move_result(pending.reservation)
+                .unwrap()
+                .body_identity()
+                .unwrap(),
+            body
+        );
+        let activated = state.move_activation(pending.reservation).unwrap().unwrap();
+        assert_eq!(
+            activated.maturity_seconds,
+            7 + u128::from(UNBONDING_SECONDS)
+        );
+        let outputs = state.realized_move_metadata(&pending).unwrap();
+        assert_eq!(outputs[0].units, q.destination_units);
+        let cut = state
+            .economic_snapshot(
+                state.monetary.as_ref().unwrap(),
+                old.pool,
+                7,
+                &state.current,
+            )
+            .unwrap();
+        assert_eq!(
+            cut,
+            state.monetary.as_ref().unwrap().snapshot(old.pool).unwrap()
+        );
+        finish(&mut state, 0);
+        reopen(&state);
+        // Retention is the normal evidence window, not the one-height attribution window.
+        evidence_with_reference(&mut state, old.pool, 87, 0, 6);
+        assert_eq!(
+            state.monetary_assessment(old.pool).unwrap().basis,
+            bridge
+                .basis
+                .values()
+                .try_fold(Units::ZERO, |s, v| s.checked_add(*v))
+                .unwrap()
+        );
         reopen(&state);
     }
 }
@@ -488,114 +488,6 @@ fn evidence_with_reference(state: &mut State, pool: Id, identity: u8, reward: u6
     finish(state, reward);
 }
 
-#[test]
-fn s07_p4_queued_security_reward_bound() {
-    const REWARD: u64 = 4_000_000;
-    for (amount, positive) in [(1053, false), (1_000_000_000_000_000, true)] {
-        let mut state = initial();
-        let old = state
-            .initial_metadata(monetary_fixture().delegator)
-            .unwrap();
-        let destination = state
-            .pool_ids()
-            .into_iter()
-            .find(|p| *p != old.pool && state.commission_rate(*p).unwrap() == 0)
-            .unwrap();
-        begin(&mut state, 1, 1);
-        let id = scalar(43).bytes();
-        let outputs = state
-            .requested_move_metadata(&old, u(amount), destination, id)
-            .unwrap();
-        let pending = outputs.last().unwrap().clone();
-        let mut claim = statement(&state, Action::RequestMove, 43, vec![old.clone()], outputs);
-        claim.move_destination = Some(destination);
-        state.check(&claim).unwrap();
-        let before = state.clone();
-        state.requests.insert(
-            id,
-            Request {
-                mode: RequestMode::Move(redelegation::MoveRecord {
-                    destination,
-                    projection: None,
-                    result: None,
-                }),
-                statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
-                pending: pending.clone(),
-                requested_height: 1,
-                requested_seconds: 1,
-                effective_height: None,
-                result: None,
-                realized: false,
-            },
-        );
-        reserve_for_statement(&mut state, &claim, 0);
-        apply_claim_data(&mut state, &before, &claim);
-        finish(&mut state, REWARD);
-        for height in 2..=3 {
-            begin(&mut state, height, height);
-            finish(&mut state, REWARD);
-        }
-        evidence_with_reward(&mut state, old.pool, 89, REWARD); // H-1=4, correction at 6
-        begin(&mut state, 5, 5);
-        finish(&mut state, REWARD);
-        let RequestMode::Move(record) = &state.requests[&id].mode else {
-            unreachable!()
-        };
-        eprintln!(
-            "P4 H5 projection={:?} source={} destination={:?}",
-            record.projection,
-            state.owned_assets(&pending).unwrap().get(),
-            state.pool_for(destination).unwrap()
-        );
-        if !positive {
-            let book = state.monetary.as_ref().unwrap();
-            assert_eq!(
-                state.economic_lower_assets(book, &pending).unwrap(),
-                u(1000)
-            );
-            let mut predecessor = pending.clone();
-            predecessor.units = u(1052);
-            predecessor.exposures[0].basis = u(1052);
-            assert_eq!(
-                state.economic_lower_assets(book, &predecessor).unwrap(),
-                u(999)
-            );
-        }
-        assert_eq!(record.projection.is_some(), positive);
-        assert_eq!(
-            state.requests[&id].effective_height,
-            Some(if positive { 7 } else { 5 })
-        );
-        reopen(&state);
-        begin(&mut state, 6, 6);
-        finish(&mut state, REWARD);
-        let treasury = state.locked_treasury();
-        begin(&mut state, 7, 7);
-        finish(&mut state, REWARD);
-        let result = state.move_result(id).unwrap();
-        assert_eq!(result.quote.is_some(), positive);
-        if let Some(quote) = &result.quote {
-            assert!(quote.assets > Units::ZERO && quote.destination_units > Units::ZERO);
-            assert_eq!(
-                quote.cost.checked_add(quote.residual).unwrap(),
-                quote.assets
-            );
-        } else {
-            assert_eq!(result.effective_height, 5);
-            assert_eq!(result.outputs().unwrap()[0].pool, old.pool);
-            assert_eq!(result.outputs().unwrap()[0].units, u(amount));
-        }
-        assert_eq!(state.locked_treasury(), treasury);
-        assert!(state.terminal_halt().is_none());
-        reopen(&state);
-        // A future retained block must not make historical replay select H+2's
-        // authority while reconstructing H's H+1 reward ceiling.
-        begin(&mut state, 8, 8);
-        finish(&mut state, REWARD);
-        reopen(&state);
-    }
-}
-
 fn realize_exit_data(state: &mut State, pending: &Metadata, tag: u8) -> Metadata {
     let output = state.realized_metadata(pending).unwrap();
     let claim = statement(
@@ -632,11 +524,11 @@ fn s07_state_old_later_funding_fractional_reward_commission_and_replay() {
     begin(&mut state, 7, 7);
     finish(&mut state, 0);
     let later = state.realized_entry_metadata(&pending).unwrap().remove(0);
-    assert_eq!(state.owned_assets(&old), Ok(old.units));
-    assert_eq!(state.owned_assets(&later), Ok(old.units));
+    assert_eq!(state.owned_assets(&old), Ok(old.units.units().unwrap()));
+    assert_eq!(state.owned_assets(&later), Ok(old.units.units().unwrap()));
     evidence_at_next_block(&mut state, old.pool, 71);
     assert_eq!(state.owned_assets(&old), Ok(u(old.units.get() / 20 * 19)));
-    assert_eq!(state.owned_assets(&later), Ok(old.units));
+    assert_eq!(state.owned_assets(&later), Ok(old.units.units().unwrap()));
     let assessed = state.monetary_assessment(old.pool).unwrap();
     assert_eq!(assessed.collected, assessed.nominal);
     assert_eq!(assessed.debt, Units::ZERO);
@@ -728,7 +620,7 @@ fn s07_state_pending_partial_exit_survives_penalty_with_later_owner_intact() {
     finish(&mut state, 0);
     evidence_at_next_block(&mut state, old.pool, 72);
     let remaining_old = state.owned_assets(&old).unwrap();
-    assert_eq!(state.owned_assets(&later), Ok(later.units));
+    assert_eq!(state.owned_assets(&later), Ok(later.units.units().unwrap()));
     for height in 9..=12 {
         begin(&mut state, height, height);
         finish(&mut state, 0);
@@ -742,10 +634,10 @@ fn s07_state_pending_partial_exit_survives_penalty_with_later_owner_intact() {
                 / u128::from(old.units.get())) as u64
         )
     );
-    assert_eq!(state.owned_assets(&later), Ok(later.units));
+    assert_eq!(state.owned_assets(&later), Ok(later.units.units().unwrap()));
     assert_eq!(
         state.owned_assets(&result.metadata),
-        Ok(result.metadata.units)
+        Ok(result.metadata.units.units().unwrap())
     );
     assert_eq!(
         result.metadata.maturity_seconds,
@@ -826,7 +718,7 @@ fn s07_state_current_redeem_reduces_retained_gross_candidate_and_clearance_is_sc
         Units::from_atoms(atoms).unwrap().checked_add(carry.units),
         state.owned_assets(&exit)
     );
-    assert!(atoms < old.units.atoms_and_carry().0);
+    assert!(atoms < old.units.units().unwrap().atoms_and_carry().0);
     let mut fresh = statement(
         &state,
         Action::Redeem,
@@ -838,8 +730,8 @@ fn s07_state_current_redeem_reduces_retained_gross_candidate_and_clearance_is_sc
     fresh.payout_commitment = Some(scalar(222));
     state.check(&fresh).unwrap();
     let mut stale = fresh.clone();
-    stale.payout_atoms = retained.units.atoms_and_carry().0;
-    stale.outputs[0].1.units = retained.units.atoms_and_carry().1;
+    stale.payout_atoms = retained.units.units().unwrap().atoms_and_carry().0;
+    stale.outputs[0].1.units = retained.units.units().unwrap().atoms_and_carry().1.into();
     assert!(state.check(&stale).is_err());
     assert_eq!(state.claim_evidence_clear(&exit, state.height), Ok(true));
     let other_pool = state
@@ -946,7 +838,6 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
         Request {
             mode: RequestMode::Move(redelegation::MoveRecord {
                 destination,
-                projection: None,
                 result: None,
             }),
             statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
@@ -977,7 +868,7 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
                 },
                 validator: old.pool,
                 reference_height: 1,
-                basis: BTreeMap::from([(origin, old.units.mul_small(20)?)]),
+                basis: BTreeMap::from([(origin, old.units.units()?.mul_small(20)?)]),
                 scopes: BTreeMap::from([(origin, BTreeSet::from([origin]))]),
             }])?;
             Ok(())
@@ -993,17 +884,7 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
     let destination_before = state.pool_for(destination).unwrap();
     let (source_after, destination_after, no_move) = state
         .update_economic(|current, book| {
-            current.economic_move(
-                book,
-                move_id,
-                &request,
-                source_before,
-                destination_before,
-                2,
-                2,
-                0,
-                [3; 32],
-            )
+            current.economic_move(book, move_id, &request, 2, 2, 0, [3; 32])
         })
         .unwrap();
     assert_eq!(source_after, source_before);
@@ -1014,7 +895,11 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
         unreachable!()
     };
     record.result = Some(no_move.clone());
+    assert!(state.realized_move_metadata(&pending).is_err());
+    // DATA isolates the later-block rule; this callback case is not durable history.
+    state.height = 3;
     let returned = state.realized_move_metadata(&pending).unwrap().remove(0);
+    state.height = 2;
     assert_eq!(returned.move_lineage, no_move.identity().unwrap());
     state.check_cohort(&returned).unwrap();
     assert_eq!(state.owned_assets(&returned), Ok(Units::ZERO));
@@ -1126,76 +1011,7 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
     // pathological basis. The other State tests cover canonical replay.
 }
 
-/// The full remaining-reward bound refuses this tiny move before emission.
-/// This is not a reachable emitted-move extinction counterexample.
-#[test]
-fn s07_tiny_move_refuses_emission_and_retains_completion_after_evidence() {
-    let mut state = initial();
-    let old = state
-        .initial_metadata(monetary_fixture().delegator)
-        .unwrap();
-    let destination = state
-        .pool_ids()
-        .into_iter()
-        .find(|p| *p != old.pool)
-        .unwrap();
-    begin(&mut state, 1, 1);
-    let move_id = scalar(43).bytes();
-    let outputs = state
-        .requested_move_metadata(&old, u(1), destination, move_id)
-        .unwrap();
-    let pending = outputs.last().unwrap().clone();
-    let mut claim = statement(&state, Action::RequestMove, 43, vec![old.clone()], outputs);
-    claim.move_destination = Some(destination);
-    state.check(&claim).unwrap();
-    let before = state.clone();
-    state.requests.insert(
-        move_id,
-        Request {
-            mode: RequestMode::Move(redelegation::MoveRecord {
-                destination,
-                projection: None,
-                result: None,
-            }),
-            statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
-            pending: pending.clone(),
-            requested_height: 1,
-            requested_seconds: 1,
-            effective_height: None,
-            result: None,
-            realized: false,
-        },
-    );
-    reserve_for_statement(&mut state, &claim, 0);
-    apply_claim_data(&mut state, &before, &claim);
-    finish(&mut state, 0);
-    for height in 2..=5 {
-        begin(&mut state, height, height);
-        finish(&mut state, 0);
-    }
-    let RequestMode::Move(record) = &state.requests[&move_id].mode else {
-        unreachable!()
-    };
-    assert!(record.projection.is_none());
-    assert!(record.result.as_ref().unwrap().quote.is_none());
-    assert_eq!(state.requests[&move_id].effective_height, Some(5));
-    reopen(&state);
-    // Test-only checked token, with the actual genesis H1 basis and ordinary
-    // single lifetime 5% event. No injected balance or enlarged basis.
-    evidence_at_next_block(&mut state, old.pool, 89);
-    assert!(state.is_tombstoned(old.pool));
-    assert!(state.pool_for(old.pool).unwrap().backing > Units::ZERO);
-    assert!(state.pool_for(destination).unwrap().backing > Units::ZERO);
-    assert_eq!(state.owned_assets(&pending), Ok(Units::ZERO));
-    reopen(&state);
-    begin(&mut state, 7, 7);
-    finish(&mut state, 0);
-    let returned = state.realized_move_metadata(&pending).unwrap();
-    assert_eq!(returned.len(), 1);
-    assert_eq!(returned[0].pool, old.pool);
-    assert_eq!(returned[0].units, u(1));
-    reopen(&state);
-}
+/// Reducer DATA request staging; no proof authorization is asserted.
 
 fn stage_move_data(
     state: &mut State,
@@ -1224,7 +1040,6 @@ fn stage_move_data(
         Request {
             mode: RequestMode::Move(redelegation::MoveRecord {
                 destination,
-                projection: None,
                 result: None,
             }),
             statement: digest(b"CEC/DPoS/owner-request/v1", &[&claim.encode().unwrap()]),
@@ -1236,385 +1051,261 @@ fn stage_move_data(
             realized: false,
         },
     );
-    reserve_for_statement(state, &claim, 0);
+    let operation = state
+        .monetary_debits
+        .iter()
+        .filter(|d| d.height == state.height)
+        .count() as u32;
+    reserve_for_statement(state, &claim, operation);
     apply_claim_data(state, &before, &claim);
     outputs
 }
 
-/// Reducer-only, ordinary-subsidy composition. The first move is actual due
-/// work, not an injected destination price; evidence uses its actual historical
-/// population. No owner proof or signed-consensus acceptance is claimed here.
 #[test]
-fn s07_p4_prior_inflow_then_first_source_event() {
-    const REWARD: u64 = 4_000_000;
-    let small_fixture = build_fixture_count(0, true, 4);
-    for funded in [false, true] {
-        let fixture = if funded {
-            &small_fixture
-        } else {
-            monetary_fixture()
-        };
-        let mut state =
-            State::initialize(&fixture.state.genesis, &fixture.trust, initial().config).unwrap();
-        let mut old = state.initial_metadata(fixture.delegator).unwrap();
-        let h = if funded { 15 } else { 10 };
-        let destination = state
-            .pool_ids()
-            .into_iter()
-            .find(|p| state.commission_rate(*p).unwrap() == 100_000)
-            .unwrap();
-        begin(&mut state, 1, 1);
-        if funded {
-            // The original delegation owner has a 50T genesis allocation and only
-            // one atom initially bonded. 49T is funded from that existing liquid
-            // allotment, not minted or injected into a bonded book. Funding/proof
-            // ingress remains COMPONENT DATA at this existing reducer seam.
-            let mut terms = old.clone();
-            terms.units = Units::from_atoms(49_000_000_000_000).unwrap();
-            let pending = accept_later_entry(&mut state, &terms);
-            finish(&mut state, REWARD);
-            for height in 2..=7 {
-                begin(&mut state, height, height);
-                finish(&mut state, REWARD);
-            }
-            begin(&mut state, 8, 8);
-            let outputs = state.realized_entry_metadata(&pending).unwrap();
-            let claim = statement(
-                &state,
-                Action::RealizeEntry,
-                44,
-                vec![pending.clone()],
-                outputs.clone(),
-            );
-            state.check(&claim).unwrap();
-            let before = state.clone();
-            state
-                .entries
-                .get_mut(&pending.reservation)
-                .unwrap()
-                .realized_height = Some(8);
-            apply_claim_data(&mut state, &before, &claim);
-            old = outputs
-                .into_iter()
-                .find(|m| m.class == Class::Active)
-                .unwrap();
-        }
-        let first = stage_move_data(
-            &mut state,
-            &old,
-            u(old.units.get() / 2 + 17),
-            destination,
-            45,
-        );
-        let active = first[0].clone();
-        finish(&mut state, REWARD);
-        for height in state.height + 1..=h - 3 {
-            begin(&mut state, height, height);
-            finish(&mut state, REWARD);
-        }
-        let first_result = state.move_result(scalar(45).bytes()).unwrap().clone();
-        assert!(first_result.quote.is_some());
-        assert_eq!(first_result.effective_height, h - 3);
-        reopen_with_trust(&state, &fixture.trust);
-        begin(&mut state, h - 2, h - 2);
-        // Exploration found these boundary amounts. Keep just the real
-        // predecessor refusal and emission, not an integer search in the test.
-        let amount = if funded { 16 } else { 1000 };
-        let prefix = state;
-        let candidate = |amount: u64| {
-            let mut candidate = prefix.clone();
-            stage_move_data(&mut candidate, &active, u(amount), destination, 46);
-            finish(&mut candidate, REWARD);
-            for height in h - 1..=h {
-                begin(&mut candidate, height, height);
-                finish(&mut candidate, REWARD);
-            }
-            candidate
-        };
-        let refused = candidate(amount - 1);
-        let refusal = refused.move_result(scalar(46).bytes()).unwrap();
-        assert!(refusal.quote.is_none());
-        assert_eq!(refusal.effective_height, h);
-        let state = candidate(amount);
-        let pending = &state.requests[&scalar(46).bytes()].pending.clone();
-        let RequestMode::Move(record) = &state.requests[&scalar(46).bytes()].mode else {
-            unreachable!()
-        };
-        assert!(record.projection.is_some());
-        assert_eq!(
-            state.requests[&scalar(46).bytes()].effective_height,
-            Some(h + 2)
-        );
-        let at_h = state.owned_assets(pending).unwrap();
-        let lower = state
-            .economic_lower_assets(state.monetary.as_ref().unwrap(), pending)
-            .unwrap();
-        let target_h = state.pool_for(destination).unwrap();
-        // Necessary admission condition from projection's exact current stock
-        // and chronological H+1 powers. With one fixed origin/branch, its nested
-        // floors are monotone in u; this proves all smaller u fail the guard,
-        // without assuming every scheduler predicate is monotone.
-        let stock = state
-            .pools
-            .values()
-            .map(|p| {
-                [p.pool.backing, p.commission.reserve, p.held, p.unbonded]
-                    .into_iter()
-                    .map(|v| u128::from(v.get()))
-                    .sum::<u128>()
-            })
-            .sum::<u128>()
-            + u128::from(state.locked_treasury().get());
-        let gross = (u128::from(cec_nam::dpos::MAX) - stock) / u128::from(Q);
-        let powers = state
-            .schedules
-            .range(..=h + 1)
-            .next_back()
-            .map_or(state.current.as_slice(), |(_, s)| s.powers.as_slice());
-        let power_sum: u128 = powers.iter().map(|p| u128::from(p.power)).sum();
-        let power = u128::from(powers.iter().find(|p| p.pool == destination).unwrap().power);
-        let ceiling = (u128::from(target_h.backing.get())
-            + (gross * power).div_ceil(power_sum) * u128::from(Q))
-        .div_ceil(u128::from(target_h.supply.get()));
-        let predecessor = refused
-            .economic_lower_assets(
-                refused.monetary.as_ref().unwrap(),
-                &refused.requests[&scalar(46).bytes()].pending,
-            )
-            .unwrap();
-        assert!(u128::from(predecessor.get()) < ceiling);
-        assert!(ceiling <= u128::from(lower.get()));
-        assert_eq!(at_h.get(), if funded { 20_210_550 } else { 1000 });
-        eprintln!(
-            "P4_BOUNDARY funded={funded} H={h} u={amount} predecessor_lower={} K={ceiling} lower={}",
-            predecessor.get(),
-            lower.get()
-        );
-        let projected = record.projection.clone().unwrap();
-        let promised = state.authority_at(h + 2).unwrap();
-        reopen_with_trust(&state, &fixture.trust);
-        let emitted = state;
-        for reference in 1..=h {
-            let mut state = emitted.clone();
-            evidence_with_reference(&mut state, old.pool, 89, REWARD, reference); // first source event at H+1
-            let assessment = state.monetary_assessment(old.pool).unwrap();
-            let at_e = state.owned_assets(pending).unwrap();
-            let target_e = state.pool_for(destination).unwrap();
-            let book = state.monetary.as_ref().unwrap();
-            assert_eq!(book.events.len(), 1);
-            assert_eq!(assessment.nominal, assessment.collected);
-            assert_eq!(assessment.debt, Units::ZERO);
-            assert_eq!(state.locked_treasury(), assessment.collected);
-            let portions = state.economic_portions(pending).unwrap();
-            assert_eq!(portions.len(), 1);
-            assert_eq!(portions[0].shares, u(amount));
-            let (_, branch) = state
-                .economic_branch(book, &portions[0], pending.pool, pending.role)
-                .unwrap();
-            assert_eq!(branch.shares, active.units);
-            let assets = branch.assets.get();
-            let shares = branch.shares.get();
-            assert_eq!(
-                u128::from(at_e.get()),
-                u128::from(assets) * u128::from(amount) / u128::from(shares)
-            );
-            // For this fixed prefix/ref, RequestMove reserves capacity but does
-            // not split money before E. A, U, B and S do not depend on u. Thus
-            // X(u)=floor(A*u/U) and floor(X(u)*S/B) are monotone. The maximum
-            // source value A also fits with B; with B>=S, v<=X and C<=X.
-            assert!(target_e.supply > Units::ZERO && target_e.backing >= target_e.supply);
-            assert!(
-                u128::from(target_e.backing.get()) + u128::from(assets)
-                    <= u128::from(cec_nam::dpos::MAX)
-            );
-            let v = u128::from(at_e.get()) * u128::from(target_e.supply.get())
-                / u128::from(target_e.backing.get());
-            eprintln!(
-                "P4_FOLLOW_ON funded={funded} H={h} reference={reference} amount={amount} H_X={} H_lower={} H_B={} H_S={} projected_v={} basis={} nominal={} collected={} debt={} E_A={assets} E_U={shares} E_X={} E_B={} E_S={} E_v={v}",
-                at_h.get(),
-                lower.get(),
-                target_h.backing.get(),
-                target_h.supply.get(),
-                projected.destination_units.get(),
-                assessment.basis.get(),
-                assessment.nominal.get(),
-                assessment.collected.get(),
-                assessment.debt.get(),
-                at_e.get(),
-                target_e.backing.get(),
-                target_e.supply.get()
-            );
-            let (expected_x, expected_v) = match (funded, reference) {
-                (false, _) => (950, 949),
-                (true, 1..=6) => (20_210_552, 20),
-                (true, 7..=11) => (19_200_025, 19_200_023),
-                (true, _) => (19_200_025, 19),
-            };
-            assert_eq!(at_e.get(), expected_x);
-            assert_eq!(v, expected_v);
-            assert!(state.authority_at(h + 2).unwrap() == promised);
-            begin(&mut state, h + 2, h + 2);
-            let result = state.move_result(scalar(46).bytes()).unwrap();
-            let q = result.quote.as_ref().unwrap();
-            assert_eq!(result.effective_height, h + 2);
-            assert_eq!(
-                result.maturity_seconds,
-                u128::from(h + 2 + UNBONDING_SECONDS)
-            );
-            assert!(&result.source == pending);
-            assert_eq!(q.assets, at_e);
-            assert_eq!(q.destination_backing, target_e.backing);
-            assert_eq!(q.destination_supply, target_e.supply);
-            assert_eq!(u128::from(q.destination_units.get()), v);
-            assert_eq!(q.cost.checked_add(q.residual).unwrap(), q.assets);
-            let treasury = state.locked_treasury();
-            finish(&mut state, REWARD);
-            assert_eq!(state.locked_treasury(), treasury);
-            assert!(state.terminal_halt().is_none());
-            reopen_with_trust(&state, &fixture.trust);
-        }
-    }
-}
-
-/// COMPONENT DATA hypothesis: funded H6 fees before an H5 entry's E7 activation
-/// can separate current destination price from the still-emitted authority.
-/// Does the unmodified H10 guard survive one valid H11 source assessment?
-#[test]
-fn s07_p4_fee_repricing_post_emission_diagnostic() {
-    const REWARD: u64 = 4_000_000;
-    const FEE: u64 = 100_000_000_000_000;
-    let fixture = build_fixture_count(0, true, 4);
-    let mut state =
-        State::initialize(&fixture.state.genesis, &fixture.trust, initial().config).unwrap();
-    assert_eq!(state.config.epoch_blocks(), 5);
-    let original = state.initial_metadata(fixture.delegator).unwrap();
-    let source = state
-        .pool_ids()
-        .into_iter()
-        .find(|p| state.commission_rate(*p).unwrap() == 1_000_000)
+fn pr01_h_multiple_incoming_bridge_and_two_first_events_data() {
+    let mut state = initial();
+    let old = state
+        .initial_metadata(monetary_fixture().delegator)
         .unwrap();
     let destination = state
         .pool_ids()
         .into_iter()
-        .find(|p| *p != original.pool && state.commission_rate(*p).unwrap() == 0)
+        .find(|p| *p != old.pool)
         .unwrap();
     begin(&mut state, 1, 1);
-    // Funding DATA only: this fixture's PeerLync owner cannot fund 49T from
-    // its initial liquid note. The separate signed test uses an actually liquid
-    // PublicRecipient allocation and proves both spends; no subsidy is enlarged.
-    let mut terms = original;
-    terms.pool = source;
-    terms.units = Units::from_atoms(49_000_000_000_000).unwrap();
-    let entry = accept_later_entry(&mut state, &terms);
-    finish(&mut state, REWARD);
-    for height in 2..=7 {
-        begin(&mut state, height, height);
-        state
-            .finish_finalized(REWARD, if height == 6 { FEE } else { 0 })
-            .unwrap();
-    }
-    reopen_with_trust(&state, &fixture.trust);
-    begin(&mut state, 8, 8);
-    let outputs = state.realized_entry_metadata(&entry).unwrap();
-    let claim = statement(
-        &state,
-        Action::RealizeEntry,
-        44,
-        vec![entry.clone()],
-        outputs.clone(),
+    let first = stage_move_data(
+        &mut state,
+        &old,
+        u(old.units.get() / 2 + 1),
+        destination,
+        41,
     );
-    state.check(&claim).unwrap();
-    let before = state.clone();
-    state
-        .entries
-        .get_mut(&entry.reservation)
-        .unwrap()
-        .realized_height = Some(8);
-    apply_claim_data(&mut state, &before, &claim);
-    let input = outputs
-        .into_iter()
-        .find(|m| m.class == Class::Active)
-        .unwrap();
-    let mut pricing = state.clone();
-    finish(&mut pricing, REWARD);
-    for height in 9..=10 {
-        begin(&mut pricing, height, height);
-        finish(&mut pricing, REWARD);
+    let remaining = first[0].clone();
+    let first = first[1].clone();
+    let second = stage_move_data(
+        &mut state,
+        &remaining,
+        remaining.units.units().unwrap(),
+        destination,
+        42,
+    )
+    .pop()
+    .unwrap();
+    finish(&mut state, 12345);
+    for h in 2..=5 {
+        begin(&mut state, h, h);
+        finish(&mut state, 12345 + h);
     }
-    let target = pricing.pool_for(destination).unwrap();
-    let stock = pricing
-        .pools
-        .values()
-        .map(|p| {
-            [p.pool.backing, p.commission.reserve, p.held, p.unbonded]
-                .into_iter()
-                .map(|u| u128::from(u.get()))
-                .sum::<u128>()
-        })
-        .sum::<u128>()
-        + u128::from(pricing.locked_treasury().get());
-    let gross = (u128::from(cec_nam::dpos::MAX) - stock) / u128::from(Q);
-    let powers = pricing
-        .schedules
-        .range(..=11)
-        .next_back()
-        .map_or(pricing.current.as_slice(), |(_, s)| s.powers.as_slice());
-    let p_sum: u128 = powers.iter().map(|p| u128::from(p.power)).sum();
-    let p_dest = u128::from(powers.iter().find(|p| p.pool == destination).unwrap().power);
-    let k = (u128::from(target.backing.get()) + (gross * p_dest).div_ceil(p_sum) * u128::from(Q))
-        .div_ceil(u128::from(target.supply.get()));
-    let amount = u(k.try_into().unwrap());
-    let pending = stage_move_data(&mut state, &input, amount, destination, 46)
+    let one = state.move_result(first.reservation).unwrap();
+    let two = state.move_result(second.reservation).unwrap();
+    let x = one
+        .quote
+        .as_ref()
+        .unwrap()
+        .assets
+        .checked_add(two.quote.as_ref().unwrap().assets)
+        .unwrap();
+    let origin = old.exposures[0].history;
+    let book = state.monetary.as_ref().unwrap();
+    let source_cut = state
+        .economic_snapshot(book, old.pool, 6, &state.current)
+        .unwrap();
+    let destination_cut = state
+        .economic_snapshot(book, destination, 6, &state.current)
+        .unwrap();
+    assert_eq!(source_cut.basis[&origin], x);
+    assert_eq!(
+        source_cut.scopes[&origin].len(),
+        2 + usize::from(one.quote.as_ref().unwrap().residual != Units::ZERO)
+            + usize::from(two.quote.as_ref().unwrap().residual != Units::ZERO)
+    );
+    // Deliberately constrained collateral DATA: retain these exact authenticated
+    // cut roots but reduce this origin's current cash to one quantum. This is
+    // collection accounting, not a lawful emitted-zero reachability claim.
+    let mut constrained = book.clone();
+    let mut available = u(1);
+    let private: BTreeMap<_, _> = constrained
+        .branches
+        .iter()
+        .filter(|(_, b)| b.origin == origin)
+        .map(|(id, b)| (*id, b.shares))
+        .collect();
+    for branch in constrained
+        .branches
+        .values_mut()
+        .filter(|b| b.origin == origin && !matches!(b.kind, monetary::BranchKind::Terminal))
+    {
+        branch.assets = available;
+        available = Units::ZERO;
+    }
+    constrained.rebase(old.pool).unwrap();
+    constrained.rebase(destination).unwrap();
+    let stock = constrained.stock().unwrap();
+    let treasury = constrained.treasury;
+    let inputs: Vec<_> = [
+        (old.pool, &source_cut, 81),
+        (destination, &destination_cut, 82),
+    ]
+    .into_iter()
+    .map(|(pool, cut, tag)| monetary::AssessmentInput {
+        order: monetary::EventOrder {
+            finalized_height: 9,
+            identity: [tag; 32],
+        },
+        validator: pool,
+        reference_height: 6,
+        basis: BTreeMap::from([(origin, cut.basis[&origin])]),
+        scopes: BTreeMap::from([(origin, cut.scopes[&origin].clone())]),
+    })
+    .collect();
+    assert_eq!(
+        constrained
+            .assess_batch_with_lag(
+                inputs.clone(),
+                &state.current.iter().map(|p| p.pool).collect()
+            )
+            .unwrap(),
+        u(1)
+    );
+    let events: Vec<_> = constrained.events.values().collect();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.nominal > Units::ZERO));
+    assert_eq!(events[0].collected().unwrap(), u(1));
+    assert_eq!(events[1].collected().unwrap(), Units::ZERO);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.groups[&origin].shortfall().unwrap() > Units::ZERO)
+    );
+    assert_eq!(constrained.treasury, treasury.checked_add(u(1)).unwrap());
+    assert_eq!(constrained.stock().unwrap(), stock);
+    assert_eq!(constrained.assess_batch(inputs).unwrap(), Units::ZERO);
+    for (id, shares) in private {
+        assert_eq!(constrained.branches[&id].shares, shares);
+    }
+    assert!(
+        constrained
+            .branches
+            .values()
+            .filter(|b| b.origin == origin)
+            .all(|b| b.assets == Units::ZERO)
+    );
+    reopen(&state);
+    begin(&mut state, 6, 6);
+    finish(&mut state, 0);
+    reopen(&state);
+}
+
+#[test]
+fn pr01_h01_at_h_discards_after_h_retains_settlement_and_e_lock() {
+    for terminal in [5u64, 6] {
+        let mut state = initial();
+        let old = state
+            .initial_metadata(monetary_fixture().delegator)
+            .unwrap();
+        let destination = state
+            .pool_ids()
+            .into_iter()
+            .find(|p| *p != old.pool)
+            .unwrap();
+        begin(&mut state, 1, 1);
+        let pending = stage_move_data(
+            &mut state,
+            &old,
+            old.units.units().unwrap(),
+            destination,
+            41,
+        )
         .pop()
         .unwrap();
-    finish(&mut state, REWARD);
-    for height in 9..=10 {
-        begin(&mut state, height, height);
-        finish(&mut state, REWARD);
-    }
-    let RequestMode::Move(record) = &state.requests[&scalar(46).bytes()].mode else {
-        unreachable!()
-    };
-    eprintln!(
-        "P4_F02 H=10 u={} K={k} X_H={} B_H={} S_H={} projection={:?}",
-        amount.get(),
-        state.owned_assets(&pending).unwrap().get(),
-        target.backing.get(),
-        target.supply.get(),
-        record.projection
-    );
-    assert!(record.projection.is_some());
-    let promised = state.authority_at(12).unwrap();
-    reopen_with_trust(&state, &fixture.trust);
-    evidence_with_reference(&mut state, source, 89, REWARD, 8);
-    let x = state.owned_assets(&pending).unwrap();
-    let target = state.pool_for(destination).unwrap();
-    let v =
-        u128::from(x.get()) * u128::from(target.supply.get()) / u128::from(target.backing.get());
-    let assessment = state.monetary_assessment(source).unwrap();
-    eprintln!(
-        "P4_F02 E_X={} E_B={} E_S={} E_v={v} basis={} nominal={} collected={} debt={}",
-        x.get(),
-        target.backing.get(),
-        target.supply.get(),
-        assessment.basis.get(),
-        assessment.nominal.get(),
-        assessment.collected.get(),
-        assessment.debt.get()
-    );
-    assert!(state.authority_at(12).unwrap() == promised);
-    assert_eq!(
-        v, 0,
-        "hypothesis: first post-emission source event consumes guard margin"
-    );
-    begin(&mut state, 12, 12);
-    finish(&mut state, REWARD);
-    assert!(
+        finish(&mut state, 0);
+        for h in 2..terminal {
+            begin(&mut state, h, h);
+            finish(&mut state, 0);
+        }
+        let prior = state.move_result(pending.reservation).cloned();
+        let reserved = state.monetary.as_ref().unwrap().reserved_branches;
+        let powers = state.authority_at(1).unwrap();
+        let mut evidence = Vec::new();
+        let mut verdicts = Vec::new();
+        for (i, power) in powers.iter().enumerate() {
+            let observed = ObservedEvidence {
+                identity: [150 + i as u8; 32],
+                validator: Some(power.pool),
+                offense_height: 1,
+                offense_seconds: 1,
+                offense_nanos: 0,
+                finalized_height: terminal,
+                finalized_seconds: terminal,
+                finalized_nanos: 0,
+                kind: 0,
+            };
+            verdicts.push(EvidenceVerdict {
+                identity: observed.identity,
+                category: Some(EvidenceCategory::DuplicateVote),
+                disposition: EvidenceDisposition::VerifiedTimely,
+                engine_expired: false,
+                reference_height: 1,
+                reference_seconds: 1,
+                reference_nanos: 0,
+                conflicting_height: None,
+                trusted_height: 1,
+                trusted_header: [92; 32],
+                history_digest: [93; 32],
+                offenders: vec![EvidenceOffender {
+                    consensus: power.consensus,
+                    power: power.power,
+                    attribution_height: 1,
+                }],
+            });
+            evidence.push(observed);
+        }
+        let block = [terminal as u8 | 1; 32];
+        let token = CheckedEvidenceBatch::from_test_records(
+            terminal, terminal, 0, block, [99; 32], &evidence, verdicts,
+        );
         state
-            .move_result(scalar(46).bytes())
-            .unwrap()
-            .quote
-            .is_none()
-    );
-    assert_eq!(state.encode().err(), Some(Reject::State));
+            .begin_finalized_checked(
+                terminal,
+                terminal,
+                0,
+                block,
+                [99; 32],
+                &evidence,
+                Some(&token),
+            )
+            .unwrap();
+        let stock = state.monetary.as_ref().unwrap().stock().unwrap();
+        finish(&mut state, 0);
+        assert!(state.terminal_halt().is_some());
+        assert!(state.move_result(pending.reservation) == prior.as_ref());
+        assert_eq!(state.monetary.as_ref().unwrap().reserved_branches, reserved);
+        assert_eq!(state.monetary.as_ref().unwrap().stock().unwrap(), stock);
+        assert!(
+            state
+                .move_activation(pending.reservation)
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.realized_move_metadata(&pending).is_err());
+        assert!(state.completion_block_reserve().unwrap() > 0);
+        if terminal == 5 {
+            assert!(prior.is_none());
+        } else {
+            let lot = prior.unwrap();
+            assert!(
+                state
+                    .owned_assets(&lot.destination_metadata().unwrap().unwrap())
+                    .unwrap()
+                    > Units::ZERO
+            );
+            assert!(state.schedules.contains_key(&7));
+        }
+        reopen(&state);
+        assert!(
+            state
+                .begin_finalized(terminal + 1, terminal + 1, 0, [250; 32], [99; 32], &[])
+                .is_err()
+        );
+    }
 }

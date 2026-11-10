@@ -59,8 +59,9 @@ fn assert_role_exit(core: &Core, before: cec_ledger::staking::Diagnostics, resul
             .unwrap()
     );
     assert_eq!(
-        result.metadata.units.get(),
-        (u128::from(result.quote_backing.get()) * u128::from(result.requested_units.get())
+        result.metadata.units.units().unwrap().get(),
+        (u128::from(result.quote_backing.get())
+            * u128::from(result.requested_units.units().unwrap().get())
             / u128::from(result.quote_supply.get())) as u64
     );
     assert_eq!(after.delegator_units, before.delegator_units);
@@ -208,12 +209,12 @@ fn finish_commission(
         u128::from(paid)
     );
     assert_eq!(
-        mature.metadata.units.get(),
-        result.metadata.units.get() % dpos::Q
+        mature.metadata.units.units().unwrap().get(),
+        result.metadata.units.units().unwrap().get() % dpos::Q
     );
     assert_eq!(
         note.opening().unwrap().amount,
-        result.metadata.units.get() / dpos::Q
+        result.metadata.units.units().unwrap().get() / dpos::Q
     );
     assert!(mature.metadata.role == Role::SelfBond);
     (
@@ -361,7 +362,7 @@ fn genuine_operator_initial_and_commission_exit_note_spend() {
     while core.ledger.height() < 238 {
         core.apply(None);
     }
-    let requested = Units::new(original.metadata.units.get() / 4 + 1).unwrap();
+    let requested = Units::new(original.metadata.units.units().unwrap().get() / 4 + 1).unwrap();
     let witness = continuation(
         &core,
         secret,
@@ -425,14 +426,14 @@ fn genuine_operator_initial_and_commission_exit_note_spend() {
         secret,
         commission.clone(),
         Action::RequestExit,
-        Some(commission.metadata.units.get()),
+        Some(commission.metadata.units.units().unwrap().get()),
     );
     let alternate = continuation(
         &core,
         secret,
         commission.clone(),
         Action::RequestExit,
-        Some(commission.metadata.units.get()),
+        Some(commission.metadata.units.units().unwrap().get()),
     );
     assert_eq!(full.statement.outputs.len(), 1);
     assert_eq!(full.statement.outputs[0].1.class, dpos::Class::Reserved);
@@ -749,14 +750,14 @@ fn genuine_operator_initial_and_commission_exit_note_spend() {
     );
     let result = serde_json::json!({
         "initial":{"request_height":239,"effective_height":242,"completion_heights":initial_heights,
-            "requested_units":requested.get(),"asset_quanta":first.metadata.units.get(),"effective_seconds":first.effective_seconds,
-            "maturity":first.metadata.maturity_seconds.to_string(),"deadline":first.liability_deadline,"payout_atoms":initial_note.opening().unwrap().amount,"carry":initial_carry.metadata.units.get()},
+            "requested_units":requested.get(),"asset_quanta":first.metadata.units.units().unwrap().get(),"effective_seconds":first.effective_seconds,
+            "maturity":first.metadata.maturity_seconds.to_string(),"deadline":first.liability_deadline,"payout_atoms":initial_note.opening().unwrap().amount,"carry":initial_carry.metadata.units.units().unwrap().get()},
         "commission":{"request_height":249,"effective_height":482,"completion_heights":commission_heights,
-            "requested_units":commission.metadata.units.get(),"asset_quanta":second.metadata.units.get(),"effective_seconds":second.effective_seconds,
-            "maturity":second.metadata.maturity_seconds.to_string(),"deadline":second.liability_deadline,"payout_atoms":commission_note.opening().unwrap().amount,"carry":commission_carry.metadata.units.get()},
+            "requested_units":commission.metadata.units.units().unwrap().get(),"asset_quanta":second.metadata.units.units().unwrap().get(),"effective_seconds":second.effective_seconds,
+            "maturity":second.metadata.maturity_seconds.to_string(),"deadline":second.liability_deadline,"payout_atoms":commission_note.opening().unwrap().amount,"carry":commission_carry.metadata.units.units().unwrap().get()},
         "spend":{"height":core.ledger.height(),"seconds":spent.seconds,"recipient_atoms":100,"change_atoms":spent.change.opening().unwrap().amount,"fee_atoms":7,"genuine_proofs":spent.genuine_proofs},
         "request_resources":{"candidate_bytes":bytes.len(),"proof_bytes":candidate.proof.len(),"public_bytes":usage.public_bytes,"decode_items":usage.decode_items,"queries":usage.state_queries,"nullifiers":usage.nullifier_writes,"native_appends":usage.output_appends},
-        "genuine_dpos_proofs":core.proof_count,"remaining_delegation_units":delegation_units.get(),"initial_operator_units":initial_operator.get(),"remaining_initial_units":remaining_initial.metadata.units.get(),
+        "genuine_dpos_proofs":core.proof_count,"remaining_delegation_units":delegation_units.get(),"initial_operator_units":initial_operator.get(),"remaining_initial_units":remaining_initial.metadata.units.units().unwrap().get(),
         "current_stock_quanta":current_stock.to_string(),"stage_effective_debit_child_exit":73,"independent_archive_reopen":true,"complete_replay":true,"later_prefix_quote_validated":true,
         "accounting":core.public_accounting(),"native_pndr_live_activation":"NOT_RUN"});
     if let Ok(directory) = std::env::var("CEC_S06_P5_EVIDENCE") {

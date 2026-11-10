@@ -268,7 +268,7 @@ fn s06_p7_captured_asset_request_time_clearance_and_last_share_isolation() {
             0 => bad.units = bad.units.checked_sub(Units::new(1).unwrap()).unwrap(),
             1 => bad.role = Role::Delegation,
             2 => bad.exposures[0].history = s.account(pool).unwrap().cohort,
-            3 => bad.exposures[0].basis = Units::new(1).unwrap(),
+            3 => bad.exposures[0].basis = Units::new(1).unwrap().into(),
             4 => bad.effective_height += 1,
             _ => bad.target_lineage = [7; 32],
         }
@@ -310,7 +310,7 @@ fn s06_p7_captured_asset_request_time_clearance_and_last_share_isolation() {
     );
     assert_eq!(
         (result.quote_backing, result.quote_supply),
-        (Units::ZERO, Units::ZERO)
+        (Units::ZERO, Shares::ZERO)
     );
     assert_eq!(result.metadata.units, frozen.amount);
     assert_eq!(result.effective_height, 5);

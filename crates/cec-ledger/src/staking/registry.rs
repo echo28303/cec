@@ -14,7 +14,7 @@ pub(super) fn select(
     pool: Id,
     consensus: Id,
     p: Pool,
-    operator: Units,
+    operator: impl Into<Shares>,
     minimum: u64,
 ) -> Result<Power> {
     select_with_operator_assets(pool, consensus, p, operator, minimum, None)
@@ -24,10 +24,11 @@ fn select_with_operator_assets(
     pool: Id,
     consensus: Id,
     p: Pool,
-    operator: Units,
+    operator: impl Into<Shares>,
     minimum: u64,
     operator_assets: Option<Units>,
 ) -> Result<Power> {
+    let operator = operator.into();
     if minimum == 0
         || minimum > cec_nam::supply::TOTAL_CEC as u64
         || (operator_assets.is_none() && operator > p.supply)

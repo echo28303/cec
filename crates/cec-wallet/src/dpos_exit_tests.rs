@@ -7,9 +7,11 @@ use cec_nam::{
 };
 use pndr_recovery::DposRecoveryView;
 
-fn active_value(units: Units, d: cec_ledger::staking::Diagnostics) -> u128 {
-    u128::from(units.get()) * u128::from(d.backing.get())
-        / u128::from(d.operator_units.get() + d.delegator_units.get())
+fn active_value(units: impl Into<dpos::Shares>, d: cec_ledger::staking::Diagnostics) -> u128 {
+    units.into().get() * u128::from(d.backing.get())
+        / u128::from(
+            d.operator_units.units().unwrap().get() + d.delegator_units.units().unwrap().get(),
+        )
 }
 fn continuation(
     core: &Core,
@@ -23,7 +25,7 @@ fn continuation(
         secret,
         vec![input],
         action,
-        units,
+        units.map(u128::from),
         core.ledger.descriptor().nam_context().identity(),
         core.ledger.root(),
     )
@@ -302,7 +304,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
         pool: [9; 32],
         role: Role::Delegation,
         class: dpos::Class::Active,
-        units: Units::new(17).unwrap(),
+        units: Units::new(17).unwrap().into(),
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
@@ -727,7 +729,7 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
     while core.ledger.height() < 238 {
         core.apply(None);
     }
-    let requested = Units::new(original_units.get() / 3 + 1).unwrap();
+    let requested = Units::new(original_units.units().unwrap().get() / 3 + 1).unwrap();
     let request = continuation(
         &core,
         secret,
@@ -747,8 +749,9 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
     assert_eq!(request.statement.outputs.len(), 2);
     assert!(request.statement.inputs[0].role == Role::Delegation);
     assert_eq!(
-        request.statement.outputs[0].1.units.get() + request.statement.outputs[1].1.units.get(),
-        original_units.get()
+        request.statement.outputs[0].1.units.units().unwrap().get()
+            + request.statement.outputs[1].1.units.units().unwrap().get(),
+        original_units.units().unwrap().get()
     );
     assert_eq!(
         request.statement.outputs[0].1.exposures[0].basis.get()
@@ -765,7 +768,7 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
             operator,
             vec![original.clone()],
             Action::RequestExit,
-            Some(requested.get()),
+            Some(u128::from(requested.get())),
             core.ledger.descriptor().nam_context().identity(),
             core.ledger.root()
         )
@@ -787,7 +790,7 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
     for mutation in 0..4 {
         let mut statement = request.statement.clone();
         match mutation {
-            0 => statement.outputs[1].1.units = Units::new(requested.get() + 1).unwrap(),
+            0 => statement.outputs[1].1.units = Units::new(requested.get() + 1).unwrap().into(),
             1 => statement.inputs[0].exposures[0].history = [99; 32],
             2 => statement.root = fixture::field(99),
             _ => statement.nam_context = [99; 32],
@@ -902,8 +905,8 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
             .unwrap()
     );
     let x = (u128::from(result.quote_backing.get()) * u128::from(requested.get())
-        / u128::from(result.quote_supply.get())) as u64;
-    assert_eq!(result.metadata.units.get(), x);
+        / u128::from(result.quote_supply.units().unwrap().get())) as u64;
+    assert_eq!(result.metadata.units.units().unwrap().get(), x);
     assert!(x > 0 && x % dpos::Q != 0);
     assert_eq!(result.metadata.exposures, reserved.metadata.exposures);
     assert_eq!(after_e.held_reserve.get(), x);
@@ -919,7 +922,7 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
     assert_eq!(accrual.quote_backing.get() + x, before_e.backing.get());
     assert_eq!(
         accrual.quote_supply.get() + requested.get(),
-        result.quote_supply.get()
+        result.quote_supply.units().unwrap().get()
     );
     assert_eq!(
         after_e.funded_rewards - before_e.funded_rewards,
@@ -975,7 +978,7 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
     // Genuine valid proof with an inflated asset output: cryptography passes,
     // current economics refuses it. Timestamp/maturity mutation is separate.
     let mut inflated = result.metadata.clone();
-    inflated.units = Units::new(x + 1).unwrap();
+    inflated.units = Units::new(x + 1).unwrap().into();
     let wrong = altered_witness(&core, &realization, inflated, secret);
     let wrong = core.prove(&wrong);
     assert!(
@@ -988,7 +991,7 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
         match mutation {
             0 => statement.outputs[0].1.maturity_seconds += 1,
             1 => statement.outputs[0].1.effective_height += 1,
-            2 => statement.outputs[0].1.exposures[0].basis = Units::ZERO,
+            2 => statement.outputs[0].1.exposures[0].basis = Units::ZERO.into(),
             _ => statement.outputs[0].1.pool = core.foreign_pool,
         }
         assert!(core.ledger.staking().unwrap().check(&statement).is_err());
@@ -1243,8 +1246,8 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
         "S06_DELEGATION_RESULT {}",
         serde_json::json!({
             "request_height":239,"snapshot_height":240,"last_old_reward_height":241,"effective_height":242,"realization_height":245,
-            "original_units":original_units.get(),"requested_units":requested.get(),"remaining_units":active.metadata.units.get(),
-            "effective_quote_backing":result.quote_backing.get(),"effective_quote_supply":result.quote_supply.get(),"emitted_power":emitted_power,"post_h1_exit_floor":post_h1_exit_floor,"exit_asset_quanta":x,"exit_subquantum_native_carry":x%dpos::Q,
+            "original_units":original_units.units().unwrap().get(),"requested_units":requested.get(),"remaining_units":active.metadata.units.units().unwrap().get(),
+            "effective_quote_backing":result.quote_backing.get(),"effective_quote_supply":result.quote_supply.units().unwrap().get(),"emitted_power":emitted_power,"post_h1_exit_floor":post_h1_exit_floor,"exit_asset_quanta":x,"exit_subquantum_native_carry":x%dpos::Q,
             "effective_seconds":result.effective_seconds,"effective_nanos":result.effective_nanos,"maturity_seconds":result.metadata.maturity_seconds.to_string(),"liability_deadline":result.liability_deadline,
             "active_value_before_E":active_value(active.metadata.units,before_e).to_string(),"active_value_after_E":active_value(active.metadata.units,after_e).to_string(),"active_value_before_R":active_value(active.metadata.units,before_realize).to_string(),"active_value_after_R":active_value(active.metadata.units,after_realize).to_string(),"held_before_realization":held.get(),"held_after_realization":after_realize.held_reserve.get(),"private_history_rows":store.dpos_claims().unwrap().len(),"current_leaves":2,"includes_settlement":with_settlement,"final_height":core.ledger.height(),
             "genuine_claim_proofs":core.proof_count,"accounting":core.public_accounting(),"stage_child_exit":73,"writer_reopens":4,"replay":true,

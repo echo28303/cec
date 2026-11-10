@@ -65,7 +65,7 @@ impl ReserveResult {
             pool: self.pool,
             role: Role::SelfBond,
             class: Class::BondedReserve,
-            units: self.amount,
+            units: self.amount.into(),
             effective_height: self.origin_height,
             maturity_seconds: 0,
             reservation: [0; 32],

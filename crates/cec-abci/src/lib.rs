@@ -7,6 +7,7 @@ pub mod audit;
 pub mod callback_metrics;
 mod candidate_cache;
 pub mod cli;
+pub mod client_trust;
 pub mod genesis;
 pub mod incremental;
 pub mod joint_head;
@@ -34,8 +35,8 @@ mod s07_evidence_tests;
 mod swaps_native_tests;
 
 #[cfg(test)]
+mod s07_h01_component_tests;
+#[cfg(test)]
 mod s07_native_tests;
 #[cfg(test)]
 mod s07_terminal_tests;
-#[cfg(test)]
-mod s07_h01_component_tests;
