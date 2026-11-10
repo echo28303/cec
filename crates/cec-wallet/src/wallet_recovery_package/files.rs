@@ -122,7 +122,32 @@ pub(crate) fn resync(path: &Path, expected: &[u8]) -> Result<()> {
     visible(path, &dir, &f)
 }
 pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish(path, bytes, None, false)
+}
+pub(crate) fn publish_new_bound(path: &Path, bytes: &[u8], parent: (u64, u64)) -> Result<()> {
+    publish(path, bytes, Some(parent), false)
+}
+pub(crate) fn publish_tmpfs_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish(path, bytes, None, true)
+}
+fn publish(
+    path: &Path,
+    bytes: &[u8],
+    expected_parent: Option<(u64, u64)>,
+    tmpfs: bool,
+) -> Result<()> {
     let dir = parent(path.parent().ok_or(WalletError::Permissions)?)?;
+    if let Some(expected) = expected_parent {
+        let m = dir.metadata().map_err(|_| WalletError::Io)?;
+        require((m.dev(), m.ino()) == expected)?;
+    }
+    if tmpfs {
+        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+        require(
+            unsafe { libc::fstatfs(dir.as_raw_fd(), &mut info) } == 0
+                && info.f_type == libc::TMPFS_MAGIC,
+        )?;
+    }
     let target = leaf(path)?;
     let mut nonce = [0; 16];
     OsRng

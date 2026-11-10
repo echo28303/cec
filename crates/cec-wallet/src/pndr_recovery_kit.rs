@@ -22,6 +22,9 @@ const MANIFEST: &[u8] = b"CEC-S26-KIT-MANIFEST\x02";
 const MAX_FILE: usize = 262_144;
 const MAX_KIT: usize = 3 * 1024 * 1024;
 
+#[path = "selected_spending/kit_scope.rs"]
+mod selected_scope;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
@@ -1095,6 +1098,31 @@ fn decode_checked(raw: &[u8], trust: &KitTrust) -> Result<(Checked, Zeroizing<Ve
 }
 
 impl SoftwareRecoveryKitV1 {
+    /// Finite selected-spending profile, deliberately narrower than a valid
+    /// full kit. Pure nested checks never resolve historical locator strings.
+    pub(crate) fn self_check_selected_spending(
+        request: &KitCheckRequest,
+        expected: &ExpectedKitAccount,
+    ) -> Result<BoundKitCheckReport> {
+        // Reject unrelated/optional authority before invoking the independently
+        // pinned original checker. Incoming paths never choose that checker.
+        let raw = read(&request.kit, MAX_KIT)?;
+        let (candidate, _) = decode_checked(&raw, &request.trust)?;
+        selected_scope::check(&candidate, &request.trust, expected)?;
+        let (checked, material) = Self::checked_with_isolation(request, Some(expected), true)?;
+        selected_scope::check(&checked, &request.trust, expected)?;
+        Ok(BoundKitCheckReport {
+            report: KitCheckReport {
+                kit: request.kit.clone(),
+                read_back_authenticated: true,
+                original_files: checked.files.len(),
+                transport: request.trust.transport,
+            },
+            material: material.ok_or(WalletError::Artifact)?,
+            roles: checked.files.iter().map(|(role, _)| *role).collect(),
+        })
+    }
+
     fn protected_worker(
         custody: &ProtectedKitCustody<'_>,
         pin: &ArchiveWorkerPin,

@@ -1,5 +1,6 @@
 use crate::{
-    Account, Command, Coverage, Error, Expectation, Receipt, Result, Scope, StorageKey,
+    Account, Command, Coverage, Error, Expectation, ImportCommand, ImportReceipt, ImportedIdentity,
+    Receipt, Result, Scope, StorageKey,
     envelope::{self, Kind},
     files::{self, Lease, SELECTED},
     model::{self, Body, CheckedCapture, Stored},
@@ -74,6 +75,55 @@ impl Catalog {
     pub fn accounts(&self) -> Result<&[Account]> {
         self.check_current()?;
         Ok(self.stored.body.accounts())
+    }
+
+    /// Immutable imported origins authenticated by the same replay as derived
+    /// rows. They contain no secret material and grant no active capability.
+    pub fn imports(&self) -> Result<&[ImportReceipt]> {
+        self.check_current()?;
+        Ok(self.stored.body.imports())
+    }
+
+    pub fn lookup_import_request(&self, request_id: [u8; 32]) -> Result<Option<&ImportReceipt>> {
+        self.check_current()?;
+        Ok(self.stored.body.lookup_import_request(&request_id))
+    }
+
+    pub fn import_receipt(&self, identity: &ImportedIdentity) -> Result<Option<&ImportReceipt>> {
+        self.check_current()?;
+        self.stored.body.import_receipt(identity)
+    }
+
+    /// Check the exact candidate against the retained model and storage bounds
+    /// before the native coordinator reserves an import or writes material.
+    /// The same lease must remain held through the later durable commit.
+    pub fn validate_import(&self, command: &ImportCommand) -> Result<()> {
+        self.check_current()?;
+        let (body, _) = self.stored.body.apply_import(command)?;
+        let candidate = Stored {
+            body,
+            checked: self.stored.checked.clone(),
+        };
+        candidate.validate()?;
+        model::encode(&candidate)?;
+        Ok(())
+    }
+
+    /// Commit metadata only after the native coordinator has authenticated and
+    /// durably saved the exact protected material, verified fresh approval and
+    /// excluded collision with locally derived financial owners. On uncertainty
+    /// reopen and reconcile the original request; never publish replacement
+    /// authority. A duplicate returns the original material reference unchanged.
+    pub fn execute_import(&mut self, command: &ImportCommand) -> Result<ImportReceipt> {
+        self.check_current()?;
+        let (body, receipt) = self.stored.body.apply_import(command)?;
+        if body != self.stored.body {
+            self.commit(Stored {
+                body,
+                checked: self.stored.checked.clone(),
+            })?;
+        }
+        Ok(receipt)
     }
 
     pub fn lookup_request(&self, request_id: [u8; 32]) -> Result<Option<&Receipt>> {
@@ -291,6 +341,17 @@ impl ImportedSnapshot {
 
     pub fn accounts(&self) -> &[Account] {
         self.body.accounts()
+    }
+    /// Imported rows retain their original immutable accepted intent; they
+    /// never masquerade as allocations or children of the checkpoint root.
+    pub fn imports(&self) -> &[ImportReceipt] {
+        self.body.imports()
+    }
+    pub fn lookup_import_request(&self, request_id: [u8; 32]) -> Option<&ImportReceipt> {
+        self.body.lookup_import_request(&request_id)
+    }
+    pub fn import_receipt(&self, identity: &ImportedIdentity) -> Result<Option<&ImportReceipt>> {
+        self.body.import_receipt(identity)
     }
     /// Exact original Allocate command/result authenticated by full checkpoint
     /// replay. Later labels, lifecycle or declarations do not change this receipt.

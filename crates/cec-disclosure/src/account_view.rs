@@ -404,6 +404,18 @@ impl ValidatedAccountView {
     pub fn content_digest(&self) -> [u8; 32] {
         self.digest
     }
+    /// Reprotect this immutable validated view for native custody or recovery.
+    /// No plaintext delivery seed or mutable content leaves this capability.
+    /// The host independently selects the new recipient; every original scope
+    /// is revalidated with the pinned helpers before encrypted output is made.
+    pub fn protect_for_custody(
+        &self,
+        recipient: &Recipient,
+        helpers: &PinnedHelpers,
+    ) -> Result<ProtectedPackage, Error> {
+        let approval = preview(&self.content, recipient)?;
+        protect(&self.content, recipient, &approval, helpers)
+    }
     /// Exact validated immutable native READ/DISCOVER scopes. No delivery seed
     /// or mutable content reference is exposed by this accessor.
     pub fn read_scopes(&self) -> &[ReadScope] {

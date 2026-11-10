@@ -882,3 +882,51 @@ fn replaced_lock_or_selected_file_invalidates_existing_handle() {
     error(c.accounts(), Error::Conflict);
     error(c.coverage(), Error::Poisoned);
 }
+
+#[test]
+fn imported_origin_durable_lost_reply_reopens_original_and_checkpoints_without_allocation() {
+    let t = Temp::new();
+    let mut c = Catalog::create_new(&t.live(), key(), scope()).unwrap();
+    let original = c.execute(&allocate(&c, 1, 7)).unwrap();
+    let command = ImportCommand {
+        scope: scope(),
+        request_id: [2; 32],
+        expected_generation: 1,
+        metadata: ImportMetadata {
+            identity: ImportedIdentity {
+                owner: [3; 32],
+                network: [4; 32],
+                configuration: [5; 32],
+                profile: [6; 32],
+                genesis: [7; 32],
+            },
+            origin: ImportedOrigin::Spending,
+            authority_digest: [8; 32],
+            scope_digest: [9; 32],
+            material_id: [10; 32],
+            coverage_digest: [11; 32],
+        },
+        approval_digest: [12; 32],
+    };
+    fault::fail(Point::AfterDurable, Error::Uncertain);
+    error(c.execute_import(&command), Error::Uncertain);
+    error(c.imports(), Error::Poisoned);
+    drop(c);
+    let mut c = Catalog::open(&t.live(), key(), scope(), None).unwrap();
+    let receipt = c.execute_import(&command).unwrap();
+    assert!(receipt.command == command && receipt.generation == 2);
+    assert!(c.imports().unwrap().len() == 1);
+    assert!(c.lookup_import_request(command.request_id).unwrap() == Some(&receipt));
+    let next = c.execute(&allocate(&c, 3, 7)).unwrap();
+    assert!(next.path.account_index == 1);
+    assert!(c.accounts().unwrap()[0].path == original.path);
+    c.checkpoint(&t.checkpoint()).unwrap();
+    let identity = c.identity().unwrap();
+    let snapshot =
+        ImportedSnapshot::read(&t.checkpoint(), &key(), scope(), Some(&identity)).unwrap();
+    assert!(snapshot.imports() == [receipt.clone()]);
+    assert!(snapshot.import_receipt(&command.metadata.identity).unwrap() == Some(&receipt));
+    assert!(snapshot.lookup_import_request(command.request_id) == Some(&receipt));
+    assert!(snapshot.allocation_receipt(original.path) == Some(&original));
+    assert!(snapshot.accounts().len() == 2);
+}

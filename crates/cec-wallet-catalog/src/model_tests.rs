@@ -413,3 +413,215 @@ fn independent_expectation_rejects_stale_scope_and_same_generation_conflict() {
     conflicting.scope.wallet_id[0] ^= 1;
     assert!(matches!(latest.check(&conflicting), Err(Error::Invalid)));
 }
+
+fn import_command(body: &Body, request: u8, owner: u8, origin: ImportedOrigin) -> ImportCommand {
+    ImportCommand {
+        scope: body.scope,
+        request_id: [request; 32],
+        expected_generation: body.generation,
+        metadata: ImportMetadata {
+            identity: ImportedIdentity {
+                owner: [owner; 32],
+                network: [11; 32],
+                configuration: [12; 32],
+                profile: [13; 32],
+                genesis: [14; 32],
+            },
+            origin,
+            authority_digest: [owner; 32],
+            scope_digest: [21; 32],
+            material_id: [22; 32],
+            coverage_digest: [23; 32],
+        },
+        approval_digest: [24; 32],
+    }
+}
+
+#[test]
+fn imported_origins_merge_history_without_allocating_and_reconcile_originals() {
+    let (body, first) = allocate(&Body::new(scope()), 1, 7);
+    let spending = import_command(&body, 2, 31, ImportedOrigin::Spending);
+    let (body, imported) = body.apply_import(&spending).unwrap();
+    let body = change(
+        &body,
+        3,
+        Action::Rename {
+            path: first.path,
+            label: "retained".into(),
+        },
+    );
+    let viewing = import_command(&body, 4, 32, ImportedOrigin::Viewing);
+    let (body, viewed) = body.apply_import(&viewing).unwrap();
+    let (body, next) = allocate(&body, 5, 7);
+    assert!(next.path.account_index == 1 && body.generation == 5);
+    assert!(body.allocation_receipt(first.path) == Some(&first));
+    assert!(body.accounts.len() == 2 && body.imports.len() == 2);
+    let restored: Body = decode(&encode(&body).unwrap()).unwrap();
+    restored.validate().unwrap();
+    assert!(restored == body);
+    assert!(body.import_receipt(&spending.metadata.identity).unwrap() == Some(&imported));
+    assert!(body.lookup_import_request(&viewing.request_id) == Some(&viewed));
+    assert!(body.apply_import(&spending).unwrap().0 == body);
+
+    // Different transport/native intent must already have been freshly checked
+    // by the caller. Reconciliation retains the original request and material.
+    let mut reencrypted = spending.clone();
+    reencrypted.request_id = [6; 32];
+    reencrypted.expected_generation = body.generation;
+    reencrypted.approval_digest = [33; 32];
+    reencrypted.metadata.material_id = [34; 32];
+    reencrypted.metadata.coverage_digest = [35; 32];
+    let (unchanged, reconciled) = body.apply_import(&reencrypted).unwrap();
+    assert!(unchanged == body && reconciled == imported);
+    assert!(
+        unchanged
+            .lookup_import_request(&reencrypted.request_id)
+            .is_none()
+    );
+    assert!(unchanged.cursors == body.cursors);
+
+    for mutation in 0..5 {
+        let mut changed = spending.clone();
+        match mutation {
+            0 => changed.approval_digest[0] ^= 1,
+            1 => changed.metadata.authority_digest[0] ^= 1,
+            2 => changed.metadata.origin = ImportedOrigin::Viewing,
+            3 => changed.metadata.scope_digest[0] ^= 1,
+            _ => changed.metadata.identity.genesis[0] ^= 1,
+        }
+        assert!(matches!(body.apply_import(&changed), Err(Error::Conflict)));
+    }
+    for mutation in 0..3 {
+        let mut changed = reencrypted.clone();
+        match mutation {
+            0 => changed.metadata.authority_digest[0] ^= 1,
+            1 => changed.metadata.origin = ImportedOrigin::Viewing,
+            _ => changed.metadata.scope_digest[0] ^= 1,
+        }
+        assert!(matches!(body.apply_import(&changed), Err(Error::Conflict)));
+    }
+    let mut wrong_scope = reencrypted;
+    wrong_scope.scope.root_ref[0] ^= 1;
+    assert!(matches!(
+        body.apply_import(&wrong_scope),
+        Err(Error::Invalid)
+    ));
+    let mut global_id = spending;
+    global_id.request_id = first.command.request_id;
+    assert!(matches!(
+        body.apply_import(&global_id),
+        Err(Error::Conflict)
+    ));
+    let mut derived = first.command;
+    derived.request_id = imported.command.request_id;
+    assert!(matches!(body.apply(&derived), Err(Error::Conflict)));
+}
+
+#[test]
+fn imported_receipts_authenticate_all_metadata_and_contiguous_global_history() {
+    let (body, _) = allocate(&Body::new(scope()), 1, 7);
+    let (body, _) = body
+        .apply_import(&import_command(&body, 2, 31, ImportedOrigin::Spending))
+        .unwrap();
+    let (body, _) = allocate(&body, 3, 7);
+    let (body, _) = body
+        .apply_import(&import_command(&body, 4, 32, ImportedOrigin::Viewing))
+        .unwrap();
+    let before = body.identity().unwrap();
+    for mutation in 0..8 {
+        let mut bad = body.clone();
+        match mutation {
+            0 => bad.imports[0].generation += 1,
+            1 => bad.imports[0].command.expected_generation += 1,
+            2 => bad.imports[0].command.request_id = bad.requests[0].command.request_id,
+            3 => bad.imports.swap(0, 1),
+            4 => bad.requests.swap(0, 1),
+            5 => bad.imports[0].command.scope.root_ref[0] ^= 1,
+            6 => {
+                bad.imports[1].command.metadata.identity = bad.imports[0].command.metadata.identity
+            }
+            _ => bad.generation += 1,
+        }
+        assert!(bad.validate().is_err());
+    }
+    // Authenticated identity covers immutable intent and protected references,
+    // including fields which cannot themselves prove secret custody.
+    for mutation in 0..4 {
+        let mut changed = body.clone();
+        let record = &mut changed.imports[0].command;
+        match mutation {
+            0 => record.metadata.material_id[0] ^= 1,
+            1 => record.metadata.coverage_digest[0] ^= 1,
+            2 => record.metadata.scope_digest[0] ^= 1,
+            _ => record.approval_digest[0] ^= 1,
+        }
+        changed.validate().unwrap();
+        assert!(changed.identity().unwrap() != before);
+    }
+    let mut full = body.clone();
+    full.imports.resize(MAX_ACCOUNTS, body.imports[0].clone());
+    assert!(matches!(full.validate(), Err(Error::Limit)));
+    let mut too_many = Body::new(scope());
+    too_many
+        .requests
+        .resize(MAX_REQUESTS + 1, body.requests[0].clone());
+    assert!(matches!(too_many.validate(), Err(Error::Limit)));
+}
+
+#[test]
+fn imported_capture_coverage_and_derived_only_canonical_bytes_remain_exact() {
+    #[derive(Serialize)]
+    struct OriginalBody<'a> {
+        schema: u16,
+        scope: Scope,
+        generation: u64,
+        accounts: &'a [Account],
+        cursors: &'a [Cursor],
+        requests: &'a [Receipt],
+    }
+    let (body, _) = allocate(&Body::new(scope()), 1, 7);
+    let old = OriginalBody {
+        schema: body.schema,
+        scope: body.scope,
+        generation: body.generation,
+        accounts: &body.accounts,
+        cursors: &body.cursors,
+        requests: &body.requests,
+    };
+    assert!(encode(&old).unwrap() == encode(&body).unwrap());
+    let canonical = String::from_utf8(encode(&body).unwrap().to_vec()).unwrap();
+    let explicit_empty = format!("{},\"imports\":[]}}", canonical.strip_suffix('}').unwrap());
+    assert!(decode::<Body>(explicit_empty.as_bytes()).is_err());
+    let capture = CheckedCapture::from_verified_body(&body).unwrap();
+    assert!(
+        !String::from_utf8(encode(&capture).unwrap().to_vec())
+            .unwrap()
+            .contains("imports")
+    );
+    let (body, _) = body
+        .apply_import(&import_command(&body, 2, 31, ImportedOrigin::Spending))
+        .unwrap();
+    let stored = Stored {
+        body,
+        checked: Some(capture),
+    };
+    stored.validate().unwrap();
+    assert!(
+        stored.coverage().known
+            == KnownCoverage::MissingKnownAccountsOrDependencies {
+                accounts: 1,
+                dependencies: 0
+            }
+    );
+    let captured = CheckedCapture::from_verified_body(&stored.body).unwrap();
+    let updated = stored
+        .complete_capture(captured, &stored.body.identity().unwrap())
+        .unwrap();
+    assert!(updated.coverage().known == KnownCoverage::CompleteForKnownDeclarations);
+    let mut tampered = updated.clone();
+    tampered.checked.as_mut().unwrap().imports[0]
+        .command
+        .metadata
+        .material_id[0] ^= 1;
+    assert!(tampered.validate().is_err());
+}

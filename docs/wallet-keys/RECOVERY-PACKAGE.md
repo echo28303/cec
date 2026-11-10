@@ -106,6 +106,39 @@ interactive session. The cryptographic function itself creates no session.
 Each advertised method needs a real separate-process source-denied saved open;
 component tests and local unlock evidence cannot establish this claim.
 
+# W04/W05 S06 origin-aware FullWallet recovery
+
+`NativeWallet::prepare_composed_recovery` captures the authenticated local root
+and Catalog, plus authorized imported spending and viewing material. The host
+can select a checked own original; a real derived row without a selected
+original factor remains known uncovered. The checkpoint retains every accepted
+allocation and import receipt, including imports whose protected material is
+unavailable. Included imported spending is checked with its own terminal leaf,
+original identity/context and exact factors. Included viewing is revalidated
+with the original view codec and pinned helpers, and supplies no financial
+recovery. A captured import never becomes a descendant of the backup root.
+
+The explicitly selected current body is `CECW05RB` version 2. It carries the
+same root/Catalog fields with bounded origin-specific factors, allowing zero
+own factors when it contains valid imported material. The schema-2 intended
+record binds the independently authenticated root and Catalog; the approval
+binds the exact body and coverage. An included import or a RootRef cannot
+authenticate the backup root. The S05 `CECW05RP` version-1 protector and method
+contexts remain unchanged. Current `portable::import_file_with_imports` validates
+v2 with independently selected original and view checkers. Historical
+`portable::import_file` remains the v1 path with its original positive-factor
+requirement. Neither path converts unsupported bytes or promotes a checkpoint.
+Native composed capture checks its 16-import bound before opening material.
+
+`export_composed_recovery` and `resume_composed_recovery` use the same fresh
+CURRENT admission and exact encrypted continuation. Recipient and protected
+local import-record keys are not backup fields; viewing material is confined to
+its own independently wrapped view envelope inside the encrypted backup.
+The result is still `INACTIVE_IMPORT`. Later accounts remain Unknown. Service
+horizons, live archives and authenticated public history remain external, and a
+backup supplies no actor, writer, FENCE, restore/start or allocator permission.
+See [selected sharing](SELECTED-ACCOUNT-SHARING.md) for the import boundary.
+
 # W03 S06 protected portable recovery composition
 
 The Linux `wallet-accounts-candidate` owner API in

@@ -208,3 +208,14 @@ proof. It is not a wallet command or a PNDR/disclosure origin. The
 ordered nonzero output positions and the private approval/escrow/fee-note data
 that S04 must join to the existing owner machinery. No standalone S02 envelope
 reader, wallet-state conversion or replacement owner journal is supported.
+
+Selected spending uses `CECW06SE` version 1 around a closed root-free authority
+body. Selected viewing continues to use W03 `CECAVE01`. FullWallet `CECW05RP`
+version 1 explicitly opens either the original S05 `CECW05RB` version-1 body or
+the S06 origin-aware version-2 body through the matching validator. Keep the
+original S05 positive-factor check and unchanged method contexts. Catalog
+derived-only bodies keep their exact bytes; current Catalog import receipts are
+authenticated in the same replay and commit. Unsupported kinds or versions
+refuse without conversion or reset. See
+[selected sharing](../../docs/wallet-keys/SELECTED-ACCOUNT-SHARING.md) and
+[recovery formats](../../docs/wallet-keys/RECOVERY-PACKAGE.md).

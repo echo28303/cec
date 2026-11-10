@@ -163,6 +163,76 @@ pub struct Receipt {
     pub path: DerivationPath,
 }
 
+/// Original public financial identity. Origin and capability are deliberately
+/// excluded: changing a view/spend tag cannot create a different account.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportedIdentity {
+    pub owner: [u8; 32],
+    pub network: [u8; 32],
+    pub configuration: [u8; 32],
+    pub profile: [u8; 32],
+    pub genesis: [u8; 32],
+}
+
+impl ImportedIdentity {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-W04-W05-IMPORTED-IDENTITY-v1\0");
+        for value in [
+            self.owner,
+            self.network,
+            self.configuration,
+            self.profile,
+            self.genesis,
+        ] {
+            hash.update(value);
+        }
+        hash.finalize().into()
+    }
+}
+
+/// These metadata tags never grant writer admission or change viewing rights.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportedOrigin {
+    Spending,
+    Viewing,
+}
+
+/// Bounded public metadata only. All secret authority remains in independently
+/// protected native records. Opaque references are never filesystem locators.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMetadata {
+    pub identity: ImportedIdentity,
+    pub origin: ImportedOrigin,
+    pub authority_digest: [u8; 32],
+    pub scope_digest: [u8; 32],
+    pub material_id: [u8; 32],
+    pub coverage_digest: [u8; 32],
+}
+
+/// Exact accepted native import intent. The native caller verifies original
+/// authority, fresh approval, protected material and collisions with derived
+/// owners under root custody before this metadata-only operation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportCommand {
+    pub scope: Scope,
+    pub request_id: [u8; 32],
+    pub expected_generation: u64,
+    pub metadata: ImportMetadata,
+    pub approval_digest: [u8; 32],
+}
+
+/// Immutable accepted origin; imports have no derivation path or allocation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportReceipt {
+    pub command: ImportCommand,
+    pub generation: u64,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
@@ -181,6 +251,8 @@ pub(crate) struct Body {
     accounts: Vec<Account>,
     cursors: Vec<Cursor>,
     requests: Vec<Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imports: Vec<ImportReceipt>,
 }
 
 impl Body {
@@ -192,6 +264,7 @@ impl Body {
             accounts: vec![],
             cursors: vec![],
             requests: vec![],
+            imports: vec![],
         }
     }
 
@@ -201,6 +274,21 @@ impl Body {
 
     pub(crate) fn lookup_request(&self, id: &[u8; 32]) -> Option<&Receipt> {
         self.requests.iter().find(|r| &r.command.request_id == id)
+    }
+
+    pub(crate) fn imports(&self) -> &[ImportReceipt] {
+        &self.imports
+    }
+
+    pub(crate) fn lookup_import_request(&self, id: &[u8; 32]) -> Option<&ImportReceipt> {
+        self.imports.iter().find(|r| &r.command.request_id == id)
+    }
+
+    pub(crate) fn import_receipt(
+        &self,
+        identity: &ImportedIdentity,
+    ) -> Result<Option<&ImportReceipt>> {
+        find_import(&self.imports, identity)
     }
 
     pub(crate) fn allocation_receipt(&self, path: DerivationPath) -> Option<&Receipt> {
@@ -214,13 +302,13 @@ impl Body {
         if self.schema != 1 {
             return Err(Error::Unsupported);
         }
-        if self.accounts.len() > MAX_ACCOUNTS
+        if self.accounts.len() + self.imports.len() > MAX_ACCOUNTS
             || self.cursors.len() > MAX_NAMESPACES
-            || self.requests.len() > MAX_REQUESTS
+            || self.requests.len() + self.imports.len() > MAX_REQUESTS
         {
             return Err(Error::Limit);
         }
-        let replay = self.replay(self.requests.len())?;
+        let replay = self.replay(self.requests.len() + self.imports.len())?;
         if replay != *self {
             return Err(Error::Invalid);
         }
@@ -230,27 +318,54 @@ impl Body {
     fn replay(&self, count: usize) -> Result<Self> {
         let mut replay = Self::new(self.scope);
         let mut ids = BTreeSet::new();
-        for receipt in self.requests.iter().take(count) {
-            if receipt.command.scope != self.scope
-                || !ids.insert(receipt.command.request_id)
-                || receipt.command.expected_generation != replay.generation
-            {
-                return Err(Error::Invalid);
-            }
+        let mut derived = self.requests.iter().peekable();
+        let mut imports = self.imports.iter().peekable();
+        for _ in 0..count {
             let next = replay.generation.checked_add(1).ok_or(Error::Exhausted)?;
-            if receipt.generation != next {
-                return Err(Error::Invalid);
-            }
-            let path = apply_action(
-                &mut replay.accounts,
-                &mut replay.cursors,
-                &receipt.command.action,
-            )?;
-            if path != receipt.path {
-                return Err(Error::Invalid);
+            let take_import = match (derived.peek(), imports.peek()) {
+                (Some(d), Some(i)) => i.generation < d.generation,
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (None, None) => return Err(Error::Invalid),
+            };
+            if take_import {
+                let receipt = imports.next().ok_or(Error::Invalid)?;
+                let command = &receipt.command;
+                if command.scope != self.scope
+                    || !ids.insert(command.request_id)
+                    || command.expected_generation != replay.generation
+                    || receipt.generation != next
+                    || find_import(&replay.imports, &command.metadata.identity)?.is_some()
+                    || replay.accounts.len() + replay.imports.len() == MAX_ACCOUNTS
+                {
+                    return Err(Error::Invalid);
+                }
+                replay.imports.push(receipt.clone());
+            } else {
+                let receipt = derived.next().ok_or(Error::Invalid)?;
+                if receipt.command.scope != self.scope
+                    || !ids.insert(receipt.command.request_id)
+                    || receipt.command.expected_generation != replay.generation
+                    || receipt.generation != next
+                {
+                    return Err(Error::Invalid);
+                }
+                if matches!(receipt.command.action, Action::Allocate { .. })
+                    && replay.accounts.len() + replay.imports.len() == MAX_ACCOUNTS
+                {
+                    return Err(Error::Limit);
+                }
+                let path = apply_action(
+                    &mut replay.accounts,
+                    &mut replay.cursors,
+                    &receipt.command.action,
+                )?;
+                if path != receipt.path {
+                    return Err(Error::Invalid);
+                }
+                replay.requests.push(receipt.clone());
             }
             replay.generation = next;
-            replay.requests.push(receipt.clone());
         }
         Ok(replay)
     }
@@ -280,10 +395,18 @@ impl Body {
                 Err(Error::Conflict)
             };
         }
+        if self.lookup_import_request(&command.request_id).is_some() {
+            return Err(Error::Conflict);
+        }
         if command.expected_generation != self.generation {
             return Err(Error::Stale);
         }
-        if self.requests.len() == MAX_REQUESTS {
+        if self.requests.len() + self.imports.len() == MAX_REQUESTS {
+            return Err(Error::Limit);
+        }
+        if matches!(command.action, Action::Allocate { .. })
+            && self.accounts.len() + self.imports.len() == MAX_ACCOUNTS
+        {
             return Err(Error::Limit);
         }
         let generation = self.generation.checked_add(1).ok_or(Error::Exhausted)?;
@@ -304,6 +427,71 @@ impl Body {
         encode(&candidate)?;
         Ok((candidate, receipt))
     }
+
+    pub(crate) fn apply_import(&self, command: &ImportCommand) -> Result<(Self, ImportReceipt)> {
+        self.validate()?;
+        if command.scope != self.scope {
+            return Err(Error::Invalid);
+        }
+        if self.lookup_request(&command.request_id).is_some() {
+            return Err(Error::Conflict);
+        }
+        if let Some(receipt) = self.lookup_import_request(&command.request_id) {
+            return if receipt.command == *command {
+                Ok((self.clone(), receipt.clone()))
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        // The native caller must validate the newly supplied exact approval
+        // before reconciliation. No alias request or material is published.
+        if let Some(receipt) = find_import(&self.imports, &command.metadata.identity)? {
+            let prior = &receipt.command.metadata;
+            return if prior.origin == command.metadata.origin
+                && prior.authority_digest == command.metadata.authority_digest
+                && prior.scope_digest == command.metadata.scope_digest
+            {
+                Ok((self.clone(), receipt.clone()))
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if command.expected_generation != self.generation {
+            return Err(Error::Stale);
+        }
+        if self.requests.len() + self.imports.len() == MAX_REQUESTS
+            || self.accounts.len() + self.imports.len() == MAX_ACCOUNTS
+        {
+            return Err(Error::Limit);
+        }
+        let generation = self.generation.checked_add(1).ok_or(Error::Exhausted)?;
+        let receipt = ImportReceipt {
+            command: command.clone(),
+            generation,
+        };
+        let mut candidate = self.clone();
+        candidate.generation = generation;
+        candidate.imports.push(receipt.clone());
+        encode(&candidate)?;
+        Ok((candidate, receipt))
+    }
+}
+
+/// Compare the complete tuple even when an opaque identity digest matches.
+fn find_import<'a>(
+    imports: &'a [ImportReceipt],
+    identity: &ImportedIdentity,
+) -> Result<Option<&'a ImportReceipt>> {
+    for receipt in imports {
+        let prior = &receipt.command.metadata.identity;
+        if prior == identity {
+            return Ok(Some(receipt));
+        }
+        if prior.digest() == identity.digest() {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(None)
 }
 
 fn allocate_index(next: u64) -> Result<(u32, u64)> {
@@ -443,6 +631,8 @@ struct CapturedAccount {
 pub(crate) struct CheckedCapture {
     identity: Expectation,
     accounts: Vec<CapturedAccount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imports: Vec<ImportReceipt>,
 }
 
 impl CheckedCapture {
@@ -459,6 +649,7 @@ impl CheckedCapture {
                     backend: a.backend.clone(),
                 })
                 .collect(),
+            imports: body.imports.clone(),
         })
     }
 }
@@ -586,6 +777,11 @@ impl Stored {
                         if !captured.is_some_and(|a| a.backend.as_ref() == Some(backend)) {
                             missing_dependencies += 1;
                         }
+                    }
+                }
+                for imported in &self.body.imports {
+                    if !capture.imports.contains(imported) {
+                        missing_accounts += 1;
                     }
                 }
                 let known = if missing_accounts == 0 && missing_dependencies == 0 {

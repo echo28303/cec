@@ -37,10 +37,10 @@ impl PortableRecoveryAction {
     pub(crate) fn portable_plan(&self) -> &PortablePlan {
         &self.operation.plan
     }
-    pub(crate) fn recovery_preview(&self) -> &RecoveryPreview {
+    pub fn recovery_preview(&self) -> &RecoveryPreview {
         &self.operation.preview
     }
-    pub(crate) fn intended_capture(&self) -> &IntendedCapture {
+    pub fn intended_capture(&self) -> &IntendedCapture {
         &self.operation.intended
     }
 }
@@ -234,6 +234,71 @@ fn retain_exact(records: &SelectedRecordKey, path: &Path, raw: &[u8], max: usize
     require(protected_read(records, path, max)?.as_slice() == raw)
 }
 
+enum RecoverySourceCapture<'a> {
+    Original(crate::protected_setup::ProtectedCapture<'a>),
+    Composed(crate::protected_setup::ProtectedComposedCapture<'a>),
+}
+impl RecoverySourceCapture<'_> {
+    fn recheck(&self) -> Result<()> {
+        match self {
+            Self::Original(c) => c.recheck(),
+            Self::Composed(c) => c.recheck(),
+        }
+    }
+    fn body(&self) -> &[u8] {
+        match self {
+            Self::Original(c) => c.body(),
+            Self::Composed(c) => c.body(),
+        }
+    }
+    fn preview(&self) -> &RecoveryPreview {
+        match self {
+            Self::Original(c) => c.preview(),
+            Self::Composed(c) => c.preview(),
+        }
+    }
+    fn intended(&self) -> &IntendedCapture {
+        match self {
+            Self::Original(c) => c.intended(),
+            Self::Composed(c) => c.intended(),
+        }
+    }
+    fn record_key(&self) -> SelectedRecordKey {
+        match self {
+            Self::Original(c) => c.record_key(),
+            Self::Composed(c) => c.record_key(),
+        }
+    }
+    fn source_binding(&self) -> Id {
+        match self {
+            Self::Original(c) => c.source_binding(),
+            Self::Composed(c) => c.source_binding(),
+        }
+    }
+}
+fn capture_source<'a>(
+    custody: &'a ProtectedSetup,
+    current: Credential<'_>,
+    request: Option<&setup::CreateWallet>,
+    context: Id,
+    checker: &OfflineChecker,
+    helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+) -> Result<RecoverySourceCapture<'a>> {
+    match helpers {
+        Some(helpers) => custody
+            .capture_composed_recovery(current, request, context, checker, helpers)
+            .map(RecoverySourceCapture::Composed),
+        None => custody
+            .capture_portable(
+                current,
+                request.ok_or(WalletError::RecoveryGuarded)?,
+                context,
+                checker,
+            )
+            .map(RecoverySourceCapture::Original),
+    }
+}
+
 impl NativeWallet {
     /// The source remains inactive. This only captures and protects a frozen
     /// plan/body; no provider operation or destination publication occurs here.
@@ -247,6 +312,48 @@ impl NativeWallet {
         destination: &Path,
         checker: &OfflineChecker,
     ) -> Result<PortableRecoveryAction> {
+        self.prepare_recovery_inner(
+            session,
+            current,
+            Some(request),
+            plan,
+            destination,
+            checker,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_composed_recovery(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        plan: PortablePlan,
+        destination: &Path,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<PortableRecoveryAction> {
+        self.prepare_recovery_inner(
+            session,
+            current,
+            own_original,
+            plan,
+            destination,
+            checker,
+            Some(helpers),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_recovery_inner(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        plan: PortablePlan,
+        destination: &Path,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+    ) -> Result<PortableRecoveryAction> {
         self.authority.check_session(session).map_err(refused)?;
         let destination = FrozenDestination::capture(destination)?;
         require(!destination.path.starts_with(&self.directory))?;
@@ -254,11 +361,13 @@ impl NativeWallet {
         let custody =
             ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
         require(custody.generation() == self.configuration_generation)?;
-        let capture = custody.capture_portable(
+        let capture = capture_source(
+            &custody,
             borrow_credential(&current),
             request,
             plan.context_commitment(),
             checker,
+            helpers,
         )?;
         let operation = FrozenOperation {
             plan,
@@ -318,6 +427,48 @@ impl NativeWallet {
         operation_root: &Path,
         checker: &OfflineChecker,
     ) -> Result<PortableRecoveryAction> {
+        self.resume_recovery_inner(
+            session,
+            current,
+            Some(request),
+            package_id,
+            operation_root,
+            checker,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_composed_recovery(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        package_id: Id,
+        operation_root: &Path,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<PortableRecoveryAction> {
+        self.resume_recovery_inner(
+            session,
+            current,
+            own_original,
+            package_id,
+            operation_root,
+            checker,
+            Some(helpers),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn resume_recovery_inner(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        package_id: Id,
+        operation_root: &Path,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+    ) -> Result<PortableRecoveryAction> {
         self.authority.check_session(session).map_err(refused)?;
         require(!operation_root.starts_with(&self.directory))?;
         let custody =
@@ -325,8 +476,13 @@ impl NativeWallet {
         require(custody.generation() == self.configuration_generation)?;
         // Authenticate only to obtain the existing selected record capability;
         // source capture is rechecked under its full guard before admission.
-        let source_records =
-            custody.portable_source_records(borrow_credential(&current), request)?;
+        let source_records = match helpers {
+            Some(_) => custody.portable_import_record_key()?,
+            None => custody.portable_source_records(
+                borrow_credential(&current),
+                request.ok_or(WalletError::RecoveryGuarded)?,
+            )?,
+        };
         let records = source_records
             .portable_continuation(package_id, operation_root)
             .map_err(refused)?;
@@ -340,11 +496,14 @@ impl NativeWallet {
             operation.plan.package_id() == package_id
                 && operation.generation == custody.generation(),
         )?;
-        let capture = custody.capture_portable(
+        require(operation.intended.current.is_some() == helpers.is_some())?;
+        let capture = capture_source(
+            &custody,
             borrow_credential(&current),
             request,
             operation.plan.context_commitment(),
             checker,
+            helpers,
         )?;
         require(capture.source_binding() == operation.source)?;
         capture.recheck()?;
@@ -367,6 +526,56 @@ impl NativeWallet {
             &dyn Fn() -> Result<()>,
         ) -> Result<Vec<MethodMaterial>>,
     ) -> Result<Id> {
+        self.export_recovery_inner(
+            session,
+            action,
+            current,
+            Some(request),
+            checker,
+            None,
+            acquire,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_composed_recovery(
+        &self,
+        session: &Session,
+        action: PortableRecoveryAction,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+        acquire: impl FnOnce(
+            &PortablePlan,
+            Instant,
+            &dyn Fn() -> Result<()>,
+        ) -> Result<Vec<MethodMaterial>>,
+    ) -> Result<Id> {
+        self.export_recovery_inner(
+            session,
+            action,
+            current,
+            own_original,
+            checker,
+            Some(helpers),
+            acquire,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn export_recovery_inner(
+        &self,
+        session: &Session,
+        action: PortableRecoveryAction,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+        acquire: impl FnOnce(
+            &PortablePlan,
+            Instant,
+            &dyn Fn() -> Result<()>,
+        ) -> Result<Vec<MethodMaterial>>,
+    ) -> Result<Id> {
         self.authority
             .check_session(&action.session)
             .map_err(refused)?;
@@ -380,11 +589,14 @@ impl NativeWallet {
             custody.generation() == self.configuration_generation
                 && custody.generation() == action.operation.generation,
         )?;
-        let capture = custody.capture_portable(
+        require(action.operation.intended.current.is_some() == helpers.is_some())?;
+        let capture = capture_source(
+            &custody,
             borrow_credential(&current),
             request,
             action.operation.plan.context_commitment(),
             checker,
+            helpers,
         )?;
         require(
             capture.source_binding() == action.operation.source

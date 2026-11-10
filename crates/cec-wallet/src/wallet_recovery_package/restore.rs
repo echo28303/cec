@@ -565,6 +565,7 @@ mod tests {
             _raw: raw,
             snapshot,
             preview: RecoveryPreview {
+                current: None,
                 content_digest: [0; 32],
                 recipient_commitment: [16; 32],
                 catalog: catalog.identity().unwrap(),

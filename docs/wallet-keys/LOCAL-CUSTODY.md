@@ -1,4 +1,4 @@
-# Local custody — W04/W05 S01A through S05 implementation
+# Local custody — W04/W05 S01A through S06 implementation
 
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
@@ -816,3 +816,19 @@ online enclave/provider route; no offline or cross-desktop GPM claim follows.
 The [S05 report](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
 retains failures and exact execution identities. Stop before S06; no actor,
 financial writer, FENCE, allocation or writable recovery was exercised.
+
+## S06 inactive imported custody
+
+`ProtectedSetup` generates the receiving age identity independently and keeps
+it under the selected local protection. A separate vault-held key protects
+imported material. It is not derived from the Catalog key carried by FullWallet
+backups. Catalog receipts contain public identity/context and exact operation
+bindings; the native protected record contains the original authority. An
+authenticated row alone supplies no usable material.
+
+A protected pending import reserves the exact request before material
+publication. Reopen reconciles the original material and receipt, then advances
+the custody-held Catalog freshness floor. A completed exact duplicate returns
+the original receipt without another row, blob or generation. Missing material
+guards inactive reopen; a backup lists unavailable imports as uncovered. See
+[selected sharing](SELECTED-ACCOUNT-SHARING.md) for the limits and continuation.

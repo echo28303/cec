@@ -184,6 +184,7 @@ impl Run {
             });
         }
         let intended = IntendedCapture {
+            current: None,
             catalog: ck(catalog.identity(), "S07_CAPTURE_IDENTITY")?,
             accounts,
         };

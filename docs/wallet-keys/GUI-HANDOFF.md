@@ -625,3 +625,21 @@ host networking remain denied.
 The provider proxy also permits the exact production GPM enclave hostname
 `enclave.ua5v.com`, as identified by Chromium's enclave constants. Its parent,
 siblings and subdomains gain no exception; public-IP checks still apply.
+
+## S06 native selected sharing
+
+Render the original identity, native context, factor inventory, recipient and
+saved path from `SelectedSpendingAction` before the exact CURRENT export. The
+receiver supplies its independently protected public recipient and native
+destination binding. Keep the approval and expected authority digest on the
+trusted native side. The selected spending file contains no source root or
+Catalog and is never a portable full-wallet backup. Use the existing protected
+account-view preview/export for viewing.
+
+Present `ImportedSpending` and `ImportedViewing` as inactive, with original
+identity and receipt. Do not offer start, writer or implicit view-to-spend
+upgrade. When backing up a destination with imports, display the composed
+preview and its covered and uncovered inventory before approval. Unknown later
+accounts remain Unknown. Pairing and QR verification remain S07; this backend
+has no peer-authentication UI. See [selected sharing](SELECTED-ACCOUNT-SHARING.md)
+and [recovery formats](RECOVERY-PACKAGE.md).

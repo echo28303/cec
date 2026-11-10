@@ -40,6 +40,9 @@ pub use recovery::{RecoveryAction, RecoveryExportAction};
 #[path = "native_session_portable.rs"]
 mod portable;
 pub use portable::PortableRecoveryAction;
+#[path = "native_session_selected_spending.rs"]
+mod selected_spending;
+pub use selected_spending::SelectedSpendingAction;
 #[path = "native_session_repair.rs"]
 mod repair;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]

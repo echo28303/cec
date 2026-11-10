@@ -97,6 +97,9 @@ pub(super) struct CapturedDestination {
     inode: u64,
 }
 impl CapturedDestination {
+    pub(super) fn parent_identity(&self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
     pub(super) fn capture(path: &Path) -> Result<Self> {
         if !path.is_absolute() || path.file_name().is_none() {
             return Err(WalletError::Permissions);

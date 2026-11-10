@@ -97,6 +97,7 @@ pub(crate) enum LocalAction {
     Restore,
     AnnotationWrite,
     ObserverOpen,
+    SelectedSpendingExport,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

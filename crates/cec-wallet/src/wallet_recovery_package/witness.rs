@@ -107,6 +107,7 @@ impl IntendedRecord {
     fn intended(self) -> Result<IntendedCapture> {
         require(self.schema == 1 && self.accounts.len() == 2)?;
         Ok(IntendedCapture {
+            current: None,
             catalog: self.catalog,
             accounts: self
                 .accounts
@@ -199,6 +200,7 @@ impl ApprovalRecord {
     fn approval(self) -> Result<RecoveryPreview> {
         require(self.schema == 1 && self.accounts.len() == 2)?;
         Ok(RecoveryPreview {
+            current: None,
             content_digest: self.content_digest,
             recipient_commitment: self.recipient_commitment,
             catalog: self.catalog,
@@ -786,6 +788,7 @@ fn retained_capture() -> Result<()> {
         });
     }
     let intended = IntendedCapture {
+        current: None,
         catalog: before.clone(),
         accounts,
     };

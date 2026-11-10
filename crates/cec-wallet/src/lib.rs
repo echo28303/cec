@@ -99,6 +99,8 @@ pub mod runtime_client;
 mod runtime_history;
 pub mod runtime_ipc;
 mod secret_store;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod selected_spending;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod swap_owner;
 mod wallet_store;
@@ -110,8 +112,6 @@ mod wallet_v2;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s01b_native;
-#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
-mod wallet_w04_w05_s05_native;
 #[cfg(all(
     test,
     feature = "wallet-accounts-candidate",
@@ -126,6 +126,20 @@ mod wallet_w04_w05_s02_native;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s02_recovery_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s05_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s06_native;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;
