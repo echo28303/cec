@@ -350,7 +350,7 @@ pub fn cec_roster(
     let snapshot = staking
         .authority_snapshot(height)
         .map_err(LedgerError::Staking)?;
-    let slots = if staking.config().rotation() {
+    let slots = if staking.config().rotation() || staking.config().emergency_removal() {
         Some(descriptor.financial_pool_slots()?)
     } else {
         None
@@ -1240,6 +1240,18 @@ impl Ledger {
                 return Err(LedgerError::UnsupportedKind);
             }
             return cec_nam::dpos::admin::Retire::decode(body)
+                .and_then(|r| r.identity())
+                .map_err(LedgerError::Nam);
+        }
+        if cec_nam::dpos::admin::EmergencyRemove::is_request(body) {
+            if !self
+                .descriptor
+                .staking_config()
+                .is_some_and(|c| c.emergency_removal())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            return cec_nam::dpos::admin::EmergencyRemove::decode(body)
                 .and_then(|r| r.identity())
                 .map_err(LedgerError::Nam);
         }

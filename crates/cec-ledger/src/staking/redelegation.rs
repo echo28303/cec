@@ -51,6 +51,7 @@ pub struct MoveActivation {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct MoveRecord {
+    pub accepted_operation: u32,
     pub destination: Id,
     pub result: Option<MoveResult>,
 }
@@ -293,6 +294,7 @@ impl State {
             || (!self.current.iter().any(|p| p.pool == input.pool)
                 && !self.is_tombstoned(input.pool))
             || !self.current.iter().any(|p| p.pool == destination)
+            || self.is_disabled(destination)
             || self.is_retired(destination)
             || self.is_tombstoned(destination)
             || self.consensus_key_tombstoned(self.account(destination)?.consensus)

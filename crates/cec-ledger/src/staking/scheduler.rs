@@ -950,14 +950,15 @@ impl State {
                     validator_update = Some(powers);
                 }
             }
-        } else if next
-            .serious_events
-            .values()
-            .any(|event| event.finalized_height == height)
+        } else if next.emergency_removal_accepted_at(height)
+            || next
+                .serious_events
+                .values()
+                .any(|event| event.finalized_height == height)
         {
             // A correction preserves all previously emitted promises. Starting
             // from the latest pending vector also preserves H-1's H+1 stake
-            // effects; this security-only update does not reprice that promise.
+            // effects; security/admin exclusions do not reprice that promise.
             let mut powers = next
                 .schedules
                 .values()
@@ -1001,6 +1002,7 @@ impl State {
             }
         }
         next.observe_rotation()?;
+        next.observe_emergency_removal()?;
         next.validate()?;
         let effects = BlockEffects {
             validator_update,

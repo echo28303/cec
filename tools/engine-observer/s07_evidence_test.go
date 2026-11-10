@@ -578,8 +578,8 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		return errors.New("S07_ROOT_MODE")
 	}
 	entries, err := os.ReadDir(root)
-	if err != nil || len(entries) != 0 {
-		return errors.New("S07_ROOT_NOT_FRESH")
+	if err != nil {
+		return errors.New("S07_ROOT_READ")
 	}
 	f := s03Fixture{root: root}
 	defer f.clearKeys()
@@ -603,10 +603,16 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		var response interface{}
 		switch op.Op {
 		case "init":
+			if len(entries) != 0 {
+				clear(raw)
+				return errors.New("S07_ROOT_NOT_FRESH")
+			}
 			response, err = s08FixtureInit(&f, raw)
 			if err == nil {
 				response.(map[string]interface{})["native_evidence_params"] = s07NativeEvidenceParams(&f)
 			}
+		case "resume_emergency_removal":
+			response, err = s08ResumeEmergencyRemoval(&f, raw)
 		case "materialize_evidence":
 			response, err = s07MaterializeEvidence(&f, raw)
 		case "block":
@@ -1894,4 +1900,117 @@ func s08FixtureKeyHistory(f *s03Fixture) (*rotationKeyHistory, error) {
 		previous = next
 	}
 	return h, nil
+}
+
+// This test-worker continuation is deliberately restricted to the retained P3 H5
+// boundary. It opens no application or financial store and never rewrites or
+// re-signs prior history. The caller pins the original genesis and signed tip.
+func s08ResumeEmergencyRemoval(f *s03Fixture, raw []byte) (interface{}, error) {
+	var request struct {
+		Op         string   `json:"op"`
+		GenesisSHA string   `json:"genesis_sha256"`
+		TipHash    string   `json:"tip_block_hash_hex"`
+		Seeds      []string `json:"native_key_seeds_hex"`
+	}
+	if f.genesis != nil || llwrDecode(raw, &request) != nil || request.Op != "resume_emergency_removal" || len(request.Seeds) != 4 {
+		return nil, errors.New("S08_RESUME_SHAPE")
+	}
+	defer func() {
+		for i := range request.Seeds {
+			request.Seeds[i] = ""
+		}
+	}()
+	if _, err := llwrHash(request.GenesisSHA); err != nil {
+		return nil, errors.New("S08_RESUME_GENESIS_HASH")
+	}
+	if _, err := llwrHash(request.TipHash); err != nil {
+		return nil, errors.New("S08_RESUME_TIP_HASH")
+	}
+	genesisPath, blocks := filepath.Join(f.root, "engine-genesis.json"), filepath.Join(f.root, "blocks")
+	if llwrCanonical(f.root, false) != nil || llwrCanonical(genesisPath, false) != nil || llwrCanonical(blocks, false) != nil {
+		return nil, errors.New("S08_RESUME_PATH")
+	}
+	info, err := os.Stat(f.root)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("S08_RESUME_ROOT_MODE")
+	}
+	genesisRaw, err := readBounded(genesisPath)
+	if err != nil || digest(genesisRaw) != request.GenesisSHA {
+		return nil, errors.New("S08_RESUME_GENESIS")
+	}
+	genesis, _, err := loadGenesis(genesisRaw)
+	if err != nil {
+		return nil, errors.New("S08_RESUME_GENESIS")
+	}
+	capability, err := subsetCapabilityFor(genesis)
+	if err != nil || capability != s08EmergencyRemovalCapability {
+		return nil, errors.New("S08_RESUME_PROFILE")
+	}
+	// Exactly H1..H5 and their one already-promised H6 roster are retained.
+	// Refuse higher, ambiguous, symlinked or unexpected files before loading keys.
+	expected := make(map[string]bool)
+	for h := 1; h <= 5; h++ {
+		for _, kind := range []string{"block", "commit", "validators"} {
+			expected[fmt.Sprintf("%s-%d.json", kind, h)] = true
+		}
+	}
+	expected["validators-6.json"] = true
+	entries, err := os.ReadDir(blocks)
+	if err != nil || len(entries) != len(expected) {
+		return nil, errors.New("S08_RESUME_HISTORY_FILES")
+	}
+	for _, entry := range entries {
+		path := filepath.Join(blocks, entry.Name())
+		info, err := entry.Info()
+		if !expected[entry.Name()] || err != nil || !info.Mode().IsRegular() || llwrCanonical(path, false) != nil {
+			return nil, errors.New("S08_RESUME_HISTORY_FILES")
+		}
+	}
+	history := newEvidenceHistory(true)
+	if err := runFromModeHistory(genesisPath, request.GenesisSHA, blocks, 5, nil, io.Discard, true, history); err != nil {
+		return nil, fmt.Errorf("S08_RESUME_HISTORY: %w", err)
+	}
+	if history.lastBlock == nil || hex.EncodeToString(history.lastBlock.Hash()) != request.TipHash {
+		return nil, errors.New("S08_RESUME_TIP")
+	}
+	resumed := s03Fixture{root: f.root, genesis: genesis, genesisSHA: request.GenesisSHA, height: 5, keys: make(map[string]ed25519.PrivKey, 4)}
+	accepted := false
+	defer func() {
+		if !accepted {
+			resumed.clearKeys()
+		}
+	}()
+	original := make(map[string]bool)
+	for _, member := range genesis.Validators {
+		original[hex.EncodeToString(member.PubKey.Bytes())] = true
+	}
+	for _, seedHex := range request.Seeds {
+		seed, err := llwrHex(seedHex, 32)
+		if err != nil || len(seed) != 32 {
+			clear(seed)
+			return nil, errors.New("S08_RESUME_KEY")
+		}
+		key := ed25519.PrivKey(stded.NewKeyFromSeed(seed))
+		clear(seed)
+		address := string(key.PubKey().Address())
+		if !original[hex.EncodeToString(key.PubKey().Bytes())] || resumed.keys[address] != nil {
+			clear(key)
+			return nil, errors.New("S08_RESUME_ORIGINAL_KEYS")
+		}
+		resumed.keys[address] = key
+	}
+	block, signed, err := s07ReadBlock(&resumed, 5)
+	if err != nil {
+		return nil, errors.New("S08_RESUME_TIP_READ")
+	}
+	resumed.previousID, resumed.previousCommit = block.BlockID, signed.Commit
+	results := make([]*abci.ExecTxResult, len(block.Block.Txs))
+	for i := range results {
+		results[i] = &abci.ExecTxResult{}
+	}
+	resumed.previousResults = types.NewResults(results).Hash()
+	resumed.roster = history.lastNext
+	*f = resumed
+	accepted = true
+	return map[string]interface{}{"op": "resume_emergency_removal", "height": int64(5), "genesis_sha256": f.genesisSHA, "block_hash_hex": request.TipHash}, nil
 }

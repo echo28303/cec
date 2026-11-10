@@ -3,8 +3,11 @@
 //! This has no owner, consensus, asset-issuer, recovery or monetary authority.
 use crate::{Id, Reader, Reject, Result, digest, genesis_partition::Registration};
 use ed25519_dalek::{Signature, VerifyingKey};
+#[path = "admin_emergency_removal.rs"]
+mod emergency_removal;
 #[path = "admin_rotation.rs"]
 mod rotation;
+pub use emergency_removal::{CheckedEmergencyRemove, EMERGENCY_REMOVAL_BYTES, EmergencyRemove};
 pub use rotation::{CheckedRotate, ROTATION_BYTES, Rotate};
 
 const TAG: &[u8; 8] = b"CECRET01";

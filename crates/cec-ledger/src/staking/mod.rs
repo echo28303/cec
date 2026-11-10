@@ -2,6 +2,7 @@
 //! The common ledger owns activation, issuance, fee debit and native note append.
 mod accountant;
 mod codec;
+mod emergency_removal;
 mod entry;
 mod evidence;
 mod horizon;
@@ -30,6 +31,7 @@ use cec_nam::{
     note::FieldBytes,
 };
 pub use codec::MAX_STATE_BYTES;
+pub use emergency_removal::{EmergencyRemovalReceipt, emergency_removal_profile};
 pub use entry::{EntryQuote, EntryRecord, EntryResult, funded_entry_core_profile};
 pub use evidence::{
     EvidenceCategory, EvidenceDisposition, EvidenceOffender, EvidenceVerdict,
@@ -75,6 +77,9 @@ impl Config {
     /// Explicit finite allowlist; never infer economics from committee size.
     pub fn pr01_h(self) -> bool {
         pr01_h_profile(self.local_profile)
+    }
+    pub fn emergency_removal(self) -> bool {
+        self.local_profile == emergency_removal_profile()
     }
     pub fn rotation(self) -> bool {
         self.local_profile == rotation_profile()
@@ -206,6 +211,7 @@ pub struct State {
     entries: BTreeMap<Id, entry::EntryRecord>,
     retirement: Option<RetirementReceipt>,
     rotation: Option<RotationReceipt>,
+    emergency_removal: Option<EmergencyRemovalReceipt>,
     height: u64,
     seconds: u64,
     nanos: u32,
@@ -440,6 +446,7 @@ impl State {
             entries: BTreeMap::new(),
             retirement: None,
             rotation: None,
+            emergency_removal: None,
             height: config.initial_height - 1,
             seconds: 0,
             nanos: 0,

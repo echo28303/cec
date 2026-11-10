@@ -40,6 +40,7 @@ const maxFileBytes int64 = 64 * 1024 * 1024
 const maxReplayBatch int64 = 2048
 const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
+const s08EmergencyRemovalProfile = "5e743d29f53ea1cb7e805221db1cd6ea27c555faefeed9811511b629c74a34ec"
 const s08RotationProfile = "3a98cf7febbcd61ba462ccab9a8bb74575dcfc0d00fad63033eca86a6e4316e8"
 const s08RetirementProfile = "0f87207ec325ca4551d2c959aa888e4374e1671ebe331e39f2d78966560a684c"
 const s07KnownSubsetProfile = "f5570084872b5ef4f400ff6c7c31aa3c9f2a15c8b7b806eeebd89b939575226a"
@@ -53,6 +54,7 @@ const (
 	s06SubsetCapability knownSubsetCapability = iota + 1
 	s07EvidenceCapability
 	s08RotationCapability
+	s08EmergencyRemovalCapability
 )
 
 // The caller can select the closed subset lane, but only the authenticated
@@ -93,6 +95,8 @@ func nativeCapabilityFor(genesis *types.GenesisDoc, rotation bool) (knownSubsetC
 		return 0, errors.New("rotation schema/profile mismatch")
 	case descriptor.Schema == "cec-network-dpos-s06-local-v3" && descriptor.Staking.Profile == s06KnownSubsetProfile:
 		capability = s06SubsetCapability
+	case descriptor.Schema == "cec-network-dpos-s08-emergency-removal-core-v1" && descriptor.Staking.Profile == s08EmergencyRemovalProfile:
+		capability = s08EmergencyRemovalCapability
 	case descriptor.Schema == "cec-network-dpos-s08-retirement-core-v1" && descriptor.Staking.Profile == s08RetirementProfile:
 		capability = s07EvidenceCapability
 	case descriptor.Schema == "cec-network-dpos-s07-core-v1" && descriptor.Staking.Profile == s07KnownSubsetProfile:
@@ -134,7 +138,7 @@ func (capability knownSubsetCapability) acceptsCount(count int) bool {
 	switch capability {
 	case s06SubsetCapability:
 		return count >= 3 && count <= 4
-	case s07EvidenceCapability, s08RotationCapability:
+	case s07EvidenceCapability, s08RotationCapability, s08EmergencyRemovalCapability:
 		return count >= 1 && count <= 4
 	default:
 		return false
@@ -1308,6 +1312,11 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 	genesis, initialValidators, err := loadGenesis(raw)
 	if err != nil {
 		return err
+	}
+	// P3 selects offline component verification only. The matched subset gate
+	// does not grant admission to either live finalized inspection path.
+	if capability, err := subsetCapabilityFor(genesis); err == nil && capability == s08EmergencyRemovalCapability {
+		return errors.New("emergency removal is an offline-only capability")
 	}
 	endpoint, err := url.Parse(rpc)
 	if err != nil || endpoint.Scheme != "http" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Path != "" && endpoint.Path != "/" || endpoint.Port() == "" {

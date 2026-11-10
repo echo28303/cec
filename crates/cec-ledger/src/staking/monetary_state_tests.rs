@@ -837,6 +837,7 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
         move_id,
         Request {
             mode: RequestMode::Move(redelegation::MoveRecord {
+                accepted_operation: 0,
                 destination,
                 result: None,
             }),
@@ -1013,7 +1014,7 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
 
 /// Reducer DATA request staging; no proof authorization is asserted.
 
-fn stage_move_data(
+pub(super) fn stage_move_data(
     state: &mut State,
     input: &Metadata,
     units: Units,
@@ -1039,6 +1040,7 @@ fn stage_move_data(
         id,
         Request {
             mode: RequestMode::Move(redelegation::MoveRecord {
+                accepted_operation: 0,
                 destination,
                 result: None,
             }),

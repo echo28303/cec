@@ -4,6 +4,7 @@ use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
 const MAGIC: &[u8; 8] = b"CECSTK\x12\x00";
+const EMERGENCY_REMOVAL_MAGIC: &[u8; 8] = b"CECSTK\x15\x00";
 const ROTATION_MAGIC: &[u8; 8] = b"CECSTK\x14\x00";
 const S08_MAGIC: &[u8; 8] = b"CECSTK\x13\x00";
 const S07_MAGIC: &[u8; 8] = b"CECSTK\x11\x00";
@@ -204,7 +205,13 @@ impl State {
         } else {
             0
         };
-        base.checked_add(if self.config.rotation() {
+        base.checked_add(if self.config.emergency_removal() {
+            // Full receipt, one additional off-epoch authority row, and bounded
+            // entry/move order fields, under the unchanged 16 MiB ceiling.
+            extra
+                .checked_add(512 + (8 + 4 + 72 * self.pools.len()) + MAX_CLAIMS * 4)
+                .ok_or(Reject::Bounds)?
+        } else if self.config.rotation() {
             extra.checked_add(1024).ok_or(Reject::Bounds)?
         } else if self.config.retirement() {
             extra
@@ -219,7 +226,9 @@ impl State {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.validate_durable()?;
-        let mut b = if self.config.rotation() {
+        let mut b = if self.config.emergency_removal() {
+            EMERGENCY_REMOVAL_MAGIC
+        } else if self.config.rotation() {
             ROTATION_MAGIC
         } else if self.config.retirement() {
             S08_MAGIC
@@ -340,6 +349,9 @@ impl State {
                 RequestMode::Move(m) => {
                     b.push(3);
                     b.extend(m.destination);
+                    if self.config.emergency_removal() {
+                        b.extend(m.accepted_operation.to_le_bytes());
+                    }
                 }
                 RequestMode::Reserve { result } => {
                     b.push(2);
@@ -389,7 +401,7 @@ impl State {
             b.extend(r.statement);
             bytes(&mut b, &r.pending.encode()?)?;
             u64b(&mut b, r.accepted_height);
-            if self.config.retirement() {
+            if self.config.retirement() || self.config.emergency_removal() {
                 b.extend(r.accepted_operation.to_le_bytes());
             }
             for height in [r.effective_height, r.realized_height, r.refunded_height] {
@@ -531,6 +543,20 @@ impl State {
                 }
             }
         }
+        if self.config.emergency_removal() {
+            b.push(u8::from(self.emergency_removal.is_some()));
+            if let Some(r) = &self.emergency_removal {
+                b.extend(r.request.encode().map_err(|_| Reject::Encoding)?);
+                u64b(&mut b, r.accepted_height);
+                b.extend(r.accepted_operation.to_le_bytes());
+                for h in [r.emitted_height, r.effective_height] {
+                    b.push(u8::from(h.is_some()));
+                    if let Some(h) = h {
+                        u64b(&mut b, h);
+                    }
+                }
+            }
+        }
         if b.len() > MAX_STATE_BYTES {
             return Err(Reject::Bounds);
         }
@@ -546,7 +572,9 @@ impl State {
         }
         let mut r = Reader { b, pos: 0 };
         if r.take(8)?
-            != if config.rotation() {
+            != if config.emergency_removal() {
+                EMERGENCY_REMOVAL_MAGIC
+            } else if config.rotation() {
                 ROTATION_MAGIC
             } else if config.retirement() {
                 S08_MAGIC
@@ -698,6 +726,11 @@ impl State {
                 0 => RequestMode::Fixed,
                 3 => RequestMode::Move(redelegation::MoveRecord {
                     destination: r.id()?,
+                    accepted_operation: if config.emergency_removal() {
+                        r.u32()?
+                    } else {
+                        0
+                    },
                     result: None,
                 }),
                 2 => RequestMode::Reserve { result: r.id()? },
@@ -776,7 +809,11 @@ impl State {
             let statement = r.id()?;
             let pending = r.metadata()?;
             let accepted_height = r.u64()?;
-            let accepted_operation = if config.retirement() { r.u32()? } else { 0 };
+            let accepted_operation = if config.retirement() || config.emergency_removal() {
+                r.u32()?
+            } else {
+                0
+            };
             let effective_height = if r.boolean()? { Some(r.u64()?) } else { None };
             let realized_height = if r.boolean()? { Some(r.u64()?) } else { None };
             let refunded_height = if r.boolean()? { Some(r.u64()?) } else { None };
@@ -988,6 +1025,18 @@ impl State {
                 effective_height: if r.boolean()? { Some(r.u64()?) } else { None },
             });
         }
+        if config.emergency_removal() && r.boolean()? {
+            s.emergency_removal = Some(EmergencyRemovalReceipt {
+                request: cec_nam::dpos::admin::EmergencyRemove::decode(
+                    r.take(cec_nam::dpos::admin::EMERGENCY_REMOVAL_BYTES)?,
+                )
+                .map_err(|_| Reject::Encoding)?,
+                accepted_height: r.u64()?,
+                accepted_operation: r.u32()?,
+                emitted_height: if r.boolean()? { Some(r.u64()?) } else { None },
+                effective_height: if r.boolean()? { Some(r.u64()?) } else { None },
+            });
+        }
         if r.pos != b.len() {
             return Err(Reject::Encoding);
         }
@@ -1090,6 +1139,7 @@ impl State {
     }
     fn authority_history_slots(&self) -> usize {
         history_slots(self.config.epoch_blocks())
+            + usize::from(self.config.emergency_removal())
             + if self.config.pr01_h() {
                 // Each selected identity can add only its first E01 correction.
                 self.pools.len().min(MAX_EVIDENCE_OFFENDERS)
@@ -1100,6 +1150,7 @@ impl State {
     pub(super) fn validate_durable(&self) -> Result<()> {
         self.validate_retirement()?;
         self.validate_rotation()?;
+        self.validate_emergency_removal()?;
         self.replay_durable(&BTreeSet::new(), None).map(|_| ())
     }
 
@@ -1372,6 +1423,7 @@ impl State {
                     )?
                 || !self.blocks.contains_key(&r.accepted_height)
                 || !self.entry_precedes_retirement(r)
+                || !self.entry_precedes_emergency_removal(r)
                 || self.excluded_at(r.pending.pool, r.accepted_height)
                 || self.key_excluded_at(self.account(r.pending.pool)?.consensus, r.accepted_height)
                 || r.realized_height.is_some_and(|h| {
@@ -1628,8 +1680,28 @@ impl State {
                 self.economic_sync(book, &mut accounts)?;
             }
             let mut positions = BTreeSet::new();
+            if self.config.emergency_removal() {
+                if let Some(r) = self
+                    .emergency_removal
+                    .as_ref()
+                    .filter(|r| r.accepted_height == *h)
+                {
+                    positions.insert(r.accepted_operation);
+                }
+                for entry in self.entries.values().filter(|r| r.accepted_height == *h) {
+                    if !positions.insert(entry.accepted_operation) {
+                        return Err(Reject::State);
+                    }
+                }
+            }
             for r in self.requests.values().filter(|r| r.requested_height == *h) {
                 if let RequestMode::Move(m) = &r.mode {
+                    if !self.move_precedes_emergency_removal(r)
+                        || self.config.emergency_removal()
+                            && !positions.insert(m.accepted_operation)
+                    {
+                        return Err(Reject::State);
+                    }
                     let no_evidence = if monetary.is_some() {
                         self.claim_evidence_clear(&r.pending, *h)?
                     } else {
@@ -1673,7 +1745,9 @@ impl State {
                 if !positions.insert(debit.operation_index)
                     && !(matches!(debit.kind, EconomicDebitKind::ReserveBranches { .. })
                         && self.requests.get(&debit.nullifier).is_some_and(|request| matches!(&request.mode,
-                            RequestMode::Target(target) if target.operation_index == debit.operation_index)))
+                            RequestMode::Target(target) if target.operation_index == debit.operation_index)
+                            || self.config.emergency_removal() && matches!(&request.mode,
+                                RequestMode::Move(movement) if movement.accepted_operation == debit.operation_index)))
                 { return Err(Reject::State); }
             }
             if let Some(book) = monetary.as_mut() {
@@ -2031,10 +2105,11 @@ impl State {
                 }
             }
             if !self.is_snapshot(*h)
-                && self
-                    .serious_events
-                    .values()
-                    .any(|event| event.finalized_height == *h)
+                && (self.emergency_removal_accepted_at(*h)
+                    || self
+                        .serious_events
+                        .values()
+                        .any(|event| event.finalized_height == *h))
             {
                 let mut powers = schedules
                     .values()

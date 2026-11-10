@@ -52,6 +52,7 @@ mod tests {
         state.seconds = 5;
         let mut request = Request {
             mode: RequestMode::Move(redelegation::MoveRecord {
+                accepted_operation: 0,
                 destination,
                 result: None,
             }),
@@ -562,6 +563,7 @@ impl State {
                         result: statement.inputs[0].exposures[0].history,
                     },
                     Action::RequestMove => RequestMode::Move(redelegation::MoveRecord {
+                        accepted_operation: 0,
                         destination: statement.move_destination.ok_or(Reject::Encoding)?,
                         result: None,
                     }),

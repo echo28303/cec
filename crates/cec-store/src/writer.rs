@@ -1334,6 +1334,27 @@ impl State {
                         continue;
                     }
 
+                    if cec_nam::dpos::admin::EmergencyRemove::is_request(receipt) {
+                        let request = cec_nam::dpos::admin::EmergencyRemove::decode(receipt)
+                            .map_err(|_| StoreError::Integrity)?;
+                        let state = self.ledger.staking().ok_or(StoreError::Integrity)?;
+                        if !state.config().emergency_removal()
+                            || state
+                                .emergency_removal_receipt()
+                                .is_none_or(|r| r.request != request)
+                            || request.context
+                                != self.ledger.descriptor().emergency_removal_context(state)
+                        {
+                            return Err(StoreError::Integrity);
+                        }
+                        self.ledger
+                            .descriptor()
+                            .check_emergency_removal_state(state)?;
+                        // Skip financial indexing only after canonical control,
+                        // selected context and authenticated receipt match.
+                        continue;
+                    }
+
                     if cec_nam::dpos::admin::Rotate::is_request(receipt) {
                         let request = cec_nam::dpos::admin::Rotate::decode(receipt)
                             .map_err(|_| StoreError::Integrity)?;
