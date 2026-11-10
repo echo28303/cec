@@ -7,7 +7,11 @@ bounded summaries and the captured account inventory, with unknown later-account
 count. It has no `select_account`, restore, actor, writer, FENCE or allocation API.
 A captured checkpoint establishes captured identity, never current allocator
 freshness. Writable recovery remains S09; cross-desktop qualification remains S10.
-Runtime qualification is recorded separately in the support S05 summary.
+Same-host Linux qualification passed for password, the qualified GPM credential
+and the qualified second YubiKey, each freshly opening the same saved package in
+a separate source-denied process. The [support S05 summary](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
+records exact callers, interruption/continuation and retained failures. GPM used
+its online provider; password and hardware imports had no provider network route.
 
 Native protected capture retains vault, one authenticated Catalog and canonical
 setup leases through source rechecks. It captures the actual whole financial

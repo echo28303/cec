@@ -599,11 +599,12 @@ fresh exact admission when the original expires. Show bounded inventory, coverag
 dependencies and inactive result only. The S05 handle does not expose restore/start,
 financial writer, FENCE, allocation or Catalog promotion.
 
-Provider component tests and JavaScript vectors are separate from genuine device,
-saved-file and source-denied qualification. Those S05 outcomes remain pending
-until the scoped report records actual execution. Same-host source denial does
-not qualify cross-desktop recovery; the GPM route's actual network dependence must
-remain explicit. Local method removal does not revoke existing package copies.
+The [S05 report](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
+records genuine password, GPM and second-YubiKey saved-file/source-denied inactive
+imports of one captured aggregate. These passed independently of component tests
+and JavaScript vectors. Same-host source denial does not qualify cross-desktop
+recovery. GPM used its online provider; local method removal does not revoke
+existing package copies.
 
 
 When provider access is required by the source-denied GPM route, the native host
@@ -613,3 +614,14 @@ owned broker remains direct on its loopback origin. The host's upstream proxy
 must deny host/private services and permit only intended public HTTPS provider
 access. A proxy flag alone is not a source-denial result. No proxy option broadens
 local-vault ceremonies or allows arbitrary Chrome flags.
+
+The Linux isolated importer pins Chrome's dynamically loaded NSS soft-token,
+crypto and root-certificate modules, including their runtime dependencies, as
+individual public files. An `ldd` scan of Chrome alone is insufficient for TLS.
+Its browser HOME is private bounded tmpfs, separate from the recovery checker's
+empty plaintext workspace. The owned nested display and filtered Secret Service
+proxy are explicit provider surfaces; host display/process aliases and direct
+host networking remain denied.
+The provider proxy also permits the exact production GPM enclave hostname
+`enclave.ua5v.com`, as identified by Chromium's enclave constants. Its parent,
+siblings and subdomains gain no exception; public-IP checks still apply.

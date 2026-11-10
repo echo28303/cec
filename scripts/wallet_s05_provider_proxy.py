@@ -10,6 +10,9 @@ import threading
 import time
 
 PROVIDER_SUFFIXES = ('google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com')
+# Chromium's production GPM enclave identity, not the entire ua5v.com domain:
+# https://github.com/chromium/chromium/blob/main/device/fido/enclave/constants.cc
+PROVIDER_HOSTS = ('enclave.ua5v.com',)
 
 
 class ProviderProxy:
@@ -19,6 +22,7 @@ class ProviderProxy:
         self.sockets = set()
         self.accepted = 0
         self.provider_tunnels = {}
+        self.refused_provider_hosts = {}
         proxy = self
 
         class Handler(socketserver.BaseRequestHandler):
@@ -45,7 +49,9 @@ class ProviderProxy:
                     if match is None:
                         self.request.sendall(b'HTTP/1.1 403 Forbidden\r\n\r\n'); return
                     host = match.group(1).decode('ascii').lower()
-                    if not any(host == suffix or host.endswith('.'+suffix) for suffix in PROVIDER_SUFFIXES):
+                    if host not in PROVIDER_HOSTS and not any(host == suffix or host.endswith('.'+suffix) for suffix in PROVIDER_SUFFIXES):
+                        with proxy.lock:
+                            proxy.refused_provider_hosts[host] = proxy.refused_provider_hosts.get(host, 0) + 1
                         self.request.sendall(b'HTTP/1.1 403 Forbidden\r\n\r\n'); return
                     addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
                     if not addresses or len(addresses) > 64:

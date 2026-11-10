@@ -804,3 +804,15 @@ restrict the upstream proxy to intended public HTTPS provider endpoints while
 refusing private, loopback and metadata destinations. This option alone does not
 establish network isolation or source denial. It is unavailable to local vault
 ceremonies; no proxy profile or credential database is copied into recovery output.
+
+S05 same-host Linux qualification passed on 2026-11-10. One authentic retained
+S01B capture contained one Catalog account and its original factor, with no known
+uncovered row and unknown later accounts. Password, the qualified GPM credential
+and the qualified second YubiKey each freshly opened the same saved file under
+separate-process source denial and returned an inactive handle. A deliberate
+post-publication interruption resumed exactly the original candidate under fresh
+CURRENT admission. Source files and inodes remained unchanged. GPM required its
+online enclave/provider route; no offline or cross-desktop GPM claim follows.
+The [S05 report](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
+retains failures and exact execution identities. Stop before S06; no actor,
+financial writer, FENCE, allocation or writable recovery was exercised.

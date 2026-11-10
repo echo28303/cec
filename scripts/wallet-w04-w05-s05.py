@@ -8,6 +8,7 @@ source reads, PID/proc and inherited descriptors before opening the saved file.
 """
 from __future__ import annotations
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -49,6 +50,7 @@ def run(args):
     proxy = None
     network_proxy = None
     proxy_directory = None
+    proxy_ready_fd = None
     process = None
     package_parent_fd = None
     try:
@@ -113,15 +115,35 @@ def run(args):
             private_directory(args.profile)
             need(args.source not in args.profile.parents and args.profile not in args.source.parents,
                  'provider profile must be separate from source custody')
-            need(not any((args.profile/n).exists() or (args.profile/n).is_symlink()
-                         for n in ('SingletonLock', 'SingletonSocket', 'SingletonCookie')),
-                 'owned provider profile must be stopped before import')
+            # Chrome retires SingletonLock on exit but may retain socket/cookie
+            # locators. Never delete or reinterpret provider credential data.
+            lock = args.profile/'SingletonLock'
+            need(not lock.exists() and not lock.is_symlink(),
+                 'owned provider profile lock must be retired before import')
+            selector = b'--user-data-dir='+str(args.profile).encode()
+            for command_file in Path('/proc').glob('[0-9]*/cmdline'):
+                try:
+                    need(selector not in command_file.read_bytes().split(b'\0'),
+                         'owned provider profile still has a live process')
+                except (FileNotFoundError, PermissionError, ProcessLookupError):
+                    pass
             chrome_row=add(args.chrome,str(args.chrome))
             need(chrome_row['sha256']==args.chrome_sha256,'independent Chrome executable pin mismatch')
             chrome_dir = args.chrome.parent
             need(chrome_dir.name == 'chrome' and args.chrome.name == 'chrome', 'reviewed Chrome directory required')
             trees += [(chrome_dir, str(chrome_dir), False), (args.profile, str(args.profile), True)]
             libraries |= base.runtime_libraries(args.chrome)
+            # NSS loads these public modules dynamically, outside ldd's graph.
+            # Without the soft token Chrome fatally fails NSS initialization
+            # as soon as the isolated provider route establishes TLS.
+            for name in ('libsoftokn3.so', 'libfreeblpriv3.so', 'libnssckbi.so'):
+                module = Path('/usr/lib/x86_64-linux-gnu')/name
+                info = module.stat()
+                need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_mode & 0o022 == 0,
+                     'trusted root-owned NSS provider module required')
+                libraries[str(module)] = module.resolve(strict=True)
+                libraries['/lib/x86_64-linux-gnu/'+name] = module.resolve(strict=True)
+                libraries |= base.runtime_libraries(module)
             # Public resources only. No host /etc, /run, home, or process tree.
             for public in ('/etc/fonts', '/usr/share/fonts', '/usr/share/fontconfig', '/usr/share/glib-2.0/schemas',
                            '/etc/ssl/certs', '/usr/share/ca-certificates'):
@@ -159,6 +181,7 @@ def run(args):
             proxy_directory = tempfile.TemporaryDirectory(prefix='cec-s05-provider-', dir='/dev/shm')
             proxy_socket = Path(proxy_directory.name)/'bus'
             ready_r, ready_w = os.pipe2(os.O_CLOEXEC)
+            proxy_ready_fd = ready_r
             try:
                 proxy = subprocess.Popen(['/usr/bin/xdg-dbus-proxy', args.dbus_address, str(proxy_socket),
                     '--filter', '--talk=org.freedesktop.secrets', '--fd='+str(ready_w)],
@@ -167,7 +190,8 @@ def run(args):
                 import select
                 need(select.select([ready_r], [], [], 10)[0] and os.read(ready_r, 1), 'provider bus proxy readiness failed')
             finally:
-                os.close(ready_r)
+                # --fd is a lifetime sentinel as well as readiness notification.
+                # Keep the read endpoint until this owned proxy is stopped.
                 if ready_w != -1:
                     os.close(ready_w)
             trees.append((proxy_socket, '/provider/bus', True))
@@ -177,6 +201,7 @@ def run(args):
             env['CEC_S05_PROVIDER_SOCKET']='/provider/network'
             env |= {'CEC_S05_CHROME':str(args.chrome), 'CEC_S05_PROFILE':str(args.profile),
                     'DISPLAY':display, 'XAUTHORITY':'/inputs/xauthority',
+                    'HOME':'/tmp/provider-home',
                     'DBUS_SESSION_BUS_ADDRESS':'unix:path=/provider/bus'}
         for destination, source in sorted(libraries.items()):
             add(source, destination)
@@ -191,6 +216,10 @@ def run(args):
                    '--size', str(128*1024*1024), '--tmpfs', '/dev/shm', '--chmod', '0700', '/dev/shm']
         command += ['--unshare-net']
         directories = {'/inputs', '/output', '/provider'}
+        if args.method == 'passkey':
+            # Keep ephemeral browser/NSS state in the bounded private /tmp,
+            # separate from the recovery checker's empty plaintext workspace.
+            directories.add('/tmp/provider-home')
         for destination in [r['destination'] for _, r in rows]+[d for _, d, _ in trees]+[d for _, d in devices]:
             directories |= {str(p) for p in Path(destination).parents if str(p) != '/'}
         for directory in sorted(directories, key=lambda p:(p.count('/'), p)):
@@ -210,7 +239,11 @@ def run(args):
         command += ['--bind-fd', str(scratch_fd), '/output', '--chmod', '0700', '/', '--chdir', '/scratch']
         for key, value in env.items():
             command += ['--setenv', key, value]
-        command += ['--', '/check', '--exact', SELECTOR, '--ignored', '--test-threads=1', '--nocapture']
+        if args.preflight_only:
+            need(args.method == 'passkey', 'provider readiness is a passkey-only preflight')
+            command += ['--', '/bin/bash', '-c', 'test -S /provider/bus && test -S /provider/network && "$CEC_S05_CHROME" --version']
+        else:
+            command += ['--', '/check', '--exact', SELECTOR, '--ignored', '--test-threads=1', '--nocapture']
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    env={}, close_fds=True, pass_fds=tuple(held), start_new_session=True)
         try:
@@ -219,12 +252,14 @@ def run(args):
             os.killpg(process.pid, signal.SIGKILL); process.communicate(); raise
         need(len(stdout) <= 1024*1024 and len(stderr) <= 1024*1024, 'bounded private output exceeded')
         result = {'schema':'cec-w04-w05-s05-source-denied-v1', 'method':args.method,
+                  'purpose':'provider-readiness' if args.preflight_only else 'inactive-import',
                   'exit_code':process.returncode, 'selected_files':[
                       {'destination':'/inputs/password', 'private_method_input':True} if r['destination']=='/inputs/password' else r
                       for _, r in rows],
                   'host_network_denied':True, 'provider_network':args.method == 'passkey', 'host_proc_mounted':False,
                   'source_mounted':False, 'provider_trees':[d for _, d, _ in trees],
                   'provider_tunnels': dict(network_proxy.provider_tunnels) if network_proxy else {},
+                  'refused_provider_hosts': dict(network_proxy.refused_provider_hosts) if network_proxy else {},
                   'stdout':stdout.decode(errors='replace'), 'stderr':stderr.decode(errors='replace')}
         try:
             for fd, row in rows:
@@ -248,6 +283,10 @@ def run(args):
         base.save_new(args.output/'result.json', result)
         need(result['saved_identity_and_durability_rechecked'], 'saved input identity/durability refusal')
         need(process.returncode == 0, 'source-denied import failed; private result.json retains diagnostics')
+        if args.preflight_only:
+            need(not any(scratch.iterdir()), 'provider preflight produced unexpected private outputs')
+            print('PASS source-denied provider environment readiness; no credential ceremony or import')
+            return
         imported = json.loads((scratch/'import-result.json').read_bytes())
         need(imported['status'] == 'INACTIVE_IMPORT' and imported['activation_outputs'] == 0
              and imported['accounts'] >= 1 and imported['later_accounts'] == 'Unknown', 'inactive import result incomplete')
@@ -262,6 +301,8 @@ def run(args):
                 proxy.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proxy.kill(); proxy.wait()
+        if proxy_ready_fd is not None:
+            os.close(proxy_ready_fd)
         if proxy_directory is not None:
             proxy_directory.cleanup()
         if package_parent_fd is not None:
@@ -279,6 +320,7 @@ def main():
     parser.add_argument('--chrome-sha256')
     parser.add_argument('--method', choices=('password', 'passkey', 'hardware'), required=True)
     parser.add_argument('--seconds', type=int, default=600)
+    parser.add_argument('--preflight-only', action='store_true', help='check provider runtime mounts without a credential ceremony or import')
     parser.add_argument('--deny', action='append', default=[])
     for option in ('password-file', 'tty', 'hidraw', 'chrome', 'profile', 'xauthority'):
         parser.add_argument('--'+option, type=path)
