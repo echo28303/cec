@@ -567,6 +567,76 @@ fn swaps_s08_unit4_completion_context(root: &Path) -> Check<(Value, Id, Value, I
     ))
 }
 
+fn swaps_s08_unit4_postproof_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
+    let path = root.join("s08-unit4-postproof-execution-selection.json");
+    need(
+        std::env::var_os("CEC_SWAPS_S08_UNIT4_POSTPROOF_SELECTION").as_deref()
+            == Some(path.as_os_str()),
+        "S08_POSTPROOF_EXPLICIT_SELECTION",
+    )?;
+    need(
+        matches!(
+            std::env::var("CEC_SWAPS_S08_PHASE").as_deref(),
+            Ok("validate-profile"
+                | "retained-completion-continue"
+                | "snapshot"
+                | "transfer"
+                | "command")
+        ),
+        "S08_POSTPROOF_ORDINARY_CONTINUATION_PHASE_ONLY",
+    )?;
+    let (prior_raw, prior) = swaps_s08_unit4_completion_selection(root)?;
+    let raw = read(&path, 1 << 20)?;
+    let selected: Value = ck(serde_json::from_slice(&raw), "S08_POSTPROOF_SELECTION")?;
+    need(
+        selected["schema"] == "cec-swaps-s08-unit4-postproof-execution-selection-v1"
+            && selected["mode"] == "ORDINARY_RETAINED_OUTBOX_ONLY"
+            && selected["offline_complete"] == true
+            && selected["root"] == root.to_string_lossy().as_ref()
+            && selected["original_selection_sha256"] == hex::encode(Sha256::digest(prior_raw))
+            && selected["supplement_sha256"]
+                == hex::encode(Sha256::digest(read(
+                    &root.join("s08-unit4-completion-allowance-started.json"),
+                    65536,
+                )?))
+            && selected["time_owner_decision_sha256"] == prior["time_owner_decision_sha256"]
+            && selected["financial_owner_decision_sha256"]
+                == prior["financial_owner_decision_sha256"]
+            && selected["context"]["expected"] == prior["context"]["expected"]
+            && selected["context"]["stopped_state_file"]
+                == "unit4-completion-allowance-stopped-state.json"
+            && selected["stopped_state_sha256"]
+                == hex::encode(Sha256::digest(read(
+                    &root.join("unit4-completion-allowance-stopped-state.json"),
+                    1 << 20,
+                )?))
+            && selected["expected_consumed_grant_digest_hex"]
+                .as_str()
+                .is_some_and(|s| {
+                    hex::decode(s).is_ok_and(|v| v.len() == 32 && v.iter().any(|b| *b != 0))
+                }),
+        "S08_POSTPROOF_SAME_CLOCK_ORIGINAL_AND_STOP",
+    )?;
+    Ok((raw, selected))
+}
+
+fn swaps_s08_postproof_worker_roles(prior: &Value, selected: &Value) -> Check<Value> {
+    let old = prior.as_object().ok_or("S08_POSTPROOF_PREVIOUS_ROLES")?;
+    let next = selected["roles"].as_object().ok_or("S08_POSTPROOF_ROLES")?;
+    need(
+        old.keys().eq(next.keys())
+            && next["wallet_test"] != old["wallet_test"]
+            && old.iter().all(|(name, value)| {
+                matches!(name.as_str(), "wallet_test" | "supplemental_verifier")
+                    || next.get(name) == Some(value)
+            })
+            && next["supplemental_verifier"] == selected["supplemental_verifier"]
+            && next["verifier"] != next["supplemental_verifier"],
+        "S08_POSTPROOF_ONLY_CURRENT_SDK_AND_OPTIONAL_AUDITOR",
+    )?;
+    Ok(selected["roles"].clone())
+}
+
 fn select_swaps_s08_unit4_completion_workers(root: &Path, roles: &mut Value) -> Check<bool> {
     if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_none() {
         need(
@@ -591,7 +661,18 @@ fn select_swaps_s08_unit4_completion_workers(root: &Path, roles: &mut Value) -> 
             && prior["owner_decision_sha256"] == selected["financial_owner_decision_sha256"],
         "S08_UNIT4_COMPLETION_CORRECTION_IS_DATA_ONLY",
     )?;
-    let chosen = swaps_s08_c1_authority_worker_roles(&prior["roles"], &selected)?;
+    let mut chosen = swaps_s08_c1_authority_worker_roles(&prior["roles"], &selected)?;
+    if std::env::var_os("CEC_SWAPS_S08_UNIT4_POSTPROOF_SELECTION").is_some() {
+        let (_, postproof) = swaps_s08_unit4_postproof_selection(root)?;
+        chosen = swaps_s08_postproof_worker_roles(&selected["roles"], &postproof)?;
+    } else {
+        need(
+            !root
+                .join("s08-unit4-postproof-execution-selection.json")
+                .exists(),
+            "S08_POSTPROOF_EXPLICIT_OVERRIDE_REQUIRED",
+        )?;
+    }
     need(
         chosen["verifier"]["sha256_hex"]
             == "6b2a74acd9f84ba782a5982d902701e5907b1ac1fcc52dfb75c0303f9d5f1287",
@@ -9243,4 +9324,20 @@ fn native_two_payment_phase() {
     }
     assert!(result.is_ok(), "NAM_S07_PHASE_FAILED");
     println!("NAM_S07_PHASE_PASS");
+}
+
+#[test]
+fn swaps_s08_postproof_worker_override_preserves_all_other_roles() {
+    let prior = json!({"wallet_test":{"sha256_hex":"old"},"verifier":{"sha256_hex":"primary"},"supplemental_verifier":{"sha256_hex":"auditor"},"history":{"sha256_hex":"history"}});
+    let mut selected =
+        json!({"roles":prior.clone(),"supplemental_verifier":prior["supplemental_verifier"]});
+    selected["roles"]["wallet_test"]["sha256_hex"] = json!("new");
+    assert!(swaps_s08_postproof_worker_roles(&prior, &selected).is_ok());
+    for role in ["verifier", "history"] {
+        let mut crossed = selected.clone();
+        crossed["roles"][role]["sha256_hex"] = json!("crossed");
+        assert!(swaps_s08_postproof_worker_roles(&prior, &crossed).is_err());
+    }
+    selected["roles"]["wallet_test"] = prior["wallet_test"].clone();
+    assert!(swaps_s08_postproof_worker_roles(&prior, &selected).is_err());
 }

@@ -809,6 +809,16 @@ Fresh reconciliation still precedes any capability, and an already-consumed
 fourth-unit row refuses. Continuing completion authority does not renew a clock
 implicitly or change economics, policy, service, height or signing-history guards.
 
+After a normally stopped proof and seal, a fixed postproof execution selection
+may continue the exact retained signed outbox under that same current clock.
+Fresh writer-locked observation must bind its candidate, proof, original inputs,
+C/N, fee lock, consumed fourth-unit record and absent initial protection. Ordinary
+Continue enters retained protection with no proof-recovery request or new child;
+missing or crossed outbox data refuses before Continue. An initially protected
+outbox remains guarded by this path. A projection unchanged for
+900 seconds produces a diagnostic instead of aborting progressing synchronous
+work; the absolute action deadline and normal refusal/ESCAPE checks still apply.
+
 Successful Claim completion still requires the exact 40-CEC payout, only that
 payout paying 39 CEC to Alice plus fee 1, and the original three-effect
 accounting and signed final replay.

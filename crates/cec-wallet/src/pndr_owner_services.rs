@@ -4151,6 +4151,19 @@ impl PndrOwnerServices {
         Ok(())
     }
 
+    /// Fixture observation only: execute the ordinary retained signed-stage
+    /// guards without preparing protection, bootstrapping or queuing work.
+    #[cfg(test)]
+    pub(crate) fn observe_retained_signed_stage(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+    ) -> Result<bool> {
+        self.check_retained_signed_stage(wallet, view, operation, false)
+            .map(|(_, _, initial_observed)| initial_observed)
+    }
+
     fn check_retained_signed_stage(
         &self,
         wallet: &mut WalletV2,
