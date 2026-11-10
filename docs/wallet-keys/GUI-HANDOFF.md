@@ -549,3 +549,10 @@ intended provider Cancel also returned success and committed password removal.
 Continue its exact selected state; do not repeat creation or that mutation.
 Use the CEC page's Cancel before Continue to demonstrate broker cancellation
 without racing immediate provider completion. Preserve each failed observation.
+
+For the real provider-cancellation check, approve the initial opening, return to
+the native terminal for readiness, then Continue and cancel the next Google PIN
+prompt. The following fresh assertion for the same exact action must succeed
+within its original deadline. Preserve typed cancellation ambiguity and record
+the owner's actual UI observation separately; either closed cancellation label
+is valid refusal evidence, while unexpected success must be reconciled.

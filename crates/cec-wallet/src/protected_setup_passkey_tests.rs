@@ -584,7 +584,7 @@ fn continue_selected(root: &Path) {
     let binding = offline.binding();
     let request = request(&directory);
     progress(
-        "Approve GPM authentication of the exact retained selected vault. The completed password removal will not run again; no credential is created during this opening.",
+        "Approve the Google PIN prompt for opening the exact retained selected vault. This opening must succeed; deliberate cancellation starts only after the native terminal readiness message. The completed password removal will not run again and no credential is created during this opening.",
     );
     let (mut native, session, status, actual) = opening(&directory)
         .initialize_passkey_checked(
@@ -610,7 +610,7 @@ fn continue_selected(root: &Path) {
         "S04_GPM stage=EXACT_SELECTED_CONTINUATION_UNCHANGED_FINANCIAL_CUSTODY_AND_SOLE_PASSKEY PASS prior_cancellation_assertion=FAIL_PRESERVED password_removal=ALREADY_COMMITTED"
     );
     operator_ready(
-        "On the NEXT CEC ceremony page click CANCEL directly, BEFORE Continue. Do NOT click Continue; no Google prompt is needed. After cancellation passes, approve the following fresh GPM assertion for the SAME final-method-removal action; native custody must refuse that removal. Press Enter when ready. Enter no PIN or account information here.",
+        "Opening succeeded. After pressing Enter here, click Continue on the NEXT CEC ceremony page, then CANCEL the Google PIN prompt without entering a PIN. After cancellation passes, APPROVE the following fresh Google PIN prompt for the SAME original final-method-removal action; native custody must refuse that removal. Press Enter when ready for this cancel-then-approve sequence. Enter no PIN or account information in this terminal.",
     );
     let preview = native
         .preview_method(
@@ -619,22 +619,25 @@ fn continue_selected(root: &Path) {
             MethodChange::RemovePasskey { slot: PASSKEY_SLOT },
         )
         .unwrap();
+    let cancellation = observed(
+        "real-ceremony-cancellation",
+        native.change_method_passkey(&session, &preview, PASSKEY_SLOT, profile()),
+    )
+    .err();
     assert!(matches!(
-        observed(
-            "cec-page-cancel-before-continue",
-            native.change_method_passkey(&session, &preview, PASSKEY_SLOT, profile()),
-        ),
-        Err(WalletError::Passkey(
+        cancellation,
+        Some(WalletError::Passkey(
             crate::native_passkey::Error::Cancelled
+                | crate::native_passkey::Error::DeniedOrCancelled
         ))
     ));
     assert!(native.method_display(&session, &preview).is_ok());
     pin.verify(&directory);
     eprintln!(
-        "S04_GPM stage=CEC_PAGE_CANCELLATION_PRESERVES_CURRENT_SESSION_AND_ORIGINAL_ACTION PASS provider_owned_denial=NOT_CLAIMED"
+        "S04_GPM stage=REAL_CEREMONY_CANCELLATION_PRESERVES_CURRENT_SESSION_AND_ORIGINAL_ACTION PASS native_cause={cancellation:?} provider_owned_denial=NOT_INFERRED"
     );
     progress(
-        "CEC-page cancellation passed. Now approve the fresh GPM assertion for the same original final-method-removal action; its original 120-second deadline is unchanged.",
+        "Real ceremony cancellation passed. Now approve the fresh Google PIN prompt for the same original final-method-removal action; its original 120-second deadline is unchanged.",
     );
     final_method_refusal(&directory, &mut native, &session, &preview);
     pin.verify(&directory);

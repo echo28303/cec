@@ -707,3 +707,11 @@ ceremony page before Continue. This establishes CEC ceremony cancellation, not
 a provider-owned denial. A later fresh authentication for the same original action
 retains its original deadline; test evidence must distinguish actual authenticated
 final-slot refusal from an action that merely expired.
+
+The real cancellation check can also click Continue and cancel Google's PIN
+prompt. Cancellation is a refusal before mutation; accept the closed native
+`Cancelled` or `DeniedOrCancelled` outcomes, then verify CURRENT and the original
+session/action remain unchanged. The CEC page sends cancellation and a failure
+completion concurrently, so its native error label alone does not identify which
+UI the owner cancelled. Record that observation separately. An unexpected valid
+assertion still fails a cancellation check and requires outcome reconciliation.
