@@ -164,3 +164,40 @@ after restart. Preserve the original freshness policy and wall clock. A first
 Deferred or Unknown reply must end the fixture through normal owner stop/report
 instead of waiting on status indefinitely. Retain its receipt and reconcile the
 original command before another tick; no financial uncertainty is released.
+
+The separately owner-authorized **S08-C1** continuation uses the same activated
+`r2/restored/bob` and original Claim. Finish offline code, affected builds, focused
+checks, review and artifact selection before `resume-c1` consumes its distinct
+7,200-second allowance. Its action deadline is at most start plus 6,600 seconds,
+with 600 reserved for cleanup; record boot, monotonic and Unix clocks before the
+first retained service restart. Bind the final 72-process stopped audit, not an
+older consumed 56/64-process correction. The selected supplement must reach the
+controller, elapsed observer, phases, native-ready handshake, Core executor and
+successor monitor grant. A controller timer alone cannot replace an old service
+parent. Keep frozen unaffected roles and the old parent/enrollment unchanged.
+
+Reconcile actual current recovered authority, original workflow/outbox, C/N and
+original fee note before issuance; reprice the complete Claim/onward/replay tail
+after startup and audits. Fresh committed native history and real Core blocks
+must satisfy the unchanged 300-second freshness checks. Preserve original
+64-tick usage, monitor/native height limits 4095/4096, service horizons and signed
+trade clocks. An explicit corrected retry uses the same remaining grant after
+normal owner stop and original-operation reconciliation, never a renewed clock,
+fresh root, repeated funding or repeated recovery campaign.
+
+The recovered publication epoch includes its enrolled primary verifier identity.
+C1 keeps that primary and selects a required current supplemental auditor through
+the existing dual-audit path; both inspect identical archive/context bytes and
+must agree. An execution correction retains the initial failed selection and
+same C1 clock. Its stopped-state hash is evidence of the original epoch file;
+ongoing checks pin immutable epoch fields while native anti-rollback checks own
+normal publication-floor advancement.
+
+An automatic admission can stop before its first proof. Reconcile the exact
+retained workflow/request and durable dispatch bit before an explicitly selected
+preproof Continue; absence from native history alone is insufficient. Keep
+ordinary Continue, protected-outbox and ESCAPE guards. The selected proof and
+release deadline comes from the successor action bounds while the immutable
+original policy retains its expired deadline. Also check the authenticated signed
+first-reveal deadline independently. A refused headroom gate ends through normal
+stop and preserves the request, original inputs and reservations.

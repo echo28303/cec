@@ -664,6 +664,32 @@ UNKNOWN, reservations and monotonic public knowledge. Status exposes no keys or
 preimage. See [funded checkpoint recovery](PNDR-OWNER-SETUP.md#s08-funded-swap-checkpoint)
 for independent receipt selection and explicit activation.
 
+The separately authorized S08-C1 path adds
+`MonitorSucceed { trade_id_hex, grant }` (`op: "monitor_succeed"`). It selects a
+new retained successor for the exact original enrollment; it does not edit or
+reenroll the old policy. [`SuccessorGrant`](src/swap_monitor.rs) binds its original
+policy/progress/native command, C/N, exact fee note/nullifier, current recovered
+authority and selected local supplement, including boot and finite Unix/monotonic
+deadlines. Original tick usage and height/tick ceilings remain. Exact replay is
+idempotent; crossed, conflicting, missing or rolled-back associations refuse.
+Normal status supplies the actual authority and original-operation bindings for
+this selection without revealing a signer or preimage.
+It also derives `monitor.first_reveal_before_unix` from the authenticated retained
+trade; successor authority never extends this signed first-exposure limit.
+
+Before issuance the owner freshly reconciles the original workflow, request,
+outbox, escrow winner and fee note. Existing work is queried under its original
+identity; uncertainty grants no reconstruction, new proof or release permission.
+After an automatic admission stops before proof dispatch, the selected fixture
+may explicitly Continue the exact retained request only after fresh reconciliation
+proves no dispatch, outbox or escrow winner. Ordinary Continue still verifies the
+original intent, locks and inputs; an issued monitor receipt alone is insufficient.
+The grant permits only automatic ProtectiveClaim and observation/reconciliation.
+It authorizes no external write, Fund, Refund or ordinary transfer. The C1 fixture
+separately authorizes only the exact Claim payout's 39-CEC onward payment plus
+fee 1. Completion after the original policy's expiry requires this additional
+owner authorization; recovery and ordinary enrollment never create it.
+
 The selected S05 original protected-Claim continuation uses the optional private
 `OwnerRuntimeConfig.swap_claim_continuation: PinnedFile`. It names only the
 retained Bob Claim in the selected r1, after a fresh authenticated original query

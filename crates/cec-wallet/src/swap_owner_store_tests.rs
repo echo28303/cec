@@ -1521,6 +1521,8 @@ fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
         external: original.clone(),
         monitor_enrollment: None,
         monitor: None,
+        monitor_successor_enrollment: None,
+        monitor_successor: None,
         bitcoin_approval: None,
         bitcoin_reservations: vec![],
         funding: vec![],
@@ -1606,5 +1608,154 @@ fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
     assert!(retained == original);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn s08_c1_successor_keeps_original_budget_reopens_and_refuses_conflict_rollback_missing() {
+    use crate::swap_monitor::{
+        Bounds, Mode, MonitorData, Policy, RecoveredAuthority, SuccessorGrant,
+    };
+    let trade = fixture(Role::ExternalContributor);
+    let (path, mut store) = fresh(&trade);
+    store.retain_swap_approval(&trade.approval_data()).unwrap();
+    retain_claimant_trade(&mut store, &trade);
+    let (approved, _) = trade.restore(&trade.native, trade.owner).unwrap();
+    let signed = SignedTerms::from_canonical(&bytes(&trade.agreement, 32768).unwrap()).unwrap();
+    let policy = Policy {
+        trade: trade.id,
+        approval: trade.approval,
+        owner: trade.owner,
+        role: trade.role,
+        native: trade.native.clone(),
+        terms: approved.intent().terms,
+        backend: signed.offer.terms.external,
+        beneficiary: trade.owner,
+        command: [71; 16],
+        fee: 1,
+        bounds: Bounds {
+            start_unix: NOW,
+            deadline_unix: NOW + 100,
+            max_height: 1000,
+            max_ticks: 64,
+            poll_seconds: 1,
+            max_backoff_seconds: 5,
+        },
+    };
+    let mut original = MonitorData::new(policy, [72; 32]).unwrap();
+    store.retain_swap_monitor(&original).unwrap();
+    for t in [NOW, NOW + 5, NOW + 10] {
+        original.begin_tick(t, 10).unwrap();
+        original.complete(crate::swap_monitor::Observation::Waiting);
+        store.retain_swap_monitor(&original).unwrap();
+    }
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) },
+        0
+    );
+    let started = clock.tv_sec as u64 * 1_000_000_000 + clock.tv_nsec as u64;
+    let grant = SuccessorGrant {
+        original_policy_digest: original.policy_digest,
+        original_progress_digest: original.progress_digest().unwrap(),
+        native_command: original.native_command,
+        escrow: trade.escrow,
+        consumption: trade.consumption,
+        fee_note: [81; 32],
+        fee_nullifier: [82; 32],
+        authority: RecoveredAuthority {
+            wallet: [83; 32],
+            pair: [84; 32],
+            generation: 2,
+            session: [85; 32],
+        },
+        supplement: [89; 32],
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .into(),
+        started_monotonic_ns: started,
+        action_deadline_monotonic_ns: started + 6_600_000_000_000,
+        bounds: Bounds {
+            start_unix: NOW + 100,
+            deadline_unix: NOW + 6700,
+            ..original.policy.bounds.clone()
+        },
+    };
+    let mut successor = original.succeed(grant.clone()).unwrap();
+    assert_eq!(successor.ticks, 3);
+    assert_eq!(successor.policy.bounds.max_ticks, 64);
+    assert_eq!(original.action_bounds().deadline_unix, NOW + 100);
+    assert_eq!(successor.action_bounds().deadline_unix, NOW + 6700);
+    assert!(!original.permits_action(NOW + 100, 10));
+    assert!(successor.permits_action(NOW + 100, 10));
+    assert!(store.retain_swap_monitor(&successor).unwrap());
+    assert!(!store.retain_swap_monitor(&successor).unwrap());
+    let mut changed = grant.clone();
+    changed.native_command[0] ^= 1;
+    assert!(original.succeed(changed).is_err());
+    let mut changed = grant.clone();
+    changed.original_policy_digest[0] ^= 1;
+    assert!(original.succeed(changed).is_err());
+    let mut changed = grant.clone();
+    changed.bounds.max_ticks += 1;
+    assert!(original.succeed(changed).is_err());
+    // Recovered authority is the actual plain FENCE epoch tuple. Any other
+    // wallet, pair, generation or session conflicts with the retained grant.
+    for field in 0..4 {
+        let mut changed = grant.clone();
+        match field {
+            0 => changed.authority.wallet[0] ^= 1,
+            1 => changed.authority.pair[0] ^= 1,
+            2 => changed.authority.generation += 1,
+            _ => changed.authority.session[0] ^= 1,
+        }
+        assert!(
+            store
+                .retain_swap_monitor(&original.succeed(changed).unwrap())
+                .is_err()
+        );
+    }
+    let mut original_writer = grant.clone();
+    original_writer.authority.generation = 1;
+    assert!(original.succeed(original_writer).is_err());
+    let enrollment = successor.clone();
+    successor.begin_tick(NOW + 100, 10).unwrap();
+    successor.issued = true;
+    store.retain_swap_monitor(&successor).unwrap();
+    assert!(store.retain_swap_monitor(&enrollment).is_err());
+    assert!(store.retain_swap_monitor(&original).is_err());
+    let stored_original = store.swap_monitor_original(&trade.id).unwrap().unwrap();
+    assert!(stored_original == original);
+    drop(store);
+    let mut store =
+        from_engine(IndexedStore::component_reopen(&path, context(&trade), [51; 32]).unwrap());
+    assert!(store.swap_monitor(&trade.id).unwrap().unwrap() == successor);
+    store.audit_swap_owner().unwrap();
+    successor.set_mode(Mode::Paused).unwrap();
+    store.retain_swap_monitor(&successor).unwrap();
+    assert!(!successor.permits_action(NOW + 101, 10));
+    successor.set_mode(Mode::Enabled).unwrap();
+    assert!(successor.permits_action(NOW + 101, 10));
+    assert!(!successor.permits_action(NOW + 6700, 10));
+    let mut expired = successor.clone();
+    expired.successor.as_mut().unwrap().started_monotonic_ns = 0;
+    expired
+        .successor
+        .as_mut()
+        .unwrap()
+        .action_deadline_monotonic_ns = 1;
+    assert!(!expired.permits_action(NOW + 101, 10));
+    successor.set_mode(Mode::Revoked).unwrap();
+    store.retain_swap_monitor(&successor).unwrap();
+    assert!(store.retain_swap_monitor(&enrollment).is_err());
+    let mut incomplete = store.batch();
+    incomplete
+        .removed
+        .push(current_key(MONITOR_SUCCESSOR_STATE, &trade.id).unwrap());
+    store.commit(incomplete).unwrap();
+    assert!(store.swap_monitor(&trade.id).is_err());
+    assert!(store.audit_swap_owner().is_err());
+    drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }

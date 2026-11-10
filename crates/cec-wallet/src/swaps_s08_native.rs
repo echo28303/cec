@@ -820,6 +820,29 @@ impl Run {
             need(!matches!(first.status,ResponseStatus::Refused|ResponseStatus::Stopped),"S08_MONITOR_TICK_NOT_REFUSED")?;
             need(first.swap.as_ref().is_some_and(|swap|swap["monitor"]["issued"]==true),
                 "S08_MONITOR_TICK_DID_NOT_ISSUE")?;
+            if std::env::var_os("CEC_SWAPS_S08_C1_PREPROOF_CORRECTION").is_some() {
+                let swap=first.swap.as_ref().ok_or("S08_C1_PREPROOF_ORIGINAL_STATUS")?;
+                let monitor=&swap["monitor"];
+                let activation: Value=ck(serde_json::from_slice(&read(&self.root.join("c1-monitor-activation.json"),65536)?),"S08_C1_ACTIVATED_ORIGINAL_GRANT")?;
+                need(monitor["successor"]==activation["grant"]
+                    && monitor["original_workflow_exists"]==true
+                    && monitor["original_request_exists"]==true
+                    && monitor["original_outbox_tx_hex"].is_null()
+                    && monitor["escrow_winner_hex"].is_null()
+                    && swap["proof_dispatched"]==false
+                    && swap["transaction_id_hex"].is_null(),"S08_C1_EXACT_UNDISPATCHED_ORIGINAL")?;
+                // The monitor already admitted this exact operation. Resume its
+                // retained preproof intent through ordinary Continue; never
+                // reconstruct an uncertain proof or bypass outbox release.
+                let command=monitor["command_id"].as_str().ok_or("S08_C1_ORIGINAL_CONTINUE_COMMAND")?.to_owned();
+                let retained=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_C1_RETAIN_ORIGINAL_PREPROOF_CONTINUE")?;
+                let resumed=ck(client.deliver_once(&retained),"S08_C1_CONTINUE_UNDISPATCHED_ORIGINAL")?;
+                need(!matches!(resumed.status,ResponseStatus::Deferred|ResponseStatus::Unknown|ResponseStatus::Refused|ResponseStatus::Stopped)
+                    && resumed.command_id.as_deref()==Some(command.as_str()),"S08_C1_NORMAL_ORIGINAL_CONTINUE_ACCEPTED")?;
+                save(&self.root.join("c1-original-preproof-continuation.json"),&json!({"status":"PASS",
+                    "before":first,"continue_response":resumed,"new_claim_command":false,
+                    "controller_injected_preimage":false,"ordinary_continue_gates":true}))?;
+            }
             let mut calls=0u64;
             let mut status_response_bytes=0u64;
             loop {
@@ -878,6 +901,188 @@ impl Run {
             &hex::encode(policy.command),
             None,
         )
+    }
+
+    fn s08_c1_supplement(&self) -> Check<(Value, [u8; 32])> {
+        let path = PathBuf::from(
+            std::env::var_os("CEC_SWAPS_S08_C1_SUPPLEMENT")
+                .ok_or("S08_C1_EXPLICIT_SUPPLEMENT_REQUIRED")?,
+        );
+        need(
+            self.swaps_s08_journey()
+                && path == self.root.join("s08-c1-started.json")
+                && !std::fs::symlink_metadata(&path)
+                    .map_err(|_| "S08_C1_SUPPLEMENT_METADATA")?
+                    .file_type()
+                    .is_symlink(),
+            "S08_C1_EXACT_SUPPLEMENT",
+        )?;
+        let bytes = read(&path, 65536)?;
+        let supplement: Value = ck(serde_json::from_slice(&bytes), "S08_C1_SUPPLEMENT")?;
+        let number = |key: &str| supplement[key].as_u64().ok_or("S08_C1_CLOCK_FIELD");
+        let start = number("start_unix")?;
+        let action = number("action_deadline_unix")?;
+        let end = number("deadline_unix")?;
+        let start_ns = number("started_monotonic_ns")?;
+        let action_ns = number("action_deadline_monotonic_ns")?;
+        let end_ns = number("deadline_monotonic_ns")?;
+        need(
+            supplement["schema"] == "cec-swaps-s08-c1-local-supplement-v1"
+                && action > start
+                && action.checked_sub(start).is_some_and(|n| n <= 6600)
+                && end.checked_sub(start).is_some_and(|n| n <= 7200)
+                && end.checked_sub(action).is_some_and(|n| n >= 600)
+                && action_ns > start_ns
+                && action_ns
+                    .checked_sub(start_ns)
+                    .is_some_and(|n| n <= 6_600_000_000_000)
+                && end_ns
+                    .checked_sub(start_ns)
+                    .is_some_and(|n| n <= 7_200_000_000_000)
+                && end_ns
+                    .checked_sub(action_ns)
+                    .is_some_and(|n| n >= 600_000_000_000)
+                && supplement["original_parent_sha256"]
+                    == hex::encode(Sha256::digest(read(
+                        &self.root.join("controller-parent.json"),
+                        4096,
+                    )?)),
+            "S08_C1_FINITE_ORIGINAL_PARENT_BINDING",
+        )?;
+        Ok((supplement, Sha256::digest(&bytes).into()))
+    }
+
+    fn s08_c1_monitor(&self, target: u64, activate: bool) -> Check {
+        use crate::runtime_ipc::TypedRuntimeCommand;
+        let (supplement, supplement_digest) = self.s08_c1_supplement()?;
+        let expected = &supplement["expected"];
+        let trade = expected["trade_id_hex"]
+            .as_str()
+            .ok_or("S08_C1_TRADE")?
+            .to_owned();
+        let policy: crate::swap_monitor::Policy = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("recovery-inputs/monitor-policy.json"),
+                16384,
+            )?),
+            "S08_C1_ORIGINAL_POLICY",
+        )?;
+        need(
+            hex::encode(policy.trade) == trade
+                && policy.fee == 1
+                && policy.bounds.max_ticks == 64
+                && policy.bounds.max_height == 4095
+                && hex::encode(policy.digest().map_err(|_| "S08_C1_POLICY_DIGEST")?)
+                    == expected["original_policy_digest_hex"],
+            "S08_C1_CAPTURED_POLICY_UNCHANGED",
+        )?;
+        let socket = self.root.join("owner-1.sock");
+        let label = self.unused_label(if activate {
+            if std::env::var_os("CEC_SWAPS_S08_C1_EXECUTION_CORRECTION").is_some() {
+                "s08-c1-monitor-activate-execution-correction"
+            } else {
+                "s08-c1-monitor-activate"
+            }
+        } else {
+            "s08-c1-monitor-reconcile"
+        })?;
+        let start = Instant::now();
+        let deadline = fees::phase_deadline()?;
+        let report = self.actor_until_with_recovery(1, target, true, &label, Some(deadline), None, None, None, |client, _actor| {
+            let before = ck(crate::runtime_ipc::call(&socket, TypedRuntimeCommand::Swap {
+                operation: Swap::MonitorStatus { trade_id_hex: trade.clone() },
+            }), "S08_C1_CURRENT_ORIGINAL_STATUS")?;
+            need(before.status == ResponseStatus::Observed, "S08_C1_AUTHENTICATED_STATUS")?;
+            let monitor = &before.swap.as_ref().ok_or("S08_C1_MONITOR_STATUS")?["monitor"];
+            need(
+                monitor["policy_digest_hex"] == expected["original_policy_digest_hex"]
+                    && monitor["command_id"] == expected["command_id_hex"]
+                    && monitor["native_command_hex"] == expected["native_command_hex"]
+                    && monitor["escrow_hex"] == expected["escrow_hex"]
+                    && monitor["consumption_hex"] == expected["consumption_hex"]
+                    && monitor["original_ticks"] == 3 && monitor["max_ticks"] == 64
+                    && monitor["max_height"] == 4095
+                    && monitor["original_deadline_unix"] == policy.bounds.deadline_unix,
+                "S08_C1_CURRENT_ORIGINAL_BINDINGS",
+            )?;
+            let first_activation = self.root.join("c1-monitor-activation.json");
+            if first_activation.exists() {
+                let prior: Value = ck(serde_json::from_slice(&read(&first_activation, 65536)?), "S08_C1_PRIOR_ACTIVATION")?;
+                need(!monitor["successor"].is_null() && prior["grant"] == monitor["successor"],
+                    "S08_C1_MISSING_OR_ROLLED_BACK_SUCCESSOR")?;
+            }
+            if !activate {
+                let preproof=std::env::var_os("CEC_SWAPS_S08_C1_PREPROOF_CORRECTION").is_some();
+                if preproof {
+                    let swap=before.swap.as_ref().ok_or("S08_C1_PREPROOF_RECONCILIATION")?;
+                    need(first_activation.exists() && monitor["issued"]==true
+                        && monitor["original_workflow_exists"]==true && monitor["original_request_exists"]==true
+                        && monitor["original_outbox_tx_hex"].is_null() && monitor["escrow_winner_hex"].is_null()
+                        && swap["proof_dispatched"]==false && swap["transaction_id_hex"].is_null(),
+                        "S08_C1_FRESH_UNDISPATCHED_ORIGINAL_RECONCILIATION")?;
+                }
+                return Ok(json!({"schema":"cec-swaps-s08-c1-monitor-reconciliation-v1", "status":"PASS",
+                    "supplement_sha256":hex::encode(supplement_digest), "monitor":monitor,
+                    "grant_active_same_original":preproof,
+                    "original_status":before, "financial_command_issued":false}));
+            }
+            let grant = if !monitor["successor"].is_null() {
+                ck(serde_json::from_value::<crate::swap_monitor::SuccessorGrant>(monitor["successor"].clone()),
+                    "S08_C1_EXACT_EXISTING_GRANT")?
+            } else {
+                let fee_nullifier = expected["original_bob_fee_nullifier_hex"].as_str().ok_or("S08_C1_ORIGINAL_FEE")?;
+                let candidates = monitor["successor_fee_notes"].as_array().ok_or("S08_C1_CURRENT_FEE_NOTES")?;
+                let selected: Vec<_> = candidates.iter().filter(|note| note["nullifier_hex"] == fee_nullifier).collect();
+                need(selected.len() == 1 && selected[0]["amount"] == 30,
+                    "S08_C1_ORIGINAL_THIRTY_FEE_NOTE")?;
+                let grant = json!({
+                    "original_policy_digest":hash(monitor["policy_digest_hex"].as_str().ok_or("S08_C1_POLICY")?)?,
+                    "original_progress_digest":hash(monitor["original_progress_digest_hex"].as_str().ok_or("S08_C1_PROGRESS")?)?,
+                    "native_command":hash(monitor["native_command_hex"].as_str().ok_or("S08_C1_COMMAND")?)?,
+                    "escrow":hash(monitor["escrow_hex"].as_str().ok_or("S08_C1_C")?)?,
+                    "consumption":hash(monitor["consumption_hex"].as_str().ok_or("S08_C1_N")?)?,
+                    "fee_note":hash(selected[0]["commitment_hex"].as_str().ok_or("S08_C1_FEE_COMMITMENT")?)?,
+                    "fee_nullifier":hash(fee_nullifier)?, "authority":monitor["successor_authority"],
+                    "supplement":supplement_digest, "boot_id":supplement["boot_id"],
+                    "started_monotonic_ns":supplement["started_monotonic_ns"],
+                    "action_deadline_monotonic_ns":supplement["action_deadline_monotonic_ns"],
+                    "bounds":{"start_unix":supplement["start_unix"], "deadline_unix":supplement["action_deadline_unix"],
+                        "max_height":policy.bounds.max_height, "max_ticks":policy.bounds.max_ticks,
+                        "poll_seconds":policy.bounds.poll_seconds, "max_backoff_seconds":policy.bounds.max_backoff_seconds}});
+                ck(serde_json::from_value::<crate::swap_monitor::SuccessorGrant>(grant), "S08_C1_CURRENT_AUTHORITY_GRANT")?
+            };
+            need(grant.valid() && grant.supplement == supplement_digest && grant.local_remaining().is_some(),
+                "S08_C1_LIVE_SELECTED_GRANT")?;
+            let retained = ck(client.retain(TypedRuntimeCommand::Swap {
+                operation: Swap::MonitorSucceed { trade_id_hex:trade.clone(), grant:grant.clone() },
+            }), "S08_C1_RETAIN_SUCCESSOR_ACTIVATION")?;
+            let after = ck(client.deliver_once(&retained), "S08_C1_ACTIVATE_FROM_RESTORED_OWNER")?;
+            let value = ck(serde_json::to_value(&grant), "S08_C1_GRANT_VALUE")?;
+            need(after.status == ResponseStatus::Observed
+                && after.swap.as_ref().is_some_and(|swap| swap["monitor"]["successor"] == value
+                    && swap["monitor"]["original_ticks"] == 3
+                    && swap["monitor"]["policy_digest_hex"] == expected["original_policy_digest_hex"]),
+                "S08_C1_DURABLE_SUCCESSOR_ACTIVATED")?;
+            Ok(json!({"schema":"cec-swaps-s08-c1-monitor-activation-v1", "status":"PASS",
+                "supplement_sha256":hex::encode(supplement_digest), "grant":value,
+                "original_status":before, "activated_status":after,
+                "exact_idempotent_replay":!monitor["successor"].is_null(), "financial_command_issued":false}))
+        })?;
+        let mut report = report;
+        report["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
+        report["normal_owner_stop"] = json!(true);
+        let initial = self.root.join(if activate {
+            "c1-monitor-activation.json"
+        } else {
+            "c1-monitor-reconciliation.json"
+        });
+        let output = if initial.exists() {
+            self.root.join(format!("c1-{label}.json"))
+        } else {
+            initial
+        };
+        need(!output.exists(), "S08_C1_PRESERVE_ORIGINAL_REPORT")?;
+        save(&output, &report)
     }
 }
 impl Run {
@@ -964,6 +1169,8 @@ fn native_swaps_s08_phase() {
             "monitor-policy" => run.s08_monitor_policy(target),
             "monitor-unenrolled" => run.s08_monitor_unenrolled(target),
             "monitor-tick" => run.s08_monitor_tick(target),
+            "monitor-successor-activate" => run.s08_c1_monitor(target, true),
+            "monitor-successor-reconcile" => run.s08_c1_monitor(target, false),
             "monitor-idle" => run.s08_monitor_idle(target),
             "package-activate" => run.s08_activate(),
             "package-import" => {

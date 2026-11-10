@@ -93,6 +93,99 @@ impl Policy {
         Ok(())
     }
 }
+/// Exact restored-writer identity obtained from the connected publication
+/// authority after its retained epoch and current writer checks. The local S08
+/// FENCE uses the plain pair/generation/session epoch; no S13 anchor is required.
+/// This retained DATA cannot itself create publication or writer authority.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredAuthority {
+    pub wallet: Id,
+    pub pair: Id,
+    pub generation: u64,
+    pub session: Id,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessorGrant {
+    pub original_policy_digest: Id,
+    pub original_progress_digest: Id,
+    pub native_command: Id,
+    pub escrow: Id,
+    pub consumption: Id,
+    pub fee_note: Id,
+    pub fee_nullifier: Id,
+    pub authority: RecoveredAuthority,
+    pub supplement: Id,
+    pub boot_id: String,
+    pub started_monotonic_ns: u64,
+    pub action_deadline_monotonic_ns: u64,
+    pub bounds: Bounds,
+}
+impl SuccessorGrant {
+    pub fn valid(&self) -> bool {
+        self.bounds.valid()
+            && self.bounds.deadline_unix - self.bounds.start_unix <= 6600
+            && !self.boot_id.is_empty()
+            && self.boot_id.len() <= 64
+            && self.action_deadline_monotonic_ns > self.started_monotonic_ns
+            && self.action_deadline_monotonic_ns - self.started_monotonic_ns <= 6_600_000_000_000
+            && self.authority.generation > 1
+            && [
+                self.original_policy_digest,
+                self.original_progress_digest,
+                self.native_command,
+                self.escrow,
+                self.consumption,
+                self.fee_note,
+                self.fee_nullifier,
+                self.authority.wallet,
+                self.authority.pair,
+                self.authority.session,
+                self.supplement,
+            ]
+            .iter()
+            .all(|id| *id != [0; 32])
+    }
+    pub(crate) fn local_remaining(&self) -> Option<std::time::Duration> {
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        if boot.trim() != self.boot_id
+            || unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } != 0
+            || clock.tv_sec < 0
+            || clock.tv_nsec < 0
+        {
+            return None;
+        }
+        let now = (clock.tv_sec as u64)
+            .checked_mul(1_000_000_000)?
+            .checked_add(clock.tv_nsec as u64)?;
+        if now < self.started_monotonic_ns {
+            return None;
+        }
+        self.action_deadline_monotonic_ns
+            .checked_sub(now)
+            .filter(|ns| *ns > 0)
+            .map(std::time::Duration::from_nanos)
+    }
+    pub(crate) fn check_original(&self, original: &MonitorData) -> Result<()> {
+        if !self.valid()
+            || original.successor.is_some()
+            || self.original_policy_digest != original.policy_digest
+            || self.original_progress_digest != original.progress_digest()?
+            || self.native_command != original.native_command
+            || self.bounds.start_unix < original.policy.bounds.deadline_unix
+            || self.bounds.max_height > original.policy.bounds.max_height
+            || self.bounds.max_ticks != original.policy.bounds.max_ticks
+            || self.bounds.poll_seconds != original.policy.bounds.poll_seconds
+            || self.bounds.max_backoff_seconds != original.policy.bounds.max_backoff_seconds
+            || original.mode == Mode::Revoked
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Observation {
@@ -111,14 +204,17 @@ pub(crate) struct MonitorData {
     pub policy_digest: Id,
     /// Existing owner-command derivation, captured before the first action.
     pub native_command: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<SuccessorGrant>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
     pub last_check_unix: Option<u64>,
     pub last_verified_height: Option<u64>,
     pub consecutive_failures: u32,
-    /// Durable intent precedes accept_swap. On a crash before workflow creation
-    /// the same ID remains eligible; an existing workflow is queried only.
+    /// Durable intent precedes accept_swap. An existing workflow is queried
+    /// only; missing workflow after issuance retains uncertainty and refuses
+    /// reconstruction rather than proving or charging another operation.
     pub issued: bool,
     pub observation: Observation,
 }
@@ -135,6 +231,7 @@ impl MonitorData {
             policy,
             policy_digest,
             native_command,
+            successor: None,
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -149,15 +246,29 @@ impl MonitorData {
         trade: &crate::wallet_store::swap_owner_store::TradeData,
     ) -> Result<()> {
         self.policy.check(trade)?;
+        if let Some(grant) = &self.successor {
+            if !grant.valid()
+                || grant.original_policy_digest != self.policy_digest
+                || grant.native_command != self.native_command
+                || grant.escrow != trade.escrow
+                || grant.consumption != trade.consumption
+                || grant.bounds.max_ticks != self.policy.bounds.max_ticks
+                || grant.bounds.max_height > self.policy.bounds.max_height
+            {
+                return Err(WalletError::History);
+            }
+        }
+        let bounds = self.action_bounds();
         if self.schema != "cec-swap-monitor-v1"
             || self.trade != self.policy.trade
             || self.policy_digest != self.policy.digest()?
             || self.native_command == [0; 32]
             || self.ticks > self.policy.bounds.max_ticks
-            || self.next_due_unix < self.policy.bounds.start_unix
-            || self.next_due_unix > self.policy.bounds.deadline_unix
+            || self.next_due_unix < bounds.start_unix
+            || self.next_due_unix > bounds.deadline_unix
             || self.last_check_unix.is_some_and(|t| {
-                t < self.policy.bounds.start_unix || t >= self.policy.bounds.deadline_unix
+                (t < self.policy.bounds.start_unix || t >= self.policy.bounds.deadline_unix)
+                    && (t < bounds.start_unix || t >= bounds.deadline_unix)
             })
             || self.last_check_unix.is_some() != self.last_verified_height.is_some()
             || self.consecutive_failures > self.ticks
@@ -170,14 +281,64 @@ impl MonitorData {
         self.policy == other.policy
             && self.policy_digest == other.policy_digest
             && self.native_command == other.native_command
+            && self.successor == other.successor
+    }
+    pub(crate) fn check_original_operation(
+        &self,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        contact_root: Id,
+    ) -> Result<()> {
+        let plan = operation.swap().ok_or(WalletError::RecoveryGuarded)?;
+        if operation.command != self.policy.command
+            || operation.native_command != self.native_command
+            || plan.trade != self.trade
+            || plan.branch != 2
+            || plan.fee != self.policy.fee
+            || plan.delivery.legs.len() != 1
+            || plan.delivery.legs[0].payment.root_hex != hex::encode(contact_root)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    pub(crate) fn may_issue_original(&self, existing: bool, winner: Option<Id>) -> Result<bool> {
+        if existing || winner.is_some() {
+            return Ok(false);
+        }
+        if self.issued {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(true)
+    }
+    pub(crate) fn progress_digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/monitor-progress/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+    pub(crate) fn action_bounds(&self) -> &Bounds {
+        self.successor
+            .as_ref()
+            .map_or(&self.policy.bounds, |grant| &grant.bounds)
+    }
+    pub(crate) fn succeed(&self, grant: SuccessorGrant) -> Result<Self> {
+        grant.check_original(self)?;
+        let mut row = self.clone();
+        row.next_due_unix = grant.bounds.start_unix;
+        row.successor = Some(grant);
+        Ok(row)
     }
     /// Tick count limits polling. An admitted original may finish within its
     /// unchanged action bounds, but pause/revocation forbids further dispatch.
     pub(crate) fn permits_action(&self, now: u64, height: u64) -> bool {
         self.mode == Mode::Enabled
-            && now >= self.policy.bounds.start_unix
-            && now < self.policy.bounds.deadline_unix
-            && height <= self.policy.bounds.max_height
+            && self
+                .successor
+                .as_ref()
+                .is_none_or(|grant| grant.local_remaining().is_some())
+            && now >= self.action_bounds().start_unix
+            && now < self.action_bounds().deadline_unix
+            && height <= self.action_bounds().max_height
     }
     pub(crate) fn due(&self, now: u64, height: u64) -> bool {
         self.permits_action(now, height)
@@ -204,19 +365,16 @@ impl MonitorData {
         self.consecutive_failures = 0;
         self.schedule(
             self.last_check_unix
-                .unwrap_or(self.policy.bounds.start_unix),
+                .unwrap_or(self.action_bounds().start_unix),
         );
     }
     fn schedule(&mut self, now: u64) {
-        let delay = self
-            .policy
-            .bounds
+        let bounds = self.action_bounds();
+        let delay = bounds
             .poll_seconds
             .saturating_mul(1u64 << self.consecutive_failures.min(16))
-            .min(self.policy.bounds.max_backoff_seconds);
-        self.next_due_unix = now
-            .saturating_add(delay)
-            .min(self.policy.bounds.deadline_unix);
+            .min(bounds.max_backoff_seconds);
+        self.next_due_unix = now.saturating_add(delay).min(bounds.deadline_unix);
     }
     pub(crate) fn set_mode(&mut self, mode: Mode) -> Result<()> {
         if self.mode == Mode::Revoked && mode != Mode::Revoked {
@@ -339,5 +497,86 @@ mod tests {
         p = policy();
         p.role = Role::NativeContributor;
         assert!(!p.valid());
+    }
+    #[test]
+    fn original_reconciliation_refuses_unexpected_operation_consumption_and_uncertainty() {
+        use crate::pndr_api::{PaymentLeg, Quote, QuoteLeg, ServiceAllowance};
+        use crate::wallet_store::pndr_workflow_store::{WorkflowIntent, WorkflowOperation};
+        let row = MonitorData::new(policy(), [19; 32]).unwrap();
+        let root = [21; 32];
+        let quote = Quote {
+            quote_id: String::new(),
+            legs: vec![QuoteLeg {
+                payment: PaymentLeg {
+                    root_hex: hex::encode(root),
+                    asset_hex: hex::encode([0; 32]),
+                    amount: 40,
+                },
+                bundle_id_hex: String::new(),
+                policy_commitment_hex: String::new(),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: String::new(),
+            sender_policy_commitment_hex: String::new(),
+            sender_bundle_generation: 1,
+            network_hex: String::new(),
+            config_hex: String::new(),
+            profile_hex: String::new(),
+            genesis_hex: String::new(),
+            fee: 1,
+            memo: String::new(),
+            request_id: None,
+            valid_until: 1000,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        // Association validation only. This DATA is no monetary proof or policy.
+        let operation = WorkflowOperation {
+            command: row.policy.command,
+            native_command: row.native_command,
+            intent: WorkflowIntent::Swap(crate::swap_owner::SwapApproval {
+                trade: row.trade,
+                branch: 2,
+                fee: 1,
+                preimage: Some([22; 32]),
+                delivery: quote,
+            }),
+        };
+        row.check_original_operation(&operation, root).unwrap();
+        for field in 0..6 {
+            let mut crossed = operation.clone();
+            match field {
+                0 => crossed.command[0] ^= 1,
+                1 => crossed.native_command[0] ^= 1,
+                2 => {
+                    if let WorkflowIntent::Swap(plan) = &mut crossed.intent {
+                        plan.trade[0] ^= 1
+                    }
+                }
+                3 => {
+                    if let WorkflowIntent::Swap(plan) = &mut crossed.intent {
+                        plan.branch = 3
+                    }
+                }
+                4 => {
+                    if let WorkflowIntent::Swap(plan) = &mut crossed.intent {
+                        plan.fee = 2
+                    }
+                }
+                _ => {
+                    if let WorkflowIntent::Swap(plan) = &mut crossed.intent {
+                        plan.delivery.legs[0].payment.root_hex = hex::encode([23; 32])
+                    }
+                }
+            }
+            assert!(row.check_original_operation(&crossed, root).is_err());
+        }
+        assert!(row.may_issue_original(false, None).unwrap());
+        assert!(!row.may_issue_original(true, None).unwrap());
+        assert!(!row.may_issue_original(false, Some([24; 32])).unwrap());
+        let mut uncertain = row;
+        uncertain.issued = true;
+        assert!(uncertain.may_issue_original(false, None).is_err());
+        assert!(!uncertain.may_issue_original(true, None).unwrap());
+        assert!(!uncertain.may_issue_original(false, Some([24; 32])).unwrap());
     }
 }

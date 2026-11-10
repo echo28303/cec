@@ -1489,7 +1489,7 @@ impl WalletV2 {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        Ok(Some(row.policy.bounds.deadline_unix))
+        Ok(Some(row.action_bounds().deadline_unix))
     }
 
     /// Before dispatching a proof worker, re-read the durable policy/floors and
@@ -2511,6 +2511,30 @@ impl WalletV2 {
                 break;
             }
             after = rows.last().map(|r| r.nullifier);
+        }
+        // A selected successor authorizes only the original Claim fee note.
+        // Keep normal eligibility, current-spend and lock checks above.
+        if branch == Branch::Claim {
+            if let Some(grant) = self
+                .store
+                .swap_monitor(&trade.id)?
+                .and_then(|row| row.successor)
+            {
+                if grant.native_command != command
+                    || grant.escrow != trade.escrow
+                    || grant.consumption != trade.consumption
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                let note = self
+                    .store
+                    .nam_note(&grant.fee_nullifier)?
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                if note.commitment != grant.fee_note {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                available.retain(|(_, nf, _)| *nf == grant.fee_nullifier);
+            }
         }
         available.sort();
         let principal = if branch == Branch::Funding {

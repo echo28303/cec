@@ -603,6 +603,30 @@ checkpoint assumes a separately current expectation and a quiesced original
 owner; it establishes neither always-current backup nor global clone prevention.
 Public activation, real funds and S09 remain outside this scope.
 
+S08-C1 is a separately owner-authorized continuation of the already activated
+`S08/r2/restored/bob`, after the captured monitor expired. It retains that
+enrollment, deadline, progress and original Claim command. Ordinary reenrollment
+still refuses a changed deadline. A separate successor grant binds the actual
+recovered writer authority, original policy/progress, C/N, beneficiary, exact
+original fee note and one-use local supplement. Its retained enrollment and
+current progress join atomically and participate in audit and recovery snapshots;
+an absent or rolled-back successor cannot supply current dispatch authority.
+The recovered authority is the authenticated wallet, pair, generation and session
+from the current publication epoch, with normal writable-owner and retained-epoch
+checks. The selected plain FENCE epoch does not require an S13 successor anchor.
+Pause, revocation, expiry, native Continue, ESCAPE and protected-outbox gates
+remain effective throughout asynchronous work.
+
+The selected C1 supplement starts one 7,200-second allowance immediately before
+the first retained service restart, reserves 600 seconds for cleanup and ends
+monitor actions by start plus 6,600 seconds. Controller, phases, native-ready,
+Core supervisor/executor and monitor check the same boot/clock-bound selection.
+The original controller parent, signed clocks, manifests and consumed records
+remain unchanged. `prepare-c1 --root ROOT --roles FILE` completes offline selection;
+`resume-c1 --root ROOT` consumes the distinct allowance. An explicit `retry-c1` can only use
+its remaining time after normal stop and exact-original reconciliation. It does
+not repeat capture, recovery/FENCE, activation, Fund or Carol's BTC Claim.
+
 ## Selected S04 local scope and evidence boundary
 
 S04 selects only these exact roots beneath the retained swaps worktree:

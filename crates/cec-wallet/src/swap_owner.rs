@@ -54,6 +54,10 @@ pub enum Command {
     MonitorEnroll {
         policy: crate::swap_monitor::Policy,
     },
+    MonitorSucceed {
+        grant: crate::swap_monitor::SuccessorGrant,
+        trade_id_hex: String,
+    },
     MonitorSet {
         trade_id_hex: String,
         mode: crate::swap_monitor::Mode,
@@ -127,6 +131,10 @@ impl Command {
             } => hex_id(trade_id_hex, 64) && operation.valid(),
             Self::Continue { command_id } => hex_id(command_id, 32),
             Self::MonitorEnroll { policy } => policy.valid(),
+            Self::MonitorSucceed {
+                grant,
+                trade_id_hex,
+            } => grant.valid() && hex_id(trade_id_hex, 64),
             Self::MonitorSet { trade_id_hex, .. }
             | Self::MonitorTick { trade_id_hex }
             | Self::MonitorStatus { trade_id_hex } => hex_id(trade_id_hex, 64),

@@ -24,6 +24,8 @@ const BITCOIN_APPROVAL: &[u8] = b"p/swap-bitcoin-approval/";
 const BITCOIN_RESERVATION: &[u8] = b"p/swap-bitcoin-reservation/";
 const MONITOR: &[u8] = b"p/swap-monitor/";
 const MONITOR_STATE: &[u8] = b"swap-monitor-state/";
+const MONITOR_SUCCESSOR: &[u8] = b"p/swap-monitor-successor/";
+const MONITOR_SUCCESSOR_STATE: &[u8] = b"swap-monitor-successor-state/";
 const EXTERNAL_RECOVERY: &[u8] = b"p/swap-external-recovery/";
 const MAX_TRADES: usize = 64;
 
@@ -712,6 +714,10 @@ pub(crate) struct NativeRecoveryState {
     pub external: ExternalHistoryData,
     pub monitor_enrollment: Option<crate::swap_monitor::MonitorData>,
     pub monitor: Option<crate::swap_monitor::MonitorData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_successor_enrollment: Option<crate::swap_monitor::MonitorData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_successor: Option<crate::swap_monitor::MonitorData>,
     pub bitcoin_approval: Option<BitcoinApprovalData>,
     pub bitcoin_reservations: Vec<BitcoinReservationData>,
     pub funding: Vec<FundingData>,
@@ -771,6 +777,21 @@ impl NativeRecoveryState {
         match (&self.monitor_enrollment, &self.monitor) {
             (None, None) => (),
             (Some(enrollment), Some(current)) => {
+                enrollment.check(&self.trade)?;
+                current.check(&self.trade)?;
+                check_monitor_progress(enrollment, current)?;
+            }
+            _ => return Err(WalletError::History),
+        }
+        match (&self.monitor_successor_enrollment, &self.monitor_successor) {
+            (None, None) => (),
+            (Some(enrollment), Some(current)) => {
+                let original = self.monitor.as_ref().ok_or(WalletError::History)?;
+                enrollment
+                    .successor
+                    .as_ref()
+                    .ok_or(WalletError::History)?
+                    .check_original(original)?;
                 enrollment.check(&self.trade)?;
                 current.check(&self.trade)?;
                 check_monitor_progress(enrollment, current)?;
@@ -967,7 +988,7 @@ fn check_monitor_progress(
 }
 
 impl WalletStore {
-    pub(crate) fn swap_monitor(
+    pub(crate) fn swap_monitor_original(
         &mut self,
         trade: &Id,
     ) -> Result<Option<crate::swap_monitor::MonitorData>> {
@@ -988,13 +1009,87 @@ impl WalletStore {
         }
         Ok(current)
     }
-    pub(crate) fn retain_swap_monitor(
+    pub(crate) fn swap_monitor_successor(
+        &mut self,
+        trade: &Id,
+    ) -> Result<Option<crate::swap_monitor::MonitorData>> {
+        self.ensure_committed()?;
+        let enrollment: Option<crate::swap_monitor::MonitorData> =
+            self.optional(&key(MONITOR_SUCCESSOR, trade))?;
+        let current: Option<crate::swap_monitor::MonitorData> =
+            self.optional(current_key(MONITOR_SUCCESSOR_STATE, trade)?.as_bytes())?;
+        match (&enrollment, &current) {
+            (None, None) => (),
+            (Some(enrollment), Some(row)) => {
+                let original = self
+                    .swap_monitor_original(trade)?
+                    .ok_or(WalletError::History)?;
+                enrollment
+                    .successor
+                    .as_ref()
+                    .ok_or(WalletError::History)?
+                    .check_original(&original)?;
+                enrollment.check(&self.swap_trade(trade)?)?;
+                row.check(&self.swap_trade(trade)?)?;
+                check_monitor_progress(enrollment, row)?;
+            }
+            _ => return Err(WalletError::History),
+        }
+        Ok(current)
+    }
+    pub(crate) fn swap_monitor(
+        &mut self,
+        trade: &Id,
+    ) -> Result<Option<crate::swap_monitor::MonitorData>> {
+        let original = self.swap_monitor_original(trade)?;
+        Ok(self.swap_monitor_successor(trade)?.or(original))
+    }
+    pub(crate) fn retain_swap_monitor_successor(
         &mut self,
         row: &crate::swap_monitor::MonitorData,
     ) -> Result<bool> {
         self.check_native_writable()?;
+        let original = self
+            .swap_monitor_original(&row.trade)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        row.successor
+            .as_ref()
+            .ok_or(WalletError::Request)?
+            .check_original(&original)?;
         row.check(&self.swap_trade(&row.trade)?)?;
-        let previous = self.swap_monitor(&row.trade)?;
+        let previous = self.swap_monitor_successor(&row.trade)?;
+        if let Some(old) = &previous {
+            if old == row {
+                return Ok(false);
+            }
+            check_monitor_progress(old, row)?;
+        } else {
+            let initial = original.succeed(row.successor.clone().ok_or(WalletError::Request)?)?;
+            if initial != *row {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let mut batch = self.batch();
+        if previous.is_none() {
+            batch.retained(key(MONITOR_SUCCESSOR, &row.trade), row)?;
+        }
+        batch.current(current_key(MONITOR_SUCCESSOR_STATE, &row.trade)?, row)?;
+        self.commit(batch)?;
+        Ok(true)
+    }
+    pub(crate) fn retain_swap_monitor(
+        &mut self,
+        row: &crate::swap_monitor::MonitorData,
+    ) -> Result<bool> {
+        if row.successor.is_some() {
+            return self.retain_swap_monitor_successor(row);
+        }
+        self.check_native_writable()?;
+        if self.swap_monitor_successor(&row.trade)?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        row.check(&self.swap_trade(&row.trade)?)?;
+        let previous = self.swap_monitor_original(&row.trade)?;
         if let Some(old) = &previous {
             if old == row {
                 return Ok(false);
@@ -1054,7 +1149,15 @@ impl WalletStore {
             self.optional(&key(EXTERNAL_HISTORY, &snapshot.trade.id))?;
         let enrollment: Option<crate::swap_monitor::MonitorData> =
             self.optional(&key(MONITOR, &snapshot.trade.id))?;
-        let monitor = self.swap_monitor(&snapshot.trade.id)?;
+        let monitor = self.swap_monitor_original(&snapshot.trade.id)?;
+        let successor = self.swap_monitor_successor(&snapshot.trade.id)?;
+        let successor_enrollment: Option<crate::swap_monitor::MonitorData> =
+            self.optional(&key(MONITOR_SUCCESSOR, &snapshot.trade.id))?;
+        if successor != snapshot.monitor_successor
+            || successor_enrollment != snapshot.monitor_successor_enrollment
+        {
+            return Err(WalletError::History);
+        }
         if external.as_ref().is_some_and(|v| v != &snapshot.external)
             || enrollment
                 .as_ref()
@@ -1087,7 +1190,7 @@ impl WalletStore {
         if original.as_ref().is_some_and(|r| r != &snapshot.external) {
             return Err(WalletError::History);
         }
-        let old_monitor = self.swap_monitor(&trade.id)?;
+        let old_monitor = self.swap_monitor_original(&trade.id)?;
         if old_monitor
             .as_ref()
             .is_some_and(|m| Some(m) != snapshot.monitor.as_ref())
@@ -1268,7 +1371,9 @@ impl WalletStore {
         }
         let approval = self.swap_approval(&trade.approval)?;
         let external = self.required(&key(EXTERNAL_HISTORY, &trade.id))?;
-        let monitor = self.swap_monitor(&trade.id)?;
+        let monitor = self.swap_monitor_original(&trade.id)?;
+        let monitor_successor = self.swap_monitor_successor(&trade.id)?;
+        let monitor_successor_enrollment = self.optional(&key(MONITOR_SUCCESSOR, &trade.id))?;
         let monitor_enrollment = self.optional(&key(MONITOR, &trade.id))?;
         let handoff = self.swap_handoff(&trade.id)?;
         let bitcoin_approval = self.optional(&key(BITCOIN_APPROVAL, &trade.approval))?;
@@ -1346,6 +1451,8 @@ impl WalletStore {
             external,
             monitor_enrollment,
             monitor,
+            monitor_successor_enrollment,
+            monitor_successor,
             bitcoin_approval,
             bitcoin_reservations,
             funding,
@@ -2266,7 +2373,9 @@ impl WalletStore {
                     if k != key(prefix, &row.trade) || !trades.contains(&row.trade) {
                         return Err(WalletError::History);
                     }
-                    let current = self.swap_monitor(&row.trade)?.ok_or(WalletError::History)?;
+                    let current = self
+                        .swap_monitor_original(&row.trade)?
+                        .ok_or(WalletError::History)?;
                     if !row.same_enrollment(&current) || !monitor_ids.insert(row.trade) {
                         return Err(WalletError::History);
                     }
@@ -2302,6 +2411,45 @@ impl WalletStore {
         }
         if !monitor_ids.is_empty() {
             return Err(WalletError::History);
+        }
+        let successors = self.engine.prefix(
+            MONITOR_SUCCESSOR,
+            None,
+            MAX_TRADES + 1,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        let successor_states = self.engine.prefix(
+            CurrentIndexKey::new(MONITOR_SUCCESSOR_STATE)?.as_bytes(),
+            None,
+            MAX_TRADES + 1,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if successors.next.is_some()
+            || successor_states.next.is_some()
+            || successors.rows.len() > MAX_TRADES
+            || successors.rows.len() != successor_states.rows.len()
+        {
+            return Err(WalletError::History);
+        }
+        let mut successor_ids = BTreeSet::new();
+        for (k, raw) in successors.rows {
+            let row: crate::swap_monitor::MonitorData = decode(&raw)?;
+            if k != key(MONITOR_SUCCESSOR, &row.trade)
+                || !trades.contains(&row.trade)
+                || !successor_ids.insert(row.trade)
+            {
+                return Err(WalletError::History);
+            }
+            self.swap_monitor_successor(&row.trade)?
+                .ok_or(WalletError::History)?;
+        }
+        for (k, raw) in successor_states.rows {
+            let row: crate::swap_monitor::MonitorData = decode(&raw)?;
+            if k != current_key(MONITOR_SUCCESSOR_STATE, &row.trade)?.as_bytes()
+                || !successor_ids.remove(&row.trade)
+            {
+                return Err(WalletError::History);
+            }
         }
         let funding =
             self.engine
