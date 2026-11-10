@@ -29,7 +29,7 @@ use crate::{
         StatusPayload, SyncPhase, TypedRuntimeCommand,
     },
     wallet_store::pndr_workflow_store::{
-        OwnerProofRecoveryRequest, OwnerRecoveryPermit, SwapClaimRecoveryGrant, WorkflowOperation,
+        OwnerProofRecoveryRequest, OwnerRecoveryPermit, WorkflowOperation,
     },
     wallet_v2::{
         WalletV2,
@@ -1469,22 +1469,11 @@ impl PndrOwnerBackend {
         recovery: OwnerProofRecoveryRequest,
     ) -> Result<()> {
         let recovery = match recovery {
-            OwnerProofRecoveryRequest::SwapClaim(grant) => {
-                return self.consume_swap_claim_proof_recovery(grant, None, None);
-            }
-            OwnerProofRecoveryRequest::SwapClaimStartupReissue { predecessor, grant } => {
-                return self.consume_swap_claim_proof_recovery(grant, Some(predecessor), None);
-            }
-            OwnerProofRecoveryRequest::SwapClaimUnknownReissue {
-                predecessor,
-                grant,
-                query_report_sha256,
-            } => {
-                return self.consume_swap_claim_proof_recovery(
-                    grant,
-                    Some(predecessor),
-                    Some(query_report_sha256),
-                );
+            claim @ (OwnerProofRecoveryRequest::SwapClaim(_)
+            | OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. }
+            | OwnerProofRecoveryRequest::SwapClaimUnknownReissue { .. }
+            | OwnerProofRecoveryRequest::SwapClaimUnit4Reissue { .. }) => {
+                return self.consume_swap_claim_proof_recovery(claim);
             }
             other => other,
         };
@@ -1507,7 +1496,8 @@ impl PndrOwnerBackend {
         let (consumed_grant, predecessor) = match &recovery {
             OwnerProofRecoveryRequest::SwapClaim(_)
             | OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. }
-            | OwnerProofRecoveryRequest::SwapClaimUnknownReissue { .. } => {
+            | OwnerProofRecoveryRequest::SwapClaimUnknownReissue { .. }
+            | OwnerProofRecoveryRequest::SwapClaimUnit4Reissue { .. } => {
                 return Err(WalletError::Request);
             }
             OwnerProofRecoveryRequest::Initial(grant) => {
@@ -1528,7 +1518,8 @@ impl PndrOwnerBackend {
         let permit = match recovery {
             OwnerProofRecoveryRequest::SwapClaim(_)
             | OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. }
-            | OwnerProofRecoveryRequest::SwapClaimUnknownReissue { .. } => {
+            | OwnerProofRecoveryRequest::SwapClaimUnknownReissue { .. }
+            | OwnerProofRecoveryRequest::SwapClaimUnit4Reissue { .. } => {
                 return Err(WalletError::Request);
             }
             OwnerProofRecoveryRequest::Initial(grant) => {
@@ -1567,10 +1558,15 @@ impl PndrOwnerBackend {
     }
     fn consume_swap_claim_proof_recovery(
         &mut self,
-        grant: SwapClaimRecoveryGrant,
-        predecessor: Option<SwapClaimRecoveryGrant>,
-        unknown_query: Option<Id>,
+        recovery: OwnerProofRecoveryRequest,
     ) -> Result<()> {
+        let grant = match &recovery {
+            OwnerProofRecoveryRequest::SwapClaim(grant)
+            | OwnerProofRecoveryRequest::SwapClaimStartupReissue { grant, .. }
+            | OwnerProofRecoveryRequest::SwapClaimUnknownReissue { grant, .. }
+            | OwnerProofRecoveryRequest::SwapClaimUnit4Reissue { grant, .. } => grant,
+            _ => return Err(WalletError::RecoveryGuarded),
+        };
         let remaining = self
             .config
             .observation_deadline
@@ -1631,17 +1627,33 @@ impl PndrOwnerBackend {
         }
         // Only this selected commit can mint the nonclone process-local permit.
         // Failed startup after consumption cannot reconstruct it on reopen.
-        let permit = match (predecessor, unknown_query) {
-            (Some(previous), Some(query)) => self
+        let permit = match recovery {
+            OwnerProofRecoveryRequest::SwapClaimUnit4Reissue {
+                predecessor,
+                grant,
+                query_report_sha256,
+            } => self.wallet.store.pndr_reissue_swap_claim_unit4(
+                &predecessor,
+                grant,
+                query_report_sha256,
+            )?,
+            OwnerProofRecoveryRequest::SwapClaimUnknownReissue {
+                predecessor,
+                grant,
+                query_report_sha256,
+            } => self.wallet.store.pndr_reissue_swap_claim_unknown(
+                &predecessor,
+                grant,
+                query_report_sha256,
+            )?,
+            OwnerProofRecoveryRequest::SwapClaimStartupReissue { predecessor, grant } => self
                 .wallet
                 .store
-                .pndr_reissue_swap_claim_unknown(&previous, grant, query)?,
-            (Some(previous), None) => self
-                .wallet
-                .store
-                .pndr_reissue_swap_claim_recovery(&previous, grant)?,
-            (None, None) => self.wallet.store.pndr_consume_swap_claim_recovery(grant)?,
-            (None, Some(_)) => return Err(WalletError::RecoveryGuarded),
+                .pndr_reissue_swap_claim_recovery(&predecessor, grant)?,
+            OwnerProofRecoveryRequest::SwapClaim(grant) => {
+                self.wallet.store.pndr_consume_swap_claim_recovery(grant)?
+            }
+            _ => return Err(WalletError::RecoveryGuarded),
         };
         self.wallet.refresh_view(&mut self.view)?;
         self.check_monitor_completion(&row)?;
@@ -3822,6 +3834,13 @@ impl PndrOwnerBackend {
             .or(row.completion.as_ref())
             .ok_or(WalletError::RecoveryGuarded)?;
         let (supplement_env, schema) = if row.recovery_completion.is_some()
+            && std::env::var_os("CEC_SWAPS_S08_UNIT4_SUPPLEMENT").is_some()
+        {
+            (
+                "CEC_SWAPS_S08_UNIT4_SUPPLEMENT",
+                "cec-swaps-s08-unit4-local-supplement-v1",
+            )
+        } else if row.recovery_completion.is_some()
             && std::env::var_os("CEC_SWAPS_S08_UNIT3_SUPPLEMENT").is_some()
         {
             (
@@ -5522,7 +5541,9 @@ impl Backend for PndrOwnerBackend {
             .as_ref()
             .map(|pending| pending.operation.clone())
         {
-            if let Err(error) = self.monitor_operation_deadline(&operation) {
+            if let Err(error) = proof_stage("SELECT_WORK_MONITOR_DEADLINE", || {
+                self.monitor_operation_deadline(&operation)
+            }) {
                 self.defer_pending(&error);
                 return Ok(None);
             }
@@ -5564,7 +5585,9 @@ impl Backend for PndrOwnerBackend {
                     .as_ref()
                     .is_some_and(|intent| intent.recovery_matches(&pending.operation));
             let result = (|| -> Result<Option<(PndrProofIntent, Instant)>> {
-                self.monitor_operation_deadline(&pending.operation)?;
+                proof_stage("PREPROOF_MONITOR_DEADLINE", || {
+                    self.monitor_operation_deadline(&pending.operation)
+                })?;
                 if matches!(pending.phase, Phase::Begin | Phase::ProofReady)
                     && self
                         .wallet

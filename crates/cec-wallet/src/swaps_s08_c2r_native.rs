@@ -388,11 +388,201 @@ impl Run {
         save(&self.root.join(format!("{label}-before.json")), &report)
     }
 
+    fn unit4_predecessor(
+        &self,
+        owner: &mut Owner,
+        selected: &Value,
+    ) -> Check<(
+        crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryConsumed,
+        Value,
+    )> {
+        let native = hash(
+            selected["context"]["expected"]["native_command_hex"]
+                .as_str()
+                .ok_or("S08_UNIT4_NATIVE")?,
+        )?;
+        need(
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_swap_claim_recovery_unit4_reissue(&native),
+                "S08_UNIT4_CHILD_QUERY",
+            )?
+            .is_none(),
+            "S08_UNIT4_ALREADY_CONSUMED_QUERY_ORIGINAL_NO_REMINT",
+        )?;
+        let (child, state) = ck(
+            owner
+                .wallet
+                .store
+                .pndr_swap_claim_recovery_unknown_reissue(&native),
+            "S08_UNIT4_ACTUAL_UNIT3_CHILD",
+        )?
+        .ok_or("S08_UNIT4_UNIT3_CHILD_REQUIRED")?;
+        need(
+            hex::encode(ck(
+                child.consumed.grant.digest(),
+                "S08_UNIT4_ACTUAL_UNIT3_GRANT_DIGEST",
+            )?) == selected["predecessor_grant_digest_hex"]
+                && hex::encode(child.consumed.grant.completion.supplement)
+                    == selected["predecessor_supplement_sha256"]
+                && ck(serde_json::to_value(state), "S08_UNIT4_PREDECESSOR_MODE")?["mode"]
+                    == "enabled",
+            "S08_UNIT4_EXACT_ACTUAL_UNIT3_CONSUMED",
+        )?;
+        let consumed = child.consumed.clone();
+        let projection = json!({"active_child_sha256":hex::encode(Sha256::digest(ck(serde_json::to_vec(&child),"S08_UNIT4_CHILD_CODEC")?)),
+            "active_child":child,"consumed_record_sha256":hex::encode(Sha256::digest(ck(serde_json::to_vec(&consumed),"S08_UNIT4_CONSUMED_CODEC")?)),
+            "consumed_record":consumed,"consumed_grant_digest_hex":selected["predecessor_grant_digest_hex"]});
+        Ok((consumed, projection))
+    }
+
+    fn unit4_reconcile_before_capability(
+        &self,
+        target: u64,
+        selected: &Value,
+        supplement: &Value,
+        selection_digest: Id,
+        supplement_digest: Id,
+    ) -> Check<(
+        crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryConsumed,
+        String,
+        Value,
+    )> {
+        let config = self.config(1, target, true)?;
+        let mut owner = self.published(1, &config)?;
+        let services = self.services(&config)?;
+        if owner.view.height() < target {
+            ck(
+                services.advance_history(
+                    &mut owner.wallet,
+                    &mut owner.view,
+                    target,
+                    fees::phase_deadline()?,
+                ),
+                "S08_UNIT4_QUERY_CURRENT_HISTORY",
+            )?;
+        }
+        let (predecessor, mut query) = self.unit4_predecessor(&mut owner, selected)?;
+        let expected = &selected["context"]["expected"];
+        let native = predecessor.grant.base.binding.native_command;
+        let command = predecessor.grant.base.binding.command;
+        let trade = predecessor.grant.trade;
+        need(
+            hex::encode(command) == expected["command_id_hex"]
+                && hex::encode(native) == expected["native_command_hex"]
+                && hex::encode(trade) == expected["trade_id_hex"],
+            "S08_UNIT4_QUERY_SAME_ORIGINAL",
+        )?;
+        let fee = hash(
+            expected["original_bob_fee_nullifier_hex"]
+                .as_str()
+                .ok_or("S08_UNIT4_FEE")?,
+        )?;
+        let intent = ck(
+            owner.wallet.store.intent_data(&native),
+            "S08_UNIT4_QUERY_INTENT",
+        )?;
+        let request = ck(
+            owner.wallet.store.pndr_send_request(&native),
+            "S08_UNIT4_QUERY_REQUEST",
+        )?
+        .ok_or("S08_UNIT4_QUERY_REQUEST_REQUIRED")?;
+        let saved = ck(
+            owner.wallet.store.swap_trade(&trade),
+            "S08_UNIT4_QUERY_TRADE",
+        )?;
+        need(
+            intent.inputs == vec![fee]
+                && hex::encode(saved.escrow) == expected["escrow_hex"]
+                && hex::encode(saved.consumption) == expected["consumption_hex"],
+            "S08_UNIT4_QUERY_ORIGINAL_INPUTS",
+        )?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&native),
+            "S08_UNIT4_QUERY_OUTBOX",
+        )?;
+        let winner = ck(owner.view.spend(&saved.consumption), "S08_UNIT4_QUERY_CN")?;
+        let fee_spent = ck(owner.view.spend(&fee), "S08_UNIT4_QUERY_FEE_SPEND")?;
+        let lock = ck(
+            owner.wallet.store.lock_data(&fee),
+            "S08_UNIT4_QUERY_FEE_LOCK",
+        )?;
+        let binding = owner
+            .wallet
+            .store
+            .pndr_swap_claim_recovery_binding(command, native);
+        let preparation = binding
+            .as_ref()
+            .ok()
+            .map(|b| b.preparation == predecessor.grant.base.binding.preparation);
+        let now = ck(services.trusted_now(), "S08_UNIT4_QUERY_TRUSTED_TIME")?;
+        let policies = owner
+            .wallet
+            .pndr_check_saved_creation(&request, now)
+            .is_ok();
+        let plan = request
+            .swap
+            .as_ref()
+            .ok_or("S08_UNIT4_QUERY_SWAP_REQUEST")?;
+        let reservations = owner
+            .wallet
+            .store
+            .check_swap_reservation(&intent, plan)
+            .is_ok();
+        let witnesses = owner
+            .wallet
+            .pndr_rebuild_nam_inputs(&mut owner.view, &intent)
+            .is_ok();
+        let observations = json!({"schema":"cec-swaps-s08-unit4-consumption-reconciliation-v1","status":"PASS","source_bound":true,
+            "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),
+            "original_command_id":hex::encode(command),"native_command_hex":hex::encode(native),"trade_id_hex":hex::encode(trade),
+            "original_outbox_tx_hex":outbox.as_ref().map(|o|hex::encode(o.tx)),"transaction_id_hex":outbox.as_ref().map(|o|hex::encode(o.tx)),
+            "escrow_winner_hex":winner.map(hex::encode),"original_fee_spent_by_hex":fee_spent.map(hex::encode),
+            "original_fee_lock_valid":lock.is_some_and(|l|l.original==native),"private_preparation_matches_consumed":preparation,
+            "original_reservations_valid":reservations,"accepted_root_and_input_witnesses_valid":witnesses,
+            "saved_policy_lifetimes":{"valid":policies,"sender_until_unix":request.sender_until,"recipient_until_unix":request.legs.iter().map(|leg|leg.recipient.until).collect::<Vec<_>>(),"verified_at_unix":now},
+            "native_ticket_state":"NOT_EXPOSED_BY_EXISTING_API","prior_financial_outcome":"UNKNOWN","owner_actor_started":false,
+            "financial_command_issued":false,"normal_owner_stop":true,"proof_jobs_started":0,"network_jobs_started":0,
+            "current_height":owner.view.height(),"current_query_deadline_monotonic_ns":supplement["action_deadline_monotonic_ns"]});
+        query
+            .as_object_mut()
+            .ok_or("S08_UNIT4_QUERY_OBJECT")?
+            .extend(
+                observations
+                    .as_object()
+                    .ok_or("S08_UNIT4_OBSERVATIONS")?
+                    .clone(),
+            );
+        drop(owner);
+        let name = format!(
+            "{}.json",
+            self.unused_label("unit4-consumption-reconciliation")?
+        );
+        save(&self.root.join(&name), &query)?;
+        need(
+            outbox.is_none()
+                && winner.is_none()
+                && fee_spent.is_none()
+                && preparation == Some(true)
+                && policies
+                && reservations
+                && witnesses
+                && query["original_fee_lock_valid"] == true,
+            "S08_UNIT4_QUERY_ORIGINAL_UNCERTAIN_OR_SPENT_NO_NEW_CAPABILITY",
+        )?;
+        Ok((predecessor, name, query))
+    }
+
     fn unit3_predecessor(
         &self,
         owner: &mut Owner,
         selected: &Value,
     ) -> Check<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryConsumed> {
+        if std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some() {
+            return Ok(self.unit4_predecessor(owner, selected)?.0);
+        }
         let native = hash(
             selected["context"]["expected"]["native_command_hex"]
                 .as_str()
@@ -453,27 +643,62 @@ impl Run {
 
     pub(super) fn unit3_recovery_preflight(&self, target: u64) -> Check {
         use crate::runtime_ipc::TypedRuntimeCommand;
-        let (_, selected) = swaps_s08_unit3_selection(&self.root)?;
+        let unit4 = std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some();
+        let (_, mut selected) = if unit4 {
+            swaps_s08_unit4_selection(&self.root)?
+        } else {
+            swaps_s08_unit3_selection(&self.root)?
+        };
         let (supplement, supplement_digest, selection_digest) = self.c2r_context()?;
         let config = self.config(1, target, true)?;
-        let query_file = selected["context"]["predecessor_query_file"]
-            .as_str()
-            .ok_or("S08_UNIT3_QUERY_FILE")?;
-        let query: Value = ck(
-            serde_json::from_slice(&read(&self.root.join(query_file), 1 << 20)?),
-            "S08_UNIT3_SELECTED_QUERY",
-        )?;
-        let predecessor: crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryConsumed = ck(
-            serde_json::from_value(query["consumed_record"].clone()),
-            "S08_UNIT3_SELECTED_PREDECESSOR",
-        )?;
+        let mut query_report_file = None;
+        let predecessor = if unit4 {
+            let (predecessor, name, query) = self.unit4_reconcile_before_capability(
+                target,
+                &selected,
+                &supplement,
+                selection_digest,
+                supplement_digest,
+            )?;
+            selected["query_report_sha256"] = json!(hex::encode(Sha256::digest(read(
+                &self.root.join(&name),
+                1 << 20
+            )?)));
+            for key in [
+                "active_child_sha256",
+                "consumed_record_sha256",
+                "consumed_grant_digest_hex",
+            ] {
+                selected["context"][key] = query[key].clone();
+            }
+            query_report_file = Some(name);
+            predecessor
+        } else {
+            let query_file = selected["context"]["predecessor_query_file"]
+                .as_str()
+                .ok_or("S08_UNIT3_QUERY_FILE")?;
+            let query: Value = ck(
+                serde_json::from_slice(&read(&self.root.join(query_file), 1 << 20)?),
+                "S08_UNIT3_SELECTED_QUERY",
+            )?;
+            let predecessor: crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryConsumed =
+                ck(
+                    serde_json::from_value(query["consumed_record"].clone()),
+                    "S08_UNIT3_SELECTED_PREDECESSOR",
+                )?;
+            predecessor
+        };
         // The actor checks actual predecessor completion first; the one stopped
         // reopen below joins the exact immutable row and absence of a child.
         let trade = supplement["expected"]["trade_id_hex"]
             .as_str()
             .ok_or("S08_UNIT3_TRADE")?
             .to_owned();
-        let label = self.unused_label("s08-unit3-recovery-preflight")?;
+        let label = self.unused_label(if unit4 {
+            "s08-unit4-recovery-preflight"
+        } else {
+            "s08-unit3-recovery-preflight"
+        })?;
         // The retained predecessor supplies a proposal, never fresh permission.
         // MonitorRecoveryCheck joins its exact bindings to current state and
         // performs the full reservation, policy and service checks below.
@@ -520,7 +745,7 @@ impl Run {
                 && monitor["recovery_reservations_valid"] == true && monitor["saved_policy_lifetimes"]["valid"] == true
                 && monitor["service_authority"]["service_credit_authorization_verified"] == true,
                 "S08_UNIT3_CURRENT_RESERVATIONS_POLICIES_SERVICES")?;
-            Ok(json!({"schema":"cec-swaps-s08-unit3-recovery-preflight-v1","status":"PASS","source_bound":true,
+            Ok(json!({"schema":if unit4{"cec-swaps-s08-unit4-recovery-preflight-v1"}else{"cec-swaps-s08-unit3-recovery-preflight-v1"},"query_report_file":query_report_file,"status":"PASS","source_bound":true,
                 "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),
                 "monitor":monitor,"checked_status":checked,"completion_authority":completion,
                 "prior_completion_digest_hex":hex::encode(prior),"recovery_binding":monitor["proof_recovery_binding"],
@@ -559,10 +784,15 @@ impl Run {
         report["elapsed_seconds"] = json!(started.elapsed().as_secs_f64());
         report["actor_report_file"] = json!(format!("{label}-actor.json"));
         report["actor_report_sha256"] = json!(hex::encode(Sha256::digest(actor_raw)));
-        let out = if self.root.join("unit3-recovery-preflight.json").exists() {
-            format!("unit3-recovery-preflight-{label}.json")
+        let prefix = if unit4 {
+            "unit4-recovery-preflight"
         } else {
-            "unit3-recovery-preflight.json".into()
+            "unit3-recovery-preflight"
+        };
+        let out = if self.root.join(format!("{prefix}.json")).exists() {
+            format!("{prefix}-{label}.json")
+        } else {
+            format!("{prefix}.json")
         };
         save(&self.root.join(out), &report)
     }
@@ -571,7 +801,12 @@ impl Run {
         use crate::wallet_store::pndr_workflow_store::{
             OwnerAuthorizedProofRecovery, OwnerProofRecoveryRequest, SwapClaimRecoveryGrant,
         };
-        let (_, selected) = swaps_s08_unit3_selection(&self.root)?;
+        let unit4 = std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some();
+        let (_, mut selected) = if unit4 {
+            swaps_s08_unit4_selection(&self.root)?
+        } else {
+            swaps_s08_unit3_selection(&self.root)?
+        };
         let (supplement, supplement_digest, selection_digest) = self.c2r_context()?;
         let path = ck(
             std::fs::read_dir(&self.root),
@@ -580,16 +815,64 @@ impl Run {
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .filter(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("unit3-recovery-preflight") && n.ends_with(".json"))
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(if unit4 {
+                    "unit4-recovery-preflight"
+                } else {
+                    "unit3-recovery-preflight"
+                }) && n.ends_with(".json")
+            })
         })
         .max_by_key(|path| path.metadata().and_then(|m| m.modified()).ok())
         .ok_or("S08_UNIT3_PREFLIGHT_REQUIRED")?;
         let raw = read(&path, 1 << 20)?;
         let report: Value = ck(serde_json::from_slice(&raw), "S08_UNIT3_PREFLIGHT_CODEC")?;
+        if unit4 {
+            let name = report["query_report_file"]
+                .as_str()
+                .ok_or("S08_UNIT4_FRESH_QUERY_FILE")?;
+            need(
+                name.len() <= 160
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || byte == b'-'
+                            || byte == b'.'
+                    })
+                    && name.starts_with("unit4-consumption-reconciliation")
+                    && name.ends_with(".json"),
+                "S08_UNIT4_QUERY_SAFE_BASENAME",
+            )?;
+            let query_raw = read(&self.root.join(name), 1 << 20)?;
+            let query: Value = ck(serde_json::from_slice(&query_raw), "S08_UNIT4_FRESH_QUERY")?;
+            need(
+                report["query_report_sha256"] == hex::encode(Sha256::digest(query_raw))
+                    && query["selection_sha256"] == hex::encode(selection_digest)
+                    && query["supplement_sha256"] == hex::encode(supplement_digest)
+                    && query["consumed_grant_digest_hex"]
+                        == selected["predecessor_grant_digest_hex"],
+                "S08_UNIT4_FRESH_QUERY_LINEAGE",
+            )?;
+            selected["query_report_sha256"] = report["query_report_sha256"].clone();
+            for key in [
+                "active_child_sha256",
+                "consumed_record_sha256",
+                "consumed_grant_digest_hex",
+            ] {
+                need(
+                    report[key] == query[key],
+                    "S08_UNIT4_FRESH_QUERY_CONSUMPTION",
+                )?;
+                selected["context"][key] = query[key].clone();
+            }
+        }
         need(
-            report["schema"] == "cec-swaps-s08-unit3-recovery-preflight-v1"
+            report["schema"]
+                == if unit4 {
+                    "cec-swaps-s08-unit4-recovery-preflight-v1"
+                } else {
+                    "cec-swaps-s08-unit3-recovery-preflight-v1"
+                }
                 && report["status"] == "PASS"
                 && report["normal_owner_stop"] == true
                 && report["financial_command_issued"] == false
@@ -623,8 +906,11 @@ impl Run {
             .as_str()
             .ok_or("S08_UNIT3_ACTOR")?;
         need(
-            actor.starts_with("s08-unit3-recovery-preflight")
-                && actor.ends_with("-actor.json")
+            actor.starts_with(if unit4 {
+                "s08-unit4-recovery-preflight"
+            } else {
+                "s08-unit3-recovery-preflight"
+            }) && actor.ends_with("-actor.json")
                 && !actor.contains('/')
                 && !actor.contains('\\'),
             "S08_UNIT3_ACTOR_SAFE_BASENAME",
@@ -716,7 +1002,11 @@ impl Run {
                 )?)
                 .into(),
                 owner_decision_sha256: Sha256::digest(read(
-                    &self.root.join("startup-reissue-unit3-owner-decision.json"),
+                    &self.root.join(if unit4 {
+                        "unit4-exact-original-owner-decision.json"
+                    } else {
+                        "startup-reissue-unit3-owner-decision.json"
+                    }),
                     65536,
                 )?)
                 .into(),
@@ -747,7 +1037,11 @@ impl Run {
                 && grant.completion.local_remaining().is_some(),
             "S08_UNIT3_NEW_DECISION_SAME_MONEY_CURRENT_COMPLETION",
         )?;
-        let out = self.root.join("unit3-proof-recovery-grant.json");
+        let out = self.root.join(if unit4 {
+            "unit4-proof-recovery-grant.json"
+        } else {
+            "unit3-proof-recovery-grant.json"
+        });
         if out.exists() {
             let retained: SwapClaimRecoveryGrant = ck(
                 serde_json::from_slice(&read(&out, 65536)?),
@@ -758,18 +1052,25 @@ impl Run {
             save(&out, &grant)?;
         }
         drop(owner);
-        self.c2_continue_with_recovery(
-            target,
-            Some(OwnerProofRecoveryRequest::SwapClaimUnknownReissue {
+        let query_report_sha256 = hash(
+            selected["query_report_sha256"]
+                .as_str()
+                .ok_or("S08_UNIT4_QUERY_DIGEST")?,
+        )?;
+        let request = if unit4 {
+            OwnerProofRecoveryRequest::SwapClaimUnit4Reissue {
                 predecessor: predecessor.grant,
                 grant,
-                query_report_sha256: hash(
-                    selected["query_report_sha256"]
-                        .as_str()
-                        .ok_or("S08_UNIT3_QUERY_DIGEST")?,
-                )?,
-            }),
-        )
+                query_report_sha256,
+            }
+        } else {
+            OwnerProofRecoveryRequest::SwapClaimUnknownReissue {
+                predecessor: predecessor.grant,
+                grant,
+                query_report_sha256,
+            }
+        };
+        self.c2_continue_with_recovery(target, Some(request))
     }
 
     fn c2r_startup_predecessor(
@@ -1176,6 +1477,14 @@ impl Run {
     }
 
     pub(super) fn c2r_context(&self) -> Check<(Value, Id, Id)> {
+        if std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some() {
+            let (_, selection, current, supplement) = swaps_s08_unit4_context(&self.root)?;
+            need(
+                current["expected"]["trade_id_hex"] == hex::encode(intended(self)?.inputs.trade),
+                "S08_UNIT4_EXACT_ORIGINAL_TRADE",
+            )?;
+            return Ok((current, supplement, selection));
+        }
         if std::env::var_os("CEC_SWAPS_S08_UNIT3_SELECTION").is_some() {
             let (_, selection, current, supplement) = swaps_s08_unit3_context(&self.root)?;
             need(

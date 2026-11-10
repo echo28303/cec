@@ -770,13 +770,30 @@ zero. Its fresh guards retain the original command, unsigned preparation,
 request, intent, fee note, reservations, public fact, writer and C/N. No ordinary
 reopen or completion metadata recreates the process-local capability.
 
-The final allowance starts after offline implementation, focused checks, review
+The third allowance starts after offline implementation, focused checks, review
 and the current stopped inventory. It remains 7,200 seconds including 600 for
-cleanup, with the complete 2,500-second action-tail forecast. There is no fourth
-unit or automatic renewal. Same-clock correction retains its failed attempt,
-old software selection and clocks. Successful Claim completion still requires
-the exact 40-CEC payout, only that payout paying 39 CEC to Alice plus fee 1,
-and the original three-effect accounting and signed final replay.
+cleanup, with the complete 2,500-second action-tail forecast. That decision
+implies no fourth unit or automatic renewal. Same-clock correction retains its
+failed attempt, old software selection and clocks.
+
+A subsequent explicit owner decision authorizes one additional fixed Unit4
+continuation of this same UNKNOWN original. It binds the actual third-unit
+grant, Accepted Continue, missing terminal report and stopped inventory. Its
+new 7,200-second clock starts only after offline implementation, checks and
+review, with 600 seconds reserved for cleanup. Every earlier clock and consumed
+row remains unchanged. Inside this clock, a fresh writer-locked query records
+the actual third-unit consumption, original preparation/outbox and signed
+C/N/fee state before any new permit is considered. Existing effects or a
+refusal stop reconstruction; absence never implies zero prior workers. Only
+then may the exact original pass current policy, service, reservation, writer
+and clock guards and append at most one separately retained fourth-unit child.
+The complete linked chain and each mode remain in audits and recovery
+snapshots. The final expiry check precedes atomic consumption. No further unit
+or renewal is implied.
+
+Successful Claim completion still requires the exact 40-CEC payout, only that
+payout paying 39 CEC to Alice plus fee 1, and the original three-effect
+accounting and signed final replay.
 
 Effective Swap Claim recovery records and their presence flags share one
 immutable selected-reader DATA scope. Both live edges authenticate the same
@@ -785,8 +802,12 @@ original/child, mode and preparation join remains; historical, component and
 unsupported readers retain their existing scalar path. The snapshot returns
 DATA without a capability and cannot be reused across requests. Permit and
 effect callers retain their separate mode, unsigned-work and expiry checks,
-including expiry after the permit DATA traversal. Administrative recovery and
-the independent pre-/post-preparation service checks remain unchanged.
+including expiry after the permit DATA traversal. The complete read-only
+monitor selector uses one such scope for original, successor, completion and
+recovery projection, retaining its final current-head check. Both scheduler
+deadline checks remain independent; sharing DATA within each check does not
+reuse authorization between them. Administrative recovery and the independent
+pre-/post-preparation service checks remain unchanged.
 
 ## Selected S04 local scope and evidence boundary
 

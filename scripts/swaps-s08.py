@@ -150,7 +150,7 @@ def service_mounts(roles,query_only=False):
     tree = view/'root'
     # These records select independently reviewed software and public native
     # context. Original request/results/history trees never enter this view.
-    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE):
+    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED):
         source = ROOT/name
         if source.exists():
             need(source.is_file() and not source.is_symlink(),'S08_SAFE_SERVICE_RECORD')
@@ -212,7 +212,7 @@ def service_mounts(roles,query_only=False):
     parent=selected_service_parent()
     manifest = dict(schema='cec-swaps-s08-core-supervisor-v1',root=str(ROOT),
         wallet=roles['wallet_test'],deadline_monotonic_ns=parent.get('action_deadline_monotonic_ns',parent['deadline_monotonic_ns']),
-        parent_sha256=sha(ROOT/(UNIT3_SUPPLEMENT if (ROOT/UNIT3_SELECTION).exists() else UNIT2_SUPPLEMENT if (ROOT/UNIT2_QUERY_SELECTION).exists() else STARTUP_REISSUE_SUPPLEMENT if (ROOT/STARTUP_REISSUE_SELECTION).exists() else C2R_SUPPLEMENT if (ROOT/C2R_SELECTION).exists() else C2_SUPPLEMENT if (ROOT/C2_SELECTION).exists() else C1_SUPPLEMENT if (ROOT/C1_SELECTION).exists() else 'controller-parent.json')))
+        parent_sha256=sha(ROOT/(UNIT4_SUPPLEMENT if (ROOT/UNIT4_SELECTION).exists() else UNIT3_SUPPLEMENT if (ROOT/UNIT3_SELECTION).exists() else UNIT2_SUPPLEMENT if (ROOT/UNIT2_QUERY_SELECTION).exists() else STARTUP_REISSUE_SUPPLEMENT if (ROOT/STARTUP_REISSUE_SELECTION).exists() else C2R_SUPPLEMENT if (ROOT/C2R_SELECTION).exists() else C2_SUPPLEMENT if (ROOT/C2_SELECTION).exists() else C1_SUPPLEMENT if (ROOT/C1_SELECTION).exists() else 'controller-parent.json')))
     if not (ROOT/STARTUP_REISSUE_SELECTION).exists() and not (ROOT/C2R_SELECTION).exists() and not (ROOT/C2_SELECTION).exists() and (ROOT/C1_EXECUTION).exists():
         validate_c1_execution(read(ROOT/C1_EXECUTION),require_consumed=True)
         manifest['execution_correction_sha256']=sha(ROOT/C1_EXECUTION)
@@ -230,7 +230,8 @@ def service_mounts(roles,query_only=False):
     if not (ROOT/STARTUP_REISSUE_SELECTION).exists() and (ROOT/C2R_EXECUTION).exists():
         validate_c2r_execution(read(ROOT/C2R_EXECUTION))
         manifest['c2r_execution_correction_sha256']=sha(ROOT/C2R_EXECUTION)
-    if (ROOT/UNIT3_SELECTION).exists():
+    if (ROOT/UNIT4_SELECTION).exists():manifest['unit4_selection_sha256']=sha(ROOT/UNIT4_SELECTION)
+    elif (ROOT/UNIT3_SELECTION).exists():
         manifest['unit3_selection_sha256']=sha(ROOT/UNIT3_SELECTION)
         if unit3_execution() is not None:manifest['unit3_execution_sha256']=sha(ROOT/UNIT3_EXECUTION)
     elif query_only and (ROOT/UNIT2_QUERY_SELECTION).exists():
@@ -291,7 +292,7 @@ class CoreService:
         replace_view(self.view/'root'/name,source.read_bytes())
     def collect(self):
         tree = self.view/'root'
-        for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json')):
+        for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json'))+list(tree.glob('unit4-recovery-preflight*.json'))+list(tree.glob('unit4-consumption-reconciliation*.json')):
             need(source.is_file() and not source.is_symlink(),'S08_SERVICE_RESULT_FILE')
             destination = ROOT/source.relative_to(tree)
             if destination.exists(): need(destination.read_bytes() == source.read_bytes(),'S08_ORIGINAL_RESULT_UNCHANGED')
@@ -468,7 +469,7 @@ def supervisor():
                     allowed={'CEC_SWAPS_S08_ROOT','CEC_SWAPS_S08_PHASE','CEC_SWAPS_S08_HEIGHT','CEC_SWAPS_S08_REQUEST',
                         'CEC_SWAPS_S08_OWNER','CEC_SWAPS_S08_LABEL','CEC_SWAPS_S08_TRADE','CEC_NAM_PHASE_DEADLINE_NS',
                         'CEC_NAM_NATIVE_READY_NONCE','CEC_NAM_NATIVE_READY_DEADLINE_NS','CEC_NAM_NATIVE_READY_CONTROLLER_PID',
-                        'CEC_SWAPS_S08_C1_SUPPLEMENT','CEC_SWAPS_S08_C1_EXECUTION_CORRECTION','CEC_SWAPS_S08_C1_AUTHORITY_CORRECTION','CEC_SWAPS_S08_C1_PREPROOF_CORRECTION','CEC_SWAPS_S08_C2_SELECTION','CEC_SWAPS_S08_C2_SUPPLEMENT','CEC_SWAPS_S08_C2_EXECUTION_CORRECTION','CEC_SWAPS_S08_C2R_SELECTION','CEC_SWAPS_S08_C2R_SUPPLEMENT','CEC_SWAPS_S08_C2R_EXECUTION_CORRECTION','CEC_SWAPS_S08_C2R_QUERY_SELECTION','CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION','CEC_SWAPS_S08_STARTUP_REISSUE_SUPPLEMENT','CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT2_QUERY_SELECTION','CEC_SWAPS_S08_UNIT2_SUPPLEMENT','CEC_SWAPS_S08_UNIT3_SELECTION','CEC_SWAPS_S08_UNIT3_SUPPLEMENT','CEC_SWAPS_S08_UNIT3_EXECUTION_CORRECTION'}
+                        'CEC_SWAPS_S08_C1_SUPPLEMENT','CEC_SWAPS_S08_C1_EXECUTION_CORRECTION','CEC_SWAPS_S08_C1_AUTHORITY_CORRECTION','CEC_SWAPS_S08_C1_PREPROOF_CORRECTION','CEC_SWAPS_S08_C2_SELECTION','CEC_SWAPS_S08_C2_SUPPLEMENT','CEC_SWAPS_S08_C2_EXECUTION_CORRECTION','CEC_SWAPS_S08_C2R_SELECTION','CEC_SWAPS_S08_C2R_SUPPLEMENT','CEC_SWAPS_S08_C2R_EXECUTION_CORRECTION','CEC_SWAPS_S08_C2R_QUERY_SELECTION','CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION','CEC_SWAPS_S08_STARTUP_REISSUE_SUPPLEMENT','CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT2_QUERY_SELECTION','CEC_SWAPS_S08_UNIT2_SUPPLEMENT','CEC_SWAPS_S08_UNIT3_SELECTION','CEC_SWAPS_S08_UNIT3_SUPPLEMENT','CEC_SWAPS_S08_UNIT3_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT4_SELECTION','CEC_SWAPS_S08_UNIT4_SUPPLEMENT'}
                     need(set(env) <= allowed and env.get('CEC_SWAPS_S08_ROOT') == str(ROOT),'S08_SUPERVISOR_ENV_SCOPE')
                     require_service_selection(selection)
                     require_c1_env(env)
@@ -479,7 +480,7 @@ def supervisor():
                              and env['CEC_SWAPS_S08_PHASE']=='c2r-consumption-reconcile','S08_C2R_QUERY_BROKER_ONLY')
                     name=env['CEC_SWAPS_S08_PHASE']
                     need(name in {'validate-profile','core-loss-preflight','package-import','package-activate','recovery-restore-to-fence',
-                        'recovery-resume-to-fence','recovery-guard-refusal','recovery-resume','command','snapshot','transfer','monitor-tick','monitor-successor-activate','monitor-successor-reconcile','completion-authorize','completion-continue','c2r-recovery-preflight','c2r-recovery-continue','c2r-consumption-reconcile','startup-reissue-preflight','startup-reissue-continue',UNIT2_QUERY_PHASE,'unit3-recovery-preflight','unit3-recovery-continue'},
+                        'recovery-resume-to-fence','recovery-guard-refusal','recovery-resume','command','snapshot','transfer','monitor-tick','monitor-successor-activate','monitor-successor-reconcile','completion-authorize','completion-continue','c2r-recovery-preflight','c2r-recovery-continue','c2r-consumption-reconcile','startup-reissue-preflight','startup-reissue-continue',UNIT2_QUERY_PHASE,'unit3-recovery-preflight','unit3-recovery-continue','unit4-recovery-preflight','unit4-recovery-continue'},
                         'S08_SUPERVISOR_PHASE_SCOPE')
                     if name == 'snapshot':need(env.get('CEC_SWAPS_S08_OWNER') == '1','S08_RESTORED_BOB_ONLY')
                     if name in ('command','transfer'):
@@ -540,7 +541,11 @@ def phase(capture,roles,name,height=1,native_ready=None,completed_without_ready=
     env = {**os.environ,'RAYON_NUM_THREADS':'2','RUST_TEST_THREADS':'1',
         'CEC_SWAPS_S08_ROOT':str(ROOT),'CEC_SWAPS_S08_PHASE':name,'CEC_SWAPS_S08_HEIGHT':str(height),
         **extra,'CEC_NAM_PHASE_DEADLINE_NS':str(deadline)}
-    if (ROOT/UNIT3_SELECTION).exists():
+    if (ROOT/UNIT4_SELECTION).exists():
+        env['CEC_SWAPS_S08_UNIT4_SELECTION']=str(ROOT/UNIT4_SELECTION)
+        if (ROOT/UNIT4_SUPPLEMENT).exists():env['CEC_SWAPS_S08_UNIT4_SUPPLEMENT']=str(ROOT/UNIT4_SUPPLEMENT)
+        require_unit4_env(env,profile=True)
+    elif (ROOT/UNIT3_SELECTION).exists():
         env['CEC_SWAPS_S08_UNIT3_SELECTION']=str(ROOT/UNIT3_SELECTION)
         if (ROOT/UNIT3_SUPPLEMENT).exists():env['CEC_SWAPS_S08_UNIT3_SUPPLEMENT']=str(ROOT/UNIT3_SUPPLEMENT)
         if unit3_execution() is not None:env['CEC_SWAPS_S08_UNIT3_EXECUTION_CORRECTION']=str(ROOT/UNIT3_EXECUTION)
@@ -604,7 +609,7 @@ def phase(capture,roles,name,height=1,native_ready=None,completed_without_ready=
     command = [roles['wallet_test']['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1']
     supervised = name == 'core-loss-preflight'
     if (ROOT/'original-owner-offline.json').exists():
-        supervised = name.startswith(('recovery-','package-')) or name in ('monitor-tick','monitor-successor-activate','monitor-successor-reconcile','completion-authorize','completion-continue','c2r-recovery-preflight','c2r-recovery-continue','c2r-consumption-reconcile','startup-reissue-preflight','startup-reissue-continue',UNIT2_QUERY_PHASE,'unit3-recovery-preflight','unit3-recovery-continue')
+        supervised = name.startswith(('recovery-','package-')) or name in ('monitor-tick','monitor-successor-activate','monitor-successor-reconcile','completion-authorize','completion-continue','c2r-recovery-preflight','c2r-recovery-continue','c2r-consumption-reconcile','startup-reissue-preflight','startup-reissue-continue',UNIT2_QUERY_PHASE,'unit3-recovery-preflight','unit3-recovery-continue','unit4-recovery-preflight','unit4-recovery-continue')
         if name == 'recovery-stale-writer-check':supervised = False
         if name in ('command','transfer'):supervised = read(extra['CEC_SWAPS_S08_REQUEST'])['owner'] == 1
         if name == 'snapshot':supervised = extra['CEC_SWAPS_S08_OWNER'] == '1'
@@ -2098,6 +2103,178 @@ def load_unit3_preflight(started_unix_ns,selected):
     checked_unit3_authorization(report,read(ROOT/UNIT3_SUPPLEMENT),selected);report['_retained_report_sha256']=sha(path);return report
 
 
+# One separately approved continuation of the actual consumed Unit3 child.
+UNIT4_SELECTION='s08-exact-original-unit4-selection.json'
+UNIT4_SUPPLEMENT='s08-exact-original-unit4-started.json'
+UNIT4_DECISION='unit4-exact-original-owner-decision.json'
+UNIT4_UNKNOWN='unit4-retained-unknown-evidence.json'
+UNIT4_STOPPED='unit3-final-stopped-state.json'
+UNIT4_SCOPE='EXACT_ORIGINAL_UNKNOWN_CONTINUATION'
+UNIT4_LINEAGE=dict(predecessor_selection_sha256=UNIT3_SELECTION,predecessor_supplement_sha256=UNIT3_SUPPLEMENT,
+    stopped_state_sha256=UNIT4_STOPPED,owner_decision_sha256=UNIT4_DECISION,unknown_evidence_sha256=UNIT4_UNKNOWN)
+
+
+def unit4_decision(check_retained=True):
+    value=read(ROOT/UNIT4_DECISION)
+    need(value['schema']=='cec-swaps-s08-unit4-owner-decision-v1' and value['explicit_owner_approval'] is True
+         and value['scope']=='EXACT_ORIGINAL_CONTINUATION' and value['allowance_unit']==4
+         and value['additional_allowances_authorized']==value['additional_reissues_authorized']==1
+         and value['prior_financial_outcome']=='UNKNOWN' and value['exact_original_only'] is True
+         and value['user_authorization_quote']=='Authorize one additional exact-original continuation'
+         and isinstance(value['authorization_context_question'],str) and value['authorization_context_question'].strip()
+         and value['budget_seconds']==7200 and value['action_seconds']==6600 and value['cleanup_reserve_seconds']==600
+         and value['predecessor_selection_sha256']==sha(ROOT/UNIT3_SELECTION) and value['predecessor_supplement_sha256']==sha(ROOT/UNIT3_SUPPLEMENT)
+         and value['stopped_state_sha256']==sha(ROOT/UNIT4_STOPPED)
+         and value['predecessor_grant_file']=='core/service-view/root/unit3-proof-recovery-grant.json'
+         and (not check_retained or value['predecessor_grant_file_sha256']==sha(ROOT/value['predecessor_grant_file']))
+         and re.fullmatch('[0-9a-f]{64}',value['predecessor_grant_digest_hex']) is not None,'S08_UNIT4_EXPLICIT_ADDITIONAL_ORIGINAL')
+    return value
+
+
+def publish_unit4_unknown():
+    decision=unit4_decision();prefix='core/service-view/root/s08-c2r-original-continue-attempt-3'
+    files=dict(accepted_continue=prefix+'-continue.json',started_receipt=prefix+'-startup.json',phase_wait='captures/s08-unit3-recovery-continue/wait.json',
+        phase_stderr='captures/s08-unit3-recovery-continue/stderr',cleanup=read(ROOT/UNIT4_STOPPED)['stopped']['cleanup_file'])
+    startup=read(ROOT/files['started_receipt']);stop=read(ROOT/files['cleanup']);actor=prefix+'-actor.json'
+    need(read(ROOT/files['accepted_continue'])['status']=='accepted' and startup['runtime_start_returned'] is True
+         and startup['financial_command_issued_before_startup'] is False and startup['original_command_id']==C1_COMMAND
+         and startup['native_command_hex']==C1_NATIVE_COMMAND and startup['grant_digest_hex']==decision['predecessor_grant_digest_hex']
+         and read(ROOT/files['phase_wait'])==dict(actual_exit=143,native_ready_handoff=True,timed_out=False)
+         and stop['native_stop_complete'] is True and stop['cleanup_overrun_seconds']==0
+         and stop['original_parent_deadline_ns']==read(ROOT/UNIT3_SUPPLEMENT)['deadline_monotonic_ns']
+         and not os.path.lexists(ROOT/actor) and not os.path.lexists(ROOT/Path(actor).name),'S08_UNIT4_UNKNOWN_IS_NOT_ZERO')
+    value=dict(schema='cec-swaps-s08-unit4-retained-unknown-evidence-v1',prior_financial_outcome='UNKNOWN',terminal_actor_report_status='MISSING_UNKNOWN_NOT_ZERO',
+        predecessor_supplement_sha256=sha(ROOT/UNIT3_SUPPLEMENT),owner_decision_sha256=sha(ROOT/UNIT4_DECISION),stopped_state_sha256=sha(ROOT/UNIT4_STOPPED),
+        predecessor_grant_file_sha256=decision['predecessor_grant_file_sha256'],predecessor_grant_digest_hex=decision['predecessor_grant_digest_hex'])
+    for key,name in files.items():value[key+'_file']=name;value[key+'_sha256']=sha(ROOT/name)
+    if (ROOT/UNIT4_UNKNOWN).exists():need(read(ROOT/UNIT4_UNKNOWN)==value,'S08_UNIT4_UNKNOWN_IMMUTABLE')
+    else:persist_c1_record(ROOT/UNIT4_UNKNOWN,value)
+    return value
+
+
+def unit4_stopped():
+    result=unit3_stopped(retry=True);final=read(ROOT/UNIT4_STOPPED)
+    need(final['status']=='PASS' and final['financial_outcome']=='UNKNOWN' and final['terminal_actor_report']=='MISSING_UNKNOWN_NOT_ZERO'
+         and final['retained_files_unchanged'] is True and result==final['stopped'],'S08_UNIT4_EXACT_FINAL_STOPPED_INVENTORY')
+    return result
+
+
+def unit4_selection(value=None,check_retained=True):
+    value=read(ROOT/UNIT4_SELECTION) if value is None else value;decision=unit4_decision(check_retained=check_retained);context=value['context'];evidence=read(ROOT/UNIT4_UNKNOWN)
+    need(value['schema']=='cec-swaps-s08-unit4-selection-v1' and value['root']==context['root']==str(ROOT)
+         and value['scope']==context['scope']==UNIT4_SCOPE and value['allowance_unit']==context['allowance_unit']==4
+         and value['offline_complete'] is True and context['unit4_continuation'] is True
+         and context['expected']==read(ROOT/UNIT3_SELECTION)['context']['expected'] and context['restored_owner']==str(ROOT/'restored/bob')
+         and all(value[key]==sha(ROOT/name) for key,name in UNIT4_LINEAGE.items())
+         and value['predecessor_grant_file_sha256']==decision['predecessor_grant_file_sha256']
+         and context['retained_files'].get(decision['predecessor_grant_file'])==decision['predecessor_grant_file_sha256']
+         and value['predecessor_grant_digest_hex']==context['predecessor_grant_digest_hex']==decision['predecessor_grant_digest_hex']
+         and context['original_ticks']==3 and context['effective_ticks']==4 and context['max_ticks']==64
+         and context['maximum_height']==4096 and context['monitor_max_height']==4095
+         and context['remaining_forecast']['action_seconds']==2500 and context['remaining_forecast']['cleanup_seconds']==600
+         and evidence['schema']=='cec-swaps-s08-unit4-retained-unknown-evidence-v1' and evidence['terminal_actor_report_status']=='MISSING_UNKNOWN_NOT_ZERO'
+         and evidence['prior_financial_outcome']=='UNKNOWN' and evidence['owner_decision_sha256']==value['owner_decision_sha256']
+         and evidence['predecessor_supplement_sha256']==value['predecessor_supplement_sha256']
+         and all(context['retained_files'].get(evidence[key+'_file'])==evidence[key+'_sha256'] for key in ('accepted_continue','started_receipt','phase_wait','phase_stderr','cleanup')),
+         'S08_UNIT4_EXACT_INDEPENDENT_CONTINUATION')
+    prior=read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else read(ROOT/UNIT3_SELECTION);roles=value['roles']
+    need(set(roles)==set(prior['roles']) and roles['wallet_test']!=prior['roles']['wallet_test']
+         and all(roles[key]==prior['roles'][key] for key in roles if key not in ('wallet_test','supplemental_verifier'))
+         and roles['verifier']['sha256_hex']==C1_PRIMARY_SHA and roles['supplemental_verifier']==value['supplemental_verifier'],'S08_UNIT4_ONLY_CURRENT_SOFTWARE')
+    if check_retained:need(all(sha(ROOT/name)==digest for name,digest in context['retained_files'].items())
+        and c1_epoch_identity(ROOT/C1_EPOCH)==context['epoch_identity_sha256'],'S08_UNIT4_RETAINED_HOST_LINEAGE')
+    return value
+
+
+def publish_unit4_selection(roles_path):
+    need(not os.path.lexists(ROOT/UNIT4_SELECTION) and not os.path.lexists(ROOT/UNIT4_SUPPLEMENT),'S08_UNIT4_SELECT_ONCE')
+    decision=unit4_decision();evidence=publish_unit4_unknown();prior=unit3_selection();stopped=unit4_stopped()
+    files=set(prior['context']['retained_files'])|set(UNIT4_LINEAGE.values())|{UNIT3_EXECUTION,decision['predecessor_grant_file']}
+    files.update(evidence[key+'_file'] for key in ('accepted_continue','started_receipt','phase_wait','phase_stderr','cleanup'))
+    context=dict(prior['context']);context.update(scope=UNIT4_SCOPE,allowance_unit=4,unit4_continuation=True,stopped=stopped,
+        predecessor_grant_digest_hex=decision['predecessor_grant_digest_hex'],unknown_evidence_sha256=sha(ROOT/UNIT4_UNKNOWN),owner_decision_sha256=sha(ROOT/UNIT4_DECISION),
+        retained_files={name:sha(ROOT/name) for name in sorted(files)})
+    for key in ('active_child_sha256','consumed_record_sha256','consumed_grant_digest_hex','query_report_sha256','predecessor_query_file'):context.pop(key,None)
+    pin=read(roles_path)['supplemental_verifier'];image=Path(pin['path'])
+    need(image.is_absolute() and image.resolve()==image and not image.is_symlink() and sha(image)==pin['sha256_hex'],'S08_UNIT4_CURRENT_AUDITOR')
+    _,store,runtime_id,worker_id,runtime,workers,roles=publish_selection(roles_path,context,extra_role=pin)
+    baseline=read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else prior
+    _,old_runtime=base.validated_build_selection(store,baseline['runtime_build']);_,old_workers=base.validated_build_selection(store,baseline['worker_build'])
+    require_c2r_execution_roles(old_runtime,old_workers,runtime,workers)
+    supplemental_build=store.publish_build({'supplemental_verifier':image},runtime['provenance']);_,auditor=base.validated_build_selection(store,supplemental_build)
+    digest=auditor['roles']['supplemental_verifier']['sha256'];supplemental=dict(path=str(store.object(digest)),sha256_hex=digest);roles['supplemental_verifier']=supplemental
+    need(unit4_stopped()==stopped,'S08_UNIT4_OFFLINE_STOP_UNCHANGED')
+    value=dict(schema='cec-swaps-s08-unit4-selection-v1',root=str(ROOT),scope=UNIT4_SCOPE,allowance_unit=4,offline_complete=True,context=context,
+        **{key:sha(ROOT/name) for key,name in UNIT4_LINEAGE.items()},predecessor_grant_file_sha256=decision['predecessor_grant_file_sha256'],
+        predecessor_grant_digest_hex=decision['predecessor_grant_digest_hex'],runtime_build=runtime_id,worker_build=worker_id,supplemental_build=supplemental_build,roles=roles,supplemental_verifier=supplemental)
+    unit4_selection(value);persist_c1_record(ROOT/UNIT4_SELECTION,value)
+
+
+def validate_unit4_supplement(value,now=None,unix=None,boot=None):
+    selected=unit4_selection(check_retained=False);now=time.monotonic_ns() if now is None else now;unix=int(time.time()) if unix is None else unix
+    boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip() if boot is None else boot
+    need(value['schema']=='cec-swaps-s08-unit4-local-supplement-v1' and value['root']==str(ROOT) and value['restored_owner']==str(ROOT/'restored/bob')
+         and value['scope']==UNIT4_SCOPE and value['allowance_unit']==4 and value['unit4_continuation'] is True and value['boot_id']==boot
+         and value['selection_sha256']==sha(ROOT/UNIT4_SELECTION) and all(value[key]==selected[key] for key in UNIT4_LINEAGE)
+         and value['predecessor_grant_digest_hex']==selected['predecessor_grant_digest_hex']
+         and all(type(value[key]) is int for key in ('started_monotonic_ns','deadline_monotonic_ns','action_deadline_monotonic_ns','start_unix','deadline_unix','action_deadline_unix'))
+         and value['budget_seconds']==7200 and value['cleanup_reserve_seconds']==600
+         and value['deadline_monotonic_ns']==value['started_monotonic_ns']+7200*10**9 and value['action_deadline_monotonic_ns']==value['started_monotonic_ns']+6600*10**9
+         and value['deadline_unix']==value['start_unix']+7200 and value['action_deadline_unix']==value['start_unix']+6600
+         and value['started_monotonic_ns']<=now<value['action_deadline_monotonic_ns'] and value['start_unix']<=unix<value['action_deadline_unix']
+         and abs((now-value['started_monotonic_ns'])//10**9-(unix-value['start_unix']))<=2
+         and value['expected']==selected['context']['expected'] and value['current_stopped_verification']==selected['context']['stopped']
+         and value['original_ticks']==3 and value['effective_ticks']==4 and value['max_ticks']==64 and value['maximum_height']==4096 and value['monitor_max_height']==4095,'S08_UNIT4_FINITE_CURRENT_CLOCK')
+    return value['deadline_monotonic_ns'],value['action_deadline_monotonic_ns']
+
+
+def start_unit4(selected):
+    need(not os.path.lexists(ROOT/UNIT4_SUPPLEMENT) and selected==unit4_selection() and unit4_stopped()==selected['context']['stopped'],'S08_UNIT4_START_ONCE_AFTER_OFFLINE_STOP')
+    started=time.monotonic_ns();unix=int(time.time())
+    value=dict(schema='cec-swaps-s08-unit4-local-supplement-v1',root=str(ROOT),restored_owner=str(ROOT/'restored/bob'),scope=UNIT4_SCOPE,allowance_unit=4,unit4_continuation=True,
+        selection_sha256=sha(ROOT/UNIT4_SELECTION),**{key:selected[key] for key in UNIT4_LINEAGE},predecessor_grant_digest_hex=selected['predecessor_grant_digest_hex'],
+        boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),started_monotonic_ns=started,start_unix=unix,deadline_monotonic_ns=started+7200*10**9,
+        action_deadline_monotonic_ns=started+6600*10**9,deadline_unix=unix+7200,action_deadline_unix=unix+6600,budget_seconds=7200,cleanup_reserve_seconds=600,
+        expected=selected['context']['expected'],current_stopped_verification=selected['context']['stopped'],original_ticks=3,effective_ticks=4,max_ticks=64,maximum_height=4096,monitor_max_height=4095)
+    validate_unit4_supplement(value);persist_c1_record(ROOT/UNIT4_SUPPLEMENT,value);return value
+
+
+def require_unit4_env(env,profile=False):
+    need(env.get('CEC_SWAPS_S08_UNIT4_SELECTION')==str(ROOT/UNIT4_SELECTION)
+         and env['CEC_SWAPS_S08_PHASE'] in (('validate-profile','unit4-recovery-preflight','unit4-recovery-continue','snapshot','command','transfer') if profile else ('unit4-recovery-preflight','unit4-recovery-continue','snapshot','command','transfer'))
+         and not any(key.startswith(('CEC_SWAPS_S08_C1_','CEC_SWAPS_S08_C2_','CEC_SWAPS_S08_C2R_','CEC_SWAPS_S08_STARTUP_REISSUE_','CEC_SWAPS_S08_UNIT2_','CEC_SWAPS_S08_UNIT3_')) for key in env),'S08_UNIT4_CURRENT_AUTHORITY_ONLY')
+    unit4_selection(check_retained=False)
+    if (ROOT/UNIT4_SUPPLEMENT).exists():
+        need(env.get('CEC_SWAPS_S08_UNIT4_SUPPLEMENT')==str(ROOT/UNIT4_SUPPLEMENT),'S08_UNIT4_EXPLICIT_CLOCK')
+        _,action=validate_unit4_supplement(read(ROOT/UNIT4_SUPPLEMENT));need(int(env['CEC_NAM_PHASE_DEADLINE_NS'])<=action,'S08_UNIT4_SUBORDINATE_PHASE')
+    else:need(profile and env['CEC_SWAPS_S08_PHASE']=='validate-profile','S08_UNIT4_START_BEFORE_SERVICES')
+
+
+def checked_unit4_authorization(report,parent,selected):
+    checked_c2r_authorization(report,parent,selected,supplement_file=UNIT4_SUPPLEMENT,report_schema='cec-swaps-s08-unit4-recovery-preflight-v1')
+    name=report['query_report_file'];need(Path(name).name==name and re.fullmatch(r'unit4-consumption-reconciliation[a-z0-9.-]*\.json',name),'S08_UNIT4_SAFE_FRESH_QUERY')
+    query=read(ROOT/name)
+    need(sha(ROOT/name)==report['query_report_sha256'] and query['schema']=='cec-swaps-s08-unit4-consumption-reconciliation-v1'
+         and query['selection_sha256']==parent['selection_sha256'] and query['supplement_sha256']==sha(ROOT/UNIT4_SUPPLEMENT)
+         and query['source_bound'] is True and query['owner_actor_started'] is False and query['financial_command_issued'] is False
+         and query['normal_owner_stop'] is True and query['proof_jobs_started']==query['network_jobs_started']==0
+         and query['original_command_id']==C1_COMMAND and query['native_command_hex']==C1_NATIVE_COMMAND and query['trade_id_hex']==C1_TRADE
+         and query['original_reservations_valid'] is True and query['accepted_root_and_input_witnesses_valid'] is True and query['saved_policy_lifetimes']['valid'] is True
+         and query['consumed_grant_digest_hex']==selected['predecessor_grant_digest_hex']
+         and all(query[key] is None for key in ('original_outbox_tx_hex','escrow_winner_hex','original_fee_spent_by_hex'))
+         and query['private_preparation_matches_consumed'] is True and query['original_fee_lock_valid'] is True
+         and report['prior_financial_outcome']=='UNKNOWN' and report['proof_recovery_consumed'] is False
+         and report['proof_jobs_started']==report['network_jobs_started']==0 and report['unknown_evidence_sha256']==selected['unknown_evidence_sha256']
+         and all(report[key]==query[key] for key in ('active_child_sha256','consumed_record_sha256','consumed_grant_digest_hex')),'S08_UNIT4_FRESH_ACTUAL_PREDECESSOR_BEFORE_CAPABILITY')
+    return report['monitor']['public_preimage_eligibility']
+
+
+def load_unit4_preflight(started_unix_ns,selected):
+    paths=[path for path in ROOT.glob('unit4-recovery-preflight*.json') if path.stat().st_mtime_ns>=started_unix_ns]
+    need(paths,'S08_UNIT4_FRESH_PREFLIGHT_REQUIRED');path=max(paths,key=lambda path:path.stat().st_mtime_ns);report=read(path)
+    checked_unit4_authorization(report,read(ROOT/UNIT4_SUPPLEMENT),selected);report['_retained_report_sha256']=sha(path);return report
+
+
 def checked_startup_reissue_decision(root,query_report):
     value=read(root/STARTUP_REISSUE_DECISION)
     need(value['schema']=='cec-swaps-s08-c2r-startup-reissue-owner-decision-v1'
@@ -3513,6 +3690,8 @@ def retry_c1(selected):
 
 
 def selected_service_parent():
+    if (ROOT/UNIT4_SELECTION).exists():
+        value=read(ROOT/UNIT4_SUPPLEMENT);validate_unit4_supplement(value);return value
     if (ROOT/UNIT3_SELECTION).exists():
         value=read(ROOT/UNIT3_SUPPLEMENT);validate_unit3_supplement(value);return value
     if (ROOT/UNIT2_QUERY_SELECTION).exists():
@@ -3531,6 +3710,8 @@ def selected_service_parent():
 
 
 def require_c1_env(env):
+    if (ROOT/UNIT4_SELECTION).exists():
+        require_unit4_env(env);return
     if (ROOT/UNIT3_SELECTION).exists():
         require_unit3_env(env);return
     if (ROOT/UNIT2_QUERY_SELECTION).exists():
@@ -3609,6 +3790,10 @@ def require_c1_request(name,request):
 
 
 def require_service_selection(selection):
+    if (ROOT/UNIT4_SELECTION).exists():
+        _,action=validate_unit4_supplement(read(ROOT/UNIT4_SUPPLEMENT))
+        need(not selection.get('query_only',False) and selection['unit4_selection_sha256']==sha(ROOT/UNIT4_SELECTION)
+             and selection['parent_sha256']==sha(ROOT/UNIT4_SUPPLEMENT) and selection['deadline_monotonic_ns']==action,'S08_UNIT4_EXACT_SERVICE_PARENT');return
     if (ROOT/UNIT3_SELECTION).exists():
         _,action=validate_unit3_supplement(read(ROOT/UNIT3_SUPPLEMENT))
         need(not selection.get('query_only',False) and selection['unit3_selection_sha256']==sha(ROOT/UNIT3_SELECTION)
@@ -3665,10 +3850,12 @@ def require_service_selection(selection):
 
 
 class Journey(native.Journey):
-    def __init__(self,query_only=False,unit2_query=False,unit3=False):
-        need(sum((query_only,unit2_query,unit3))<=1 and (not (ROOT/UNIT3_SELECTION).exists() or unit3),'S08_UNIT3_REQUIRES_EXPLICIT_AMENDMENT_ACTION')
-        need(not (query_only and unit2_query) and (not (ROOT/UNIT2_QUERY_SELECTION).exists() or unit2_query or unit3),'S08_UNIT2_REQUIRES_EXPLICIT_QUERY_ACTION')
-        self.unit3=unit3_selection() if unit3 else None
+    def __init__(self,query_only=False,unit2_query=False,unit3=False,unit4=False):
+        need(not (ROOT/UNIT4_SELECTION).exists() or unit4,'S08_UNIT4_EXPLICIT_NEW_ACTION')
+        self.unit4=unit4
+        need(sum((query_only,unit2_query,unit3,unit4))<=1 and (not (ROOT/UNIT3_SELECTION).exists() or unit3 or unit4),'S08_UNIT3_REQUIRES_EXPLICIT_AMENDMENT_ACTION')
+        need(not (query_only and unit2_query) and (not (ROOT/UNIT2_QUERY_SELECTION).exists() or unit2_query or unit3 or unit4),'S08_UNIT2_REQUIRES_EXPLICIT_QUERY_ACTION')
+        self.unit3=unit4_selection() if unit4 else unit3_selection() if unit3 else None
         self.unit3_correction=unit3_execution() if unit3 else None
         self.unit2_query=unit2_query_selection() if unit2_query else None
         self.plan = policy(ROOT/'reviewed-plan.json')
@@ -3717,7 +3904,7 @@ class Journey(native.Journey):
         if correction is not None:
             original=read(ROOT/'artifact-bindings.json')
             if self.c2 is not None:
-                previous=(self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT2_QUERY_SELECTION)) if self.unit3 is not None else read(ROOT/STARTUP_REISSUE_EXECUTION_2) if self.unit2_query is not None else self.startup_reissue if self.startup_execution is not None else read(ROOT/C2R_EXECUTION) if self.startup_reissue is not None else self.c2r if self.query_selection is not None or self.c2r_execution is not None else read(ROOT/C2_EXECUTION) if self.c2r is not None else self.c2 if self.c2_execution is not None else read(ROOT/C1_PREPROOF)
+                previous=(read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else read(ROOT/UNIT3_SELECTION)) if self.unit4 else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT2_QUERY_SELECTION)) if self.unit3 is not None else read(ROOT/STARTUP_REISSUE_EXECUTION_2) if self.unit2_query is not None else self.startup_reissue if self.startup_execution is not None else read(ROOT/C2R_EXECUTION) if self.startup_reissue is not None else self.c2r if self.query_selection is not None or self.c2r_execution is not None else read(ROOT/C2_EXECUTION) if self.c2r is not None else self.c2 if self.c2_execution is not None else read(ROOT/C1_PREPROOF)
                 current=self.unit3_correction or self.unit3 or self.unit2_query or self.startup_execution or self.startup_reissue or self.query_selection or self.c2r_execution or self.c2r or self.c2_execution or self.c2
                 _,old_runtime=base.validated_build_selection(store,previous['runtime_build'])
                 _,old_workers=base.validated_build_selection(store,previous['worker_build'])
@@ -4092,13 +4279,13 @@ class Journey(native.Journey):
         elif getattr(self,'c2',None) is not None:self.require_c2_tail_headroom()
         elif self.c1:self.require_c1_tail_headroom()
         self.core.refresh()
-        self.step('unit3-recovery-continue' if getattr(self,'unit3',None) is not None else 'startup-reissue-continue' if getattr(self,'startup_reissue',None) is not None else 'c2r-recovery-continue' if getattr(self,'c2r',None) is not None else 'completion-continue' if getattr(self,'c2',None) is not None else 'monitor-tick',release=True,CEC_SWAPS_S08_TRADE=trade)
+        self.step('unit4-recovery-continue' if getattr(self,'unit4',False) else 'unit3-recovery-continue' if getattr(self,'unit3',None) is not None else 'startup-reissue-continue' if getattr(self,'startup_reissue',None) is not None else 'c2r-recovery-continue' if getattr(self,'c2r',None) is not None else 'completion-continue' if getattr(self,'c2',None) is not None else 'monitor-tick',release=True,CEC_SWAPS_S08_TRADE=trade)
         monitor = read(ROOT/'monitor-completion.json')
         if getattr(self,'c2',None) is not None:
             need(monitor['status']=='PASS' and monitor['same_original_continue'] is True
                  and monitor['initial_monitor_admission_repeated'] is False and monitor['controller_injected_preimage'] is False
                  and (getattr(self,'c2r',None) is None or monitor['recovered_marked_original'] is True)
-                 and (monitor['unknown_reissued_original'] is True if getattr(self,'unit3',None) is not None else getattr(self,'startup_reissue',None) is None or monitor['startup_reissued_original'] is True),
+                 and (monitor['unit4_reissued_original'] is True if getattr(self,'unit4',False) else monitor['unknown_reissued_original'] is True if getattr(self,'unit3',None) is not None else getattr(self,'startup_reissue',None) is None or monitor['startup_reissued_original'] is True),
                  'S08_C2_EXACT_RETAINED_CONTINUE_COMPLETED')
         else:
             need(monitor['status'] == 'PASS' and monitor['duplicate_tick_same_original']
@@ -4124,7 +4311,7 @@ class Journey(native.Journey):
                 original_native_backing=backing,consumed_by_transaction_id_hex=claim_tx)
         self.check_external_accounting(setup,external)
         cut = final[0]['height']; self.history(cut+1)
-        save(ROOT/'journey-completion.json',dict(status='COMPLETE_PENDING_REPLAY',scope=('S08 exact-original UNKNOWN amendment final unit3 completion' if getattr(self,'unit3',None) is not None else 'S08 C1 automatic admission and exact-original one-child startup reissue completion' if getattr(self,'startup_reissue',None) is not None else 'S08 C1 automatic admission and C2R exact-original owner-authorized proof recovery' if getattr(self,'c2r',None) is not None else 'S08 C1 automatic admission and C2 exact-original completion' if getattr(self,'c2',None) is not None else 'S08 selected funded Bob recovery and monitor CEC/Bitcoin implementation'),asset_hex=CEC,
+        save(ROOT/'journey-completion.json',dict(status='COMPLETE_PENDING_REPLAY',scope=('S08 exact-original additional unit4 continuation' if getattr(self,'unit4',False) else 'S08 exact-original UNKNOWN amendment final unit3 completion' if getattr(self,'unit3',None) is not None else 'S08 C1 automatic admission and exact-original one-child startup reissue completion' if getattr(self,'startup_reissue',None) is not None else 'S08 C1 automatic admission and C2R exact-original owner-authorized proof recovery' if getattr(self,'c2r',None) is not None else 'S08 C1 automatic admission and C2 exact-original completion' if getattr(self,'c2',None) is not None else 'S08 selected funded Bob recovery and monitor CEC/Bitcoin implementation'),asset_hex=CEC,
             checked_height=cut,signed_successor=cut+1,native_transactions=[fund_tx,claim_tx,onward],native_fees=3,
             original_payout=payout,external=external,abort_observations=dict(native_only=native_only,both_funded=both),final_snapshots=['s08-native-onward-received-reopened-owner-0-snapshot.json',
             's08-native-onward-received-reopened-owner-1-snapshot.json','s08-final-carol-reopened-owner-2-snapshot.json']))
@@ -4259,15 +4446,17 @@ class Journey(native.Journey):
     def execute_startup_reissue(self,retry=False):
         final_unit=getattr(self,'unit3',None) is not None
         need(self.startup_reissue is not None,'S08_STARTUP_REISSUE_EXPLICIT_SELECTED_ACTION')
-        selected=unit3_selection() if final_unit else startup_reissue_selection()
-        if retry:supplement=retry_unit3(selected) if final_unit else retry_startup_reissue(selected)
+        selected=unit4_selection() if getattr(self,'unit4',False) else unit3_selection() if final_unit else startup_reissue_selection()
+        if retry:
+            need(not getattr(self,'unit4',False),'S08_UNIT4_NO_AUTOMATIC_RETRY_OR_REISSUE')
+            supplement=retry_unit3(selected) if final_unit else retry_startup_reissue(selected)
         else:
             phase(self.capture,self.roles,'validate-profile')
             offline=read(ROOT/'offline-validation.json')
             need(offline['status']=='PASS' and offline['clocks_started'] is False
                  and offline['native_services_started'] is False and offline['actual_epoch_blocks']==5,'S08_STARTUP_REISSUE_OFFLINE_GATE')
-            supplement=start_unit3(selected) if final_unit else start_startup_reissue(selected)
-        self.total_deadline_ns,self.capture.deadline_ns=(validate_unit3_supplement(supplement) if final_unit else validate_startup_reissue_supplement(supplement))
+            supplement=start_unit4(selected) if getattr(self,'unit4',False) else start_unit3(selected) if final_unit else start_startup_reissue(selected)
+        self.total_deadline_ns,self.capture.deadline_ns=(validate_unit4_supplement(supplement) if getattr(self,'unit4',False) else validate_unit3_supplement(supplement) if final_unit else validate_startup_reissue_supplement(supplement))
         self.recovery_deadline_ns=self.capture.deadline_ns;self.btc=core_module();success=False
         try:
             with contextlib.ExitStack() as services:
@@ -4282,26 +4471,26 @@ class Journey(native.Journey):
                 self.start_providers();self.services=services
                 self.sandbox=services.enter_context(CoreService(self));self.core=self.sandbox
                 preflight_started=time.time_ns();self.core.refresh()
-                self.step('unit3-recovery-preflight' if final_unit else 'startup-reissue-preflight',CEC_SWAPS_S08_TRADE=C1_TRADE)
-                self.startup_reissue_authorization=(load_unit3_preflight(preflight_started,selected) if final_unit else load_startup_reissue_preflight(preflight_started,selected))
+                self.step('unit4-recovery-preflight' if getattr(self,'unit4',False) else 'unit3-recovery-preflight' if final_unit else 'startup-reissue-preflight',CEC_SWAPS_S08_TRADE=C1_TRADE)
+                self.startup_reissue_authorization=(load_unit4_preflight(preflight_started,selected) if getattr(self,'unit4',False) else load_unit3_preflight(preflight_started,selected) if final_unit else load_startup_reissue_preflight(preflight_started,selected))
                 # The owner retains and consumes its opaque proof-recovery
                 # permit. The controller supplies only the original command.
                 self.resume_activated_monitor(setup,selected)
                 success=True
         finally:
             self.capture.deadline_ns=self.total_deadline_ns
-            self.shutdown(success,'S08-UNIT3-AMENDMENT' if final_unit else 'S08-C2R-STARTUP-REISSUE')
+            self.shutdown(success,'S08-UNIT4-CONTINUATION' if getattr(self,'unit4',False) else 'S08-UNIT3-AMENDMENT' if final_unit else 'S08-C2R-STARTUP-REISSUE')
         if success:self.verify_final()
 
     def require_startup_reissue_tail_headroom(self):
         final_unit=getattr(self,'unit3',None) is not None;selected=self.unit3 if final_unit else self.startup_reissue
-        parent=read(ROOT/(UNIT3_SUPPLEMENT if final_unit else STARTUP_REISSUE_SUPPLEMENT))
-        _,action=validate_unit3_supplement(parent) if final_unit else validate_startup_reissue_supplement(parent)
+        parent=read(ROOT/(UNIT4_SUPPLEMENT if getattr(self,'unit4',False) else UNIT3_SUPPLEMENT if final_unit else STARTUP_REISSUE_SUPPLEMENT))
+        _,action=validate_unit4_supplement(parent) if getattr(self,'unit4',False) else validate_unit3_supplement(parent) if final_unit else validate_startup_reissue_supplement(parent)
         now=time.time();height=self.height();report=self.startup_reissue_authorization
         seconds=selected['context']['remaining_forecast']['action_seconds']
         need(seconds==2500 and (action-time.monotonic_ns())/10**9>seconds
              and self.total_deadline_ns-action==600*10**9,'S08_STARTUP_REISSUE_COMPLETE_TAIL_AND_CLEANUP_HEADROOM')
-        decision=checked_unit3_authorization(report,parent,selected) if final_unit else checked_startup_reissue_authorization(report,parent,selected)
+        decision=checked_unit4_authorization(report,parent,selected) if getattr(self,'unit4',False) else checked_unit3_authorization(report,parent,selected) if final_unit else checked_startup_reissue_authorization(report,parent,selected)
         policies=report['saved_policy_lifetimes'];service=report['service_authority']
         need(type(policies['verified_at_unix']) is int and 0<=now-policies['verified_at_unix']<=300
              and type(service['verified_at_unix']) is int and 0<=now-service['verified_at_unix']<=300
@@ -4678,7 +4867,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
+    parser.add_argument('action',choices=('prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
@@ -4698,6 +4887,12 @@ def main():
         need(all(path is not None and path.is_file() and not path.is_symlink()
                  for path in (args.roles,args.plan,args.engine_guard_candidate)),'S08_REQUIRED_PREPARE_INPUTS')
         prepare(args)
+    elif args.action == 'prepare-unit4-continuation':
+        need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_UNIT4_OFFLINE_ROLES')
+        publish_unit4_selection(args.roles)
+    elif args.action == 'resume-unit4-continuation':
+        need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,'S08_UNIT4_FROZEN_SELECTION')
+        Journey(unit4=True).execute_startup_reissue()
     elif args.action in ('prepare-unit3-amendment','correct-unit3-amendment'):
         need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_UNIT3_OFFLINE_ROLES')
         publish_unit3_selection(args.roles,correction=args.action=='correct-unit3-amendment')

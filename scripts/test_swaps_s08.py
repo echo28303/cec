@@ -561,7 +561,7 @@ class S08C1Tests(unittest.TestCase):
                 self.assertFalse((view/'root/w').exists())
 
     def test_completed_tail_reuses_carol_receipts_and_only_dispatches_restored_bob(self):
-        for continuation in (True,False,'c2','c2r','startup-reissue','unit3'):
+        for continuation in (True,False,'c2','c2r','startup-reissue','unit3','unit4'):
             with self.subTest(c1=continuation),tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);(root/'results').mkdir()
                 def save(name,value):
@@ -581,7 +581,7 @@ class S08C1Tests(unittest.TestCase):
                 save('results/external-terminal-external-fund.json',dict(owner=1,action='Fund',transaction_id_hex=fund,
                     canonical_charge=dict(block=dict(height=158),paid=1000)))
                 save('monitor-completion.json',dict(status='PASS',duplicate_tick_same_original=True,
-                    controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True))
+                    controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True))
                 selected=dict(context=dict(retained_files={name:journey.sha(root/name) for name in
                     ('results/external-claim-delivery.json','results/external-claim-query-0.json')}))
                 calls=[]
@@ -603,10 +603,11 @@ class S08C1Tests(unittest.TestCase):
                     def assert_operation(self,operation):
                         if operation!='getrawtransaction':raise AssertionError(operation)
                 value=object.__new__(journey.Journey);value.c1=continuation;value.post_activation_correction=False
-                value.c2={'selected':'C2'} if continuation in ('c2','c2r','startup-reissue','unit3') else None
-                value.c2r={'selected':'C2R'} if continuation in ('c2r','startup-reissue','unit3') else None
-                value.startup_reissue={'selected':'explicit-new-startup-child'} if continuation in ('startup-reissue','unit3') else None
-                value.unit3={'selected':'explicit-final-unknown-amendment'} if continuation=='unit3' else None
+                value.c2={'selected':'C2'} if continuation in ('c2','c2r','startup-reissue','unit3','unit4') else None
+                value.c2r={'selected':'C2R'} if continuation in ('c2r','startup-reissue','unit3','unit4') else None
+                value.startup_reissue={'selected':'explicit-new-startup-child'} if continuation in ('startup-reissue','unit3','unit4') else None
+                value.unit3={'selected':'explicit-final-unknown-amendment'} if continuation in ('unit3','unit4') else None
+                value.unit4=continuation=='unit4'
                 value.core=Core();value.btc=type('BTC',(),dict(sats=staticmethod(int)))();value.plan=journey.default_plan()
                 value.require_c1_tail_headroom=lambda:calls.append('headroom')
                 value.require_c2_tail_headroom=lambda:calls.append('c2-headroom')
@@ -637,6 +638,9 @@ class S08C1Tests(unittest.TestCase):
                         dict(elapsed_seconds=54),journey.time.monotonic_ns())
                 owners=[call[1] for call in calls if isinstance(call,tuple) and call[0]=='owner-command']
                 self.assertEqual(owners,[1] if continuation else [2,1])
+                if continuation=='unit4':
+                    self.assertTrue(any(isinstance(call,tuple) and call[0]=='unit4-recovery-continue' for call in calls))
+                    self.assertFalse(any(isinstance(call,tuple) and call[0] in ('unit3-recovery-continue','startup-reissue-continue','monitor-tick','completion-continue') for call in calls))
                 if continuation=='unit3':
                     self.assertTrue(any(isinstance(call,tuple) and call[0]=='unit3-recovery-continue' for call in calls))
                     self.assertFalse(any(isinstance(call,tuple) and call[0] in ('startup-reissue-continue','monitor-tick','completion-continue','c2r-recovery-continue') for call in calls))
@@ -2097,5 +2101,94 @@ class Unit3AmendmentTests(unittest.TestCase):
                 self.assertEqual(journey.load_unit3_preflight(0,selected)['consumed_record_sha256'],selected['context']['consumed_record_sha256'])
                 for changes in ({'consumed_record_sha256':'crossed'},{'prior_financial_outcome':'zero workers'},{'proof_recovery_consumed':True},{'proof_jobs_started':1}):
                     with self.subTest(changes=changes),self.assertRaises(RuntimeError):journey.checked_unit3_authorization(dict(report,**changes),parent,selected)
+
+
+class Unit4ContinuationTests(unittest.TestCase):
+    def scaffold(self,root):
+        save,prior,_=Unit3AmendmentTests.scaffold(self,root)
+        save(journey.UNIT3_SUPPLEMENT,dict(historical='expired unit3 consumed UNKNOWN',deadline_monotonic_ns=1000))
+        grant_file='core/service-view/root/unit3-proof-recovery-grant.json';save(grant_file,dict(original='actual Unit3 grant'))
+        prefix='core/service-view/root/s08-c2r-original-continue-attempt-3';digest='50'*32
+        save(prefix+'-continue.json',dict(status='accepted'));save(prefix+'-startup.json',dict(runtime_start_returned=True,financial_command_issued_before_startup=False,
+            original_command_id=journey.C1_COMMAND,native_command_hex=journey.C1_NATIVE_COMMAND,grant_digest_hex=digest))
+        save('captures/s08-unit3-recovery-continue/wait.json',dict(actual_exit=143,native_ready_handoff=True,timed_out=False));save('captures/s08-unit3-recovery-continue/stderr',dict(stage='UNKNOWN'))
+        save('unit3-cleanup.json',dict(native_stop_complete=True,cleanup_overrun_seconds=0,original_parent_deadline_ns=1000))
+        stopped=dict(native_records=232,absent_pids=[],closed_ports=[],cleanup_file='unit3-cleanup.json',cleanup_sha256=journey.sha(root/'unit3-cleanup.json'),process_records_sha256='records')
+        save(journey.UNIT4_STOPPED,dict(status='PASS',financial_outcome='UNKNOWN',terminal_actor_report='MISSING_UNKNOWN_NOT_ZERO',retained_files_unchanged=True,stopped=stopped))
+        owner=dict(schema='cec-swaps-s08-unit4-owner-decision-v1',explicit_owner_approval=True,scope='EXACT_ORIGINAL_CONTINUATION',allowance_unit=4,
+            additional_allowances_authorized=1,additional_reissues_authorized=1,prior_financial_outcome='UNKNOWN',exact_original_only=True,
+            user_authorization_quote='Authorize one additional exact-original continuation',authorization_context_question='Full exact new question',budget_seconds=7200,action_seconds=6600,cleanup_reserve_seconds=600,
+            predecessor_selection_sha256=journey.sha(root/journey.UNIT3_SELECTION),predecessor_supplement_sha256=journey.sha(root/journey.UNIT3_SUPPLEMENT),stopped_state_sha256=journey.sha(root/journey.UNIT4_STOPPED),
+            predecessor_grant_file=grant_file,predecessor_grant_file_sha256=journey.sha(root/grant_file),predecessor_grant_digest_hex=digest)
+        save(journey.UNIT4_DECISION,owner)
+        with mock.patch.object(journey,'ROOT',root):evidence=journey.publish_unit4_unknown()
+        files={evidence[key+'_file']:evidence[key+'_sha256'] for key in ('accepted_continue','started_receipt','phase_wait','phase_stderr','cleanup')}
+        files[grant_file]=owner['predecessor_grant_file_sha256'];files[journey.UNIT4_UNKNOWN]=journey.sha(root/journey.UNIT4_UNKNOWN)
+        context=dict(prior['context'],scope=journey.UNIT4_SCOPE,allowance_unit=4,unit4_continuation=True,stopped=stopped,predecessor_grant_digest_hex=digest,retained_files=files)
+        for key in ('active_child_sha256','consumed_record_sha256','consumed_grant_digest_hex','query_report_sha256','predecessor_query_file'):context.pop(key,None)
+        roles=copy.deepcopy(prior['roles']);roles['wallet_test']=dict(path='/objects/unit4-sdk',sha256_hex='unit4-sdk');roles['supplemental_verifier']=dict(path='/objects/unit4-auditor',sha256_hex='unit4-auditor')
+        selected=dict(schema='cec-swaps-s08-unit4-selection-v1',root=str(root),scope=journey.UNIT4_SCOPE,allowance_unit=4,offline_complete=True,context=context,
+            **{key:journey.sha(root/name) for key,name in journey.UNIT4_LINEAGE.items()},predecessor_grant_file_sha256=owner['predecessor_grant_file_sha256'],predecessor_grant_digest_hex=digest,
+            roles=roles,supplemental_verifier=roles['supplemental_verifier'])
+        save(journey.UNIT4_SELECTION,selected);return save,selected,owner
+
+    def test_unit4_new_clock_is_one_use_and_preserves_expired_unit3_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,owner=self.scaffold(root)
+            old=(root/journey.UNIT3_SUPPLEMENT).read_bytes()
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_stopped',return_value=selected['context']['stopped']),mock.patch.object(journey,'validate_unit3_supplement',side_effect=AssertionError('expiredunit3 selected')):
+                parent=journey.start_unit4(selected);self.assertEqual(parent['deadline_monotonic_ns']-parent['started_monotonic_ns'],7200*10**9)
+                self.assertEqual(parent['action_deadline_monotonic_ns']-parent['started_monotonic_ns'],6600*10**9)
+                for key in journey.UNIT4_LINEAGE:
+                    self.assertEqual(parent[key],selected[key])
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.validate_unit4_supplement(dict(parent,**{key:'crossed'}))
+                for key,value in [('allowance_unit',5),('boot_id','other'),('max_ticks',65),('predecessor_grant_digest_hex','wrong')]:
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.validate_unit4_supplement(dict(parent,**{key:value}))
+                with self.assertRaises(RuntimeError):journey.start_unit4(selected)
+                with self.assertRaises(RuntimeError):journey.validate_unit4_supplement(parent,now=parent['action_deadline_monotonic_ns'])
+                save(journey.UNIT4_DECISION,dict(owner,additional_reissues_authorized=2))
+                with self.assertRaises(RuntimeError):journey.unit4_decision()
+            self.assertEqual((root/journey.UNIT3_SUPPLEMENT).read_bytes(),old)
+
+    def test_unit4_phase_core_and_source_denied_metadata_select_current_clock_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,owner=self.scaffold(root);calls=[]
+            class Capture:
+                deadline_ns=journey.time.monotonic_ns()+60*10**9
+                def call(self,label,argv,env,**options):
+                    calls.append((env,options));folder=root/'capture';folder.mkdir(exist_ok=True);(folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored SWAPS_S08_PHASE_PASS');return folder
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_stopped',return_value=selected['context']['stopped']),mock.patch.object(journey,'validate_unit3_supplement',side_effect=AssertionError('oldtimer')):
+                journey.phase(Capture(),selected['roles'],'validate-profile');self.assertFalse((root/journey.UNIT4_SUPPLEMENT).exists())
+                parent=journey.start_unit4(selected);capture=Capture();capture.deadline_ns=parent['action_deadline_monotonic_ns']
+                journey.phase(capture,selected['roles'],'unit4-recovery-preflight');env,_=calls[-1];journey.require_c1_env(env)
+                self.assertEqual(journey.selected_service_parent(),parent)
+                self.assertFalse(any(key.startswith('CEC_SWAPS_S08_UNIT3_') for key in env))
+                manifest=dict(unit4_selection_sha256=journey.sha(root/journey.UNIT4_SELECTION),parent_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT),deadline_monotonic_ns=parent['action_deadline_monotonic_ns'])
+                journey.require_service_selection(manifest)
+                for name in ('unit3-recovery-continue','monitor-tick','recovery-resume',journey.UNIT2_QUERY_PHASE):
+                    with self.subTest(name=name),self.assertRaises(RuntimeError):journey.require_c1_env(dict(env,CEC_SWAPS_S08_PHASE=name))
+                # A guest validates copied immutable metadata, without a host
+                # alias to the retained private Unit3 grant file.
+                (root/owner['predecessor_grant_file']).unlink();journey.require_c1_env(env)
+                with self.assertRaises(FileNotFoundError):journey.unit4_selection()
+
+    def test_unit4_preflight_requires_fresh_actual_unit3_query_before_new_capability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,_=self.scaffold(root)
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_stopped',return_value=selected['context']['stopped']):parent=journey.start_unit4(selected)
+            query=dict(schema='cec-swaps-s08-unit4-consumption-reconciliation-v1',source_bound=True,normal_owner_stop=True,owner_actor_started=False,financial_command_issued=False,proof_jobs_started=0,network_jobs_started=0,
+                original_command_id=journey.C1_COMMAND,native_command_hex=journey.C1_NATIVE_COMMAND,trade_id_hex=journey.C1_TRADE,selection_sha256=parent['selection_sha256'],supplement_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT),
+                consumed_grant_digest_hex=selected['predecessor_grant_digest_hex'],active_child_sha256='aa'*32,consumed_record_sha256='bb'*32,original_outbox_tx_hex=None,escrow_winner_hex=None,original_fee_spent_by_hex=None,
+                private_preparation_matches_consumed=True,original_fee_lock_valid=True,original_reservations_valid=True,accepted_root_and_input_witnesses_valid=True,saved_policy_lifetimes=dict(valid=True))
+            save('unit4-consumption-reconciliation.json',query)
+            report=dict(query_report_file='unit4-consumption-reconciliation.json',query_report_sha256=journey.sha(root/'unit4-consumption-reconciliation.json'),prior_financial_outcome='UNKNOWN',proof_recovery_consumed=False,
+                proof_jobs_started=0,network_jobs_started=0,unknown_evidence_sha256=selected['unknown_evidence_sha256'],monitor=dict(public_preimage_eligibility={'classification':'verified_public'}),
+                **{key:query[key] for key in ('active_child_sha256','consumed_record_sha256','consumed_grant_digest_hex')})
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'checked_c2r_authorization'):
+                journey.checked_unit4_authorization(report,parent,selected)
+                for key,value in [('original_outbox_tx_hex','existing'),('escrow_winner_hex','spent'),('private_preparation_matches_consumed',False),('consumed_grant_digest_hex','oldUnit1digest')]:
+                    save('unit4-consumption-reconciliation.json',dict(query,**{key:value}));changed=dict(report,query_report_sha256=journey.sha(root/'unit4-consumption-reconciliation.json'))
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.checked_unit4_authorization(changed,parent,selected)
+
 
 if __name__=='__main__':unittest.main()

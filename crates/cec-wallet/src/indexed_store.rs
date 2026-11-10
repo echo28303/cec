@@ -238,6 +238,28 @@ impl FrozenExport {
             native,
         )
     }
+    /// Complete monitor DATA in one selected snapshot; no action authority
+    /// escapes, and the live caller must check the selected head afterward.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_monitor_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        trade: &Hash,
+    ) -> Result<Option<crate::swap_monitor::MonitorData>> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::swap_owner_store::swap_monitor_data(
+            self.reader,
+            context,
+            wallet,
+            trade,
+        )
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.

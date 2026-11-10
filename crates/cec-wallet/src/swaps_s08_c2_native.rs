@@ -214,11 +214,13 @@ impl Run {
         let recovering = recovery.is_some();
         let startup_reissued = matches!(recovery.as_ref(),Some(
             crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. }));
+        let unit4_reissued=matches!(recovery.as_ref(),Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimUnit4Reissue{..}));
         let unknown_reissued = matches!(recovery.as_ref(),Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimUnknownReissue { .. }));
         let recovered_grant = match recovery.as_ref() {
             Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaim(grant))
             | Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimStartupReissue { grant, .. })
-            | Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimUnknownReissue { grant, .. }) => Some(grant.clone()),
+            | Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimUnknownReissue { grant, .. })
+            | Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimUnit4Reissue { grant, .. }) => Some(grant.clone()),
             Some(_) => return Err("S08_C2_ONLY_EXACT_SWAP_CLAIM_RECOVERY".into()),
             None => None,
         };
@@ -330,7 +332,7 @@ impl Run {
                             return save(&output,&json!({"status":"PASS","elapsed_seconds":start.elapsed().as_secs_f64(),
                                 "transaction_id_hex":tx,"same_original_continue":true,"initial_monitor_admission_repeated":false,
                                 "recovered_marked_original":recovering,
-                                "startup_reissued_original":startup_reissued,"unknown_reissued_original":unknown_reissued,
+                                "startup_reissued_original":startup_reissued,"unknown_reissued_original":unknown_reissued,"unit4_reissued_original":unit4_reissued,
                                 "controller_injected_preimage":false,"public_preimage_from_adapter":true,
                                 "completion_authority":completion,"original_monitor":if recovering{Value::Null}else{monitor.clone()},
                                 "recovery_startup":if recovering{monitor.clone()}else{Value::Null},"original_command_id":command,

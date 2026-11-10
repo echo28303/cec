@@ -738,6 +738,18 @@ pub(crate) struct NativeRecoveryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_recovery_reissue_state:
         Option<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_recovery_unknown_reissue:
+        Option<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryUnknownReissue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_recovery_unknown_reissue_state:
+        Option<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_recovery_unit4_reissue:
+        Option<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryUnit4Reissue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_recovery_unit4_reissue_state:
+        Option<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryState>,
     pub bitcoin_approval: Option<BitcoinApprovalData>,
     pub bitcoin_reservations: Vec<BitcoinReservationData>,
     pub funding: Vec<FundingData>,
@@ -925,6 +937,70 @@ impl NativeRecoveryState {
             (Some(row), Some(state)) => {
                 row.check_snapshot(self.claim_recovery.as_ref().ok_or(WalletError::History)?)?;
                 state.check_snapshot(&row.consumed)?;
+                if !self
+                    .claim_recovery_state
+                    .as_ref()
+                    .ok_or(WalletError::History)?
+                    .enabled()
+                {
+                    return Err(WalletError::History);
+                }
+                row.consumed.grant.completion.check_c1(
+                    self.monitor_successor
+                        .as_ref()
+                        .ok_or(WalletError::History)?,
+                )?;
+            }
+            _ => return Err(WalletError::History),
+        }
+        match (
+            &self.claim_recovery_unknown_reissue,
+            &self.claim_recovery_unknown_reissue_state,
+        ) {
+            (None, None) => (),
+            (Some(row), Some(state)) => {
+                row.check_snapshot(
+                    self.claim_recovery_reissue
+                        .as_ref()
+                        .ok_or(WalletError::History)?,
+                )?;
+                state.check_snapshot(&row.consumed)?;
+                if !self
+                    .claim_recovery_reissue_state
+                    .as_ref()
+                    .ok_or(WalletError::History)?
+                    .enabled()
+                {
+                    return Err(WalletError::History);
+                }
+                row.consumed.grant.completion.check_c1(
+                    self.monitor_successor
+                        .as_ref()
+                        .ok_or(WalletError::History)?,
+                )?;
+            }
+            _ => return Err(WalletError::History),
+        }
+        match (
+            &self.claim_recovery_unit4_reissue,
+            &self.claim_recovery_unit4_reissue_state,
+        ) {
+            (None, None) => (),
+            (Some(row), Some(state)) => {
+                row.check_snapshot(
+                    self.claim_recovery_unknown_reissue
+                        .as_ref()
+                        .ok_or(WalletError::History)?,
+                )?;
+                state.check_snapshot(&row.consumed)?;
+                if !self
+                    .claim_recovery_unknown_reissue_state
+                    .as_ref()
+                    .ok_or(WalletError::History)?
+                    .enabled()
+                {
+                    return Err(WalletError::History);
+                }
                 row.consumed.grant.completion.check_c1(
                     self.monitor_successor
                         .as_ref()
@@ -1449,6 +1525,23 @@ impl WalletStore {
         &mut self,
         trade: &Id,
     ) -> Result<Option<crate::swap_monitor::MonitorData>> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let row = frozen.swap_monitor_data(&context, wallet, trade)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(row);
+        }
+        self.swap_monitor_rows(trade)
+    }
+    fn swap_monitor_rows(
+        &mut self,
+        trade: &Id,
+    ) -> Result<Option<crate::swap_monitor::MonitorData>> {
         let original = self.swap_monitor_original(trade)?;
         let c1 = self.swap_monitor_successor(trade)?.or(original);
         let selected = self.swap_monitor_completion(trade)?.or(c1);
@@ -1760,6 +1853,36 @@ impl WalletStore {
         {
             return Err(WalletError::History);
         }
+        let unknown_reissue = match snapshot
+            .monitor_successor
+            .as_ref()
+            .or(snapshot.monitor.as_ref())
+        {
+            Some(row) => self.pndr_swap_claim_recovery_unknown_reissue(&row.native_command)?,
+            None => None,
+        };
+        if unknown_reissue.as_ref().map(|(row, _)| row)
+            != snapshot.claim_recovery_unknown_reissue.as_ref()
+            || unknown_reissue.as_ref().map(|(_, state)| state)
+                != snapshot.claim_recovery_unknown_reissue_state.as_ref()
+        {
+            return Err(WalletError::History);
+        }
+        let unit4_reissue = match snapshot
+            .monitor_successor
+            .as_ref()
+            .or(snapshot.monitor.as_ref())
+        {
+            Some(row) => self.pndr_swap_claim_recovery_unit4_reissue(&row.native_command)?,
+            None => None,
+        };
+        if unit4_reissue.as_ref().map(|(row, _)| row)
+            != snapshot.claim_recovery_unit4_reissue.as_ref()
+            || unit4_reissue.as_ref().map(|(_, state)| state)
+                != snapshot.claim_recovery_unit4_reissue_state.as_ref()
+        {
+            return Err(WalletError::History);
+        }
         let completion = self.swap_monitor_completion(&snapshot.trade.id)?;
         let completion_enrollment: Option<crate::swap_monitor::MonitorData> =
             self.optional(&key(MONITOR_COMPLETION, &snapshot.trade.id))?;
@@ -2019,6 +2142,24 @@ impl WalletStore {
             Some((row, state)) => (Some(row), Some(state)),
             None => (None, None),
         };
+        let unknown_reissue_records = match monitor_successor.as_ref().or(monitor.as_ref()) {
+            Some(row) => self.pndr_swap_claim_recovery_unknown_reissue(&row.native_command)?,
+            None => None,
+        };
+        let (claim_recovery_unknown_reissue, claim_recovery_unknown_reissue_state) =
+            match unknown_reissue_records {
+                Some((row, state)) => (Some(row), Some(state)),
+                None => (None, None),
+            };
+        let unit4_reissue_records = match monitor_successor.as_ref().or(monitor.as_ref()) {
+            Some(row) => self.pndr_swap_claim_recovery_unit4_reissue(&row.native_command)?,
+            None => None,
+        };
+        let (claim_recovery_unit4_reissue, claim_recovery_unit4_reissue_state) =
+            match unit4_reissue_records {
+                Some((row, state)) => (Some(row), Some(state)),
+                None => (None, None),
+            };
         let monitor_completion_enrollment = self.optional(&key(MONITOR_COMPLETION, &trade.id))?;
         let public_preimage = match monitor_successor.as_ref().or(monitor.as_ref()) {
             Some(monitor) => self.swap_public_preimage(&monitor.native_command)?,
@@ -2110,6 +2251,10 @@ impl WalletStore {
             claim_recovery_state,
             claim_recovery_reissue,
             claim_recovery_reissue_state,
+            claim_recovery_unknown_reissue,
+            claim_recovery_unknown_reissue_state,
+            claim_recovery_unit4_reissue,
+            claim_recovery_unit4_reissue_state,
             bitcoin_approval,
             bitcoin_reservations,
             funding,
@@ -3283,6 +3428,27 @@ impl WalletStore {
         }
         Ok(())
     }
+}
+
+/// The whole monitor selector runs on one immutable selected DATA reader.
+/// Current action authority and clocks remain the live backend's obligation.
+pub(crate) fn swap_monitor_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    trade: &Id,
+) -> Result<Option<crate::swap_monitor::MonitorData>> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    let row = data.swap_monitor_rows(trade)?;
+    if row
+        .as_ref()
+        .and_then(|row| row.recovery_completion.as_ref())
+        .is_some_and(|grant| grant.authority.wallet != wallet)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(row)
 }
 
 #[cfg(test)]

@@ -26,6 +26,8 @@ const SWAP_CLAIM_REISSUE: &[u8] = b"p/swap-claim-proof-recovery-reissue/";
 const SWAP_CLAIM_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-reissue-state/";
 const SWAP_CLAIM_UNKNOWN_REISSUE: &[u8] = b"p/swap-claim-proof-recovery-unknown-reissue/";
 const SWAP_CLAIM_UNKNOWN_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-unknown-reissue-state/";
+const SWAP_CLAIM_UNIT4_REISSUE: &[u8] = b"p/swap-claim-proof-recovery-unit4-reissue/";
+const SWAP_CLAIM_UNIT4_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-unit4-reissue-state/";
 pub(crate) const ROTATION_RECOVERY_COMMAND: &str = "cfc4740bc9c41ebc24d075b3e9b4b1f7";
 pub(crate) const ROTATION_RECOVERY_NATIVE: &str =
     "06aa4c12a272f258c00a02074e113f3fca1e3da2e0bad0eca188c2dc5b47dfc8";
@@ -214,6 +216,13 @@ pub(crate) enum OwnerProofRecoveryRequest {
         grant: SwapClaimRecoveryGrant,
         query_report_sha256: Id,
     },
+    /// One separately authorized fixed Unit4 child of the actual consumed
+    /// Unit3 UNKNOWN grant, never a variable retry chain.
+    SwapClaimUnit4Reissue {
+        predecessor: SwapClaimRecoveryGrant,
+        grant: SwapClaimRecoveryGrant,
+        query_report_sha256: Id,
+    },
     Initial(OwnerAuthorizedProofRecovery),
     StartupReissue {
         predecessor: OwnerAuthorizedProofRecovery,
@@ -274,6 +283,9 @@ impl SwapClaimRecoveryGrant {
     fn validate_unknown_reissue(&self, previous: &Self) -> Result<()> {
         // Separate owner amendment accepts UNKNOWN; it authorizes only this
         // unchanged request/preparation and independently selected current head.
+        self.validate_same_original_successor(previous)
+    }
+    fn validate_unit4_reissue(&self, previous: &Self) -> Result<()> {
         self.validate_same_original_successor(previous)
     }
     fn validate_same_original_successor(&self, previous: &Self) -> Result<()> {
@@ -349,7 +361,7 @@ impl SwapClaimRecoveryReissue {
             .validate_startup_reissue(&self.predecessor)
     }
 }
-/// One final retained successor of the first child, never a variable retry chain.
+/// Fixed Unit3 retained successor of the first child, never a variable retry chain.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SwapClaimRecoveryUnknownReissue {
@@ -372,6 +384,29 @@ impl SwapClaimRecoveryUnknownReissue {
             .validate_unknown_reissue(&self.predecessor)
     }
 }
+/// One fixed Unit4 child of Unit3, preserving all predecessor records and modes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SwapClaimRecoveryUnit4Reissue {
+    pub ordinal: u8,
+    pub predecessor: SwapClaimRecoveryGrant,
+    pub query_report_sha256: Id,
+    pub consumed: SwapClaimRecoveryConsumed,
+}
+impl SwapClaimRecoveryUnit4Reissue {
+    pub(super) fn check_snapshot(&self, previous: &SwapClaimRecoveryUnknownReissue) -> Result<()> {
+        self.consumed.check_snapshot()?;
+        if self.ordinal != 4
+            || self.query_report_sha256 == [0; 32]
+            || self.predecessor != previous.consumed.grant
+        {
+            return Err(WalletError::History);
+        }
+        self.consumed
+            .grant
+            .validate_unit4_reissue(&self.predecessor)
+    }
+}
 impl SwapClaimRecoveryConsumed {
     pub(super) fn check_snapshot(&self) -> Result<()> {
         self.grant.validate()?;
@@ -382,6 +417,9 @@ impl SwapClaimRecoveryConsumed {
     }
 }
 impl SwapClaimRecoveryState {
+    pub(super) fn enabled(&self) -> bool {
+        self.mode == crate::swap_monitor::Mode::Enabled
+    }
     pub(super) fn check_snapshot(&self, consumed: &SwapClaimRecoveryConsumed) -> Result<()> {
         if self.grant_digest != consumed.grant.digest()? {
             return Err(WalletError::History);
@@ -784,7 +822,10 @@ impl WalletStore {
         let context = head.expected_context().clone();
         self.owner_recovery_preparation_data(command, native, &context, wallet)
     }
-    fn check_workflow_audit_context(&self, expected: &cec_abci::joint_head::Context) -> Result<()> {
+    pub(super) fn check_workflow_audit_context(
+        &self,
+        expected: &cec_abci::joint_head::Context,
+    ) -> Result<()> {
         let context = self.workflow_context()?;
         if context.network != expected.network
             || context.config != expected.config
@@ -1214,6 +1255,41 @@ impl WalletStore {
             _ => Err(WalletError::History),
         }
     }
+    pub(crate) fn pndr_swap_claim_recovery_unit4_reissue(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<(SwapClaimRecoveryUnit4Reissue, SwapClaimRecoveryState)>> {
+        self.ensure_committed()?;
+        let row: Option<SwapClaimRecoveryUnit4Reissue> =
+            self.optional(&key(SWAP_CLAIM_UNIT4_REISSUE, native))?;
+        let state: Option<SwapClaimRecoveryState> =
+            self.optional(current_key(SWAP_CLAIM_UNIT4_REISSUE_STATE, native)?.as_bytes())?;
+        match (row, state) {
+            (None, None) => Ok(None),
+            (Some(row), Some(state)) => {
+                let (original, original_state) = self
+                    .pndr_swap_claim_recovery_unknown_reissue(native)?
+                    .ok_or(WalletError::History)?;
+                row.check_snapshot(&original)?;
+                state.check_snapshot(&row.consumed)?;
+                if original_state.mode != crate::swap_monitor::Mode::Enabled
+                    || row.consumed.grant.base.binding.native_command != *native
+                {
+                    return Err(WalletError::History);
+                }
+                // Original preparation joins already authenticate immutable
+                // request/intent/dispatch. New clocks and live economic state
+                // are checked at effects, never while auditing consumed DATA.
+                self.swap_claim_recovery_projection(
+                    row.consumed.grant.trade,
+                    row.consumed.grant.prior_completion_digest,
+                    &row.consumed.grant.completion,
+                )?;
+                Ok(Some((row, state)))
+            }
+            _ => Err(WalletError::History),
+        }
+    }
     pub(crate) fn pndr_swap_claim_recovery(
         &mut self,
         native: &Id,
@@ -1252,14 +1328,17 @@ impl WalletStore {
     ) -> Result<SwapClaimRecoveryData> {
         // Each child getter validates all its predecessors. Stop after the
         // first present lineage so its preparation is authenticated only once.
-        let (consumed, reissued) =
-            if let Some((row, state)) = self.pndr_swap_claim_recovery_unknown_reissue(native)? {
-                (Some((row.consumed, state)), true)
-            } else if let Some((row, state)) = self.pndr_swap_claim_recovery_reissue(native)? {
-                (Some((row.consumed, state)), true)
-            } else {
-                (self.pndr_swap_claim_recovery_original(native)?, false)
-            };
+        let (consumed, reissued) = if let Some((row, state)) =
+            self.pndr_swap_claim_recovery_unit4_reissue(native)?
+        {
+            (Some((row.consumed, state)), true)
+        } else if let Some((row, state)) = self.pndr_swap_claim_recovery_unknown_reissue(native)? {
+            (Some((row.consumed, state)), true)
+        } else if let Some((row, state)) = self.pndr_swap_claim_recovery_reissue(native)? {
+            (Some((row.consumed, state)), true)
+        } else {
+            (self.pndr_swap_claim_recovery_original(native)?, false)
+        };
         if let Some((row, _)) = consumed.as_ref()
             && expected_wallet.is_some_and(|wallet| row.grant.completion.authority.wallet != wallet)
         {
@@ -1446,6 +1525,110 @@ impl WalletStore {
             consumed: RecoveryConsumed::SwapClaim(consumed),
         })
     }
+    pub(crate) fn pndr_reissue_swap_claim_unit4(
+        &mut self,
+        predecessor: &SwapClaimRecoveryGrant,
+        grant: SwapClaimRecoveryGrant,
+        query_report_sha256: Id,
+    ) -> Result<OwnerRecoveryPermit> {
+        self.check_native_writable()?;
+        grant.validate_unit4_reissue(predecessor)?;
+        if query_report_sha256 == [0; 32] {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let native = grant.base.binding.native_command;
+        let (previous, state) = self
+            .pndr_swap_claim_recovery_unknown_reissue(&native)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if previous.consumed.grant != *predecessor
+            || state.mode != crate::swap_monitor::Mode::Enabled
+            || self
+                .pndr_swap_claim_recovery_unit4_reissue(&native)?
+                .is_some()
+            || self
+                .joint_head()?
+                .wallet_identity()
+                .map_err(|_| WalletError::History)?
+                != grant.completion.authority.wallet
+            || self.pndr_swap_claim_recovery_binding(grant.base.binding.command, native)?
+                != grant.base.binding
+            || grant.completion.local_remaining().is_none()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let projected = self.swap_claim_recovery_projection(
+            grant.trade,
+            grant.prior_completion_digest,
+            &grant.completion,
+        )?;
+        if projected.mode != crate::swap_monitor::Mode::Enabled {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_native_writable()?;
+        if self.pndr_swap_claim_recovery_binding(grant.base.binding.command, native)?
+            != grant.base.binding
+            || grant.completion.local_remaining().is_none()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.select_swap_claim_unit4(predecessor, grant, query_report_sha256)
+    }
+    fn select_swap_claim_unit4(
+        &mut self,
+        predecessor: &SwapClaimRecoveryGrant,
+        grant: SwapClaimRecoveryGrant,
+        query_report_sha256: Id,
+    ) -> Result<OwnerRecoveryPermit> {
+        grant.validate_unit4_reissue(predecessor)?;
+        if query_report_sha256 == [0; 32] {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let native = grant.base.binding.native_command;
+        let (original, state) = self
+            .pndr_swap_claim_recovery_unknown_reissue(&native)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if original.consumed.grant != *predecessor
+            || state.mode != crate::swap_monitor::Mode::Enabled
+            || self
+                .pndr_swap_claim_recovery_unit4_reissue(&native)?
+                .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let consumed = SwapClaimRecoveryConsumed {
+            grant,
+            proof_timeout_seconds: 1800,
+            attempt_timeout_seconds: 7200,
+        };
+        let row = SwapClaimRecoveryUnit4Reissue {
+            ordinal: 4,
+            query_report_sha256,
+            predecessor: predecessor.clone(),
+            consumed: consumed.clone(),
+        };
+        let state = SwapClaimRecoveryState {
+            grant_digest: consumed.grant.digest()?,
+            mode: crate::swap_monitor::Mode::Enabled,
+        };
+        let mut batch = self.batch();
+        batch.retained(key(SWAP_CLAIM_UNIT4_REISSUE, &native), &row)?;
+        batch.current(
+            current_key(SWAP_CLAIM_UNIT4_REISSUE_STATE, &native)?,
+            &state,
+        )?;
+        // All slow lineage/current-binding work precedes this final expiry
+        // check. commit retains the engine's fresh writable/current boundary.
+        if row.consumed.grant.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.commit(batch)?;
+        if self.pndr_swap_claim_recovery(&native)?.as_ref() != Some(&(consumed.clone(), state)) {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(OwnerRecoveryPermit {
+            consumed: RecoveryConsumed::SwapClaim(consumed),
+        })
+    }
     pub(crate) fn pndr_consume_swap_claim_recovery(
         &mut self,
         grant: SwapClaimRecoveryGrant,
@@ -1553,6 +1736,11 @@ impl WalletStore {
         state.mode = row.mode;
         let mut batch = self.batch();
         let state_namespace = if self
+            .pndr_swap_claim_recovery_unit4_reissue(&row.native_command)?
+            .is_some()
+        {
+            SWAP_CLAIM_UNIT4_REISSUE_STATE
+        } else if self
             .pndr_swap_claim_recovery_unknown_reissue(&row.native_command)?
             .is_some()
         {
@@ -3010,6 +3198,60 @@ impl WalletStore {
             reissued.remove(&native);
         }
 
+        let reissues = self.engine.prefix(
+            SWAP_CLAIM_UNIT4_REISSUE,
+            None,
+            65,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        let reissue_states = self.engine.prefix(
+            CurrentIndexKey::new(SWAP_CLAIM_UNIT4_REISSUE_STATE)?.as_bytes(),
+            None,
+            65,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if reissues.next.is_some()
+            || reissue_states.next.is_some()
+            || reissues.rows.len() > 64
+            || reissues.rows.len() != reissue_states.rows.len()
+        {
+            return Err(WalletError::History);
+        }
+        let mut reissued = std::collections::BTreeSet::new();
+        for (k, raw) in reissues.rows {
+            let row: SwapClaimRecoveryUnit4Reissue = decode(&raw)?;
+            let native = row.consumed.grant.base.binding.native_command;
+            if k != key(SWAP_CLAIM_UNIT4_REISSUE, &native)
+                || row.consumed.grant.completion.authority.wallet != wallet
+                || !reissued.insert(native)
+                || self
+                    .pndr_swap_claim_recovery_unit4_reissue(&native)?
+                    .is_none()
+            {
+                return Err(WalletError::History);
+            }
+        }
+        for (k, raw) in reissue_states.rows {
+            let state: SwapClaimRecoveryState = decode(&raw)?;
+            let native = reissued
+                .iter()
+                .find(|native| {
+                    current_key(SWAP_CLAIM_UNIT4_REISSUE_STATE, native)
+                        .is_ok_and(|key| key.as_bytes() == k)
+                })
+                .copied()
+                .ok_or(WalletError::History)?;
+            if self
+                .pndr_swap_claim_recovery_unit4_reissue(&native)?
+                .as_ref()
+                .map(|(_, current)| current)
+                != Some(&state)
+            {
+                return Err(WalletError::History);
+            }
+            reissued.remove(&native);
+        }
+
         Ok(())
     }
 }
@@ -3097,6 +3339,37 @@ pub(crate) mod tests {
             rows[index].1 = encode(&row)?.to_vec();
             rows[state_index].1 = encode(&state)?.to_vec();
         }
+        if fault == 5 {
+            // Change only this disposable encrypted DATA snapshot to a valid
+            // expired Unit4 clock. Retained live rows and permits stay intact.
+            let index = rows
+                .iter()
+                .position(|(key, _)| key.starts_with(SWAP_CLAIM_UNIT4_REISSUE))
+                .ok_or(WalletError::Request)?;
+            let mut row: SwapClaimRecoveryUnit4Reissue = decode(&rows[index].1)?;
+            row.consumed.grant.completion.action_deadline_monotonic_ns =
+                row.consumed.grant.completion.started_monotonic_ns + 1;
+            row.consumed.grant.completion.bounds.deadline_unix =
+                row.consumed.grant.completion.bounds.start_unix + 1;
+            row.consumed
+                .grant
+                .validate_unit4_reissue(&row.predecessor)?;
+            assert!(row.consumed.grant.completion.local_remaining().is_none());
+            let native = row.consumed.grant.base.binding.native_command;
+            let state_key = current_key(SWAP_CLAIM_UNIT4_REISSUE_STATE, &native)?;
+            let state_index = rows
+                .iter()
+                .position(|(key, _)| key.as_slice() == state_key.as_bytes())
+                .ok_or(WalletError::Request)?;
+            let mut state: SwapClaimRecoveryState = decode(&rows[state_index].1)?;
+            state.grant_digest = row.consumed.grant.digest()?;
+            rows[index].1 = encode(&row)?.to_vec();
+            rows[state_index].1 = encode(&state)?.to_vec();
+        }
+        if fault == 6 {
+            // An orphan Unit4 must not hide its missing retained Unit3 parent.
+            rows.retain(|(key, _)| !key.starts_with(SWAP_CLAIM_UNKNOWN_REISSUE));
+        }
         let (directory, mut reader) = indexed_store::tests::workflow_audit_snapshot(
             encode(&store.metadata)?.to_vec(),
             wallet,
@@ -3150,7 +3423,7 @@ pub(crate) mod tests {
             claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
                 frozen.swap_claim_recovery_data(context, wallet, native)
             })?;
-        if fault != 4 {
+        if fault != 4 && fault != 5 {
             // The fresh-selected DATA result must preserve every consumed and
             // mode field, not merely report matching presence booleans.
             let expected = store.swap_claim_recovery_data_rows(native, Some(wallet))?;
@@ -3169,6 +3442,137 @@ pub(crate) mod tests {
             assert!(reissued);
         }
         Ok((row.is_some(), reissued))
+    }
+    fn claim_monitor_frozen_case(
+        store: &mut WalletStore,
+        wallet: Id,
+        trade: &Id,
+        fault: u8,
+    ) -> Result<Option<crate::swap_monitor::MonitorData>> {
+        let row = claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+            frozen.swap_monitor_data(context, wallet, trade)
+        })?;
+        if fault == 0 {
+            assert!(row == store.swap_monitor(trade)?);
+        }
+        Ok(row)
+    }
+    fn claim_recovery_snapshot_case(
+        store: &mut WalletStore,
+        trade: &crate::wallet_store::swap_owner_store::TradeData,
+        native: Id,
+    ) {
+        use crate::wallet_store::swap_owner_store::{NativeRecoveryCommand, NativeRecoveryState};
+        fn json<T: Serialize>(row: &T) -> String {
+            cec_api::encode(&serde_json::to_vec(row).unwrap())
+        }
+        let intent = store.intent_data(&native).unwrap();
+        let command = NativeRecoveryCommand {
+            command: native,
+            request: json(&store.pndr_send_request(&native).unwrap().unwrap()),
+            intent: json(&intent),
+            workflow: json(&store.pndr_workflow_native_operation(native).unwrap()),
+            intent_state: json(&store.intent_state(&native).unwrap()),
+            outbox: json(&store.pndr_outbox(&native).unwrap()),
+            reservation: store
+                .optional(&key(b"p/swap-consumption/", &native))
+                .unwrap(),
+            exposure: store.optional(&key(b"p/swap-exposure/", &native)).unwrap(),
+            input_locks: intent
+                .inputs
+                .iter()
+                .map(|nf| json(&store.lock_data(nf).unwrap()))
+                .collect(),
+            proof_dispatched: store.pndr_workflow_proof_dispatched(&native).unwrap(),
+        };
+        let (original, original_state) = store
+            .pndr_swap_claim_recovery_original(&native)
+            .unwrap()
+            .unwrap();
+        let (first, first_state) = store
+            .pndr_swap_claim_recovery_reissue(&native)
+            .unwrap()
+            .unwrap();
+        let (unit3, unit3_state) = store
+            .pndr_swap_claim_recovery_unknown_reissue(&native)
+            .unwrap()
+            .unwrap();
+        let (unit4, unit4_state) = store
+            .pndr_swap_claim_recovery_unit4_reissue(&native)
+            .unwrap()
+            .unwrap();
+        // Structural snapshot DATA from the existing component, not a native
+        // checkpoint or a current provider/writer qualification.
+        let snapshot = NativeRecoveryState {
+            schema: "cec-swap-native-recovery-state-v1".into(),
+            owner: trade.owner,
+            generation: store.generation(),
+            native_head: [127; 32],
+            observed_floor: store.metadata.observed_floor.clone(),
+            private_floor: store.metadata.private_floor.clone(),
+            trade: trade.clone(),
+            approval: trade.approval_data(),
+            handoff: store.swap_handoff(&trade.id).unwrap(),
+            external: store
+                .required(&key(b"p/swap-external-history/", &trade.id))
+                .unwrap(),
+            monitor_enrollment: store.optional(&key(b"p/swap-monitor/", &trade.id)).unwrap(),
+            monitor: store.swap_monitor_original(&trade.id).unwrap(),
+            monitor_successor_enrollment: store
+                .optional(&key(b"p/swap-monitor-successor/", &trade.id))
+                .unwrap(),
+            monitor_successor: store.swap_monitor_successor(&trade.id).unwrap(),
+            public_preimage: store.swap_public_preimage(&native).unwrap(),
+            monitor_completion_enrollment: store
+                .optional(&key(b"p/swap-monitor-completion/", &trade.id))
+                .unwrap(),
+            monitor_completion: store.swap_monitor_completion(&trade.id).unwrap(),
+            claim_recovery: Some(original),
+            claim_recovery_state: Some(original_state),
+            claim_recovery_reissue: Some(first),
+            claim_recovery_reissue_state: Some(first_state),
+            claim_recovery_unknown_reissue: Some(unit3),
+            claim_recovery_unknown_reissue_state: Some(unit3_state),
+            claim_recovery_unit4_reissue: Some(unit4.clone()),
+            claim_recovery_unit4_reissue_state: Some(unit4_state.clone()),
+            bitcoin_approval: None,
+            bitcoin_reservations: vec![],
+            funding: vec![],
+            commands: vec![command],
+        };
+        let raw = snapshot.canonical_bytes().unwrap();
+        let reopened = NativeRecoveryState::from_canonical(&raw).unwrap();
+        assert!(reopened.claim_recovery_unit4_reissue.as_ref() == Some(&unit4));
+        assert!(reopened.claim_recovery_unit4_reissue_state.as_ref() == Some(&unit4_state));
+        assert_eq!(
+            reopened.canonical_bytes().unwrap().as_slice(),
+            raw.as_slice()
+        );
+        for fault in 0..4 {
+            let mut broken = reopened.clone();
+            match fault {
+                0 => broken.claim_recovery_unknown_reissue = None,
+                1 => broken.claim_recovery_unit4_reissue_state = None,
+                2 => {
+                    broken
+                        .claim_recovery_unit4_reissue
+                        .as_mut()
+                        .unwrap()
+                        .predecessor
+                        .base
+                        .binding
+                        .preparation[0] ^= 1
+                }
+                _ => {
+                    broken
+                        .claim_recovery_unknown_reissue_state
+                        .as_mut()
+                        .unwrap()
+                        .mode = crate::swap_monitor::Mode::Paused
+                }
+            }
+            assert!(broken.validate().is_err());
+        }
     }
     pub(crate) fn claim_recovery_data_case(
         store: &mut WalletStore,
@@ -3627,12 +4031,187 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(encode(&unchanged_first).unwrap(), first_child_bytes);
         assert_eq!(encode(&unchanged_mode).unwrap(), first_mode_bytes);
-        let reissued = final_permit;
-        let replacement = final_grant;
+        // Unit4 is one fixed append-only child of this actual Unit3 grant.
+        // A fresh UNKNOWN query is a binding, never a zero-worker assertion.
+        let unit3_bytes = encode(&final_row).unwrap();
+        let unit3_mode_bytes = encode(&final_mode).unwrap();
+        let mut unit4_grant = final_grant.clone();
+        unit4_grant.base.binding.source_head = [121; 32];
+        unit4_grant.base.owner_decision_sha256 = [122; 32];
+        unit4_grant.base.evidence_sha256 = [123; 32];
+        unit4_grant.base.failed_actor_sha256 = [124; 32];
+        unit4_grant.completion.supplement = [125; 32];
+        unit4_grant.completion.started_monotonic_ns += 1;
+        unit4_grant.completion.action_deadline_monotonic_ns += 1;
+        unit4_grant.completion.bounds.start_unix += 1;
+        unit4_grant.completion.bounds.deadline_unix += 1;
+        unit4_grant.validate_unit4_reissue(&final_grant).unwrap();
+        assert!(
+            store
+                .pndr_reissue_swap_claim_unit4(&final_grant, unit4_grant.clone(), [126; 32])
+                .is_err()
+        );
+        let mut expired = unit4_grant.clone();
+        expired.completion.action_deadline_monotonic_ns =
+            expired.completion.started_monotonic_ns + 1;
+        expired.completion.bounds.deadline_unix = expired.completion.bounds.start_unix + 1;
+        assert!(expired.completion.local_remaining().is_none());
+        assert!(
+            store
+                .select_swap_claim_unit4(&final_grant, expired, [126; 32])
+                .is_err()
+        );
+        assert!(
+            store
+                .pndr_swap_claim_recovery_unit4_reissue(&native)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .select_swap_claim_unit4(&final_grant, unit4_grant.clone(), [0; 32])
+                .is_err()
+        );
+        assert!(
+            store
+                .select_swap_claim_unit4(&replacement, unit4_grant.clone(), [126; 32])
+                .is_err()
+        );
+        let unit4_permit = store
+            .select_swap_claim_unit4(&final_grant, unit4_grant.clone(), [126; 32])
+            .unwrap();
+        let (unit4_row, unit4_mode) = store
+            .pndr_swap_claim_recovery_unit4_reissue(&native)
+            .unwrap()
+            .unwrap();
+        unit4_row.check_snapshot(&final_row).unwrap();
+        claim_recovery_snapshot_case(store, trade, native);
+        assert!(
+            store
+                .pndr_check_owner_recovery_permit(&final_permit, &operation)
+                .is_err()
+        );
+        assert!(claim_permit_frozen_case(store, &final_permit, &operation, 0).is_err());
+        store
+            .pndr_check_owner_recovery_permit(&unit4_permit, &operation)
+            .unwrap();
+        claim_permit_frozen_case(store, &unit4_permit, &operation, 0).unwrap();
+        for fault in 0..4 {
+            let result = claim_presence_frozen_case(store, wallet, &native, fault);
+            let monitor = claim_monitor_frozen_case(store, wallet, &trade.id, fault);
+            if fault == 0 {
+                assert_eq!(result.unwrap(), (true, true));
+                assert!(monitor.unwrap().is_some());
+            } else {
+                assert!(result.is_err());
+                assert!(monitor.is_err());
+            }
+        }
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 5).unwrap(),
+            (true, true)
+        );
+        assert!(
+            claim_monitor_frozen_case(store, wallet, &trade.id, 5)
+                .unwrap()
+                .unwrap()
+                .recovery_completion
+                .unwrap()
+                .local_remaining()
+                .is_none()
+        );
+        assert!(claim_permit_frozen_case(store, &unit4_permit, &operation, 5).is_err());
+        assert!(claim_presence_frozen_case(store, wallet, &native, 6).is_err());
+        assert!(claim_monitor_frozen_case(store, wallet, &trade.id, 6).is_err());
+        assert!(
+            store
+                .select_swap_claim_unit4(&final_grant, unit4_grant.clone(), [126; 32])
+                .is_err()
+        );
+        let mut crossed = unit4_row.clone();
+        crossed.ordinal = 5;
+        assert!(crossed.check_snapshot(&final_row).is_err());
+        crossed = unit4_row.clone();
+        crossed.query_report_sha256 = [0; 32];
+        assert!(crossed.check_snapshot(&final_row).is_err());
+        crossed = unit4_row.clone();
+        crossed.predecessor = replacement.clone();
+        assert!(crossed.check_snapshot(&final_row).is_err());
+        for bad_state in [None, Some(final_mode.clone())] {
+            let mut batch = store.batch();
+            if let Some(state) = bad_state {
+                batch
+                    .current(
+                        current_key(SWAP_CLAIM_UNIT4_REISSUE_STATE, &native).unwrap(),
+                        &state,
+                    )
+                    .unwrap();
+            } else {
+                batch
+                    .removed
+                    .push(current_key(SWAP_CLAIM_UNIT4_REISSUE_STATE, &native).unwrap());
+            }
+            store.commit(batch).unwrap();
+            assert!(store.pndr_swap_claim_recovery(&native).is_err());
+            assert!(claim_presence_frozen_case(store, wallet, &native, 0).is_err());
+        }
+        let mut restore = store.batch();
+        restore
+            .current(
+                current_key(SWAP_CLAIM_UNIT4_REISSUE_STATE, &native).unwrap(),
+                &unit4_mode,
+            )
+            .unwrap();
+        store.commit(restore).unwrap();
+        let mut paused_unit3 = final_mode.clone();
+        paused_unit3.mode = crate::swap_monitor::Mode::Paused;
+        let mut batch = store.batch();
+        batch
+            .current(
+                current_key(SWAP_CLAIM_UNKNOWN_REISSUE_STATE, &native).unwrap(),
+                &paused_unit3,
+            )
+            .unwrap();
+        store.commit(batch).unwrap();
+        assert!(store.pndr_swap_claim_recovery(&native).is_err());
+        let mut restore = store.batch();
+        restore
+            .current(
+                current_key(SWAP_CLAIM_UNKNOWN_REISSUE_STATE, &native).unwrap(),
+                &final_mode,
+            )
+            .unwrap();
+        store.commit(restore).unwrap();
+        let (still_unit3, still_unit3_mode) = store
+            .pndr_swap_claim_recovery_unknown_reissue(&native)
+            .unwrap()
+            .unwrap();
+        assert_eq!(encode(&still_unit3).unwrap(), unit3_bytes);
+        assert_eq!(encode(&still_unit3_mode).unwrap(), unit3_mode_bytes);
+        let (still_first, still_first_mode) = store
+            .pndr_swap_claim_recovery_reissue(&native)
+            .unwrap()
+            .unwrap();
+        assert_eq!(encode(&still_first).unwrap(), first_child_bytes);
+        assert_eq!(encode(&still_first_mode).unwrap(), first_mode_bytes);
+        let (still_original, still_original_mode) = store
+            .pndr_swap_claim_recovery_original(&native)
+            .unwrap()
+            .unwrap();
+        assert_eq!(encode(&still_original).unwrap(), original_bytes);
+        assert_eq!(encode(&still_original_mode).unwrap(), original_state_bytes);
+        let reissued = unit4_permit;
+        let replacement = unit4_grant;
         let mut projected = store.swap_monitor(&trade.id).unwrap().unwrap();
         assert!(projected.recovery_completion.as_ref() == Some(&replacement.completion));
         projected.mode = crate::swap_monitor::Mode::Paused;
         store.retain_swap_monitor(&projected).unwrap();
+        assert!(
+            claim_monitor_frozen_case(store, wallet, &trade.id, 0)
+                .unwrap()
+                .as_ref()
+                == Some(&projected)
+        );
         assert_eq!(
             store.pndr_swap_claim_recovery_presence(&native).unwrap(),
             (true, true)
@@ -3662,6 +4241,12 @@ pub(crate) mod tests {
             .unwrap();
         projected.mode = crate::swap_monitor::Mode::Revoked;
         store.retain_swap_monitor(&projected).unwrap();
+        assert!(
+            claim_monitor_frozen_case(store, wallet, &trade.id, 0)
+                .unwrap()
+                .as_ref()
+                == Some(&projected)
+        );
         assert_eq!(
             store.pndr_swap_claim_recovery_presence(&native).unwrap(),
             (true, true)
