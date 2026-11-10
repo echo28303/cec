@@ -1126,6 +1126,20 @@ impl Core {
     pub fn observe_s07_p10(source: &Path, root: &Path) -> Self {
         Self::observe_s07_prefix(source, root, 11, 12)
     }
+    /// P12's saved F11 cut and signed H12, read from public files only.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_p12(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 11, 12)
+    }
+    #[cfg(feature = "local-fault-tests")]
+    pub fn signed_replay(&self) -> &VerifiedReplay {
+        self.signed
+            .as_ref()
+            .expect("signed component")
+            .replay
+            .as_ref()
+            .unwrap()
+    }
     /// Observe the completed QN01 financial component without reopening any
     /// validator writer or producing another signature, proof or payment.
     #[cfg(feature = "local-fault-tests")]

@@ -15,18 +15,18 @@
     "bin_go_sha256": "30969f97169d7f43fe6a085873d75613adc21e30818a8c61d95bd27275df4624"
   },
   "sources_sha256": {
-    "tools/engine-observer/main.go": "2fa85f2885a66bdbeb2e7209c3d9c8b9d08d0516dc78c94136de35a75d8b22bf",
-    "tools/engine-observer/main_test.go": "142b2c12d4d2ae05b09938934094c81663f4266ca42832244f6a0cef3c64567a",
+    "tools/engine-observer/main.go": "436ed52e4884aec50225d7a207c0a72e455aff1edb6831483db89294ca5da1d6",
+    "tools/engine-observer/main_test.go": "c7129bdec246d58faf3cb39bac0837912af417a0fda984fcdbe9aa7792670114",
     "tools/engine-observer/llwr_suffix_test.go": "85276ac87ccb538c5e602b2e108fd9125a2cb9ff96691c3803b039fcb3d2258b",
     "tools/engine-observer/llwr_history_fixture_test.go": "e88f2a1937afb42a98b95d728d45bb12c8b47651c0ea4f33b41cd96a7d220c56",
     "tools/engine-observer/llwr_competing_prefix_test.go": "f432543ffcb5f2a7f6a5c6ad80bba6a1184c9b993dd4f5069b58ad3859fb6383",
     "tools/engine-observer/consensus_time_test.go": "7eefbf9777d4fc278f09e7e08107e823e9b3906a5ab3048946411b4ff778bc5f",
     "tools/engine-observer/swaps_fixture_test.go": "0202ae056350a25012f3481116eb3207b367b3e2018cdbf582391766838755a9",
-    "tools/engine-observer/s07_evidence_test.go": "c820363630d06c74ce3f27361c5fb7d456017341d7ac5541599d2f114e303bc9",
+    "tools/engine-observer/s07_evidence_test.go": "4b2ca9c0edd10f1d2e6791098dffb548169d543899dace509f8f2622db3dd471",
     "tools/engine-observer/s07_native_test.go": "5c393b5cace4a6648c88bd47580af0090b243c2f5e3e3cda8a55db6566805022",
     "tools/engine-observer/s07_terminal_native_test.go": "0e53d01a51bb7a995f17111b7f38211ed6c8a85ae5d502e726831cf6a9996d97"
   },
-  "binary_sha256": "d12e2d255a4c3a799a4298bba0d7ef27e68a43d1e99b047b8235a4d7487c2825",
+  "binary_sha256": "5d134357ec9e130bc0d3d619d3bd453b35174e9c8a1862996723752a029f5588",
   "build_flags": [
     "-p",
     "2",

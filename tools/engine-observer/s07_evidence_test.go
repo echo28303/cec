@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +30,7 @@ import (
 )
 
 // Power vectors use lexicographic genesis public-key order, as powersFor does.
-// All four original identities stay present. These are scripted COMPONENT inputs,
+// All four original identity slots stay present. These are scripted COMPONENT inputs,
 // not a live validator-set transition or a new evidence verification boundary.
 type s07BlockRequest struct {
 	Op                 string   `json:"op"`
@@ -48,16 +49,20 @@ type s07BlockRequest struct {
 }
 
 func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
-	raw, err := os.ReadFile(filepath.Join(f.root, "blocks", fmt.Sprintf("validators-%d.json", height)))
-
-	if err != nil {
-		return nil, err
+	at := height
+	if height == f.height+1 {
+		at = f.height // The signed tip already promises its successor authority.
 	}
-	var result rpctypes.ResultValidators
-	if cmtjson.Unmarshal(raw, &result) != nil || result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != len(result.Validators) || len(result.Validators) < 1 || len(result.Validators) > 4 {
+	block, _, err := s07ReadBlock(f, at)
+	if err != nil || block.Block == nil {
 		return nil, errors.New("S07_HISTORICAL_ROSTER")
 	}
-	return types.NewValidatorSet(result.Validators), nil
+	hash := block.Block.ValidatorsHash
+	if at != height {
+		hash = block.Block.NextValidatorsHash
+	}
+	set, _, err := loadNextValidatorsMode(filepath.Join(f.root, "blocks"), height, f.genesis, hash, checkKnownSubsetGenesis(f.genesis) == nil)
+	return set, err
 }
 
 func s07ReadBlock(f *s03Fixture, height int64) (*rpctypes.ResultBlock, *types.SignedHeader, error) {
@@ -247,7 +252,7 @@ func s07MaterializeEvidence(f *s03Fixture, raw []byte) (interface{}, error) {
 		return nil, errors.New("S07_MATERIALIZE_SHAPE")
 	}
 	history := newEvidenceHistory(true)
-	subset := len(f.roster.Validators) < len(f.genesis.Validators) || checkKnownSubsetGenesis(f.genesis) == nil
+	subset := checkKnownSubsetGenesis(f.genesis) == nil
 	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, subset, history); err != nil {
 		return nil, err
 	}
@@ -339,12 +344,7 @@ func s07NativeAgeContext(f *s03Fixture, history *evidenceHistory) []map[string]i
 }
 
 func s07SetForPowers(genesis *types.GenesisDoc, powers []uint64) (*types.ValidatorSet, error) {
-	for _, power := range powers {
-		if power == 0 {
-			return setForPowersMode(genesis, powers, true)
-		}
-	}
-	return setForPowers(genesis, powers)
+	return setForPowersMode(genesis, powers, checkKnownSubsetGenesis(genesis) == nil)
 }
 
 func s07WriteValidators(f *s03Fixture, height int64, vals *types.ValidatorSet) error {
@@ -384,6 +384,11 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if request.Next != nil {
 		next, err = s07SetForPowers(f.genesis, request.Next)
 		if err != nil {
+			return nil, err
+		}
+	}
+	if checkKnownSubsetGenesis(f.genesis) == nil {
+		if err := knownSubsetTransition(f.genesis, current, next); err != nil {
 			return nil, err
 		}
 	}
@@ -477,7 +482,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	}
 	f.height, f.previousID, f.previousCommit, f.previousResults, f.roster = request.Height, id, commit, types.NewResults(results).Hash(), next
 	history := newEvidenceHistory(true)
-	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, len(current.Validators) < 4 || len(next.Validators) < 4, history); err != nil {
+	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, checkKnownSubsetGenesis(f.genesis) == nil, history); err != nil {
 		return nil, err
 	}
 	return map[string]interface{}{"op": "block", "height": f.height, "block_hash_hex": hex.EncodeToString(id.Hash), "time_seconds": block.Time.Unix(), "time_nanos": block.Time.Nanosecond(), "evidence_hash_hex": digest(block.EvidenceHash), "native_evidence": history.lastRows, "native_age_context": s07NativeAgeContext(f, history)}, nil
@@ -492,7 +497,7 @@ func s07Finish(t *testing.T, f *s03Fixture, raw []byte) (interface{}, error) {
 	if llwrDecode(raw, &request) != nil || request.Op != "finish" || f.genesis == nil || f.height < 2 {
 		return nil, errors.New("S07_FINISH_SHAPE")
 	}
-	subset := len(f.roster.Validators) < len(f.genesis.Validators) || checkKnownSubsetGenesis(f.genesis) == nil
+	subset := checkKnownSubsetGenesis(f.genesis) == nil
 	genesis, blocks := filepath.Join(f.root, "engine-genesis.json"), filepath.Join(f.root, "blocks")
 	var full, suffix bytes.Buffer
 	if err := runFromMode(genesis, f.genesisSHA, blocks, f.height, nil, &full, subset); err != nil {
@@ -741,7 +746,7 @@ func TestS07NonAttributionClosureAndSharedHistory(t *testing.T) {
 		err = cmtjson.Unmarshal(raw, &result)
 		return &result, err
 	}
-	liveHistory, err := finalizedEvidenceHistory(block, f.genesis, fetch, func(int64) (*types.ValidatorSet, error) { return f.roster, nil })
+	liveHistory, err := finalizedEvidenceHistory(block, f.genesis, fetch, func(int64) (*types.ValidatorSet, error) { return f.roster, nil }, f.roster, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1488,5 +1493,276 @@ func TestS07PR01HProfileCutoverRefusesOldBinding(t *testing.T) {
 	}
 	if checkKnownSubsetGenesis(f.genesis) == nil {
 		t.Fatal("old policy accepted")
+	}
+}
+
+// Membership vectors are DATA; only the checked schema/profile chooses their
+// count rule. Every mask retains the original four lexicographic key slots.
+func TestS07P12AuthenticatedSubsetCountsAndRefusals(t *testing.T) {
+	f := s07FreshFixture(t)
+	s07SelectProfile(t, f)
+	originalApp := append([]byte(nil), f.genesis.AppState...)
+	withProfile := func(schema, profile string) *types.GenesisDoc {
+		g := *f.genesis
+		var wrapper map[string]string
+		if json.Unmarshal(originalApp, &wrapper) != nil {
+			t.Fatal("profile wrapper")
+		}
+		raw, _ := hex.DecodeString(wrapper["network_descriptor_hex"])
+		var descriptor map[string]interface{}
+		if json.Unmarshal(raw, &descriptor) != nil {
+			t.Fatal("profile descriptor")
+		}
+		descriptor["schema_version"] = schema
+		descriptor["staking"].(map[string]interface{})["local_profile_hex"] = profile
+		raw, _ = json.Marshal(descriptor)
+		wrapper["network_descriptor_hex"] = hex.EncodeToString(raw)
+		g.AppState, _ = json.Marshal(wrapper)
+		return &g
+	}
+	s07 := withProfile("cec-network-dpos-s07-core-v1", s07KnownSubsetProfile)
+	s06 := withProfile("cec-network-dpos-s06-local-v3", s06KnownSubsetProfile)
+	for _, mode := range []struct {
+		name    string
+		genesis *types.GenesisDoc
+		subset  bool
+		minimum int
+	}{{"S07", s07, true, 1}, {"S06", s06, true, 3}, {"fixed", s07, false, 4}} {
+		t.Run(mode.name, func(t *testing.T) {
+			for mask := 0; mask < 16; mask++ {
+				powers, count := make([]uint64, 4), 0
+				for i := range powers {
+					if mask&(1<<i) != 0 {
+						powers[i], count = uint64(i+1), count+1
+					}
+				}
+				set, err := setForPowersMode(mode.genesis, powers, mode.subset)
+				want := count >= mode.minimum
+				if (err == nil) != want {
+					t.Fatalf("mask %04b count %d acceptance=%t want=%t: %v", mask, count, err == nil, want, err)
+				}
+				if !want {
+					continue
+				}
+				if !reflect.DeepEqual(powersFor(mode.genesis, set), powers) {
+					t.Fatal("compacted or reordered original slots")
+				}
+				if mode.subset && knownSubsetTransition(mode.genesis, f.roster, set) != nil {
+					t.Fatal("valid original-key removal refused")
+				}
+				export := rpctypes.ResultValidators{BlockHeight: 8, Validators: set.Validators, Count: count, Total: count}
+				raw, _ := cmtjson.Marshal(export)
+				if os.WriteFile(filepath.Join(f.root, "blocks/validators-8.json"), raw, 0600) != nil {
+					t.Fatal("write count export")
+				}
+				got, _, err := loadNextValidatorsMode(filepath.Join(f.root, "blocks"), 8, mode.genesis, set.Hash(), mode.subset)
+				if err != nil || !bytes.Equal(got.Hash(), set.Hash()) {
+					t.Fatal("valid exact-height export refused", mask, err)
+				}
+				if mode.name == "S07" && count < 3 {
+					if _, _, err := loadNextValidatorsMode(filepath.Join(f.root, "blocks"), 8, s06, set.Hash(), true); err == nil {
+						t.Fatal("S07 export widened S06")
+					}
+				}
+			}
+			for _, invalid := range [][]uint64{{1, 1, 1}, {1, 1, 1, 1, 1}, {uint64(types.MaxTotalVotingPower), 1, 0, 0}} {
+				if _, err := setForPowersMode(mode.genesis, invalid, mode.subset); err == nil {
+					t.Fatal("invalid width or total power accepted")
+				}
+			}
+		})
+	}
+	for _, g := range []*types.GenesisDoc{
+		withProfile("cec-network-dpos-s07-core-v1", s06KnownSubsetProfile),
+		withProfile("cec-network-dpos-s06-local-v3", s07KnownSubsetProfile),
+		withProfile("cec-network-dpos-s07-core-v0", s07KnownSubsetProfile),
+		withProfile("cec-network-dpos-s07-core-v1", strings.Repeat("0", 64)),
+	} {
+		if _, err := setForPowersMode(g, []uint64{1, 1, 1, 1}, true); err == nil {
+			t.Fatal("untrusted schema/profile selected subset capability")
+		}
+	}
+	for _, mutate := range []func(*types.GenesisDoc){
+		func(g *types.GenesisDoc) { g.Validators = g.Validators[:3] },
+		func(g *types.GenesisDoc) { g.Validators[0].Power = 0 },
+		func(g *types.GenesisDoc) { g.Validators[1] = g.Validators[0] },
+	} {
+		g := *s07
+		g.Validators = append([]types.GenesisValidator(nil), g.Validators...)
+		mutate(&g)
+		if checkKnownSubsetGenesis(&g) == nil {
+			t.Fatal("incomplete original genesis accepted")
+		}
+	}
+	one, _ := setForPowersMode(s07, []uint64{0, 0, 0, 10}, true)
+	other, _ := setForPowersMode(s07, []uint64{0, 0, 10, 0}, true)
+	two, _ := setForPowersMode(s07, []uint64{0, 0, 10, 10}, true)
+	foreign := types.NewValidatorSet([]*types.Validator{types.NewValidator(ed25519.GenPrivKey().PubKey(), 10)})
+	for _, transition := range [][2]*types.ValidatorSet{{one, other}, {one, two}, {foreign, one}, {one, foreign}} {
+		if knownSubsetTransition(s07, transition[0], transition[1]) == nil {
+			t.Fatal("reentry, replacement or foreign original key accepted")
+		}
+	}
+	for _, name := range []string{"height", "count", "total", "hash", "foreign", "duplicate"} {
+		export := rpctypes.ResultValidators{BlockHeight: 8, Validators: two.Copy().Validators, Count: 2, Total: 2}
+		hash := two.Hash()
+		switch name {
+		case "height":
+			export.BlockHeight++
+		case "count":
+			export.Count--
+		case "total":
+			export.Total++
+		case "hash":
+			hash = one.Hash()
+		case "foreign":
+			export.Validators[0] = foreign.Validators[0]
+		case "duplicate":
+			export.Validators[1] = export.Validators[0]
+		}
+		raw, _ := cmtjson.Marshal(export)
+		if os.WriteFile(filepath.Join(f.root, "blocks/validators-8.json"), raw, 0600) != nil {
+			t.Fatal("write refusal export")
+		}
+		if _, _, err := loadNextValidatorsMode(filepath.Join(f.root, "blocks"), 8, s07, hash, true); err == nil {
+			t.Fatal("invalid S07 export accepted", name)
+		}
+	}
+}
+
+// One genuine signed COMPONENT history covers successive removals, singleton
+// duty, complete evidence ancestry, every reader lane and strict small-set quorum.
+// It carries no wallet action and makes no financial-continuation claim.
+func TestS07P12SignedSingletonReaderPaths(t *testing.T) {
+	f := s07FreshFixture(t)
+	s07SelectProfile(t, f)
+	for height, next := range [][]uint64{{0, 10, 10, 10}, {0, 0, 20, 10}, {0, 0, 0, 10}, {0, 0, 0, 10}, {0, 0, 0, 10}} {
+		request := s07BlockRequest{Op: "block", Height: int64(height + 2), Header: hex.EncodeToString(f.genesis.AppHash), Next: next}
+		if request.Height == 6 {
+			request.Evidence, request.Reference = "duplicate_vote", 5
+		}
+		raw, _ := json.Marshal(request)
+		if _, err := s07Block(f, raw); err != nil {
+			t.Fatal("signed removal", request.Height, err)
+		}
+	}
+	genesis, blocks := filepath.Join(f.root, "engine-genesis.json"), filepath.Join(f.root, "blocks")
+	response, err := s07Finish(t, f, []byte(`{"op":"finish"}`))
+	if err != nil {
+		t.Fatal("full/suffix singleton finish", err)
+	}
+	prefix := response.(map[string]interface{})["prefix"].(nativePrefix)
+	if !reflect.DeepEqual(prefix.CurrentPowers, []uint64{0, 0, 0, 10}) || !reflect.DeepEqual(prefix.NextPowers, prefix.CurrentPowers) {
+		t.Fatal("singleton slots lost", prefix)
+	}
+	var full bytes.Buffer
+	if err := runFromMode(genesis, f.genesisSHA, blocks, 6, nil, &full, true); err != nil {
+		t.Fatal(err)
+	}
+	for height := int64(2); height < 6; height++ {
+		p := llwrSuffixPrefix(t, full.Bytes(), height)
+		var suffix bytes.Buffer
+		if err := runFromMode(genesis, f.genesisSHA, blocks, 6, &p, &suffix, true); err != nil || !reflect.DeepEqual(prefix, llwrSuffixPrefix(t, suffix.Bytes(), 6)) {
+			t.Fatal("subset suffix differs", height, err)
+		}
+	}
+	if runFromMode(genesis, f.genesisSHA, blocks, 6, nil, io.Discard, false) == nil {
+		t.Fatal("fixed observer accepted exclusions")
+	}
+	for _, mutate := range []func(*nativePrefix){
+		func(p *nativePrefix) { p.GenesisSHA = strings.Repeat("0", 64) },
+		func(p *nativePrefix) { p.ChainID = "wrong-chain" },
+		func(p *nativePrefix) { p.NextValidatorsHash = strings.Repeat("0", 64) },
+		func(p *nativePrefix) { p.CurrentPowers = []uint64{10} },
+		func(p *nativePrefix) { p.NextPowers = []uint64{0, 0, 10, 0} },
+	} {
+		p := llwrSuffixPrefix(t, full.Bytes(), 5)
+		mutate(&p)
+		if runFromMode(genesis, f.genesisSHA, blocks, 6, &p, io.Discard, true) == nil {
+			t.Fatal("untrusted retained prefix accepted")
+		}
+	}
+	var closure bytes.Buffer
+	if err := verifyEvidenceClosure(genesis, f.genesisSHA, blocks, 6, &closure, true); err != nil {
+		t.Fatal("singleton evidence closure", err)
+	}
+	var batch struct {
+		Evidence []observedEvidence `json:"native_evidence"`
+	}
+	if len(closure.Bytes()) <= 16 || json.Unmarshal(closure.Bytes()[16:], &batch) != nil || len(batch.Evidence) != 1 || batch.Evidence[0].Verification == nil || batch.Evidence[0].Verification.Disposition != "verified_attributable_timely" {
+		t.Fatal("singleton proof was not genuinely verified", batch)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := ""
+		switch r.URL.Path {
+		case "/block":
+			name = "block-"
+		case "/validators":
+			name = "validators-"
+		default:
+			http.Error(w, "unavailable", 404)
+			return
+		}
+		raw, err := os.ReadFile(filepath.Join(blocks, name+r.URL.Query().Get("height")+".json"))
+		if err != nil {
+			http.Error(w, "missing", 404)
+			return
+		}
+		_, _ = w.Write(raw)
+	}))
+	defer server.Close()
+	for _, height := range []int64{4, 5, 6} {
+		result, _, err := s07ReadBlock(f, height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rosterAt := func(at int64) *types.ValidatorSet {
+			set, err := s07RosterAt(f, at)
+			if err != nil {
+				t.Fatal("authenticated roster export", at, err)
+			}
+			return set
+		}
+		current, next, last := rosterAt(height), rosterAt(height+1), rosterAt(height-1)
+		block := result.Block
+		authority, _ := json.Marshal(map[string]interface{}{"current_powers": powersFor(f.genesis, current), "next_powers": powersFor(f.genesis, next), "last_commit_powers": powersFor(f.genesis, last), "app_hash_hex": hex.EncodeToString(block.AppHash)})
+		if err := inspectFinalizedBlockMode(genesis, f.genesisSHA, server.URL, hex.EncodeToString(block.Hash()), height, block.Time.Unix(), block.Time.Nanosecond(), bytes.NewReader(authority), io.Discard, true); err != nil {
+			t.Fatal("finalized distinct current/next/last", height, err)
+		}
+		authority, _ = json.Marshal(map[string]interface{}{"current_validators": evidenceSetWire(current), "next_validators": evidenceSetWire(next), "app_hash_hex": hex.EncodeToString(block.AppHash)})
+		if err := inspectFinalizedBlockOutput(genesis, f.genesisSHA, server.URL, hex.EncodeToString(block.Hash()), height, block.Time.Unix(), block.Time.Nanosecond(), bytes.NewReader(authority), io.Discard, true, true); err != nil {
+			t.Fatal("live singleton evidence", height, err)
+		}
+	}
+	for _, tc := range []struct {
+		height int64
+		absent bool
+	}{{4, true}, {6, false}, {6, true}} {
+		path := filepath.Join(blocks, fmt.Sprintf("commit-%d.json", tc.height))
+		original, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, signed, err := s07ReadBlock(f, tc.height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.absent {
+			// At H4 the larger signer alone has exactly 2/3 of total power.
+			signed.Commit.Signatures[len(signed.Commit.Signatures)-1] = types.NewCommitSigAbsent()
+		} else {
+			signed.Commit.Signatures[0].Signature[0] ^= 1
+		}
+		raw, _ := cmtjson.Marshal(rpctypes.ResultCommit{SignedHeader: *signed, CanonicalCommit: true})
+		if os.WriteFile(path, raw, 0600) != nil {
+			t.Fatal("write refused certificate")
+		}
+		refused := runFromMode(genesis, f.genesisSHA, blocks, tc.height, nil, io.Discard, true) != nil
+		if os.WriteFile(path, original, 0600) != nil {
+			t.Fatal("restore certificate")
+		}
+		if !refused {
+			t.Fatal("small-set signature/quorum refusal missing", tc)
+		}
 	}
 }

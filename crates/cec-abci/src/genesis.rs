@@ -77,6 +77,15 @@ pub struct ApplicationGenesis {
     native_executable: Option<Arc<NativeExecutable>>,
 }
 
+/// Membership semantics selected only from a checked descriptor and the pinned
+/// observer execution capability. This is not a caller-selected count limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativePowerMode {
+    Fixed,
+    S06Subset,
+    S07Evidence,
+}
+
 #[derive(Clone, Copy)]
 enum ObserverProfile {
     Original,
@@ -1405,10 +1414,20 @@ impl ApplicationGenesis {
     pub(crate) fn native_executable(&self) -> Option<Arc<NativeExecutable>> {
         self.native_executable.clone()
     }
-    pub(crate) fn s06_subset_native(&self) -> bool {
-        self.native_executable
-            .as_ref()
-            .is_some_and(|e| e.s06_subset() || e.s07_evidence())
+    pub(crate) fn native_power_mode(&self) -> NativePowerMode {
+        match self.native_executable.as_ref() {
+            Some(executable)
+                if executable.s07_evidence() && self.ledger.descriptor().dpos_s07_core() =>
+            {
+                NativePowerMode::S07Evidence
+            }
+            Some(executable)
+                if executable.s06_subset() && self.ledger.descriptor().dpos_s06_local() =>
+            {
+                NativePowerMode::S06Subset
+            }
+            _ => NativePowerMode::Fixed,
+        }
     }
     pub fn engine_sha256(&self) -> Id {
         self.engine_sha256

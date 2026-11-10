@@ -28,6 +28,13 @@ mod p10;
 #[path = "dpos_s07_p11_tests.rs"]
 mod p11;
 
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_s07_p12_tests.rs"]
+mod p12;
+
 /// Falsifies the general emitted-move guarantee with actual funded fees and a
 /// first post-emission source event. PASS here means the defect was reproduced;
 /// no post-emission fallback or successful conversion is asserted.
@@ -2951,6 +2958,16 @@ struct Pr01HMove {
     operator_at_h1: Units,
 }
 fn prepare_pr01_h_move(root: &Path, interrupt_at_h: bool, check_formats: bool) -> Pr01HMove {
+    prepare_pr01_h_move_with_h1_cut(root, interrupt_at_h, check_formats, |_, _| {})
+}
+
+/// Read the actual settled book before H+1 rewards without another move engine.
+fn prepare_pr01_h_move_with_h1_cut(
+    root: &Path,
+    interrupt_at_h: bool,
+    check_formats: bool,
+    at_beginning_h1: impl FnOnce(&Core, &cec_ledger::staking::MoveResult),
+) -> Pr01HMove {
     let mut seeds = [[0; 32]; 3];
     for seed in &mut seeds {
         rand_core::OsRng.fill_bytes(seed);
@@ -3185,6 +3202,7 @@ fn prepare_pr01_h_move(root: &Path, interrupt_at_h: bool, check_formats: bool) -
         .backing;
     let source_basis_at_h1 = source_backing_at_h.checked_add(quote.assets).unwrap();
     assert_eq!(source_basis_at_h1, quote.source_backing);
+    at_beginning_h1(&core, &result);
     // H6 is already destination reward ownership, despite absent E and absent
     // private realization. The source's separate operator interest still earns.
     core.apply(None);

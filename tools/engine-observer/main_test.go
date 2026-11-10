@@ -720,7 +720,7 @@ func TestS06KnownSubsetVectorsTransitionsAndMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, target := range map[string]*types.ValidatorSet{"reactivation": old, "different three": other, "second removal": types.NewValidatorSet(changed.Validators[:2])} {
-		if knownSubsetTransition(changed, target) == nil {
+		if knownSubsetTransition(genesis, changed, target) == nil {
 			t.Fatal("accepted", name)
 		}
 	}

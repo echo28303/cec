@@ -1,7 +1,7 @@
 //! Independently authenticated full and bounded suffix checkpoint replay.
 //! Native continuation data has no public constructor or snapshot authority.
 use crate::{
-    genesis::{ApplicationGenesis, decode_hex},
+    genesis::{ApplicationGenesis, NativePowerMode, decode_hex},
     native::{DEFAULT_NATIVE_WAIT, NativeError, NativeProcess, VerifierPinWork},
 };
 use cec_core::{
@@ -256,13 +256,13 @@ impl NativePrefix {
         {
             return Err(ReplayError::Evidence);
         }
-        let subset = genesis.s06_subset_native();
+        let mode = genesis.native_power_mode();
         let width = genesis.ledger().descriptor().members().len();
         check_power_transition(
             &self.current_powers,
             &self.next_powers,
             width,
-            subset,
+            mode,
             self.height == 0,
         )?;
         id(&self.next_validators_hash_hex)?;
@@ -563,14 +563,18 @@ impl NativeEvidence {
         })
     }
 }
-fn check_power_vector(powers: &[u64], width: usize, subset: bool) -> Result<(), ReplayError> {
+fn check_power_vector(
+    powers: &[u64],
+    width: usize,
+    mode: NativePowerMode,
+) -> Result<(), ReplayError> {
     let active = powers.iter().filter(|power| **power != 0).count();
     if powers.len() != width
         || width == 0
-        || if subset {
-            width != 4 || !(3..=4).contains(&active)
-        } else {
-            active != width
+        || match mode {
+            NativePowerMode::S07Evidence => width != 4 || !(1..=4).contains(&active),
+            NativePowerMode::S06Subset => width != 4 || !(3..=4).contains(&active),
+            NativePowerMode::Fixed => active != width,
         }
         || powers
             .iter()
@@ -585,12 +589,12 @@ fn check_power_transition(
     current: &[u64],
     next: &[u64],
     width: usize,
-    subset: bool,
+    mode: NativePowerMode,
     initial: bool,
 ) -> Result<(), ReplayError> {
-    check_power_vector(current, width, subset)?;
-    check_power_vector(next, width, subset)?;
-    if subset
+    check_power_vector(current, width, mode)?;
+    check_power_vector(next, width, mode)?;
+    if mode != NativePowerMode::Fixed
         && (current
             .iter()
             .zip(next)
@@ -604,9 +608,9 @@ fn check_power_transition(
 fn native_powers(
     keys: &BTreeSet<Id>,
     powers: &[u64],
-    subset: bool,
+    mode: NativePowerMode,
 ) -> Result<Vec<NativePower>, ReplayError> {
-    check_power_vector(powers, keys.len(), subset)?;
+    check_power_vector(powers, keys.len(), mode)?;
     Ok(keys
         .iter()
         .zip(powers)
@@ -621,7 +625,7 @@ fn native_powers(
 fn full_width_powers(
     keys: &BTreeSet<Id>,
     active: &[NativePower],
-    subset: bool,
+    mode: NativePowerMode,
 ) -> Result<Vec<u64>, ReplayError> {
     let mut indexed = BTreeMap::new();
     for power in active {
@@ -636,7 +640,7 @@ fn full_width_powers(
         .iter()
         .map(|key| indexed.get(key).copied().unwrap_or(0))
         .collect::<Vec<_>>();
-    check_power_vector(&powers, keys.len(), subset)?;
+    check_power_vector(&powers, keys.len(), mode)?;
     Ok(powers)
 }
 // Economic authority comes from the authenticated staking scheduler, never an
@@ -766,20 +770,20 @@ pub(crate) fn inspect_finalized_native(
         .iter()
         .map(|member| member.comet_public_key)
         .collect::<BTreeSet<_>>();
-    let subset = genesis.s06_subset_native();
-    let current_full = full_width_powers(&keys, &current, subset)?;
-    let next_full = full_width_powers(&keys, &next, subset)?;
+    let mode = genesis.native_power_mode();
+    let current_full = full_width_powers(&keys, &current, mode)?;
+    let next_full = full_width_powers(&keys, &next, mode)?;
     check_power_transition(
         &current_full,
         &next_full,
         keys.len(),
-        subset,
+        mode,
         context.height == 1,
     )?;
     let last_full = if last.is_empty() {
         Vec::new()
     } else {
-        full_width_powers(&keys, &last, subset)?
+        full_width_powers(&keys, &last, mode)?
     };
     let input = serde_json::to_vec(&serde_json::json!({
         "current_powers": current_full,
@@ -1055,12 +1059,12 @@ pub(crate) fn replay_batch_controlled(
                 current: native_powers(
                     &wanted,
                     &block.prefix.current_powers,
-                    genesis.s06_subset_native(),
+                    genesis.native_power_mode(),
                 )?,
                 next: native_powers(
                     &wanted,
                     &block.prefix.next_powers,
-                    genesis.s06_subset_native(),
+                    genesis.native_power_mode(),
                 )?,
                 evidence_hash: id(&block.native_evidence_hash_hex)?,
                 evidence: if genesis.ledger().staking().is_some() {
@@ -1586,6 +1590,10 @@ mod accounting_tests {
 }
 
 #[cfg(test)]
+#[path = "s07_p12_observer_tests.rs"]
+mod s07_p12_observer_tests;
+
+#[cfg(test)]
 mod dpos_native_input_tests {
     use super::*;
     #[test]
@@ -1607,9 +1615,9 @@ mod dpos_native_input_tests {
                 power: 30,
             },
         ];
-        let full = full_width_powers(&keys, &active, true).unwrap();
+        let full = full_width_powers(&keys, &active, NativePowerMode::S06Subset).unwrap();
         assert_eq!(full, vec![10, 0, 30, 40]);
-        let mapped = native_powers(&keys, &full, true).unwrap();
+        let mapped = native_powers(&keys, &full, NativePowerMode::S06Subset).unwrap();
         assert_eq!(
             mapped
                 .iter()
@@ -1617,10 +1625,19 @@ mod dpos_native_input_tests {
                 .collect::<Vec<_>>(),
             vec![([1; 32], 10), ([3; 32], 30), ([4; 32], 40)]
         );
-        assert!(full_width_powers(&keys, &active, false).is_err());
-        assert!(native_powers(&keys, &full, false).is_err());
-        assert!(check_power_transition(&[10, 20, 30, 40], &full, 4, true, false).is_ok());
-        assert!(check_power_transition(&full, &full, 4, true, false).is_ok());
+        assert!(full_width_powers(&keys, &active, NativePowerMode::Fixed).is_err());
+        assert!(native_powers(&keys, &full, NativePowerMode::Fixed).is_err());
+        assert!(
+            check_power_transition(
+                &[10, 20, 30, 40],
+                &full,
+                4,
+                NativePowerMode::S06Subset,
+                false
+            )
+            .is_ok()
+        );
+        assert!(check_power_transition(&full, &full, 4, NativePowerMode::S06Subset, false).is_ok());
         for next in [
             vec![10, 20, 30, 40],
             vec![10, 20, 0, 40],
@@ -1628,16 +1645,94 @@ mod dpos_native_input_tests {
             vec![0; 4],
             vec![10, 30, 40],
         ] {
-            assert!(check_power_transition(&full, &next, 4, true, false).is_err());
+            assert!(
+                check_power_transition(&full, &next, 4, NativePowerMode::S06Subset, false).is_err()
+            );
         }
-        assert!(check_power_transition(&full, &full, 4, true, true).is_err());
+        assert!(check_power_transition(&full, &full, 4, NativePowerMode::S06Subset, true).is_err());
         let mut wrong = active.clone();
         wrong[0].consensus = [8; 32];
-        assert!(full_width_powers(&keys, &wrong, true).is_err());
+        assert!(full_width_powers(&keys, &wrong, NativePowerMode::S06Subset).is_err());
         let mut duplicate = active.clone();
         duplicate.push(active[0].clone());
-        assert!(full_width_powers(&keys, &duplicate, true).is_err());
-        assert!(native_powers(&keys, &[10, 30, 40], true).is_err());
+        assert!(full_width_powers(&keys, &duplicate, NativePowerMode::S06Subset).is_err());
+        assert!(native_powers(&keys, &[10, 30, 40], NativePowerMode::S06Subset).is_err());
+    }
+
+    #[test]
+    fn s07_nonempty_subsets_preserve_full_width_and_s06_fixed_refusals() {
+        let keys = (1..=4).map(|n| [n; 32]).collect::<BTreeSet<_>>();
+        for active in 0..=4 {
+            let powers = (0..4)
+                .map(|slot| if slot < active { 10 } else { 0 })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                check_power_vector(&powers, 4, NativePowerMode::S07Evidence).is_ok(),
+                active > 0
+            );
+            assert_eq!(
+                check_power_vector(&powers, 4, NativePowerMode::S06Subset).is_ok(),
+                active >= 3
+            );
+            assert_eq!(
+                check_power_vector(&powers, 4, NativePowerMode::Fixed).is_ok(),
+                active == 4
+            );
+            if active == 0 {
+                continue;
+            }
+            let keyed = native_powers(&keys, &powers, NativePowerMode::S07Evidence).unwrap();
+            assert_eq!(keyed.len(), active);
+            assert_eq!(
+                full_width_powers(&keys, &keyed, NativePowerMode::S07Evidence).unwrap(),
+                powers
+            );
+            assert_eq!(
+                check_power_transition(&powers, &powers, 4, NativePowerMode::S07Evidence, true)
+                    .is_ok(),
+                active == 4
+            );
+        }
+        // Other fixed consumers keep their exact roster, including singleton
+        // fixed profiles. S07 never turns its original four slots into one slot.
+        assert!(check_power_vector(&[10], 1, NativePowerMode::Fixed).is_ok());
+        assert!(check_power_vector(&[10], 1, NativePowerMode::S07Evidence).is_err());
+        for powers in [vec![10, 20], vec![0; 4], vec![u64::MAX, 1, 1, 1]] {
+            assert!(check_power_vector(&powers, 4, NativePowerMode::S07Evidence).is_err());
+        }
+        let two = [10, 0, 30, 0];
+        let singleton = [0, 0, 30, 0];
+        assert!(
+            check_power_transition(&two, &singleton, 4, NativePowerMode::S07Evidence, false)
+                .is_ok()
+        );
+        for next in [[10, 0, 30, 0], [0, 10, 0, 0], [0; 4]] {
+            assert!(
+                check_power_transition(&singleton, &next, 4, NativePowerMode::S07Evidence, false)
+                    .is_err()
+            );
+        }
+        let keyed = vec![NativePower {
+            consensus: [3; 32],
+            power: 30,
+        }];
+        assert_eq!(
+            full_width_powers(&keys, &keyed, NativePowerMode::S07Evidence).unwrap(),
+            singleton
+        );
+        let foreign = vec![NativePower {
+            consensus: [9; 32],
+            power: 30,
+        }];
+        assert!(full_width_powers(&keys, &foreign, NativePowerMode::S07Evidence).is_err());
+        assert!(
+            full_width_powers(
+                &keys,
+                &[keyed[0].clone(), keyed[0].clone()],
+                NativePowerMode::S07Evidence
+            )
+            .is_err()
+        );
     }
 
     fn opaque() -> NativeEvidence {

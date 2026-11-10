@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// Independent integer expectation: floor each quota, then largest remainder;
 /// raw origin/branch/pool IDs break ties. This computes no accepted authority.
-fn hamilton(total: u64, weights: &BTreeMap<[u8; 32], u64>) -> BTreeMap<[u8; 32], u64> {
+pub(super) fn hamilton(total: u64, weights: &BTreeMap<[u8; 32], u64>) -> BTreeMap<[u8; 32], u64> {
     let denominator: u128 = weights.values().map(|v| u128::from(*v)).sum();
     assert!(denominator > 0);
     let mut result = BTreeMap::new();
@@ -28,7 +28,7 @@ fn hamilton(total: u64, weights: &BTreeMap<[u8; 32], u64>) -> BTreeMap<[u8; 32],
     result
 }
 
-fn assert_funding(state: &cec_ledger::staking::State, height: u64) {
+pub(super) fn assert_funding(state: &cec_ledger::staking::State, height: u64) {
     let funding = state.funding_record(height).unwrap();
     let weights = state
         .authority_at(height)

@@ -263,6 +263,11 @@ collateral, original owner realization/clocks, and four-to-three exclusion/duty
 with independently authenticated F10/F11 history. It makes no wider verifier or
 whole-S07 acceptance claim.
 
+The [P12 subset and overlapping-exposure construction](dpos-s07-p12-subsets-and-exposure.md)
+aligns the authenticated S07 observer with its existing nonempty original-key
+subsets, preserving S06's three/four rule and the financial three-member gate.
+Its selected two-event history is separate from native/public activation.
+
 Current S07 state is CECSTK v14/CECMON05 with a fresh S07-H01 profile; old formats are
 rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
 Monetary decode limits bind the immutable genesis population, not the smaller

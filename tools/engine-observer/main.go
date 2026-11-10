@@ -42,8 +42,17 @@ const s07KnownSubsetProfile = "f5570084872b5ef4f400ff6c7c31aa3c9f2a15c8b7b806eee
 const s06KnownSubsetProfile = "7a2ae76220e95f0ca91ad3cd6234b697ed0b53a5502e4dc3704ba5e6bdabffde"
 
 // The reviewed execution capability is explicit, and the frozen public
-// genesis must independently select exactly this original four-key S06 cohort.
-func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
+// genesis must independently select an exact supported original four-key cohort.
+type knownSubsetCapability uint8
+
+const (
+	s06SubsetCapability knownSubsetCapability = iota + 1
+	s07EvidenceCapability
+)
+
+// The caller can select the closed subset lane, but only the authenticated
+// descriptor selects its membership rule. No count or power vector selects it.
+func subsetCapabilityFor(genesis *types.GenesisDoc) (knownSubsetCapability, error) {
 	var wrapper struct {
 		Schema     string `json:"schema_version"`
 		Descriptor string `json:"network_descriptor_hex"`
@@ -58,39 +67,82 @@ func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
 		} `json:"staking"`
 	}
 	if genesis == nil || len(genesis.Validators) != 4 || json.Unmarshal(genesis.AppState, &wrapper) != nil || wrapper.Schema != "cec-engine-app-state-nam-v1" || len(wrapper.Descriptor) > 2*1024*1024 {
-		return errors.New("S06 known-subset genesis required")
+		return 0, errors.New("known-subset four-key genesis required")
 	}
 	raw, err := hex.DecodeString(wrapper.Descriptor)
 	if err != nil || hex.EncodeToString(raw) != wrapper.Descriptor || json.Unmarshal(raw, &descriptor) != nil || len(descriptor.Roster) != 4 {
-		return errors.New("known-subset descriptor required")
+		return 0, errors.New("known-subset descriptor required")
 	}
-	if !(descriptor.Schema == "cec-network-dpos-s06-local-v3" && descriptor.Staking.Profile == s06KnownSubsetProfile) && !(descriptor.Schema == "cec-network-dpos-s07-core-v1" && descriptor.Staking.Profile == s07KnownSubsetProfile) {
-		return errors.New("S06 known-subset descriptor required")
+	var capability knownSubsetCapability
+	switch {
+	case descriptor.Schema == "cec-network-dpos-s06-local-v3" && descriptor.Staking.Profile == s06KnownSubsetProfile:
+		capability = s06SubsetCapability
+	case descriptor.Schema == "cec-network-dpos-s07-core-v1" && descriptor.Staking.Profile == s07KnownSubsetProfile:
+		capability = s07EvidenceCapability
+	default:
+		return 0, errors.New("known-subset schema/profile mismatch")
 	}
 	keys := make(map[string]bool)
+	var total int64
 	for _, member := range genesis.Validators {
-		keys[hex.EncodeToString(member.PubKey.Bytes())] = true
+		if member.PubKey == nil || member.PubKey.Type() != "ed25519" || len(member.PubKey.Bytes()) != 32 || member.Power < 1 || member.Power > types.MaxTotalVotingPower-total {
+			return 0, errors.New("invalid original genesis key/power")
+		}
+		total += member.Power
+		key := hex.EncodeToString(member.PubKey.Bytes())
+		if keys[key] {
+			return 0, errors.New("duplicate original genesis key")
+		}
+		keys[key] = true
 	}
 	for _, member := range descriptor.Roster {
 		if !keys[member.Consensus] {
-			return errors.New("S06 original genesis key mismatch")
+			return 0, errors.New("original genesis key mismatch")
 		}
 		delete(keys, member.Consensus)
 	}
 	if len(keys) != 0 {
-		return errors.New("S06 original genesis key mismatch")
+		return 0, errors.New("original genesis key mismatch")
 	}
-	return nil
+	return capability, nil
 }
 
-func knownSubsetTransition(old, next *types.ValidatorSet) error {
-	if old == nil || next == nil || len(old.Validators) < 3 || len(old.Validators) > 4 || len(next.Validators) < 3 || len(next.Validators) > len(old.Validators) {
-		return errors.New("invalid S06 known-subset transition")
+func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
+	_, err := subsetCapabilityFor(genesis)
+	return err
+}
+
+func (capability knownSubsetCapability) acceptsCount(count int) bool {
+	switch capability {
+	case s06SubsetCapability:
+		return count >= 3 && count <= 4
+	case s07EvidenceCapability:
+		return count >= 1 && count <= 4
+	default:
+		return false
+	}
+}
+
+func knownSubsetTransition(genesis *types.GenesisDoc, old, next *types.ValidatorSet) error {
+	capability, err := subsetCapabilityFor(genesis)
+	if err != nil {
+		return err
+	}
+	if old == nil || next == nil || !capability.acceptsCount(len(old.Validators)) || !capability.acceptsCount(len(next.Validators)) || len(next.Validators) > len(old.Validators) {
+		return errors.New("invalid known-subset transition")
+	}
+	// Historical live-RPC sets also enter here. Bind every key and power back
+	// to its original slot before checking monotonic exclusion.
+	for _, set := range []*types.ValidatorSet{old, next} {
+		original, err := setForPowersMode(genesis, powersFor(genesis, set), true)
+		if err != nil || !bytes.Equal(original.Hash(), set.Hash()) {
+			return errors.New("known-subset original key/power mismatch")
+		}
 	}
 	for _, member := range next.Validators {
 		_, prior := old.GetByAddress(member.Address)
 		if prior == nil || !bytes.Equal(prior.PubKey.Bytes(), member.PubKey.Bytes()) {
-			return errors.New("S06 removed genesis key cannot return")
+			return errors.New("removed genesis key cannot return")
 		}
 	}
 	return nil
@@ -311,12 +363,15 @@ func prefixStateMode(prefix nativePrefix, genesis *types.GenesisDoc, validators 
 	if err != nil || prefix.ValidatorsHash != hex.EncodeToString(current.Hash()) {
 		return empty, time.Time{}, nil, errors.New("invalid prefix current authority")
 	}
+	if prefix.Height == 1 && !bytes.Equal(current.Hash(), validators.Hash()) {
+		return empty, time.Time{}, nil, errors.New("prefix initial authority differs from genesis")
+	}
 	next, err := setForPowersMode(genesis, prefix.NextPowers, subset)
 	if err != nil || prefix.NextValidatorsHash != hex.EncodeToString(next.Hash()) {
 		return empty, time.Time{}, nil, errors.New("invalid prefix next authority")
 	}
 	if subset {
-		if err := knownSubsetTransition(current, next); err != nil {
+		if err := knownSubsetTransition(genesis, current, next); err != nil {
 			return empty, time.Time{}, nil, err
 		}
 	}
@@ -354,8 +409,11 @@ func setForPowers(genesis *types.GenesisDoc, powers []uint64) (*types.ValidatorS
 	return setForPowersMode(genesis, powers, false)
 }
 func setForPowersMode(genesis *types.GenesisDoc, powers []uint64, subset bool) (*types.ValidatorSet, error) {
+	var capability knownSubsetCapability
 	if subset {
-		if err := checkKnownSubsetGenesis(genesis); err != nil {
+		var err error
+		capability, err = subsetCapabilityFor(genesis)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -375,8 +433,8 @@ func setForPowersMode(genesis *types.GenesisDoc, powers []uint64, subset bool) (
 		total += power
 		vals = append(vals, types.NewValidator(key.PubKey, int64(power)))
 	}
-	if subset && len(vals) < 3 {
-		return nil, errors.New("S06 requires at least three original validators")
+	if subset && !capability.acceptsCount(len(vals)) {
+		return nil, errors.New("active original validator count refused by schema/profile")
 	}
 	return types.NewValidatorSet(vals), nil
 }
@@ -387,6 +445,14 @@ func loadNextValidatorsMode(directory string, height int64, genesis *types.Genes
 	return loadNextValidatorsModeRecorded(directory, height, genesis, hash, subset, nil)
 }
 func loadNextValidatorsModeRecorded(directory string, height int64, genesis *types.GenesisDoc, hash []byte, subset bool, record func([]byte) error) (*types.ValidatorSet, uint64, error) {
+	var capability knownSubsetCapability
+	if subset {
+		var err error
+		capability, err = subsetCapabilityFor(genesis)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	raw, err := readBounded(filepath.Join(directory, fmt.Sprintf("validators-%d.json", height)))
 	if err != nil {
 		return nil, 0, err
@@ -395,7 +461,7 @@ func loadNextValidatorsModeRecorded(directory string, height int64, genesis *typ
 	if err = decodeResult(raw, &result); err != nil {
 		return nil, 0, err
 	}
-	if result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || (result.Count != len(genesis.Validators) && !(subset && result.Count == 3)) || result.Count > maxValidators {
+	if result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || (result.Count != len(genesis.Validators) && !(subset && capability.acceptsCount(result.Count))) || result.Count > maxValidators {
 		return nil, 0, errors.New("incomplete exact-height native validators export")
 	}
 	byKey := make(map[string]uint64)
@@ -818,7 +884,7 @@ func runFromModeHistory(genesisFile, expectedGenesisSHA, blockDirectory string, 
 			}
 		}
 		if subset {
-			if err := knownSubsetTransition(validators, nextValidators); err != nil {
+			if err := knownSubsetTransition(genesis, validators, nextValidators); err != nil {
 				return err
 			}
 		}
@@ -976,12 +1042,12 @@ func evidenceSetWire(set *types.ValidatorSet) []evidenceValidator {
 // containing block. Hash links authenticate canonical ancestry; each fresh set
 // export must match that header and verify every prior commit signature. A
 // truncated snapshot is never treated as complete committed-evidence history.
-func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fetch func(int64) (*rpctypes.ResultBlock, error), fetchVals func(int64) (*types.ValidatorSet, error)) (*evidenceHistory, error) {
+func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fetch func(int64) (*rpctypes.ResultBlock, error), fetchVals func(int64) (*types.ValidatorSet, error), current *types.ValidatorSet, subset bool) (*evidenceHistory, error) {
 	if len(block.Evidence.Evidence) == 0 || block.Height > maxReplayBatch {
 		return nil, nil
 	}
 	history := newEvidenceHistory(true)
-	next := block
+	next, nextValidators := block, current
 	for height := block.Height - 1; height >= 1; height-- {
 		result, err := fetch(height)
 		if err != nil {
@@ -998,6 +1064,11 @@ func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fet
 		vals, err := fetchVals(height)
 		if err != nil {
 			return nil, err
+		}
+		if subset {
+			if err := knownSubsetTransition(genesis, vals, nextValidators); err != nil {
+				return nil, err
+			}
 		}
 		if !bytes.Equal(vals.Hash(), prior.ValidatorsHash) || vals.VerifyCommit(genesis.ChainID, next.LastBlockID, height, next.LastCommit) != nil {
 			return nil, errors.New("evidence historical authority mismatch")
@@ -1020,7 +1091,7 @@ func finalizedEvidenceHistory(block *types.Block, genesis *types.GenesisDoc, fet
 		for _, e := range prior.Evidence.Evidence {
 			history.committed[string(e.Hash())] = true
 		}
-		next = prior
+		next, nextValidators = prior, vals
 	}
 	return history, nil
 }
@@ -1153,7 +1224,7 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 	if err != nil || digest(raw) != sha {
 		return errors.New("engine genesis digest mismatch")
 	}
-	genesis, _, err := loadGenesis(raw)
+	genesis, initialValidators, err := loadGenesis(raw)
 	if err != nil {
 		return err
 	}
@@ -1227,6 +1298,9 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 	if err != nil {
 		return err
 	}
+	if height == 1 && !bytes.Equal(current.Hash(), initialValidators.Hash()) {
+		return errors.New("initial finalized authority differs from genesis")
+	}
 	next, err := setForPowersMode(genesis, authority.Next, subset)
 	if err != nil {
 		return err
@@ -1243,11 +1317,11 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 		}
 	}
 	if subset {
-		if err := knownSubsetTransition(current, next); err != nil {
+		if err := knownSubsetTransition(genesis, current, next); err != nil {
 			return err
 		}
 		if last != nil {
-			if err := knownSubsetTransition(last, current); err != nil {
+			if err := knownSubsetTransition(genesis, last, current); err != nil {
 				return err
 			}
 		}
@@ -1362,7 +1436,7 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 				return err
 			}
 			if subset {
-				if err := knownSubsetTransition(last, current); err != nil {
+				if err := knownSubsetTransition(genesis, last, current); err != nil {
 					return err
 				}
 			}
@@ -1384,7 +1458,7 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 			return errors.New("invalid finalized median timestamp")
 		}
 	}
-	history, err := finalizedEvidenceHistory(block, genesis, fetch, fetchVals)
+	history, err := finalizedEvidenceHistory(block, genesis, fetch, fetchVals, current, subset)
 	if err != nil {
 		return err
 	}
