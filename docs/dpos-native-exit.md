@@ -251,6 +251,12 @@ anchor/state facts and a committed local-time floor for the explicitly guarded
 reader across normal reopen. It requires fresh independent pin authentication and
 genuine replay; restoring an older valid local frontier copy is outside its guarantee.
 
+The [P10 late-evidence/redemption construction](dpos-s07-p10-late-evidence-redemption.md)
+joins a first late proof with a genuine mature ordinary Exit Redeem in one signed
+offline history. It preserves terminal adjudication and E-based owner rights;
+finalized inclusion after the CEC cutoff does not create a new serious-event
+penalty from that late-only proof. This is not live censorship qualification.
+
 Current S07 state is CECSTK v14/CECMON05 with a fresh S07-H01 profile; old formats are
 rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
 Monetary decode limits bind the immutable genesis population, not the smaller

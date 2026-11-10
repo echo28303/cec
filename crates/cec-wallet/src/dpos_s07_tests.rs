@@ -14,6 +14,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_s07_p10_tests.rs"]
+mod p10;
+
 /// Falsifies the general emitted-move guarantee with actual funded fees and a
 /// first post-emission source event. PASS here means the defect was reproduced;
 /// no post-emission fallback or successful conversion is asserted.
@@ -560,6 +567,20 @@ fn finish_exit(
     secret: FieldBytes,
     input: dpos::Claim,
 ) -> (u64, dpos::Claim) {
+    finish_exit_with_redeem(core, store, secret, input, |core, candidate| {
+        core.apply(Some(candidate));
+    })
+}
+
+/// Keep the genuine owner path and payout checks shared; only the finalized
+/// Redeem block may be selected by the joined evidence integration.
+fn finish_exit_with_redeem(
+    core: &mut Core,
+    store: &mut WalletStore,
+    secret: FieldBytes,
+    input: dpos::Claim,
+    apply_redeem: impl FnOnce(&mut Core, &Candidate),
+) -> (u64, dpos::Claim) {
     let net = assets(core, &input.metadata);
     let original_lineage = input.metadata.target_lineage;
     let original_maturity = input.metadata.maturity_seconds;
@@ -584,7 +605,7 @@ fn finish_exit(
         .unwrap()
         .held_reserve;
     let (plan, candidate) = prepare(core, store, &redemption);
-    core.apply(Some(&candidate));
+    apply_redeem(core, &candidate);
     let tx = candidate.identity().unwrap();
     let at = core.ledger.applied()[&tx];
     let verified = cec_nam::proof::Verifier::new(
@@ -623,11 +644,33 @@ fn finish_exit(
             None,
         )
         .unwrap();
+    let confirmed_generation = store.generation();
+    store
+        .dpos_confirm_rows(
+            &plan,
+            tx,
+            at,
+            payout
+                .as_ref()
+                .map(|(note, association)| (note, association)),
+            None,
+        )
+        .unwrap();
+    assert_eq!(store.generation(), confirmed_generation);
     public_positions(store, core);
     let mature = claim(store, &plan, 0);
     assert!(mature.metadata.class == Class::Mature);
     assert_eq!(mature.metadata.units, carry);
     assert_eq!(core.ledger.tree_size(), before_tree + u64::from(atoms > 0));
+    assert_eq!(core.ledger.applied()[&tx], at);
+    for nullifier in &redemption.statement.nullifiers {
+        assert!(
+            core.ledger
+                .staking()
+                .unwrap()
+                .claim_spent(nullifier.bytes())
+        );
+    }
     assert_eq!(
         core.ledger
             .staking()

@@ -1120,6 +1120,12 @@ impl Core {
     pub fn observe_s07_p4_obstruction(source: &Path, root: &Path) -> Self {
         Self::observe_s07_prefix(source, root, 11, 12)
     }
+    /// Finish P10 public verification after a collector failure, preserving its
+    /// completed financial history. Never open a signer, owner or writer store.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn observe_s07_p10(source: &Path, root: &Path) -> Self {
+        Self::observe_s07_prefix(source, root, 11, 12)
+    }
     /// Observe the completed QN01 financial component without reopening any
     /// validator writer or producing another signature, proof or payment.
     #[cfg(feature = "local-fault-tests")]
@@ -1553,6 +1559,57 @@ impl Core {
         evidence: Option<SignedEvidence<'_>>,
         interrupt: bool,
     ) {
+        self.apply_signed_selected(candidate, seconds, nanos, evidence, None, interrupt);
+    }
+
+    /// P10 materializes and verifies public misconduct before delayed inclusion.
+    /// This does not insert a verdict or produce a Rust authority token.
+    pub fn materialize_signed_evidence(
+        &mut self,
+        evidence: SignedEvidence<'_>,
+    ) -> serde_json::Value {
+        self.signed
+            .as_mut()
+            .expect("S07 signed mode")
+            .driver
+            .as_mut()
+            .expect("fixture still live")
+            .call(serde_json::json!({
+                "op":"materialize_evidence", "evidence_case":evidence.case,
+                "reference_height":evidence.reference_height,
+                "duplicate_consensus_hex":evidence.duplicate_consensus.map(hex::encode),
+            }))
+    }
+
+    /// Include exactly the previously materialized canonical proof, not a newly
+    /// constructed backdated proof. The ordinary verifier still owns admission.
+    pub fn apply_signed_retained_at(
+        &mut self,
+        candidate: &Candidate,
+        seconds: u64,
+        nanos: u32,
+        native_evidence_hash: [u8; 32],
+        interrupt: bool,
+    ) -> serde_json::Value {
+        self.apply_signed_selected(
+            Some(candidate),
+            seconds,
+            nanos,
+            None,
+            Some(native_evidence_hash),
+            interrupt,
+        )
+    }
+
+    fn apply_signed_selected(
+        &mut self,
+        candidate: Option<&Candidate>,
+        seconds: u64,
+        nanos: u32,
+        evidence: Option<SignedEvidence<'_>>,
+        retained: Option<[u8; 32]>,
+        interrupt: bool,
+    ) -> serde_json::Value {
         let started = Instant::now();
         let entries = self.certified_entries(candidate);
         let height = self.ledger.height() + 1;
@@ -1589,6 +1646,7 @@ impl Core {
         request.current_powers = Some(&current);
         request.next_powers = Some(&next);
         request.time = Some((seconds, nanos));
+        request.retained_evidence_hash = retained;
         if let Some(evidence) = evidence {
             request.evidence_case = evidence.case;
             request.reference_height = Some(evidence.reference_height);
@@ -1687,6 +1745,7 @@ impl Core {
             stage_started.elapsed().as_millis(),
             started.elapsed().as_millis()
         );
+        answer
     }
 
     /// One signed empty suffix whose application is expected to fail. Keep the

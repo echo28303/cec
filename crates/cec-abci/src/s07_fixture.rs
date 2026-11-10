@@ -22,6 +22,7 @@ pub struct BlockRequest<'a> {
     pub reference_height: Option<u64>,
     pub conflicting_height: Option<u64>,
     pub duplicate_consensus: Option<[u8; 32]>,
+    pub retained_evidence_hash: Option<[u8; 32]>,
 }
 impl<'a> BlockRequest<'a> {
     pub fn new(height: u64, app_hash: [u8; 32], entries: &'a [Vec<u8>]) -> Self {
@@ -36,6 +37,7 @@ impl<'a> BlockRequest<'a> {
             reference_height: None,
             conflicting_height: None,
             duplicate_consensus: None,
+            retained_evidence_hash: None,
         }
     }
     fn encode(self) -> Value {
@@ -63,6 +65,9 @@ impl<'a> BlockRequest<'a> {
         }
         if let Some(key) = self.duplicate_consensus {
             request["duplicate_consensus_hex"] = json!(hex::encode(key));
+        }
+        if let Some(hash) = self.retained_evidence_hash {
+            request["retained_evidence_hash_hex"] = json!(hex::encode(hash));
         }
         request
     }

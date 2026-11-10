@@ -44,6 +44,7 @@ type s07BlockRequest struct {
 	Reference          int64    `json:"reference_height,omitempty"`
 	Conflicting        int64    `json:"conflicting_height,omitempty"`
 	DuplicateConsensus string   `json:"duplicate_consensus_hex,omitempty"`
+	RetainedEvidence   string   `json:"retained_evidence_hash_hex,omitempty"`
 }
 
 func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
@@ -125,6 +126,13 @@ func s07EvidenceAt(f *s03Fixture, request s07BlockRequest) ([]types.Evidence, er
 		header.AppHash = bytes.Repeat([]byte{75}, 32)
 	}
 	id := types.BlockID{Hash: header.Hash(), PartSetHeader: types.PartSetHeader{Total: 1, Hash: bytes.Repeat([]byte{74}, 32)}}
+	if kind == "duplicate_vote" {
+		dv, err := s07DuplicateVote(f, request, original, commonVals, id)
+		if err != nil {
+			return nil, err
+		}
+		return []types.Evidence{dv}, nil
+	}
 	commit, err := llwrCommit(f.genesis.ChainID, conflictHeight, id, conflictVals, f.keys, comparison.Block.Time.Add(time.Second))
 	if err != nil {
 		return nil, err
@@ -142,6 +150,22 @@ func s07EvidenceAt(f *s03Fixture, request s07BlockRequest) ([]types.Evidence, er
 	}
 	attack := &types.LightClientAttackEvidence{ConflictingBlock: &types.LightBlock{SignedHeader: &types.SignedHeader{Header: &header, Commit: commit}, ValidatorSet: conflictVals}, CommonHeight: refHeight, TotalVotingPower: commonVals.TotalVotingPower(), Timestamp: original.Block.Time}
 	attack.ByzantineValidators = attack.GetByzantineValidators(commonVals, trusted)
+	switch kind {
+	case "light_client_attack", "light_client_invalid_header", "amnesia":
+		return []types.Evidence{attack}, nil
+	case "both":
+		dv, err := s07DuplicateVote(f, request, original, commonVals, id)
+		if err != nil {
+			return nil, err
+		}
+		return []types.Evidence{dv, attack}, nil
+	default:
+		return nil, errors.New("S07_EVIDENCE_CASE")
+	}
+}
+
+func s07DuplicateVote(f *s03Fixture, request s07BlockRequest, original *rpctypes.ResultBlock, commonVals *types.ValidatorSet, id types.BlockID) (*types.DuplicateVoteEvidence, error) {
+	var err error
 	val := commonVals.Validators[0]
 	if request.DuplicateConsensus != "" {
 		key, err := llwrHash(request.DuplicateConsensus)
@@ -160,7 +184,7 @@ func s07EvidenceAt(f *s03Fixture, request s07BlockRequest) ([]types.Evidence, er
 		}
 	}
 	validatorIndex, _ := commonVals.GetByAddress(val.Address)
-	a := &types.Vote{Type: cmtproto.PrecommitType, Height: refHeight, Round: 0, BlockID: original.BlockID, Timestamp: original.Block.Time.Add(time.Second), ValidatorAddress: val.Address, ValidatorIndex: validatorIndex}
+	a := &types.Vote{Type: cmtproto.PrecommitType, Height: original.Block.Height, Round: 0, BlockID: original.BlockID, Timestamp: original.Block.Time.Add(time.Second), ValidatorAddress: val.Address, ValidatorIndex: validatorIndex}
 	b := *a
 	b.BlockID = id
 	// Even when a separate conflicting height was selected for an LCA, the
@@ -177,16 +201,141 @@ func s07EvidenceAt(f *s03Fixture, request s07BlockRequest) ([]types.Evidence, er
 	if err != nil {
 		return nil, err
 	}
-	switch kind {
-	case "duplicate_vote":
-		return []types.Evidence{dv}, nil
-	case "light_client_attack", "light_client_invalid_header", "amnesia":
-		return []types.Evidence{attack}, nil
-	case "both":
-		return []types.Evidence{dv, attack}, nil
-	default:
-		return nil, errors.New("S07_EVIDENCE_CASE")
+	return dv, nil
+}
+
+// These are the actual generated genesis bounds, not CEC's retained-block limit.
+type s07EvidenceParams struct {
+	MaxAgeNumBlocks int64 `json:"max_age_num_blocks"`
+	MaxAgeDuration  int64 `json:"max_age_duration_nanos"`
+	MaxBytes        int64 `json:"max_bytes"`
+}
+
+func s07NativeEvidenceParams(f *s03Fixture) s07EvidenceParams {
+	p := f.genesis.ConsensusParams.Evidence
+	return s07EvidenceParams{p.MaxAgeNumBlocks, int64(p.MaxAgeDuration), p.MaxBytes}
+}
+
+type s07RetainedEvidence struct {
+	Op                 string            `json:"op"`
+	Raw                string            `json:"raw_evidence_hex"`
+	Identity           string            `json:"identity_hex"`
+	NativeHash         string            `json:"native_evidence_hash_hex"`
+	MaterializedHeight int64             `json:"materialized_height"`
+	MaterializedHash   string            `json:"materialized_block_hash_hex"`
+	Seconds            int64             `json:"materialized_seconds"`
+	Nanos              int               `json:"materialized_nanos"`
+	ReferenceHeight    int64             `json:"reference_height"`
+	ReferenceSeconds   int64             `json:"reference_seconds"`
+	ReferenceNanos     int               `json:"reference_nanos"`
+	SignatureCount     int               `json:"proof_signature_count"`
+	Params             s07EvidenceParams `json:"native_evidence_params"`
+}
+
+// Materialization authenticates existing signed history and the genuine proof,
+// without constructing an inclusion block or calling the finalized verdict path
+// for this proof. The retained record is fixture availability DATA, not a receipt
+// of gossip, submission, timely finalization or a new economic hold.
+func s07MaterializeEvidence(f *s03Fixture, raw []byte) (interface{}, error) {
+	var request struct {
+		Op                 string `json:"op"`
+		Evidence           string `json:"evidence_case"`
+		Reference          int64  `json:"reference_height"`
+		DuplicateConsensus string `json:"duplicate_consensus_hex"`
 	}
+	if f.genesis == nil || f.height < 1 || llwrDecode(raw, &request) != nil || request.Op != "materialize_evidence" || request.Evidence != "duplicate_vote" || request.Reference < 1 || request.Reference > f.height {
+		return nil, errors.New("S07_MATERIALIZE_SHAPE")
+	}
+	history := newEvidenceHistory(true)
+	subset := len(f.roster.Validators) < len(f.genesis.Validators) || checkKnownSubsetGenesis(f.genesis) == nil
+	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, subset, history); err != nil {
+		return nil, err
+	}
+	ref, ok := history.entries[request.Reference]
+	if !ok || ref.header == nil || ref.header.Header == nil || ref.validators == nil || history.lastBlock.Time.After(ref.header.Time.Add(6*24*time.Hour)) {
+		return nil, errors.New("S07_MATERIALIZE_REFERENCE_OR_TIME")
+	}
+	// The retained tip's exported certificate was authenticated by full replay;
+	// earlier dependencies use the successor's exact canonical LastCommit.
+	_, signed, err := s07ReadBlock(f, request.Reference)
+	if err != nil || signed == nil || !bytes.Equal(signed.Hash(), ref.header.Hash()) || signed.ValidateBasic(f.genesis.ChainID) != nil || ref.validators.VerifyCommit(f.genesis.ChainID, signed.Commit.BlockID, request.Reference, signed.Commit) != nil {
+		return nil, errors.New("S07_MATERIALIZE_SIGNED_REFERENCE")
+	}
+	proofs, err := s07EvidenceAt(f, s07BlockRequest{Height: f.height + 1, Evidence: request.Evidence, Reference: request.Reference, DuplicateConsensus: request.DuplicateConsensus})
+	if err != nil || len(proofs) != 1 {
+		return nil, errors.New("S07_MATERIALIZE_PROOF")
+	}
+	dv, ok := proofs[0].(*types.DuplicateVoteEvidence)
+	if !ok || dv.ValidateBasic() != nil || !dv.Time().Equal(ref.header.Time) || engineevidence.VerifyDuplicateVote(dv, f.genesis.ChainID, ref.validators) != nil || history.committed[string(dv.Hash())] {
+		return nil, errors.New("S07_MATERIALIZE_VERIFICATION")
+	}
+	record := s07RetainedEvidence{
+		Op: "materialize_evidence", Raw: hex.EncodeToString(dv.Bytes()), Identity: digest(dv.Bytes()), NativeHash: hex.EncodeToString(dv.Hash()),
+		MaterializedHeight: f.height, MaterializedHash: hex.EncodeToString(history.lastBlock.Hash()), Seconds: history.lastBlock.Time.Unix(), Nanos: history.lastBlock.Time.Nanosecond(),
+		ReferenceHeight: dv.Height(), ReferenceSeconds: ref.header.Time.Unix(), ReferenceNanos: ref.header.Time.Nanosecond(), SignatureCount: 2, Params: s07NativeEvidenceParams(f),
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil || llwrWrite(filepath.Join(f.root, "retained-evidence-"+record.NativeHash+".json"), encoded) != nil {
+		return nil, errors.New("S07_MATERIALIZE_RETAIN")
+	}
+	parent, err := os.Open(f.root)
+	if err != nil {
+		return nil, err
+	}
+	err = parent.Sync()
+	closeErr := parent.Close()
+	if err != nil || closeErr != nil {
+		return nil, errors.New("S07_MATERIALIZE_DURABILITY")
+	}
+	return record, nil
+}
+
+func s07LoadRetainedEvidence(f *s03Fixture, nativeHash string) ([]types.Evidence, error) {
+	if _, err := llwrHash(nativeHash); err != nil {
+		return nil, errors.New("S07_RETAINED_EVIDENCE_HASH")
+	}
+	raw, err := llwrRead(filepath.Join(f.root, "retained-evidence-"+nativeHash+".json"), 64*1024)
+	var record s07RetainedEvidence
+	if err != nil || llwrDecode(raw, &record) != nil || record.Op != "materialize_evidence" || record.NativeHash != nativeHash || record.MaterializedHeight < 1 || record.MaterializedHeight > f.height || record.SignatureCount != 2 || record.Params != s07NativeEvidenceParams(f) {
+		return nil, errors.New("S07_RETAINED_EVIDENCE_RECORD")
+	}
+	proof, err := llwrHex(record.Raw, 16*1024)
+	if err != nil || digest(proof) != record.Identity {
+		return nil, errors.New("S07_RETAINED_EVIDENCE_BYTES")
+	}
+	var pb cmtproto.DuplicateVoteEvidence
+	if pb.Unmarshal(proof) != nil {
+		return nil, errors.New("S07_RETAINED_EVIDENCE_PROTO")
+	}
+	dv, err := types.DuplicateVoteEvidenceFromProto(&pb)
+	if err != nil || !bytes.Equal(dv.Bytes(), proof) || hex.EncodeToString(dv.Hash()) != nativeHash || dv.Height() != record.ReferenceHeight || !dv.Time().Equal(time.Unix(record.ReferenceSeconds, int64(record.ReferenceNanos))) {
+		return nil, errors.New("S07_RETAINED_EVIDENCE_CANONICAL")
+	}
+	anchor, _, err := s07ReadBlock(f, record.MaterializedHeight)
+	if err != nil || anchor.Block == nil || hex.EncodeToString(anchor.Block.Hash()) != record.MaterializedHash || !anchor.Block.Time.Equal(time.Unix(record.Seconds, int64(record.Nanos))) {
+		return nil, errors.New("S07_RETAINED_EVIDENCE_ANCHOR")
+	}
+	// No new signature is made here. Full block verification below owns the
+	// cryptographic/history check and the actual later inclusion disposition.
+	return []types.Evidence{dv}, nil
+}
+
+// Expose the actual predicate inputs from the same complete checked history and
+// result used above. This is diagnostic context, never an alternate verdict.
+func s07NativeAgeContext(f *s03Fixture, history *evidenceHistory) []map[string]interface{} {
+	contexts := make([]map[string]interface{}, 0, len(history.lastRows))
+	for i, row := range history.lastRows {
+		e := history.lastBlock.Evidence.Evidence[i]
+		prior, ref := history.entries[history.lastBlock.Height-1], history.entries[e.Height()]
+		contexts = append(contexts, map[string]interface{}{
+			"identity_hex": row.Identity, "native_evidence_hash_hex": hex.EncodeToString(e.Hash()),
+			"predecessor_height": history.lastBlock.Height - 1, "predecessor_seconds": prior.header.Time.Unix(), "predecessor_nanos": prior.header.Time.Nanosecond(),
+			"reference_height": e.Height(), "reference_seconds": ref.header.Time.Unix(), "reference_nanos": ref.header.Time.Nanosecond(),
+			"age_blocks": history.lastBlock.Height - 1 - e.Height(), "age_duration_nanos": int64(prior.header.Time.Sub(ref.header.Time)),
+			"native_evidence_params": s07NativeEvidenceParams(f), "engine_expired": row.Verification.EngineExpired,
+		})
+	}
+	return contexts
 }
 
 func s07SetForPowers(genesis *types.GenesisDoc, powers []uint64) (*types.ValidatorSet, error) {
@@ -278,7 +427,15 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	} else if request.Seconds != nil && !timestamp.Equal(time.Unix(*request.Seconds, int64(request.Nanos))) {
 		return nil, errors.New("S07_INITIAL_TIME")
 	}
-	evidence, err := s07EvidenceAt(f, request)
+	var evidence []types.Evidence
+	if request.RetainedEvidence != "" {
+		if request.Evidence != "" && request.Evidence != "none" || request.Reference != 0 || request.Conflicting != 0 || request.DuplicateConsensus != "" {
+			return nil, errors.New("S07_RETAINED_EVIDENCE_EXCLUSIVE")
+		}
+		evidence, err = s07LoadRetainedEvidence(f, request.RetainedEvidence)
+	} else {
+		evidence, err = s07EvidenceAt(f, request)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +480,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, len(current.Validators) < 4 || len(next.Validators) < 4, history); err != nil {
 		return nil, err
 	}
-	return map[string]interface{}{"op": "block", "height": f.height, "block_hash_hex": hex.EncodeToString(id.Hash), "time_seconds": block.Time.Unix(), "time_nanos": block.Time.Nanosecond(), "evidence_hash_hex": digest(block.EvidenceHash), "native_evidence": history.lastRows}, nil
+	return map[string]interface{}{"op": "block", "height": f.height, "block_hash_hex": hex.EncodeToString(id.Hash), "time_seconds": block.Time.Unix(), "time_nanos": block.Time.Nanosecond(), "evidence_hash_hex": digest(block.EvidenceHash), "native_evidence": history.lastRows, "native_age_context": s07NativeAgeContext(f, history)}, nil
 }
 
 // Finish uses the same selected original-key subset contract as S07 block
@@ -387,6 +544,11 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		switch op.Op {
 		case "init":
 			response, err = f.init(raw)
+			if err == nil {
+				response.(map[string]interface{})["native_evidence_params"] = s07NativeEvidenceParams(&f)
+			}
+		case "materialize_evidence":
+			response, err = s07MaterializeEvidence(&f, raw)
 		case "block":
 			response, err = s07Block(&f, raw)
 		case "finish":
