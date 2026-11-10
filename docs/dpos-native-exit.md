@@ -62,9 +62,11 @@ This profile does not qualify general slashing or recovery from a halted chain.
 
 The separate `cec-network-dpos-s07-core-v1` profile uses five-block epochs and
 the ordinary five/six/seven-day trust/evidence/unbonding windows. Production
-and financial admission remain closed. A test-only S07-P3 application permits
-the explicitly selected fresh evidence-only four-validator native lane. The original I5/S06/swaps profiles and frozen observer pins
-retain their existing contracts. The retained S07-P1 result established immutable
+and ordinary client financial admission remain closed; explicitly selected signed
+offline component journeys exercise the closed financial path. A test-only S07-P3
+application permits the separately bound fresh evidence-only native lane. The
+original I5/S06/swaps profiles and frozen observer pins retain their existing
+contracts. The retained S07-P1 result established immutable
 references without monetary effects. S07-M01 separately approves the P2 closed
 monetary construction described below; it grants no native activation.
 
@@ -268,24 +270,45 @@ aligns the authenticated S07 observer with its existing nonempty original-key
 subsets, preserving S06's three/four rule and the financial three-member gate.
 Its selected two-event history is separate from native/public activation.
 
-Current S07 state is CECSTK v14/CECMON05 with a fresh S07-H01 profile; old formats are
-rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
-Monetary decode limits bind the immutable genesis population, not the smaller
-current set after removal. Block/reward progression does not require an offender
-financial handover. Existing D2 all-old financial availability limits remain;
-a missing old report can close new financial signing without undoing exclusion.
+Current matched S07 uses DPCM v7, DPCS v9, CECSTK v17 and unchanged CECMON05,
+with `S07-PR01-H/development/v1` local profile
+`f5570084872b5ef4f400ff6c7c31aa3c9f2a15c8b7b806eeebd89b939575226a`.
+Other current CORE consumers use CECSTK v18 and their own timing. Old/mismatched
+bytes refuse without conversion; no retained-store migration is implied.
+CECSTK v14 / S07-H01 describes the historical H01 native evidence below,
+not qualification of current PR01-H bytes.
 
-The original P3 empty-set result remains recorded as BLOCKED in its historical
-report. S07-H01 separately approves the terminal boundary below. The general
-emitted-move/zero-value completion boundary remains unqualified:
-if a previously emitted positive move reaches conversion with zero source value
-or an insolvent destination, its NO_MOVE result conflicts with the preserved
-durable projection invariant. A proposed one-quantum construction is refused
-before emission by the full remaining-reward bound; it is not evidence that the
-conflicting state is reachable. No invariant or accepted right is weakened.
-No treasury payout or public activation is enabled. Whole S07 remains incomplete;
-general administration, rotation, failover and financial handover recovery remain
-S08. See the S07-P3 report for actual executed scope and unresolved gates.
+The approved [PR01-H amendment](dpos-s07-p6-pr01.md#approved-amendment-pr01-h)
+settles or refuses moves atomically after H rewards, before promising E=H+2
+power. Settled destination ownership participates in H+1 ordinary rewards. The
+source's H+1 attribution bridge adds fixed extracted X once to historical basis
+and descendant scope; it is neither cash nor reward weight. Its retained history
+supports timely later collection, including both distinct validators' first
+events. E observes actual activation/time and performs no move conversion,
+debit or issuance. Original E-based clearance, maturity and anti-chaining remain;
+missing E preserves completion reservations and the E lock. Ordinary Exit still
+settles at E. H01 at H discards candidate moves; a later halt preserves settled
+ownership and any unresolved E lock.
+
+S07 observation accepts 1–4 active members of the original four-key cohort;
+S06 retains 3–4. Original slots, no reentry, strict signatures/quorum and scheduler
+comparison remain required. The separate financial gate still requires 3–4,
+all-old reports and all-target acknowledgements. P12's two survivors are not
+financially ready; no owner action or financial handover under two is established.
+Monetary decode limits bind the immutable genesis population. Block/reward
+progression does not require an offender financial handover; missing old reports
+can close new financial signing without undoing exclusion.
+
+The original P3 BLOCKED results and H01 failures remain recorded; the later
+H01 continuation passed its separate DEVELOPMENT native/stopped-audit scope.
+P4's emitted E-move/NO_MOVE refutation and blocked-policy result remain historical.
+P6 Z1/Z2 belong to that E-settlement format and remain **UNRESOLVED**, not
+retroactively passed by PR01-H.
+Current H-settlement histories establish their selected cases, not general
+zero-outcome safety. No Treasury payout or public activation is enabled and
+whole S07 is not PASS. See the [development handoff](dpos-s07-handoff.md) for
+source/evidence distinctions, remaining gates and the single [S08 entry
+contract](dpos-s08-entry.md); that work order is not execution authority.
 
 ### S07-H01: terminal commit-and-halt
 
@@ -333,9 +356,9 @@ empty eligibility or a committed halt. If quorum disappears before H finalizes,
 the result is the observed quorum-loss boundary. No replacement committee, emergency
 key, tombstone reversal, signing-history reset, recovery genesis or automatic
 recovery is authorized. A terminal halt does not repair pre-existing conflicting
-finality. Accountable downtime/censorship and general emitted-move/zero-backing
-completion remain separate open S07 requirements; this policy does not activate
-S08 or public admission.
+finality. Accountable downtime/censorship and historical E-settlement Z1/Z2 remain
+separate limitations; this historical H01 evidence does not qualify every
+PR01-H zero-value case or activate S08 or public admission.
 
 ## Retained I5 owner recovery and exit contract
 
