@@ -2823,3 +2823,6 @@ pub(super) fn pr01_fixture() -> State {
     )
     .unwrap()
 }
+
+#[path = "emergency_removal_tests.rs"]
+mod emergency_removal_tests;

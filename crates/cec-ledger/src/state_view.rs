@@ -174,6 +174,7 @@ impl RootMembership for PreloadedRoot {
 }
 #[derive(Clone)]
 pub(crate) enum CheckedAdmin {
+    EmergencyRemove(cec_nam::dpos::admin::CheckedEmergencyRemove),
     Retire(cec_nam::dpos::admin::CheckedRetire),
     Rotate(cec_nam::dpos::admin::CheckedRotate),
 }
@@ -433,6 +434,23 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 payments: vec![],
             });
         }
+        if cec_nam::dpos::admin::EmergencyRemove::is_request(body) {
+            let request =
+                cec_nam::dpos::admin::EmergencyRemove::decode(body).map_err(LedgerError::Nam)?;
+            let state = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
+            let checked = state
+                .check_emergency_removal(
+                    &request,
+                    self.descriptor.emergency_removal_context(&state),
+                )
+                .map_err(LedgerError::Staking)?;
+            return Ok(CheckedEntry {
+                id: request.identity().map_err(LedgerError::Nam)?,
+                fee_group: None,
+                admin: Some(CheckedAdmin::EmergencyRemove(checked)),
+                payments: vec![],
+            });
+        }
         if cec_nam::dpos::admin::Rotate::is_request(body) {
             let request = cec_nam::dpos::admin::Rotate::decode(body).map_err(LedgerError::Nam)?;
             let state = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
@@ -642,6 +660,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .ok_or(LedgerError::UnsupportedKind)?;
                 match admin {
                     CheckedAdmin::Retire(r) => state.accept_retirement(r, operation_position),
+                    CheckedAdmin::EmergencyRemove(r) => {
+                        state.accept_emergency_removal(r, operation_position)
+                    }
                     CheckedAdmin::Rotate(r) => state.accept_rotation(r, operation_position),
                 }
                 .map_err(LedgerError::Staking)?;

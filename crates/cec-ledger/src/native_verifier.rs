@@ -295,6 +295,19 @@ impl NativeExecutable {
             include_bytes!("../../../artifacts/abci-observer-s08-retirement-lock.json"),
         )
     }
+    /// Fresh original-key subset emergency-removal input contract.
+    pub fn pin_emergency_removal_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s08-emergency-removal-lock.json"),
+        )
+    }
     pub fn pin_rotation_controlled(
         binary: &Path,
         cancel: Arc<AtomicBool>,

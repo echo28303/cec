@@ -12,7 +12,10 @@ pub fn s08_profile() -> Id {
 /// The complete M01/PR01-H/funded-entry/evidence semantic bundle, explicitly
 /// selected by a finite set of closed identities. This does not grant network admission.
 pub fn pr01_h_profile(profile: Id) -> bool {
-    profile == s07_profile() || profile == s08_profile() || profile == rotation_profile()
+    profile == s07_profile()
+        || profile == s08_profile()
+        || profile == rotation_profile()
+        || profile == emergency_removal_profile()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -124,7 +124,8 @@ impl State {
     ) -> Result<Metadata> {
         let principal = principal.into().units()?;
         let p = self.account(pool)?;
-        if self.is_retired(pool)
+        if self.is_disabled(pool)
+            || self.is_retired(pool)
             || self.is_tombstoned(pool)
             || self.consensus_key_tombstoned(p.consensus)
             || (p.pool.supply != Units::ZERO && p.pool.backing == Units::ZERO)

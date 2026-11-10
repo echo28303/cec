@@ -681,6 +681,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             (
                 match admin {
                     crate::state_view::CheckedAdmin::Retire(_) => 1,
+                    crate::state_view::CheckedAdmin::EmergencyRemove(_) => 1,
                     crate::state_view::CheckedAdmin::Rotate(_) => 2,
                 },
                 9,

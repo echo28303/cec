@@ -103,6 +103,7 @@ impl State {
             !self.excluded_at(power.pool, height)
                 && !self.key_excluded_at(power.consensus, height)
                 && !self.retired_for_selection(power.pool, height)
+                && !self.disabled_for_selection(power.pool, height)
         });
         self.rotate_selection(powers, height);
     }

@@ -542,7 +542,13 @@ impl NativePrefix {
         data: &crate::joint_head::RetainedReplay,
         genesis: &ApplicationGenesis,
     ) -> Result<Self, ReplayError> {
-        if genesis.native_power_mode() == NativePowerMode::S08Rotation {
+        if genesis.native_power_mode() == NativePowerMode::S08Rotation
+            || genesis
+                .ledger()
+                .descriptor()
+                .staking_config()
+                .is_some_and(|c| c.emergency_removal())
+        {
             return Err(ReplayError::Evidence);
         }
         let prefix = Self {

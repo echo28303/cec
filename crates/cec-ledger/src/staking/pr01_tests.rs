@@ -53,6 +53,7 @@ fn stage_move(
         id,
         Request {
             mode: RequestMode::Move(redelegation::MoveRecord {
+                accepted_operation: 0,
                 destination,
                 result: None,
             }),

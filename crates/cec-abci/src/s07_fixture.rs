@@ -111,7 +111,13 @@ impl Driver {
             .env("CEC_S07_SIGNED_ROOT", root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(fs::File::create(root.parent().unwrap().join("fixture-stderr.log")).unwrap())
+            .stderr(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.parent().unwrap().join("fixture-stderr.log"))
+                    .unwrap(),
+            )
             .spawn()
             .unwrap();
         Self {

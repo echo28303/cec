@@ -79,6 +79,7 @@ fn stage(state: &mut State, id: Id, source: Id, destination: Id, units: u64) -> 
         id,
         Request {
             mode: RequestMode::Move(MoveRecord {
+                accepted_operation: 0,
                 destination,
                 result: None,
             }),

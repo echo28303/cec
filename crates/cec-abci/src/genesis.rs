@@ -94,6 +94,7 @@ enum ObserverProfile {
     S07,
     S08,
     S08Rotation,
+    S08EmergencyRemoval,
     SwapsS04,
 }
 
@@ -1100,6 +1101,26 @@ impl ApplicationGenesis {
             ObserverProfile::S08Rotation,
         )
     }
+    pub fn load_emergency_removal_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S08EmergencyRemoval,
+        )
+    }
     fn load_evidence_component(
         helper: &Path,
         engine_genesis: &Path,
@@ -1282,6 +1303,13 @@ impl ApplicationGenesis {
             ObserverProfile::S08Rotation => {
                 NativeExecutable::pin_rotation_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::S08EmergencyRemoval => {
+                NativeExecutable::pin_emergency_removal_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
         });
         let mut process = NativeProcess::spawn_pinned(
             &native_executable,
@@ -1322,7 +1350,10 @@ impl ApplicationGenesis {
         if matches!(observer, ObserverProfile::SwapsS04) != ledger.descriptor().swaps_local()
             || matches!(
                 observer,
-                ObserverProfile::S07 | ObserverProfile::S08 | ObserverProfile::S08Rotation
+                ObserverProfile::S07
+                    | ObserverProfile::S08
+                    | ObserverProfile::S08Rotation
+                    | ObserverProfile::S08EmergencyRemoval
             ) != ledger.descriptor().dpos_s07_core()
             || matches!(observer, ObserverProfile::S08)
                 != ledger
@@ -1337,6 +1368,14 @@ impl ApplicationGenesis {
                 .descriptor()
                 .staking_config()
                 .is_some_and(|c| c.rotation())
+        {
+            return Err(BootstrapError::Contract);
+        }
+        if matches!(observer, ObserverProfile::S08EmergencyRemoval)
+            != ledger
+                .descriptor()
+                .staking_config()
+                .is_some_and(|c| c.emergency_removal())
         {
             return Err(BootstrapError::Contract);
         }
