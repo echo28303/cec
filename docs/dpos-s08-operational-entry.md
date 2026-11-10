@@ -432,3 +432,18 @@ outside the result.
 [Guard lock](../artifacts/engine-guard-s08-operational-entry-lock.json),
 [observer lock](../artifacts/abci-observer-s08-operational-entry-lock.json),
 [fixture](../scripts/dpos-s08-operational-entry.py).
+
+## P6-F1 orderly native shutdown
+
+One fresh guarded successor case passed the ordered shutdown check.
+After signed H8 and public collection, the successor exited zero while
+its application and both surviving peers were live. The surviving
+engines stopped next, then the maintained application cleanup ran.
+All four native exits were zero, including the earlier H6 handoff.
+The ordered waits completed within the original 45-second budget
+without fallback or forced kill. Strict public replay and the
+financial join passed with the first cut incomplete and
+`financial_ready=false`. The run reused the verified P6 binaries
+under a new immutable selection for the current runner. The original
+P6 shutdown failure and offline correction remain historical
+evidence. [Follow-up evidence](https://github.com/echo28303/cec-support/blob/21e3eb47fe3a833617a1d74e391d8780be0b4e61/reports/CEC-DPoS/S08-P6/FOLLOWUP-01.md).
