@@ -1757,6 +1757,22 @@ impl Vault {
     pub(crate) fn custody_identity(&self) -> ([u8; 16], [u8; 32]) {
         (self.envelope.epoch, Sha256::digest(&*self.dek).into())
     }
+    #[cfg(test)]
+    pub(crate) fn method_inventory(&self) -> Result<Vec<([u8; 16], u8)>> {
+        self.check_lock()?;
+        self.is_protected()?;
+        Ok(self
+            .envelope
+            .slots
+            .iter()
+            .map(|slot| {
+                (
+                    slot.id,
+                    slot.factor.as_ref().map_or(1, FactorDescriptor::kind),
+                )
+            })
+            .collect())
+    }
     pub(crate) fn generation(&self) -> u64 {
         self.envelope.generation
     }

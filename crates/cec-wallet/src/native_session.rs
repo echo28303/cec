@@ -748,6 +748,22 @@ impl NativeWallet {
         self.method = None;
         Ok(())
     }
+    /// Qualification-only observation of the exact staged attempt. This flag
+    /// is set after fresh CURRENT decryption and consumption of its exact grant;
+    /// an expired preview refused before authentication leaves it false.
+    #[cfg(test)]
+    pub(crate) fn method_attempted_for_test(
+        &self,
+        session: &Session,
+        preview: &MethodPreview,
+    ) -> Result<bool> {
+        self.authority.check_session(session).map_err(refused)?;
+        self.method
+            .as_ref()
+            .filter(|stage| stage.id == preview.id)
+            .map(|stage| stage.attempted)
+            .ok_or(WalletError::RecoveryGuarded)
+    }
     /// Fresh CURRENT password B can replace forgotten A. No master custody is
     /// retained after success/failure. An interrupted candidate remains exact.
     pub fn change_method(
@@ -995,6 +1011,65 @@ mod tests {
         std::fs::create_dir(&p).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
         p.join("vault")
+    }
+    #[test]
+    fn final_refusal_observation_distinguishes_expiry_from_authenticated_attempt() {
+        let root = root();
+        let id = random().unwrap();
+        let slot = [1; 16];
+        let current = || Credential::Password {
+            slot,
+            password: b"p",
+        };
+        drop(
+            ProtectedSetup::create(
+                &root,
+                id,
+                Protection::Password {
+                    slot,
+                    password: b"p",
+                },
+                random().unwrap(),
+                random().unwrap(),
+                "authenticated final-refusal observation",
+            )
+            .unwrap(),
+        );
+        let before = std::fs::read(root.join("vault-v1/CURRENT")).unwrap();
+        let (mut wallet, session) = NativeWallet::open_methods(&root, id, current()).unwrap();
+        let expired = wallet
+            .preview_method(
+                &session,
+                random().unwrap(),
+                MethodChange::RemovePassword { slot },
+            )
+            .unwrap();
+        wallet.method.as_mut().unwrap().deadline = Instant::now();
+        assert!(matches!(
+            wallet.change_method(&session, &expired, current()),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert!(
+            !wallet
+                .method_attempted_for_test(&session, &expired)
+                .unwrap()
+        );
+        wallet.cancel_method(&session, &expired).unwrap();
+        let fresh = wallet
+            .preview_method(
+                &session,
+                random().unwrap(),
+                MethodChange::RemovePassword { slot },
+            )
+            .unwrap();
+        assert!(matches!(
+            wallet.change_method(&session, &fresh, current()),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert!(wallet.method_attempted_for_test(&session, &fresh).unwrap());
+        assert!(std::fs::read(root.join("vault-v1/CURRENT")).unwrap() == before);
+        drop(wallet);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
     #[test]
     fn native_password_alternative_exact_replacement_and_lifecycle() {

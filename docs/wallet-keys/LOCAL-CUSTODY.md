@@ -665,7 +665,14 @@ setup prompt; its named provider identity was not established. No usable receipt
 Its original native cause and provider-side creation remain UNKNOWN; the owner's
 prompt/cancellation observation is separate. That retained intent cannot authorize
 another credential. The support S04 report records the exact stopped attempt.
-Genuine GPM decryption and financial qualification remain incomplete.
+The later explicitly authorized GPM03 case established genuine GPM saved-candidate
+decryption, direct passkey-only creation, password OR access and separate-process
+selected financial reopening. Named provider identity was independently confirmed
+by the owner in Chrome's save dialog. Its intended provider cancellation returned
+success and committed password removal before the fixture assertion failed.
+Preserve that FAIL and continue only the exact selected custody; do not recreate
+the credential or repeat the completed mutation. Remaining checks are recorded
+separately in the support report.
 
 Subsequent registration diagnostics preserve a closed stage/cause alongside
 uncertainty, including ambiguous denial/cancellation, deadline, unavailable and
@@ -694,3 +701,9 @@ before the assertion stopped the fixture; it is not repeated or rolled back.
 The genuine fixture now pauses for an Enter-only operator readiness message
 before admitting that cancellation action. Stage labels alone never establish
 provider identity; correlate the actual provider choice and bounded observations.
+
+For an unambiguous broker cancellation check, click Cancel on the trusted CEC
+ceremony page before Continue. This establishes CEC ceremony cancellation, not
+a provider-owned denial. A later fresh authentication for the same original action
+retains its original deadline; test evidence must distinguish actual authenticated
+final-slot refusal from an action that merely expired.

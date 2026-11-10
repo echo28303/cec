@@ -398,7 +398,7 @@ fn reopen(root: &Path) {
     // Readiness precedes the action preview, so this bounded operator wait
     // consumes none of the original sensitive action's 120-second allowance.
     operator_ready(
-        "Financial reopening succeeded. The NEXT GPM prompt is the deliberate cancellation check: CANCEL that exact one prompt; do not approve verification. After cancellation finishes, APPROVE the following fresh prompt for the SAME password-removal action. Press Enter when ready for this cancel-then-approve sequence. Enter no PIN or account information here.",
+        "Financial reopening succeeded. The NEXT CEC ceremony page is the deliberate cancellation check: click its CANCEL button directly, BEFORE Continue. Do not click Continue or enter any Google prompt for this check. After cancellation finishes, APPROVE the following fresh GPM prompt for the SAME password-removal action. Press Enter when ready for this cancel-then-approve sequence. Enter no PIN or account information here.",
     );
     let preview = native
         .preview_method(
@@ -411,11 +411,11 @@ fn reopen(root: &Path) {
         .unwrap();
     let before = fs::read(directory.join("vault-v1/CURRENT")).unwrap();
     progress(
-        "Cancel the next real Google Password Manager ceremony in its provider-owned UI. Do not complete verification. The original sensitive action and valid session must survive.",
+        "On the next CEC ceremony page click CANCEL directly, BEFORE Continue; no Google prompt is needed. The original sensitive action and valid session must survive.",
     );
     assert!(matches!(
         observed(
-            "real-provider-cancellation",
+            "cec-ceremony-page-cancellation",
             native.change_method_passkey(&session, &preview, PASSKEY_SLOT, profile())
         ),
         Err(WalletError::Passkey(
@@ -425,7 +425,7 @@ fn reopen(root: &Path) {
     ));
     assert!(native.method_display(&session, &preview).is_ok());
     assert!(fs::read(directory.join("vault-v1/CURRENT")).unwrap() == before);
-    eprintln!("S04_GPM stage=REAL_CANCELLATION_PRESERVES_CURRENT_AND_SESSION PASS");
+    eprintln!("S04_GPM stage=CEC_PAGE_CANCELLATION_PRESERVES_CURRENT_AND_SESSION PASS");
     progress(
         "Approve a fresh GPM assertion for the same original password-removal action. Its original 120-second deadline is unchanged.",
     );
@@ -453,19 +453,34 @@ fn reopen(root: &Path) {
             MethodChange::RemovePasskey { slot: PASSKEY_SLOT },
         )
         .unwrap();
+    final_method_refusal(&directory, &mut native, &session, &preview);
+    drop(native);
+    eprintln!("S04_GPM stage=AUTHENTICATED_FINAL_METHOD_REFUSAL PASS");
+    add_passkey_interruption(root, &directory, expected);
+}
+fn final_method_refusal(
+    directory: &Path,
+    native: &mut NativeWallet,
+    session: &crate::native_session::Session,
+    preview: &crate::native_session::MethodPreview,
+) {
     assert!(matches!(
-        native.change_method_passkey(&session, &preview, PASSKEY_SLOT, profile()),
+        native.change_method_passkey(session, preview, PASSKEY_SLOT, profile()),
         Err(WalletError::RecoveryGuarded)
     ));
     assert!(
+        native.method_attempted_for_test(session, preview).unwrap(),
+        "final-slot refusal requires fresh CURRENT authentication and consumption of the original exact grant; expiry is not qualification"
+    );
+    assert!(
         ProtectedSetup::locked_passkey_descriptor(&directory, VAULT, PASSKEY_SLOT, false).is_ok()
     );
-    drop(native);
-    eprintln!("S04_GPM stage=AUTHENTICATED_FINAL_METHOD_REFUSAL PASS");
+}
+fn add_passkey_interruption(root: &Path, directory: &Path, expected: Expected) {
     progress(
         "Approve the original passkey opening for the one AddPasskey interruption. Then approve CURRENT authentication, registration of the dedicated second GPM credential, and its first derivation. The fixture deliberately stops before saved-candidate readback.",
     );
-    let (mut native, session) = opening(&directory)
+    let (mut native, session) = opening(directory)
         .open_methods_passkey(PASSKEY_SLOT, profile())
         .unwrap();
     let generation = native.configuration_generation;
@@ -498,6 +513,134 @@ fn reopen(root: &Path) {
     expected.method_generation = generation;
     save_expected(root, &expected);
     eprintln!("S04_GPM stage=ONE_ADD_PASSKEY_DURABLE_CANDIDATE_INTERRUPTION PASS");
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedCurrentPin {
+    sha256: String,
+    device: u64,
+    inode: u64,
+    size: u64,
+}
+impl SelectedCurrentPin {
+    fn load() -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let path = PathBuf::from(
+            std::env::var_os("CEC_S04_SELECTED_CURRENT_PIN")
+                .expect("original stopped selected-CURRENT pin"),
+        );
+        assert!(path.is_absolute());
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+        assert!(metadata.nlink() == 1 && metadata.mode() & 0o077 == 0 && metadata.len() <= 1024);
+        let pin: Self = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(pin.sha256.len() == 64 && hex::decode(&pin.sha256).is_ok());
+        assert!(pin.inode != 0 && pin.size > 0 && pin.size <= 1024 * 1024);
+        pin
+    }
+    fn verify(&self, directory: &Path) {
+        use std::{
+            io::Read,
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        for pending in ["CANDIDATE", "HARDWARE-INTENT", "HARDWARE-DESCRIPTOR"] {
+            assert!(
+                matches!(fs::symlink_metadata(directory.join("vault-v1").join(pending)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            );
+        }
+        let path = directory.join("vault-v1/CURRENT");
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .unwrap();
+        let held = file.metadata().unwrap();
+        assert!(held.is_file() && held.nlink() == 1 && held.mode() & 0o077 == 0);
+        assert!((held.dev(), held.ino(), held.len()) == (self.device, self.inode, self.size));
+        let mut bytes = Vec::new();
+        (&file)
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(bytes.len() as u64 == self.size);
+        assert!(hex::encode(Sha256::digest(&bytes)) == self.sha256);
+        let named = fs::symlink_metadata(&path).unwrap();
+        assert!(!named.file_type().is_symlink() && named.nlink() == 1);
+        assert!((named.dev(), named.ino(), named.len()) == (self.device, self.inode, self.size));
+    }
+}
+
+/// Continue the already selected result from the original stopped GPM03 case.
+/// Its password removal succeeded before the expected-cancel assertion failed;
+/// neither that mutation nor registration A is repeated or rolled back here.
+fn continue_selected(root: &Path) {
+    let directory = root.join("wallet");
+    let pin = SelectedCurrentPin::load();
+    pin.verify(&directory);
+    let expected = load_expected(root);
+    let offline = Offline::new(root, false);
+    let binding = offline.binding();
+    let request = request(&directory);
+    progress(
+        "Approve GPM authentication of the exact retained selected vault. The completed password removal will not run again; no credential is created during this opening.",
+    );
+    let (mut native, session, status, actual) = opening(&directory)
+        .initialize_passkey_checked(
+            PASSKEY_SLOT,
+            profile(),
+            &binding,
+            &request,
+            &offline.environment(),
+            |wallet, _| {
+                assert!(wallet.vault.method_inventory().unwrap() == vec![(PASSKEY_SLOT, 3)]);
+                Ok(financial(wallet, &binding, &request))
+            },
+        )
+        .unwrap();
+    assert_eq!(status.state, State::RecoveryEnrollmentRequired);
+    assert_eq!(status.verified_height, 0);
+    matches_expected(&actual, &expected);
+    assert!(status.wallet_id == expected.wallet_id && status.selected_head == expected.head);
+    assert_eq!(status.private_generation, expected.generation);
+    assert_eq!(actual.method_generation, native.configuration_generation);
+    pin.verify(&directory);
+    eprintln!(
+        "S04_GPM stage=EXACT_SELECTED_CONTINUATION_UNCHANGED_FINANCIAL_CUSTODY_AND_SOLE_PASSKEY PASS prior_cancellation_assertion=FAIL_PRESERVED password_removal=ALREADY_COMMITTED"
+    );
+    operator_ready(
+        "On the NEXT CEC ceremony page click CANCEL directly, BEFORE Continue. Do NOT click Continue; no Google prompt is needed. After cancellation passes, approve the following fresh GPM assertion for the SAME final-method-removal action; native custody must refuse that removal. Press Enter when ready. Enter no PIN or account information here.",
+    );
+    let preview = native
+        .preview_method(
+            &session,
+            random().unwrap(),
+            MethodChange::RemovePasskey { slot: PASSKEY_SLOT },
+        )
+        .unwrap();
+    assert!(matches!(
+        observed(
+            "cec-page-cancel-before-continue",
+            native.change_method_passkey(&session, &preview, PASSKEY_SLOT, profile()),
+        ),
+        Err(WalletError::Passkey(
+            crate::native_passkey::Error::Cancelled
+        ))
+    ));
+    assert!(native.method_display(&session, &preview).is_ok());
+    pin.verify(&directory);
+    eprintln!(
+        "S04_GPM stage=CEC_PAGE_CANCELLATION_PRESERVES_CURRENT_SESSION_AND_ORIGINAL_ACTION PASS provider_owned_denial=NOT_CLAIMED"
+    );
+    progress(
+        "CEC-page cancellation passed. Now approve the fresh GPM assertion for the same original final-method-removal action; its original 120-second deadline is unchanged.",
+    );
+    final_method_refusal(&directory, &mut native, &session, &preview);
+    pin.verify(&directory);
+    drop(native);
+    eprintln!("S04_GPM stage=AUTHENTICATED_FINAL_METHOD_REFUSAL PASS");
+    add_passkey_interruption(root, &directory, expected);
 }
 fn resume(root: &Path) {
     let directory = root.join("wallet");
@@ -594,24 +737,32 @@ fn resume(root: &Path) {
 /// Provider unavailability must be established independently without changing
 /// account security or deleting a credential. A nonexistent Chrome executable
 /// is only browser unavailability and cannot qualify selected-provider absence.
-/// First authenticate while the provider is ready, then observe its unavailable
-/// condition outside a CEC action. The native result may truthfully remain
+/// First authenticate using the ready profile. An optional separate controlled
+/// empty signed-out profile is used only for the sensitive ceremony, where the
+/// operator observes the selected GPM credential/account unavailable. The result may remain
 /// ambiguous DeniedOrCancelled; the observation is separate evidence, never an
 /// invented native diagnosis. This stage changes no method or account settings.
 fn unavailable(root: &Path) {
-    assert_eq!(
-        std::env::var("CEC_S04_PROVIDER_UNAVAILABLE_OBSERVED").as_deref(),
-        Ok("1")
-    );
     let directory = root.join("wallet");
     progress(
-        "First approve the original passkey opening while GPM is ready. The test then waits for independent provider-unavailability observation before admitting a sensitive action.",
+        "First approve the original passkey opening using the ready GPM profile. A separate optional empty signed-out profile is used only for the later unavailable-credential ceremony.",
     );
     let (mut native, session) = opening(&directory)
         .open_methods_passkey(PASSKEY_SLOT, profile())
         .unwrap();
+    let action_profile = match std::env::var_os("CEC_S04_UNAVAILABLE_PROFILE") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            assert!(path.is_absolute());
+            let ready = PathBuf::from(std::env::var_os("CEC_S04_PROFILE").unwrap());
+            assert!(fs::canonicalize(&path).unwrap() != fs::canonicalize(ready).unwrap());
+            let executable = PathBuf::from(std::env::var_os("CEC_S04_CHROME").unwrap());
+            BrowserProfile::new(executable, path).expect("controlled empty signed-out profile")
+        }
+        None => profile(),
+    };
     operator_ready(
-        "Independently observe the selected GPM provider unavailable without account/security changes or credential deletion. Record that observation separately. Press Enter only after observing it; enter no account information here.",
+        "Prepare for the next CEC ceremony in the selected test profile. Click Continue, then inspect the provider chooser: observe that this GPM account/credential is unavailable and cancel the provider chooser. Do not sign in, change account/security settings, delete credentials, or select another provider. This readiness confirmation does not claim the observation already happened. Press Enter when ready; enter no account information here.",
     );
     let preview = native
         .preview_method(
@@ -629,7 +780,7 @@ fn unavailable(root: &Path) {
             &session,
             preview.authorization_preview(),
             PASSKEY_SLOT,
-            profile(),
+            action_profile,
         ),
     )
     .err();
@@ -643,6 +794,13 @@ fn unavailable(root: &Path) {
     assert!(native.method_display(&session, &preview).is_ok());
     assert!(fs::read(directory.join("vault-v1/CURRENT")).unwrap() == before);
     native.cancel_method(&session, &preview).unwrap();
+    operator_ready(
+        "Confirm only if you actually observed the selected GPM account/credential unavailable in the just-completed ceremony, then cancelled its chooser. Record the exact observation separately. A generic cancellation alone is insufficient. Press Enter to attest that observation; enter no account information here.",
+    );
+    assert_eq!(
+        std::env::var("CEC_S04_PROVIDER_UNAVAILABLE_OBSERVED").as_deref(),
+        Ok("1")
+    );
     eprintln!(
         "S04_GPM stage=OBSERVED_SELECTED_PROVIDER_UNAVAILABLE_PRESERVES_SESSION_AND_CURRENT PASS observation=independent native_cause={refusal:?} provider_cause=NOT_INFERRED"
     );
@@ -704,6 +862,7 @@ fn gpm_passkey_financial_custody() {
             "enroll" => enroll(&root),
             "reopen" => reopen(&root),
             "resume" => resume(&root),
+            "continue-selected" => continue_selected(&root),
             "unavailable" => unavailable(&root),
             _ => panic!("unsupported S04 stage"),
         }

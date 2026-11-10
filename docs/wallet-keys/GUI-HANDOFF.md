@@ -537,11 +537,15 @@ no usable receipt or custody selection exists, and provider creation remains
 UNKNOWN. Keep that original intent and profile private. Redacted stage/cause
 diagnostics added afterward cannot reconstruct its original native cause. A new
 independent enrollment requires explicit authority rather than automatic retry.
-GPM setup/readiness and the required real decryption/financial cases remain
-unqualified; see the support S04 report before building on this adapter.
+Later owner-authorized GPM03 established saved-candidate decryption and genuine
+selected financial reopening. Consult the support S04 report for each remaining
+check and its actual scope before building on this adapter.
 
 The subsequent USB/NFC-key browser-PRF result is retained separately and does not
 qualify GPM. Its successful password removal at an expected-cancel check remains
-committed; a fixture assertion cannot roll it back. Fresh GPM qualification uses
-a new private wallet, with USB-key absence and an explicit pre-cancel operator
-barrier. The earlier custody and failed evidence remain retained.
+committed; a fixture assertion cannot roll it back. The later GPM03 case used
+fresh private custody after USB-key removal and owner confirmation of GPM. Its
+intended provider Cancel also returned success and committed password removal.
+Continue its exact selected state; do not repeat creation or that mutation.
+Use the CEC page's Cancel before Continue to demonstrate broker cancellation
+without racing immediate provider completion. Preserve each failed observation.
