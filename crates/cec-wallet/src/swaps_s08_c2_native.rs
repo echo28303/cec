@@ -257,7 +257,7 @@ impl Run {
                     && grant.completion.local_remaining().is_some(),"S08_C2_EXACT_TYPED_RECOVERY_STARTUP")?;
                 let startup=json!({"schema":"cec-swaps-s08-c2r-guarded-startup-v1",
                     "grant_digest_hex":hex::encode(ck(grant.digest(),"S08_C2_RECOVERY_GRANT_DIGEST")?),
-                    "original_command_id":command,"native_command_hex":hex::encode(grant.base.binding.native_command),
+                    "original_command_id":command,"native_command_hex":hex::encode(grant.base.binding.native_command),"time_owner_decision_sha256":supplement["time_owner_decision_sha256"],
                     "runtime_start_returned":true,"financial_command_issued_before_startup":false,
                     "boundary":"typed recovery startup completed its current guards and atomic consumption before exact original Continue"});
                 save(&self.root.join(format!("{label}-startup.json")),&startup)?;
@@ -334,7 +334,7 @@ impl Run {
                                 "recovered_marked_original":recovering,
                                 "startup_reissued_original":startup_reissued,"unknown_reissued_original":unknown_reissued,"unit4_reissued_original":unit4_reissued,
                                 "controller_injected_preimage":false,"public_preimage_from_adapter":true,
-                                "completion_authority":completion,"original_monitor":if recovering{Value::Null}else{monitor.clone()},
+                                "time_owner_decision_sha256":supplement["time_owner_decision_sha256"],"completion_authority":completion,"original_monitor":if recovering{Value::Null}else{monitor.clone()},
                                 "recovery_startup":if recovering{monitor.clone()}else{Value::Null},"original_command_id":command,
                                 "status_calls":calls,"measurement_boundary":"recovered owner startup and exact-original Continue through native checkpoint; proof/protection stages retained separately"}));
                         }

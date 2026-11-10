@@ -351,6 +351,270 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
     Ok(correction["roles"].clone())
 }
 
+fn swaps_s08_unit4_completion_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
+    let path = root.join("s08-unit4-completion-allowance-selection.json");
+    need(
+        cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+            && std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").as_deref()
+                == Some(path.as_os_str()),
+        "S08_UNIT4_COMPLETION_EXPLICIT_TIME_SELECTION",
+    )?;
+    need(
+        !std::env::vars_os().any(|(key, _)| {
+            let key = key.to_string_lossy();
+            [
+                "CEC_SWAPS_S08_C1_",
+                "CEC_SWAPS_S08_C2_",
+                "CEC_SWAPS_S08_C2R_",
+                "CEC_SWAPS_S08_STARTUP_REISSUE_",
+                "CEC_SWAPS_S08_UNIT2_",
+                "CEC_SWAPS_S08_UNIT3_",
+            ]
+            .iter()
+            .any(|p| key.starts_with(p))
+                || matches!(
+                    key.as_ref(),
+                    "CEC_SWAPS_S08_UNIT4_SELECTION"
+                        | "CEC_SWAPS_S08_UNIT4_SUPPLEMENT"
+                        | "CEC_SWAPS_S08_UNIT4_EXECUTION_CORRECTION"
+                )
+        }),
+        "S08_UNIT4_COMPLETION_NO_EXPIRED_ACTIVE_CLOCK",
+    )?;
+    let raw = read(&path, 1 << 20)?;
+    let selected: Value = ck(
+        serde_json::from_slice(&raw),
+        "S08_UNIT4_COMPLETION_SELECTION",
+    )?;
+    let original: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-exact-original-unit4-selection.json"),
+            1 << 20,
+        )?),
+        "S08_UNIT4_COMPLETION_FINANCIAL_DATA",
+    )?;
+    let decision: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("unit4-completion-allowance-owner-decision.json"),
+            65536,
+        )?),
+        "S08_UNIT4_COMPLETION_NEW_TIME_DECISION",
+    )?;
+    let digest = |name: &str, cap| -> Check<String> {
+        Ok(hex::encode(Sha256::digest(read(&root.join(name), cap)?)))
+    };
+    let c = &selected["context"];
+    need(
+        selected["schema"] == "cec-swaps-s08-unit4-completion-allowance-selection-v1"
+            && selected["scope"] == "TIME_ONLY_UNIT4_COMPLETION"
+            && selected["financial_slot"] == 4
+            && selected["existing_unit4_slot_only"] == true
+            && selected["offline_complete"] == true
+            && selected["root"] == root.to_string_lossy().as_ref()
+            && c["root"] == selected["root"]
+            && c["restored_owner"] == root.join("restored/bob").to_string_lossy().as_ref()
+            && c["schema"] == "cec-swaps-s08-c2r-context-v1"
+            && c["unit4_completion_allowance"] == true
+            && c["expected"] == original["context"]["expected"]
+            && c["original_ticks"] == 3
+            && c["effective_ticks"] == 4
+            && c["max_ticks"] == 64
+            && c["maximum_height"] == 4096
+            && c["monitor_max_height"] == 4095
+            && c["remaining_forecast"]["action_seconds"] == 2500
+            && c["remaining_forecast"]["cleanup_seconds"] == 600
+            && selected["financial_owner_decision_sha256"] == selected["owner_decision_sha256"]
+            && selected["financial_owner_decision_sha256"]
+                == digest("unit4-exact-original-owner-decision.json", 65536)?
+            && selected["unit4_selection_sha256"]
+                == digest("s08-exact-original-unit4-selection.json", 1 << 20)?
+            && selected["prior_supplement_sha256"]
+                == digest("s08-exact-original-unit4-started.json", 65536)?
+            && selected["unit4_execution_sha256"]
+                == digest(
+                    "s08-exact-original-unit4-execution-correction.json",
+                    1 << 20,
+                )?
+            && selected["time_owner_decision_sha256"]
+                == digest("unit4-completion-allowance-owner-decision.json", 65536)?
+            && selected["time_stopped_state_sha256"]
+                == digest("unit4-retry-stopped-state.json", 1 << 20)?
+            && selected["replay_reconciliation_sha256"]
+                == digest("unit4-stopped-replay-reconciliation.json", 1 << 20)?
+            && c["retained_files"]["runtime.json"] == digest("runtime.json", 65536)?
+            && c["retained_files"]["native/manifest.json"]
+                == digest("native/manifest.json", 4 << 20)?,
+        "S08_UNIT4_COMPLETION_TIME_ONLY_LINEAGE",
+    )?;
+    for key in [
+        "predecessor_selection_sha256",
+        "predecessor_supplement_sha256",
+        "stopped_state_sha256",
+        "owner_decision_sha256",
+        "unknown_evidence_sha256",
+        "predecessor_grant_file_sha256",
+        "predecessor_grant_digest_hex",
+    ] {
+        need(
+            selected[key] == original[key],
+            "S08_UNIT4_COMPLETION_FINANCIAL_AUTHORITY_UNCHANGED",
+        )?;
+    }
+    need(
+        decision["schema"] == "cec-swaps-s08-unit4-completion-allowance-owner-decision-v1"
+            && decision["explicit_owner_approval"] == true
+            && decision["scope"] == "TIME_ONLY_UNIT4_COMPLETION"
+            && decision["financial_slot"] == 4
+            && decision["existing_unit4_slot_only"] == true
+            && decision["new_financial_children_authorized"] == 0
+            && decision["user_authorization_quote"] == "I authorize a new allowance"
+            && decision["completion_authorization_quote"]
+                == "And I authorize whatever you need to complete the task"
+            && decision["budget_seconds"] == 7200
+            && decision["action_seconds"] == 6600
+            && decision["cleanup_reserve_seconds"] == 600
+            && decision["unit4_selection_sha256"] == selected["unit4_selection_sha256"]
+            && decision["prior_supplement_sha256"] == selected["prior_supplement_sha256"]
+            && decision["unit4_execution_sha256"] == selected["unit4_execution_sha256"]
+            && decision["financial_owner_decision_sha256"] == selected["owner_decision_sha256"]
+            && decision["stopped_state_sha256"] == selected["time_stopped_state_sha256"]
+            && decision["replay_reconciliation_sha256"] == selected["replay_reconciliation_sha256"]
+            && decision["predecessor_grant_digest_hex"] == selected["predecessor_grant_digest_hex"],
+        "S08_UNIT4_COMPLETION_EXPLICIT_TIME_NOT_NEW_FINANCIAL_CHILD",
+    )?;
+    Ok((raw, selected))
+}
+
+fn swaps_s08_current_unit4_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
+    if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some() {
+        swaps_s08_unit4_completion_selection(root)
+    } else {
+        swaps_s08_unit4_selection(root)
+    }
+}
+
+fn swaps_s08_unit4_completion_context(root: &Path) -> Check<(Value, Id, Value, Id)> {
+    let (raw, selected) = swaps_s08_unit4_completion_selection(root)?;
+    let path = root.join("s08-unit4-completion-allowance-started.json");
+    need(
+        std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SUPPLEMENT").as_deref()
+            == Some(path.as_os_str()),
+        "S08_UNIT4_COMPLETION_EXPLICIT_CURRENT_CLOCK",
+    )?;
+    let bytes = read(&path, 65536)?;
+    let current: Value = ck(serde_json::from_slice(&bytes), "S08_UNIT4_COMPLETION_CLOCK")?;
+    let selected_digest: Id = Sha256::digest(raw).into();
+    need(
+        current["selection_sha256"] == hex::encode(selected_digest)
+            && current["scope"] == "TIME_ONLY_UNIT4_COMPLETION"
+            && current["financial_slot"] == 4
+            && current["existing_unit4_slot_only"] == true,
+        "S08_UNIT4_COMPLETION_SAME_UNUSED_SLOT",
+    )?;
+    for key in [
+        "unit4_selection_sha256",
+        "prior_supplement_sha256",
+        "unit4_execution_sha256",
+        "time_owner_decision_sha256",
+        "time_stopped_state_sha256",
+        "replay_reconciliation_sha256",
+        "financial_owner_decision_sha256",
+        "owner_decision_sha256",
+        "predecessor_selection_sha256",
+        "predecessor_supplement_sha256",
+        "stopped_state_sha256",
+        "unknown_evidence_sha256",
+        "predecessor_grant_digest_hex",
+    ] {
+        need(
+            current[key] == selected[key],
+            "S08_UNIT4_COMPLETION_CURRENT_TIME_AND_FINANCIAL_LINEAGE",
+        )?;
+    }
+    let marker: Value = ck(
+        serde_json::from_slice(&read(&root.join("original-owner-offline.json"), 262144)?),
+        "S08_UNIT4_COMPLETION_SOURCE_DENIAL",
+    )?;
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+            && clock.tv_sec >= 0
+            && clock.tv_nsec >= 0,
+        "S08_UNIT4_COMPLETION_MONOTONIC",
+    )?;
+    let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+    let phase = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+        .map_err(|_| "S08_UNIT4_COMPLETION_PHASE")?
+        .parse::<u128>()
+        .map_err(|_| "S08_UNIT4_COMPLETION_PHASE_ENCODING")?;
+    need(
+        native_ready_swaps_s08_selected_completion_parent(
+            &marker,
+            &selected,
+            &current,
+            now,
+            phase,
+            phase,
+            SwapsS08CompletionParent::Unit4CompletionAllowance,
+        ),
+        "S08_UNIT4_COMPLETION_BOUNDED_NEW_TIME_ONLY",
+    )?;
+    Ok((
+        selected,
+        selected_digest,
+        current,
+        Sha256::digest(bytes).into(),
+    ))
+}
+
+fn select_swaps_s08_unit4_completion_workers(root: &Path, roles: &mut Value) -> Check<bool> {
+    if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_none() {
+        need(
+            !root
+                .join("s08-unit4-completion-allowance-selection.json")
+                .exists(),
+            "S08_UNIT4_COMPLETION_EXPLICIT_SELECTION_REQUIRED",
+        )?;
+        return Ok(false);
+    }
+    let (_, selected) = swaps_s08_unit4_completion_selection(root)?;
+    let prior: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-exact-original-unit4-execution-correction.json"),
+            1 << 20,
+        )?),
+        "S08_UNIT4_COMPLETION_PREVIOUS_SOFTWARE_DATA",
+    )?;
+    need(
+        prior["original_selection_sha256"] == selected["unit4_selection_sha256"]
+            && prior["supplement_sha256"] == selected["prior_supplement_sha256"]
+            && prior["owner_decision_sha256"] == selected["financial_owner_decision_sha256"],
+        "S08_UNIT4_COMPLETION_CORRECTION_IS_DATA_ONLY",
+    )?;
+    let chosen = swaps_s08_c1_authority_worker_roles(&prior["roles"], &selected)?;
+    need(
+        chosen["verifier"]["sha256_hex"]
+            == "6b2a74acd9f84ba782a5982d902701e5907b1ac1fcc52dfb75c0303f9d5f1287",
+        "S08_UNIT4_COMPLETION_PRIMARY_UNCHANGED",
+    )?;
+    for name in ["wallet_test", "verifier", "supplemental_verifier"] {
+        let pin: PinnedFile = ck(
+            serde_json::from_value(chosen[name].clone()),
+            "S08_UNIT4_COMPLETION_ROLE",
+        )?;
+        ck(pin.worker(), "S08_UNIT4_COMPLETION_ACTUAL_ROLE")?;
+    }
+    if std::env::var("CEC_SWAPS_S08_PHASE").as_deref() != Ok("validate-profile")
+        || root
+            .join("s08-unit4-completion-allowance-started.json")
+            .exists()
+    {
+        swaps_s08_unit4_completion_context(root)?;
+    }
+    *roles = chosen;
+    Ok(true)
+}
+
 fn swaps_s08_unit4_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
     let path = root.join("s08-exact-original-unit4-selection.json");
     need(
@@ -486,6 +750,9 @@ fn swaps_s08_unit4_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
 }
 
 fn swaps_s08_unit4_context(root: &Path) -> Check<(Value, Id, Value, Id)> {
+    if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some() {
+        return swaps_s08_unit4_completion_context(root);
+    }
     let (raw, selected) = swaps_s08_unit4_selection(root)?;
     let path = root.join("s08-exact-original-unit4-started.json");
     need(
@@ -2676,7 +2943,8 @@ impl Run {
         )?;
         let mut roles = selected_initial_workers(&root, &native, &input)?;
         select_archive_verifier(&root, &native, &input, &mut roles)?;
-        if !select_swaps_s08_unit4_workers(&root, &mut roles)?
+        if !select_swaps_s08_unit4_completion_workers(&root, &mut roles)?
+            && !select_swaps_s08_unit4_workers(&root, &mut roles)?
             && !select_swaps_s08_unit3_workers(&root, &mut roles)?
             && !select_swaps_s08_unit2_query_workers(&root, &mut roles)?
             && !select_swaps_s08_startup_reissue_workers(&root, &mut roles)?
@@ -7280,6 +7548,7 @@ enum SwapsS08CompletionParent {
     StartupReissue,
     UnknownReissue,
     Unit4Reissue,
+    Unit4CompletionAllowance,
 }
 
 fn native_ready_swaps_s08_startup_reissue_parent(
@@ -7355,6 +7624,9 @@ fn native_ready_swaps_s08_selected_completion_parent(
         }
         SwapsS08CompletionParent::UnknownReissue => "cec-swaps-s08-unit3-selection-v1",
         SwapsS08CompletionParent::Unit4Reissue => "cec-swaps-s08-unit4-selection-v1",
+        SwapsS08CompletionParent::Unit4CompletionAllowance => {
+            "cec-swaps-s08-unit4-completion-allowance-selection-v1"
+        }
     };
     let supplement_schema = match kind {
         SwapsS08CompletionParent::Ordinary => "cec-swaps-s08-c2-local-supplement-v1",
@@ -7364,6 +7636,9 @@ fn native_ready_swaps_s08_selected_completion_parent(
         }
         SwapsS08CompletionParent::UnknownReissue => "cec-swaps-s08-unit3-local-supplement-v1",
         SwapsS08CompletionParent::Unit4Reissue => "cec-swaps-s08-unit4-local-supplement-v1",
+        SwapsS08CompletionParent::Unit4CompletionAllowance => {
+            "cec-swaps-s08-unit4-completion-allowance-local-supplement-v1"
+        }
     };
     let number = |name: &str| supplement[name].as_u64().map(u128::from);
     let (Some(start), Some(action), Some(deadline), Some(start_unix)) = (
@@ -7388,6 +7663,20 @@ fn native_ready_swaps_s08_selected_completion_parent(
                 "cec-swaps-s08-c2-context-v1"
             }
         && supplement["schema"] == supplement_schema
+        && if matches!(kind, SwapsS08CompletionParent::Unit4CompletionAllowance) {
+            selection["financial_slot"] == 4
+                && selection["existing_unit4_slot_only"] == true
+                && supplement["financial_slot"] == 4
+                && supplement["existing_unit4_slot_only"] == true
+                && selection["financial_owner_decision_sha256"]
+                    == selection["owner_decision_sha256"]
+                && supplement["owner_decision_sha256"] == selection["owner_decision_sha256"]
+                && supplement["time_owner_decision_sha256"]
+                    == selection["time_owner_decision_sha256"]
+                && selection["time_owner_decision_sha256"] != selection["owner_decision_sha256"]
+        } else {
+            true
+        }
         && supplement["root"] == cec_core::pndr_swaps_s08_binding::RUN_ROOT
         && supplement["restored_owner"] == cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT
         && context["root"] == supplement["root"]
@@ -7751,6 +8040,44 @@ fn unused_label_preserves_existing_plain_json_capture() {
 }
 
 #[test]
+fn swaps_s08_unit4_completion_clock_keeps_existing_financial_slot() {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let root = cec_core::pndr_swaps_s08_binding::RUN_ROOT;
+    let restored = cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT;
+    let marker = json!({"schema":"cec-swaps-s08-device-loss-v1","original_owner_processes_stopped":true,"original_private_sources_excluded":true,"original_deadline":{"schema":"cec-swaps-s08-parent-v1","deadline_monotonic_ns":1}});
+    let selected = json!({"schema":"cec-swaps-s08-unit4-completion-allowance-selection-v1","offline_complete":true,"financial_slot":4,"existing_unit4_slot_only":true,"financial_owner_decision_sha256":"11".repeat(32),"owner_decision_sha256":"11".repeat(32),"time_owner_decision_sha256":"22".repeat(32),"context":{"schema":"cec-swaps-s08-c2r-context-v1","root":root,"restored_owner":restored,"stopped":{"native_records":248},"original_ticks":3,"effective_ticks":4,"expected":{"native_command_hex":"33".repeat(32)}}});
+    let start = 100_000_000_000u128;
+    let end = start + 60_000_000_000;
+    let current = json!({"schema":"cec-swaps-s08-unit4-completion-allowance-local-supplement-v1","root":root,"restored_owner":restored,"financial_slot":4,"existing_unit4_slot_only":true,"owner_decision_sha256":selected["owner_decision_sha256"],"time_owner_decision_sha256":selected["time_owner_decision_sha256"],"expected":selected["context"]["expected"],"original_ticks":3,"effective_ticks":4,"current_stopped_verification":{"native_records":248},"boot_id":boot.trim(),"budget_seconds":7200,"cleanup_reserve_seconds":600,"maximum_height":4096,"monitor_max_height":4095,"max_ticks":64,"started_monotonic_ns":start as u64,"action_deadline_monotonic_ns":(start+6_600_000_000_000)as u64,"deadline_monotonic_ns":(start+7_200_000_000_000)as u64,"start_unix":1000,"action_deadline_unix":7600,"deadline_unix":8200});
+    let check = |s: &Value, v: &Value, now| {
+        native_ready_swaps_s08_selected_completion_parent(
+            &marker,
+            s,
+            v,
+            now,
+            end,
+            end,
+            SwapsS08CompletionParent::Unit4CompletionAllowance,
+        )
+    };
+    assert!(check(&selected, &current, start + 1));
+    for (key, value) in [
+        ("schema", json!("cec-swaps-s08-unit4-local-supplement-v1")),
+        ("financial_slot", json!(5)),
+        ("existing_unit4_slot_only", json!(false)),
+        (
+            "time_owner_decision_sha256",
+            selected["owner_decision_sha256"].clone(),
+        ),
+    ] {
+        let mut crossed = current.clone();
+        crossed[key] = value;
+        assert!(!check(&selected, &crossed, start + 1));
+    }
+    assert!(!check(&selected, &current, start + 6_600_000_000_000));
+}
+
+#[test]
 fn swaps_s08_unit4_clock_is_distinct_from_expired_unit3() {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
     let root = cec_core::pndr_swaps_s08_binding::RUN_ROOT;
@@ -8045,7 +8372,9 @@ fn native_ready_owned_supervisor(
         let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
         let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
         if swaps_s08 {
-            if std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some() {
+            if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some()
+                || std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some()
+            {
                 let (selected, _, current, _) = swaps_s08_unit4_context(&root)?;
                 return Ok(native_ready_swaps_s08_selected_completion_parent(
                     &marker,
@@ -8054,7 +8383,11 @@ fn native_ready_owned_supervisor(
                     now,
                     end,
                     phase,
-                    SwapsS08CompletionParent::Unit4Reissue,
+                    if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some() {
+                        SwapsS08CompletionParent::Unit4CompletionAllowance
+                    } else {
+                        SwapsS08CompletionParent::Unit4Reissue
+                    },
                 ));
             }
             if std::env::var_os("CEC_SWAPS_S08_UNIT3_SELECTION").is_some() {

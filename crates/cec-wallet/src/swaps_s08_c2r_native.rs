@@ -536,7 +536,7 @@ impl Run {
             .pndr_rebuild_nam_inputs(&mut owner.view, &intent)
             .is_ok();
         let observations = json!({"schema":"cec-swaps-s08-unit4-consumption-reconciliation-v1","status":"PASS","source_bound":true,
-            "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),
+            "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),"time_owner_decision_sha256":selected["time_owner_decision_sha256"],
             "original_command_id":hex::encode(command),"native_command_hex":hex::encode(native),"trade_id_hex":hex::encode(trade),
             "original_outbox_tx_hex":outbox.as_ref().map(|o|hex::encode(o.tx)),"transaction_id_hex":outbox.as_ref().map(|o|hex::encode(o.tx)),
             "escrow_winner_hex":winner.map(hex::encode),"original_fee_spent_by_hex":fee_spent.map(hex::encode),
@@ -580,7 +580,9 @@ impl Run {
         owner: &mut Owner,
         selected: &Value,
     ) -> Check<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryConsumed> {
-        if std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some() {
+        if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some()
+            || std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some()
+        {
             return Ok(self.unit4_predecessor(owner, selected)?.0);
         }
         let native = hash(
@@ -643,9 +645,10 @@ impl Run {
 
     pub(super) fn unit3_recovery_preflight(&self, target: u64) -> Check {
         use crate::runtime_ipc::TypedRuntimeCommand;
-        let unit4 = std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some();
+        let unit4 = std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some()
+            || std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some();
         let (_, mut selected) = if unit4 {
-            swaps_s08_unit4_selection(&self.root)?
+            swaps_s08_current_unit4_selection(&self.root)?
         } else {
             swaps_s08_unit3_selection(&self.root)?
         };
@@ -746,7 +749,7 @@ impl Run {
                 && monitor["service_authority"]["service_credit_authorization_verified"] == true,
                 "S08_UNIT3_CURRENT_RESERVATIONS_POLICIES_SERVICES")?;
             Ok(json!({"schema":if unit4{"cec-swaps-s08-unit4-recovery-preflight-v1"}else{"cec-swaps-s08-unit3-recovery-preflight-v1"},"query_report_file":query_report_file,"status":"PASS","source_bound":true,
-                "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),
+                "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),"time_owner_decision_sha256":selected["time_owner_decision_sha256"],
                 "monitor":monitor,"checked_status":checked,"completion_authority":completion,
                 "prior_completion_digest_hex":hex::encode(prior),"recovery_binding":monitor["proof_recovery_binding"],
                 "predecessor_consumption_sha256":selected["context"]["consumed_record_sha256"],"query_report_sha256":selected["query_report_sha256"],
@@ -801,9 +804,10 @@ impl Run {
         use crate::wallet_store::pndr_workflow_store::{
             OwnerAuthorizedProofRecovery, OwnerProofRecoveryRequest, SwapClaimRecoveryGrant,
         };
-        let unit4 = std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some();
+        let unit4 = std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some()
+            || std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some();
         let (_, mut selected) = if unit4 {
-            swaps_s08_unit4_selection(&self.root)?
+            swaps_s08_current_unit4_selection(&self.root)?
         } else {
             swaps_s08_unit3_selection(&self.root)?
         };
@@ -865,6 +869,12 @@ impl Run {
                 )?;
                 selected["context"][key] = query[key].clone();
             }
+        }
+        if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some() {
+            need(
+                report["time_owner_decision_sha256"] == selected["time_owner_decision_sha256"],
+                "S08_UNIT4_COMPLETION_SAME_TIME_DECISION",
+            )?;
         }
         need(
             report["schema"]
@@ -1477,7 +1487,9 @@ impl Run {
     }
 
     pub(super) fn c2r_context(&self) -> Check<(Value, Id, Id)> {
-        if std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some() {
+        if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some()
+            || std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some()
+        {
             let (_, selection, current, supplement) = swaps_s08_unit4_context(&self.root)?;
             need(
                 current["expected"]["trade_id_hex"] == hex::encode(intended(self)?.inputs.trade),

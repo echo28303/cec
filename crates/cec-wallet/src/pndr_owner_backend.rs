@@ -3834,6 +3834,13 @@ impl PndrOwnerBackend {
             .or(row.completion.as_ref())
             .ok_or(WalletError::RecoveryGuarded)?;
         let (supplement_env, schema) = if row.recovery_completion.is_some()
+            && std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SUPPLEMENT").is_some()
+        {
+            (
+                "CEC_SWAPS_S08_UNIT4_COMPLETION_SUPPLEMENT",
+                "cec-swaps-s08-unit4-completion-allowance-local-supplement-v1",
+            )
+        } else if row.recovery_completion.is_some()
             && std::env::var_os("CEC_SWAPS_S08_UNIT4_SUPPLEMENT").is_some()
         {
             (

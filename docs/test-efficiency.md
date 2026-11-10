@@ -207,3 +207,5 @@ first-reveal deadline independently. A refused headroom gate ends through normal
 stop and preserves the request, original inputs and reservations.
 
 Capture label allocation treats plain `{label}.json` records as occupied alongside actor config, before/after and terminal reports. A repeated query appends a new attempt filename; immutable save must never overwrite the earlier authenticated query.
+
+An explicitly owner-approved S08 time-only completion allowance can use the still-unused Unit4 financial slot. Preserve every earlier clock and failed capture; bind the new start to the latest stopped reconciliation after offline checks and review. Route one current deadline consistently through controller/Core/native-ready and wallet effects. A time-only allowance creates no financial child and never makes a consumed Unit4 permit reusable.

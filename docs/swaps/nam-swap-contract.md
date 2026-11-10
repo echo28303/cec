@@ -796,6 +796,19 @@ remains unused. It binds the failed query, reply, actor, cleanup and stopped
 inventory, preserves the first selection and clock, and repeats fresh guards
 before use. A consumed fourth-unit row always refuses another capability.
 
+The owner's additional completion authority may select a separately retained
+time-only allowance for the still-unused fourth-unit slot. Its own decision,
+selection and start record bind every earlier clock, selection, failure and the
+latest stopped reconciliation. It starts only after offline implementation,
+focused checks, review and current stopped inventory, with 6,600 action seconds
+and 600 cleanup seconds. The financial owner decision and one-use slot remain
+unchanged; this time record authorizes no new financial child. All controller,
+Core, native-ready, preparation, protection and release boundaries use the new
+explicit clock. Old clocks are immutable lineage, not current authorization.
+Fresh reconciliation still precedes any capability, and an already-consumed
+fourth-unit row refuses. Continuing completion authority does not renew a clock
+implicitly or change economics, policy, service, height or signing-history guards.
+
 Successful Claim completion still requires the exact 40-CEC payout, only that
 payout paying 39 CEC to Alice plus fee 1, and the original three-effect
 accounting and signed final replay.

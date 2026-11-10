@@ -561,7 +561,7 @@ class S08C1Tests(unittest.TestCase):
                 self.assertFalse((view/'root/w').exists())
 
     def test_completed_tail_reuses_carol_receipts_and_only_dispatches_restored_bob(self):
-        for continuation in (True,False,'c2','c2r','startup-reissue','unit3','unit4'):
+        for continuation in (True,False,'c2','c2r','startup-reissue','unit3','unit4','unit4-completion'):
             with self.subTest(c1=continuation),tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);(root/'results').mkdir()
                 def save(name,value):
@@ -581,7 +581,7 @@ class S08C1Tests(unittest.TestCase):
                 save('results/external-terminal-external-fund.json',dict(owner=1,action='Fund',transaction_id_hex=fund,
                     canonical_charge=dict(block=dict(height=158),paid=1000)))
                 save('monitor-completion.json',dict(status='PASS',duplicate_tick_same_original=True,
-                    controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True))
+                    controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True,time_owner_decision_sha256='0b'*32))
                 selected=dict(context=dict(retained_files={name:journey.sha(root/name) for name in
                     ('results/external-claim-delivery.json','results/external-claim-query-0.json')}))
                 calls=[]
@@ -603,11 +603,12 @@ class S08C1Tests(unittest.TestCase):
                     def assert_operation(self,operation):
                         if operation!='getrawtransaction':raise AssertionError(operation)
                 value=object.__new__(journey.Journey);value.c1=continuation;value.post_activation_correction=False
-                value.c2={'selected':'C2'} if continuation in ('c2','c2r','startup-reissue','unit3','unit4') else None
-                value.c2r={'selected':'C2R'} if continuation in ('c2r','startup-reissue','unit3','unit4') else None
-                value.startup_reissue={'selected':'explicit-new-startup-child'} if continuation in ('startup-reissue','unit3','unit4') else None
-                value.unit3={'selected':'explicit-final-unknown-amendment'} if continuation in ('unit3','unit4') else None
-                value.unit4=continuation=='unit4'
+                value.c2={'selected':'C2'} if continuation in ('c2','c2r','startup-reissue','unit3','unit4','unit4-completion') else None
+                value.c2r={'selected':'C2R'} if continuation in ('c2r','startup-reissue','unit3','unit4','unit4-completion') else None
+                value.startup_reissue={'selected':'explicit-new-startup-child'} if continuation in ('startup-reissue','unit3','unit4','unit4-completion') else None
+                value.unit3={'selected':'explicit-final-unknown-amendment','time_owner_decision_sha256':'0b'*32} if continuation in ('unit3','unit4','unit4-completion') else None
+                value.unit4=continuation in ('unit4','unit4-completion')
+                value.unit4_completion=continuation=='unit4-completion'
                 value.core=Core();value.btc=type('BTC',(),dict(sats=staticmethod(int)))();value.plan=journey.default_plan()
                 value.require_c1_tail_headroom=lambda:calls.append('headroom')
                 value.require_c2_tail_headroom=lambda:calls.append('c2-headroom')
@@ -638,7 +639,7 @@ class S08C1Tests(unittest.TestCase):
                         dict(elapsed_seconds=54),journey.time.monotonic_ns())
                 owners=[call[1] for call in calls if isinstance(call,tuple) and call[0]=='owner-command']
                 self.assertEqual(owners,[1] if continuation else [2,1])
-                if continuation=='unit4':
+                if continuation in ('unit4','unit4-completion'):
                     self.assertTrue(any(isinstance(call,tuple) and call[0]=='unit4-recovery-continue' for call in calls))
                     self.assertFalse(any(isinstance(call,tuple) and call[0] in ('unit3-recovery-continue','startup-reissue-continue','monitor-tick','completion-continue') for call in calls))
                 if continuation=='unit3':
@@ -2267,6 +2268,103 @@ class Unit4ContinuationTests(unittest.TestCase):
                 for key,value in [('original_outbox_tx_hex','existing'),('escrow_winner_hex','spent'),('private_preparation_matches_consumed',False),('consumed_grant_digest_hex','oldUnit1digest')]:
                     save('unit4-consumption-reconciliation.json',dict(query,**{key:value}));changed=dict(report,query_report_sha256=journey.sha(root/'unit4-consumption-reconciliation.json'))
                     with self.subTest(key=key),self.assertRaises(RuntimeError):journey.checked_unit4_authorization(changed,parent,selected)
+
+
+
+class Unit4CompletionAllowanceTests(unittest.TestCase):
+    def scaffold(self,root):
+        save,original,_=Unit4ContinuationTests.scaffold(self,root)
+        save(journey.UNIT4_SUPPLEMENT,dict(historical='expired Unit4 clock unchanged',deadline_monotonic_ns=1234))
+        prior_roles=copy.deepcopy(original['roles']);prior_roles['wallet_test']=dict(path='/objects/corrected-old-sdk',sha256_hex='corrected-old-sdk');prior_roles['supplemental_verifier']=dict(path='/objects/corrected-old-auditor',sha256_hex='corrected-old-auditor')
+        save(journey.UNIT4_EXECUTION,dict(original_selection_sha256=journey.sha(root/journey.UNIT4_SELECTION),supplement_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT),owner_decision_sha256=journey.sha(root/journey.UNIT4_DECISION),roles=prior_roles,runtime_build='time-prior-runtime',worker_build='time-prior-workers',context=dict(retained_files={})))
+        stopped=dict(native_records=248,absent_pids=[],closed_ports=[],cleanup_file='new-stop.json',cleanup_sha256='stopped')
+        save(journey.UNIT4_COMPLETION_STOPPED,dict(status='PASS',unit4_grant_consumption='NOT_REACHED_QUERY_SAVE_FAILED'))
+        save(journey.UNIT4_COMPLETION_REPLAY,dict(status='VERIFIED_SIGNED_FULL_REPLAY',height=1704,signed_follow_on_height=1705,original_C_present=True,original_N_spent=False,original_Bob_fee_spent=False,prior_worker_execution='UNKNOWN_UNCHANGED'))
+        decision=dict(schema='cec-swaps-s08-unit4-completion-allowance-owner-decision-v1',explicit_owner_approval=True,scope=journey.UNIT4_COMPLETION_SCOPE,financial_slot=4,existing_unit4_slot_only=True,new_financial_children_authorized=0,
+            user_authorization_quote='I authorize a new allowance',completion_authorization_quote='And I authorize whatever you need to complete the task',authorization_context_question='Actual new prospective time-only question',budget_seconds=7200,action_seconds=6600,cleanup_reserve_seconds=600,
+            unit4_selection_sha256=journey.sha(root/journey.UNIT4_SELECTION),prior_supplement_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT),unit4_execution_sha256=journey.sha(root/journey.UNIT4_EXECUTION),financial_owner_decision_sha256=journey.sha(root/journey.UNIT4_DECISION),
+            stopped_state_sha256=journey.sha(root/journey.UNIT4_COMPLETION_STOPPED),replay_reconciliation_sha256=journey.sha(root/journey.UNIT4_COMPLETION_REPLAY),predecessor_grant_digest_hex=original['predecessor_grant_digest_hex'])
+        save(journey.UNIT4_COMPLETION_DECISION,decision)
+        context=dict(original['context'],scope=journey.UNIT4_COMPLETION_SCOPE,unit4_completion_allowance=True,stopped=stopped)
+        roles=copy.deepcopy(prior_roles);roles['wallet_test']=dict(path='/objects/current-time-sdk',sha256_hex='current-time-sdk');roles['supplemental_verifier']=dict(path='/objects/current-time-auditor',sha256_hex='current-time-auditor')
+        selected=dict(original);selected.update(schema='cec-swaps-s08-unit4-completion-allowance-selection-v1',scope=journey.UNIT4_COMPLETION_SCOPE,financial_slot=4,existing_unit4_slot_only=True,
+            **{key:journey.sha(root/name) for key,name in journey.UNIT4_COMPLETION_LINEAGE.items()},financial_owner_decision_sha256=decision['financial_owner_decision_sha256'],context=context,roles=roles,supplemental_verifier=roles['supplemental_verifier'])
+        save(journey.UNIT4_COMPLETION_SELECTION,selected);return save,selected,decision
+
+    def test_time_only_start_keeps_financial_slot_and_old_clock_immutable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,decision=self.scaffold(root)
+            old={name:(root/name).read_bytes() for name in (journey.UNIT4_SELECTION,journey.UNIT4_SUPPLEMENT,journey.UNIT4_DECISION,journey.UNIT4_EXECUTION)}
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_completion_stopped',return_value=selected['context']['stopped']),mock.patch.object(journey,'validate_unit4_supplement',side_effect=AssertionError('expiredclockselected')),mock.patch.object(journey,'unit4_execution',side_effect=AssertionError('oldcorrectioncurrent')):
+                parent=journey.start_unit4_completion(selected)
+                self.assertEqual(parent['deadline_monotonic_ns']-parent['started_monotonic_ns'],7200*10**9);self.assertEqual(parent['action_deadline_monotonic_ns']-parent['started_monotonic_ns'],6600*10**9)
+                self.assertEqual(parent['financial_slot'],4);self.assertEqual(parent['owner_decision_sha256'],selected['financial_owner_decision_sha256'])
+                self.assertEqual(parent['time_owner_decision_sha256'],journey.sha(root/journey.UNIT4_COMPLETION_DECISION))
+                for key in journey.UNIT4_COMPLETION_LINEAGE:
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.validate_unit4_completion_supplement(dict(parent,**{key:'crossed'}))
+                for key,value in [('financial_slot',5),('existing_unit4_slot_only',False),('boot_id','wrong'),('owner_decision_sha256',parent['time_owner_decision_sha256'])]:
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.validate_unit4_completion_supplement(dict(parent,**{key:value}))
+                with self.assertRaises(RuntimeError):journey.start_unit4_completion(selected)
+                with self.assertRaises(RuntimeError):journey.validate_unit4_completion_supplement(parent,now=parent['action_deadline_monotonic_ns'])
+                save(journey.UNIT4_COMPLETION_DECISION,dict(decision,new_financial_children_authorized=1))
+                with self.assertRaises(RuntimeError):journey.unit4_completion_decision()
+            for name,contents in old.items():self.assertEqual((root/name).read_bytes(),contents)
+
+    def test_new_time_reaches_phase_core_and_guest_without_old_temporal_gates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,_=self.scaffold(root);calls=[]
+            class Capture:
+                deadline_ns=journey.time.monotonic_ns()+60*10**9
+                def call(self,label,argv,env,**options):
+                    calls.append((env,options));folder=root/'capture';folder.mkdir(exist_ok=True);(folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored SWAPS_S08_PHASE_PASS');return folder
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_completion_stopped',return_value=selected['context']['stopped']),mock.patch.object(journey,'validate_unit4_supplement',side_effect=AssertionError('oldclockcurrent')),mock.patch.object(journey,'unit4_execution',side_effect=AssertionError('oldcorrectioncurrent')):
+                journey.phase(Capture(),selected['roles'],'validate-profile');self.assertFalse((root/journey.UNIT4_COMPLETION_SUPPLEMENT).exists())
+                parent=journey.start_unit4_completion(selected);capture=Capture();capture.deadline_ns=parent['action_deadline_monotonic_ns']
+                journey.phase(capture,selected['roles'],'unit4-recovery-preflight');env,_=calls[-1];journey.require_c1_env(env)
+                self.assertEqual(journey.selected_service_parent(),parent);self.assertNotIn('CEC_SWAPS_S08_UNIT4_SUPPLEMENT',env);self.assertNotIn('CEC_SWAPS_S08_UNIT4_EXECUTION_CORRECTION',env)
+                manifest=dict(unit4_completion_selection_sha256=journey.sha(root/journey.UNIT4_COMPLETION_SELECTION),parent_sha256=journey.sha(root/journey.UNIT4_COMPLETION_SUPPLEMENT),deadline_monotonic_ns=parent['action_deadline_monotonic_ns'])
+                journey.require_service_selection(manifest)
+                with self.assertRaises(RuntimeError):journey.require_c1_env(dict(env,CEC_SWAPS_S08_UNIT4_SUPPLEMENT=str(root/journey.UNIT4_SUPPLEMENT)))
+                with self.assertRaises(RuntimeError):journey.require_service_selection(dict(manifest,parent_sha256=journey.sha(root/journey.UNIT4_SUPPLEMENT)))
+                with self.assertRaisesRegex(RuntimeError,'EXPLICIT_TIME_ACTION'):journey.Journey(unit4=True)
+                private_grant=root/journey.read(root/journey.UNIT4_DECISION)['predecessor_grant_file'];private_grant.unlink()
+                journey.require_c1_env(env)
+                with self.assertRaises(FileNotFoundError):journey.unit4_completion_selection()
+
+    def test_completion_constructor_selects_current_software_without_old_correction_timer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,_=self.scaffold(root)
+            selected.update(runtime_build='time-runtime',worker_build='time-workers',supplemental_build='time-auditor');save(journey.UNIT4_COMPLETION_SELECTION,selected)
+            save('reviewed-plan.json',journey.default_plan());save('artifact-bindings.json',{})
+            save('runtime.json',dict(schema='cec-swaps-s08-runtime-v1',escrow_worker=selected['roles']['escrow']))
+            prior=journey.read(root/journey.UNIT4_EXECUTION);provenance=dict(source_files={},cargo_locks={})
+            runtime=dict(roles={name:dict(sha256=name) for name in journey.RUNTIME},provenance=provenance)
+            old_workers=dict(roles={name:dict(sha256=prior['roles'][name]['sha256_hex']) for name in journey.WORKERS},provenance=provenance)
+            workers=copy.deepcopy(old_workers);workers['roles']['wallet_test']=dict(sha256='current-time-sdk')
+            rows={'time-prior-runtime':runtime,'time-prior-workers':old_workers,'time-runtime':runtime,'time-workers':workers,
+                'time-auditor':dict(provenance=provenance,roles=dict(supplemental_verifier=dict(sha256='current-time-auditor')))}
+            class Store:
+                def __init__(self,**unused):pass
+                def object(self,digest):return Path('/objects')/digest
+            def base_init(value):value.capture=type('Capture',(),{})()
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_execution',side_effect=AssertionError('expiredcorrectiontimer')),mock.patch.object(journey,'validate_unit4_supplement',side_effect=AssertionError('expiredunit4clock')),mock.patch.object(journey,'module',return_value=type('Artifacts',(),dict(Store=Store))()),mock.patch.object(journey.base,'validated_build_selection',side_effect=lambda store,key:(None,rows[key])),mock.patch.object(journey.base.Journey,'__init__',base_init):
+                value=journey.Journey(unit4_completion=True)
+                self.assertTrue(value.unit4);self.assertTrue(value.unit4_completion);self.assertIsNone(value.unit3_correction)
+                self.assertEqual(value.roles,selected['roles']);self.assertFalse((root/journey.UNIT4_COMPLETION_SUPPLEMENT).exists())
+
+    def test_preflight_requires_new_time_decision_and_fresh_query_under_same_financial_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,_=self.scaffold(root)
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_epoch_identity',return_value='epoch'),mock.patch.object(journey,'unit4_completion_stopped',return_value=selected['context']['stopped']):parent=journey.start_unit4_completion(selected)
+            query=dict(schema='cec-swaps-s08-unit4-consumption-reconciliation-v1',source_bound=True,normal_owner_stop=True,owner_actor_started=False,financial_command_issued=False,proof_jobs_started=0,network_jobs_started=0,
+                original_command_id=journey.C1_COMMAND,native_command_hex=journey.C1_NATIVE_COMMAND,trade_id_hex=journey.C1_TRADE,selection_sha256=parent['selection_sha256'],supplement_sha256=journey.sha(root/journey.UNIT4_COMPLETION_SUPPLEMENT),time_owner_decision_sha256=parent['time_owner_decision_sha256'],
+                consumed_grant_digest_hex=selected['predecessor_grant_digest_hex'],active_child_sha256='aa'*32,consumed_record_sha256='bb'*32,original_outbox_tx_hex=None,escrow_winner_hex=None,original_fee_spent_by_hex=None,private_preparation_matches_consumed=True,original_fee_lock_valid=True,original_reservations_valid=True,accepted_root_and_input_witnesses_valid=True,saved_policy_lifetimes=dict(valid=True))
+            save('unit4-consumption-reconciliation-attempt-1.json',query)
+            report=dict(query_report_file='unit4-consumption-reconciliation-attempt-1.json',query_report_sha256=journey.sha(root/'unit4-consumption-reconciliation-attempt-1.json'),prior_financial_outcome='UNKNOWN',proof_recovery_consumed=False,proof_jobs_started=0,network_jobs_started=0,
+                unknown_evidence_sha256=selected['unknown_evidence_sha256'],monitor=dict(public_preimage_eligibility={'classification':'verified_public'}),time_owner_decision_sha256=parent['time_owner_decision_sha256'],**{key:query[key] for key in ('active_child_sha256','consumed_record_sha256','consumed_grant_digest_hex')})
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'checked_c2r_authorization') as check:
+                journey.checked_unit4_authorization(report,parent,selected);self.assertEqual(check.call_args.kwargs['supplement_file'],journey.UNIT4_COMPLETION_SUPPLEMENT)
+                with self.assertRaisesRegex(RuntimeError,'PREFLIGHT_TIME_AUTHORITY'):journey.checked_unit4_authorization(dict(report,time_owner_decision_sha256=selected['owner_decision_sha256']),parent,selected)
 
 
 if __name__=='__main__':unittest.main()
