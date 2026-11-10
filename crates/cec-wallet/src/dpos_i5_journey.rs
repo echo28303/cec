@@ -212,6 +212,8 @@ fn capacity_probe_guard(preparation: &Value) -> Check<()> {
 fn capacity_error_class(error: &crate::WalletError) -> &'static str {
     use crate::WalletError;
     match error {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        WalletError::Hardware(_) => "hardware",
         WalletError::Address => "address",
         WalletError::Network => "network",
         WalletError::Artifact => "artifact",

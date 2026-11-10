@@ -31,6 +31,8 @@ mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_native;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_hardware;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
@@ -159,6 +161,9 @@ fn run_proof_builder<T: Send>(
 
 #[derive(Debug, thiserror::Error)]
 pub enum WalletError {
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    #[error(transparent)]
+    Hardware(#[from] native_hardware::Error),
     #[error("INVALID_CEC_ADDRESS")]
     Address,
     #[error("WRONG_NETWORK_OR_PROFILE")]

@@ -376,8 +376,9 @@ S01–S08 are implemented staged foundations, not a consumer-ready wallet. DevV1
 source and vectors remain stable; freeze decisions must preserve the exact
 committed byte contract or introduce a reviewed new version. W04/W05 S01A/S01B
 local password, selected owner and original recovery custody are implemented.
-S02 native unlock/action grants are implemented; hardware/passkey adapters,
-recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
+S02 native unlock/action grants and the S03 Linux USB HID factor adapter are
+implemented. Physical support is limited to the recorded S03 results; platform
+passkeys, recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
 and real-fund use are not qualified/authorized by S09.
 
 At the selected support baseline:
@@ -421,7 +422,7 @@ Start displaying that actual policy, with ordinary Pause available first. Origin
 commands, UNKNOWN and current floors remain unchanged.
 
 
-## S03 factor adapter handoff from S02
+## Native factor handoff through S03
 
 Use `native_session::NativeWallet` as the application owner. Call `begin_open`
 before presenting a factor prompt and register its OpeningLifecycle immediately.
@@ -436,14 +437,14 @@ factor. `WireAuthorization` is opaque, has no public Serde implementation and
 cannot authorize a changed action or destination. Do not bridge a raw RuntimeResponse
 union wholesale to a renderer; fixed outputs stay in their native consumers.
 
-Future factor adapters must complete the same original challenge/session/config
+Native factor adapters must complete the same original challenge/session/config
 binding after actual enrolled-method verification. Cancellation, unavailable
 hardware and failed authentication must leave another valid session intact.
 The gate rechecks CURRENT and interactive generation after asynchronous work;
 late success cannot undo Lock. Do not create a recently-authenticated timer,
 replace exact approval with factor success, expose prospective factor bytes, or
-use a renderer boolean to call the authenticated native path. S03 must implement
-its real enrollment/verification; a named unsupported factor is denied today.
+use a renderer boolean to call the authenticated native path. The S03 hardware path performs real enrollment/verification; unsupported
+profiles and portable recovery scope refuse before credential creation.
 
 Bind native lifecycle notifications to `NativeLifecycle::notify` immediately,
 including while a factor prompt is open; service `finish_pending_cleanup` and
@@ -460,3 +461,34 @@ never treats missing replies, locked windows or failed prompts as cancellation,
 refund or authority for replacement IDs. Recovery remains existing-vault dependent;
 only fresh authenticated recovered selection plus actual-policy preview and
 explicit Start admits new interaction. Pause is a separate operational choice.
+
+
+### S04 adapter seam and S03 limits
+
+The native security-key provider is
+[`native_hardware`](../../crates/cec-wallet/src/native_hardware.rs); the session
+adapter owns enrollment and assertion lifetimes. Use backend-owned hardware
+opening/action methods, not a renderer-supplied credential result. Register the
+original opening lifecycle before the native prompt; later operations use the
+existing wallet lifecycle/session/action. Each sensitive action obtains a new
+ceremony and actual CURRENT authentication. Generic password entrypoints cannot
+be used to replay a hardware-opening result as later fresh authentication.
+
+Hardware method descriptions name local-vault scope. The fixed native development
+RP is `cec-wallet-local.dev.invalid`, with dedicated non-discoverable ES256,
+ordinary hmac-secret, USB HID, touch and existing Client PIN verification. The PIN
+belongs only in the trusted hidden native terminal prompt. Errors distinguish
+absence, unsupported capability, PIN prerequisite/rejection/block, cancellation,
+deadline, I/O, wrong credential/context and uncertain enrollment (with redacted
+stage/cause and optional scalar provider status) without exposing
+PINs, credential IDs, provider outputs or keys. Never automatically retry PINs or
+an uncertain registration. A pending candidate resumes only its original saved
+descriptor, mutation and generation, with fresh CURRENT and candidate verification.
+
+See [local custody](LOCAL-CUSTODY.md#s03-native-local-security-key) for wrapping,
+readback and cancellation ownership, and the support S03 report for the observed
+device/library/firmware and actual physical evidence. Local removal affects the
+selected slot only. It does not delete device credentials or revoke copied vaults.
+This seam does not qualify browser origins, synced/platform passkeys, portable
+recovery, NFC, hardware transaction signing or another desktop. S04 must define
+its own real provider and origin binding while preserving these native gates.

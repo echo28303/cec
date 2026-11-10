@@ -6,6 +6,7 @@ use std::sync::{Mutex, Weak};
 struct OpeningState {
     revoked: bool,
     target: Option<Weak<InteractiveAuthority>>,
+    cancelled: Option<Weak<AtomicBool>>,
 }
 struct OpeningShared {
     state: Mutex<OpeningState>,
@@ -27,7 +28,7 @@ pub struct OpeningLifecycle {
 }
 impl OpeningLifecycle {
     pub fn notify(&self, event: LifecycleEvent) -> Result<bool> {
-        let (revoke, target) = {
+        let (revoke, target, cancelled) = {
             let mut state = self.shared.state.lock().map_err(refused)?;
             let revoke = match event {
                 LifecycleEvent::WindowOpened => {
@@ -61,11 +62,18 @@ impl OpeningLifecycle {
             if revoke {
                 state.revoked = true;
             }
-            (revoke, state.target.as_ref().and_then(Weak::upgrade))
+            (
+                revoke,
+                state.target.as_ref().and_then(Weak::upgrade),
+                state.cancelled.as_ref().and_then(Weak::upgrade),
+            )
         };
         // Native sink concealment may run here. Never hold the opening mutex
         // across callbacks, authentication, runtime teardown or other work.
         if revoke {
+            if let Some(cancelled) = cancelled {
+                cancelled.store(true, Ordering::Release);
+            }
             if let Some(authority) = target {
                 authority.revoke();
             }
@@ -93,6 +101,7 @@ impl NativeWallet {
                 state: Mutex::new(OpeningState {
                     revoked: false,
                     target: None,
+                    cancelled: None,
                 }),
                 windows: Arc::new(AtomicU16::new(1)),
             }),
@@ -127,6 +136,7 @@ impl NativeOpening {
             wallet.authority.check_session(&session).map_err(refused)?;
             wallet.windows = self.shared.windows.clone();
             state.target = Some(Arc::downgrade(&wallet.authority));
+            state.cancelled = Some(Arc::downgrade(&wallet.hardware_cancelled));
             self.completed = true;
             Ok(())
         })();
@@ -147,6 +157,9 @@ impl NativeOpening {
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
     ) -> Result<(NativeWallet, Session)> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         self.ensure_pending()?;
         let result = NativeWallet::open(
             &self.directory,
@@ -159,6 +172,9 @@ impl NativeOpening {
         self.complete_finished(result)
     }
     pub fn open_methods(self, current: Credential<'_>) -> Result<(NativeWallet, Session)> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         self.ensure_pending()?;
         let result = NativeWallet::open_methods(&self.directory, self.vault_id, current);
         self.complete_finished(result)
@@ -170,6 +186,9 @@ impl NativeOpening {
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
     ) -> Result<(NativeWallet, Session)> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         self.ensure_pending()?;
         let result = NativeWallet::open_recovered(
             &self.directory,
@@ -188,6 +207,14 @@ impl NativeOpening {
         current: Credential<'_>,
         change: MethodChange<'_>,
     ) -> Result<(NativeWallet, Session)> {
+        if matches!(current, Credential::Hardware { .. })
+            || matches!(
+                change,
+                MethodChange::AddHardware { .. } | MethodChange::ProtectHardware { .. }
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
         self.ensure_pending()?;
         let result = NativeWallet::resume_interrupted_method(
             &self.directory,
@@ -200,8 +227,610 @@ impl NativeOpening {
         self.complete_finished(result)
     }
     pub fn open_recovery(self, current: Credential<'_>) -> Result<(NativeWallet, Session)> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         self.ensure_pending()?;
         let result = NativeWallet::open_recovery(&self.directory, self.vault_id, current);
+        self.complete_finished(result)
+    }
+}
+impl NativeOpening {
+    fn hardware_check(&self, deadline: Instant) -> crate::native_hardware::Result<()> {
+        if Instant::now() >= deadline {
+            return Err(crate::native_hardware::Error::Deadline);
+        }
+        self.ensure_pending()
+            .map_err(|_| crate::native_hardware::Error::Cancelled)
+    }
+    fn authenticate_hardware(
+        &self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+        operation: Id,
+        deadline: Instant,
+    ) -> Result<crate::native_hardware::HardwareMaterial> {
+        self.hardware_check(deadline)?;
+        let descriptor = ProtectedSetup::locked_hardware_descriptor(
+            &self.directory,
+            self.vault_id,
+            slot,
+            false,
+        )?;
+        let check = || self.hardware_check(deadline);
+        Ok(hardware::wait_bound(
+            crate::native_hardware::HardwareWorker::authenticate(
+                descriptor, operation, deadline, hint,
+            )?,
+            &check,
+        )?)
+    }
+    pub fn open_methods_hardware(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+    ) -> Result<(NativeWallet, Session)> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let operation = random()?;
+        let material = self.authenticate_hardware(slot, hint, operation, deadline)?;
+        let result = NativeWallet::open_methods(
+            &self.directory,
+            self.vault_id,
+            Credential::Hardware {
+                material: &material,
+                operation_id: operation,
+            },
+        );
+        self.hardware_check(deadline)?;
+        self.complete_finished(result)
+    }
+    /// Initialize genuine local financial custody with the enrolled key under
+    /// this original opening. Recovery enrollment and selected owner issuance
+    /// remain separate; this returns a method-only native session, never an actor.
+    pub fn initialize_hardware(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<(NativeWallet, Session, crate::protected_setup::Status)> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let operation = random()?;
+        let material = self.authenticate_hardware(slot, hint, operation, deadline)?;
+        self.hardware_check(deadline)?;
+        let current = Credential::Hardware {
+            material: &material,
+            operation_id: operation,
+        };
+        let mut setup =
+            ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
+        let status = setup.initialize(current, binding, request, env)?;
+        self.hardware_check(deadline)?;
+        let result = NativeWallet::from_authenticated(
+            &self.directory,
+            self.vault_id,
+            setup.generation(),
+            setup.is_protected()?,
+            None,
+            false,
+            setup.configuration_check()?,
+        );
+        drop(setup);
+        let (wallet, session) = self.complete_finished(result)?;
+        Ok((wallet, session, status))
+    }
+    pub fn open_hardware(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<(NativeWallet, Session)> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let operation = random()?;
+        let material = self.authenticate_hardware(slot, hint, operation, deadline)?;
+        let result = NativeWallet::open(
+            &self.directory,
+            self.vault_id,
+            Credential::Hardware {
+                material: &material,
+                operation_id: operation,
+            },
+            binding,
+            request,
+            env,
+        );
+        self.hardware_check(deadline)?;
+        self.complete_finished(result)
+    }
+    pub fn open_recovered_hardware(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<(NativeWallet, Session)> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let operation = random()?;
+        let material = self.authenticate_hardware(slot, hint, operation, deadline)?;
+        let result = NativeWallet::open_recovered(
+            &self.directory,
+            self.vault_id,
+            Credential::Hardware {
+                material: &material,
+                operation_id: operation,
+            },
+            binding,
+            request,
+            env,
+        );
+        self.hardware_check(deadline)?;
+        self.complete_finished(result)
+    }
+    pub fn open_recovery_hardware(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+    ) -> Result<(NativeWallet, Session)> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let operation = random()?;
+        let material = self.authenticate_hardware(slot, hint, operation, deadline)?;
+        let result = NativeWallet::open_recovery(
+            &self.directory,
+            self.vault_id,
+            Credential::Hardware {
+                material: &material,
+                operation_id: operation,
+            },
+        );
+        self.hardware_check(deadline)?;
+        self.complete_finished(result)
+    }
+    /// A fresh assertion tests only the actual retained candidate. This route
+    /// cannot create another credential, mutation or candidate after restart.
+    pub fn resume_interrupted_hardware_method(
+        self,
+        mutation: Id,
+        expected_generation: u64,
+        current: Credential<'_>,
+        slot: [u8; 16],
+        protect: bool,
+        hint: crate::native_hardware::DeviceHint,
+    ) -> Result<(NativeWallet, Session)> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        self.hardware_check(deadline)?;
+        let descriptor =
+            ProtectedSetup::locked_hardware_descriptor(&self.directory, self.vault_id, slot, true)?;
+        let check = || self.hardware_check(deadline);
+        let readback = hardware::BoundReadback {
+            hint,
+            operation: mutation,
+            deadline,
+            check: &check,
+        };
+        let change = if protect {
+            MethodChange::ProtectHardware {
+                descriptor: &descriptor,
+                enrollment: None,
+                operation_id: mutation,
+                readback: &readback,
+            }
+        } else {
+            MethodChange::AddHardware {
+                descriptor: &descriptor,
+                enrollment: None,
+                operation_id: mutation,
+                readback: &readback,
+            }
+        };
+        let result = NativeWallet::resume_interrupted_method(
+            &self.directory,
+            self.vault_id,
+            mutation,
+            expected_generation,
+            current,
+            change,
+        );
+        self.hardware_check(deadline)?;
+        self.complete_finished(result)
+    }
+    /// Restart continuation using an already enrolled CURRENT key. Both
+    /// CURRENT and saved candidate use fresh assertions; makeCredential is absent.
+    pub fn resume_interrupted_hardware_method_with_key(
+        self,
+        mutation: Id,
+        expected_generation: u64,
+        current_slot: [u8; 16],
+        current_hint: crate::native_hardware::DeviceHint,
+        candidate_slot: [u8; 16],
+        protect: bool,
+        candidate_hint: crate::native_hardware::DeviceHint,
+    ) -> Result<(NativeWallet, Session)> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        self.hardware_check(deadline)?;
+        let current_descriptor = ProtectedSetup::locked_hardware_descriptor(
+            &self.directory,
+            self.vault_id,
+            current_slot,
+            false,
+        )?;
+        let descriptor = ProtectedSetup::locked_hardware_descriptor(
+            &self.directory,
+            self.vault_id,
+            candidate_slot,
+            true,
+        )?;
+        let check = || self.hardware_check(deadline);
+        let material = hardware::wait_bound(
+            crate::native_hardware::HardwareWorker::authenticate(
+                current_descriptor,
+                mutation,
+                deadline,
+                current_hint,
+            )?,
+            &check,
+        )?;
+        let readback = hardware::BoundReadback {
+            hint: candidate_hint,
+            operation: mutation,
+            deadline,
+            check: &check,
+        };
+        let change = if protect {
+            MethodChange::ProtectHardware {
+                descriptor: &descriptor,
+                enrollment: None,
+                operation_id: mutation,
+                readback: &readback,
+            }
+        } else {
+            MethodChange::AddHardware {
+                descriptor: &descriptor,
+                enrollment: None,
+                operation_id: mutation,
+                readback: &readback,
+            }
+        };
+        let result = NativeWallet::resume_interrupted_method(
+            &self.directory,
+            self.vault_id,
+            mutation,
+            expected_generation,
+            Credential::Hardware {
+                material: &material,
+                operation_id: mutation,
+            },
+            change,
+        );
+        self.hardware_check(deadline)?;
+        self.complete_finished(result)
+    }
+    /// Continue the exact registered credential when its first assertion failed
+    /// before a CANDIDATE existed. This path never calls makeCredential.
+    pub fn resume_registered_hardware_method(
+        self,
+        mutation: Id,
+        expected_generation: u64,
+        current: Credential<'_>,
+        slot: [u8; 16],
+        protect: bool,
+        hint: crate::native_hardware::DeviceHint,
+    ) -> Result<(NativeWallet, Session)> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        self.hardware_check(deadline)?;
+        let descriptor = ProtectedSetup::locked_enrollment_descriptor(
+            &self.directory,
+            self.vault_id,
+            mutation,
+            expected_generation,
+            slot,
+            mutation,
+        )?;
+        let result = self.complete_registered_hardware_method(
+            mutation,
+            expected_generation,
+            current,
+            protect,
+            descriptor,
+            hint,
+            deadline,
+        );
+        self.hardware_check(deadline)?;
+        self.complete_finished(result)
+    }
+    pub fn resume_registered_hardware_method_with_key(
+        self,
+        mutation: Id,
+        expected_generation: u64,
+        current_slot: [u8; 16],
+        current_hint: crate::native_hardware::DeviceHint,
+        slot: [u8; 16],
+        protect: bool,
+        hint: crate::native_hardware::DeviceHint,
+    ) -> Result<(NativeWallet, Session)> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        self.hardware_check(deadline)?;
+        let descriptor = ProtectedSetup::locked_enrollment_descriptor(
+            &self.directory,
+            self.vault_id,
+            mutation,
+            expected_generation,
+            slot,
+            mutation,
+        )?;
+        let current_descriptor = ProtectedSetup::locked_hardware_descriptor(
+            &self.directory,
+            self.vault_id,
+            current_slot,
+            false,
+        )?;
+        let check = || self.hardware_check(deadline);
+        let material = hardware::wait_bound(
+            crate::native_hardware::HardwareWorker::authenticate(
+                current_descriptor,
+                mutation,
+                deadline,
+                current_hint,
+            )?,
+            &check,
+        )?;
+        let result = self.complete_registered_hardware_method(
+            mutation,
+            expected_generation,
+            Credential::Hardware {
+                material: &material,
+                operation_id: mutation,
+            },
+            protect,
+            descriptor,
+            hint,
+            deadline,
+        );
+        self.hardware_check(deadline)?;
+        self.complete_finished(result)
+    }
+    fn complete_registered_hardware_method(
+        &self,
+        mutation: Id,
+        expected_generation: u64,
+        current: Credential<'_>,
+        protect: bool,
+        descriptor: crate::native_hardware::HardwareDescriptor,
+        hint: crate::native_hardware::DeviceHint,
+        deadline: Instant,
+    ) -> Result<(NativeWallet, Session)> {
+        let mut setup =
+            ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
+        if setup.generation() != expected_generation || setup.is_protected()? == protect {
+            return Err(WalletError::JournalRollback);
+        }
+        let check = || self.hardware_check(deadline);
+        check()?;
+        let enrollment = hardware::wait_bound(
+            crate::native_hardware::HardwareWorker::authenticate(
+                descriptor.clone(),
+                mutation,
+                deadline,
+                hint.clone(),
+            )?,
+            &check,
+        )?;
+        let readback = hardware::BoundReadback {
+            hint,
+            operation: mutation,
+            deadline,
+            check: &check,
+        };
+        let change = if protect {
+            MethodChange::ProtectHardware {
+                descriptor: &descriptor,
+                enrollment: Some(&enrollment),
+                operation_id: mutation,
+                readback: &readback,
+            }
+        } else {
+            MethodChange::AddHardware {
+                descriptor: &descriptor,
+                enrollment: Some(&enrollment),
+                operation_id: mutation,
+                readback: &readback,
+            }
+        };
+        setup.change_method(mutation, expected_generation, current, change)?;
+        check()?;
+        let result = NativeWallet::from_authenticated(
+            &self.directory,
+            self.vault_id,
+            setup.generation(),
+            setup.is_protected()?,
+            None,
+            false,
+            setup.configuration_check()?,
+        );
+        drop(setup);
+        result
+    }
+    /// Continue a known registration only while the retained create reservation
+    /// proves no vault payload exists. Existing roots/candidates are never reset.
+    pub fn resume_registered_hardware_create(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+        allocation: Id,
+        namespace: Id,
+        label: &str,
+    ) -> Result<(NativeWallet, Session)> {
+        self.ensure_pending()?;
+        if slot == [0; 16] || allocation == [0; 32] || label.len() > 256 {
+            return Err(WalletError::Request);
+        }
+        let operation = allocation;
+        let descriptor = ProtectedSetup::preflight_registered_hardware_create(
+            &self.directory,
+            self.vault_id,
+            slot,
+            operation,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let check = || self.hardware_check(deadline);
+        check()?;
+        let enrollment = hardware::wait_bound(
+            crate::native_hardware::HardwareWorker::authenticate(
+                descriptor,
+                operation,
+                deadline,
+                hint.clone(),
+            )?,
+            &check,
+        )?;
+        let result = self.complete_hardware_create(
+            &enrollment,
+            hint,
+            operation,
+            deadline,
+            allocation,
+            namespace,
+            label,
+        );
+        self.complete_finished(result)
+    }
+    fn complete_hardware_create(
+        &self,
+        enrollment: &crate::native_hardware::HardwareMaterial,
+        hint: crate::native_hardware::DeviceHint,
+        operation: Id,
+        deadline: Instant,
+        allocation: Id,
+        namespace: Id,
+        label: &str,
+    ) -> Result<(NativeWallet, Session)> {
+        let check = || self.hardware_check(deadline);
+        check()?;
+        let readback = hardware::BoundReadback {
+            hint,
+            operation,
+            deadline,
+            check: &check,
+        };
+        let setup = ProtectedSetup::create(
+            &self.directory,
+            self.vault_id,
+            crate::protected_setup::Protection::Hardware {
+                enrollment,
+                operation_id: operation,
+                readback: &readback,
+            },
+            allocation,
+            namespace,
+            label,
+        )?;
+        check()?;
+        let result = NativeWallet::from_authenticated(
+            &self.directory,
+            self.vault_id,
+            setup.generation(),
+            setup.is_protected()?,
+            None,
+            false,
+            setup.configuration_check()?,
+        );
+        drop(setup);
+        result
+    }
+    /// Direct local hardware-only creation, without a temporary password.
+    pub fn create_hardware(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+        allocation: Id,
+        namespace: Id,
+        label: &str,
+    ) -> Result<(NativeWallet, Session)> {
+        self.ensure_pending()?;
+        if slot == [0; 16] || allocation == [0; 32] || label.len() > 256 {
+            return Err(WalletError::Request);
+        }
+        ProtectedSetup::preflight_create(&self.directory, self.vault_id)?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let operation = allocation;
+        ProtectedSetup::begin_hardware_create(&self.directory, self.vault_id, slot, operation)?;
+        let check = || self.hardware_check(deadline);
+        if let Err(error) = check() {
+            ProtectedSetup::abandon_hardware_create(
+                &self.directory,
+                self.vault_id,
+                slot,
+                operation,
+            )?;
+            return Err(error.into());
+        }
+        let (descriptor, revoked) = match crate::native_hardware::RegistrationWorker::register(
+            self.vault_id,
+            slot,
+            operation,
+            deadline,
+            hint.clone(),
+        )
+        .and_then(|worker| hardware::wait_registration(worker, &check))
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if error.creation_definitely_not_occurred() {
+                    ProtectedSetup::abandon_hardware_create(
+                        &self.directory,
+                        self.vault_id,
+                        slot,
+                        operation,
+                    )?;
+                    return Err(error.into());
+                }
+                return Err(match error {
+                    crate::native_hardware::Error::Cancelled
+                    | crate::native_hardware::Error::Deadline => {
+                        crate::native_hardware::Error::EnrollmentUncertain
+                    }
+                    other => other,
+                }
+                .into());
+            }
+        };
+        ProtectedSetup::record_hardware_create_descriptor(
+            &self.directory,
+            self.vault_id,
+            &descriptor,
+            operation,
+        )?;
+        if let Some(error) = revoked {
+            return Err(error.into());
+        }
+        check()?;
+        let enrollment = hardware::wait_bound(
+            crate::native_hardware::HardwareWorker::authenticate(
+                descriptor,
+                operation,
+                deadline,
+                hint.clone(),
+            )?,
+            &check,
+        )?;
+        let result = self.complete_hardware_create(
+            &enrollment,
+            hint,
+            operation,
+            deadline,
+            allocation,
+            namespace,
+            label,
+        );
         self.complete_finished(result)
     }
 }
@@ -220,6 +849,30 @@ mod tests {
     use super::*;
     use crate::protected_setup::Protection;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn original_opening_refuses_replayed_external_hardware_material() {
+        let id = [1; 32];
+        let material = crate::native_hardware::HardwareMaterial::test_fixture(
+            crate::native_hardware::HardwareDescriptor::test_fixture(id, [2; 16], 3),
+            [4; 32],
+            [5; 32],
+        );
+        let opening =
+            NativeWallet::begin_open(Path::new("/unused-native-opening-contract"), id).unwrap();
+        let lifecycle = opening.lifecycle_handle();
+        assert!(
+            opening
+                .open_methods(Credential::Hardware {
+                    material: &material,
+                    operation_id: [5; 32]
+                })
+                .is_err()
+        );
+        assert!(
+            lifecycle.shared.state.lock().unwrap().revoked,
+            "late result cannot obtain a replacement opening"
+        );
+    }
     #[test]
     fn real_unprotected_opening_cannot_publish_after_native_revocation() {
         let parent = std::env::temp_dir().join(format!(

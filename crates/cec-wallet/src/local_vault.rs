@@ -2,6 +2,9 @@
 //!
 //! CURRENT is the sole selection. CANDIDATE is never an opening fallback: its
 //! presence guards ordinary opening until the exact operation is resumed.
+use crate::native_hardware::{
+    HardwareDescriptor, HardwareMaterial, HardwareReadback, MAX_DESCRIPTOR_BYTES,
+};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
@@ -20,7 +23,8 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8; 8] = b"CECVLT01";
 const PURPOSE: &[u8] = b"cec-trusted-local-setup-vault-v1";
 const MAX_PAYLOAD: usize = 65536;
-const MAX_ENVELOPE: usize = 68000;
+// Header/payload plus eight maximum bounded hardware descriptors and wraps.
+const MAX_ENVELOPE: usize = MAX_PAYLOAD + 1024 + MAX_SLOTS * (MAX_DESCRIPTOR_BYTES + 92);
 const MAX_SLOTS: usize = 8;
 const MEMORY_KIB: u32 = 65536;
 const PASSES: u32 = 3;
@@ -31,6 +35,8 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Error {
+    #[error(transparent)]
+    Hardware(#[from] crate::native_hardware::Error),
     #[error("LOCAL_VAULT_IO")]
     Io,
     #[error("LOCAL_VAULT_INVALID")]
@@ -49,18 +55,59 @@ pub(crate) enum Error {
 
 pub(crate) enum Protection<'a> {
     Unprotected,
-    Password { slot: [u8; 16], password: &'a [u8] },
+    Password {
+        slot: [u8; 16],
+        password: &'a [u8],
+    },
+    Hardware {
+        enrollment: &'a HardwareMaterial,
+        operation_id: [u8; 32],
+        readback: &'a dyn HardwareReadback,
+    },
 }
 pub(crate) enum Unlock<'a> {
     Unprotected,
-    Password { slot: [u8; 16], password: &'a [u8] },
+    Password {
+        slot: [u8; 16],
+        password: &'a [u8],
+    },
+    Hardware {
+        material: &'a HardwareMaterial,
+        operation_id: [u8; 32],
+    },
 }
 pub(crate) enum Change<'a> {
     Payload(&'a [u8]),
-    AddPassword { slot: [u8; 16], password: &'a [u8] },
-    ReplacePassword { slot: [u8; 16], password: &'a [u8] },
-    RemovePassword { slot: [u8; 16] },
-    Protect { slot: [u8; 16], password: &'a [u8] },
+    AddPassword {
+        slot: [u8; 16],
+        password: &'a [u8],
+    },
+    ReplacePassword {
+        slot: [u8; 16],
+        password: &'a [u8],
+    },
+    RemovePassword {
+        slot: [u8; 16],
+    },
+    Protect {
+        slot: [u8; 16],
+        password: &'a [u8],
+    },
+    AddHardware {
+        descriptor: &'a HardwareDescriptor,
+        enrollment: Option<&'a HardwareMaterial>,
+        operation_id: [u8; 32],
+        readback: &'a dyn HardwareReadback,
+    },
+    ProtectHardware {
+        descriptor: &'a HardwareDescriptor,
+        enrollment: Option<&'a HardwareMaterial>,
+        operation_id: [u8; 32],
+        readback: &'a dyn HardwareReadback,
+    },
+    RemoveHardware {
+        slot: [u8; 16],
+    },
     Unprotect,
 }
 
@@ -69,6 +116,7 @@ pub(crate) enum Change<'a> {
 struct Slot {
     id: [u8; 16],
     salt: [u8; 16],
+    hardware: Option<HardwareDescriptor>,
     nonce: [u8; 24],
     wrapped: [u8; 48],
 }
@@ -146,13 +194,56 @@ fn scope(id: &[u8; 32], epoch: &[u8; 16], domain: u8) -> Vec<u8> {
 fn slot_aad(id: &[u8; 32], epoch: &[u8; 16], slot: &Slot) -> Vec<u8> {
     let mut aad = scope(id, epoch, 1);
     aad.extend_from_slice(&slot.id);
-    aad.push(1); // password Argon2id, version 19
-    aad.extend_from_slice(&[0x13]);
-    for cost in [MEMORY_KIB, PASSES, LANES] {
-        aad.extend_from_slice(&cost.to_le_bytes());
-    }
-    aad.extend_from_slice(&slot.salt);
+    slot_metadata(slot, &mut aad);
     aad
+}
+fn slot_metadata(slot: &Slot, out: &mut Vec<u8>) {
+    match &slot.hardware {
+        None => {
+            out.extend_from_slice(&[1, 0x13]);
+            for cost in [MEMORY_KIB, PASSES, LANES] {
+                out.extend_from_slice(&cost.to_le_bytes());
+            }
+            out.extend_from_slice(&slot.salt);
+        }
+        Some(descriptor) => {
+            out.extend_from_slice(&[2, 1]);
+            let bytes = descriptor.encode();
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+    }
+}
+fn make_hardware_slot(
+    id: &[u8; 32],
+    epoch: &[u8; 16],
+    descriptor: &HardwareDescriptor,
+    material: &HardwareMaterial,
+    operation_id: [u8; 32],
+    dek: &Key,
+) -> Result<Slot> {
+    if descriptor.vault_id() != *id {
+        return Err(Error::Authentication);
+    }
+    let kek = material.key_for(descriptor, operation_id)?;
+    material.retire();
+    let mut result = Slot {
+        id: descriptor.slot_id(),
+        salt: [0; 16],
+        hardware: Some(descriptor.clone()),
+        nonce: random()?,
+        wrapped: [0; 48],
+    };
+    let mut wrapped = Zeroizing::new(Vec::with_capacity(48));
+    wrapped.extend_from_slice(&**dek);
+    seal(
+        &kek,
+        &result.nonce,
+        &slot_aad(id, epoch, &result),
+        &mut wrapped,
+    )?;
+    result.wrapped.copy_from_slice(&wrapped);
+    Ok(result)
 }
 fn make_slot(
     id: &[u8; 32],
@@ -165,6 +256,7 @@ fn make_slot(
     let mut result = Slot {
         id: slot,
         salt: random()?,
+        hardware: None,
         nonce: random()?,
         wrapped: [0; 48],
     };
@@ -199,12 +291,7 @@ impl Envelope {
         out.push(self.slots.len() as u8);
         for slot in &self.slots {
             out.extend_from_slice(&slot.id);
-            out.push(1);
-            out.push(0x13);
-            for cost in [MEMORY_KIB, PASSES, LANES] {
-                out.extend_from_slice(&cost.to_le_bytes());
-            }
-            out.extend_from_slice(&slot.salt);
+            slot_metadata(slot, &mut out);
             out.extend_from_slice(&slot.nonce);
             out.extend_from_slice(&slot.wrapped);
         }
@@ -261,7 +348,39 @@ impl Envelope {
                     .iter()
                     .find(|saved| saved.id == *slot)
                     .ok_or(Error::Authentication)?;
+                if saved.hardware.is_some() {
+                    return Err(Error::Authentication);
+                }
                 let kek = derive(password, &saved.salt)?;
+                let mut bytes = Zeroizing::new(saved.wrapped.to_vec());
+                unseal(
+                    &kek,
+                    &saved.nonce,
+                    &slot_aad(&self.id, &self.epoch, saved),
+                    &mut bytes,
+                )?;
+                let mut key = Zeroizing::new([0; 32]);
+                key.copy_from_slice(&bytes);
+                key
+            }
+            (
+                None,
+                Unlock::Hardware {
+                    material,
+                    operation_id,
+                },
+            ) => {
+                let descriptor = material.descriptor();
+                let saved = self
+                    .slots
+                    .iter()
+                    .find(|saved| saved.id == descriptor.slot_id())
+                    .ok_or(Error::Authentication)?;
+                let expected = saved.hardware.as_ref().ok_or(Error::Authentication)?;
+                if expected.vault_id() != self.id {
+                    return Err(Error::Authentication);
+                }
+                let kek = material.key_for(expected, *operation_id)?;
                 let mut bytes = Zeroizing::new(saved.wrapped.to_vec());
                 unseal(
                     &kek,
@@ -326,16 +445,33 @@ impl Envelope {
         let mut slots: Vec<Slot> = Vec::with_capacity(count);
         for _ in 0..count {
             let id = r.array()?;
-            if slots.iter().any(|s| s.id == id) || r.byte()? != 1 || r.byte()? != 0x13 {
+            if slots.iter().any(|s| s.id == id) {
                 return Err(Error::Invalid);
             }
-            // These are admitted before any KDF workspace allocation.
-            if r.u32()? != MEMORY_KIB || r.u32()? != PASSES || r.u32()? != LANES {
-                return Err(Error::Limit);
-            }
+            let (salt, hardware) = match (r.byte()?, r.byte()?) {
+                (1, 0x13) => {
+                    if r.u32()? != MEMORY_KIB || r.u32()? != PASSES || r.u32()? != LANES {
+                        return Err(Error::Limit);
+                    }
+                    (r.array()?, None)
+                }
+                (2, 1) => {
+                    let len = u16::from_le_bytes(r.array()?) as usize;
+                    if len == 0 || len > MAX_DESCRIPTOR_BYTES {
+                        return Err(Error::Limit);
+                    }
+                    let descriptor = HardwareDescriptor::decode(r.take(len)?)?;
+                    if descriptor.vault_id() != *expected || descriptor.slot_id() != id {
+                        return Err(Error::Authentication);
+                    }
+                    ([0; 16], Some(descriptor))
+                }
+                _ => return Err(Error::Invalid),
+            };
             slots.push(Slot {
                 id,
-                salt: r.array()?,
+                salt,
+                hardware,
                 nonce: r.array()?,
                 wrapped: r.array()?,
             });
@@ -446,6 +582,58 @@ fn select_candidate(dir: &Path) -> Result<()> {
     io(fs::rename(dir.join("CANDIDATE"), dir.join("CURRENT")))?;
     sync_dir(dir)
 }
+const INTENT: &str = "HARDWARE-INTENT";
+const DESCRIPTOR: &str = "HARDWARE-DESCRIPTOR";
+fn write_once(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut file = io(OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(name)))?;
+    io(file.write_all(bytes))?;
+    io(file.sync_all())?;
+    sync_dir(dir)
+}
+fn hardware_intent(
+    id: [u8; 32],
+    mutation: [u8; 32],
+    generation: u64,
+    slot: [u8; 16],
+    operation: [u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(b"CECHWI01");
+    out.extend_from_slice(&id);
+    out.extend_from_slice(&mutation);
+    out.extend_from_slice(&generation.to_le_bytes());
+    out.extend_from_slice(&slot);
+    out.extend_from_slice(&operation);
+    out
+}
+fn require_hardware_intent(
+    dir: &Path,
+    id: [u8; 32],
+    mutation: [u8; 32],
+    generation: u64,
+    slot: [u8; 16],
+    operation: [u8; 32],
+) -> Result<()> {
+    if read(dir, INTENT)?.as_slice() != hardware_intent(id, mutation, generation, slot, operation) {
+        return Err(Error::Pending);
+    }
+    Ok(())
+}
+fn finish_hardware_intent(dir: &Path) -> Result<()> {
+    // Descriptor receipt is retained until selection has become durable.
+    if exists(dir, DESCRIPTOR)? {
+        io(fs::remove_file(dir.join(DESCRIPTOR)))?;
+    }
+    if exists(dir, INTENT)? {
+        io(fs::remove_file(dir.join(INTENT)))?;
+    }
+    sync_dir(dir)
+}
 fn request_aad(envelope: &Envelope, change: &Change<'_>) -> Result<Bytes> {
     let mut out = Zeroizing::new(scope(&envelope.id, &envelope.epoch, 3));
     out.extend_from_slice(&envelope.base.to_le_bytes());
@@ -476,6 +664,18 @@ fn request_aad(envelope: &Envelope, change: &Change<'_>) -> Result<Bytes> {
             out.push(3);
             out.extend_from_slice(slot);
         }
+        Change::AddHardware { descriptor, .. } | Change::ProtectHardware { descriptor, .. } => {
+            out.push(if matches!(change, Change::AddHardware { .. }) {
+                6
+            } else {
+                7
+            });
+            out.extend_from_slice(&descriptor.encode());
+        }
+        Change::RemoveHardware { slot } => {
+            out.push(8);
+            out.extend_from_slice(slot);
+        }
         Change::Unprotect => out.push(5),
     }
     Ok(out)
@@ -501,6 +701,35 @@ fn candidate_open(
             slot: *slot,
             password,
         }),
+        Change::AddHardware {
+            descriptor,
+            operation_id,
+            readback,
+            ..
+        }
+        | Change::ProtectHardware {
+            descriptor,
+            operation_id,
+            readback,
+            ..
+        } => {
+            let saved = candidate
+                .slots
+                .iter()
+                .find(|s| s.id == descriptor.slot_id())
+                .and_then(|s| s.hardware.as_ref())
+                .ok_or(Error::Authentication)?;
+            if saved != *descriptor {
+                return Err(Error::Authentication);
+            }
+            // Registration material is never used for saved-candidate readback.
+            readback.check_current()?;
+            let fresh = readback.authenticate(saved)?;
+            candidate.unlock(&Unlock::Hardware {
+                material: &fresh,
+                operation_id: *operation_id,
+            })
+        }
         _ => Ok((
             Zeroizing::new(**current_key),
             candidate.authenticate_payload(current_key)?,
@@ -525,14 +754,36 @@ fn verify_continuation(
     if expected_payload != new_payload {
         return Err(Error::Authentication);
     }
-    if !matches!(change, Change::Protect { .. })
-        && (**old_key != **new_key || old.epoch != new.epoch)
+    if !matches!(
+        change,
+        Change::Protect { .. } | Change::ProtectHardware { .. }
+    ) && (**old_key != **new_key || old.epoch != new.epoch)
     {
         return Err(Error::Authentication);
     }
     let valid = match change {
         Change::Payload(_) => {
             old.clear.as_deref() == new.clear.as_deref() && old.slots == new.slots
+        }
+        Change::AddHardware { descriptor, .. } => {
+            let slot = descriptor.slot_id();
+            old.clear.is_none()
+                && new.clear.is_none()
+                && new.slots.len() == old.slots.len() + 1
+                && new.slots[..old.slots.len()] == old.slots
+                && new
+                    .slots
+                    .last()
+                    .is_some_and(|s| s.id == slot && s.hardware.as_ref() == Some(*descriptor))
+                && !old.slots.iter().any(|s| s.id == slot)
+        }
+        Change::ProtectHardware { descriptor, .. } => {
+            old.clear.is_some()
+                && new.clear.is_none()
+                && old.epoch != new.epoch
+                && **old_key != **new_key
+                && new.slots.len() == 1
+                && new.slots[0].hardware.as_ref() == Some(*descriptor)
         }
         Change::AddPassword { slot, .. } => {
             old.clear.is_none()
@@ -553,7 +804,7 @@ fn verify_continuation(
                     .all(|(a, b)| if a.id == *slot { b.id == *slot } else { a == b })
                 && old.slots.iter().any(|s| s.id == *slot)
         }
-        Change::RemovePassword { slot } => {
+        Change::RemovePassword { slot } | Change::RemoveHardware { slot } => {
             old.clear.is_none()
                 && new.clear.is_none()
                 && old.slots.len() == new.slots.len() + 1
@@ -609,12 +860,59 @@ impl Vault {
         if dir.try_exists().map_err(|_| Error::Io)? {
             crate::secret_store::private_dir(dir).map_err(|_| Error::Invalid)?;
             if io(fs::read_dir(dir))?.next().is_some() {
-                return Err(Error::Invalid);
+                match &protection {
+                    Protection::Hardware {
+                        enrollment,
+                        operation_id,
+                        ..
+                    } => {
+                        require_hardware_intent(
+                            dir,
+                            id,
+                            [0; 32],
+                            0,
+                            enrollment.descriptor().slot_id(),
+                            *operation_id,
+                        )?;
+                        if exists(dir, "CURRENT")? || exists(dir, "CANDIDATE")? {
+                            return Err(Error::Pending);
+                        }
+                        for entry in io(fs::read_dir(dir))? {
+                            let name = io(entry)?.file_name();
+                            if name != "LOCK" && name != INTENT && name != DESCRIPTOR {
+                                return Err(Error::Invalid);
+                            }
+                        }
+                    }
+                    _ => return Err(Error::Invalid),
+                }
             }
         } else {
             crate::secret_store::create_private_dir(dir).map_err(|_| Error::Io)?;
         }
-        let lock = lock(dir, true)?;
+        let lock = lock(dir, !exists(dir, "LOCK")?)?;
+        if let Protection::Hardware {
+            enrollment,
+            operation_id,
+            ..
+        } = &protection
+        {
+            require_hardware_intent(
+                dir,
+                id,
+                [0; 32],
+                0,
+                enrollment.descriptor().slot_id(),
+                *operation_id,
+            )?;
+            if exists(dir, DESCRIPTOR)? {
+                if read(dir, DESCRIPTOR)?.as_slice() != enrollment.descriptor().encode() {
+                    return Err(Error::Pending);
+                }
+            } else {
+                write_once(dir, DESCRIPTOR, &enrollment.descriptor().encode())?;
+            }
+        }
         let dek = Zeroizing::new(random()?);
         let mut envelope = Envelope {
             id,
@@ -631,16 +929,35 @@ impl Vault {
             config_nonce: [0; 24],
             config_tag: [0; 16],
         };
-        let unlock = match protection {
+        let unlock = match &protection {
             Protection::Unprotected => {
                 envelope.clear = Some(Zeroizing::new(*dek));
+                Unlock::Unprotected
+            }
+            Protection::Hardware {
+                enrollment,
+                operation_id,
+                ..
+            } => {
+                envelope.slots.push(make_hardware_slot(
+                    &id,
+                    &envelope.epoch,
+                    enrollment.descriptor(),
+                    enrollment,
+                    *operation_id,
+                    &dek,
+                )?);
+                // This value is not used for the hardware readback below.
                 Unlock::Unprotected
             }
             Protection::Password { slot, password } => {
                 envelope
                     .slots
-                    .push(make_slot(&id, &envelope.epoch, slot, password, &dek)?);
-                Unlock::Password { slot, password }
+                    .push(make_slot(&id, &envelope.epoch, *slot, password, &dek)?);
+                Unlock::Password {
+                    slot: *slot,
+                    password,
+                }
             }
         };
         envelope.finish(&dek, payload)?;
@@ -648,11 +965,64 @@ impl Vault {
         // Verify the persisted envelope with the actual enrolled opening method.
         let saved = read(dir, "CANDIDATE")?;
         let persisted = Envelope::decode(&saved, &id)?;
-        let (saved_key, saved_payload) = persisted.unlock(&unlock)?;
+        let (saved_key, saved_payload) = match &protection {
+            Protection::Hardware {
+                operation_id,
+                readback,
+                ..
+            } => {
+                let descriptor = persisted
+                    .slots
+                    .first()
+                    .and_then(|s| s.hardware.as_ref())
+                    .ok_or(Error::Authentication)?;
+                readback.check_current()?;
+                let fresh = readback.authenticate(descriptor)?;
+                persisted.unlock(&Unlock::Hardware {
+                    material: &fresh,
+                    operation_id: *operation_id,
+                })?
+            }
+            _ => persisted.unlock(&unlock)?,
+        };
         if *saved_key != *dek || saved_payload.as_slice() != payload {
             return Err(Error::Authentication);
         }
+        if let Protection::Hardware {
+            enrollment,
+            operation_id,
+            readback,
+        } = &protection
+        {
+            readback.check_current()?;
+            require_hardware_intent(
+                dir,
+                id,
+                [0; 32],
+                0,
+                enrollment.descriptor().slot_id(),
+                *operation_id,
+            )?;
+            if read(dir, DESCRIPTOR)?.as_slice() != enrollment.descriptor().encode() {
+                return Err(Error::Pending);
+            }
+        }
+        let held = io(lock.metadata())?;
+        let named = io(fs::symlink_metadata(dir.join("LOCK")))?;
+        if (held.dev(), held.ino()) != (named.dev(), named.ino())
+            || !named.is_file()
+            || named.file_type().is_symlink()
+            || named.nlink() != 1
+        {
+            return Err(Error::Stale);
+        }
+        if read(dir, "CANDIDATE")?.as_slice() != saved.as_slice() {
+            return Err(Error::Stale);
+        }
         select_candidate(dir)?;
+        if matches!(protection, Protection::Hardware { .. }) {
+            finish_hardware_intent(dir)?;
+        }
         Ok(Self {
             dir: dir.to_owned(),
             lock,
@@ -787,6 +1157,210 @@ impl Vault {
             Change::Payload(&candidate_payload),
         )
     }
+    pub(crate) fn begin_hardware_create(
+        dir: &Path,
+        id: [u8; 32],
+        slot: [u8; 16],
+        operation: [u8; 32],
+    ) -> Result<()> {
+        if operation == [0; 32] || dir.try_exists().map_err(|_| Error::Io)? {
+            return Err(Error::Invalid);
+        }
+        crate::secret_store::create_private_dir(dir).map_err(|_| Error::Io)?;
+        let _lock = lock(dir, true)?;
+        write_once(
+            dir,
+            INTENT,
+            &hardware_intent(id, [0; 32], 0, slot, operation),
+        )
+    }
+    /// Registered credential continuation is eligible only before any custody
+    /// payload has been written. The returned descriptor confers no authority.
+    pub(crate) fn preflight_registered_hardware_create(
+        dir: &Path,
+        id: [u8; 32],
+        slot: [u8; 16],
+        operation: [u8; 32],
+    ) -> Result<HardwareDescriptor> {
+        let lease = lock(dir, false)?;
+        for entry in io(fs::read_dir(dir))? {
+            let name = io(entry)?.file_name();
+            if name != "LOCK" && name != INTENT && name != DESCRIPTOR {
+                return Err(Error::Pending);
+            }
+        }
+        let descriptor = Self::locked_enrollment_descriptor(dir, id, [0; 32], 0, slot, operation)?;
+        let held = io(lease.metadata())?;
+        let named = io(fs::symlink_metadata(dir.join("LOCK")))?;
+        if (held.dev(), held.ino()) != (named.dev(), named.ino())
+            || !named.is_file()
+            || named.file_type().is_symlink()
+            || named.nlink() != 1
+        {
+            return Err(Error::Stale);
+        }
+        Ok(descriptor)
+    }
+    pub(crate) fn record_hardware_create_descriptor(
+        dir: &Path,
+        id: [u8; 32],
+        descriptor: &HardwareDescriptor,
+        operation: [u8; 32],
+    ) -> Result<()> {
+        let _lease = lock(dir, false)?;
+        require_hardware_intent(dir, id, [0; 32], 0, descriptor.slot_id(), operation)?;
+        if descriptor.vault_id() != id || exists(dir, "CURRENT")? || exists(dir, "CANDIDATE")? {
+            return Err(Error::Pending);
+        }
+        if exists(dir, DESCRIPTOR)? {
+            if read(dir, DESCRIPTOR)?.as_slice() != descriptor.encode() {
+                return Err(Error::Pending);
+            }
+            return Ok(());
+        }
+        write_once(dir, DESCRIPTOR, &descriptor.encode())
+    }
+    pub(crate) fn locked_enrollment_descriptor(
+        dir: &Path,
+        id: [u8; 32],
+        mutation: [u8; 32],
+        generation: u64,
+        slot: [u8; 16],
+        operation: [u8; 32],
+    ) -> Result<HardwareDescriptor> {
+        require_hardware_intent(dir, id, mutation, generation, slot, operation)?;
+        let descriptor = HardwareDescriptor::decode(&read(dir, DESCRIPTOR)?)?;
+        if descriptor.vault_id() != id || descriptor.slot_id() != slot {
+            return Err(Error::Authentication);
+        }
+        Ok(descriptor)
+    }
+    pub(crate) fn abandon_hardware_create(
+        dir: &Path,
+        id: [u8; 32],
+        slot: [u8; 16],
+        operation: [u8; 32],
+    ) -> Result<()> {
+        let lease = lock(dir, false)?;
+        require_hardware_intent(dir, id, [0; 32], 0, slot, operation)?;
+        for entry in io(fs::read_dir(dir))? {
+            let name = io(entry)?.file_name();
+            if name != "LOCK" && name != INTENT {
+                return Err(Error::Pending);
+            }
+        }
+        let held = io(lease.metadata())?;
+        let named = io(fs::symlink_metadata(dir.join("LOCK")))?;
+        if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+            return Err(Error::Stale);
+        }
+        io(fs::remove_file(dir.join(INTENT)))?;
+        io(fs::remove_file(dir.join("LOCK")))?;
+        sync_dir(dir)?;
+        io(fs::remove_dir(dir))?;
+        sync_dir(dir.parent().ok_or(Error::Invalid)?)
+    }
+    pub(crate) fn begin_hardware_enrollment(
+        &self,
+        mutation: [u8; 32],
+        generation: u64,
+        slot: [u8; 16],
+        operation: [u8; 32],
+    ) -> Result<()> {
+        if mutation == [0; 32] || operation == [0; 32] || generation != self.generation() {
+            return Err(Error::Stale);
+        }
+        self.is_protected()?;
+        if self.envelope.slots.len() >= MAX_SLOTS
+            || self.envelope.slots.iter().any(|saved| saved.id == slot)
+        {
+            return Err(Error::Invalid);
+        }
+        if exists(&self.dir, INTENT)? {
+            return Err(Error::Pending);
+        }
+        write_once(
+            &self.dir,
+            INTENT,
+            &hardware_intent(self.envelope.id, mutation, generation, slot, operation),
+        )
+    }
+    pub(crate) fn record_hardware_descriptor(
+        &self,
+        mutation: [u8; 32],
+        generation: u64,
+        descriptor: &HardwareDescriptor,
+        operation: [u8; 32],
+    ) -> Result<()> {
+        self.check_lock()?;
+        require_hardware_intent(
+            &self.dir,
+            self.envelope.id,
+            mutation,
+            generation,
+            descriptor.slot_id(),
+            operation,
+        )?;
+        if descriptor.vault_id() != self.envelope.id {
+            return Err(Error::Authentication);
+        }
+        if exists(&self.dir, DESCRIPTOR)? {
+            if read(&self.dir, DESCRIPTOR)?.as_slice() != descriptor.encode() {
+                return Err(Error::Pending);
+            }
+            return Ok(());
+        }
+        write_once(&self.dir, DESCRIPTOR, &descriptor.encode())
+    }
+    /// Only an explicitly certain no-creation provider outcome permits clearing.
+    pub(crate) fn cancel_hardware_enrollment(
+        &self,
+        mutation: [u8; 32],
+        generation: u64,
+        slot: [u8; 16],
+        operation: [u8; 32],
+    ) -> Result<()> {
+        self.check_lock()?;
+        require_hardware_intent(
+            &self.dir,
+            self.envelope.id,
+            mutation,
+            generation,
+            slot,
+            operation,
+        )?;
+        if exists(&self.dir, DESCRIPTOR)? || exists(&self.dir, "CANDIDATE")? {
+            return Err(Error::Pending);
+        }
+        finish_hardware_intent(&self.dir)
+    }
+    /// Bounded untrusted metadata only. A later actual unwrap authenticates it.
+    pub(crate) fn locked_hardware_descriptor(
+        dir: &Path,
+        id: [u8; 32],
+        slot: [u8; 16],
+        candidate: bool,
+    ) -> Result<HardwareDescriptor> {
+        let envelope = Envelope::decode(
+            &read(dir, if candidate { "CANDIDATE" } else { "CURRENT" })?,
+            &id,
+        )?;
+        envelope
+            .slots
+            .into_iter()
+            .find(|s| s.id == slot)
+            .and_then(|s| s.hardware)
+            .ok_or(Error::Authentication)
+    }
+    pub(crate) fn hardware_descriptor(&self, slot: [u8; 16]) -> Result<HardwareDescriptor> {
+        self.is_protected()?;
+        self.envelope
+            .slots
+            .iter()
+            .find(|s| s.id == slot)
+            .and_then(|s| s.hardware.clone())
+            .ok_or(Error::Authentication)
+    }
     pub(crate) fn generation(&self) -> u64 {
         self.envelope.generation
     }
@@ -880,7 +1454,66 @@ impl Vault {
             if exists(&self.dir, "CANDIDATE")? {
                 return Err(Error::Pending);
             }
-            return verify_request(&selected, &current_key, &change);
+            verify_request(&selected, &current_key, &change)?;
+            if exists(&self.dir, INTENT)? {
+                if let Change::AddHardware {
+                    descriptor,
+                    operation_id,
+                    ..
+                }
+                | Change::ProtectHardware {
+                    descriptor,
+                    operation_id,
+                    ..
+                } = &change
+                {
+                    self.require_owned_hardware_intent(
+                        mutation,
+                        expected_generation,
+                        descriptor,
+                        *operation_id,
+                    )?;
+                    finish_hardware_intent(&self.dir)?;
+                } else {
+                    return Err(Error::Pending);
+                }
+            }
+            return Ok(());
+        }
+        if exists(&self.dir, INTENT)? {
+            match &change {
+                Change::AddHardware {
+                    descriptor,
+                    operation_id,
+                    ..
+                }
+                | Change::ProtectHardware {
+                    descriptor,
+                    operation_id,
+                    ..
+                } => {
+                    require_hardware_intent(
+                        &self.dir,
+                        self.envelope.id,
+                        mutation,
+                        expected_generation,
+                        descriptor.slot_id(),
+                        *operation_id,
+                    )?;
+                    self.record_hardware_descriptor(
+                        mutation,
+                        expected_generation,
+                        descriptor,
+                        *operation_id,
+                    )?;
+                }
+                _ => return Err(Error::Pending),
+            }
+        } else if matches!(
+            change,
+            Change::AddHardware { .. } | Change::ProtectHardware { .. }
+        ) {
+            return Err(Error::Pending);
         }
         if selected.generation != expected_generation {
             return Err(Error::Stale);
@@ -907,6 +1540,7 @@ impl Vault {
             )?;
             // Candidate was written for these exact bytes. Re-prove new methods
             // even after an interruption before their original verification.
+            self.before_select(&change, &raw)?;
             self.install(candidate, key, payload, &raw)?;
             return Ok(());
         }
@@ -921,6 +1555,50 @@ impl Vault {
         };
         match &change {
             Change::Payload(_) => (),
+            Change::AddHardware {
+                descriptor,
+                enrollment,
+                operation_id,
+                ..
+            } => {
+                if candidate.clear.is_some()
+                    || candidate.slots.len() >= MAX_SLOTS
+                    || candidate.slots.iter().any(|s| s.id == descriptor.slot_id())
+                {
+                    return Err(Error::Invalid);
+                }
+                let material = enrollment.ok_or(Error::Authentication)?;
+                candidate.slots.push(make_hardware_slot(
+                    &candidate.id,
+                    &candidate.epoch,
+                    descriptor,
+                    material,
+                    *operation_id,
+                    &key,
+                )?);
+            }
+            Change::ProtectHardware {
+                descriptor,
+                enrollment,
+                operation_id,
+                ..
+            } => {
+                if candidate.clear.is_none() {
+                    return Err(Error::Invalid);
+                }
+                let material = enrollment.ok_or(Error::Authentication)?;
+                key = Zeroizing::new(random()?);
+                candidate.epoch = random()?;
+                candidate.clear = None;
+                candidate.slots.push(make_hardware_slot(
+                    &candidate.id,
+                    &candidate.epoch,
+                    descriptor,
+                    material,
+                    *operation_id,
+                    &key,
+                )?);
+            }
             Change::AddPassword { slot, password } => {
                 if candidate.clear.is_some()
                     || candidate.slots.len() >= MAX_SLOTS
@@ -942,10 +1620,13 @@ impl Vault {
                     .iter()
                     .position(|s| s.id == *slot)
                     .ok_or(Error::Invalid)?;
+                if candidate.slots[index].hardware.is_some() {
+                    return Err(Error::Invalid);
+                }
                 candidate.slots[index] =
                     make_slot(&candidate.id, &candidate.epoch, *slot, password, &key)?;
             }
-            Change::RemovePassword { slot } => {
+            Change::RemovePassword { slot } | Change::RemoveHardware { slot } => {
                 if candidate.slots.len() <= 1 {
                     return Err(Error::Invalid);
                 }
@@ -954,6 +1635,11 @@ impl Vault {
                     .iter()
                     .position(|s| s.id == *slot)
                     .ok_or(Error::Invalid)?;
+                if candidate.slots[index].hardware.is_some()
+                    != matches!(change, Change::RemoveHardware { .. })
+                {
+                    return Err(Error::Invalid);
+                }
                 candidate.slots.remove(index);
             }
             Change::Protect { slot, password } => {
@@ -1001,10 +1687,69 @@ impl Vault {
         if *saved_key != *key || saved_payload != payload {
             return Err(Error::Authentication);
         }
+        self.before_select(&change, &raw)?;
         self.install(saved, saved_key, saved_payload, &raw)
+    }
+    fn require_owned_hardware_intent(
+        &self,
+        mutation: [u8; 32],
+        generation: u64,
+        descriptor: &HardwareDescriptor,
+        operation: [u8; 32],
+    ) -> Result<()> {
+        require_hardware_intent(
+            &self.dir,
+            self.envelope.id,
+            mutation,
+            generation,
+            descriptor.slot_id(),
+            operation,
+        )?;
+        if exists(&self.dir, DESCRIPTOR)?
+            && read(&self.dir, DESCRIPTOR)?.as_slice() != descriptor.encode()
+        {
+            return Err(Error::Pending);
+        }
+        Ok(())
+    }
+    fn before_select(&self, change: &Change<'_>, candidate: &[u8]) -> Result<()> {
+        if let Change::AddHardware {
+            descriptor,
+            operation_id,
+            readback,
+            ..
+        }
+        | Change::ProtectHardware {
+            descriptor,
+            operation_id,
+            readback,
+            ..
+        } = change
+        {
+            readback.check_current()?;
+            let saved = Envelope::decode(candidate, &self.envelope.id)?;
+            self.require_owned_hardware_intent(
+                saved.mutation,
+                saved.base,
+                descriptor,
+                *operation_id,
+            )?;
+        } else if exists(&self.dir, INTENT)? {
+            return Err(Error::Pending);
+        }
+        self.check_lock()?;
+        if <[u8; 32]>::from(Sha256::digest(read(&self.dir, "CURRENT")?)) != self.selected_hash
+            || read(&self.dir, "CANDIDATE")?.as_slice() != candidate
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
     }
     fn install(&mut self, envelope: Envelope, key: Key, payload: Bytes, raw: &[u8]) -> Result<()> {
         select_candidate(&self.dir)?;
+        if exists(&self.dir, INTENT)? {
+            finish_hardware_intent(&self.dir)?;
+        }
         self.selected_hash = Sha256::digest(raw).into();
         self.envelope = envelope;
         self.dek = key;
@@ -1052,6 +1797,404 @@ mod tests {
     const PAYLOAD: &[u8] = b"synthetic-vault-custody-sentinel-unchanged-identity";
     fn pw(slot: [u8; 16], password: &[u8]) -> Unlock<'_> {
         Unlock::Password { slot, password }
+    }
+
+    // Deterministic provider material exercises custody, not physical hardware.
+    struct TestReadback<'a> {
+        descriptor: &'a HardwareDescriptor,
+        enrollment: Option<&'a HardwareMaterial>,
+        operation: [u8; 32],
+        key: [u8; 32],
+        calls: std::cell::Cell<usize>,
+        cancelled: std::cell::Cell<bool>,
+    }
+    impl HardwareReadback for TestReadback<'_> {
+        fn check_current(&self) -> crate::native_hardware::Result<()> {
+            if self.cancelled.get() {
+                Err(crate::native_hardware::Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+        fn authenticate(
+            &self,
+            saved: &HardwareDescriptor,
+        ) -> crate::native_hardware::Result<HardwareMaterial> {
+            self.check_current()?;
+            assert!(saved == self.descriptor);
+            if let Some(initial) = self.enrollment {
+                assert!(
+                    initial.key_for(saved, self.operation).is_err(),
+                    "registration secret must be cleared before readback"
+                );
+            }
+            self.calls.set(self.calls.get() + 1);
+            Ok(HardwareMaterial::test_fixture(
+                saved.clone(),
+                self.key,
+                self.operation,
+            ))
+        }
+    }
+    fn readback<'a>(
+        descriptor: &'a HardwareDescriptor,
+        enrollment: Option<&'a HardwareMaterial>,
+        operation: [u8; 32],
+    ) -> TestReadback<'a> {
+        TestReadback {
+            descriptor,
+            enrollment,
+            operation,
+            key: [9; 32],
+            calls: std::cell::Cell::new(0),
+            cancelled: std::cell::Cell::new(false),
+        }
+    }
+    #[test]
+    fn hardware_intent_abandon_requires_exact_no_creation_reservation() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let op = [61; 32];
+        Vault::begin_hardware_create(&dir, ID, A, op).unwrap();
+        assert!(Vault::abandon_hardware_create(&dir, ID, A, [62; 32]).is_err());
+        assert!(dir.exists());
+        Vault::abandon_hardware_create(&dir, ID, A, op).unwrap();
+        assert!(!dir.exists());
+        let v = Vault::create(&dir, ID, PAYLOAD, Protection::Unprotected).unwrap();
+        v.begin_hardware_enrollment([63; 32], 1, A, op).unwrap();
+        v.authenticate_current(Unlock::Unprotected).unwrap();
+        v.cancel_hardware_enrollment([63; 32], 1, A, op).unwrap();
+        v.begin_hardware_enrollment([64; 32], 1, A, op).unwrap();
+        let descriptor = HardwareDescriptor::test_fixture(ID, A, 8);
+        v.record_hardware_descriptor([64; 32], 1, &descriptor, op)
+            .unwrap();
+        assert!(v.cancel_hardware_enrollment([64; 32], 1, A, op).is_err());
+        v.authenticate_current(Unlock::Unprotected).unwrap();
+    }
+    #[test]
+    fn hardware_custody_direct_create_or_alternative_and_metadata_refusal() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let op = [31; 32];
+        let descriptor = HardwareDescriptor::test_fixture(ID, A, 3);
+        let enrollment = HardwareMaterial::test_fixture(descriptor.clone(), [9; 32], op);
+        let callback = readback(&descriptor, Some(&enrollment), op);
+        Vault::begin_hardware_create(&dir, ID, A, op).unwrap();
+        assert!(Vault::begin_hardware_create(&dir, ID, A, op).is_err());
+        assert!(Vault::preflight_registered_hardware_create(&dir, ID, A, op).is_err());
+        Vault::record_hardware_create_descriptor(&dir, ID, &descriptor, op).unwrap();
+        assert!(
+            Vault::preflight_registered_hardware_create(&dir, ID, A, op).unwrap() == descriptor
+        );
+        assert!(
+            Vault::locked_enrollment_descriptor(&dir, ID, [0; 32], 0, A, op).unwrap() == descriptor
+        );
+        assert!(Vault::locked_enrollment_descriptor(&dir, ID, [0; 32], 0, B, op).is_err());
+        assert!(Vault::abandon_hardware_create(&dir, ID, A, op).is_err());
+        let v = Vault::create(
+            &dir,
+            ID,
+            PAYLOAD,
+            Protection::Hardware {
+                enrollment: &enrollment,
+                operation_id: op,
+                readback: &callback,
+            },
+        )
+        .unwrap();
+        assert_eq!(callback.calls.get(), 1);
+        assert!(v.envelope.clear.is_none());
+        assert_eq!(v.envelope.slots.len(), 1);
+        assert!(!exists(&dir, INTENT).unwrap());
+        drop(v);
+        assert!(Vault::preflight_registered_hardware_create(&dir, ID, A, op).is_err());
+        let material = HardwareMaterial::test_fixture(descriptor.clone(), [9; 32], [32; 32]);
+        assert!(matches!(
+            Vault::open(
+                &dir,
+                ID,
+                Unlock::Hardware {
+                    material: &material,
+                    operation_id: op
+                }
+            ),
+            Err(Error::Hardware(crate::native_hardware::Error::StaleContext))
+        ));
+        let mut v = Vault::open(
+            &dir,
+            ID,
+            Unlock::Hardware {
+                material: &material,
+                operation_id: [32; 32],
+            },
+        )
+        .unwrap();
+        assert_eq!(v.payload(), PAYLOAD);
+        let mut changed = Envelope::decode(&read(&dir, "CURRENT").unwrap(), &ID).unwrap();
+        changed.slots[0].hardware = Some(HardwareDescriptor::test_fixture(ID, A, 4));
+        assert!(
+            changed
+                .unlock(&Unlock::Hardware {
+                    material: &material,
+                    operation_id: [32; 32]
+                })
+                .is_err()
+        );
+        assert!(
+            v.apply(
+                [33; 32],
+                1,
+                Unlock::Hardware {
+                    material: &material,
+                    operation_id: [32; 32]
+                },
+                Change::RemoveHardware { slot: A }
+            )
+            .is_err()
+        );
+        v.apply(
+            [34; 32],
+            1,
+            Unlock::Hardware {
+                material: &material,
+                operation_id: [32; 32],
+            },
+            Change::AddPassword {
+                slot: B,
+                password: b"alternative",
+            },
+        )
+        .unwrap();
+        v.apply(
+            [35; 32],
+            2,
+            pw(B, b"alternative"),
+            Change::RemoveHardware { slot: A },
+        )
+        .unwrap();
+        drop(v);
+        assert!(
+            Vault::open(
+                &dir,
+                ID,
+                Unlock::Hardware {
+                    material: &material,
+                    operation_id: [32; 32]
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            Vault::open(&dir, ID, pw(B, b"alternative"))
+                .unwrap()
+                .payload(),
+            PAYLOAD
+        );
+    }
+    #[test]
+    fn hardware_candidate_exact_resume_requires_current_and_fresh_saved_assertion() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let op = [41; 32];
+        let mutation = [42; 32];
+        let mut v = Vault::create(
+            &dir,
+            ID,
+            PAYLOAD,
+            Protection::Password {
+                slot: A,
+                password: b"a",
+            },
+        )
+        .unwrap();
+        let original_key = Zeroizing::new(*v.dek);
+        let original_slot = v.envelope.slots[0].clone();
+        v.begin_hardware_enrollment(mutation, 1, B, op).unwrap();
+        // Intent alone leaves CURRENT usable, while competing mutation refuses.
+        v.authenticate_current(pw(A, b"a")).unwrap();
+        assert!(v.begin_hardware_enrollment(mutation, 1, B, op).is_err());
+        assert!(matches!(
+            v.apply([43; 32], 1, pw(A, b"a"), Change::Unprotect),
+            Err(Error::Pending)
+        ));
+        let descriptor = HardwareDescriptor::test_fixture(ID, B, 5);
+        let enrollment = HardwareMaterial::test_fixture(descriptor.clone(), [9; 32], op);
+        let callback = readback(&descriptor, Some(&enrollment), op);
+        fail_next_selection();
+        assert!(matches!(
+            v.apply(
+                mutation,
+                1,
+                pw(A, b"a"),
+                Change::AddHardware {
+                    descriptor: &descriptor,
+                    enrollment: Some(&enrollment),
+                    operation_id: op,
+                    readback: &callback
+                }
+            ),
+            Err(Error::Pending)
+        ));
+        assert_eq!(callback.calls.get(), 0);
+        drop(v);
+        assert!(matches!(
+            Vault::open(&dir, ID, pw(A, b"a")),
+            Err(Error::Pending)
+        ));
+        assert!(
+            Vault::resume_retained(
+                &dir,
+                ID,
+                [44; 32],
+                1,
+                pw(A, b"a"),
+                Change::AddHardware {
+                    descriptor: &descriptor,
+                    enrollment: None,
+                    operation_id: op,
+                    readback: &callback
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            Vault::resume_retained(
+                &dir,
+                ID,
+                mutation,
+                1,
+                pw(A, b"wrong"),
+                Change::AddHardware {
+                    descriptor: &descriptor,
+                    enrollment: None,
+                    operation_id: op,
+                    readback: &callback
+                }
+            )
+            .is_err()
+        );
+        let mut v = Vault::resume_retained(
+            &dir,
+            ID,
+            mutation,
+            1,
+            pw(A, b"a"),
+            Change::AddHardware {
+                descriptor: &descriptor,
+                enrollment: None,
+                operation_id: op,
+                readback: &callback,
+            },
+        )
+        .unwrap();
+        assert_eq!(callback.calls.get(), 1);
+        assert_eq!(*v.dek, *original_key);
+        assert!(v.envelope.slots[0] == original_slot);
+        assert_eq!(v.payload(), PAYLOAD);
+        let later_descriptor = HardwareDescriptor::test_fixture(ID, [3; 16], 11);
+        v.begin_hardware_enrollment([46; 32], 2, [3; 16], [47; 32])
+            .unwrap();
+        v.record_hardware_descriptor([46; 32], 2, &later_descriptor, [47; 32])
+            .unwrap();
+        let later_intent = read(&dir, INTENT).unwrap();
+        let later_receipt = read(&dir, DESCRIPTOR).unwrap();
+        assert!(matches!(
+            v.apply(
+                mutation,
+                1,
+                pw(A, b"a"),
+                Change::AddHardware {
+                    descriptor: &descriptor,
+                    enrollment: None,
+                    operation_id: op,
+                    readback: &callback
+                }
+            ),
+            Err(Error::Pending)
+        ));
+        assert_eq!(*read(&dir, INTENT).unwrap(), *later_intent);
+        assert_eq!(*read(&dir, DESCRIPTOR).unwrap(), *later_receipt);
+        drop(v);
+        let material = HardwareMaterial::test_fixture(descriptor, [9; 32], [45; 32]);
+        assert_eq!(
+            Vault::open(
+                &dir,
+                ID,
+                Unlock::Hardware {
+                    material: &material,
+                    operation_id: [45; 32]
+                }
+            )
+            .unwrap()
+            .payload(),
+            PAYLOAD
+        );
+    }
+    #[test]
+    fn hardware_protect_cancelled_readback_retains_exact_candidate_and_rotates_custody() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let op = [51; 32];
+        let mutation = [52; 32];
+        let mut v = Vault::create(&dir, ID, PAYLOAD, Protection::Unprotected).unwrap();
+        let old_key = Zeroizing::new(*v.dek);
+        let current = read(&dir, "CURRENT").unwrap();
+        v.begin_hardware_enrollment(mutation, 1, A, op).unwrap();
+        let descriptor = HardwareDescriptor::test_fixture(ID, A, 7);
+        let enrollment = HardwareMaterial::test_fixture(descriptor.clone(), [9; 32], op);
+        let callback = readback(&descriptor, Some(&enrollment), op);
+        callback.cancelled.set(true);
+        assert!(matches!(
+            v.apply(
+                mutation,
+                1,
+                Unlock::Unprotected,
+                Change::ProtectHardware {
+                    descriptor: &descriptor,
+                    enrollment: Some(&enrollment),
+                    operation_id: op,
+                    readback: &callback
+                }
+            ),
+            Err(Error::Hardware(crate::native_hardware::Error::Cancelled))
+        ));
+        assert_eq!(*read(&dir, "CURRENT").unwrap(), *current);
+        assert!(exists(&dir, "CANDIDATE").unwrap());
+        drop(v);
+        callback.cancelled.set(false);
+        let mut v = Vault::resume_retained(
+            &dir,
+            ID,
+            mutation,
+            1,
+            Unlock::Unprotected,
+            Change::ProtectHardware {
+                descriptor: &descriptor,
+                enrollment: None,
+                operation_id: op,
+                readback: &callback,
+            },
+        )
+        .unwrap();
+        assert_ne!(*v.dek, *old_key);
+        assert!(v.envelope.clear.is_none());
+        assert_eq!(v.envelope.slots.len(), 1);
+        assert_eq!(v.payload(), PAYLOAD);
+        let current = HardwareMaterial::test_fixture(descriptor.clone(), [9; 32], [53; 32]);
+        v.apply(
+            [54; 32],
+            2,
+            Unlock::Hardware {
+                material: &current,
+                operation_id: [53; 32],
+            },
+            Change::Unprotect,
+        )
+        .unwrap();
+        drop(v);
+        let unprotected = Vault::open(&dir, ID, Unlock::Unprotected).unwrap();
+        assert!(unprotected.envelope.slots.is_empty());
+        assert_eq!(unprotected.payload(), PAYLOAD);
     }
 
     #[test]

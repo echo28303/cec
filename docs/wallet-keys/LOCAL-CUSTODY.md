@@ -1,11 +1,11 @@
-# Local custody — W04/W05 S01A, S01B and S02
+# Local custody — W04/W05 S01A, S01B, S02 and S03
 
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
 real service protection, checked encrypted recovery material, owner operation and
 same-account guarded restore. S02 supplies the mandatory native session/action boundary over these trusted
-Rust custody primitives. It adds no visual GUI, hardware enrollment or public
-activation. Existing Catalog,
+Rust custody primitives. S03 adds the narrow native security-key method described below. No visual GUI
+or public activation is included. Existing Catalog,
 financial journal, archive and portable view encodings retain their contracts.
 Historical file-only wallets remain separate; missing state never selects them.
 
@@ -71,13 +71,17 @@ changing configuration generation does not require surviving passwords.
 A separate DEK-authenticated configuration tag covers the complete selected slot
 set, preventing silent deletion/substitution of slots.
 
-Only password mechanism 1, Argon2id v19, is admitted. Pinned RustCrypto
+Password mechanism 1 remains Argon2id v19. S03 adds mechanism 2/version 1,
+with an explicitly bounded native hardware descriptor; password slot bytes and
+`CECVLT01` retain their original meaning. Pinned RustCrypto
 **argon2 0.5.3**, default features disabled, uses its raw
 `hash_password_into_with_memory` API with `zeroize` enabled. Parameters are fixed
 before any costly derivation: **65536 KiB, 3 passes, 4 lanes, 16-byte random salt,
 32-byte output**, the memory-constrained candidate in
 [RFC 9106 section 4](https://www.rfc-editor.org/rfc/rfc9106.html#section-4).
-Limits are 8 slots, 65536 payload bytes and 68000 complete envelope bytes; unknown
+Password-only historical envelopes were limited to 68000 bytes. The extended
+envelope bound is 77520 bytes: eight descriptors (at most 1278 bytes each),
+wrapping metadata, the 65536-byte payload and fixed overhead; unknown
 mechanisms/versions and edited/excessive cost profiles refuse before allocating
 KDF work. The fixed binary codec has no recursive container or arbitrary records.
 The private setup codec further limits setup requests and aggregate lengths.
@@ -413,5 +417,106 @@ not a cross-platform qualification.
 
 Current S02 checks, predecessor reuse, native-run limits and exact publication
 identities are recorded in the support `reports/CEC-W04-W05/S02/SUMMARY.md`.
-S03 receives these exact-action and factor-completion seams; no S03 factor is
-implemented or admitted by S02.
+S03 composes its native factor with these exact-action and factor-completion
+seams. S02 evidence does not qualify the new physical provider.
+
+
+## S03 native local security key
+
+[`native_hardware`](../../crates/cec-wallet/src/native_hardware.rs) implements one
+Linux USB HID route through the installed libfido2 ABI. Its development-only RP
+is `cec-wallet-local.dev.invalid`. This is local vault unlocking: the token does
+not hold CEC financial keys or sign CEC transactions. Portable recovery methods,
+synced/platform passkeys, other transports and other desktops are separate work.
+The observed development route is Yubico `YubiKey FIDO+CCID` on USB HID,
+libfido2 `1.14.0-1build3`, getInfo firmwareVersion `329476` (`0x050704`).
+Read-only discovery passed; physical unlocking remains unqualified after the
+first registration returned an uncertain result with no saved descriptor.
+Actual evidence and retained attempt identity belong to the support
+`reports/CEC-W04-W05/S03/SUMMARY.md`; implementation alone is not qualification.
+
+The selected credential is non-discoverable ES256 with ordinary CTAP2
+`hmac-secret`, required presence and signed user verification through an existing
+Client PIN. Discovery/getInfo is read-only and bounded. Enrollment refuses an
+unsupported extension/algorithm, absent configured PIN or unsupported route.
+The trusted native terminal reads the PIN with echo disabled; never pass it in
+chat, arguments, environment, application DTOs or logs. No automatic PIN retry,
+PIN configuration, token reset or device credential deletion is provided.
+Inherited provider debug logging is refused before access.
+
+The versioned descriptor binds vault/slot identity, local scope, mechanism,
+derivation, fixed RP, USB HID, non-discoverable ES256, UP/UV policy, credential ID,
+public key, random user handle and persistent hmac/KDF salts. Locked descriptors
+are untrusted hints until actual envelope/configuration authentication. Credential
+IDs and descriptors have explicit bounds and no ordinary Debug/Serde projection.
+The 32-byte real extension output passes through HKDF-SHA-256 with domain
+`CEC/native-hardware/local-unlock/KEK/v1` and canonical descriptor context before
+wrapping the existing independent random DEK. A fresh challenge binds each
+ceremony and exact operation; it is not the reproducible wrapping-key input.
+Public signatures and device-success flags never supply the wrapping key.
+
+Hardware is an independent OR method. Direct hardware-only creation and explicit
+Protect need no temporary password. Password additions/replacements retain their
+exact-byte behavior; final-slot removal refuses and explicit Unprotect is still
+the deliberate clear-local-key transition. Removal changes only this vault's
+slot/configuration. It does not delete the token credential or revoke copied old
+vaults/backups. Local scope confers no portable-package recovery authority.
+
+Enrollment wraps and persists an unselected candidate, clears initial factor
+material and obtains a new assertion through the actual saved descriptor. Only
+actual candidate decryption, payload/DEK/other-slot continuity and exact original
+mutation checks allow selection. Protect deliberately rotates DEK/epoch. A
+pending or uncertain attempt is retained; it cannot be replaced by a fresh
+credential, password fallback, clear mode or a replacement mutation.
+
+Provider work owns its device handle on one native worker outside gate/UI locks.
+Cancellation revokes authority immediately. Finite I/O and stop/join precede
+handle or secret release; concurrent access to `fido_dev_cancel` is avoided.
+Initial prompts use the original `OpeningLifecycle`; later prompts use the
+existing `NativeLifecycle`, session and action. A new sensitive action needs a
+new ceremony and actual CURRENT unwrap, followed by the existing configuration,
+lifecycle and one-use grant checks. Factor material is transient and restricted
+to its exact owned operation, never cached in a session or actor. S02 session
+timers remain None/None and the action allowance remains 120 seconds.
+
+
+The native host calls `NativeWallet::begin_open` before prompting, then consumes
+that original opening with `create_hardware`, `initialize_hardware`,
+`open_hardware`, `open_methods_hardware`, `open_recovered_hardware` or
+`open_recovery_hardware`. `initialize_hardware` invokes the real existing
+financial constructor and returns its `RecoveryEnrollmentRequired` status plus
+a method-only native session; it does not claim operational enrollment or start
+an actor. Initial creation returns no factor material. Raw provider workers are
+crate-private; public descriptor inspection conveys no authentication authority.
+
+Later `preview_hardware_method` binds local scope, slot, original mutation and
+Add/Protect intent before registration. `change_hardware_method` authenticates
+CURRENT through another existing method; `change_hardware_method_with_key`
+uses a fresh current-key assertion. `change_method_hardware` performs a fresh
+key ceremony for ordinary method-management changes, and
+`authorize_sensitive_hardware` authorizes only its original sensitive preview.
+Generic credential methods refuse hardware-result replay.
+
+A successful registration saves a public descriptor receipt before its first
+secret assertion. Unknown creation retains the intent without automatic retry.
+Known registered/pre-candidate and saved-candidate continuations are separate
+native entrypoints (`resume_registered_hardware_*` and
+`resume_interrupted_hardware_method*`), with exact retained identity and fresh
+CURRENT authentication. An explicit continuation has its own bounded
+120-second authentication phase; it does not renew a pending action or generate
+another credential. Registered creation refuses any existing payload/candidate
+before generating initial roots. A durable candidate never becomes an ordinary
+opening fallback.
+
+Cancellation before commit admission preserves CURRENT. Once the exact mutation
+has passed its final commit check, reconcile that original durable outcome;
+revocation still prevents native capability or grant publication. No cancellation
+path rolls back an admitted configuration, erases uncertainty or alters jobs.
+
+
+Enrollment errors retain uncertainty separately from redacted stage/cause and
+an optional scalar provider status. PIN rejection/blocking, cancellation,
+deadline, I/O timeout and response-validation causes never authorize automatic
+credential replacement. Diagnostics added after a lost cause cannot establish
+that cause retroactively. An intent without a usable original registration
+receipt remains guarded; it is not authority for another makeCredential call.

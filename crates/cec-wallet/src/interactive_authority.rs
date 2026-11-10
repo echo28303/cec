@@ -423,6 +423,28 @@ impl InteractiveAuthority {
     ) -> Result<WireAuthorization> {
         self.approve(session, preview, true, false)
     }
+    /// Inspect the original action allowance before a native factor effect.
+    /// This neither approves the action nor creates or renews a deadline.
+    pub(crate) fn pending_sensitive_deadline(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+    ) -> Result<Instant> {
+        let s = self.checked_state()?;
+        if !self.session_valid(&s, session) || !self.session_valid(&s, &preview.session) {
+            return Err(AuthorityError::Refused);
+        }
+        let p = s.pending.get(&preview.id).ok_or(AuthorityError::Refused)?;
+        if p.approved
+            || p.class != ActionClass::Sensitive
+            || p.generation != s.generation
+            || p.configuration != s.configuration
+            || p.deadline <= Instant::now()
+        {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(p.deadline)
+    }
     pub(crate) fn approve_sensitive_confirmed(
         &self,
         session: &Session,
@@ -884,6 +906,47 @@ mod tests {
         let stamp = gate.authentication_stamp().unwrap();
         let session = gate.open_session_if(&stamp).unwrap();
         (gate, session)
+    }
+    #[test]
+    fn native_factor_reads_original_sensitive_deadline_without_renewal() {
+        let (gate, session) = opened(true);
+        let preview = gate
+            .preview_local(&session, LocalAction::MethodChange, b"hardware intent")
+            .unwrap();
+        let original = gate.pending_sensitive_deadline(&session, &preview).unwrap();
+        assert_eq!(
+            gate.pending_sensitive_deadline(&session, &preview).unwrap(),
+            original
+        );
+        let (foreign, other) = opened(true);
+        assert!(
+            foreign
+                .pending_sensitive_deadline(&other, &preview)
+                .is_err()
+        );
+        let _grant = gate
+            .approve_sensitive_authenticated(&session, &preview)
+            .unwrap();
+        assert!(gate.pending_sensitive_deadline(&session, &preview).is_err());
+        let expired = gate
+            .preview_local(&session, LocalAction::MethodChange, b"expired")
+            .unwrap();
+        gate.state
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut(&expired.id)
+            .unwrap()
+            .deadline = Instant::now();
+        assert!(gate.pending_sensitive_deadline(&session, &expired).is_err());
+        assert!(
+            gate.approve_sensitive_authenticated(&session, &expired)
+                .is_err()
+        );
+        assert!(
+            gate.check_session(&session).is_ok(),
+            "factor refusal is not a session timer"
+        );
     }
     #[test]
     fn current_session_exact_one_use_and_finite_pending() {

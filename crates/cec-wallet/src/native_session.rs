@@ -20,11 +20,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+#[path = "native_session_hardware.rs"]
+mod hardware;
+pub use hardware::HardwareScope;
 #[path = "native_session_open.rs"]
 mod opening;
 pub use opening::{NativeOpening, OpeningLifecycle};
@@ -92,7 +95,7 @@ pub enum LifecycleEvent {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalProtection {
-    PasswordProtected,
+    Protected,
     Unprotected,
 }
 /// Native host state only. It deliberately contains no account/private projection.
@@ -112,6 +115,7 @@ pub struct InteractionStatus {
 pub struct NativeLifecycle {
     authority: Arc<InteractiveAuthority>,
     windows: Arc<AtomicU16>,
+    cancelled: Arc<AtomicBool>,
 }
 impl NativeLifecycle {
     pub fn notify(&self, event: LifecycleEvent) -> Result<bool> {
@@ -143,6 +147,7 @@ impl NativeLifecycle {
             | LifecycleEvent::Restart => true,
         };
         if revoke {
+            self.cancelled.store(true, Ordering::Release);
             self.authority.revoke();
         }
         Ok(revoke)
@@ -163,6 +168,7 @@ pub struct NativeWallet {
     recovered: bool,
     recovery_only: bool,
     windows: Arc<AtomicU16>,
+    hardware_cancelled: Arc<AtomicBool>,
     cleanup_failed: bool,
     method: Option<StagedMethod>,
 }
@@ -200,6 +206,7 @@ impl NativeWallet {
                 recovered,
                 recovery_only: false,
                 windows: Arc::new(AtomicU16::new(1)),
+                hardware_cancelled: Arc::new(AtomicBool::new(false)),
                 cleanup_failed: false,
                 method: None,
             },
@@ -313,7 +320,7 @@ impl NativeWallet {
         InteractionStatus {
             active: self.authority.active(),
             protection: if self.protected {
-                LocalProtection::PasswordProtected
+                LocalProtection::Protected
             } else {
                 LocalProtection::Unprotected
             },
@@ -403,6 +410,17 @@ impl NativeWallet {
         preview: &ActionPreview,
         current: Credential<'_>,
     ) -> Result<WireAuthorization> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authorize_sensitive_current(session, preview, current)
+    }
+    fn authorize_sensitive_current(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        current: Credential<'_>,
+    ) -> Result<WireAuthorization> {
         self.authority.check_session(session).map_err(refused)?;
         let setup = ProtectedSetup::open(&self.directory, self.vault_id, current)?;
         if setup.generation() != self.configuration_generation
@@ -431,6 +449,7 @@ impl NativeWallet {
     }
     /// Revoke and conceal first, then stop/join before releasing selected keys.
     pub fn lock(&mut self) -> Result<Option<OwnerRuntimeReport>> {
+        self.hardware_cancelled.store(true, Ordering::Release);
         self.authority.revoke();
         self.views.clear();
         self.method = None;
@@ -464,6 +483,7 @@ impl NativeWallet {
         NativeLifecycle {
             authority: self.authority.clone(),
             windows: self.windows.clone(),
+            cancelled: self.hardware_cancelled.clone(),
         }
     }
     /// Trusted synchronous host hook: revoke/conceal, then join owned workers.
@@ -496,6 +516,13 @@ fn borrow_credential<'a>(current: &'a Credential<'a>) -> Credential<'a> {
             slot: *slot,
             password,
         },
+        Credential::Hardware {
+            material,
+            operation_id,
+        } => Credential::Hardware {
+            material,
+            operation_id: *operation_id,
+        },
     }
 }
 
@@ -506,6 +533,9 @@ pub enum MethodKind {
     RemovePassword,
     Protect,
     Unprotect,
+    AddHardware,
+    ProtectHardware,
+    RemoveHardware,
 }
 pub struct MethodPreview {
     id: Id,
@@ -523,6 +553,7 @@ pub struct MethodDescription {
     pub kind: MethodKind,
     pub slot: Option<[u8; 16]>,
     pub expected_generation: u64,
+    pub scope: HardwareScope,
 }
 impl NativeWallet {
     pub fn method_display(
@@ -539,6 +570,7 @@ impl NativeWallet {
                 kind: action.kind,
                 slot: action.slot,
                 expected_generation: action.expected_generation,
+                scope: HardwareScope::LocalVault,
             })
             .map_err(refused)
     }
@@ -549,6 +581,8 @@ enum OwnedMethod {
     Remove([u8; 16]),
     Protect([u8; 16], Zeroizing<Vec<u8>>),
     Unprotect,
+    Hardware { slot: [u8; 16], protect: bool },
+    RemoveHardware([u8; 16]),
 }
 impl OwnedMethod {
     fn capture(change: MethodChange<'_>) -> Result<Self> {
@@ -566,10 +600,15 @@ impl OwnedMethod {
             MethodChange::RemovePassword { slot } => Self::Remove(slot),
             MethodChange::Protect { slot, password: p } => Self::Protect(slot, password(p)?),
             MethodChange::Unprotect => Self::Unprotect,
+            MethodChange::RemoveHardware { slot } => Self::RemoveHardware(slot),
+            // Device enrollment must follow admission of its original native action.
+            MethodChange::AddHardware { .. } | MethodChange::ProtectHardware { .. } => {
+                return Err(WalletError::RecoveryGuarded);
+            }
         })
     }
-    fn borrowed(&self) -> MethodChange<'_> {
-        match self {
+    fn borrowed(&self) -> Result<MethodChange<'_>> {
+        Ok(match self {
             Self::Add(slot, password) => MethodChange::AddPassword {
                 slot: *slot,
                 password,
@@ -584,7 +623,9 @@ impl OwnedMethod {
                 password,
             },
             Self::Unprotect => MethodChange::Unprotect,
-        }
+            Self::RemoveHardware(slot) => MethodChange::RemoveHardware { slot: *slot },
+            Self::Hardware { .. } => return Err(WalletError::RecoveryGuarded),
+        })
     }
     fn projection(&self) -> (MethodKind, Option<[u8; 16]>) {
         match self {
@@ -593,6 +634,15 @@ impl OwnedMethod {
             Self::Remove(s) => (MethodKind::RemovePassword, Some(*s)),
             Self::Protect(s, _) => (MethodKind::Protect, Some(*s)),
             Self::Unprotect => (MethodKind::Unprotect, None),
+            Self::Hardware { slot, protect, .. } => (
+                if *protect {
+                    MethodKind::ProtectHardware
+                } else {
+                    MethodKind::AddHardware
+                },
+                Some(*slot),
+            ),
+            Self::RemoveHardware(slot) => (MethodKind::RemoveHardware, Some(*slot)),
         }
     }
 }
@@ -620,6 +670,14 @@ impl NativeWallet {
             return Err(WalletError::Busy);
         }
         let change = OwnedMethod::capture(change)?;
+        self.stage_method(session, mutation, change)
+    }
+    fn stage_method(
+        &mut self,
+        session: &Session,
+        mutation: Id,
+        change: OwnedMethod,
+    ) -> Result<MethodPreview> {
         let (kind, slot) = change.projection();
         let id = random()?;
         // Random opaque request identity selects the wiping exact native input.
@@ -664,6 +722,17 @@ impl NativeWallet {
         preview: &MethodPreview,
         current: Credential<'_>,
     ) -> Result<()> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.change_method_current(session, preview, current)
+    }
+    fn change_method_current(
+        &mut self,
+        session: &Session,
+        preview: &MethodPreview,
+        current: Credential<'_>,
+    ) -> Result<()> {
         self.authority.check_session(session).map_err(refused)?;
         let stage = self
             .method
@@ -688,7 +757,7 @@ impl NativeWallet {
             stage.mutation,
             stage.generation,
             current,
-            stage.change.borrowed(),
+            stage.change.borrowed()?,
         )?;
         let generation = setup.generation();
         let protected = setup.is_protected()?;
@@ -708,6 +777,9 @@ impl NativeWallet {
         preview: &MethodPreview,
         current: Credential<'_>,
     ) -> Result<()> {
+        if matches!(current, Credential::Hardware { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         // This is original-only continuation: a guarded CANDIDATE can revoke
         // interaction, but cannot revoke the already admitted exact mutation.
         // Fresh CURRENT authentication and exact candidate verification remain
@@ -724,7 +796,7 @@ impl NativeWallet {
             stage.mutation,
             stage.generation,
             current,
-            stage.change.borrowed(),
+            stage.change.borrowed()?,
         )?;
         let generation = setup.generation();
         let protected = setup.is_protected()?;

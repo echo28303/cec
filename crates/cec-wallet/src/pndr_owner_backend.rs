@@ -471,6 +471,8 @@ pub(crate) struct PndrOwnerBackend {
 // Closed scalar diagnostics only: no identifiers, paths or private payloads.
 fn backend_error_class(error: &WalletError) -> &'static str {
     match error {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        WalletError::Hardware(_) => "hardware",
         WalletError::Address => "address",
         WalletError::Network => "network",
         WalletError::Artifact => "artifact",
