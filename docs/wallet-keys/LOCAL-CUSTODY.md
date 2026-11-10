@@ -659,3 +659,22 @@ vault slot, preserving alternatives; it does not delete the provider credential
 or revoke copied backups. Final-method removal refuses unless the existing
 explicit Unprotect transition is selected. Local enrollment confers no portable
 package or destination recovery authority. S05 remains separate.
+
+The first real S04 registration was cancelled when GPM requested initial PIN
+setup. No usable receipt, CANDIDATE, CURRENT, root or financial account was saved.
+Its original native cause and provider-side creation remain UNKNOWN; the owner's
+prompt/cancellation observation is separate. That retained intent cannot authorize
+another credential. The support S04 report records the exact stopped attempt.
+Genuine GPM decryption and financial qualification remain incomplete.
+
+Subsequent registration diagnostics preserve a closed stage/cause alongside
+uncertainty, including ambiguous denial/cancellation, deadline, unavailable and
+malformed results. An unknown provider result stays unknown. These prospective
+errors neither reconstruct the lost original cause nor authorize re-enrollment.
+Known public receipts still survive revoked cleanup.
+
+Owned Chrome cleanup confirms the unreaped leader and its process group stopped
+before removing only that launch's matching hostname/PID `SingletonLock` symlink.
+Foreign locks, regular files and provider/profile data remain untouched. Preflight
+still refuses arbitrary existing profile ownership; cleanup does not become a
+credential reset or a general stale-lock repair path.

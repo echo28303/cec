@@ -203,7 +203,7 @@ impl FailureCode {
             Self::DeniedOrCancelled => Error::DeniedOrCancelled,
             Self::Deadline => Error::Deadline,
             Self::Malformed => Error::Protocol,
-            Self::Unknown => Error::Io,
+            Self::Unknown => Error::ProviderUnknown,
         }
     }
 }
@@ -279,6 +279,81 @@ struct Launch {
     child: Child,
     bootstrap: PathBuf,
     directory: PathBuf,
+    profile_directory: PathBuf,
+    singleton_target: std::ffi::OsString,
+    stopped: bool,
+}
+fn local_hostname() -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut host = [0u8; 256];
+    if unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) } != 0 {
+        return Err(Error::Io);
+    }
+    let n = host.iter().position(|b| *b == 0).ok_or(Error::Io)?;
+    if n == 0 {
+        return Err(Error::Io);
+    }
+    Ok(std::ffi::OsString::from_vec(host[..n].to_vec()))
+}
+fn singleton_target(hostname: &std::ffi::OsStr, pid: u32) -> std::ffi::OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut target = hostname.as_bytes().to_vec();
+    target.push(b'-');
+    target.extend_from_slice(pid.to_string().as_bytes());
+    std::ffi::OsString::from_vec(target)
+}
+fn group_stopped(pgid: u32) -> Result<bool> {
+    for entry in fs::read_dir("/proc").map_err(|_| Error::Io)? {
+        let entry = entry.map_err(|_| Error::Io)?;
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            continue;
+        }
+        let stat = match fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(Error::Io),
+        };
+        let (_, fields) = stat.rsplit_once(") ").ok_or(Error::Io)?;
+        let mut fields = fields.split_whitespace();
+        let state = fields.next().ok_or(Error::Io)?;
+        let _parent = fields.next().ok_or(Error::Io)?;
+        let group = fields
+            .next()
+            .ok_or(Error::Io)?
+            .parse::<u32>()
+            .map_err(|_| Error::Io)?;
+        if group == pgid && !matches!(state, "Z" | "X") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// Called only after the owned process group is stopped while its leader PID
+/// remains reserved by waitid(WNOWAIT). Never removes general stale locks.
+fn remove_owned_singleton_lock(profile: &Path, expected: &std::ffi::OsStr) -> Result<bool> {
+    let path = profile.join("SingletonLock");
+    let before = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(Error::Io),
+    };
+    if !before.file_type().is_symlink()
+        || before.uid() != unsafe { libc::geteuid() }
+        || fs::read_link(&path).map_err(|_| Error::Io)?.as_os_str() != expected
+    {
+        return Ok(false);
+    }
+    let after = fs::symlink_metadata(&path).map_err(|_| Error::Io)?;
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || !after.file_type().is_symlink()
+        || after.uid() != before.uid()
+        || fs::read_link(&path).map_err(|_| Error::Io)?.as_os_str() != expected
+    {
+        return Ok(false);
+    }
+    fs::remove_file(path).map_err(|_| Error::Io)?;
+    Ok(true)
 }
 impl Launch {
     fn exited(&self) -> Result<bool> {
@@ -376,12 +451,17 @@ impl Launch {
         validate_profile(profile)?;
         let mut cleanup = Self::bootstrap(origin, capability, receiver)?;
         let mut command = Self::command(profile, &cleanup.bootstrap)?;
+        let hostname = local_hostname()?;
         let child = command.spawn().map_err(|_| Error::Unavailable)?;
+        let singleton_target = singleton_target(&hostname, child.id());
         cleanup.armed = false;
         Ok(Self {
             child,
             bootstrap: cleanup.bootstrap.clone(),
             directory: cleanup.directory.clone(),
+            profile_directory: profile.directory.clone(),
+            singleton_target,
+            stopped: false,
         })
     }
     fn acknowledge(&self) -> Result<()> {
@@ -413,6 +493,52 @@ impl Launch {
         if pg != self.child.id() as i32 {
             return Err(Error::Unavailable);
         }
+        Ok(())
+    }
+    fn stop_owned(&mut self) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        let pg = self.child.id();
+        unsafe {
+            libc::kill(-(pg as i32), libc::SIGTERM);
+        }
+        let grace = Instant::now() + Duration::from_secs(2);
+        let mut stopped = false;
+        while Instant::now() < grace {
+            if self.exited().unwrap_or(false) && group_stopped(pg).unwrap_or(false) {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !stopped {
+            unsafe {
+                libc::kill(-(pg as i32), libc::SIGKILL);
+            }
+            let hard = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < hard {
+                if self.exited().unwrap_or(false) && group_stopped(pg).unwrap_or(false) {
+                    stopped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if !stopped {
+            if self.exited().unwrap_or(false) {
+                let _ = self.child.wait();
+                self.stopped = true;
+            }
+            return Err(Error::Io);
+        }
+        // The leader remains unreaped until its exact lock has been examined,
+        // preventing a recycled PID from matching an unrelated future browser.
+        let removed = remove_owned_singleton_lock(&self.profile_directory, &self.singleton_target);
+        let reaped = self.child.wait().map_err(|_| Error::Io);
+        self.stopped = true;
+        removed?;
+        reaped?;
         Ok(())
     }
 }
@@ -454,21 +580,7 @@ impl Drop for Launch {
     fn drop(&mut self) {
         // Only this freshly owned process group is signalled. Join/kill has a
         // finite budget; retained GPM profile state is never deleted.
-        let pg = self.child.id() as i32;
-        unsafe {
-            libc::kill(-pg, libc::SIGTERM);
-        }
-        let until = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < until {
-            if self.exited().unwrap_or(false) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        unsafe {
-            libc::kill(-pg, libc::SIGKILL);
-        }
-        let _ = self.child.wait();
+        let _ = self.stop_owned();
         let _ = fs::remove_file(&self.bootstrap);
         let _ = fs::remove_dir(&self.directory);
     }
@@ -724,7 +836,7 @@ impl Attempt {
                 }
                 let until = drain_until.get_or_insert_with(|| Instant::now() + DRAIN);
                 if Instant::now() >= *until {
-                    return Err(Error::EnrollmentUncertain);
+                    return Err(error.enrollment_uncertain(EnrollmentStage::ReceiptDrain));
                 }
             }
             let Some(mut stream) = self.server.next()? else {
@@ -945,7 +1057,15 @@ pub(super) fn register(
     let attempt = Attempt::new(&descriptor, control, profile, true)?;
     // No effect has occurred before run; after launch any failure without a valid
     // receipt preserves uncertainty regardless of a browser exception name.
-    let result = attempt.run(control, profile, true, |completion| {
+    let launch = Launch::start(
+        profile,
+        &attempt.server.origin,
+        &attempt.capability,
+        &attempt.receiver_public,
+    )
+    .map_err(|error| error.enrollment_uncertain(EnrollmentStage::BrokerLaunch))?;
+    let stage = std::cell::Cell::new(EnrollmentStage::BrokerTransport);
+    let result = attempt.run_owned(control, profile, true, |completion| {
         if let Completion::Registration {
             credential_id,
             client_data_json,
@@ -957,6 +1077,7 @@ pub(super) fn register(
             revoked,
         } = completion
         {
+            stage.set(EnrollmentStage::ReceiptValidation);
             if revoked {
                 control.cancelled.store(true, Ordering::Release);
             }
@@ -988,12 +1109,13 @@ pub(super) fn register(
                 revoked: control.check().err(),
             })
         } else if let Completion::Failure { code } = completion {
+            stage.set(EnrollmentStage::ProviderCompletion);
             Err(code.error())
         } else {
             Err(Error::Protocol)
         }
-    });
-    result.map_err(|_| Error::EnrollmentUncertain)
+    },launch);
+    result.map_err(|error| error.enrollment_uncertain(stage.get()))
 }
 pub(super) fn authenticate(
     descriptor: PasskeyDescriptor,
@@ -1068,6 +1190,183 @@ pub(super) fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn singleton_cleanup_removes_only_exact_owned_symlink_and_preserves_profile() {
+        use std::os::unix::fs::symlink;
+        let directory = Path::new("/dev/shm").join(format!(
+            "cec-passkey-lock-test-{}",
+            hex::encode(random::<16>())
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let lock = directory.join("SingletonLock");
+        let sentinel = directory.join("retained-profile-data");
+        fs::write(&sentinel, b"retained credential/profile sentinel").unwrap();
+        let host = local_hostname().unwrap();
+        let owned = singleton_target(&host, 424242);
+        for foreign in [
+            singleton_target(&host, 424243),
+            singleton_target(std::ffi::OsStr::new("foreign-host"), 424242),
+        ] {
+            symlink(&foreign, &lock).unwrap();
+            assert!(!remove_owned_singleton_lock(&directory, &owned).unwrap());
+            assert_eq!(
+                fs::read_link(&lock).unwrap().as_os_str(),
+                foreign.as_os_str()
+            );
+            fs::remove_file(&lock).unwrap();
+        }
+        fs::write(&lock, b"not a symlink").unwrap();
+        assert!(!remove_owned_singleton_lock(&directory, &owned).unwrap());
+        assert_eq!(fs::read(&lock).unwrap(), b"not a symlink");
+        fs::remove_file(&lock).unwrap();
+        symlink(&owned, &lock).unwrap();
+        assert!(remove_owned_singleton_lock(&directory, &owned).unwrap());
+        assert!(fs::symlink_metadata(&lock).is_err());
+        assert!(!remove_owned_singleton_lock(&directory, &owned).unwrap());
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"retained credential/profile sentinel"
+        );
+        fs::remove_file(sentinel).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+    #[test]
+    #[ignore = "requires explicit official Chrome cleanup-only launch; creates a new empty profile, no account or WebAuthn operation"]
+    fn real_chrome_owned_cleanup_releases_only_its_lock_for_second_launch() {
+        // Intentionally no account readiness, credential ceremony, or WebAuthn
+        // dispatch. Retain the fresh profile for root's private inspection.
+        let executable = fs::canonicalize(
+            std::env::var_os("CEC_S04_CHROME").expect("exact official Chrome path required"),
+        )
+        .unwrap();
+        let base = PathBuf::from(
+            std::env::var_os("CEC_S04_CLEANUP_TEST_ROOT")
+                .expect("new private cleanup-only root required"),
+        );
+        assert!(base.is_absolute());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .expect("root must not already exist");
+        let profile_dir = base.join("empty-profile");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&profile_dir)
+            .unwrap();
+        let profile = BrowserProfile::new(&executable, &profile_dir).unwrap();
+        let sentinel = profile_dir.join("cec-cleanup-retained-sentinel");
+        fs::write(&sentinel, b"retain this profile").unwrap();
+        for _ in 0..2 {
+            let server = BoundServer::bind().unwrap();
+            let mut launch = Launch::start(
+                &profile,
+                &server.origin,
+                &b64(&random::<32>()),
+                &b64(&Kem::gen_keypair(&mut OsRng).1.to_bytes()),
+            )
+            .unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            let mut observed = false;
+            while Instant::now() < until {
+                assert!(
+                    !launch.exited().unwrap(),
+                    "owned Chrome exited before neutral page"
+                );
+                if let Some(mut stream) = server.next().unwrap() {
+                    // Chrome may close a speculative preconnection without
+                    // sending HTTP. Mirror the production finite server loop;
+                    // only a parsed exact-host neutral-page GET can succeed.
+                    let request = match read_http(&mut stream) {
+                        Ok(request) => request,
+                        Err(_) => {
+                            let _ = reply(&mut stream, 400, "text/plain", b"", &server.origin);
+                            continue;
+                        }
+                    };
+                    if request.headers.get("host") != Some(&server.host) {
+                        let _ = reply(&mut stream, 403, "text/plain", b"", &server.origin);
+                        continue;
+                    }
+                    if request.method == "GET" && request.path == "/" {
+                        launch.verify_owned(&profile).unwrap();
+                        assert_eq!(
+                            fs::read_link(profile_dir.join("SingletonLock"))
+                                .unwrap()
+                                .as_os_str(),
+                            launch.singleton_target.as_os_str()
+                        );
+                        launch.acknowledge().unwrap();
+                        reply(&mut stream,200,"text/html; charset=utf-8",b"<!doctype html><p>CEC browser cleanup check. No credentials requested.</p>",&server.origin).unwrap();
+                        observed = true;
+                        break;
+                    }
+                    let _ = reply(&mut stream, 404, "text/plain", b"", &server.origin);
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            assert!(observed, "owned Chrome did not reach neutral local page");
+            let pid = launch.child.id();
+            let bootstrap = launch.directory.clone();
+            launch.stop_owned().unwrap();
+            assert!(group_stopped(pid).unwrap());
+            assert!(fs::symlink_metadata(profile_dir.join("SingletonLock")).is_err());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"retain this profile");
+            drop(launch);
+            assert!(!bootstrap.exists());
+            validate_profile(&profile).unwrap();
+        }
+        eprintln!(
+            "S04 cleanup-only Chrome PASS: two owned neutral-page launches; own lock retired; empty profile retained; no account or WebAuthn operation"
+        );
+    }
+    #[test]
+    fn typed_provider_failures_preserve_observation_without_inventing_cause() {
+        for (code, cause) in [
+            ("denied_or_cancelled", EnrollmentCause::DeniedOrCancelled),
+            ("deadline", EnrollmentCause::Deadline),
+            ("malformed", EnrollmentCause::Protocol),
+            ("unavailable", EnrollmentCause::Unavailable),
+            ("unsupported", EnrollmentCause::Unsupported),
+            ("unknown", EnrollmentCause::Unknown),
+        ] {
+            let completion: Completion =
+                serde_json::from_str(&format!("{{\"kind\":\"failure\",\"code\":\"{code}\"}}"))
+                    .unwrap();
+            let Completion::Failure { code } = completion else {
+                panic!("failure fixture");
+            };
+            let diagnostic = code
+                .error()
+                .enrollment_uncertain(EnrollmentStage::ProviderCompletion);
+            assert_eq!(
+                diagnostic,
+                Error::EnrollmentUncertainDetails {
+                    stage: EnrollmentStage::ProviderCompletion,
+                    cause
+                }
+            );
+            assert!(!diagnostic.creation_definitely_not_occurred());
+        }
+        assert_eq!(FailureCode::Unknown.error(), Error::ProviderUnknown);
+        assert_eq!(
+            Error::Cancelled.enrollment_uncertain(EnrollmentStage::ReceiptDrain),
+            Error::EnrollmentUncertainDetails {
+                stage: EnrollmentStage::ReceiptDrain,
+                cause: EnrollmentCause::Cancelled
+            }
+        );
+        assert_eq!(
+            Error::Deadline.enrollment_uncertain(EnrollmentStage::ReceiptDrain),
+            Error::EnrollmentUncertainDetails {
+                stage: EnrollmentStage::ReceiptDrain,
+                cause: EnrollmentCause::Deadline
+            }
+        );
+    }
     #[test]
     fn owns_both_chrome_localhost_families_on_one_port_or_refuses() {
         let server = BoundServer::bind().unwrap();
@@ -1156,9 +1455,12 @@ mod tests {
         let mut bootstrap = bootstrap;
         bootstrap.armed = false;
         let launch = Launch {
+            singleton_target: singleton_target(&local_hostname().unwrap(), child.id()),
             child,
             bootstrap: bootstrap.bootstrap.clone(),
             directory: bootstrap.directory.clone(),
+            profile_directory: profile.directory.clone(),
+            stopped: false,
         };
         let bootstrap_path = launch.bootstrap.clone();
         let directory = launch.directory.clone();

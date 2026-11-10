@@ -32,6 +32,33 @@ const MAGIC: &[u8; 8] = b"CECPK001";
 const PROFILE: [u8; 7] = [1, 1, 1, 1, 1, 1, 1];
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Redacted native observation location. Neither the stage nor cause establishes
+/// whether the provider created a credential when no validated receipt exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollmentStage {
+    BrokerLaunch,
+    BrokerTransport,
+    ProviderCompletion,
+    ReceiptValidation,
+    ReceiptDrain,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollmentCause {
+    Unavailable,
+    Unsupported,
+    DeniedOrCancelled,
+    Cancelled,
+    Deadline,
+    Io,
+    VerificationRejected,
+    MalformedResult,
+    MalformedReceipt,
+    StaleContext,
+    CounterAnomaly,
+    Protocol,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("controlled passkey browser/provider unavailable")]
@@ -58,10 +85,38 @@ pub enum Error {
     CounterAnomaly,
     #[error("credential creation may have occurred; preserve original intent")]
     EnrollmentUncertain,
+    #[error("credential creation uncertain at {stage:?} ({cause:?}); preserve original intent")]
+    EnrollmentUncertainDetails {
+        stage: EnrollmentStage,
+        cause: EnrollmentCause,
+    },
+    #[error("passkey provider returned an unclassified failure; exact cause unavailable")]
+    ProviderUnknown,
     #[error("passkey broker protocol rejected")]
     Protocol,
 }
 impl Error {
+    /// Retain only the adapter's bounded observed cause. No raw provider error
+    /// text, credential material, inferred device outcome or retry permission.
+    pub(crate) fn enrollment_uncertain(self, stage: EnrollmentStage) -> Self {
+        let cause = match self {
+            Self::Unavailable => EnrollmentCause::Unavailable,
+            Self::Unsupported => EnrollmentCause::Unsupported,
+            Self::DeniedOrCancelled => EnrollmentCause::DeniedOrCancelled,
+            Self::Cancelled => EnrollmentCause::Cancelled,
+            Self::Deadline => EnrollmentCause::Deadline,
+            Self::Io => EnrollmentCause::Io,
+            Self::WrongCredential => EnrollmentCause::VerificationRejected,
+            Self::MalformedSecret => EnrollmentCause::MalformedResult,
+            Self::Descriptor => EnrollmentCause::MalformedReceipt,
+            Self::StaleContext => EnrollmentCause::StaleContext,
+            Self::CounterAnomaly => EnrollmentCause::CounterAnomaly,
+            Self::Protocol => EnrollmentCause::Protocol,
+            Self::ProviderUnknown => EnrollmentCause::Unknown,
+            Self::EnrollmentUncertain | Self::EnrollmentUncertainDetails { .. } => return self,
+        };
+        Self::EnrollmentUncertainDetails { stage, cause }
+    }
     /// This classifier is deliberately conservative: once Chrome is launched a
     /// missing receipt can never authorize a replacement registration.
     pub fn creation_definitely_not_occurred(&self) -> bool {
@@ -263,6 +318,50 @@ impl PasskeyMaterial {
 mod tests {
     use super::*;
     #[test]
+    fn enrollment_failure_keeps_redacted_observed_cause_and_uncertain_intent() {
+        for (error, cause) in [
+            (Error::Unavailable, EnrollmentCause::Unavailable),
+            (Error::Unsupported, EnrollmentCause::Unsupported),
+            (Error::DeniedOrCancelled, EnrollmentCause::DeniedOrCancelled),
+            (Error::Cancelled, EnrollmentCause::Cancelled),
+            (Error::Deadline, EnrollmentCause::Deadline),
+            (Error::Io, EnrollmentCause::Io),
+            (
+                Error::WrongCredential,
+                EnrollmentCause::VerificationRejected,
+            ),
+            (Error::MalformedSecret, EnrollmentCause::MalformedResult),
+            (Error::Descriptor, EnrollmentCause::MalformedReceipt),
+            (Error::StaleContext, EnrollmentCause::StaleContext),
+            (Error::CounterAnomaly, EnrollmentCause::CounterAnomaly),
+            (Error::Protocol, EnrollmentCause::Protocol),
+            (Error::ProviderUnknown, EnrollmentCause::Unknown),
+        ] {
+            let uncertain = error.enrollment_uncertain(EnrollmentStage::ProviderCompletion);
+            assert_eq!(
+                uncertain,
+                Error::EnrollmentUncertainDetails {
+                    stage: EnrollmentStage::ProviderCompletion,
+                    cause
+                }
+            );
+            assert!(!uncertain.creation_definitely_not_occurred());
+            assert_eq!(
+                uncertain.enrollment_uncertain(EnrollmentStage::BrokerTransport),
+                uncertain
+            );
+        }
+        // Retained historical UNKNOWN is not retrospectively assigned a cause.
+        assert_eq!(
+            Error::EnrollmentUncertain.enrollment_uncertain(EnrollmentStage::ProviderCompletion),
+            Error::EnrollmentUncertain
+        );
+        assert!(!Error::EnrollmentUncertain.creation_definitely_not_occurred());
+        assert!(Error::Unavailable.creation_definitely_not_occurred());
+        assert!(Error::StaleContext.creation_definitely_not_occurred());
+        assert!(Error::Descriptor.creation_definitely_not_occurred());
+    }
+    #[test]
     fn descriptor_domain_is_distinct_bounded_and_canonical() {
         let d = PasskeyDescriptor::test_fixture([1; 32], [2; 16], 3);
         let bytes = d.encode();
@@ -378,6 +477,16 @@ mod tests {
         let (saved, revoked) = receipt.into_parts();
         assert!(saved == d);
         assert_eq!(revoked, Some(Error::Cancelled));
+        // A bounded diagnostic never replaces or discards a known receipt.
+        let status = Error::Deadline.enrollment_uncertain(EnrollmentStage::ReceiptDrain);
+        let receipt = RegistrationReceipt::test_fixture(saved.clone(), Some(status));
+        let retained: Result<RegistrationReceipt> = Ok(receipt);
+        let (retained, observed) = retained
+            .map_err(|error| error.enrollment_uncertain(EnrollmentStage::BrokerTransport))
+            .unwrap()
+            .into_parts();
+        assert!(retained == saved);
+        assert_eq!(observed, Some(status));
     }
 }
 pub trait PasskeyReadback {
