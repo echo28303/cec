@@ -1220,6 +1220,51 @@ impl WalletStore {
             None => self.pndr_swap_claim_recovery_original(native),
         }
     }
+    /// Observe consumed recovery lineage once. Modes, elapsed clocks and
+    /// output work do not erase retained consumption or authorize another job.
+    pub(crate) fn pndr_swap_claim_recovery_presence(
+        &mut self,
+        native: &Id,
+    ) -> Result<(bool, bool)> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let presence = frozen.swap_claim_recovery_presence(&context, wallet, native)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(presence);
+        }
+        self.swap_claim_recovery_presence_rows(native, None)
+    }
+    fn swap_claim_recovery_presence_rows(
+        &mut self,
+        native: &Id,
+        expected_wallet: Option<Id>,
+    ) -> Result<(bool, bool)> {
+        // Each child getter validates all its predecessors. Stop after the
+        // first present lineage so its preparation is authenticated only once.
+        let (consumed, reissued) =
+            if let Some((row, _)) = self.pndr_swap_claim_recovery_unknown_reissue(native)? {
+                (Some(row.consumed), true)
+            } else if let Some((row, _)) = self.pndr_swap_claim_recovery_reissue(native)? {
+                (Some(row.consumed), true)
+            } else {
+                (
+                    self.pndr_swap_claim_recovery_original(native)?
+                        .map(|(row, _)| row),
+                    false,
+                )
+            };
+        if let Some(row) = consumed.as_ref()
+            && expected_wallet.is_some_and(|wallet| row.grant.completion.authority.wallet != wallet)
+        {
+            return Err(WalletError::History);
+        }
+        Ok((consumed.is_some(), reissued))
+    }
     pub(crate) fn pndr_reissue_swap_claim_recovery(
         &mut self,
         predecessor: &SwapClaimRecoveryGrant,
@@ -2984,25 +3029,33 @@ pub(crate) fn check_swap_claim_recovery_permit_data(
     data.check_owner_recovery_permit_rows(permit, operation)
 }
 
+/// One immutable metadata observation; no clock, unsigned-work or permit check.
+pub(crate) fn swap_claim_recovery_presence_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    native: &Id,
+) -> Result<(bool, bool)> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    data.swap_claim_recovery_presence_rows(native, Some(wallet))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    fn claim_permit_frozen_case(
+    fn claim_frozen_case<T>(
         store: &mut WalletStore,
-        permit: &OwnerRecoveryPermit,
-        operation: &WorkflowOperation,
+        wallet: Id,
         fault: u8,
-    ) -> Result<()> {
+        check: impl FnOnce(indexed_store::FrozenExport, &cec_abci::joint_head::Context, Id) -> Result<T>,
+    ) -> Result<T> {
         let source = store.workflow_context()?;
         let mut context = cec_abci::joint_head::Context {
             network: source.network,
             config: source.config,
             profile: source.profile,
             genesis: source.genesis,
-        };
-        let wallet = match &permit.consumed {
-            RecoveryConsumed::SwapClaim(row) => row.grant.completion.authority.wallet,
-            _ => return Err(WalletError::Request),
         };
         let mut rows = Vec::new();
         let mut cursor = None;
@@ -3013,6 +3066,33 @@ pub(crate) mod tests {
             if cursor.is_none() {
                 break;
             }
+        }
+        if fault == 4 {
+            // Change only this disposable encrypted DATA snapshot to a valid
+            // expired final clock. Retained live rows and permits stay intact.
+            let index = rows
+                .iter()
+                .position(|(key, _)| key.starts_with(SWAP_CLAIM_UNKNOWN_REISSUE))
+                .ok_or(WalletError::Request)?;
+            let mut row: SwapClaimRecoveryUnknownReissue = decode(&rows[index].1)?;
+            row.consumed.grant.completion.action_deadline_monotonic_ns =
+                row.consumed.grant.completion.started_monotonic_ns + 1;
+            row.consumed.grant.completion.bounds.deadline_unix =
+                row.consumed.grant.completion.bounds.start_unix + 1;
+            row.consumed
+                .grant
+                .validate_unknown_reissue(&row.predecessor)?;
+            assert!(row.consumed.grant.completion.local_remaining().is_none());
+            let native = row.consumed.grant.base.binding.native_command;
+            let state_key = current_key(SWAP_CLAIM_UNKNOWN_REISSUE_STATE, &native)?;
+            let state_index = rows
+                .iter()
+                .position(|(key, _)| key.as_slice() == state_key.as_bytes())
+                .ok_or(WalletError::Request)?;
+            let mut state: SwapClaimRecoveryState = decode(&rows[state_index].1)?;
+            state.grant_digest = row.consumed.grant.digest()?;
+            rows[index].1 = encode(&row)?.to_vec();
+            rows[state_index].1 = encode(&state)?.to_vec();
         }
         let (directory, mut reader) = indexed_store::tests::workflow_audit_snapshot(
             encode(&store.metadata)?.to_vec(),
@@ -3035,15 +3115,37 @@ pub(crate) mod tests {
                 std::fs::write(path, bytes).unwrap();
             }
         }
-        let result = indexed_store::tests::send_audit_frozen_snapshot(reader)
-            .check_swap_claim_recovery_permit(
-                &context,
-                if fault == 1 { [99; 32] } else { wallet },
-                permit,
-                operation,
-            );
+        let result = check(
+            indexed_store::tests::send_audit_frozen_snapshot(reader),
+            &context,
+            if fault == 1 { [99; 32] } else { wallet },
+        );
         std::fs::remove_dir_all(directory).unwrap();
         result
+    }
+    fn claim_permit_frozen_case(
+        store: &mut WalletStore,
+        permit: &OwnerRecoveryPermit,
+        operation: &WorkflowOperation,
+        fault: u8,
+    ) -> Result<()> {
+        let wallet = match &permit.consumed {
+            RecoveryConsumed::SwapClaim(row) => row.grant.completion.authority.wallet,
+            _ => return Err(WalletError::Request),
+        };
+        claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+            frozen.check_swap_claim_recovery_permit(context, wallet, permit, operation)
+        })
+    }
+    fn claim_presence_frozen_case(
+        store: &mut WalletStore,
+        wallet: Id,
+        native: &Id,
+        fault: u8,
+    ) -> Result<(bool, bool)> {
+        claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+            frozen.swap_claim_recovery_presence(context, wallet, native)
+        })
     }
     pub(crate) fn claim_recovery_data_case(
         store: &mut WalletStore,
@@ -3088,6 +3190,15 @@ pub(crate) mod tests {
                 .pndr_consume_swap_claim_recovery(grant.clone())
                 .is_err()
         );
+        let wallet = grant.completion.authority.wallet;
+        assert_eq!(
+            store.pndr_swap_claim_recovery_presence(&native).unwrap(),
+            (false, false)
+        );
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 0).unwrap(),
+            (false, false)
+        );
         let permit = store
             .select_swap_claim_recovery(grant.clone(), crate::swap_monitor::Mode::Enabled)
             .unwrap();
@@ -3127,6 +3238,14 @@ pub(crate) mod tests {
             before
         );
         let (row, state) = store.pndr_swap_claim_recovery(&native).unwrap().unwrap();
+        assert_eq!(
+            store.pndr_swap_claim_recovery_presence(&native).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 0).unwrap(),
+            (true, false)
+        );
         let mut paused = selected.clone();
         paused.mode = crate::swap_monitor::Mode::Paused;
         store.retain_swap_monitor(&paused).unwrap();
@@ -3158,6 +3277,14 @@ pub(crate) mod tests {
             .unwrap();
         store.commit(batch).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).unwrap().is_some());
+        assert_eq!(
+            store.pndr_swap_claim_recovery_presence(&native).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 0).unwrap(),
+            (true, false)
+        );
         assert!(
             store
                 .pndr_check_owner_recovery_permit(&permit, &operation)
@@ -3177,6 +3304,8 @@ pub(crate) mod tests {
             .push(current_key(SWAP_CLAIM_RECOVERY_STATE, &native).unwrap());
         store.commit(batch).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).is_err());
+        assert!(store.pndr_swap_claim_recovery_presence(&native).is_err());
+        assert!(claim_presence_frozen_case(store, wallet, &native, 0).is_err());
         assert!(store.swap_monitor(&trade.id).is_err());
         let mut batch = store.batch();
         batch
@@ -3245,6 +3374,14 @@ pub(crate) mod tests {
             .unwrap();
         disposition.check_snapshot(&row).unwrap();
         reissue_state.check_snapshot(&disposition.consumed).unwrap();
+        assert_eq!(
+            store.pndr_swap_claim_recovery_presence(&native).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 0).unwrap(),
+            (true, true)
+        );
         assert!(
             store
                 .pndr_check_owner_recovery_permit(&permit, &operation)
@@ -3280,6 +3417,8 @@ pub(crate) mod tests {
             .unwrap();
         store.commit(crossed).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).is_err());
+        assert!(store.pndr_swap_claim_recovery_presence(&native).is_err());
+        assert!(claim_presence_frozen_case(store, wallet, &native, 0).is_err());
         let mut restore = store.batch();
         restore
             .current(
@@ -3298,6 +3437,8 @@ pub(crate) mod tests {
             .push(current_key(SWAP_CLAIM_REISSUE_STATE, &native).unwrap());
         store.commit(missing).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).is_err());
+        assert!(store.pndr_swap_claim_recovery_presence(&native).is_err());
+        assert!(claim_presence_frozen_case(store, wallet, &native, 0).is_err());
         let mut rollback = store.batch();
         rollback
             .current(
@@ -3307,6 +3448,8 @@ pub(crate) mod tests {
             .unwrap();
         store.commit(rollback).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).is_err());
+        assert!(store.pndr_swap_claim_recovery_presence(&native).is_err());
+        assert!(claim_presence_frozen_case(store, wallet, &native, 0).is_err());
         let mut restore = store.batch();
         restore
             .current(
@@ -3321,6 +3464,8 @@ pub(crate) mod tests {
             .push(current_key(SWAP_CLAIM_RECOVERY_STATE, &native).unwrap());
         store.commit(missing).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).is_err());
+        assert!(store.pndr_swap_claim_recovery_presence(&native).is_err());
+        assert!(claim_presence_frozen_case(store, wallet, &native, 0).is_err());
         let mut restore = store.batch();
         restore
             .current(
@@ -3373,6 +3518,18 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         final_row.check_snapshot(&disposition).unwrap();
+        assert_eq!(
+            store.pndr_swap_claim_recovery_presence(&native).unwrap(),
+            (true, true)
+        );
+        for fault in 0..4 {
+            let presence = claim_presence_frozen_case(store, wallet, &native, fault);
+            if fault == 0 {
+                assert_eq!(presence.unwrap(), (true, true));
+            } else {
+                assert!(presence.is_err());
+            }
+        }
         assert!(
             store
                 .pndr_check_owner_recovery_permit(&reissued, &operation)
@@ -3400,6 +3557,11 @@ pub(crate) mod tests {
             }
         }
         assert!(claim_permit_frozen_case(store, &reissued, &operation, 0).is_err());
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 4).unwrap(),
+            (true, true)
+        );
+        assert!(claim_permit_frozen_case(store, &final_permit, &operation, 4).is_err());
         let mut crossed = final_row.clone();
         crossed.ordinal = 2;
         assert!(crossed.check_snapshot(&disposition).is_err());
@@ -3415,6 +3577,8 @@ pub(crate) mod tests {
             .push(current_key(SWAP_CLAIM_UNKNOWN_REISSUE_STATE, &native).unwrap());
         store.commit(missing).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).is_err());
+        assert!(store.pndr_swap_claim_recovery_presence(&native).is_err());
+        assert!(claim_presence_frozen_case(store, wallet, &native, 0).is_err());
         let mut rollback = store.batch();
         rollback
             .current(
@@ -3424,6 +3588,8 @@ pub(crate) mod tests {
             .unwrap();
         store.commit(rollback).unwrap();
         assert!(store.pndr_swap_claim_recovery(&native).is_err());
+        assert!(store.pndr_swap_claim_recovery_presence(&native).is_err());
+        assert!(claim_presence_frozen_case(store, wallet, &native, 0).is_err());
         let mut restore = store.batch();
         restore
             .current(
@@ -3444,6 +3610,14 @@ pub(crate) mod tests {
         assert!(projected.recovery_completion.as_ref() == Some(&replacement.completion));
         projected.mode = crate::swap_monitor::Mode::Paused;
         store.retain_swap_monitor(&projected).unwrap();
+        assert_eq!(
+            store.pndr_swap_claim_recovery_presence(&native).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 0).unwrap(),
+            (true, true)
+        );
         assert!(
             store
                 .pndr_check_owner_recovery_permit(&reissued, &operation)
@@ -3452,11 +3626,27 @@ pub(crate) mod tests {
         assert!(claim_permit_frozen_case(store, &reissued, &operation, 0).is_err());
         projected.mode = crate::swap_monitor::Mode::Enabled;
         store.retain_swap_monitor(&projected).unwrap();
+        assert_eq!(
+            store.pndr_swap_claim_recovery_presence(&native).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 0).unwrap(),
+            (true, true)
+        );
         store
             .pndr_check_owner_recovery_permit(&reissued, &operation)
             .unwrap();
         projected.mode = crate::swap_monitor::Mode::Revoked;
         store.retain_swap_monitor(&projected).unwrap();
+        assert_eq!(
+            store.pndr_swap_claim_recovery_presence(&native).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            claim_presence_frozen_case(store, wallet, &native, 0).unwrap(),
+            (true, true)
+        );
         assert!(
             store
                 .pndr_check_owner_recovery_permit(&reissued, &operation)

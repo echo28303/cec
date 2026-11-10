@@ -4424,6 +4424,10 @@ impl PndrOwnerBackend {
             None
         };
 
+        let (claim_recovery_consumed, claim_recovery_reissued) = self
+            .wallet
+            .store
+            .pndr_swap_claim_recovery_presence(&row.native_command)?;
         let mut monitor = serde_json::json!({
             "policy_digest_hex":hex::encode(row.policy_digest),
             "original_progress_digest_hex":hex::encode(original.progress_digest()?),
@@ -4434,7 +4438,7 @@ impl PndrOwnerBackend {
             "completion":row.completion,
             "recovery_completion":row.recovery_completion,
             "prior_completion_digest_hex":row.completion.as_ref().map(|grant|grant.digest().map(hex::encode)).transpose()?,
-            "claim_recovery_consumed":self.wallet.store.pndr_swap_claim_recovery(&row.native_command)?.is_some(),
+            "claim_recovery_consumed":claim_recovery_consumed,
 
             "c1_progress_digest_hex":c1.as_ref().map(|row|row.progress_digest().map(hex::encode)).transpose()?,
             "c1_grant_digest_hex":c1.as_ref().and_then(|row|row.successor.as_ref()).map(|grant|grant.digest().map(hex::encode)).transpose()?,
@@ -4468,12 +4472,7 @@ impl PndrOwnerBackend {
             "native_command_hex":hex::encode(row.native_command),
             "new_monetary_commands_allowed":1,
         });
-        monitor["claim_recovery_reissued"] = self
-            .wallet
-            .store
-            .pndr_swap_claim_recovery_reissue(&row.native_command)?
-            .is_some()
-            .into();
+        monitor["claim_recovery_reissued"] = serde_json::Value::Bool(claim_recovery_reissued);
         let value = response.swap.get_or_insert_with(|| {
             serde_json::json!({
                 "trade_id_hex":hex::encode(row.trade),

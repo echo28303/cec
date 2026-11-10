@@ -216,6 +216,28 @@ impl FrozenExport {
             operation,
         )
     }
+    /// Recovery presence is immutable metadata, never an action permit. The
+    /// live caller checks the same selected head again after this read.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_claim_recovery_presence(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<(bool, bool)> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_claim_recovery_presence_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.
