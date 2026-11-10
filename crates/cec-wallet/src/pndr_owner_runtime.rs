@@ -1017,6 +1017,7 @@ pub(crate) trait RestoredIdentity {
 
 impl OwnerRuntimeHandle {
     pub fn start_file(configuration: &Path) -> Result<Self> {
+        cec_abci::local_custody::refuse_legacy(configuration).map_err(|_| Error::Configuration)?;
         canonical(configuration)?;
         let raw = Zeroizing::new(
             crate::secret_store::read_private(configuration, 128 * 1024)
@@ -1180,6 +1181,20 @@ impl OwnerRuntimeHandle {
         identity: crate::pndr_owner_setup::SetupIdentity<'_>,
         restored: Option<&dyn RestoredIdentity>,
     ) -> Result<Self> {
+        for path in [
+            &config.owner_root,
+            &config.wallet_directory,
+            &config.keyring_directory,
+            &config.socket,
+            &config.public_pages,
+            &config.history_blocks,
+        ] {
+            cec_abci::local_custody::refuse_legacy(path).map_err(|_| Error::Configuration)?;
+        }
+        if let Some(path) = &config.restored_indexed_directory {
+            cec_abci::local_custody::refuse_legacy(path).map_err(|_| Error::Configuration)?;
+        }
+
         let swap_original_continuation =
             crate::pndr_owner_backend::claim_continuation::OriginalContinuation::load(&config)
                 .map_err(|_| Error::Configuration)?;

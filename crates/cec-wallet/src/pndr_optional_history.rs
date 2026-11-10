@@ -73,6 +73,9 @@ fn resolved(path: &Path, creating: bool) -> Result<PathBuf> {
     Ok(checked)
 }
 fn separate(wallet: &mut WalletStore, data: &Path, keys: &Path, creating: bool) -> Result<()> {
+    crate::secret_store::refuse_managed(wallet.joint_head()?.keyring_directory())?;
+    crate::secret_store::refuse_managed(data)?;
+    crate::secret_store::refuse_managed(keys)?;
     let data = resolved(data, creating)?;
     let keys = resolved(keys, creating)?;
     let head = wallet.joint_head()?;

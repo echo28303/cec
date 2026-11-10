@@ -13,10 +13,12 @@ guards. A UI mode (Simple/Advanced/Expert), catalog row, imported package, displ
 balance or cached response confers no authority. W03 supplies no second financial
 engine, generic wallet facade, Tauri command or HTTP/JSON bridge for its libraries.
 
-W04/W05 S00 adds a trusted Rust [financial custody seam](LOCAL-CUSTODY.md)
-for existing age wrapping material. Its focused evidence is unselected financial
-staging/reopen, not consumer unlock or an activated wallet. Owner setup/startup
-still needs the explicit S01 custody integration described there.
+W04/W05 S01A adds trusted Rust [local custody](LOCAL-CUSTODY.md): real password
+OR slots, explicit unprotected mode, exact method/mode transitions and actual
+protected selected financial initialization/reopen. `protected_setup::ProtectedSetup`
+returns `RecoveryEnrollmentRequired`; it cannot start an actor or claim receiving
+readiness. S01B must adapt the guarded full-owner/recovery and remaining sensitive
+consumers before S02. No new GUI transport or secret getter is provided.
 
 ## Callable surfaces and build boundaries
 
@@ -365,9 +367,9 @@ contain per-slice scope and failures/continuations.
 
 S01–S08 are implemented staged foundations, not a consumer-ready wallet. DevV1
 source and vectors remain stable; freeze decisions must preserve the exact
-committed byte contract or introduce a reviewed new version. W04/W05 protection,
-unlock, hardware/mnemonic policy, recovery/discovery UX and GUI design remain
-design-pending. Cross-platform transport, public activation, permanent enrollment
+committed byte contract or introduce a reviewed new version. W04/W05 S01A local password custody is implemented through the pre-recovery
+boundary. Mandatory S01B owner/recovery integration, later unlock/action grants,
+hardware/passkey adapters, recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
 and real-fund use are not qualified/authorized by S09.
 
 At the selected support baseline:

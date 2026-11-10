@@ -49,7 +49,7 @@ fn supported_initial_head(keyring: &Path) -> Result<()> {
 /// This record is not a serialized wallet or public replay authority. Re-entry
 /// requires the original plaintext, including its context and seed identity.
 pub(crate) fn prepare_initial(wallet: &Path, keyring: &Path, plaintext: &[u8]) -> Result<()> {
-    prepare_initial_material(wallet, keyring, plaintext, None)
+    prepare_initial_material(wallet, keyring, plaintext, None, None)
 }
 
 /// Caller must durably custody this independent wrapping identity before use.
@@ -60,7 +60,21 @@ pub(crate) fn prepare_initial_with_identity(
     plaintext: &[u8],
     identity: &x25519::Identity,
 ) -> Result<()> {
-    prepare_initial_material(wallet, keyring, plaintext, Some(identity))
+    prepare_initial_material(wallet, keyring, plaintext, Some(identity), None)
+}
+
+/// New-format custody already retained this independent random wallet identity.
+pub(crate) fn prepare_initial_with_wallet_identity(
+    wallet: &Path,
+    keyring: &Path,
+    plaintext: &[u8],
+    identity: &x25519::Identity,
+    wallet_id: [u8; 32],
+) -> Result<()> {
+    if wallet_id == [0; 32] {
+        return Err(WalletError::Request);
+    }
+    prepare_initial_material(wallet, keyring, plaintext, Some(identity), Some(wallet_id))
 }
 
 fn prepare_initial_material(
@@ -68,7 +82,18 @@ fn prepare_initial_material(
     keyring: &Path,
     plaintext: &[u8],
     supplied: Option<&x25519::Identity>,
+    expected_wallet: Option<[u8; 32]>,
 ) -> Result<()> {
+    if supplied.is_none() {
+        refuse_managed(wallet)?;
+        refuse_managed(keyring)?;
+    }
+    let managed = if supplied.is_some() {
+        cec_abci::local_custody::managed_keyring(keyring)
+            .map_err(crate::indexed_store::joint_error)?
+    } else {
+        false
+    };
     if plaintext.len() > MAX_SECRET_BYTES - INITIAL_PURPOSE.len() {
         return Err(WalletError::Limit);
     }
@@ -169,7 +194,10 @@ fn prepare_initial_material(
                     }
                     continue;
                 }
-                if !allowed.contains(&name) && !name.starts_with(".initial-") {
+                if !allowed.contains(&name)
+                    && !name.starts_with(".initial-")
+                    && !(managed && directory == keyring && name == cec_abci::local_custody::MARKER)
+                {
                     return Err(WalletError::JournalRollback);
                 }
                 if supplied.is_none() || name != "identity.txt" {
@@ -232,18 +260,26 @@ fn prepare_initial_material(
     let path = keyring.join("llwr-wallet-id");
     match fs::symlink_metadata(&path) {
         Ok(_) => {
-            let _: [u8; 32] = read_private(&path, 32)?
+            let retained: [u8; 32] = read_private(&path, 32)?
                 .try_into()
                 .map_err(|_| WalletError::Artifact)?;
+            if expected_wallet.is_some_and(|id| id != retained) {
+                return Err(WalletError::RecoveryGuarded);
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if fs::symlink_metadata(keyring.join("current-head")).is_ok() {
                 return Err(WalletError::JournalRollback);
             }
-            let mut id = [0u8; 32];
-            OsRng
-                .try_fill_bytes(&mut id)
-                .map_err(|_| WalletError::Entropy)?;
+            let id = if let Some(id) = expected_wallet {
+                id
+            } else {
+                let mut id = [0u8; 32];
+                OsRng
+                    .try_fill_bytes(&mut id)
+                    .map_err(|_| WalletError::Entropy)?;
+                id
+            };
             write_new_atomic(&path, &id)?;
         }
         Err(_) => return Err(WalletError::Io),
@@ -261,6 +297,8 @@ pub(crate) fn initial_wallet_identity(keyring: &Path) -> Result<[u8; 32]> {
 }
 
 pub(crate) fn initial_plaintext(wallet: &Path, keyring: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    refuse_managed(wallet)?;
+    refuse_managed(keyring)?;
     private_dir(wallet)?;
     private_dir(keyring)?;
     separate_locations(wallet, keyring)?;
@@ -300,6 +338,8 @@ pub(crate) struct EncryptedStore {
 
 impl EncryptedStore {
     pub fn create(wallet_dir: &Path, keyring_dir: &Path, plaintext: &[u8]) -> Result<Self> {
+        refuse_managed(wallet_dir)?;
+        refuse_managed(keyring_dir)?;
         if plaintext.len() > MAX_SECRET_BYTES {
             return Err(WalletError::Limit);
         }
@@ -332,6 +372,8 @@ impl EncryptedStore {
     }
 
     pub fn open(wallet_dir: &Path, keyring_dir: &Path) -> Result<(Self, Zeroizing<Vec<u8>>)> {
+        refuse_managed(wallet_dir)?;
+        refuse_managed(keyring_dir)?;
         private_dir(wallet_dir)?;
         private_dir(keyring_dir)?;
         separate_locations(wallet_dir, keyring_dir)?;
@@ -572,6 +614,10 @@ pub(crate) fn separate_locations(wallet: &Path, keyring: &Path) -> Result<()> {
         return Err(WalletError::Permissions);
     }
     Ok(())
+}
+
+pub(crate) fn refuse_managed(path: &Path) -> Result<()> {
+    cec_abci::local_custody::refuse_legacy(path).map_err(|_| WalletError::RecoveryGuarded)
 }
 
 pub(crate) fn open_private(path: &Path) -> Result<File> {

@@ -1250,6 +1250,15 @@ impl OpenedJointHead {
         supplied: Option<x25519::Identity>,
         authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
     ) -> Result<Self> {
+        if supplied.is_none() {
+            crate::local_custody::refuse_legacy(keyring)?;
+            crate::local_custody::refuse_legacy(objects)?;
+        }
+        let managed = if supplied.is_some() {
+            crate::local_custody::managed_keyring(keyring)?
+        } else {
+            false
+        };
         if !cfg!(target_os = "linux") {
             return Err(Error::Unsupported);
         }
@@ -1307,6 +1316,7 @@ impl OpenedJointHead {
                     let name = entry.map_err(|_| Error::Io)?.file_name();
                     let name = name.to_str().ok_or(Error::Foreign)?;
                     if !matches!(name, "writer.lock" | "identity.txt" | "llwr-wallet-id")
+                        && !(managed && name == crate::local_custody::MARKER)
                         && !name.starts_with(".initial-")
                     {
                         return Err(Error::Stale);

@@ -93,6 +93,7 @@ fn guarded<T>(r: std::result::Result<T, impl Sized>) -> Result<T> {
     r.map_err(|_| WalletError::RecoveryGuarded)
 }
 fn safe(path: &Path) -> Result<()> {
+    crate::secret_store::refuse_managed(path)?;
     if !path.is_absolute()
         || path
             .components()
@@ -2752,6 +2753,8 @@ fn restore_mode(
     stop_after_fence: bool,
     mut selected_check: Option<&mut dyn FnMut(&mut WalletStore) -> Result<()>>,
 ) -> Result<OwnerRestoreReport> {
+    crate::secret_store::refuse_managed(&request.destination)?;
+    crate::secret_store::refuse_managed(&request.kit.workspace)?;
     // Finite invocation watchdog only; signed service horizons and original
     // financial clocks remain independently checked throughout restoration.
     let recovery_destination = RecoveryProfile::from_destination(&request.destination)

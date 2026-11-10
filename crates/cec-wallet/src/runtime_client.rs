@@ -751,6 +751,7 @@ struct OwnedPrivateBinary {
 #[cfg(feature = "pndr-send-candidate")]
 impl OwnedPrivateBinary {
     fn write(path: &Path, bytes: &[u8], parent: &Metadata) -> Result<Self> {
+        cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
         let current_parent = private_directory(path.parent().ok_or(ClientError::PrivatePath)?)?;
         if current_parent.dev() != parent.dev() || current_parent.ino() != parent.ino() {
             return Err(ClientError::Context);
@@ -883,6 +884,7 @@ fn private_directory(path: &Path) -> Result<Metadata> {
 }
 
 pub fn read_private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+    cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
     if !path.is_absolute() || maximum == 0 || maximum > RECORD_BYTES {
         return Err(ClientError::PrivateFile);
     }
@@ -931,6 +933,7 @@ fn new_file(path: &Path, bytes: &[u8]) -> Result<Metadata> {
 pub use cec_swap_core::store::retention_measurement;
 
 fn new_file_owned(path: &Path, bytes: &[u8]) -> Result<(File, Metadata)> {
+    cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
     if bytes.len() > RECORD_BYTES {
         return Err(ClientError::Invalid);
     }
@@ -954,6 +957,7 @@ fn new_file_owned(path: &Path, bytes: &[u8]) -> Result<(File, Metadata)> {
     Ok((file, metadata))
 }
 fn replace_own_file(path: &Path, expected: &Metadata, bytes: &[u8]) -> Result<()> {
+    cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
     let mut temporary = path.as_os_str().to_os_string();
     temporary.push(format!(".reply-{}", random_id()?));
     let temporary = PathBuf::from(temporary);
@@ -1062,6 +1066,9 @@ impl RuntimeClient {
     /// after authenticating its separate portable-recovery capability. These
     /// bytes alone grant no recovery or reserve authority.
     pub fn encoded_query_context(socket: &Path, state: &Path) -> Result<Vec<u8>> {
+        for path in [socket, state] {
+            cec_abci::local_custody::refuse_legacy(path).map_err(|_| ClientError::PrivatePath)?;
+        }
         private_directory(state)?;
         let parent = socket.parent().ok_or(ClientError::PrivatePath)?;
         private_directory(parent)?;

@@ -225,6 +225,7 @@ fn valid_trust(t: &KitTrust) -> Result<()> {
     Ok(())
 }
 fn safe_path(path: &Path) -> Result<()> {
+    crate::secret_store::refuse_managed(path)?;
     if !path.is_absolute()
         || path
             .components()
@@ -1011,6 +1012,16 @@ impl SoftwareRecoveryKitV1 {
         Ok(KitIdentity { trust: r.trust()? })
     }
     pub fn export(request: &KitExportRequest) -> Result<KitArtifact> {
+        for path in [
+            &request.software_backend,
+            &request.workspace,
+            &request.output,
+        ] {
+            crate::secret_store::refuse_managed(path)?;
+        }
+        for source in &request.files {
+            crate::secret_store::refuse_managed(&source.path)?;
+        }
         supported(&request.factor)?;
         valid_trust(&request.trust)?;
         let backend = read(&request.software_backend, 234)?;
@@ -1055,6 +1066,9 @@ impl SoftwareRecoveryKitV1 {
         request: &KitCheckRequest,
         expected_account: Option<&ExpectedKitAccount>,
     ) -> Result<(Checked, Option<CheckedKitMaterial>)> {
+        crate::secret_store::refuse_managed(&request.kit)?;
+        crate::secret_store::refuse_managed(&request.workspace)?;
+
         supported(&request.factor)?;
         valid_trust(&request.trust)?;
         let raw = read(&request.kit, MAX_KIT)?;
@@ -1140,6 +1154,7 @@ impl SoftwareRecoveryKitV1 {
     /// Materialize only authenticated original inputs. No raw archive import
     /// grants current writer or spending permission.
     pub fn materialize(request: &KitImportRequest) -> Result<KitArtifact> {
+        crate::secret_store::refuse_managed(&request.destination)?;
         let (checked, _) = Self::checked(&request.check, None)?;
         new_directory(&request.destination)?;
         write(

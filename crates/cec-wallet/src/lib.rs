@@ -23,6 +23,8 @@ pub mod dpos_p7_journey;
 pub mod fee_estimator;
 pub mod financial_custody;
 mod indexed_store;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+mod local_vault;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
@@ -78,6 +80,8 @@ pub mod pndr_send_protection;
 pub mod pndr_snapshot;
 mod private_authority_store;
 mod private_network;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod protected_setup;
 mod runtime_actor;
 pub mod runtime_client;
 mod runtime_history;

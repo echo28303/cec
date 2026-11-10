@@ -110,6 +110,9 @@ impl OwnerHandoff {
         work: PathBuf,
         deadline: Instant,
     ) -> Result<Self> {
+        crate::secret_store::refuse_managed(wallet.store.joint_head()?.keyring_directory())?;
+        crate::secret_store::refuse_managed(&work)?;
+
         now_before(deadline)?;
         wallet.refresh_view(&mut view)?;
         wallet.store.check_native_writable()?;
@@ -385,6 +388,16 @@ fn finish(
     deadline: Instant,
     owned: Option<(WalletV2, VerifiedIncremental)>,
 ) -> Result<OwnerHandoffResult> {
+    for path in [
+        &info.keyring,
+        &info.indexed,
+        &info.public_pages,
+        &info.writer_context,
+        &work,
+    ] {
+        crate::secret_store::refuse_managed(path)?;
+    }
+
     now_before(deadline)?;
     // A crash resume owns the same native writer lock before inspecting or
     // reconciling any effect. The normal entry already owns it in `wallet`.

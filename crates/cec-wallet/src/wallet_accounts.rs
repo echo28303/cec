@@ -143,6 +143,25 @@ impl AllocatedAccount {
         env: &setup::SetupEnvironment<'_>,
     ) -> Result<setup::DerivedSetupIdentity<'a>> {
         let request_digest = setup::derived_request_digest(request, env)?;
+        self.identity_with_digest(binding, request, request_digest)
+    }
+
+    pub(crate) fn initialization_identity<'a>(
+        &'a self,
+        binding: &AccountBinding,
+        request: &'a setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<setup::DerivedSetupIdentity<'a>> {
+        let request_digest = Sha256::digest(setup::protected_request_bytes(request, env)?).into();
+        self.identity_with_digest(binding, request, request_digest)
+    }
+
+    fn identity_with_digest<'a>(
+        &'a self,
+        binding: &AccountBinding,
+        request: &'a setup::CreateWallet,
+        request_digest: Id,
+    ) -> Result<setup::DerivedSetupIdentity<'a>> {
         let mut hash = Sha256::new();
         hash.update(b"CEC-W03-BOUND-SETUP\0\x00\x01");
         hash.update(self.association(binding, request)?);
@@ -386,7 +405,7 @@ impl AllocatedAccount {
         })
     }
 
-    fn declare_backend(
+    pub(crate) fn declare_backend(
         &self,
         catalog: &mut Catalog,
         binding: &AccountBinding,

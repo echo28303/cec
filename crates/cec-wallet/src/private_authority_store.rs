@@ -14,6 +14,7 @@ fn denied() -> io::Error {
     io::Error::other("AUTHORITY_STORE_REFUSED")
 }
 fn root(path: &Path) -> io::Result<()> {
+    cec_abci::local_custody::refuse_legacy(path).map_err(|_| denied())?;
     for ancestor in path.ancestors() {
         if fs::symlink_metadata(ancestor)?.file_type().is_symlink() {
             return Err(denied());
