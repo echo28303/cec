@@ -1112,10 +1112,11 @@ impl WalletStore {
         &mut self,
         native: &Id,
     ) -> Result<Option<(SwapClaimRecoveryConsumed, SwapClaimRecoveryState)>> {
-        let original = self.pndr_swap_claim_recovery_original(native)?;
+        // A reissue reader already validates its original projection and
+        // preparation. Do not repeat that full provider-backed traversal.
         match self.pndr_swap_claim_recovery_reissue(native)? {
             Some((row, state)) => Ok(Some((row.consumed, state))),
-            None => Ok(original),
+            None => self.pndr_swap_claim_recovery_original(native),
         }
     }
     pub(crate) fn pndr_reissue_swap_claim_recovery(
