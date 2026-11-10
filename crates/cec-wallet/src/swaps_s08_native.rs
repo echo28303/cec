@@ -1180,6 +1180,8 @@ fn native_swaps_s08_phase() {
             "startup-reissue-unit2-consumption-reconcile" => {
                 run.unit2_consumption_reconcile(target)
             }
+            "unit3-recovery-preflight" => run.unit3_recovery_preflight(target),
+            "unit3-recovery-continue" => run.unit3_recovery_continue(target),
             "startup-reissue-preflight" => run.c2r_startup_reissue_preflight(target),
             "startup-reissue-continue" => run.c2r_startup_reissue_continue(target),
             "c2r-recovery-preflight" => run.c2r_recovery_preflight(target),

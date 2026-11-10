@@ -82,6 +82,10 @@ Use the provider read-reuse implementation introduced by CEC commit [`9c89aef34c
 - A successful native admission followed by collector `NOT_READY` remains an uncertain original transaction. Reconcile it through the original query and retained continuation; preserve candidate bytes, locks and all consumed cuts. Any additional bounded continuation must explicitly bind the failed attempt and earlier allowances instead of resetting their deadlines or markers. A failed public export after confirmation remains observation-only work.
 
 
+- For Swap Claim recovery permits, validate the complete retained DATA on one immutable selected reader per check, using the existing selected-send audit scope. Authenticate the live selection/generation/context/wallet and current writer at both edges, recheck expiry after the traversal, and retain original/child/mode/unsigned/partial-frame checks. Never retain that reader or mutable authority across requests. Administrative recovery and separate service preflights remain independent. The effective reissued getter also reuses its child reader's original validation rather than performing the same original subtree twice; no elapsed saving is claimed without measurement.
+- The S08 Core executor retains bounded private stderr as chunks arrive, before the terminal response. Use those stage lines to diagnose a stalled preparation without attaching to an owned process merely to locate its phase. A partial log, Accepted Continue or absent outbox cannot establish zero worker jobs; preserve UNKNOWN until actual terminal or financial evidence resolves it.
+
+
 ## Privacy Coin ChatGPT project instruction
 
 The following concise text is suitable for the project's custom instructions.

@@ -1470,10 +1470,21 @@ impl PndrOwnerBackend {
     ) -> Result<()> {
         let recovery = match recovery {
             OwnerProofRecoveryRequest::SwapClaim(grant) => {
-                return self.consume_swap_claim_proof_recovery(grant, None);
+                return self.consume_swap_claim_proof_recovery(grant, None, None);
             }
             OwnerProofRecoveryRequest::SwapClaimStartupReissue { predecessor, grant } => {
-                return self.consume_swap_claim_proof_recovery(grant, Some(predecessor));
+                return self.consume_swap_claim_proof_recovery(grant, Some(predecessor), None);
+            }
+            OwnerProofRecoveryRequest::SwapClaimUnknownReissue {
+                predecessor,
+                grant,
+                query_report_sha256,
+            } => {
+                return self.consume_swap_claim_proof_recovery(
+                    grant,
+                    Some(predecessor),
+                    Some(query_report_sha256),
+                );
             }
             other => other,
         };
@@ -1495,7 +1506,8 @@ impl PndrOwnerBackend {
         #[cfg(test)]
         let (consumed_grant, predecessor) = match &recovery {
             OwnerProofRecoveryRequest::SwapClaim(_)
-            | OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. } => {
+            | OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. }
+            | OwnerProofRecoveryRequest::SwapClaimUnknownReissue { .. } => {
                 return Err(WalletError::Request);
             }
             OwnerProofRecoveryRequest::Initial(grant) => {
@@ -1515,7 +1527,8 @@ impl PndrOwnerBackend {
         eprintln!("PNDR_OWNER_RECOVERY phase=BEFORE_CONSUME_BINDING_REFUSALS status=PASS");
         let permit = match recovery {
             OwnerProofRecoveryRequest::SwapClaim(_)
-            | OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. } => {
+            | OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. }
+            | OwnerProofRecoveryRequest::SwapClaimUnknownReissue { .. } => {
                 return Err(WalletError::Request);
             }
             OwnerProofRecoveryRequest::Initial(grant) => {
@@ -1556,6 +1569,7 @@ impl PndrOwnerBackend {
         &mut self,
         grant: SwapClaimRecoveryGrant,
         predecessor: Option<SwapClaimRecoveryGrant>,
+        unknown_query: Option<Id>,
     ) -> Result<()> {
         let remaining = self
             .config
@@ -1617,12 +1631,17 @@ impl PndrOwnerBackend {
         }
         // Only this selected commit can mint the nonclone process-local permit.
         // Failed startup after consumption cannot reconstruct it on reopen.
-        let permit = match predecessor {
-            Some(previous) => self
+        let permit = match (predecessor, unknown_query) {
+            (Some(previous), Some(query)) => self
+                .wallet
+                .store
+                .pndr_reissue_swap_claim_unknown(&previous, grant, query)?,
+            (Some(previous), None) => self
                 .wallet
                 .store
                 .pndr_reissue_swap_claim_recovery(&previous, grant)?,
-            None => self.wallet.store.pndr_consume_swap_claim_recovery(grant)?,
+            (None, None) => self.wallet.store.pndr_consume_swap_claim_recovery(grant)?,
+            (None, Some(_)) => return Err(WalletError::RecoveryGuarded),
         };
         self.wallet.refresh_view(&mut self.view)?;
         self.check_monitor_completion(&row)?;
@@ -3803,6 +3822,13 @@ impl PndrOwnerBackend {
             .or(row.completion.as_ref())
             .ok_or(WalletError::RecoveryGuarded)?;
         let (supplement_env, schema) = if row.recovery_completion.is_some()
+            && std::env::var_os("CEC_SWAPS_S08_UNIT3_SUPPLEMENT").is_some()
+        {
+            (
+                "CEC_SWAPS_S08_UNIT3_SUPPLEMENT",
+                "cec-swaps-s08-unit3-local-supplement-v1",
+            )
+        } else if row.recovery_completion.is_some()
             && std::env::var_os("CEC_SWAPS_S08_STARTUP_REISSUE_SUPPLEMENT").is_some()
         {
             (

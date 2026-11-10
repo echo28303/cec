@@ -758,6 +758,35 @@ actual child, outbox, C/N and fee state, including presence or guarded refusals;
 query stop and zero-job counters describe this query only. They do not establish
 that the earlier attempt performed no proof work or authorize another proof.
 
+
+The owner can explicitly amend the no-reconstruction restriction for this exact
+UNKNOWN original. The fixed third unit requires that separate decision, the
+actual second-unit query and stopped inventory, and a new prospective clock.
+It appends at most one further child of the actual consumed startup child;
+neither earlier consumed row or mode is overwritten. The ordinary startup
+reissue continues to require its original zero-worker/no-Continue evidence.
+The UNKNOWN amendment does not assert that the prior proof worker count was
+zero. Its fresh guards retain the original command, unsigned preparation,
+request, intent, fee note, reservations, public fact, writer and C/N. No ordinary
+reopen or completion metadata recreates the process-local capability.
+
+The final allowance starts after offline implementation, focused checks, review
+and the current stopped inventory. It remains 7,200 seconds including 600 for
+cleanup, with the complete 2,500-second action-tail forecast. There is no fourth
+unit or automatic renewal. Same-clock correction retains its failed attempt,
+old software selection and clocks. Successful Claim completion still requires
+the exact 40-CEC payout, only that payout paying 39 CEC to Alice plus fee 1,
+and the original three-effect accounting and signed final replay.
+
+A Swap Claim permit check may use the existing immutable selected-reader audit
+scope to validate its complete DATA once. Both live edges still authenticate
+the same selection, generation, network context, wallet and current writer;
+expiry is checked again after the DATA traversal. Original and child history,
+mode, preparation and unsigned-state checks remain. The read-only snapshot
+returns no capability and cannot be reused across requests. Administrative
+recovery and the independent pre-/post-preparation service checks retain their
+existing boundaries.
+
 ## Selected S04 local scope and evidence boundary
 
 S04 selects only these exact roots beneath the retained swaps worktree:

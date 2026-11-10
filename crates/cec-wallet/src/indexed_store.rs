@@ -192,6 +192,30 @@ impl FrozenExport {
         self.reader.check_current()?;
         crate::wallet_store::pndr_send_store::audit_pndr_send_data(self.reader, context)
     }
+    /// One consumed SwapClaim permit's immutable rows. The live caller owns
+    /// both selected-head edges and rechecks its clock after the final edge.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn check_swap_claim_recovery_permit(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        permit: &crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    ) -> Result<()> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::check_swap_claim_recovery_permit_data(
+            self.reader,
+            context,
+            wallet,
+            permit,
+            operation,
+        )
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.

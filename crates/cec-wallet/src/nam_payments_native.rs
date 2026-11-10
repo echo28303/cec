@@ -327,6 +327,325 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
     Ok(correction["roles"].clone())
 }
 
+fn swaps_s08_unit3_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
+    let path = root.join("s08-startup-reissue-unit3-selection.json");
+    need(
+        cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+            && std::env::var_os("CEC_SWAPS_S08_UNIT3_SELECTION").as_deref()
+                == Some(path.as_os_str()),
+        "S08_UNIT3_EXPLICIT_SELECTION",
+    )?;
+    need(
+        !std::env::vars_os().any(|(key, _)| {
+            let key = key.to_string_lossy();
+            [
+                "CEC_SWAPS_S08_C1_",
+                "CEC_SWAPS_S08_C2_",
+                "CEC_SWAPS_S08_C2R_",
+                "CEC_SWAPS_S08_STARTUP_REISSUE_",
+                "CEC_SWAPS_S08_UNIT2_",
+            ]
+            .iter()
+            .any(|p| key.starts_with(p))
+        }),
+        "S08_UNIT3_NO_PRIOR_ACTIVE_AUTHORITY",
+    )?;
+    let raw = read(&path, 1 << 20)?;
+    let selected: Value = ck(serde_json::from_slice(&raw), "S08_UNIT3_SELECTION")?;
+    let context = &selected["context"];
+    let digest = |name: &str, cap| -> Check<String> {
+        Ok(hex::encode(Sha256::digest(read(&root.join(name), cap)?)))
+    };
+    let previous: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-startup-reissue-unit2-query-selection.json"),
+            1 << 20,
+        )?),
+        "S08_UNIT3_UNIT2_SELECTION_DATA",
+    )?;
+    let query: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("unit2-consumption-reconciliation.json"),
+            1 << 20,
+        )?),
+        "S08_UNIT3_AUTHENTICATED_UNIT2_QUERY",
+    )?;
+    let decision: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("startup-reissue-unit3-owner-decision.json"),
+            65536,
+        )?),
+        "S08_UNIT3_EXACT_UNKNOWN_AMENDMENT",
+    )?;
+    need(
+        selected["schema"] == "cec-swaps-s08-unit3-selection-v1"
+            && selected["scope"] == "EXACT_ORIGINAL_UNKNOWN_RECONSTRUCTION"
+            && selected["allowance_unit"] == 3
+            && selected["offline_complete"] == true
+            && selected["root"] == root.to_string_lossy().as_ref()
+            && context["schema"] == "cec-swaps-s08-c2r-context-v1"
+            && context["unit3_amendment"] == true
+            && context["root"] == selected["root"]
+            && context["restored_owner"] == root.join("restored/bob").to_string_lossy().as_ref()
+            && context["expected"] == previous["context"]["expected"]
+            && context["prior_financial_outcome"] == "UNKNOWN"
+            && context["original_ticks"] == 3
+            && context["effective_ticks"] == 4
+            && context["max_ticks"] == 64
+            && context["maximum_height"] == 4096
+            && context["monitor_max_height"] == 4095
+            && context["remaining_forecast"]["action_seconds"] == 2500
+            && context["remaining_forecast"]["cleanup_seconds"] == 600
+            && context["predecessor_query_file"] == "unit2-consumption-reconciliation.json"
+            && selected["original_selection_sha256"]
+                == digest("s08-c2r-startup-reissue-selection.json", 1 << 20)?
+            && selected["predecessor_supplement_sha256"]
+                == digest("s08-c2r-startup-reissue-started.json", 65536)?
+            && selected["unit2_selection_sha256"]
+                == digest("s08-startup-reissue-unit2-query-selection.json", 1 << 20)?
+            && selected["unit2_supplement_sha256"]
+                == digest("s08-startup-reissue-unit2-started.json", 65536)?
+            && selected["query_report_sha256"]
+                == digest("unit2-consumption-reconciliation.json", 1 << 20)?
+            && selected["query_report_sha256"]
+                == "e88e949b483c5dbe75a56833f26e58ba753505179ced8aab055f643b763d52d0"
+            && selected["stopped_state_sha256"]
+                == digest("unit2-query-stopped-state.json", 1 << 20)?
+            && selected["owner_decision_sha256"]
+                == digest("startup-reissue-unit3-owner-decision.json", 65536)?
+            && context["retained_files"]["runtime.json"] == digest("runtime.json", 65536)?
+            && context["retained_files"]["native/manifest.json"]
+                == digest("native/manifest.json", 4 << 20)?,
+        "S08_UNIT3_EXACT_FINAL_ALLOWANCE_LINEAGE",
+    )?;
+    need(
+        decision["schema"] == "cec-swaps-s08-unit3-owner-decision-v1"
+            && decision["scope"] == "EXACT_ORIGINAL_AMENDMENT"
+            && decision["explicit_owner_approval"] == true
+            && decision["allowance_unit"] == 3
+            && decision["authorized_reissue_count"] == 3
+            && decision["selected_reissue_ordinal"] == 3
+            && decision["user_authorization_quote"] == "Authorize this exact-original amendment"
+            && decision["prior_financial_outcome"] == "UNKNOWN"
+            && decision["exact_original_only"] == true
+            && decision["budget_seconds"] == 7200
+            && decision["action_seconds"] == 6600
+            && decision["cleanup_reserve_seconds"] == 600
+            && decision["query_report_sha256"] == selected["query_report_sha256"]
+            && decision["consumed_record_sha256"] == query["consumed_record_sha256"],
+        "S08_UNIT3_NEW_EXPLICIT_UNKNOWN_DISPOSITION",
+    )?;
+    need(
+        query["schema"] == "cec-swaps-s08-unit2-consumption-reconciliation-v1"
+            && query["status"] == "PASS"
+            && query["source_bound"] == true
+            && query["owner_actor_started"] == false
+            && query["financial_command_issued"] == false
+            && query["native_command_hex"] == context["expected"]["native_command_hex"]
+            && query["trade_id_hex"] == context["expected"]["trade_id_hex"]
+            && query["original_command_id"] == context["expected"]["command_id_hex"]
+            && context["active_child_sha256"] == query["active_child_sha256"]
+            && context["consumed_record_sha256"] == query["consumed_record_sha256"]
+            && context["consumed_grant_digest_hex"] == query["consumed_grant_digest_hex"]
+            && query["original_outbox_tx_hex"].is_null()
+            && query["escrow_winner_hex"].is_null()
+            && query["original_fee_spent_by_hex"].is_null()
+            && query["private_preparation_matches_consumed"] == true
+            && query["original_fee_lock_valid"] == true
+            && query["saved_policy_lifetimes"]["valid"] == true
+            && query["accepted_root_and_input_witnesses_valid"] == true,
+        "S08_UNIT3_RETAINED_CURRENT_QUERY_IS_NOT_PRIOR_ZERO_WORK_EVIDENCE",
+    )?;
+    let evidence_raw = read(&root.join("unit3-retained-unknown-evidence.json"), 65536)?;
+    let evidence: Value = ck(
+        serde_json::from_slice(&evidence_raw),
+        "S08_UNIT3_ACTUAL_UNKNOWN_EVIDENCE",
+    )?;
+    need(
+        selected["unknown_evidence_sha256"] == hex::encode(Sha256::digest(evidence_raw))
+            && context["unknown_evidence_sha256"] == selected["unknown_evidence_sha256"]
+            && evidence["schema"] == "cec-swaps-s08-unit3-retained-unknown-evidence-v1"
+            && evidence["prior_financial_outcome"] == "UNKNOWN"
+            && evidence["terminal_actor_report_status"] == "MISSING_UNKNOWN_NOT_ZERO"
+            && evidence["query_report_sha256"] == selected["query_report_sha256"]
+            && evidence["owner_decision_sha256"] == selected["owner_decision_sha256"]
+            && evidence["old_unit1_supplement_sha256"] == selected["predecessor_supplement_sha256"],
+        "S08_UNIT3_UNKNOWN_IS_NOT_ZERO_WORKER_EVIDENCE",
+    )?;
+    for (file, digest) in [
+        ("accepted_continue_file", "accepted_continue_sha256"),
+        ("started_receipt_file", "started_receipt_sha256"),
+        ("phase_wait_file", "phase_wait_sha256"),
+        ("phase_stderr_file", "phase_stderr_sha256"),
+        ("cleanup_file", "cleanup_sha256"),
+    ] {
+        let name = evidence[file]
+            .as_str()
+            .ok_or("S08_UNIT3_UNKNOWN_EVIDENCE_FILE")?;
+        need(
+            context["retained_files"][name] == evidence[digest]
+                && evidence[digest].as_str().is_some_and(|s| s.len() == 64),
+            "S08_UNIT3_ACTUAL_ACCEPTED_CAPTURE_CLEANUP_HASH_JOINS",
+        )?;
+    }
+    Ok((raw, selected))
+}
+
+fn swaps_s08_unit3_context(root: &Path) -> Check<(Value, Id, Value, Id)> {
+    let (raw, selected) = swaps_s08_unit3_selection(root)?;
+    let path = root.join("s08-startup-reissue-unit3-started.json");
+    need(
+        std::env::var_os("CEC_SWAPS_S08_UNIT3_SUPPLEMENT").as_deref() == Some(path.as_os_str()),
+        "S08_UNIT3_EXPLICIT_CURRENT_CLOCK",
+    )?;
+    let bytes = read(&path, 65536)?;
+    let current: Value = ck(serde_json::from_slice(&bytes), "S08_UNIT3_CURRENT_CLOCK")?;
+    let selected_digest: Id = Sha256::digest(raw).into();
+    need(
+        current["selection_sha256"] == hex::encode(selected_digest)
+            && current["scope"] == "EXACT_ORIGINAL_UNKNOWN_RECONSTRUCTION"
+            && current["allowance_unit"] == 3
+            && current["unit3_amendment"] == true,
+        "S08_UNIT3_CURRENT_CLOCK_SELECTION",
+    )?;
+    for key in [
+        "original_selection_sha256",
+        "predecessor_supplement_sha256",
+        "unit2_selection_sha256",
+        "unit2_supplement_sha256",
+        "query_report_sha256",
+        "stopped_state_sha256",
+        "owner_decision_sha256",
+        "unknown_evidence_sha256",
+    ] {
+        need(
+            current[key] == selected[key],
+            "S08_UNIT3_CURRENT_CLOCK_HASH_LINEAGE",
+        )?;
+    }
+    let marker: Value = ck(
+        serde_json::from_slice(&read(&root.join("original-owner-offline.json"), 262144)?),
+        "S08_UNIT3_SOURCE_DENIAL_MARKER",
+    )?;
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+            && clock.tv_sec >= 0
+            && clock.tv_nsec >= 0,
+        "S08_UNIT3_MONOTONIC",
+    )?;
+    let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+    let phase = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+        .map_err(|_| "S08_UNIT3_PHASE")?
+        .parse::<u128>()
+        .map_err(|_| "S08_UNIT3_PHASE_ENCODING")?;
+    need(
+        native_ready_swaps_s08_selected_completion_parent(
+            &marker,
+            &selected,
+            &current,
+            now,
+            phase,
+            phase,
+            SwapsS08CompletionParent::UnknownReissue,
+        ),
+        "S08_UNIT3_NEW_CURRENT_CLOCK_ONLY",
+    )?;
+    Ok((
+        selected,
+        selected_digest,
+        current,
+        Sha256::digest(bytes).into(),
+    ))
+}
+
+fn select_swaps_s08_unit3_workers(root: &Path, roles: &mut Value) -> Check<bool> {
+    if std::env::var_os("CEC_SWAPS_S08_UNIT3_SELECTION").is_none() {
+        need(
+            !root
+                .join("s08-startup-reissue-unit3-selection.json")
+                .exists(),
+            "S08_UNIT3_EXPLICIT_SELECTION_REQUIRED",
+        )?;
+        return Ok(false);
+    }
+    let (_, selected) = swaps_s08_unit3_selection(root)?;
+    let previous: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-startup-reissue-unit2-query-selection.json"),
+            1 << 20,
+        )?),
+        "S08_UNIT3_PREVIOUS_ROLES",
+    )?;
+    let choose = |prior: &Value, next: &Value| -> Check<Value> {
+        let old = prior.as_object().ok_or("S08_UNIT3_PREVIOUS_WORKERS")?;
+        let roles = next["roles"]
+            .as_object()
+            .ok_or("S08_UNIT3_SELECTED_WORKERS")?;
+        need(
+            old.keys().eq(roles.keys())
+                && old.get("wallet_test") != roles.get("wallet_test")
+                && old.iter().all(|(name, row)| {
+                    matches!(name.as_str(), "wallet_test" | "supplemental_verifier")
+                        || roles.get(name) == Some(row)
+                })
+                && roles["verifier"]["sha256_hex"]
+                    == "6b2a74acd9f84ba782a5982d902701e5907b1ac1fcc52dfb75c0303f9d5f1287"
+                && roles["supplemental_verifier"] == next["supplemental_verifier"]
+                && roles["verifier"] != roles["supplemental_verifier"],
+            "S08_UNIT3_ONLY_EXACT_QUERY_SOFTWARE_CHANGED",
+        )?;
+        Ok(next["roles"].clone())
+    };
+    let mut chosen = choose(&previous["roles"], &selected)?;
+    let path = root.join("s08-startup-reissue-unit3-execution-correction.json");
+    if let Some(explicit) = std::env::var_os("CEC_SWAPS_S08_UNIT3_EXECUTION_CORRECTION") {
+        need(
+            Path::new(&explicit) == path,
+            "S08_UNIT3_EXACT_SOFTWARE_CORRECTION",
+        )?;
+        let correction: Value = ck(
+            serde_json::from_slice(&read(&path, 1 << 20)?),
+            "S08_UNIT3_SOFTWARE_CORRECTION",
+        )?;
+        need(
+            correction["schema"] == "cec-swaps-s08-unit3-execution-correction-v1"
+                && correction["root"] == selected["root"]
+                && correction["original_selection_sha256"]
+                    == hex::encode(Sha256::digest(read(
+                        &root.join("s08-startup-reissue-unit3-selection.json"),
+                        1 << 20,
+                    )?))
+                && correction["supplement_sha256"]
+                    == hex::encode(Sha256::digest(read(
+                        &root.join("s08-startup-reissue-unit3-started.json"),
+                        65536,
+                    )?)),
+            "S08_UNIT3_CORRECTION_NEVER_RENEWS_CLOCK",
+        )?;
+        chosen = choose(&chosen, &correction)?;
+    } else {
+        need(
+            !path.exists(),
+            "S08_UNIT3_SOFTWARE_CORRECTION_EXPLICIT_REQUIRED",
+        )?;
+    }
+    for name in ["wallet_test", "verifier", "supplemental_verifier"] {
+        let pin: PinnedFile = ck(
+            serde_json::from_value(chosen[name].clone()),
+            "S08_UNIT3_AUDITOR",
+        )?;
+        ck(pin.worker(), "S08_UNIT3_ACTUAL_AUDITOR")?;
+    }
+    if std::env::var("CEC_SWAPS_S08_PHASE").as_deref() != Ok("validate-profile")
+        || root.join("s08-startup-reissue-unit3-started.json").exists()
+    {
+        swaps_s08_unit3_context(root)?;
+    }
+    *roles = chosen;
+    Ok(true)
+}
+
 fn swaps_s08_unit2_query_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
     let path = root.join("s08-startup-reissue-unit2-query-selection.json");
     need(
@@ -2054,7 +2373,8 @@ impl Run {
         )?;
         let mut roles = selected_initial_workers(&root, &native, &input)?;
         select_archive_verifier(&root, &native, &input, &mut roles)?;
-        if !select_swaps_s08_unit2_query_workers(&root, &mut roles)?
+        if !select_swaps_s08_unit3_workers(&root, &mut roles)?
+            && !select_swaps_s08_unit2_query_workers(&root, &mut roles)?
             && !select_swaps_s08_startup_reissue_workers(&root, &mut roles)?
             && !select_swaps_s08_c2r_workers(&root, &mut roles)?
             && !select_swaps_s08_c2_workers(&root, &native, &mut roles)?
@@ -6662,6 +6982,7 @@ enum SwapsS08CompletionParent {
     Ordinary,
     Recovery,
     StartupReissue,
+    UnknownReissue,
 }
 
 fn native_ready_swaps_s08_startup_reissue_parent(
@@ -6735,6 +7056,7 @@ fn native_ready_swaps_s08_selected_completion_parent(
         SwapsS08CompletionParent::StartupReissue => {
             "cec-swaps-s08-c2r-startup-reissue-selection-v1"
         }
+        SwapsS08CompletionParent::UnknownReissue => "cec-swaps-s08-unit3-selection-v1",
     };
     let supplement_schema = match kind {
         SwapsS08CompletionParent::Ordinary => "cec-swaps-s08-c2-local-supplement-v1",
@@ -6742,6 +7064,7 @@ fn native_ready_swaps_s08_selected_completion_parent(
         SwapsS08CompletionParent::StartupReissue => {
             "cec-swaps-s08-c2r-startup-reissue-local-supplement-v1"
         }
+        SwapsS08CompletionParent::UnknownReissue => "cec-swaps-s08-unit3-local-supplement-v1",
     };
     let number = |name: &str| supplement[name].as_u64().map(u128::from);
     let (Some(start), Some(action), Some(deadline), Some(start_unix)) = (
@@ -7068,6 +7391,78 @@ fn swaps_s08_c2_native_ready_preserves_c1_and_uses_distinct_current_bounds() {
     assert_eq!(marker["original_deadline"]["deadline_monotonic_ns"], 1);
 }
 
+#[test]
+fn swaps_s08_unit3_clock_is_distinct_from_unknown_predecessor() {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let marker = json!({"schema":"cec-swaps-s08-device-loss-v1","original_owner_processes_stopped":true,
+        "original_private_sources_excluded":true,"original_deadline":{"schema":"cec-swaps-s08-parent-v1","deadline_monotonic_ns":1}});
+    let root = cec_core::pndr_swaps_s08_binding::RUN_ROOT;
+    let restored = cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT;
+    let selection = json!({"schema":"cec-swaps-s08-unit3-selection-v1","offline_complete":true,
+        "context":{"schema":"cec-swaps-s08-c2r-context-v1","root":root,"restored_owner":restored,"unit3_amendment":true,
+        "stopped":{"native_records":216},"original_ticks":3,"effective_ticks":4,"expected":{"consumption_hex":"11".repeat(32)}}});
+    let start = 100_000_000_000u128;
+    let current = json!({"schema":"cec-swaps-s08-unit3-local-supplement-v1","root":root,"restored_owner":restored,
+        "original_ticks":3,"effective_ticks":4,"expected":selection["context"]["expected"],"boot_id":boot.trim(),
+        "current_stopped_verification":{"native_records":216},"budget_seconds":7200,"cleanup_reserve_seconds":600,
+        "maximum_height":4096,"monitor_max_height":4095,"max_ticks":64,"started_monotonic_ns":start as u64,
+        "action_deadline_monotonic_ns":(start+6_600_000_000_000) as u64,"deadline_monotonic_ns":(start+7_200_000_000_000) as u64,
+        "start_unix":1000,"action_deadline_unix":7600,"deadline_unix":8200});
+    let end = start + 60_000_000_000;
+    let check = |selected: &Value, value: &Value, now, end, phase| {
+        native_ready_swaps_s08_selected_completion_parent(
+            &marker,
+            selected,
+            value,
+            now,
+            end,
+            phase,
+            SwapsS08CompletionParent::UnknownReissue,
+        )
+    };
+    assert!(check(&selection, &current, start + 1, end, end));
+    assert_eq!(marker["original_deadline"]["deadline_monotonic_ns"], 1);
+    let mut crossed = selection.clone();
+    crossed["schema"] = json!("cec-swaps-s08-c2r-startup-reissue-selection-v1");
+    assert!(!check(&crossed, &current, start + 1, end, end));
+    crossed = selection.clone();
+    crossed["context"]["expected"]["consumption_hex"] = json!("crossed");
+    assert!(!check(&crossed, &current, start + 1, end, end));
+    for (key, value) in [
+        ("schema", json!("cec-swaps-s08-unit2-local-supplement-v1")),
+        ("boot_id", json!("crossed")),
+        ("cleanup_reserve_seconds", json!(599)),
+        ("effective_ticks", json!(3)),
+        ("original_ticks", json!(4)),
+        (
+            "current_stopped_verification",
+            json!({"native_records":208}),
+        ),
+        (
+            "action_deadline_monotonic_ns",
+            json!((start + 6_600_000_000_001) as u64),
+        ),
+    ] {
+        let mut crossed = current.clone();
+        crossed[key] = value;
+        assert!(!check(&selection, &crossed, start + 1, end, end));
+    }
+    assert!(!check(
+        &selection,
+        &current,
+        start + 1,
+        end,
+        start + 6_600_000_000_001
+    ));
+    assert!(!check(
+        &selection,
+        &current,
+        start + 6_600_000_000_000,
+        start + 6_600_000_000_000,
+        start + 6_600_000_000_000
+    ));
+}
+
 fn native_ready_swaps_s08_c1_parent(
     marker: &Value,
     selection: &Value,
@@ -7257,6 +7652,18 @@ fn native_ready_owned_supervisor(
         let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
         let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
         if swaps_s08 {
+            if std::env::var_os("CEC_SWAPS_S08_UNIT3_SELECTION").is_some() {
+                let (selected, _, current, _) = swaps_s08_unit3_context(&root)?;
+                return Ok(native_ready_swaps_s08_selected_completion_parent(
+                    &marker,
+                    &selected,
+                    &current,
+                    now,
+                    end,
+                    phase,
+                    SwapsS08CompletionParent::UnknownReissue,
+                ));
+            }
             if std::env::var_os("CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION").is_some() {
                 let (raw, selected) = swaps_s08_startup_reissue_selection(&root)?;
                 need(
