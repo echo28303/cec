@@ -98,6 +98,10 @@ pub(crate) enum LocalAction {
     AnnotationWrite,
     ObserverOpen,
     SelectedSpendingExport,
+    ExchangeExport,
+    ExchangeImport,
+    ExchangeResend,
+    ExchangeReconcile,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {
@@ -696,6 +700,15 @@ impl InteractiveAuthority {
         class: ActionClass,
         digest: [u8; 32],
     ) -> Result<()> {
+        self.consume_checked(wire, class, digest, || Ok(()))
+    }
+    fn consume_checked(
+        &self,
+        wire: Option<&WireAuthorization>,
+        class: ActionClass,
+        digest: [u8; 32],
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let mut s = self.checked_state()?;
         let w = wire.ok_or(AuthorityError::Refused)?;
         if !self.wire_valid(&s, w) || class == ActionClass::Denied {
@@ -715,7 +728,7 @@ impl InteractiveAuthority {
         {
             return Err(AuthorityError::Refused);
         }
-        Ok(())
+        check()
     }
     pub(crate) fn consume_local(
         &self,
@@ -723,12 +736,26 @@ impl InteractiveAuthority {
         action: LocalAction,
         binding: &[u8],
     ) -> Result<()> {
+        self.consume_local_if(wire, action, binding, || Ok(()))
+    }
+    pub(crate) fn consume_local_if(
+        &self,
+        wire: &WireAuthorization,
+        action: LocalAction,
+        binding: &[u8],
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let mut h = Sha256::new();
         h.update(b"CEC-S02-NATIVE-SENSITIVE-v1");
         h.update(self.scope);
         h.update([action as u8]);
         h.update(binding);
-        self.consume(Some(wire), ActionClass::Sensitive, h.finalize().into())
+        self.consume_checked(
+            Some(wire),
+            ActionClass::Sensitive,
+            h.finalize().into(),
+            check,
+        )
     }
 }
 

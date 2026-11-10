@@ -96,7 +96,25 @@ pub(crate) fn lease_current(path: &Path, file: &File) -> Result<()> {
     visible(path, &dir, file)
 }
 pub(crate) fn read(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
+    read_checked(path, cap, None)
+}
+pub(crate) fn read_bound(
+    path: &Path,
+    cap: usize,
+    parent: (u64, u64),
+) -> Result<Zeroizing<Vec<u8>>> {
+    read_checked(path, cap, Some(parent))
+}
+fn check_parent(dir: &File, parent: Option<(u64, u64)>) -> Result<()> {
+    if let Some(parent) = parent {
+        let m = dir.metadata().map_err(|_| WalletError::Io)?;
+        require((m.dev(), m.ino()) == parent)?;
+    }
+    Ok(())
+}
+fn read_checked(path: &Path, cap: usize, parent: Option<(u64, u64)>) -> Result<Zeroizing<Vec<u8>>> {
     let (dir, mut f) = open(path)?;
+    check_parent(&dir, parent)?;
     let len = f.metadata().map_err(|_| WalletError::Io)?.len();
     require(len <= cap as u64)?;
     let mut raw = Zeroizing::new(Vec::new());
@@ -109,7 +127,14 @@ pub(crate) fn read(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
     Ok(raw)
 }
 pub(crate) fn resync(path: &Path, expected: &[u8]) -> Result<()> {
+    resync_checked(path, expected, None)
+}
+pub(crate) fn resync_bound(path: &Path, expected: &[u8], parent: (u64, u64)) -> Result<()> {
+    resync_checked(path, expected, Some(parent))
+}
+fn resync_checked(path: &Path, expected: &[u8], parent: Option<(u64, u64)>) -> Result<()> {
     let (dir, mut f) = open(path)?;
+    check_parent(&dir, parent)?;
     let mut bytes = Zeroizing::new(Vec::new());
     Read::by_ref(&mut f)
         .take(expected.len() as u64 + 1)
@@ -121,6 +146,22 @@ pub(crate) fn resync(path: &Path, expected: &[u8]) -> Result<()> {
         .map_err(|_| WalletError::Io)?;
     visible(path, &dir, &f)
 }
+/// Remove a disposable private file only when the selected descriptor still
+/// contains the expected bytes and its name resolves within the same parent.
+pub(crate) fn remove_exact(path: &Path, expected: &[u8]) -> Result<()> {
+    let (dir, mut file) = open(path)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    Read::by_ref(&mut file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| WalletError::Io)?;
+    require(bytes.as_slice() == expected)?;
+    visible(path, &dir, &file)?;
+    let name = leaf(path)?;
+    require(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0)?;
+    dir.sync_all().map_err(|_| WalletError::Io)
+}
+
 pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
     publish(path, bytes, None, false)
 }
@@ -137,10 +178,7 @@ fn publish(
     tmpfs: bool,
 ) -> Result<()> {
     let dir = parent(path.parent().ok_or(WalletError::Permissions)?)?;
-    if let Some(expected) = expected_parent {
-        let m = dir.metadata().map_err(|_| WalletError::Io)?;
-        require((m.dev(), m.ino()) == expected)?;
-    }
+    check_parent(&dir, expected_parent)?;
     if tmpfs {
         let mut info: libc::statfs = unsafe { std::mem::zeroed() };
         require(

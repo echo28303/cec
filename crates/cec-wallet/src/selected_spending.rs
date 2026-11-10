@@ -220,21 +220,35 @@ impl SelectedSpending {
         scratch.finish()
     }
     pub(crate) fn inventory(&self) -> SpendingFactorInventory {
-        SpendingFactorInventory {
-            original_roles: 8,
-            software_backend_credentials: 1,
-            delivery_keys: 2,
-            contact_recovery_pairs: 2,
-            same_owner_service_domains: 2,
-            journal_read_and_original_recovery: true,
-            inert_public_helper_owner_endpoint_paths: true,
-        }
+        SpendingFactorInventory::SUPPORTED_ORIGINAL
     }
+}
+impl SpendingFactorInventory {
+    pub(crate) const SUPPORTED_ORIGINAL: Self = Self {
+        original_roles: 8,
+        software_backend_credentials: 1,
+        delivery_keys: 2,
+        contact_recovery_pairs: 2,
+        same_owner_service_domains: 2,
+        journal_read_and_original_recovery: true,
+        inert_public_helper_owner_endpoint_paths: true,
+    };
 }
 
 pub(crate) fn publish_saved(
     path: &Path,
     parent: (u64, u64),
+    authority: &SelectedSpending,
+    recipient: &Recipient,
+    approval: &SpendingTransferApproval,
+) -> Result<()> {
+    let saved = seal(authority, recipient, approval)?;
+    files::publish_new_bound(path, &saved, parent)?;
+    require(files::read(path, MAX_SELECTED_CIPHERTEXT_BYTES)?.as_slice() == saved)?;
+    Ok(())
+}
+
+pub(crate) fn check_transfer(
     authority: &SelectedSpending,
     recipient: &Recipient,
     approval: &SpendingTransferApproval,
@@ -245,7 +259,15 @@ pub(crate) fn publish_saved(
             && approval.expected.identity == authority.identity()
             && approval.expected.authority_digest == authority.digest
             && authority.trust.required_until >= approval.expected.minimum_required_until,
-    )?;
+    )
+}
+
+pub(crate) fn seal(
+    authority: &SelectedSpending,
+    recipient: &Recipient,
+    approval: &SpendingTransferApproval,
+) -> Result<Vec<u8>> {
+    check_transfer(authority, recipient, approval)?;
     let mut plain = Zeroizing::new(TRANSFER.to_vec());
     plain.extend(binding_bytes(&approval.binding));
     plain.extend(approval.digest());
@@ -254,10 +276,9 @@ pub(crate) fn publish_saved(
     let mut saved = ENVELOPE.to_vec();
     saved.extend(encrypted);
     require(saved.len() <= MAX_SELECTED_CIPHERTEXT_BYTES)?;
-    files::publish_new_bound(path, &saved, parent)?;
-    require(files::read(path, MAX_SELECTED_CIPHERTEXT_BYTES)?.as_slice() == saved)?;
-    Ok(())
+    Ok(saved)
 }
+
 pub(crate) fn open_saved(
     path: &Path,
     identity: &Identity,

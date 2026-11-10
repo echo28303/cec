@@ -100,6 +100,10 @@ pub struct Preview {
     pub scopes: Vec<ScopePreview>,
 }
 impl Preview {
+    /// Verify this preview's recipient against the independently selected one.
+    pub fn matches_recipient(&self, recipient: &Recipient) -> bool {
+        self.recipient_commitment == recipient_commitment(recipient)
+    }
     pub fn disclosed_field_classes(&self) -> &'static str {
         "Original delivery seeds, signed receiving bundles, contact public roots, public native account/context, exact signed object READ/catalog DISCOVER credentials and required public enrollment associations."
     }
@@ -457,6 +461,11 @@ impl ValidatedAccountView {
             return Err(Error::NativeValidation);
         }
         Ok(Zeroizing::new(response[44..].to_vec()))
+    }
+    /// Compare an independently authenticated offer against the exact original
+    /// validated inventory and the recipient that opened it.
+    pub fn matches_preview(&self, recipient: &Recipient, offered: &Preview) -> bool {
+        inventory(&self.content, self.digest, recipient_commitment(recipient)) == *offered
     }
     pub fn scope_inventory(&self) -> Vec<ScopePreview> {
         inventory(&self.content, self.digest, [0; 32]).scopes

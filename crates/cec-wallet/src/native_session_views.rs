@@ -79,7 +79,7 @@ fn action_binding(
     h.update(destination.inode.to_le_bytes());
     h.finalize().into()
 }
-fn source_binding(
+pub(super) fn source_binding(
     request: &setup::CreateWallet,
     env: &setup::SetupEnvironment<'_>,
     history: &Path,

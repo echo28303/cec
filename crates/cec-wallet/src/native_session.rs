@@ -43,6 +43,14 @@ pub use portable::PortableRecoveryAction;
 #[path = "native_session_selected_spending.rs"]
 mod selected_spending;
 pub use selected_spending::SelectedSpendingAction;
+#[path = "native_session_exchange.rs"]
+mod exchange;
+#[path = "paired_exchange_selected.rs"]
+pub(crate) mod exchange_selected;
+pub use exchange::{
+    ExchangeCheckers, ExchangeExportAction, ExchangeImportAction, ExchangePayload, ExchangePreview,
+    ExchangeReceipt, ExchangeResult, ExchangeSource,
+};
 #[path = "native_session_repair.rs"]
 mod repair;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
@@ -180,6 +188,7 @@ pub struct NativeWallet {
     hardware_cancelled: Arc<AtomicBool>,
     cleanup_failed: bool,
     method: Option<StagedMethod>,
+    exchange: exchange::ExchangeState,
 }
 impl NativeWallet {
     fn from_authenticated(
@@ -200,6 +209,17 @@ impl NativeWallet {
         authority
             .bind_configuration_check(configuration_check)
             .map_err(refused)?;
+        let exchange = exchange::ExchangeState::default();
+        let weak = Arc::downgrade(&exchange);
+        authority
+            .on_revoke(Arc::new(move || {
+                if let Some(exchange) = weak.upgrade() {
+                    if let Ok(mut live) = exchange.lock() {
+                        live.take();
+                    }
+                }
+            }))
+            .map_err(refused)?;
         let stamp = authority.authentication_stamp().map_err(refused)?;
         let session = authority.open_session_if(&stamp).map_err(refused)?;
         Ok((
@@ -218,6 +238,7 @@ impl NativeWallet {
                 hardware_cancelled: Arc::new(AtomicBool::new(false)),
                 cleanup_failed: false,
                 method: None,
+                exchange,
             },
             session,
         ))

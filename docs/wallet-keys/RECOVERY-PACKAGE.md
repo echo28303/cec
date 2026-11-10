@@ -139,6 +139,80 @@ horizons, live archives and authenticated public history remain external, and a
 backup supplies no actor, writer, FENCE, restore/start or allocator permission.
 See [selected sharing](SELECTED-ACCOUNT-SHARING.md) for the import boundary.
 
+# W04/W05 S07 paired exchange format
+
+The Linux native host exchanges one protected FullWallet, selected spending or
+selected viewing file. The two independent display scans authenticate the
+intended peers. The saved carrier is untrusted until matched against QR2 from
+the intended source display.
+
+Both QR messages use ASCII `CEC-S07:` followed by canonical unpadded Base64url.
+The absolute limits are 512 decoded bytes and 704 encoded bytes including the
+prefix. The only kind bytes are 1 (FullWallet), 2 (selected spending) and 3
+(selected viewing). Fields appear in the order shown, with unsigned 64-bit
+integers in big-endian order.
+
+| Message | Exact length | Fields |
+| --- | --- | --- |
+| QR1 | 143 decoded bytes, 199 ASCII bytes | `CECS07R1`, kind, 32-byte random request ID, 62-byte canonical age X25519 recipient, 32-byte opaque destination token, expiry in Unix seconds. |
+| QR2 | 145 decoded bytes, 202 ASCII bytes | `CECS07C1`, kind, 32-byte request commitment, 32-byte source commitment, 32-byte expectation commitment, saved carrier length, saved carrier SHA-256. |
+
+The request commitment is SHA-256 of canonical decoded QR1 under the request
+domain. The source and expectation commitments include that request commitment
+under distinct domains. The former also binds the source capture and
+generation, and the latter binds the exact typed expectations. The public QR
+messages contain no private key, opening secret, stable wallet/account
+identifier or coverage inventory.
+
+The carrier starts with `CECS07A1` and an age file encrypted to the fresh QR1
+recipient. Its authenticated plaintext starts with `CECS07E1`, exact decoded
+QR1, 32-byte source capture, big-endian u64 generation and big-endian u32
+lengths for expectations and the inner package. The exact typed expectations
+and one protected inner package follow. FullWallet adds its raw 32-byte
+package-only password followed by 65,536 authenticated zero bytes. The fixed
+zero suffix overwrites the complete plaintext staging buffer of the pinned
+age writer before it is released. The receiver requires the exact zero suffix
+and reads the password into zeroizing storage.
+The receiver matches saved length and SHA-256 before
+opening those same bytes and verifies the repeated bindings and authenticated
+EOF. No incoming field selects a filesystem path, executable or network
+endpoint.
+
+The carrier's fixed plaintext framing is 199 bytes. Inner ciphertext keeps its
+own format limit.
+
+| Kind | Expectation limit (bytes) | Inner limit (bytes) | Outer limit (bytes) |
+| --- | ---: | ---: | ---: |
+| FullWallet | 8,388,608 | 67,108,864 | 75,582,239 |
+| Selected spending | 344 | 3,215,872 | 3,217,751 |
+| Selected viewing | 2,330 | 65,536 | 68,633 |
+
+The outer limit adds the fixed framing, expectation budget, kind-specific inner
+and opening limits, 8-byte file tag, 512-byte age header budget, 16-byte nonce
+and 16-byte tag per started 64-KiB plaintext chunk.
+
+FullWallet expectations contain `CECW07F1` and three little-endian u32
+length-prefixed fields. These hold the 158-byte single-Password `PortablePlan`,
+canonical `IntendedRecord` and canonical `ApprovalRecord`. The 8-MiB cap
+covers the complete encoded inventory. For example, 4,096 uncovered import
+receipts can use more than 6 MiB for their byte arrays alone. A capture exceeding
+the cap refuses before approval. It retains every covered and uncovered row
+when it fits.
+
+FullWallet uses the unchanged S05 Password protector and Argon2id parameters.
+Its package-only password is 32 fresh random bytes held in zeroizing native
+buffers and transported solely within outer encryption. The source freezes the
+approved inner body because a new Catalog capture uses a fresh checkpoint
+ciphertext. Source revalidation checks the original custody and expected
+inventory. Retry publishes only the retained carrier. The receiver validates
+the original expected root binding for v2, imported origins and coverage with
+installation-pinned checkers. It retains a separate opaque inactive result
+that can reopen under fresh local approval while preserving its own root and
+Catalog. Later accounts remain Unknown.
+
+See [native custody](LOCAL-CUSTODY.md#s07-paired-exchange-custody) and the
+[trusted host handoff](GUI-HANDOFF.md#s07-paired-device-exchange).
+
 # W03 S06 protected portable recovery composition
 
 The Linux `wallet-accounts-candidate` owner API in

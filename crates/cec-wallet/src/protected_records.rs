@@ -25,6 +25,7 @@ pub enum RecordPurpose {
     RecoveryArtifact,
     RecoveryKit,
     RecoveryCard,
+    PairedExchange,
 }
 impl RecordPurpose {
     fn label(self) -> &'static str {
@@ -37,6 +38,7 @@ impl RecordPurpose {
             Self::RecoveryArtifact => "recovery-artifact",
             Self::RecoveryKit => "recovery-kit",
             Self::RecoveryCard => "recovery-card",
+            Self::PairedExchange => "paired-exchange-v1",
         }
     }
 }

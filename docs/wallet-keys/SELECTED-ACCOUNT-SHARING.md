@@ -1,4 +1,4 @@
-# W04/W05 S06 selected account sharing
+# W04/W05 selected account sharing
 
 This Linux native backend shares one original account between independent
 wallets. The receiving wallet keeps its own protected root, Catalog, derived
@@ -35,7 +35,8 @@ expected owner, network/configuration/profile/genesis, authority digest and
 original recovery floor where required, and approves the exact destination,
 origin and request. Age encryption supplies integrity and recipient privacy;
 it does not establish the sender. A digest taken from the same carrier is not
-independent approval. Peer verification and pairing remain S07.
+independent approval. S07 supplies peer verification through the paired
+exchange described below.
 
 Import authenticates the actual saved file through EOF and validates the original
 factors. It reserves the exact operation under destination protection before
@@ -52,3 +53,28 @@ imports with their original receipt and scope. A real derived row may remain
 known uncovered when it has no checked original factor. Missing imported
 material remains uncovered as well. Later accounts remain Unknown, and live
 services, archives and verified public history remain separate obligations.
+
+
+## S07 paired selected sharing
+
+The [native ceremony](GUI-HANDOFF.md#s07-paired-device-exchange) uses two
+trusted display scans and one [protected carrier](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format).
+For both selected kinds, the original protected inner format and the outer
+carrier use the receiver's same fresh per-request age identity. The distinct
+format tags separate their purposes. Source-derived expectations commit the
+original identity/context and exact authority. Spending also binds the original
+recovery floor. Viewing binds the exact offered delivery and READ/DISCOVER
+inventory.
+
+The receiver adapter privately checks the opaque request token against its
+actual import custody and Catalog scope. It passes the same token through the
+source transfer and destination approvals. The S06 import transaction uses the
+authenticated local Catalog scope and preserves its original validation,
+pending reservation, protected material, receipt and custody-held freshness
+floor. The receiver's own root, private derived accounts and allocation
+receipts stay in place.
+
+An admitted S07 request accepts only the original QR2 and exact saved carrier
+bytes on reconciliation. The selected import receipt remains the original
+Catalog result. The separate exchange receipt records the exact inactive
+acceptance locally.

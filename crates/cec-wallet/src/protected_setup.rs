@@ -1224,6 +1224,26 @@ impl ProtectedSetup {
         vault::Vault::intent_context(&directory.join(VAULT_DIRECTORY), id, slot, operation)
             .map_err(vault_error)
     }
+    /// Derive a separate local record key without enrolling a persistent peer
+    /// identity or mutating CURRENT during request creation.
+    pub(crate) fn exchange_record_key(
+        &self,
+    ) -> Result<crate::protected_records::SelectedRecordKey> {
+        let data = self.load()?;
+        let mut key = Zeroizing::new([0; 32]);
+        hkdf::Hkdf::<Sha256>::new(Some(&self.id), &data.catalog_key)
+            .expand(b"CEC-S07-LOCAL-EXCHANGE-RECORD-v1", key.as_mut())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        crate::protected_records::SelectedRecordKey::from_persisted(
+            *key,
+            self.id,
+            data.allocation.scope.wallet_id,
+            data.allocation.scope.root_ref,
+            &self.directory,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)
+    }
+
     pub fn generation(&self) -> u64 {
         self.vault.generation()
     }

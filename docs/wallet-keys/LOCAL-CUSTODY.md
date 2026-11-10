@@ -1,4 +1,4 @@
-# Local custody — W04/W05 S01A through S06 implementation
+# Local custody — W04/W05 S01A through S07 implementation
 
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
@@ -832,3 +832,35 @@ the custody-held Catalog freshness floor. A completed exact duplicate returns
 the original receipt without another row, blob or generation. Missing material
 guards inactive reopen; a backup lists unavailable imports as uncovered. See
 [selected sharing](SELECTED-ACCOUNT-SHARING.md) for the limits and continuation.
+
+
+## S07 paired exchange custody
+
+The receiver generates a fresh age X25519 identity and opaque destination token
+per request. Before displaying QR1, native code protects the private identity
+and its mapping to the actual receiving custody and Catalog scope in
+owner-private scratch. The scratch record key lives only for the native
+interaction. Once admitted, the original request, QR2, carrier and private
+receiving mapping are retained under wallet-held record protection before
+inner validation can publish imported material.
+
+One pairing is live per native coordinator. Live admission uses a monotonic
+ten-minute limit independent of the one-use sensitive action's 120-second
+lifetime. Duplicate scans do not extend either deadline. Expiry drops the transient
+receiving key or frozen source body. Session timers remain None/None. Lock, restart and the existing revoking lifecycle events
+invalidate unadmitted pairings and conceal their private preview. A saved
+transcript cannot restore a session or grant.
+
+The source binds the capture, expectations and private output location in
+one exact sensitive action. It records admission and retains the original
+encrypted carrier before no-clobber publication. Exact saved-file readback
+precedes the protected local publication receipt.
+A missing candidate after admission is guarded. The admitted source
+continuation revalidates current source custody and resends those same
+bytes. Receiver continuation reauthenticates CURRENT and binds the retained
+original before reconciling its result. Expiry or lost replies leave pending
+reservations in force. The receiver retains the per-request key while the
+retained operation or opaque FullWallet result relies on it.
+
+See the [native ceremony](GUI-HANDOFF.md#s07-paired-device-exchange) and
+[protected carrier format](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format).

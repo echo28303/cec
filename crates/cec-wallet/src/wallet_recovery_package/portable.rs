@@ -385,6 +385,9 @@ impl PortableCandidate {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+    pub(crate) fn into_bytes(self) -> Zeroizing<Vec<u8>> {
+        self.bytes
+    }
     pub(crate) fn from_retained(plan: &PortablePlan, bytes: &[u8]) -> Result<Self> {
         let parsed = parse(bytes)?;
         require(parsed.plan.encode() == plan.encode())?;
@@ -511,19 +514,9 @@ pub fn import_file(
     checker: &OfflineChecker,
 ) -> Result<InactiveImport> {
     let raw = files::read(path, MAX_CIPHERTEXT)?;
-    let body = open_body(&raw, plan, material)?;
-    require(
-        approval.recipient_commitment == plan.context_commitment()
-            && approval.content_digest == digest(&body),
-    )?;
-    let package = validate_portable(body, intended, checker)?;
-    require(package.summary() == approval)?;
+    let inactive = import_bytes(&raw, plan, material, intended, approval, checker, None)?;
     files::resync(path, &raw)?;
-    Ok(InactiveImport {
-        package,
-        ciphertext_digest: digest(&raw),
-        package_id: plan.package_id,
-    })
+    Ok(inactive)
 }
 /// Explicit current-body import; original S05 import remains a v1-only route.
 /// Trusted helper pins are installation inputs, never supplied by the package.
@@ -537,17 +530,43 @@ pub fn import_file_with_imports(
     helpers: &cec_disclosure::account_view::PinnedHelpers,
 ) -> Result<InactiveImport> {
     let raw = files::read(path, MAX_CIPHERTEXT)?;
-    let body = open_body(&raw, plan, material)?;
+    let inactive = import_bytes(
+        &raw,
+        plan,
+        material,
+        intended,
+        approval,
+        checker,
+        Some(helpers),
+    )?;
+    files::resync(path, &raw)?;
+    Ok(inactive)
+}
+
+// S07 opens these same checked inner bytes from its authenticated saved outer
+// file. Both direct and paired imports use the original inactive validators.
+pub(crate) fn import_bytes(
+    raw: &[u8],
+    plan: &PortablePlan,
+    material: MethodMaterial,
+    intended: &IntendedCapture,
+    approval: &RecoveryPreview,
+    checker: &OfflineChecker,
+    helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+) -> Result<InactiveImport> {
+    let body = open_body(raw, plan, material)?;
     require(
         approval.recipient_commitment == plan.context_commitment()
             && approval.content_digest == digest(&body),
     )?;
-    let package = validate_portable_with_imports(body, intended, checker, helpers)?;
+    let package = match helpers {
+        Some(helpers) => validate_portable_with_imports(body, intended, checker, helpers)?,
+        None => validate_portable(body, intended, checker)?,
+    };
     require(package.summary() == approval)?;
-    files::resync(path, &raw)?;
     Ok(InactiveImport {
         package,
-        ciphertext_digest: digest(&raw),
+        ciphertext_digest: digest(raw),
         package_id: plan.package_id,
     })
 }

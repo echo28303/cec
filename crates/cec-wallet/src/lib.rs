@@ -36,6 +36,8 @@ pub mod native_hardware;
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod paired_exchange;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
@@ -140,6 +142,13 @@ mod wallet_w04_w05_s05_native;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s06_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s07_native;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;

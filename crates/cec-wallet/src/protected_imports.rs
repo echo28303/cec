@@ -2,6 +2,7 @@
 //! inventory; sealed records are unusable without the exact authenticated join.
 use super::*;
 use crate::{
+    native_session::exchange_selected::{SelectedExchangeExpectation, view_expectations},
     protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey},
     selected_spending::{
         self, SelectedSpending, SelectedSpendingExpected, SpendingTransferApproval,
@@ -67,6 +68,24 @@ struct PendingImport {
     command: ImportCommand,
     minimum_required_until: u64,
 }
+struct PendingImportBinding {
+    metadata: ImportMetadata,
+    approval_digest: Id,
+    minimum_required_until: u64,
+}
+impl PendingImportBinding {
+    fn matches(&self, command: &ImportCommand, minimum_required_until: u64) -> bool {
+        self.metadata == command.metadata
+            && self.approval_digest == command.approval_digest
+            && self.minimum_required_until == minimum_required_until
+    }
+}
+fn exchange_view_approval(expected: &SelectedExchangeExpectation) -> Result<Id> {
+    Ok(hash(
+        b"exchange-view-expected",
+        &[Sha256::digest(expected.encode()?).into()],
+    ))
+}
 fn pending_phase(request_id: Id) -> Id {
     hash(b"pending", &[request_id])
 }
@@ -130,6 +149,35 @@ impl ImportedViewing {
     }
     pub fn status(&self) -> &'static str {
         "INACTIVE_IMPORT"
+    }
+}
+
+/// Native request custody loaded from a protected exact exchange operation.
+/// The token is the wire destination; the actual custody binding stays local.
+pub(crate) struct ExchangeReceiver<'a> {
+    pub(crate) request_id: Id,
+    pub(crate) token: Id,
+    pub(crate) destination: Id,
+    pub(crate) scope: Scope,
+    pub(crate) identity: &'a x25519::Identity,
+}
+
+pub(crate) enum SelectedExchangeImport {
+    Spending(ImportedSpending),
+    Viewing(ImportedViewing),
+}
+
+enum ImportCarrier<'a> {
+    Saved(&'a Path),
+    Checked(&'a [u8]),
+}
+impl ImportCarrier<'_> {
+    fn read<T>(&self, maximum: usize, open: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Saved(path) => open(&files::read(path, maximum)?),
+            Self::Checked(bytes) if bytes.len() <= maximum => open(bytes),
+            Self::Checked(_) => Err(WalletError::Limit),
+        }
     }
 }
 
@@ -378,8 +426,10 @@ fn import_floor_phase(receipt: &ImportReceipt, floor: &Expectation) -> Id {
 impl ProtectedSetup {
     /// Opaque receiving wallet binding, independent of incoming package fields.
     pub fn import_destination(&self) -> Result<Id> {
-        let data = self.load()?;
-        Ok(hash(
+        Ok(self.import_destination_for(&self.load()?))
+    }
+    fn import_destination_for(&self, data: &Payload) -> Id {
+        hash(
             b"destination",
             &[
                 self.id,
@@ -387,7 +437,12 @@ impl ProtectedSetup {
                 data.allocation.scope.wallet_id,
                 data.allocation.scope.root_ref,
             ],
-        ))
+        )
+    }
+    pub(crate) fn exchange_import_scope(&self) -> Result<Scope> {
+        let data = self.load()?;
+        let catalog = self.import_catalog(&data)?;
+        Ok(catalog.identity().map_err(catalog_error)?.scope)
     }
     fn import_catalog(&self, data: &Payload) -> Result<Catalog> {
         if data.catalog_phase != CatalogPhase::Selected || data.allocation_receipt.is_none() {
@@ -437,8 +492,19 @@ impl ProtectedSetup {
             .map_err(vault_error)?;
         let mut data = self.load()?;
         let catalog = self.import_catalog(&data)?;
+        self.ensure_import_custody(&mut data, &catalog, &current)?;
+        Ok(self.receiving_identity(&self.load()?)?.to_public())
+    }
+
+    fn ensure_import_custody(
+        &mut self,
+        data: &mut Payload,
+        catalog: &Catalog,
+        current: &Credential<'_>,
+    ) -> Result<()> {
         if data.imports.is_some() {
-            return Ok(self.receiving_identity(&data)?.to_public());
+            setup::private_directory(&self.import_root())?;
+            return Ok(());
         }
         if !catalog.imports().map_err(catalog_error)?.is_empty() {
             return Err(refused());
@@ -465,8 +531,7 @@ impl ProtectedSetup {
             return Err(WalletError::Entropy);
         }
         data.imports = Some(imports);
-        self.save(&data, &current, RECIPIENT_PHASE)?;
-        Ok(self.receiving_identity(&self.load()?)?.to_public())
+        self.save(data, current, RECIPIENT_PHASE)
     }
     /// Select only the exact existing recipient-init vault candidate. A
     /// missing candidate never creates or replaces a receiving identity.
@@ -476,20 +541,24 @@ impl ProtectedSetup {
         current: Credential<'_>,
     ) -> Result<Self> {
         let mut this = Self::open_import_payload_resume(directory, id, &current)?;
-        let mut data = this.load()?;
-        let catalog = this.import_catalog(&data)?;
-        setup::private_directory(&this.import_root())?;
+        this.resume_import_recipient_candidate(&current)?;
+        Ok(this)
+    }
+    fn resume_import_recipient_candidate(&mut self, current: &Credential<'_>) -> Result<()> {
+        let mut data = self.load()?;
+        let catalog = self.import_catalog(&data)?;
+        setup::private_directory(&self.import_root())?;
         if !catalog.imports().map_err(catalog_error)?.is_empty()
-            || !entries(&this.import_root())?.is_empty()
+            || !entries(&self.import_root())?.is_empty()
         {
             return Err(refused());
         }
-        let mutation = payload_mutation(id, data.allocation.request_id, RECIPIENT_PHASE);
-        let mut generation = this.vault.generation();
+        let mutation = payload_mutation(self.id, data.allocation.request_id, RECIPIENT_PHASE);
+        let mut generation = self.vault.generation();
         if data.imports.is_some() {
             generation = generation.checked_sub(1).ok_or_else(refused)?;
         }
-        this.vault
+        self.vault
             .resume_payload(mutation, generation, current.unlock(), |_, candidate| {
                 let mut candidate_data: Payload =
                     serde_json::from_slice(candidate).map_err(|_| vault::Error::Invalid)?;
@@ -507,10 +576,10 @@ impl ProtectedSetup {
                 Ok(())
             })
             .map_err(vault_error)?;
-        this.load()?;
-        Ok(this)
+        self.load()?;
+        Ok(())
     }
-    fn open_import_payload_resume(
+    pub(crate) fn open_import_payload_resume(
         directory: &Path,
         id: Id,
         current: &Credential<'_>,
@@ -530,12 +599,13 @@ impl ProtectedSetup {
         })
     }
     fn check_import_approval(
-        &self,
         approval: &ImportedAccountApproval,
+        destination: Id,
         recipient: &x25519::Recipient,
     ) -> Result<()> {
         if approval.request_id == [0; 32]
-            || approval.destination != self.import_destination()?
+            || destination == [0; 32]
+            || approval.destination != destination
             || approval.recipient != selected_spending::recipient_digest(recipient)
             || approval.authority_digest == [0; 32]
         {
@@ -787,9 +857,18 @@ impl ProtectedSetup {
         request_id: Id,
     ) -> Result<Self> {
         let mut this = Self::open_import_payload_resume(directory, id, &current)?;
-        let mut data = this.load()?;
-        let catalog = this.import_catalog(&data)?;
-        this.receiving_identity(&data)?;
+        this.resume_import_pending_candidate(&current, request_id, None)?;
+        Ok(this)
+    }
+    fn resume_import_pending_candidate(
+        &mut self,
+        current: &Credential<'_>,
+        request_id: Id,
+        exchange: Option<&PendingImportBinding>,
+    ) -> Result<()> {
+        let mut data = self.load()?;
+        let catalog = self.import_catalog(&data)?;
+        self.receiving_identity(&data)?;
         if catalog
             .lookup_request(request_id)
             .map_err(catalog_error)?
@@ -802,8 +881,12 @@ impl ProtectedSetup {
             return Err(refused());
         }
         let floor = catalog.identity().map_err(catalog_error)?;
-        let mutation = payload_mutation(id, data.allocation.request_id, &pending_phase(request_id));
-        let mut generation = this.vault.generation();
+        let mutation = payload_mutation(
+            self.id,
+            data.allocation.request_id,
+            &pending_phase(request_id),
+        );
+        let mut generation = self.vault.generation();
         if data
             .imports
             .as_ref()
@@ -811,7 +894,7 @@ impl ProtectedSetup {
         {
             generation = generation.checked_sub(1).ok_or_else(refused)?;
         }
-        this.vault
+        self.vault
             .resume_payload(mutation, generation, current.unlock(), |_, candidate| {
                 let mut candidate_data: Payload =
                     serde_json::from_slice(candidate).map_err(|_| vault::Error::Invalid)?;
@@ -824,6 +907,9 @@ impl ProtectedSetup {
                 if pending.command.request_id != request_id
                     || pending.command.scope != floor.scope
                     || pending.command.expected_generation != floor.generation
+                    || exchange.is_some_and(|exact| {
+                        !exact.matches(&pending.command, pending.minimum_required_until)
+                    })
                     || custody.pending.as_ref().is_some_and(|old| old != &pending)
                 {
                     return Err(vault::Error::Invalid);
@@ -837,8 +923,8 @@ impl ProtectedSetup {
                 Ok(())
             })
             .map_err(vault_error)?;
-        this.load()?;
-        Ok(this)
+        self.load()?;
+        Ok(())
     }
 
     fn retain_import_catalog_floor(
@@ -877,22 +963,34 @@ impl ProtectedSetup {
         request_id: Id,
     ) -> Result<Self> {
         let mut this = Self::open_import_payload_resume(directory, id, &current)?;
-        let mut data = this.load()?;
-        let catalog = this.import_catalog(&data)?;
+        this.resume_import_floor_candidate(&current, request_id, None)?;
+        Ok(this)
+    }
+    fn resume_import_floor_candidate(
+        &mut self,
+        current: &Credential<'_>,
+        request_id: Id,
+        exchange: Option<&PendingImportBinding>,
+    ) -> Result<()> {
+        let mut data = self.load()?;
+        let catalog = self.import_catalog(&data)?;
         let receipt = catalog
             .lookup_import_request(request_id)
             .map_err(catalog_error)?
             .ok_or_else(refused)?;
-        let stored = this
+        let stored = self
             .read_import_record(&data, &receipt.command.metadata)?
             .ok_or_else(refused)?;
-        if stored.command != receipt.command {
+        if stored.command != receipt.command
+            || exchange
+                .is_some_and(|exact| !exact.matches(&stored.command, stored.minimum_required_until))
+        {
             return Err(refused());
         }
         let floor = catalog.identity().map_err(catalog_error)?;
         let old_floor = data.catalog_expected.as_ref().ok_or_else(refused)?;
         old_floor.check(&floor).map_err(catalog_error)?;
-        let mut generation = this.vault.generation();
+        let mut generation = self.vault.generation();
         let custody = data.imports.as_mut().ok_or_else(refused)?;
         match &custody.pending {
             Some(pending)
@@ -908,13 +1006,13 @@ impl ProtectedSetup {
             None => return Err(refused()),
         }
         let mutation = payload_mutation(
-            id,
+            self.id,
             data.allocation.request_id,
             &import_floor_phase(receipt, &floor),
         );
         data.catalog_expected = Some(floor);
         let exact = encode(&data)?;
-        this.vault
+        self.vault
             .resume_payload(mutation, generation, current.unlock(), |_, candidate| {
                 if candidate != exact.as_slice() {
                     return Err(vault::Error::Invalid);
@@ -922,8 +1020,8 @@ impl ProtectedSetup {
                 Ok(())
             })
             .map_err(vault_error)?;
-        this.load()?;
-        Ok(this)
+        self.load()?;
+        Ok(())
     }
 
     /// Validates the actual no-follow saved spending carrier before any receipt
@@ -940,10 +1038,38 @@ impl ProtectedSetup {
         self.vault
             .authenticate_current(current.unlock())
             .map_err(vault_error)?;
-        let mut data = self.load()?;
-        let mut catalog = self.import_catalog(&data)?;
+        let data = self.load()?;
         let receiver = self.receiving_identity(&data)?;
-        self.check_import_approval(approval, &receiver.to_public())?;
+        Self::check_import_approval(
+            approval,
+            self.import_destination_for(&data),
+            &receiver.to_public(),
+        )?;
+        self.import_spending(
+            &current,
+            data,
+            ImportCarrier::Saved(path),
+            &receiver,
+            transfer,
+            approval,
+            checker,
+            helpers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_spending(
+        &mut self,
+        current: &Credential<'_>,
+        mut data: Payload,
+        carrier: ImportCarrier<'_>,
+        receiver: &x25519::Identity,
+        transfer: &SpendingTransferApproval,
+        approval: &ImportedAccountApproval,
+        checker: &OfflineChecker,
+        helpers: &PinnedHelpers,
+    ) -> Result<ImportedSpending> {
+        let mut catalog = self.import_catalog(&data)?;
         if approval.origin != ImportedOrigin::Spending
             || transfer.expected.identity != approval.identity
             || transfer.expected.authority_digest != approval.authority_digest
@@ -953,10 +1079,18 @@ impl ProtectedSetup {
         {
             return Err(refused());
         }
-        let selected = selected_spending::open_saved(path, &receiver, transfer, checker)?;
+        let selected = match carrier {
+            ImportCarrier::Saved(path) => {
+                selected_spending::open_saved(path, receiver, transfer, checker)
+            }
+            ImportCarrier::Checked(bytes) => {
+                selected_spending::open_envelope(bytes, receiver, transfer, checker)
+            }
+        }?;
+        self.ensure_import_custody(&mut data, &catalog, current)?;
         let receipt = self.persist_import(
             &mut data,
-            &current,
+            current,
             &mut catalog,
             approval,
             transfer.digest(),
@@ -965,7 +1099,7 @@ impl ProtectedSetup {
             checker,
             helpers,
         )?;
-        self.retain_import_catalog_floor(&mut data, &current, &catalog, &receipt)?;
+        self.retain_import_catalog_floor(&mut data, current, &catalog, &receipt)?;
         Ok(ImportedSpending {
             receipt,
             _authority: selected,
@@ -983,10 +1117,45 @@ impl ProtectedSetup {
         self.vault
             .authenticate_current(current.unlock())
             .map_err(vault_error)?;
-        let mut data = self.load()?;
-        let mut catalog = self.import_catalog(&data)?;
+        let data = self.load()?;
         let receiver = self.receiving_identity(&data)?;
-        self.check_import_approval(approval, &receiver.to_public())?;
+        Self::check_import_approval(
+            approval,
+            self.import_destination_for(&data),
+            &receiver.to_public(),
+        )?;
+        self.import_viewing(
+            &current,
+            data,
+            ImportCarrier::Saved(path),
+            &receiver,
+            expected,
+            approval,
+            hash(
+                b"view-expected",
+                &[approval.identity.digest(), expected.content_digest],
+            ),
+            None,
+            checker,
+            helpers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_viewing(
+        &mut self,
+        current: &Credential<'_>,
+        mut data: Payload,
+        carrier: ImportCarrier<'_>,
+        receiver: &x25519::Identity,
+        expected: &ImportExpectations,
+        approval: &ImportedAccountApproval,
+        source_approval: Id,
+        offered: Option<&view::Preview>,
+        checker: &OfflineChecker,
+        helpers: &PinnedHelpers,
+    ) -> Result<ImportedViewing> {
+        let mut catalog = self.import_catalog(&data)?;
         if approval.origin != ImportedOrigin::Viewing
             || expected.owner != approval.identity.owner
             || expected.context != context(approval.identity)
@@ -994,28 +1163,135 @@ impl ProtectedSetup {
         {
             return Err(refused());
         }
-        let ciphertext = files::read(path, view::MAX_CIPHERTEXT_BYTES)?;
-        let validated =
-            view::import(&ciphertext, &receiver, expected, helpers).map_err(|_| refused())?;
+        let validated = carrier.read(view::MAX_CIPHERTEXT_BYTES, |bytes| {
+            view::import(bytes, receiver, expected, helpers).map_err(|_| refused())
+        })?;
+        if offered.is_some_and(|preview| !validated.matches_preview(&receiver.to_public(), preview))
+        {
+            return Err(refused());
+        }
+        self.ensure_import_custody(&mut data, &catalog, current)?;
         let receipt = self.persist_import(
             &mut data,
-            &current,
+            current,
             &mut catalog,
             approval,
-            hash(
-                b"view-expected",
-                &[approval.identity.digest(), expected.content_digest],
-            ),
+            source_approval,
             || encode_view(&validated, helpers),
             0,
             checker,
             helpers,
         )?;
-        self.retain_import_catalog_floor(&mut data, &current, &catalog, &receipt)?;
+        self.retain_import_catalog_floor(&mut data, current, &catalog, &receipt)?;
         Ok(ImportedViewing {
             receipt,
             view: validated,
         })
+    }
+
+    /// The caller has authenticated CURRENT and checked the protected admitted
+    /// exchange record and exact carrier. Select only an existing vault
+    /// candidate for that local import, before reopening its native session.
+    pub(crate) fn resume_exchange_import_vault(
+        &mut self,
+        current: &Credential<'_>,
+        receiving: ExchangeReceiver<'_>,
+        expected: &SelectedExchangeExpectation,
+    ) -> Result<()> {
+        let data = self.load()?;
+        let approval = self.check_exchange_receiver(&data, &receiving, expected)?;
+        if data.imports.is_none() {
+            return self.resume_import_recipient_candidate(current);
+        }
+        let (source_approval, minimum_required_until) = match expected {
+            SelectedExchangeExpectation::Spending(transfer) => {
+                (transfer.digest(), transfer.expected.minimum_required_until)
+            }
+            SelectedExchangeExpectation::Viewing { .. } => (exchange_view_approval(expected)?, 0),
+        };
+        let exact = PendingImportBinding {
+            metadata: metadata(data.allocation.scope, &approval),
+            approval_digest: approval.digest(source_approval),
+            minimum_required_until,
+        };
+        let catalog = self.import_catalog(&data)?;
+        let request_id = receiving.request_id;
+        let has_receipt = catalog
+            .lookup_import_request(request_id)
+            .map_err(catalog_error)?
+            .is_some();
+        drop(catalog);
+        if has_receipt {
+            self.resume_import_floor_candidate(current, request_id, Some(&exact))
+        } else {
+            self.resume_import_pending_candidate(current, request_id, Some(&exact))
+        }
+    }
+
+    fn check_exchange_receiver(
+        &self,
+        data: &Payload,
+        receiving: &ExchangeReceiver<'_>,
+        expected: &SelectedExchangeExpectation,
+    ) -> Result<ImportedAccountApproval> {
+        let recipient = receiving.identity.to_public();
+        if receiving.destination != self.import_destination_for(data)
+            || receiving.scope != data.allocation.scope
+        {
+            return Err(refused());
+        }
+        expected.check_request(receiving.request_id, receiving.token, &recipient)?;
+        let approval = expected.import_approval();
+        Self::check_import_approval(&approval, receiving.token, &recipient)?;
+        Ok(approval)
+    }
+
+    /// Narrow adapter used after native one-use exchange admission. The wire
+    /// token stays in both approvals. Only the independently bound receiver
+    /// selection changes, and the same Catalog transaction still owns import.
+    pub(crate) fn import_exchange_selected(
+        &mut self,
+        current: Credential<'_>,
+        receiving: ExchangeReceiver<'_>,
+        expected: &SelectedExchangeExpectation,
+        inner: &[u8],
+        checker: &OfflineChecker,
+        helpers: &PinnedHelpers,
+    ) -> Result<SelectedExchangeImport> {
+        self.vault
+            .authenticate_current(current.unlock())
+            .map_err(vault_error)?;
+        let data = self.load()?;
+        let approval = self.check_exchange_receiver(&data, &receiving, expected)?;
+        let carrier = ImportCarrier::Checked(inner);
+        match expected {
+            SelectedExchangeExpectation::Spending(transfer) => self
+                .import_spending(
+                    &current,
+                    data,
+                    carrier,
+                    receiving.identity,
+                    transfer,
+                    &approval,
+                    checker,
+                    helpers,
+                )
+                .map(SelectedExchangeImport::Spending),
+            SelectedExchangeExpectation::Viewing { preview, .. } => self
+                .import_viewing(
+                    &current,
+                    data,
+                    carrier,
+                    receiving.identity,
+                    &view_expectations(preview),
+                    &approval,
+                    exchange_view_approval(expected)?,
+                    Some(preview),
+                    checker,
+                    helpers,
+                )
+                .map(SelectedExchangeImport::Viewing),
+        }
     }
     pub fn reopen_imported_spending(
         &self,

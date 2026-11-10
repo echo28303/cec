@@ -167,7 +167,7 @@ pub(crate) struct NativeFixture {
 }
 impl NativeFixture {
     /// Open the exact retained runtime without creating or rewriting inputs.
-    fn load_existing(selected_roles: BTreeMap<String, Role>) -> Self {
+    pub(crate) fn load_existing(selected_roles: BTreeMap<String, Role>) -> Self {
         let native = root().join("native");
         let engine = native.join("public/engine-genesis.json");
         let history = native.join("public/blocks");

@@ -640,6 +640,52 @@ Present `ImportedSpending` and `ImportedViewing` as inactive, with original
 identity and receipt. Do not offer start, writer or implicit view-to-spend
 upgrade. When backing up a destination with imports, display the composed
 preview and its covered and uncovered inventory before approval. Unknown later
-accounts remain Unknown. Pairing and QR verification remain S07; this backend
-has no peer-authentication UI. See [selected sharing](SELECTED-ACCOUNT-SHARING.md)
+accounts remain Unknown. See [selected sharing](SELECTED-ACCOUNT-SHARING.md)
 and [recovery formats](RECOVERY-PACKAGE.md).
+
+## S07 paired device exchange
+
+The trusted native host owns both display and scanner inputs. The user scans
+QR1 directly from the intended receiver's display and QR2 directly from the
+intended source's display. Keep scanner input and exact action approval on the
+trusted side of the renderer boundary. A carrier-supplied QR, a relayed image
+or a renderer's match flag cannot authorize a peer. This ceremony assumes
+trusted endpoints and supplies no distance-bounding guarantee.
+
+1. On the receiver, call `create_exchange_request` in a protected session with
+   CURRENT and one `ExchangeKind`. Display `PairingRequest::to_qr()`.
+2. On the source, pass the scanned QR1, native-selected source and private
+   output path to `preview_exchange_export`. Display `exchange_export_scope`
+   with the intended peer and `exchange_export_destination`. With Password
+   CURRENT, use
+   `confirm_exchange_export`. Hardware and Passkey use the existing native
+   exact action ceremony and pass the resulting grant to `export_exchange`.
+3. Display the returned `PairingConfirmation::to_qr()` only after the saved
+   output succeeds. This records local publication. Delivery is unknown.
+4. On the receiver, pass scanned QR2 and the selected saved file to
+   `preview_exchange_import` in the active session. Display
+   `exchange_import_scope` as the source's authenticated offered scope
+   pending inner validation. Use `confirm_exchange_import` with Password
+   CURRENT and the installation-pinned checkers. Hardware and Passkey use
+   their existing native exact action ceremony and pass the grant to
+   `import_exchange`.
+5. Present the returned `ExchangeResult` as local inactive acceptance. Its
+   `ExchangeReceipt` binds the request, kind, carrier digest and local result.
+   The private payload is inactive selected spending, inactive selected viewing
+   or an opaque FullWallet import. Read it through `exchange_result_payload`
+   while the session remains current. After a selected import advances CURRENT,
+   reopen the receiver and reconcile the original receipt to show private details.
+
+Use `preview_exchange_resend` / `resend_exchange` on the source and
+`preview_exchange_reconcile` / `confirm_exchange_import` on the receiver for
+exact admitted operations. If an admitted selected import has an uncertain
+S06 vault candidate, `resume_exchange_import_vault` checks the exact saved
+carrier and selects only that candidate before opening a fresh session.
+A completed FullWallet can reopen from retained
+custody through `preview_exchange_reopen` and fresh confirmation. Conceal
+previews when the native lifecycle revokes the session.
+
+The backend supplies bounded QR text. Camera UI, mobile or other desktop
+integration, returned acknowledgements and writer handoff are outside this
+surface. See the [QR and carrier format](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format)
+and [custody rules](LOCAL-CUSTODY.md#s07-paired-exchange-custody).
