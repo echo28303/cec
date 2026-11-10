@@ -32,6 +32,19 @@ const RESPONSE_WAIT: Duration = Duration::from_millis(200);
 
 fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     #[cfg(feature = "pndr-send-candidate")]
+    if matches!(
+        command,
+        TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::MonitorComplete { .. }
+        }
+    ) {
+        // Exact completion authorization measured 197s across synchronous
+        // history, policy, funded-service and durable-publication guards. Allow
+        // that metadata reply and one queue wave; C2/action deadlines and all
+        // financial, protection and release bounds remain independently checked.
+        return (Duration::from_secs(300), Duration::from_secs(602));
+    }
+    #[cfg(feature = "pndr-send-candidate")]
     if matches!(command, TypedRuntimeCommand::Swap { .. }) {
         return (Duration::from_secs(180), Duration::from_secs(362));
     }
@@ -1634,6 +1647,69 @@ mod tests {
                 assert_eq!(
                     command_reply_waits(&TypedRuntimeCommand::ContactPayment { operation }),
                     (ACTOR_WAIT, Duration::from_millis(1800))
+                );
+            }
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            use crate::swap_monitor::{Bounds, CompletionGrant, RecoveredAuthority};
+            use crate::swap_owner::Command as Swap;
+            let grant = CompletionGrant {
+                c1_progress_digest: [1; 32],
+                c1_grant_digest: [2; 32],
+                request_digest: [3; 32],
+                intent_digest: [4; 32],
+                public_preimage_digest: [5; 32],
+                authority: RecoveredAuthority {
+                    wallet: [6; 32],
+                    pair: [7; 32],
+                    generation: 2,
+                    session: [8; 32],
+                },
+                supplement: [9; 32],
+                boot_id: "reply-wait-fixture".into(),
+                started_monotonic_ns: 1,
+                action_deadline_monotonic_ns: 2,
+                bounds: Bounds {
+                    start_unix: 1,
+                    deadline_unix: 100,
+                    max_height: 4095,
+                    max_ticks: 64,
+                    poll_seconds: 2,
+                    max_backoff_seconds: 10,
+                },
+            };
+            assert_eq!(
+                command_reply_waits(&TypedRuntimeCommand::Swap {
+                    operation: Swap::MonitorComplete {
+                        trade_id_hex: "11".repeat(32),
+                        grant
+                    }
+                }),
+                (Duration::from_secs(300), Duration::from_secs(602))
+            );
+            for operation in [
+                Swap::MonitorPublicKnowledge {
+                    trade_id_hex: "11".repeat(32),
+                },
+                Swap::MonitorStatus {
+                    trade_id_hex: "11".repeat(32),
+                },
+                Swap::MonitorTick {
+                    trade_id_hex: "11".repeat(32),
+                },
+                Swap::ProtectiveClaim {
+                    command_id: "22".repeat(16),
+                    trade_id_hex: "11".repeat(32),
+                    fee: 1,
+                },
+                Swap::Continue {
+                    command_id: "22".repeat(16),
+                },
+            ] {
+                assert_eq!(
+                    command_reply_waits(&TypedRuntimeCommand::Swap { operation }),
+                    (Duration::from_secs(180), Duration::from_secs(362))
                 );
             }
         }

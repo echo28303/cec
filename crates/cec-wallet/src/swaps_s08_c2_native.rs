@@ -1,0 +1,295 @@
+//! Exact retained C1 completion fixture. It schedules existing owner commands;
+//! authenticated wallet/journal state supplies knowledge and financial authority.
+use super::*;
+
+fn pending_original_query(
+    response: &crate::runtime_ipc::RuntimeResponse,
+    command: &str,
+    queried: bool,
+) -> bool {
+    use crate::runtime_ipc::ResponseCode;
+    queried
+        && matches!(
+            (response.status, response.error_code),
+            (ResponseStatus::Deferred, Some(ResponseCode::TransportBusy))
+                | (ResponseStatus::Unknown, Some(ResponseCode::QueryCommand))
+        )
+        && response.command_id.as_deref() == Some(command)
+        && response.payload.is_none()
+        && response.received_spendability.is_none()
+        && response.swap.is_none()
+        && response.contact_payment.is_none()
+        && response.staking.is_none()
+        && response.disclosure_preview.is_none()
+        && response.disclosure_export.is_none()
+        && response.control_preview.is_none()
+        && response.control_job.is_none()
+        && response.snapshot_preview.is_none()
+        && response.snapshot_job.is_none()
+}
+
+#[test]
+fn s08_c2_original_read_timeout_never_authorizes_continue_or_crossed_data() {
+    use crate::runtime_ipc::{ResponseCode, RuntimeResponse};
+    let command = "42".repeat(16);
+    for (status, code) in [
+        (ResponseStatus::Unknown, ResponseCode::QueryCommand),
+        (ResponseStatus::Deferred, ResponseCode::TransportBusy),
+    ] {
+        let mut response = RuntimeResponse::new(status);
+        response.command_id = Some(command.clone());
+        response.error_code = Some(code);
+        assert!(pending_original_query(&response, &command, true));
+        assert!(!pending_original_query(&response, &command, false));
+        assert!(!pending_original_query(&response, &"43".repeat(16), true));
+        response.swap = Some(json!({"proof_dispatched":false}));
+        assert!(!pending_original_query(&response, &command, true));
+        response.swap = None;
+        response.status = ResponseStatus::Refused;
+        assert!(!pending_original_query(&response, &command, true));
+        response.status = status;
+        response.error_code = Some(ResponseCode::AuthorityGuarded);
+        assert!(!pending_original_query(&response, &command, true));
+    }
+}
+
+impl Run {
+    fn c2_context(&self) -> Check<(Value, Id, Id)> {
+        need(self.swaps_s08_journey(), "S08_C2_EXACT_RUNTIME")?;
+        let selected = PathBuf::from(
+            std::env::var_os("CEC_SWAPS_S08_C2_SELECTION").ok_or("S08_C2_SELECTION_REQUIRED")?,
+        );
+        let supplement = PathBuf::from(
+            std::env::var_os("CEC_SWAPS_S08_C2_SUPPLEMENT").ok_or("S08_C2_SUPPLEMENT_REQUIRED")?,
+        );
+        need(
+            selected == self.root.join("s08-c2-selection.json")
+                && supplement == self.root.join("s08-c2-started.json"),
+            "S08_C2_EXACT_RECORD_PATHS",
+        )?;
+        let selected_raw = read(&selected, 1 << 20)?;
+        let raw = read(&supplement, 65536)?;
+        let value: Value = ck(serde_json::from_slice(&raw), "S08_C2_SUPPLEMENT_CODEC")?;
+        let selection_digest: Id = Sha256::digest(selected_raw).into();
+        need(
+            value["schema"] == "cec-swaps-s08-c2-local-supplement-v1"
+                && value["selection_sha256"] == hex::encode(selection_digest)
+                && value["expected"]["trade_id_hex"] == hex::encode(intended(self)?.inputs.trade)
+                && value["original_ticks"] == 3
+                && value["effective_ticks"] == 4,
+            "S08_C2_BOUND_ORIGINAL_CONTEXT",
+        )?;
+        Ok((value, Sha256::digest(raw).into(), selection_digest))
+    }
+
+    fn c2_original_status(
+        &self,
+        response: &crate::runtime_ipc::RuntimeResponse,
+        supplement: &Value,
+    ) -> Check {
+        let expected = &supplement["expected"];
+        let swap = response
+            .swap
+            .as_ref()
+            .ok_or("S08_C2_ORIGINAL_SWAP_STATUS")?;
+        let monitor = &swap["monitor"];
+        let prior: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("c1-monitor-activation.json"), 65536)?),
+            "S08_C2_C1_GRANT",
+        )?;
+        need(
+            response.status == ResponseStatus::Observed
+                && monitor["successor"] == prior["grant"]
+                && monitor["command_id"] == expected["command_id_hex"]
+                && monitor["native_command_hex"] == expected["native_command_hex"]
+                && monitor["policy_digest_hex"] == expected["original_policy_digest_hex"]
+                && monitor["escrow_hex"] == expected["escrow_hex"]
+                && monitor["consumption_hex"] == expected["consumption_hex"]
+                && monitor["original_ticks"] == 3
+                && monitor["ticks"] == 4
+                && monitor["issued"] == true
+                && monitor["max_ticks"] == 64
+                && monitor["max_height"] == 4095
+                && monitor["original_workflow_exists"] == true
+                && monitor["original_request_exists"] == true,
+            "S08_C2_SAME_ADMITTED_ORIGINAL_AND_C1_PROGRESS",
+        )
+    }
+
+    pub(super) fn c2_authorize(&self, target: u64) -> Check {
+        use crate::runtime_ipc::TypedRuntimeCommand;
+        let (supplement, supplement_digest, selection_digest) = self.c2_context()?;
+        let trade = supplement["expected"]["trade_id_hex"]
+            .as_str()
+            .ok_or("S08_C2_TRADE")?
+            .to_owned();
+        let label = self.unused_label("s08-c2-completion-authorize")?;
+        let socket = self.root.join("owner-1.sock");
+        let start = Instant::now();
+        let result=self.actor_until_with_recovery(1,target,true,&label,Some(fees::phase_deadline()?),None,None,None,|client,_actor| {
+            let before=ck(crate::runtime_ipc::call(&socket,TypedRuntimeCommand::Swap{operation:Swap::MonitorStatus{trade_id_hex:trade.clone()}}),"S08_C2_FRESH_ORIGINAL_RECONCILIATION")?;
+            self.c2_original_status(&before,&supplement)?;
+            save(&self.root.join(format!("{label}-before.json")),&before)?;
+            let old=before.swap.as_ref().ok_or("S08_C2_BEFORE")?;
+            need(old["proof_dispatched"]==false && old["transaction_id_hex"].is_null()
+                && old["monitor"]["original_outbox_tx_hex"].is_null() && old["monitor"]["escrow_winner_hex"].is_null(),
+                "S08_C2_EXISTING_PROOF_OR_OUTBOX_REQUIRES_ORIGINAL_QUERY")?;
+            // Fresh status has already reopened/audited any retained fact.
+            // Re-observe only the legacy request lacking that association;
+            // source outage or reorg cannot erase authenticated knowledge.
+            let observed=if old["monitor"]["public_preimage_eligibility"]["classification"]=="verified_public" {
+                before.clone()
+            } else {
+                let retained=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::MonitorPublicKnowledge{trade_id_hex:trade.clone()}}),"S08_C2_RETAIN_PUBLIC_KNOWLEDGE")?;
+                ck(client.deliver_once(&retained),"S08_C2_AUTHENTICATED_PUBLIC_KNOWLEDGE")?
+            };
+            save(&self.root.join(format!("{label}-knowledge.json")),&observed)?;
+            self.c2_original_status(&observed,&supplement)?;
+            let monitor=&observed.swap.as_ref().ok_or("S08_C2_KNOWLEDGE_STATUS")?["monitor"];
+            let eligibility=&monitor["public_preimage_eligibility"];
+            need(eligibility["classification"]=="verified_public" && eligibility["new_disclosure"]==false
+                && eligibility["reveal_boundary_permits"]==true
+                && eligibility["trade_id_hex"]==supplement["expected"]["trade_id_hex"]
+                && eligibility["native_command_hex"]==supplement["expected"]["native_command_hex"]
+                && eligibility["condition_hex"]==supplement["expected"]["condition_hex"]
+                && eligibility["escrow_hex"]==supplement["expected"]["escrow_hex"]
+                && eligibility["consumption_hex"]==supplement["expected"]["consumption_hex"]
+                && monitor["saved_policy_lifetimes"]["valid"]==true && monitor["reservations_valid"]==true,
+                "S08_C2_CHECKED_PUBLIC_FACT_AND_POLICIES")?;
+            let digest=|name:&str|->Check<Id>{hash(monitor[name].as_str().ok_or("S08_C2_BINDING_DIGEST")?)};
+            let policy:crate::swap_monitor::Policy=ck(serde_json::from_slice(&read(&self.root.join("recovery-inputs/monitor-policy.json"),16384)?),"S08_C2_ORIGINAL_POLICY")?;
+            let grant=if !monitor["completion"].is_null(){
+                ck(serde_json::from_value::<crate::swap_monitor::CompletionGrant>(monitor["completion"].clone()),"S08_C2_EXISTING_AUTHORITY")?
+            }else{
+                ck(serde_json::from_value::<crate::swap_monitor::CompletionGrant>(json!({
+                    "c1_progress_digest":digest("c1_progress_digest_hex")?,"c1_grant_digest":digest("c1_grant_digest_hex")?,
+                    "request_digest":digest("request_digest_hex")?,"intent_digest":digest("intent_digest_hex")?,
+                    "public_preimage_digest":hash(eligibility["fact_digest_hex"].as_str().ok_or("S08_C2_FACT_DIGEST")?)?,
+                    "authority":monitor["successor_authority"],"supplement":supplement_digest,"boot_id":supplement["boot_id"],
+                    "started_monotonic_ns":supplement["started_monotonic_ns"],"action_deadline_monotonic_ns":supplement["action_deadline_monotonic_ns"],
+                    "bounds":{"start_unix":supplement["start_unix"],"deadline_unix":supplement["action_deadline_unix"],
+                        "max_height":policy.bounds.max_height,"max_ticks":policy.bounds.max_ticks,
+                        "poll_seconds":policy.bounds.poll_seconds,"max_backoff_seconds":policy.bounds.max_backoff_seconds}})),"S08_C2_CURRENT_COMPLETION_GRANT")?
+            };
+            need(grant.valid() && grant.supplement==supplement_digest && grant.local_remaining().is_some(),"S08_C2_LIVE_COMPLETION_AUTHORITY")?;
+            let retained=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::MonitorComplete{trade_id_hex:trade.clone(),grant:grant.clone()}}),"S08_C2_RETAIN_COMPLETION_AUTHORITY")?;
+            let after=ck(client.deliver_once(&retained),"S08_C2_ACTUAL_COMPLETION_AUTHORITY")?;
+            save(&self.root.join(format!("{label}-after.json")),&after)?;
+            self.c2_original_status(&after,&supplement)?;
+            let final_monitor=&after.swap.as_ref().ok_or("S08_C2_AUTHORIZED_STATUS")?["monitor"];
+            let grant_value=ck(serde_json::to_value(&grant),"S08_C2_GRANT_VALUE")?;
+            need(final_monitor["completion"]==grant_value
+                && final_monitor["service_authority"]["service_credit_authorization_verified"]==true,
+                "S08_C2_DURABLE_AUTHORITY_AND_FRESH_SERVICES")?;
+            Ok(json!({"schema":"cec-swaps-s08-c2-completion-authorization-v1","status":"PASS","source_bound":true,
+                "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),
+                "monitor":final_monitor,"checked_status":after,
+                "saved_policy_lifetimes":final_monitor["saved_policy_lifetimes"],"reservations_valid":final_monitor["reservations_valid"],
+                "service_authority":final_monitor["service_authority"],
+                "service_horizon_unix":final_monitor["service_authority"]["required_until_unix"],
+                "checked_height":target,"completion_authority":grant_value,"financial_command_issued":false}))
+        })?;
+        let mut report = result;
+        report["normal_owner_stop"] = json!(true);
+        report["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
+        let path = if self.root.join("c2-completion-authorization.json").exists() {
+            self.root
+                .join(format!("c2-completion-authorization-{label}.json"))
+        } else {
+            self.root.join("c2-completion-authorization.json")
+        };
+        save(&path, &report)
+    }
+
+    pub(super) fn c2_continue(&self, target: u64) -> Check {
+        use crate::runtime_ipc::TypedRuntimeCommand;
+        let (supplement, supplement_digest, _) = self.c2_context()?;
+        let trade = supplement["expected"]["trade_id_hex"]
+            .as_str()
+            .ok_or("S08_C2_TRADE")?
+            .to_owned();
+        let command = supplement["expected"]["command_id_hex"]
+            .as_str()
+            .ok_or("S08_C2_COMMAND")?
+            .to_owned();
+        let (deadline, ready) = native_ready_handoff()?.ok_or("S08_C2_NATIVE_READY_REQUIRED")?;
+        let label = self.unused_label("s08-c2-original-continue")?;
+        let socket = self.root.join("owner-1.sock");
+        let start = Instant::now();
+        self.actor_until_with_recovery(1,target,true,&label,Some(deadline),Some(ready),None,None,|client,actor| {
+            let first=ck(crate::runtime_ipc::call(&socket,TypedRuntimeCommand::Swap{operation:Swap::MonitorStatus{trade_id_hex:trade.clone()}}),"S08_C2_RECONCILE_BEFORE_CONTINUE")?;
+            self.c2_original_status(&first,&supplement)?;
+            save(&self.root.join(format!("{label}-before.json")),&first)?;
+            let swap=first.swap.as_ref().ok_or("S08_C2_ORIGINAL_STATUS")?;let monitor=&swap["monitor"];
+            let completion:crate::swap_monitor::CompletionGrant=ck(serde_json::from_value(monitor["completion"].clone()),"S08_C2_INSTALLED_COMPLETION")?;
+            need(completion.supplement==supplement_digest && completion.local_remaining().is_some()
+                && monitor["public_preimage_eligibility"]["classification"]=="verified_public"
+                && monitor["public_preimage_eligibility"]["fact_digest_hex"]==hex::encode(completion.public_preimage_digest),
+                "S08_C2_MATCHING_COMPLETION_AND_PUBLIC_FACT")?;
+            let mut response=first.clone();
+            if monitor["original_outbox_tx_hex"].is_null(){
+                need(swap["proof_dispatched"]==false && swap["transaction_id_hex"].is_null()
+                    && monitor["escrow_winner_hex"].is_null() && monitor["reservations_valid"]==true
+                    && monitor["saved_policy_lifetimes"]["valid"]==true,"S08_C2_EXACT_UNDISPATCHED_ORIGINAL_ONLY")?;
+                let retained=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_C2_RETAIN_EXACT_ORIGINAL_CONTINUE")?;
+                response=ck(client.deliver_once(&retained),"S08_C2_CONTINUE_EXACT_ORIGINAL")?;
+                save(&self.root.join(format!("{label}-continue.json")),&response)?;
+                need(matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed)
+                    && response.error_code.is_none(),"S08_C2_ORIGINAL_CONTINUE_REFUSED_OR_UNCERTAIN")?;
+            }
+            let mut calls=0u64;
+            let mut queried=false;
+            let mut progress=Instant::now();
+            let mut last_projection=None;
+            let mut transaction=swap["transaction_id_hex"].as_str().map(str::to_owned);
+            loop {
+                need(Instant::now()<deadline&&!actor.is_finished(),"S08_C2_ORIGINAL_COMPLETION_PARENT")?;
+                need(progress.elapsed()<Duration::from_secs(900),"S08_C2_ORIGINAL_NO_PROGRESS_DIAGNOSIS")?;
+                // Only an exact observational query may report the already
+                // owned job busy or time out behind synchronous preparation.
+                // Neither response repeats Continue or grants another effect.
+                let busy=pending_original_query(&response,&command,queried);
+                let guarded=matches!(&response.contact_payment,Some(Response::Operation{operation})
+                    if operation.command_id.as_deref()==Some(command.as_str())
+                        && operation.freshness==api::Freshness::Guarded
+                        && operation.protection==api::ProtectionState::NeedsAttention);
+                if !busy && (!matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed)
+                    || response.error_code.is_some() || guarded) {
+                    save(&self.root.join(format!("{label}-refusal.json")),&response)?;
+                    return Err("S08_C2_ORIGINAL_COMPLETION_REFUSED_OR_UNCERTAIN".into());
+                }
+                if let Some(Response::Operation{operation})=&response.contact_payment {
+                    need(operation.command_id.as_deref()==Some(command.as_str()),"S08_C2_QUERY_SAME_ORIGINAL_OPERATION")?;
+                    let projection=(operation.financial,operation.delivery,operation.protection,operation.initial_protection);
+                    if last_projection!=Some(projection){last_projection=Some(projection);progress=Instant::now();}
+                }
+                let observed=response.swap.as_ref().and_then(|s|s["transaction_id_hex"].as_str()).map(str::to_owned)
+                    .or_else(||match &response.contact_payment{Some(Response::Operation{operation})=>operation.transaction_id_hex.clone(),_=>None});
+                if let Some(tx)=observed {
+                    need(transaction.as_ref().is_none_or(|old|old==&tx),"S08_C2_ORIGINAL_TRANSACTION_UNCHANGED")?;
+                    if transaction.is_none(){progress=Instant::now();}
+                    transaction=Some(tx);
+                }
+                if let Some(tx)=&transaction {
+                    let address=ck(self.manifest["validators"][1]["api_address"].as_str().ok_or("S08_C2_API")?.parse(),"S08_C2_API")?;
+                    if let Ok(Ok(row))=cec_api::http::post_blocking(address,&cec_api::Request::GetPaymentStatus{tx_id_hex:tx.clone()},65536,Duration::from_secs(3)).map(|v|v.into_result()) {
+                        if matches!(row["status"].as_str(),Some("UNKNOWN"|"PENDING_UNKNOWN"))&&!row["last_error"].is_null(){return Err("S08_C2_COLLECTOR_ERROR_ORIGINAL_OUTCOME_UNCERTAIN".into())}
+                        if row["status"]=="CHECKPOINTED" {
+                            let output=self.root.join("monitor-completion.json");
+                            if output.exists(){let old:Value=ck(serde_json::from_slice(&read(&output,1<<20)?),"S08_C2_PREVIOUS_COMPLETION")?;need(old["transaction_id_hex"]==tx.as_str()&&old["same_original_continue"]==true,"S08_C2_SAME_PREVIOUS_COMPLETION")?;return Ok(())}
+                            return save(&output,&json!({"status":"PASS","elapsed_seconds":start.elapsed().as_secs_f64(),
+                                "transaction_id_hex":tx,"same_original_continue":true,"initial_monitor_admission_repeated":false,
+                                "controller_injected_preimage":false,"public_preimage_from_adapter":true,
+                                "completion_authority":completion,"original_monitor":monitor,"original_command_id":command,
+                                "status_calls":calls,"measurement_boundary":"recovered owner startup and exact-original Continue through native checkpoint; proof/protection stages retained separately"}));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                response=ck(crate::runtime_ipc::call(&socket,TypedRuntimeCommand::ContactPayment{
+                    operation:api::Command::Query{command_id:command.clone()}}),"S08_C2_QUERY_EXACT_ORIGINAL")?;calls+=1;queried=true;
+            }
+        })?;
+        self.swaps_command_capture(1, target, "native-claim", &command, None)
+    }
+}

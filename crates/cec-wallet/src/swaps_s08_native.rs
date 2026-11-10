@@ -3,6 +3,8 @@
 //! Core fixture data schedules work; protected sole-owner state owns authority.
 use super::*;
 use crate::swap_owner::Command as Swap;
+#[path = "swaps_s08_c2_native.rs"]
+mod c2;
 
 fn identity(root: &Path) -> Check {
     let input = root.join("identity-input.json");
@@ -1171,6 +1173,8 @@ fn native_swaps_s08_phase() {
             "monitor-tick" => run.s08_monitor_tick(target),
             "monitor-successor-activate" => run.s08_c1_monitor(target, true),
             "monitor-successor-reconcile" => run.s08_c1_monitor(target, false),
+            "completion-authorize" => run.c2_authorize(target),
+            "completion-continue" => run.c2_continue(target),
             "monitor-idle" => run.s08_monitor_idle(target),
             "package-activate" => run.s08_activate(),
             "package-import" => {

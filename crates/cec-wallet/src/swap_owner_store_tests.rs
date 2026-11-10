@@ -1523,6 +1523,9 @@ fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
         monitor: None,
         monitor_successor_enrollment: None,
         monitor_successor: None,
+        public_preimage: None,
+        monitor_completion_enrollment: None,
+        monitor_completion: None,
         bitcoin_approval: None,
         bitcoin_reservations: vec![],
         funding: vec![],
@@ -1759,3 +1762,6 @@ fn s08_c1_successor_keeps_original_budget_reopens_and_refuses_conflict_rollback_
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[path = "swaps_s08_c2_proof_tests.rs"]
+mod swaps_s08_c2_proof_tests;

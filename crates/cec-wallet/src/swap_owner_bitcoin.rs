@@ -281,24 +281,64 @@ impl PndrOwnerBackend {
     }
 
     pub(super) fn observed_external_preimage(&mut self, trade: &TradeData) -> Result<Id> {
-        if Self::bitcoin_trade(trade)? {
+        use crate::wallet_store::swap_owner_store::CheckedPublicPreimage;
+        let monitor = self.wallet.store.swap_monitor(&trade.id)?;
+        let (preimage, checked) = if Self::bitcoin_trade(trade)? {
             let (mut adapter, _) = self.bitcoin_external_adapter(trade)?;
             if adapter.observed_preimage().is_none() {
                 adapter.scan_preimages().map_err(external_boundary_error)?;
             }
-            return adapter
+            let preimage = *adapter
                 .observed_preimage()
-                .map(|p| *p.secret())
-                .ok_or(WalletError::RecoveryGuarded);
+                .ok_or(WalletError::RecoveryGuarded)?
+                .secret();
+            let checked = match monitor.as_ref() {
+                Some(monitor) => {
+                    let inputs = self.external_owner_inputs(trade)?;
+                    let crate::swap_owner::ExternalSelection::Bitcoin(selection) = inputs.selection
+                    else {
+                        return Err(WalletError::Network);
+                    };
+                    Some(CheckedPublicPreimage::bitcoin(
+                        trade,
+                        monitor,
+                        &adapter,
+                        full_id(&inputs.selection_pin.sha256_hex)?,
+                        &selection.policy.escrow,
+                    )?)
+                }
+                None => None,
+            };
+            (preimage, checked)
+        } else {
+            let (mut adapter, _, _) = self.external_adapter(trade, false)?;
+            if adapter.observed_preimage().is_none() {
+                adapter.scan_preimages().map_err(external_boundary_error)?;
+            }
+            let preimage = *adapter
+                .observed_preimage()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .secret();
+            let checked = match monitor.as_ref() {
+                Some(monitor) => {
+                    let inputs = self.external_owner_inputs(trade)?;
+                    Some(CheckedPublicPreimage::evm(
+                        trade,
+                        monitor,
+                        &adapter,
+                        full_id(&inputs.selection_pin.sha256_hex)?,
+                    )?)
+                }
+                None => None,
+            };
+            (preimage, checked)
+        };
+        if let Some(checked) = checked {
+            if self.wallet.store.retain_swap_public_preimage(checked)? {
+                self.wallet.refresh_view(&mut self.view)?;
+            }
         }
-        let (mut adapter, _, _) = self.external_adapter(trade, false)?;
-        if adapter.observed_preimage().is_none() {
-            adapter.scan_preimages().map_err(external_boundary_error)?;
-        }
-        adapter
-            .observed_preimage()
-            .map(|p| *p.secret())
-            .ok_or(WalletError::RecoveryGuarded)
+        Ok(preimage)
     }
 
     pub(super) fn bitcoin_swap_command(

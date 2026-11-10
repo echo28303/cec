@@ -617,6 +617,23 @@ impl WalletV2 {
         request: &crate::wallet_store::pndr_send_store::SendRequestData,
         now: u64,
     ) -> Result<()> {
+        let floors = self.pndr_prepare_saved_creation(request, now)?;
+        self.store.pndr_save_contacts(&floors)
+    }
+    /// Observe the same complete signed policies and current anti-rewind
+    /// floors without selecting a new private head or advancing highwater.
+    pub(crate) fn pndr_check_saved_creation(
+        &mut self,
+        request: &crate::wallet_store::pndr_send_store::SendRequestData,
+        now: u64,
+    ) -> Result<()> {
+        self.pndr_prepare_saved_creation(request, now).map(|_| ())
+    }
+    fn pndr_prepare_saved_creation(
+        &mut self,
+        request: &crate::wallet_store::pndr_send_store::SendRequestData,
+        now: u64,
+    ) -> Result<Vec<ContactData>> {
         if now < request.checked_at {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -680,7 +697,7 @@ impl WalletV2 {
         {
             return Err(WalletError::Artifact);
         }
-        self.pndr_validate_current_set(&policies, &sender, now)
+        self.pndr_prepare_current_set(&policies, &sender, now)
     }
     /// Prepare all distinct contact floors at one captured boundary time before
     /// the existing atomic update. A bad later policy cannot advance an earlier
@@ -691,6 +708,15 @@ impl WalletV2 {
         sender: &CheckedReceivingPolicy,
         now: u64,
     ) -> Result<()> {
+        let floors = self.pndr_prepare_current_set(recipients, sender, now)?;
+        self.store.pndr_save_contacts(&floors)
+    }
+    fn pndr_prepare_current_set(
+        &mut self,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        now: u64,
+    ) -> Result<Vec<ContactData>> {
         if recipients.len() > cec_nam::note::OUTPUTS {
             return Err(WalletError::Request);
         }
@@ -711,7 +737,7 @@ impl WalletV2 {
             .values()
             .map(|p| self.pndr_prepare_current_creation(p, now))
             .collect::<Result<Vec<_>>>()?;
-        self.store.pndr_save_contacts(&floors)
+        Ok(floors)
     }
     /// Controlled enforcing-boundary injection against retained real contact
     /// rows. No signed policy or floor is mutated in durable state.

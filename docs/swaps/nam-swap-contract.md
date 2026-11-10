@@ -627,6 +627,65 @@ remain unchanged. `prepare-c1 --root ROOT --roles FILE` completes offline select
 its remaining time after normal stop and exact-original reconciliation. It does
 not repeat capture, recovery/FENCE, activation, Fund or Carol's BTC Claim.
 
+S08-C2 separates authenticated public-preimage knowledge from native proof
+dispatch. An opaque checked association comes from the original external
+adapter and protected journal, and binds the trade, signed terms, native
+context, condition, preimage digest, C/N and original Claim command. The wallet
+store audits it on reopen and includes it in recovery snapshots. Missing,
+crossed or rolled-back evidence refuses; a caller flag, raw preimage or generic
+exposure marker supplies no permission. Known public evidence remains retained
+through source outage or reorg, independently of current financial checks.
+
+The shared proof-validation, preparation and release decision applies the
+signed first-reveal cutoff to new disclosure. A checked already-public
+preimage does not introduce that disclosure. Independent request sender and
+recipient policies, current owner/publication authority, monitor/completion
+authority, funded services, native capacity, C/N and original reservations
+remain binding. Actual dispatch is recorded only by the existing dispatch
+path; an already dispatched or uncertain original cannot authorize a second
+proof. Saved-policy status checks are read-only; financial paths still commit
+the checked policy floors.
+
+For the exact C1-admitted request, metadata-only `MonitorPublicKnowledge`
+establishes any missing association from original authenticated evidence.
+`MonitorComplete` separately enrolls C2 authority bound to that fact, the
+original request/intent and C1 grant/progress, recovered writer epoch and
+prospective supplement. It leaves the captured enrollment, expired C1 grant,
+original three/effective four ticks and financial data intact. Its enrollment
+and current state join through store audit and recovery snapshots. It cannot
+admit a new Claim or renew saved request policies.
+
+`prepare-c2 --root ROOT --roles FILE` freezes the reviewed SDK and mandatory
+current supplemental auditor alongside the enrolled primary archive verifier.
+`resume-c2 --root ROOT` persists a distinct boot/clock-bound 7,200-second
+supplement immediately before retained services restart, reserving 600 seconds
+for cleanup and ending effects at 6,600 seconds. Fresh services validate the
+original request and completion authority before exact-original `Continue`.
+An explicit `retry-c2` retains that same clock and operation after normal stop
+and reconciliation. The remaining-tail forecast is 2,500 action seconds plus
+600 cleanup seconds. No admission tick, capture, FENCE, Fund or external Claim
+is repeated. The implementation reuses the existing journal and wallet
+namespaces rather than adding an external-history subsystem.
+
+An already checked public fact is reused after a fresh audited owner query;
+the fixture does not repeat its external scan. `MonitorComplete` has a finite
+300-second actor reply wait (602 seconds for the client including a queue wave),
+covering the measured 197-second synchronous validation. Other Swap waits and
+all C2 financial/authority deadlines remain unchanged. A lost metadata reply
+requires exact grant reconciliation; it is no evidence of absent authority or
+financial completion. An append-only C2 execution correction can select a
+corrected CLI/SDK/current auditor while binding the original selection and
+consumed C2 supplement; it creates no further allowance or grant.
+
+After an accepted Continue, an empty exact-original Query timeout is a bounded
+observation, not another financial request or a refusal. The fixture retains
+the original transaction identity and continues read-only queries; it stops on
+actual refusal/guarded failure, the original parent or 15 minutes without
+progress. Uncertainty from Continue itself remains a stop condition. This does
+not override dispatch history: a stopped original with a dispatch mark and no
+outbox cannot reconstruct its discarded in-memory proof work, even when zero
+workers started. Existing special proof recovery does not cover Swap Claim.
+
 ## Selected S04 local scope and evidence boundary
 
 S04 selects only these exact roots beneath the retained swaps worktree:

@@ -147,26 +147,18 @@ impl SuccessorGrant {
             .iter()
             .all(|id| *id != [0; 32])
     }
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/monitor-successor/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
     pub(crate) fn local_remaining(&self) -> Option<std::time::Duration> {
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
-        if boot.trim() != self.boot_id
-            || unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } != 0
-            || clock.tv_sec < 0
-            || clock.tv_nsec < 0
-        {
-            return None;
-        }
-        let now = (clock.tv_sec as u64)
-            .checked_mul(1_000_000_000)?
-            .checked_add(clock.tv_nsec as u64)?;
-        if now < self.started_monotonic_ns {
-            return None;
-        }
-        self.action_deadline_monotonic_ns
-            .checked_sub(now)
-            .filter(|ns| *ns > 0)
-            .map(std::time::Duration::from_nanos)
+        local_remaining(
+            &self.boot_id,
+            self.started_monotonic_ns,
+            self.action_deadline_monotonic_ns,
+        )
     }
     pub(crate) fn check_original(&self, original: &MonitorData) -> Result<()> {
         if !self.valid()
@@ -185,6 +177,94 @@ impl SuccessorGrant {
         }
         Ok(())
     }
+}
+/// Prospective completion of one already admitted request. This cannot admit
+/// another monitor tick, choose inputs, or replace the original C1 history.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionGrant {
+    pub c1_progress_digest: Id,
+    pub c1_grant_digest: Id,
+    pub request_digest: Id,
+    pub intent_digest: Id,
+    pub public_preimage_digest: Id,
+    pub authority: RecoveredAuthority,
+    pub supplement: Id,
+    pub boot_id: String,
+    pub started_monotonic_ns: u64,
+    pub action_deadline_monotonic_ns: u64,
+    pub bounds: Bounds,
+}
+impl CompletionGrant {
+    pub fn valid(&self) -> bool {
+        self.bounds.valid()
+            && self.bounds.deadline_unix - self.bounds.start_unix <= 6600
+            && self.authority.generation > 1
+            && !self.boot_id.is_empty()
+            && self.boot_id.len() <= 64
+            && self.action_deadline_monotonic_ns > self.started_monotonic_ns
+            && self.action_deadline_monotonic_ns - self.started_monotonic_ns <= 6_600_000_000_000
+            && [
+                self.c1_progress_digest,
+                self.c1_grant_digest,
+                self.request_digest,
+                self.intent_digest,
+                self.public_preimage_digest,
+                self.authority.wallet,
+                self.authority.pair,
+                self.authority.session,
+                self.supplement,
+            ]
+            .iter()
+            .all(|id| *id != [0; 32])
+    }
+    pub(crate) fn local_remaining(&self) -> Option<std::time::Duration> {
+        local_remaining(
+            &self.boot_id,
+            self.started_monotonic_ns,
+            self.action_deadline_monotonic_ns,
+        )
+    }
+    pub(crate) fn check_c1(&self, c1: &MonitorData) -> Result<()> {
+        let previous = c1.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        if !self.valid()
+            || c1.completion.is_some()
+            || !c1.issued
+            || c1.mode == Mode::Revoked
+            || self.c1_progress_digest != c1.progress_digest()?
+            || self.c1_grant_digest != previous.digest()?
+            || self.authority != previous.authority
+            || self.bounds.start_unix < previous.bounds.deadline_unix
+            || self.bounds.max_height > previous.bounds.max_height
+            || self.bounds.max_ticks != previous.bounds.max_ticks
+            || self.bounds.poll_seconds != previous.bounds.poll_seconds
+            || self.bounds.max_backoff_seconds != previous.bounds.max_backoff_seconds
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+}
+fn local_remaining(boot_id: &str, started: u64, deadline: u64) -> Option<std::time::Duration> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    if boot.trim() != boot_id
+        || unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } != 0
+        || clock.tv_sec < 0
+        || clock.tv_nsec < 0
+    {
+        return None;
+    }
+    let now = (clock.tv_sec as u64)
+        .checked_mul(1_000_000_000)?
+        .checked_add(clock.tv_nsec as u64)?;
+    if now < started {
+        return None;
+    }
+    deadline
+        .checked_sub(now)
+        .filter(|ns| *ns > 0)
+        .map(std::time::Duration::from_nanos)
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -206,6 +286,8 @@ pub(crate) struct MonitorData {
     pub native_command: Id,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successor: Option<SuccessorGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<CompletionGrant>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
@@ -232,6 +314,7 @@ impl MonitorData {
             policy_digest,
             native_command,
             successor: None,
+            completion: None,
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -258,6 +341,14 @@ impl MonitorData {
                 return Err(WalletError::History);
             }
         }
+        if self.completion.as_ref().is_some_and(|grant| {
+            !grant.valid()
+                || self.successor.is_none()
+                || grant.bounds.max_ticks != self.policy.bounds.max_ticks
+                || grant.bounds.max_height > self.policy.bounds.max_height
+        }) {
+            return Err(WalletError::History);
+        }
         let bounds = self.action_bounds();
         if self.schema != "cec-swap-monitor-v1"
             || self.trade != self.policy.trade
@@ -269,6 +360,9 @@ impl MonitorData {
             || self.last_check_unix.is_some_and(|t| {
                 (t < self.policy.bounds.start_unix || t >= self.policy.bounds.deadline_unix)
                     && (t < bounds.start_unix || t >= bounds.deadline_unix)
+                    && self.successor.as_ref().is_none_or(|grant| {
+                        t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
+                    })
             })
             || self.last_check_unix.is_some() != self.last_verified_height.is_some()
             || self.consecutive_failures > self.ticks
@@ -282,6 +376,7 @@ impl MonitorData {
             && self.policy_digest == other.policy_digest
             && self.native_command == other.native_command
             && self.successor == other.successor
+            && self.completion == other.completion
     }
     pub(crate) fn check_original_operation(
         &self,
@@ -317,9 +412,25 @@ impl MonitorData {
         ))
     }
     pub(crate) fn action_bounds(&self) -> &Bounds {
-        self.successor
+        self.completion
             .as_ref()
-            .map_or(&self.policy.bounds, |grant| &grant.bounds)
+            .map(|grant| &grant.bounds)
+            .or_else(|| self.successor.as_ref().map(|grant| &grant.bounds))
+            .unwrap_or(&self.policy.bounds)
+    }
+    pub(crate) fn local_action_remaining(&self) -> Option<std::time::Duration> {
+        match (&self.completion, &self.successor) {
+            (Some(grant), _) => grant.local_remaining(),
+            (None, Some(grant)) => grant.local_remaining(),
+            (None, None) => Some(std::time::Duration::MAX),
+        }
+    }
+    pub(crate) fn complete_request(&self, grant: CompletionGrant) -> Result<Self> {
+        grant.check_c1(self)?;
+        let mut row = self.clone();
+        row.next_due_unix = grant.bounds.start_unix;
+        row.completion = Some(grant);
+        Ok(row)
     }
     pub(crate) fn succeed(&self, grant: SuccessorGrant) -> Result<Self> {
         grant.check_original(self)?;
@@ -332,16 +443,14 @@ impl MonitorData {
     /// unchanged action bounds, but pause/revocation forbids further dispatch.
     pub(crate) fn permits_action(&self, now: u64, height: u64) -> bool {
         self.mode == Mode::Enabled
-            && self
-                .successor
-                .as_ref()
-                .is_none_or(|grant| grant.local_remaining().is_some())
+            && self.local_action_remaining().is_some()
             && now >= self.action_bounds().start_unix
             && now < self.action_bounds().deadline_unix
             && height <= self.action_bounds().max_height
     }
     pub(crate) fn due(&self, now: u64, height: u64) -> bool {
-        self.permits_action(now, height)
+        self.completion.is_none()
+            && self.permits_action(now, height)
             && self.ticks < self.policy.bounds.max_ticks
             && now >= self.next_due_unix
     }
@@ -578,5 +687,98 @@ mod tests {
         assert!(uncertain.may_issue_original(false, None).is_err());
         assert!(!uncertain.may_issue_original(true, None).unwrap());
         assert!(!uncertain.may_issue_original(false, Some([24; 32])).unwrap());
+    }
+    #[test]
+    fn completion_binds_frozen_c1_and_never_admits_another_tick() {
+        let mut policy = policy();
+        policy.bounds.max_ticks = 64;
+        let mut original = MonitorData::new(policy, [19; 32]).unwrap();
+        for now in [100, 110, 120] {
+            original.begin_tick(now, 40).unwrap();
+            original.complete(Observation::Waiting);
+        }
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) },
+            0
+        );
+        let start = clock.tv_sec as u64 * 1_000_000_000 + clock.tv_nsec as u64;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let c1grant = SuccessorGrant {
+            original_policy_digest: original.policy_digest,
+            original_progress_digest: original.progress_digest().unwrap(),
+            native_command: original.native_command,
+            escrow: [20; 32],
+            consumption: [21; 32],
+            fee_note: [22; 32],
+            fee_nullifier: [23; 32],
+            authority: RecoveredAuthority {
+                wallet: [24; 32],
+                pair: [25; 32],
+                generation: 2,
+                session: [26; 32],
+            },
+            supplement: [27; 32],
+            boot_id: boot.clone(),
+            started_monotonic_ns: start,
+            action_deadline_monotonic_ns: start + 6_600_000_000_000,
+            bounds: Bounds {
+                start_unix: 1000,
+                deadline_unix: 7600,
+                ..original.policy.bounds.clone()
+            },
+        };
+        let mut c1 = original.succeed(c1grant.clone()).unwrap();
+        c1.begin_tick(1000, 40).unwrap();
+        c1.issued = true;
+        let before = serde_json::to_vec(&c1).unwrap();
+        let grant = CompletionGrant {
+            c1_progress_digest: c1.progress_digest().unwrap(),
+            c1_grant_digest: c1grant.digest().unwrap(),
+            request_digest: [28; 32],
+            intent_digest: [29; 32],
+            public_preimage_digest: [30; 32],
+            authority: c1grant.authority.clone(),
+            supplement: [31; 32],
+            boot_id: boot,
+            started_monotonic_ns: start,
+            action_deadline_monotonic_ns: start + 6_600_000_000_000,
+            bounds: Bounds {
+                start_unix: 7600,
+                deadline_unix: 14200,
+                ..c1grant.bounds.clone()
+            },
+        };
+        let mut completed = c1.complete_request(grant.clone()).unwrap();
+        assert_eq!(completed.ticks, 4);
+        assert_eq!(original.ticks, 3);
+        assert_eq!(serde_json::to_vec(&c1).unwrap(), before);
+        assert!(completed.permits_action(7600, 40));
+        assert!(!c1.permits_action(7600, 40));
+        assert_eq!(completed.action_bounds().deadline_unix, 14200);
+        assert!(!completed.due(7600, 40));
+        assert!(completed.begin_tick(7600, 40).is_err());
+        assert!(!completed.permits_action(14200, 40));
+        completed.set_mode(Mode::Paused).unwrap();
+        assert!(!completed.permits_action(7600, 40));
+        completed.set_mode(Mode::Revoked).unwrap();
+        assert!(completed.set_mode(Mode::Enabled).is_err());
+        for field in 0..4 {
+            let mut crossed = grant.clone();
+            match field {
+                0 => crossed.c1_progress_digest[0] ^= 1,
+                1 => crossed.c1_grant_digest[0] ^= 1,
+                2 => crossed.authority.session[0] ^= 1,
+                _ => crossed.bounds.max_ticks += 1,
+            }
+            assert!(c1.complete_request(crossed).is_err());
+        }
+        let mut never_admitted = c1.clone();
+        never_admitted.issued = false;
+        assert!(never_admitted.complete_request(grant.clone()).is_err());
+        assert!(original.complete_request(grant).is_err());
     }
 }

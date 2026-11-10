@@ -205,6 +205,30 @@ fn check_funding_release_time(
     Ok(())
 }
 impl PndrProofIntent {
+    /// Preparation-only fixture. It uses the actual saved creation and view;
+    /// no worker or monetary proof can be inferred from this test constructor.
+    #[cfg(test)]
+    pub(crate) fn component_from_request(
+        view: &VerifiedIncremental,
+        request: &IntentData,
+        saved: &SendRequestData,
+    ) -> Self {
+        Self {
+            request: request.clone(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            context: view.network_descriptor().nam_context().clone(),
+            artifacts: view.network_descriptor().nam_artifacts(),
+            fee: saved.fee,
+            genesis: view.genesis_hash(),
+            signing_deadline: None,
+            supply: saved.supply.clone(),
+            contribution: saved.contribution.clone(),
+            authority_seed: None,
+            swap: None,
+        }
+    }
+
     pub(crate) fn prove_current(self, crypto: &NativeCrypto) -> Result<PndrProofResult> {
         if self.signing_deadline.is_none() {
             return Err(WalletError::RecoveryGuarded);
@@ -1492,6 +1516,44 @@ impl WalletV2 {
         Ok(Some(row.action_bounds().deadline_unix))
     }
 
+    /// Public knowledge and actual native dispatch are distinct facts. Only
+    /// the exact durable association from an authenticated external adapter
+    /// removes the first-disclosure deadline; all other guards stay independent.
+    pub(crate) fn pndr_claim_reveal_deadline(
+        &mut self,
+        view: &VerifiedIncremental,
+        command: Id,
+        trusted_now: u64,
+    ) -> Result<Option<u64>> {
+        let request = self
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let Some(plan) = request.swap.as_ref().filter(|plan| plan.branch == 2) else {
+            return Ok(None);
+        };
+        let trade = self.store.swap_trade(&plan.trade)?;
+        let (approval, _) = trade.restore(
+            &crate::swap_owner::native_context(view)?,
+            self.nam_owner()?.bytes(),
+        )?;
+        // Reading an existing crossed/malformed association is always a hard
+        // refusal; it cannot degrade to the still-private fallback.
+        if self.store.swap_public_preimage(&command)?.is_some() {
+            return Ok(None);
+        }
+        if self.store.swap_exposed(&command)? {
+            return Ok(None);
+        }
+        approval
+            .check_new_reveal(approval.intent(), trusted_now)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        Ok(Some(
+            approval
+                .reveal_before()
+                .map_err(|_| WalletError::RecoveryGuarded)?,
+        ))
+    }
     /// Before dispatching a proof worker, re-read the durable policy/floors and
     /// restrict its signing deadline to the remaining authenticated lifetime.
     /// The owner must prevent contact mutations until the result is reconciled.
@@ -1502,6 +1564,9 @@ impl WalletV2 {
         trusted_now: u64,
         deadline: std::time::Instant,
     ) -> Result<()> {
+        // Validation may publish contact floors or await currentness. Keep
+        // every absolute lifetime anchored before that work, never after it.
+        let checked_at = std::time::Instant::now();
         self.pndr_check_proof_intent(view, intent, trusted_now)?;
         let request = self
             .store
@@ -1513,7 +1578,7 @@ impl WalletV2 {
             .checked_sub(trusted_now)
             .filter(|n| *n > 0)
             .ok_or(WalletError::RecoveryGuarded)?;
-        let mut policy_deadline = std::time::Instant::now()
+        let mut policy_deadline = checked_at
             .checked_add(Duration::from_secs(remaining))
             .ok_or(WalletError::Limit)?;
         if let Some(monitor_until) =
@@ -1524,7 +1589,7 @@ impl WalletV2 {
                 .filter(|seconds| *seconds > 0)
                 .ok_or(WalletError::RecoveryGuarded)?;
             policy_deadline = policy_deadline.min(
-                std::time::Instant::now()
+                checked_at
                     .checked_add(Duration::from_secs(remaining))
                     .ok_or(WalletError::Limit)?,
             );
@@ -1532,30 +1597,18 @@ impl WalletV2 {
         if std::time::Instant::now() >= deadline {
             return Err(WalletError::RecoveryGuarded);
         }
-        if let Some(plan) = &request.swap {
-            if plan.branch()? == cec_nam::swap::Branch::Claim
-                && !self.store.swap_exposed(&intent.request.id)?
-            {
-                let trade = self.store.check_swap_reservation(&intent.request, plan)?;
-                let (approval, _) = trade.restore(
-                    &crate::swap_owner::native_context(view)?,
-                    self.nam_owner()?.bytes(),
-                )?;
-                approval
-                    .check_new_reveal(approval.intent(), trusted_now)
-                    .map_err(|_| WalletError::RecoveryGuarded)?;
-                let remaining = approval
-                    .reveal_before()
-                    .map_err(|_| WalletError::RecoveryGuarded)?
-                    .checked_sub(trusted_now)
-                    .filter(|n| *n > 0)
-                    .ok_or(WalletError::RecoveryGuarded)?;
-                policy_deadline = policy_deadline.min(
-                    std::time::Instant::now()
-                        .checked_add(Duration::from_secs(remaining))
-                        .ok_or(WalletError::Limit)?,
-                );
-            }
+        if let Some(reveal_before) =
+            self.pndr_claim_reveal_deadline(view, intent.request.id, trusted_now)?
+        {
+            let remaining = reveal_before
+                .checked_sub(trusted_now)
+                .filter(|n| *n > 0)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            policy_deadline = policy_deadline.min(
+                checked_at
+                    .checked_add(Duration::from_secs(remaining))
+                    .ok_or(WalletError::Limit)?,
+            );
         }
         if let Some(supply) = &intent.supply {
             let signer: Id = hex::decode(&supply.signer_hex)
@@ -1586,8 +1639,21 @@ impl WalletV2 {
             };
             intent.authority_seed = Some(self.store.nam_authority_seed(purpose, signer)?);
         }
-        intent.signing_deadline = Some(deadline.min(policy_deadline));
+        let signing_deadline = deadline.min(policy_deadline);
+        if std::time::Instant::now() >= signing_deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        intent.signing_deadline = Some(signing_deadline);
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn pndr_test_check_proof_intent(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        intent: &PndrProofIntent,
+        trusted_now: u64,
+    ) -> Result<()> {
+        self.pndr_check_proof_intent(view, intent, trusted_now)
     }
     fn pndr_check_proof_intent(
         &mut self,
@@ -1611,6 +1677,13 @@ impl WalletV2 {
             || intent.genesis != view.genesis_hash()
             || !request.matches_intent(&intent.request)?
             || self.store.pndr_outbox(&intent.request.id)?.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Protective knowledge never supplies reproof authority. A dispatched
+        // Claim without its result keeps the existing uncertainty/refusal path.
+        if request.swap.as_ref().is_some_and(|plan| plan.branch == 2)
+            && self.pndr_owner_proof_dispatched(intent.request.id)?
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1642,19 +1715,12 @@ impl WalletV2 {
                 approval
                     .check_new_funding(approval.intent(), trusted_now)
                     .map_err(|_| WalletError::RecoveryGuarded)?;
-            } else if plan.branch()? == cec_nam::swap::Branch::Claim
-                && !self.store.swap_exposed(&intent.request.id)?
-            {
-                approval
-                    .check_new_reveal(approval.intent(), trusted_now)
-                    .map_err(|_| WalletError::RecoveryGuarded)?;
-                if view.spend(&trade.consumption).map_err(history)?.is_some() {
-                    return Err(WalletError::RecoveryGuarded);
-                }
             } else if view.spend(&trade.consumption).map_err(history)?.is_some() {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
+        self.pndr_claim_reveal_deadline(view, intent.request.id, trusted_now)?;
+        self.pndr_swap_monitor_deadline(view, intent.request.id, &|| Ok(trusted_now))?;
         if let Some(c) = &request.contribution {
             Self::pndr_check_contribution_target(view, &c.request)?;
         }
@@ -2137,6 +2203,13 @@ impl WalletV2 {
         // A monitor's independent bound also crosses the existing final
         // ESCAPE/socket-write clock guards. This never renews signed terms.
         let mut funding_before = self.pndr_swap_monitor_deadline(view, command, trusted_now)?;
+        if let Some(reveal_before) =
+            self.pndr_claim_reveal_deadline(view, command, trusted_now()?)?
+        {
+            funding_before =
+                Some(funding_before.map_or(reveal_before, |bound| bound.min(reveal_before)));
+            check_funding_release_time(funding_before, trusted_now)?;
+        }
         if let Some(plan) = &request.swap {
             let trade = self.store.check_swap_reservation(&intent, plan)?;
             let (approval, _) = trade.restore(

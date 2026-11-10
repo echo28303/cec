@@ -3646,6 +3646,9 @@ impl PndrOwnerBackend {
         })
     }
     fn check_monitor_successor(&mut self, row: &crate::swap_monitor::MonitorData) -> Result<()> {
+        if row.completion.is_some() {
+            return self.check_monitor_completion(row);
+        }
         let Some(grant) = &row.successor else {
             return Ok(());
         };
@@ -3695,6 +3698,217 @@ impl PndrOwnerBackend {
             return Err(WalletError::RecoveryGuarded);
         }
         Ok(())
+    }
+    fn check_monitor_completion(&mut self, row: &crate::swap_monitor::MonitorData) -> Result<()> {
+        let grant = row
+            .completion
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if grant.authority != self.recovered_monitor_authority()?
+            || grant.local_remaining().is_none()
+            || self
+                .config
+                .observation_deadline
+                .is_none_or(|deadline| deadline <= Instant::now())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let path =
+            std::env::var_os("CEC_SWAPS_S08_C2_SUPPLEMENT").ok_or(WalletError::RecoveryGuarded)?;
+        let metadata = std::fs::metadata(&path).map_err(|_| WalletError::RecoveryGuarded)?;
+        if !metadata.is_file() || metadata.len() > 65536 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let raw = std::fs::read(path).map_err(|_| WalletError::RecoveryGuarded)?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
+        let expected = &value["expected"];
+        let previous = row.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let trade = self.wallet.store.swap_trade(&row.trade)?;
+        if <Id>::from(Sha256::digest(&raw)) != grant.supplement
+            || value["schema"] != "cec-swaps-s08-c2-local-supplement-v1"
+            || value["start_unix"].as_u64() != Some(grant.bounds.start_unix)
+            || value["action_deadline_unix"].as_u64() != Some(grant.bounds.deadline_unix)
+            || value["started_monotonic_ns"].as_u64() != Some(grant.started_monotonic_ns)
+            || value["action_deadline_monotonic_ns"].as_u64()
+                != Some(grant.action_deadline_monotonic_ns)
+            || value["boot_id"].as_str() != Some(grant.boot_id.as_str())
+            || expected["trade_id_hex"].as_str() != Some(hex::encode(row.trade).as_str())
+            || expected["command_id_hex"].as_str() != Some(hex::encode(row.policy.command).as_str())
+            || expected["native_command_hex"].as_str()
+                != Some(hex::encode(row.native_command).as_str())
+            || expected["original_policy_digest_hex"].as_str()
+                != Some(hex::encode(row.policy_digest).as_str())
+            || expected["approval_id_hex"].as_str() != Some(hex::encode(trade.approval).as_str())
+            || expected["owner_hex"].as_str() != Some(hex::encode(trade.owner).as_str())
+            || expected["escrow_hex"].as_str() != Some(hex::encode(trade.escrow).as_str())
+            || expected["consumption_hex"].as_str() != Some(hex::encode(trade.consumption).as_str())
+            || expected["original_bob_fee_nullifier_hex"].as_str()
+                != Some(hex::encode(previous.fee_nullifier).as_str())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    fn check_original_preproof_reservation(
+        &mut self,
+        row: &crate::swap_monitor::MonitorData,
+    ) -> Result<()> {
+        let operation = self
+            .wallet
+            .store
+            .pndr_workflow_operation(&row.policy.command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        row.check_original_operation(&operation, self.contact.own_root)?;
+        if !row.issued
+            || self
+                .wallet
+                .pndr_owner_proof_dispatched(row.native_command)?
+            || self
+                .wallet
+                .store
+                .pndr_outbox(&row.native_command)?
+                .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let request = self
+            .wallet
+            .store
+            .pndr_send_request(&row.native_command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let plan = request.swap.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let intent = self.wallet.store.intent_data(&row.native_command)?;
+        let trade = self.wallet.store.check_swap_reservation(&intent, plan)?;
+        let previous = row.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        if intent.inputs != vec![previous.fee_nullifier]
+            || self
+                .view
+                .spend(&trade.consumption)
+                .map_err(|_| WalletError::History)?
+                .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let note = self
+            .wallet
+            .store
+            .nam_note(&previous.fee_nullifier)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if note.commitment != previous.fee_note {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for nf in &intent.inputs {
+            if self
+                .view
+                .spend(nf)
+                .map_err(|_| WalletError::History)?
+                .is_some()
+                || self
+                    .wallet
+                    .store
+                    .lock_data(nf)?
+                    .is_none_or(|lock| lock.original != row.native_command)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        // Rebuild only the original saved witnesses. This does not select new
+        // inputs or dispatch a proof; it refuses a stale root or crossed lock.
+        drop(
+            self.wallet
+                .pndr_rebuild_nam_inputs(&mut self.view, &intent)?,
+        );
+        Ok(())
+    }
+    fn associate_monitor_public_knowledge(&mut self, trade: Id) -> Result<RuntimeResponse> {
+        if self.frozen() || self.owner_recovery.is_some() {
+            return Err(WalletError::Busy);
+        }
+        self.wallet.store.check_native_writable()?;
+        let retained = self.wallet.store.swap_trade(&trade)?;
+        self.observed_external_preimage(&retained)?;
+        let row = self
+            .wallet
+            .store
+            .swap_monitor(&trade)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        self.wallet
+            .store
+            .swap_public_preimage(&row.native_command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        self.monitor_response(&row)
+    }
+    fn complete_swap_monitor(
+        &mut self,
+        trade: Id,
+        grant: crate::swap_monitor::CompletionGrant,
+    ) -> Result<RuntimeResponse> {
+        if self.frozen() || self.policy.paused || self.owner_recovery.is_some() {
+            return Err(WalletError::Busy);
+        }
+        let c1 = self
+            .wallet
+            .store
+            .swap_monitor_successor(&trade)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        grant.check_c1(&c1)?;
+        let row = if let Some(row) = self.wallet.store.swap_monitor_completion(&trade)? {
+            if row.completion.as_ref() != Some(&grant) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            row
+        } else {
+            c1.complete_request(grant)?
+        };
+        self.check_monitor_completion(&row)?;
+        if !row.permits_action(self.services.trusted_now()?, self.view.height()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let deadline =
+            history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+        self.services
+            .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
+        if !self.reconcile_monitor_original(&row)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let now = self.services.trusted_now()?;
+        let creation = self
+            .wallet
+            .store
+            .pndr_send_request(&row.native_command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        self.wallet.pndr_validate_saved_creation(&creation, now)?;
+        self.wallet.refresh_view(&mut self.view)?;
+        self.check_original_preproof_reservation(&row)?;
+        if self
+            .wallet
+            .store
+            .swap_public_preimage(&row.native_command)?
+            .is_none()
+            || self
+                .wallet
+                .pndr_claim_reveal_deadline(&self.view, row.native_command, now)?
+                .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let capacity = self.services.preflight_full_workflow(
+            &mut self.wallet,
+            row.native_command,
+            self.services.send_publication_bound(),
+        )?;
+        if !capacity.service_credit_authorization_verified {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_monitor_completion(&row)?;
+        self.persist_swap_monitor(&row)?;
+        let mut response = self.monitor_response(&row)?;
+        response.swap.as_mut().ok_or(WalletError::Artifact)?["monitor"]["service_authority"] = serde_json::json!({
+            "required_until_unix":self.services.config.required_until,"verified_at_unix":self.services.trusted_now()?,
+            "service_credit_authorization_verified":true,"native_publications_observed":capacity.native_publications_observed,
+            "native_publications_planned":capacity.native_publications_planned});
+        Ok(response)
     }
     fn reconcile_monitor_original(
         &mut self,
@@ -3857,12 +4071,9 @@ impl PndrOwnerBackend {
             .filter(|seconds| *seconds > 0)
             .ok_or(WalletError::RecoveryGuarded)?;
         let remaining = row
-            .successor
-            .as_ref()
-            .and_then(|grant| grant.local_remaining())
-            .map_or(Duration::from_secs(remaining), |local| {
-                local.min(Duration::from_secs(remaining))
-            });
+            .local_action_remaining()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .min(Duration::from_secs(remaining));
         let deadline = Instant::now()
             .checked_add(remaining)
             .ok_or(WalletError::Limit)?;
@@ -3949,6 +4160,45 @@ impl PndrOwnerBackend {
             .spend(&trade.consumption)
             .map_err(|_| WalletError::History)?;
         let original_outbox = self.wallet.store.pndr_outbox(&row.native_command)?;
+        let c1 = self.wallet.store.swap_monitor_successor(&row.trade)?;
+        let binding_digests = self
+            .wallet
+            .store
+            .swap_claim_binding_digests(&row.native_command)?;
+        let fact = self
+            .wallet
+            .store
+            .swap_public_preimage(&row.native_command)?;
+        let exposed = self.wallet.store.swap_exposed(&row.native_command)?;
+        let proof_dispatched = self
+            .wallet
+            .pndr_owner_proof_dispatched(row.native_command)?;
+        let now = self.services.trusted_now()?;
+        let public_preimage_eligibility = serde_json::json!({
+            "classification":if fact.is_some(){"verified_public"}else if exposed{"native_dispatch_recorded"}else{"new_disclosure"},
+            "fact_digest_hex":fact.as_ref().map(|fact|fact.digest().map(hex::encode)).transpose()?,
+            "trade_id_hex":hex::encode(row.trade),"native_command_hex":hex::encode(row.native_command),
+            "condition_hex":hex::encode(approval.intent().condition),"escrow_hex":hex::encode(trade.escrow),
+            "consumption_hex":hex::encode(trade.consumption),"first_reveal_before_unix":first_reveal_before_unix,
+            "new_disclosure":fact.is_none()&&!exposed,"proof_dispatched":proof_dispatched,
+            "reveal_boundary_permits":fact.is_some()||exposed||now<first_reveal_before_unix});
+        let creation = self.wallet.store.pndr_send_request(&row.native_command)?;
+        let saved_policy_lifetimes = if let Some(creation) = creation.as_ref() {
+            let valid = self.wallet.pndr_check_saved_creation(creation, now).is_ok();
+            Some(
+                serde_json::json!({"sender_until_unix":creation.sender_until,
+                "recipient_until_unix":creation.legs.iter().map(|leg|leg.recipient.until).collect::<Vec<_>>(),
+                "verified_at_unix":now,"valid":valid}),
+            )
+        } else {
+            None
+        };
+        let reservations_valid = if creation.is_some() {
+            Some(self.check_original_preproof_reservation(row).is_ok())
+        } else {
+            None
+        };
+
         let monitor = serde_json::json!({
             "policy_digest_hex":hex::encode(row.policy_digest),
             "original_progress_digest_hex":hex::encode(original.progress_digest()?),
@@ -3956,6 +4206,17 @@ impl PndrOwnerBackend {
             "original_deadline_unix":original.policy.bounds.deadline_unix,
             "first_reveal_before_unix":first_reveal_before_unix,
             "successor":row.successor,
+            "completion":row.completion,
+            "c1_progress_digest_hex":c1.as_ref().map(|row|row.progress_digest().map(hex::encode)).transpose()?,
+            "c1_grant_digest_hex":c1.as_ref().and_then(|row|row.successor.as_ref()).map(|grant|grant.digest().map(hex::encode)).transpose()?,
+            "request_digest_hex":binding_digests.as_ref().map(|(request,_)|hex::encode(request)),
+            "intent_digest_hex":binding_digests.as_ref().map(|(_,intent)|hex::encode(intent)),
+            "public_preimage_eligibility":public_preimage_eligibility,
+            "saved_policy_lifetimes":saved_policy_lifetimes,
+            "reservations_valid":reservations_valid,
+            "proof_dispatched":proof_dispatched,
+            "service_authority":{"required_until_unix":self.services.config.required_until,"verification":"not_run"},
+
             "successor_authority":successor_authority,
             "successor_fee_notes":successor_fee_notes,
             "escrow_hex":hex::encode(trade.escrow),
@@ -4212,6 +4473,13 @@ impl PndrOwnerBackend {
                 grant,
                 trade_id_hex,
             } => self.succeed_swap_monitor(full_id(&trade_id_hex)?, grant),
+            Swap::MonitorPublicKnowledge { trade_id_hex } => {
+                self.associate_monitor_public_knowledge(full_id(&trade_id_hex)?)
+            }
+            Swap::MonitorComplete {
+                trade_id_hex,
+                grant,
+            } => self.complete_swap_monitor(full_id(&trade_id_hex)?, grant),
             Swap::MonitorSet { trade_id_hex, mode } => {
                 self.set_swap_monitor(full_id(&trade_id_hex)?, mode)
             }
@@ -4428,6 +4696,11 @@ impl PndrOwnerBackend {
                 if operation.swap().is_none() {
                     return Err(WalletError::Request);
                 }
+                self.wallet.pndr_claim_reveal_deadline(
+                    &self.view,
+                    operation.native_command,
+                    self.services.trusted_now()?,
+                )?;
                 let has_outbox = self
                     .wallet
                     .store

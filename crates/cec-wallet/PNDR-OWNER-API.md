@@ -690,6 +690,27 @@ separately authorizes only the exact Claim payout's 39-CEC onward payment plus
 fee 1. Completion after the original policy's expiry requires this additional
 owner authorization; recovery and ordinary enrollment never create it.
 
+The separately authorized S08-C2 path adds metadata-only
+`MonitorPublicKnowledge { trade_id_hex }` and
+`MonitorComplete { trade_id_hex, grant }`. The first checks the original
+external adapter/journal evidence and retains its association with the exact
+trade, terms/native context, condition, digest, C/N and admitted Claim. It
+accepts no caller-supplied secret or public flag. The second enrolls separate
+completion authority for that same request, binding the checked fact,
+request/intent, C1 grant/progress, recovered writer epoch and prospective C2
+supplement. Neither command admits a new financial operation or changes C1's
+expired records, tick usage, fee note or request policies.
+
+Status exposes `public_preimage_eligibility`, checked saved-policy lifetimes,
+original reservation validity and completion lineage without exposing the
+preimage. Public knowledge and actual dispatch remain separate durable facts.
+Proof validation, preparation and release share the same checked decision:
+new disclosure still observes the signed cutoff; authenticated already-public
+evidence does not introduce that disclosure. Current policies, services,
+authority, native C/N and original-command guards still apply. See the
+[S08 contract](../../docs/swaps/nam-swap-contract.md#s08-current-owner-monitoring-and-funded-recovery)
+for the bounded C2 controller and audit/reopen rules.
+
 The selected S05 original protected-Claim continuation uses the optional private
 `OwnerRuntimeConfig.swap_claim_continuation: PinnedFile`. It names only the
 retained Bob Claim in the selected r1, after a fresh authenticated original query

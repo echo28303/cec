@@ -58,6 +58,13 @@ pub enum Command {
         grant: crate::swap_monitor::SuccessorGrant,
         trade_id_hex: String,
     },
+    MonitorPublicKnowledge {
+        trade_id_hex: String,
+    },
+    MonitorComplete {
+        trade_id_hex: String,
+        grant: crate::swap_monitor::CompletionGrant,
+    },
     MonitorSet {
         trade_id_hex: String,
         mode: crate::swap_monitor::Mode,
@@ -135,7 +142,12 @@ impl Command {
                 grant,
                 trade_id_hex,
             } => grant.valid() && hex_id(trade_id_hex, 64),
-            Self::MonitorSet { trade_id_hex, .. }
+            Self::MonitorComplete {
+                trade_id_hex,
+                grant,
+            } => hex_id(trade_id_hex, 64) && grant.valid(),
+            Self::MonitorPublicKnowledge { trade_id_hex }
+            | Self::MonitorSet { trade_id_hex, .. }
             | Self::MonitorTick { trade_id_hex }
             | Self::MonitorStatus { trade_id_hex } => hex_id(trade_id_hex, 64),
             Self::Status { trade_id_hex } => trade_id_hex.as_ref().is_none_or(|s| hex_id(s, 64)),

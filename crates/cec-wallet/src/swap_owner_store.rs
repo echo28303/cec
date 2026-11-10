@@ -26,6 +26,9 @@ const MONITOR: &[u8] = b"p/swap-monitor/";
 const MONITOR_STATE: &[u8] = b"swap-monitor-state/";
 const MONITOR_SUCCESSOR: &[u8] = b"p/swap-monitor-successor/";
 const MONITOR_SUCCESSOR_STATE: &[u8] = b"swap-monitor-successor-state/";
+const MONITOR_COMPLETION: &[u8] = b"p/swap-monitor-completion/";
+const MONITOR_COMPLETION_STATE: &[u8] = b"swap-monitor-completion-state/";
+const PUBLIC_PREIMAGE: &[u8] = b"p/swap-public-preimage/";
 const EXTERNAL_RECOVERY: &[u8] = b"p/swap-external-recovery/";
 const MAX_TRADES: usize = 64;
 
@@ -718,6 +721,12 @@ pub(crate) struct NativeRecoveryState {
     pub monitor_successor_enrollment: Option<crate::swap_monitor::MonitorData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_successor: Option<crate::swap_monitor::MonitorData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_preimage: Option<PublicPreimageData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_completion_enrollment: Option<crate::swap_monitor::MonitorData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_completion: Option<crate::swap_monitor::MonitorData>,
     pub bitcoin_approval: Option<BitcoinApprovalData>,
     pub bitcoin_reservations: Vec<BitcoinReservationData>,
     pub funding: Vec<FundingData>,
@@ -792,6 +801,60 @@ impl NativeRecoveryState {
                     .as_ref()
                     .ok_or(WalletError::History)?
                     .check_original(original)?;
+                enrollment.check(&self.trade)?;
+                current.check(&self.trade)?;
+                check_monitor_progress(enrollment, current)?;
+            }
+            _ => return Err(WalletError::History),
+        }
+        if let Some(fact) = &self.public_preimage {
+            let monitor = self
+                .monitor_successor
+                .as_ref()
+                .or(self.monitor.as_ref())
+                .ok_or(WalletError::History)?;
+            fact.check(&self.trade, monitor)?;
+        }
+        match (
+            &self.monitor_completion_enrollment,
+            &self.monitor_completion,
+        ) {
+            (None, None) => (),
+            (Some(enrollment), Some(current)) => {
+                let c1 = self
+                    .monitor_successor
+                    .as_ref()
+                    .ok_or(WalletError::History)?;
+                let grant = enrollment.completion.as_ref().ok_or(WalletError::History)?;
+                grant.check_c1(c1)?;
+                if self
+                    .public_preimage
+                    .as_ref()
+                    .ok_or(WalletError::History)?
+                    .digest()?
+                    != grant.public_preimage_digest
+                {
+                    return Err(WalletError::History);
+                }
+                let captured = self
+                    .commands
+                    .iter()
+                    .find(|command| command.command == c1.native_command)
+                    .ok_or(WalletError::History)?;
+                let request: crate::wallet_store::pndr_send_store::SendRequestData =
+                    snapshot_decode(&captured.request)?;
+                let intent: IntentData = snapshot_decode(&captured.intent)?;
+                if cec_nam::digest(
+                    b"CEC/SWAP/completion-request/v1",
+                    &[&serde_json::to_vec(&request).map_err(|_| WalletError::Artifact)?],
+                ) != grant.request_digest
+                    || cec_nam::digest(
+                        b"CEC/SWAP/completion-intent/v1",
+                        &[&serde_json::to_vec(&intent).map_err(|_| WalletError::Artifact)?],
+                    ) != grant.intent_digest
+                {
+                    return Err(WalletError::History);
+                }
                 enrollment.check(&self.trade)?;
                 current.check(&self.trade)?;
                 check_monitor_progress(enrollment, current)?;
@@ -971,6 +1034,209 @@ pub(crate) struct BitcoinReservationData {
     scope: Id,
 }
 
+/// Authenticated knowledge, separately retained from native proof dispatch.
+/// Construction requires an actually opened external adapter; neither IPC nor
+/// a raw preimage can construct the checked input accepted by the store.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
+enum PublicPreimageEvidence {
+    Bitcoin {
+        escrow: cec_swap_btc::Escrow,
+        observed: String,
+    },
+    Evm {
+        observed: String,
+    },
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublicPreimageData {
+    schema: String,
+    pub trade: Id,
+    approval: Id,
+    owner: Id,
+    native: NativeContext,
+    terms: Id,
+    condition: Id,
+    escrow: Id,
+    consumption: Id,
+    command: [u8; 16],
+    pub native_command: Id,
+    preimage_digest: Id,
+    external_selection: Id,
+    external_sequence: u64,
+    external_head: Id,
+    evidence: PublicPreimageEvidence,
+}
+pub(crate) struct CheckedPublicPreimage(PublicPreimageData);
+impl CheckedPublicPreimage {
+    pub(crate) fn bitcoin(
+        trade: &TradeData,
+        monitor: &crate::swap_monitor::MonitorData,
+        adapter: &cec_swap_btc::nam::LocalNamAdapter,
+        selection: Id,
+        escrow: &cec_swap_btc::Escrow,
+    ) -> Result<Self> {
+        let observed = adapter
+            .observed_preimage()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if adapter.terms_digest() != monitor.policy.terms {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let checkpoint = adapter.journal_checkpoint();
+        Self::new(
+            trade,
+            monitor,
+            *observed.secret(),
+            selection,
+            checkpoint,
+            PublicPreimageEvidence::Bitcoin {
+                escrow: escrow.clone(),
+                observed: serde_json::to_string(observed).map_err(|_| WalletError::Artifact)?,
+            },
+        )
+    }
+    pub(crate) fn evm(
+        trade: &TradeData,
+        monitor: &crate::swap_monitor::MonitorData,
+        adapter: &cec_swap_base::nam::LocalNamAdapter,
+        selection: Id,
+    ) -> Result<Self> {
+        let observed = adapter
+            .observed_preimage()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if adapter.terms_digest() != monitor.policy.terms {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Self::new(
+            trade,
+            monitor,
+            *observed.secret(),
+            selection,
+            adapter.journal_checkpoint(),
+            PublicPreimageEvidence::Evm {
+                observed: serde_json::to_string(observed).map_err(|_| WalletError::Artifact)?,
+            },
+        )
+    }
+    fn new(
+        trade: &TradeData,
+        monitor: &crate::swap_monitor::MonitorData,
+        preimage: Id,
+        selection: Id,
+        checkpoint: (u64, Id),
+        evidence: PublicPreimageEvidence,
+    ) -> Result<Self> {
+        monitor.check(trade)?;
+        let (approval, _) = trade.restore(&trade.native, trade.owner)?;
+        let row = PublicPreimageData {
+            schema: "cec-swap-public-preimage-v1".into(),
+            trade: trade.id,
+            approval: trade.approval,
+            owner: trade.owner,
+            native: trade.native.clone(),
+            terms: approval.intent().terms,
+            condition: approval.intent().condition,
+            escrow: trade.escrow,
+            consumption: trade.consumption,
+            command: monitor.policy.command,
+            native_command: monitor.native_command,
+            preimage_digest: Sha256::digest(preimage).into(),
+            external_selection: selection,
+            external_sequence: checkpoint.0,
+            external_head: checkpoint.1,
+            evidence,
+        };
+        row.check(trade, monitor)?;
+        Ok(Self(row))
+    }
+}
+impl PublicPreimageData {
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/public-preimage/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+    fn preimage(&self, trade: &TradeData) -> Result<Id> {
+        let signed = SignedTerms::from_canonical(&bytes(&trade.agreement, 32768)?)
+            .map_err(|_| WalletError::History)?;
+        match &self.evidence {
+            PublicPreimageEvidence::Bitcoin { escrow, observed } => {
+                let observation: cec_swap_btc::nam::ObservedPreimage =
+                    serde_json::from_str(observed).map_err(|_| WalletError::History)?;
+                if observed.len() > 128 * 1024
+                    || serde_json::to_string(&observation).map_err(|_| WalletError::Artifact)?
+                        != *observed
+                    || observation.terms != self.terms
+                    || escrow.hash != self.condition
+                    || u64::from(escrow.expiry) != signed.offer.terms.timing.external_refund
+                    || !matches!(signed.offer.terms.external,cec_swap_core::nam_terms::External::Bitcoin{script_template,..}
+                        if script_template == <Id>::from(Sha256::digest(escrow.witness_script().map_err(|_|WalletError::History)?.as_bytes())))
+                {
+                    return Err(WalletError::History);
+                }
+                let mut learned = false;
+                for input in &observation.transaction.input {
+                    let mut state = cec_swap_btc::ObservationState::new(input.previous_output);
+                    if state
+                        .learn_public_claim(&observation.transaction, escrow)
+                        .map_err(|_| WalletError::History)?
+                        && state.learned_secret == Some(*observation.secret())
+                    {
+                        learned = true;
+                        break;
+                    }
+                }
+                if !learned {
+                    return Err(WalletError::History);
+                }
+                Ok(*observation.secret())
+            }
+            PublicPreimageEvidence::Evm { observed } => {
+                let observation: cec_swap_base::nam::ObservedPreimage =
+                    serde_json::from_str(observed).map_err(|_| WalletError::History)?;
+                if observed.len() > 8192
+                    || serde_json::to_string(&observation).map_err(|_| WalletError::Artifact)?
+                        != *observed
+                    || observation.transaction == [0; 32]
+                    || observation.calldata_digest == [0; 32]
+                    || matches!(
+                        signed.offer.terms.external,
+                        cec_swap_core::nam_terms::External::Bitcoin { .. }
+                    )
+                {
+                    return Err(WalletError::History);
+                }
+                Ok(*observation.secret())
+            }
+        }
+    }
+    fn check(&self, trade: &TradeData, monitor: &crate::swap_monitor::MonitorData) -> Result<()> {
+        let (approval, _) = trade.restore(&trade.native, trade.owner)?;
+        let preimage = self.preimage(trade)?;
+        if self.schema != "cec-swap-public-preimage-v1"
+            || self.trade != trade.id
+            || self.approval != trade.approval
+            || self.owner != trade.owner
+            || self.native != trade.native
+            || self.terms != approval.intent().terms
+            || self.condition != approval.intent().condition
+            || self.escrow != trade.escrow
+            || self.consumption != trade.consumption
+            || self.command != monitor.policy.command
+            || self.native_command != monitor.native_command
+            || self.preimage_digest != self.condition
+            || <Id>::from(Sha256::digest(preimage)) != self.condition
+            || self.external_selection == [0; 32]
+            || self.external_sequence == 0
+            || self.external_head == [0; 32]
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+}
 fn check_monitor_progress(
     old: &crate::swap_monitor::MonitorData,
     row: &crate::swap_monitor::MonitorData,
@@ -988,6 +1254,76 @@ fn check_monitor_progress(
 }
 
 impl WalletStore {
+    pub(crate) fn swap_public_preimage(
+        &mut self,
+        command: &Id,
+    ) -> Result<Option<PublicPreimageData>> {
+        self.ensure_committed()?;
+        let row: Option<PublicPreimageData> = self.optional(&key(PUBLIC_PREIMAGE, command))?;
+        if let Some(row) = &row {
+            let trade = self.swap_trade(&row.trade)?;
+            let monitor = self
+                .swap_monitor_successor(&row.trade)?
+                .or(self.swap_monitor_original(&row.trade)?)
+                .ok_or(WalletError::History)?;
+            row.check(&trade, &monitor)?;
+            if row.native_command != *command {
+                return Err(WalletError::History);
+            }
+            let dependency: ExternalHistoryData =
+                self.required(&key(EXTERNAL_HISTORY, &row.trade))?;
+            let relocated = self.swap_external_recovery(&row.trade)?;
+            if row.external_selection != dependency.selection
+                && relocated
+                    .as_ref()
+                    .is_none_or(|r| row.external_selection != r.current.selection)
+            {
+                return Err(WalletError::History);
+            }
+            if let Some(request) = self.pndr_send_request(command)? {
+                let plan = request.swap.as_ref().ok_or(WalletError::History)?;
+                let intent = self.intent_data(command)?;
+                self.check_swap_reservation(&intent, plan)?;
+                if request.local_command != row.command
+                    || plan.trade != row.trade
+                    || plan.branch != 2
+                    || plan.preimage != Some(row.preimage(&trade)?)
+                {
+                    return Err(WalletError::History);
+                }
+            }
+        }
+        Ok(row)
+    }
+    pub(crate) fn retain_swap_public_preimage(
+        &mut self,
+        checked: CheckedPublicPreimage,
+    ) -> Result<bool> {
+        self.check_native_writable()?;
+        let row = checked.0;
+        let monitor = self
+            .swap_monitor(&row.trade)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        row.check(&self.swap_trade(&row.trade)?, &monitor)?;
+        if let Some(old) = self.swap_public_preimage(&row.native_command)? {
+            // Journal progress or a later public occurrence does not replace
+            // the first immutable fact. The exact known preimage stays fixed.
+            if old.trade != row.trade
+                || old.command != row.command
+                || old.preimage_digest != row.preimage_digest
+                || row.external_sequence < old.external_sequence
+                || (row.external_sequence == old.external_sequence
+                    && row.external_head != old.external_head)
+            {
+                return Err(WalletError::History);
+            }
+            return Ok(false);
+        }
+        let mut batch = self.batch();
+        batch.retained(key(PUBLIC_PREIMAGE, &row.native_command), &row)?;
+        self.commit(batch)?;
+        Ok(true)
+    }
     pub(crate) fn swap_monitor_original(
         &mut self,
         trade: &Id,
@@ -1042,13 +1378,143 @@ impl WalletStore {
         trade: &Id,
     ) -> Result<Option<crate::swap_monitor::MonitorData>> {
         let original = self.swap_monitor_original(trade)?;
-        Ok(self.swap_monitor_successor(trade)?.or(original))
+        let c1 = self.swap_monitor_successor(trade)?.or(original);
+        Ok(self.swap_monitor_completion(trade)?.or(c1))
+    }
+    pub(crate) fn swap_claim_binding_digests(&mut self, command: &Id) -> Result<Option<(Id, Id)>> {
+        let Some(request) = self.pndr_send_request(command)? else {
+            return Ok(None);
+        };
+        let intent = self.intent_data(command)?;
+        Ok(Some((
+            cec_nam::digest(
+                b"CEC/SWAP/completion-request/v1",
+                &[&serde_json::to_vec(&request).map_err(|_| WalletError::Artifact)?],
+            ),
+            cec_nam::digest(
+                b"CEC/SWAP/completion-intent/v1",
+                &[&serde_json::to_vec(&intent).map_err(|_| WalletError::Artifact)?],
+            ),
+        )))
+    }
+    fn check_completion_bindings(
+        &mut self,
+        c1: &crate::swap_monitor::MonitorData,
+        grant: &crate::swap_monitor::CompletionGrant,
+    ) -> Result<()> {
+        grant.check_c1(c1)?;
+        let (request, intent) = self
+            .swap_claim_binding_digests(&c1.native_command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let fact = self
+            .swap_public_preimage(&c1.native_command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let creation = self
+            .pndr_send_request(&c1.native_command)?
+            .ok_or(WalletError::History)?;
+        let plan = creation.swap.as_ref().ok_or(WalletError::History)?;
+        let reserved = self.intent_data(&c1.native_command)?;
+        self.check_swap_reservation(&reserved, plan)?;
+        let previous = c1.successor.as_ref().ok_or(WalletError::History)?;
+        if request != grant.request_digest
+            || intent != grant.intent_digest
+            || fact.digest()? != grant.public_preimage_digest
+            || plan.trade != c1.trade
+            || plan.branch != 2
+            || plan.fee != c1.policy.fee
+            || creation.local_command != c1.policy.command
+            || reserved.inputs != vec![previous.fee_nullifier]
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let note = self
+            .nam_note(&previous.fee_nullifier)?
+            .ok_or(WalletError::History)?;
+        if note.commitment != previous.fee_note {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+    pub(crate) fn swap_monitor_completion(
+        &mut self,
+        trade: &Id,
+    ) -> Result<Option<crate::swap_monitor::MonitorData>> {
+        self.ensure_committed()?;
+        let enrollment: Option<crate::swap_monitor::MonitorData> =
+            self.optional(&key(MONITOR_COMPLETION, trade))?;
+        let current: Option<crate::swap_monitor::MonitorData> =
+            self.optional(current_key(MONITOR_COMPLETION_STATE, trade)?.as_bytes())?;
+        match (&enrollment, &current) {
+            (None, None) => (),
+            (Some(enrollment), Some(current)) => {
+                let c1 = self
+                    .swap_monitor_successor(trade)?
+                    .ok_or(WalletError::History)?;
+                let grant = enrollment.completion.as_ref().ok_or(WalletError::History)?;
+                self.check_completion_bindings(&c1, grant)?;
+                for row in [enrollment, current] {
+                    if row.ticks != c1.ticks
+                        || row.last_check_unix != c1.last_check_unix
+                        || row.last_verified_height != c1.last_verified_height
+                        || row.consecutive_failures != c1.consecutive_failures
+                        || row.issued != c1.issued
+                        || row.observation != c1.observation
+                    {
+                        return Err(WalletError::History);
+                    }
+                    row.check(&self.swap_trade(trade)?)?;
+                }
+                check_monitor_progress(enrollment, current)?;
+            }
+            _ => return Err(WalletError::History),
+        }
+        Ok(current)
+    }
+    fn retain_swap_monitor_completion(
+        &mut self,
+        row: &crate::swap_monitor::MonitorData,
+    ) -> Result<bool> {
+        self.check_native_writable()?;
+        let c1 = self
+            .swap_monitor_successor(&row.trade)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let grant = row.completion.as_ref().ok_or(WalletError::Request)?;
+        self.check_completion_bindings(&c1, grant)?;
+        row.check(&self.swap_trade(&row.trade)?)?;
+        if row.ticks != c1.ticks
+            || row.last_check_unix != c1.last_check_unix
+            || row.last_verified_height != c1.last_verified_height
+            || row.consecutive_failures != c1.consecutive_failures
+            || row.issued != c1.issued
+            || row.observation != c1.observation
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let previous = self.swap_monitor_completion(&row.trade)?;
+        if let Some(previous) = &previous {
+            if previous == row {
+                return Ok(false);
+            };
+            check_monitor_progress(previous, row)?;
+        } else if c1.complete_request(grant.clone())? != *row {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut batch = self.batch();
+        if previous.is_none() {
+            batch.retained(key(MONITOR_COMPLETION, &row.trade), row)?;
+        }
+        batch.current(current_key(MONITOR_COMPLETION_STATE, &row.trade)?, row)?;
+        self.commit(batch)?;
+        Ok(true)
     }
     pub(crate) fn retain_swap_monitor_successor(
         &mut self,
         row: &crate::swap_monitor::MonitorData,
     ) -> Result<bool> {
         self.check_native_writable()?;
+        if self.swap_monitor_completion(&row.trade)?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let original = self
             .swap_monitor_original(&row.trade)?
             .ok_or(WalletError::RecoveryGuarded)?;
@@ -1081,6 +1547,9 @@ impl WalletStore {
         &mut self,
         row: &crate::swap_monitor::MonitorData,
     ) -> Result<bool> {
+        if row.completion.is_some() {
+            return self.retain_swap_monitor_completion(row);
+        }
         if row.successor.is_some() {
             return self.retain_swap_monitor_successor(row);
         }
@@ -1149,6 +1618,23 @@ impl WalletStore {
             self.optional(&key(EXTERNAL_HISTORY, &snapshot.trade.id))?;
         let enrollment: Option<crate::swap_monitor::MonitorData> =
             self.optional(&key(MONITOR, &snapshot.trade.id))?;
+        let completion = self.swap_monitor_completion(&snapshot.trade.id)?;
+        let completion_enrollment: Option<crate::swap_monitor::MonitorData> =
+            self.optional(&key(MONITOR_COMPLETION, &snapshot.trade.id))?;
+        let public_preimage = match snapshot
+            .monitor_successor
+            .as_ref()
+            .or(snapshot.monitor.as_ref())
+        {
+            Some(monitor) => self.swap_public_preimage(&monitor.native_command)?,
+            None => None,
+        };
+        if completion != snapshot.monitor_completion
+            || completion_enrollment != snapshot.monitor_completion_enrollment
+            || public_preimage != snapshot.public_preimage
+        {
+            return Err(WalletError::History);
+        }
         let monitor = self.swap_monitor_original(&snapshot.trade.id)?;
         let successor = self.swap_monitor_successor(&snapshot.trade.id)?;
         let successor_enrollment: Option<crate::swap_monitor::MonitorData> =
@@ -1374,6 +1860,12 @@ impl WalletStore {
         let monitor = self.swap_monitor_original(&trade.id)?;
         let monitor_successor = self.swap_monitor_successor(&trade.id)?;
         let monitor_successor_enrollment = self.optional(&key(MONITOR_SUCCESSOR, &trade.id))?;
+        let monitor_completion = self.swap_monitor_completion(&trade.id)?;
+        let monitor_completion_enrollment = self.optional(&key(MONITOR_COMPLETION, &trade.id))?;
+        let public_preimage = match monitor_successor.as_ref().or(monitor.as_ref()) {
+            Some(monitor) => self.swap_public_preimage(&monitor.native_command)?,
+            None => None,
+        };
         let monitor_enrollment = self.optional(&key(MONITOR, &trade.id))?;
         let handoff = self.swap_handoff(&trade.id)?;
         let bitcoin_approval = self.optional(&key(BITCOIN_APPROVAL, &trade.approval))?;
@@ -1453,6 +1945,9 @@ impl WalletStore {
             monitor,
             monitor_successor_enrollment,
             monitor_successor,
+            public_preimage,
+            monitor_completion_enrollment,
+            monitor_completion,
             bitcoin_approval,
             bitcoin_reservations,
             funding,
@@ -2447,6 +2942,63 @@ impl WalletStore {
             let row: crate::swap_monitor::MonitorData = decode(&raw)?;
             if k != current_key(MONITOR_SUCCESSOR_STATE, &row.trade)?.as_bytes()
                 || !successor_ids.remove(&row.trade)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        let facts = self.engine.prefix(
+            PUBLIC_PREIMAGE,
+            None,
+            MAX_TRADES + 1,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if facts.next.is_some() || facts.rows.len() > MAX_TRADES {
+            return Err(WalletError::History);
+        }
+        for (k, raw) in facts.rows {
+            let fact: PublicPreimageData = decode(&raw)?;
+            if k != key(PUBLIC_PREIMAGE, &fact.native_command)
+                || !trades.contains(&fact.trade)
+                || self.swap_public_preimage(&fact.native_command)?.as_ref() != Some(&fact)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        let completions = self.engine.prefix(
+            MONITOR_COMPLETION,
+            None,
+            MAX_TRADES + 1,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        let states = self.engine.prefix(
+            CurrentIndexKey::new(MONITOR_COMPLETION_STATE)?.as_bytes(),
+            None,
+            MAX_TRADES + 1,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if completions.next.is_some()
+            || states.next.is_some()
+            || completions.rows.len() > MAX_TRADES
+            || completions.rows.len() != states.rows.len()
+        {
+            return Err(WalletError::History);
+        }
+        let mut ids = BTreeSet::new();
+        for (k, raw) in completions.rows {
+            let row: crate::swap_monitor::MonitorData = decode(&raw)?;
+            if k != key(MONITOR_COMPLETION, &row.trade)
+                || !trades.contains(&row.trade)
+                || !ids.insert(row.trade)
+            {
+                return Err(WalletError::History);
+            }
+            self.swap_monitor_completion(&row.trade)?
+                .ok_or(WalletError::History)?;
+        }
+        for (k, raw) in states.rows {
+            let row: crate::swap_monitor::MonitorData = decode(&raw)?;
+            if k != current_key(MONITOR_COMPLETION_STATE, &row.trade)?.as_bytes()
+                || !ids.remove(&row.trade)
             {
                 return Err(WalletError::History);
             }
