@@ -93,6 +93,11 @@ fn fixture(role: Role) -> TradeData {
     let native = SigningKey::from_bytes(&[31; 32]);
     let external = SigningKey::from_bytes(&[32; 32]);
     let t = terms(&native, &external);
+    fixture_terms(role, t)
+}
+fn fixture_terms(role: Role, t: Terms) -> TradeData {
+    let native = SigningKey::from_bytes(&[31; 32]);
+    let external = SigningKey::from_bytes(&[32; 32]);
     let ne = ExpectedTerms::new(
         &t,
         Role::NativeContributor,
@@ -1526,6 +1531,10 @@ fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
         public_preimage: None,
         monitor_completion_enrollment: None,
         monitor_completion: None,
+        claim_recovery: None,
+        claim_recovery_state: None,
+        claim_recovery_reissue: None,
+        claim_recovery_reissue_state: None,
         bitcoin_approval: None,
         bitcoin_reservations: vec![],
         funding: vec![],
@@ -1765,3 +1774,303 @@ fn s08_c1_successor_keeps_original_budget_reopens_and_refuses_conflict_rollback_
 
 #[path = "swaps_s08_c2_proof_tests.rs"]
 mod swaps_s08_c2_proof_tests;
+
+#[test]
+fn s08_c2r_swap_claim_recovery_consumption_keeps_old_rows_and_requires_exact_retained_lineage() {
+    use crate::swap_monitor::{
+        Bounds, CompletionGrant, MonitorData, Policy, RecoveredAuthority, SuccessorGrant,
+    };
+    use cec_swap_btc::bitcoin::{self, hashes::Hash as _};
+    // Structural DATA in a fresh encrypted store. This exercises persistence,
+    // joins and the RAM capability; genuine adapter provenance and actual
+    // wallet proof gates are covered separately by c2_proof. No accepted native
+    // anchor, cryptographic Claim or current writer is asserted by this case.
+    let a = SigningKey::from_bytes(&[31; 32]);
+    let b = SigningKey::from_bytes(&[32; 32]);
+    let mut t = terms(&a, &b);
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let public = |seed| {
+        bitcoin::PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &bitcoin::secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap(),
+        ))
+    };
+    let external = cec_swap_btc::Escrow {
+        hash: t.hashlock,
+        claim_key: public(21),
+        refund_key: public(22),
+        expiry: t.timing.external_refund as u32,
+    };
+    t.external = External::Bitcoin {
+        genesis: [9; 32],
+        script_template: Sha256::digest(external.witness_script().unwrap().as_bytes()).into(),
+    };
+    let trade = fixture_terms(Role::ExternalContributor, t);
+    let (path, mut store) = fresh(&trade);
+    store.retain_swap_approval(&trade.approval_data()).unwrap();
+    retain_claimant_trade(&mut store, &trade);
+    let (mut intent, mut plan) = zero_claim(&trade, [73; 32]);
+    let fee_note = Opening::new(NATIVE, 30, field(trade.owner).unwrap()).unwrap();
+    let commitment = fee_note.commitment().unwrap();
+    let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+    let fee_nf = fee_note.nullifier(secret.field()).unwrap().bytes();
+    let tree = NoteTree::new(&[field(trade.escrow).unwrap(), commitment]).unwrap();
+    intent.anchor = tree.root().bytes();
+    intent.inputs = vec![fee_nf];
+    let membership = tree.membership(1).unwrap();
+    intent.witnesses = vec![WitnessData {
+        position: membership.position,
+        siblings: membership.siblings.iter().map(|f| f.bytes()).collect(),
+    }];
+    let membership = tree.membership(0).unwrap();
+    plan.escrow_membership = Some(PathData {
+        position: membership.position,
+        siblings: membership.siblings.iter().map(|f| f.bytes()).collect(),
+    });
+    plan.fee = 1;
+    plan.fee_change = Some(cec_api::encode(
+        &Opening::new(NATIVE, 29, field(trade.owner).unwrap())
+            .unwrap()
+            .encode()
+            .unwrap(),
+    ));
+    plan.statement = cec_api::encode(
+        &plan
+            .build_statement(&trade, &intent)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    );
+    let request = request(&mut store, &mut intent, plan);
+    let mut batch = store.batch();
+    store
+        .nam_stage_note(
+            &mut batch,
+            &NamNoteData {
+                origin: trade.native.nam.genesis,
+                output_index: 0,
+                nullifier: fee_nf,
+                commitment: commitment.bytes(),
+                opening: fee_note.encode().unwrap().to_vec(),
+                internal: false,
+                position: 1,
+            },
+        )
+        .unwrap();
+    store.commit(batch).unwrap();
+    install(&mut store, &intent, &request);
+    let mut batch = store.batch();
+    batch
+        .current(
+            current_key(b"proof-intent/", &intent.id).unwrap(),
+            &IntentState::Prepared,
+        )
+        .unwrap();
+    store.commit(batch).unwrap();
+    store.mark_swap_exposed(intent.id).unwrap();
+    store
+        .pndr_workflow_mark_proof_dispatch(request.local_command, intent.id)
+        .unwrap();
+    let (approved, _) = trade.restore(&trade.native, trade.owner).unwrap();
+    let mut original = MonitorData::new(
+        Policy {
+            trade: trade.id,
+            approval: trade.approval,
+            owner: trade.owner,
+            role: trade.role,
+            native: trade.native.clone(),
+            terms: approved.intent().terms,
+            backend: External::Bitcoin {
+                genesis: [9; 32],
+                script_template: Sha256::digest(external.witness_script().unwrap().as_bytes())
+                    .into(),
+            },
+            beneficiary: trade.owner,
+            command: request.local_command,
+            fee: 1,
+            bounds: Bounds {
+                start_unix: NOW,
+                deadline_unix: NOW + 100,
+                max_height: 4095,
+                max_ticks: 64,
+                poll_seconds: 1,
+                max_backoff_seconds: 5,
+            },
+        },
+        intent.id,
+    )
+    .unwrap();
+    store.retain_swap_monitor(&original).unwrap();
+    for now in [NOW, NOW + 5, NOW + 10] {
+        original.begin_tick(now, 10).unwrap();
+        original.complete(crate::swap_monitor::Observation::Waiting);
+        store.retain_swap_monitor(&original).unwrap();
+    }
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) },
+        0
+    );
+    let started = clock.tv_sec as u64 * 1_000_000_000 + clock.tv_nsec as u64;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_string();
+    let authority = RecoveredAuthority {
+        wallet: [51; 32],
+        pair: [84; 32],
+        generation: 2,
+        session: [85; 32],
+    };
+    let mut c1 = original
+        .succeed(SuccessorGrant {
+            original_policy_digest: original.policy_digest,
+            original_progress_digest: original.progress_digest().unwrap(),
+            native_command: intent.id,
+            escrow: trade.escrow,
+            consumption: trade.consumption,
+            fee_note: commitment.bytes(),
+            fee_nullifier: fee_nf,
+            authority: authority.clone(),
+            supplement: [89; 32],
+            boot_id: boot.clone(),
+            started_monotonic_ns: started,
+            action_deadline_monotonic_ns: started + 6_600_000_000_000,
+            bounds: Bounds {
+                start_unix: NOW + 100,
+                deadline_unix: NOW + 6700,
+                ..original.policy.bounds.clone()
+            },
+        })
+        .unwrap();
+    store.retain_swap_monitor(&c1).unwrap();
+    c1.begin_tick(NOW + 100, 10).unwrap();
+    c1.issued = true;
+    store.retain_swap_monitor(&c1).unwrap();
+    let transaction = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_byte_array([98; 32]),
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::from_slice(&[
+                vec![],
+                vec![42; 32],
+                vec![1],
+                external.witness_script().unwrap().into_bytes(),
+            ]),
+        }],
+        output: vec![],
+    };
+    let observed = cec_swap_btc::nam::ObservedPreimage {
+        secret: [42; 32],
+        transaction,
+        terms: c1.policy.terms,
+    };
+    let checked = CheckedPublicPreimage::new(
+        &trade,
+        &c1,
+        [42; 32],
+        [61; 32],
+        (1, [62; 32]),
+        PublicPreimageEvidence::Bitcoin {
+            escrow: external,
+            observed: serde_json::to_string(&observed).unwrap(),
+        },
+    )
+    .unwrap();
+    let dependency = ExternalHistoryData {
+        schema: "cec-swap-external-history-dependency-v1".into(),
+        trade: trade.id,
+        approval: trade.approval,
+        owner: trade.owner,
+        role: trade.role,
+        selection: [61; 32],
+        selection_path: path.join("external/swap-external-selection.json"),
+        signer_key_path: path.join("external/swap-external-key"),
+        directory: path
+            .join("external/swap-external")
+            .join(hex::encode(trade.id)),
+        keyring: path
+            .join("external/swap-external")
+            .join(format!("{}-keyring", hex::encode(trade.id))),
+    };
+    let mut batch = store.batch();
+    batch
+        .retained(key(EXTERNAL_HISTORY, &trade.id), &dependency)
+        .unwrap();
+    store.commit(batch).unwrap();
+    store.retain_swap_public_preimage(checked).unwrap();
+    let (request_digest, intent_digest) = store
+        .swap_claim_binding_digests(&intent.id)
+        .unwrap()
+        .unwrap();
+    let completion = CompletionGrant {
+        c1_progress_digest: c1.progress_digest().unwrap(),
+        c1_grant_digest: c1.successor.as_ref().unwrap().digest().unwrap(),
+        request_digest,
+        intent_digest,
+        public_preimage_digest: store
+            .swap_public_preimage(&intent.id)
+            .unwrap()
+            .unwrap()
+            .digest()
+            .unwrap(),
+        authority,
+        supplement: [90; 32],
+        boot_id: boot,
+        started_monotonic_ns: started,
+        action_deadline_monotonic_ns: started + 6_600_000_000_000,
+        bounds: Bounds {
+            start_unix: NOW + 6700,
+            deadline_unix: NOW + 13300,
+            ..original.policy.bounds.clone()
+        },
+    };
+    let c2 = c1.complete_request(completion.clone()).unwrap();
+    store.retain_swap_monitor(&c2).unwrap();
+    let mut recovery_completion = completion.clone();
+    recovery_completion.supplement = [91; 32];
+    recovery_completion.bounds.start_unix = NOW + 13300;
+    recovery_completion.bounds.deadline_unix = NOW + 19900;
+    let prior = completion.digest().unwrap();
+    assert!(
+        store
+            .swap_claim_recovery_projection(trade.id, [99; 32], &recovery_completion)
+            .is_err()
+    );
+    let mut crossed = recovery_completion.clone();
+    crossed.public_preimage_digest[0] ^= 1;
+    assert!(
+        store
+            .swap_claim_recovery_projection(trade.id, prior, &crossed)
+            .is_err()
+    );
+    super::super::pndr_workflow_store::tests::claim_recovery_data_case(
+        &mut store,
+        &trade,
+        c2,
+        recovery_completion,
+        prior,
+    );
+    drop(store);
+    let mut reopened =
+        from_engine(IndexedStore::component_reopen(&path, context(&trade), [51; 32]).unwrap());
+    assert!(
+        reopened
+            .pndr_swap_claim_recovery(&intent.id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        reopened
+            .pndr_swap_claim_recovery_binding(request.local_command, intent.id)
+            .is_err()
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}

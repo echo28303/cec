@@ -196,6 +196,12 @@ pub struct CompletionGrant {
     pub bounds: Bounds,
 }
 impl CompletionGrant {
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/completion-grant/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
     pub fn valid(&self) -> bool {
         self.bounds.valid()
             && self.bounds.deadline_unix - self.bounds.start_unix <= 6600
@@ -288,6 +294,8 @@ pub(crate) struct MonitorData {
     pub successor: Option<SuccessorGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion: Option<CompletionGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_completion: Option<CompletionGrant>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
@@ -315,6 +323,7 @@ impl MonitorData {
             native_command,
             successor: None,
             completion: None,
+            recovery_completion: None,
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -349,14 +358,27 @@ impl MonitorData {
         }) {
             return Err(WalletError::History);
         }
+        if self.recovery_completion.as_ref().is_some_and(|grant| {
+            !grant.valid()
+                || self.completion.is_none()
+                || grant.bounds.max_ticks != self.policy.bounds.max_ticks
+                || grant.bounds.max_height > self.policy.bounds.max_height
+        }) {
+            return Err(WalletError::History);
+        }
         let bounds = self.action_bounds();
         if self.schema != "cec-swap-monitor-v1"
             || self.trade != self.policy.trade
             || self.policy_digest != self.policy.digest()?
             || self.native_command == [0; 32]
             || self.ticks > self.policy.bounds.max_ticks
-            || self.next_due_unix < bounds.start_unix
-            || self.next_due_unix > bounds.deadline_unix
+            || ((self.next_due_unix < bounds.start_unix
+                || self.next_due_unix > bounds.deadline_unix)
+                && self.completion.as_ref().is_none_or(|grant| {
+                    self.recovery_completion.is_none()
+                        || self.next_due_unix < grant.bounds.start_unix
+                        || self.next_due_unix > grant.bounds.deadline_unix
+                }))
             || self.last_check_unix.is_some_and(|t| {
                 (t < self.policy.bounds.start_unix || t >= self.policy.bounds.deadline_unix)
                     && (t < bounds.start_unix || t >= bounds.deadline_unix)
@@ -377,6 +399,7 @@ impl MonitorData {
             && self.native_command == other.native_command
             && self.successor == other.successor
             && self.completion == other.completion
+            && self.recovery_completion == other.recovery_completion
     }
     pub(crate) fn check_original_operation(
         &self,
@@ -412,13 +435,17 @@ impl MonitorData {
         ))
     }
     pub(crate) fn action_bounds(&self) -> &Bounds {
-        self.completion
+        self.recovery_completion
             .as_ref()
             .map(|grant| &grant.bounds)
+            .or_else(|| self.completion.as_ref().map(|grant| &grant.bounds))
             .or_else(|| self.successor.as_ref().map(|grant| &grant.bounds))
             .unwrap_or(&self.policy.bounds)
     }
     pub(crate) fn local_action_remaining(&self) -> Option<std::time::Duration> {
+        if let Some(grant) = &self.recovery_completion {
+            return grant.local_remaining();
+        }
         match (&self.completion, &self.successor) {
             (Some(grant), _) => grant.local_remaining(),
             (None, Some(grant)) => grant.local_remaining(),

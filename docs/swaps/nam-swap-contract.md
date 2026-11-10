@@ -684,7 +684,56 @@ actual refusal/guarded failure, the original parent or 15 minutes without
 progress. Uncertainty from Continue itself remains a stop condition. This does
 not override dispatch history: a stopped original with a dispatch mark and no
 outbox cannot reconstruct its discarded in-memory proof work, even when zero
-workers started. Existing special proof recovery does not cover Swap Claim.
+workers started. The ordinary dispatch guard does not reconstruct Swap Claim
+work.
+
+The separately owner-authorized C2R continuation permits one recovery of that
+exact marked, unsigned Claim. It retains the original dispatch/exposure records,
+request, intent, inputs, fee and C1/C2 grants. A separate Claim-only consumed
+record binds the old C2 completion, original preparation, current wallet/head,
+checked public fact, reviewed failure and owner decision, and a prospective C2R
+completion clock. It creates a nonclone process-local permit once; ordinary
+reopen, a retained consumed record or a status response cannot recreate it.
+The existing administrative recovery schema and kind gate remain unchanged.
+
+Metadata-only `MonitorRecoveryCheck` validates current policies, original
+reservations/C/N and actual accepted-root input witnesses plus full funded
+services before a permit is selected. Startup repeats those current checks
+after slow service validation, then consumes atomically at the exact selected
+head. Only the original Continue transfers the permit into proof preparation;
+proof result, protection, native-ready and release retain their ordinary checks.
+Static archive/snapshot audit preserves the consumed history after settlement
+or expiry without granting fresh effects.
+
+`prepare-c2r`, `resume-c2r` and bounded same-clock `retry-c2r` select the separately
+authorized 7,200-second allowance (6,600 action, 600 cleanup). The clock starts
+after offline checks/review/selection and stopped-state inventory, immediately
+before retained services restart. Earlier clocks and grants remain unchanged;
+the new clock governs every dependent phase and boundary. C2R does not repeat
+initial admission, Fund, external Claim or recovery/FENCE and cannot issue a
+second permit after consumption. The exact payout/onward and signed replay
+requirements remain unchanged.
+
+The fixture advances genuine signed history to its requested target before
+selecting the exact recovery head; opening a published wallet alone restores
+its retained cut. A correction before consumption retains the original unused
+grant and separately binds the updated head and evidence under the same clock.
+
+Guarded recovery startup now proceeds directly to exact-original Continue;
+its current input, policy, service and authority checks own that boundary. A
+redundant slow status RPC must not discard the newly consumed RAM permit.
+Observation uses a separate writer-locked query with no actor, recovery
+parameter or financial command.
+
+If a startup permit was nevertheless lost before Continue, a timeout or zero
+worker count does not recreate it. One separately requested startup reissue
+requires a new explicit owner decision, checked predecessor/failure evidence,
+and a distinct prospective completion clock. It appends one child disposition
+and mode while retaining the original consumed row and mode byte-for-byte.
+Current unsigned preparation, C/N, original fee locks, policies, services,
+writer and clock checks precede its atomic consumption. Audit, snapshots and
+ordinary reopen retain both records without yielding another capability.
+No startup reissue or new allowance is implied by query-only reconciliation.
 
 ## Selected S04 local scope and evidence boundary
 

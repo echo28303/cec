@@ -5,6 +5,8 @@ use super::*;
 use crate::swap_owner::Command as Swap;
 #[path = "swaps_s08_c2_native.rs"]
 mod c2;
+#[path = "swaps_s08_c2r_native.rs"]
+mod c2r;
 
 fn identity(root: &Path) -> Check {
     let input = root.join("identity-input.json");
@@ -1175,6 +1177,11 @@ fn native_swaps_s08_phase() {
             "monitor-successor-reconcile" => run.s08_c1_monitor(target, false),
             "completion-authorize" => run.c2_authorize(target),
             "completion-continue" => run.c2_continue(target),
+            "startup-reissue-preflight" => run.c2r_startup_reissue_preflight(target),
+            "startup-reissue-continue" => run.c2r_startup_reissue_continue(target),
+            "c2r-recovery-preflight" => run.c2r_recovery_preflight(target),
+            "c2r-recovery-continue" => run.c2r_recovery_continue(target),
+            "c2r-consumption-reconcile" => run.c2r_consumption_reconcile(target),
             "monitor-idle" => run.s08_monitor_idle(target),
             "package-activate" => run.s08_activate(),
             "package-import" => {

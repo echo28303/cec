@@ -327,6 +327,496 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
     Ok(correction["roles"].clone())
 }
 
+fn swaps_s08_startup_reissue_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
+    let path = root.join("s08-c2r-startup-reissue-selection.json");
+    need(
+        cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+            && std::env::var_os("CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION").as_deref()
+                == Some(path.as_os_str()),
+        "S08_STARTUP_REISSUE_EXPLICIT_SELECTION",
+    )?;
+    // The predecessor selection is DATA lineage only; never evaluate its old
+    // clock, reset its consumed row, or infer a new owner disposition from it.
+    let (_, previous) = swaps_s08_c2r_selection(root)?;
+    let raw = read(&path, 1 << 20)?;
+    let selected: Value = ck(
+        serde_json::from_slice(&raw),
+        "S08_STARTUP_REISSUE_SELECTION",
+    )?;
+    let context = &selected["context"];
+    for key in [
+        "predecessor_consumption_sha256",
+        "query_report_sha256",
+        "owner_decision_sha256",
+    ] {
+        need(
+            selected[key].as_str().is_some_and(|s| {
+                s.len() == 64
+                    && s.bytes().any(|b| b != b'0')
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) && context[key] == selected[key],
+            "S08_STARTUP_REISSUE_NONEMPTY_EVIDENCE_DIGEST",
+        )?;
+    }
+    need(
+        context["predecessor_grant_digest_hex"]
+            .as_str()
+            .is_some_and(|s| {
+                s.len() == 64
+                    && s.bytes().any(|b| b != b'0')
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }),
+        "S08_STARTUP_REISSUE_NONEMPTY_PREDECESSOR_DIGEST",
+    )?;
+    let digest = |name: &str, cap| -> Check<String> {
+        Ok(hex::encode(Sha256::digest(read(&root.join(name), cap)?)))
+    };
+    let query_file = context["predecessor_query_file"]
+        .as_str()
+        .ok_or("S08_STARTUP_REISSUE_QUERY_FILE")?;
+    need(
+        query_file.starts_with("c2r-consumption-reconciliation")
+            && query_file.ends_with("-before.json")
+            && query_file.len() <= 160
+            && query_file
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'),
+        "S08_STARTUP_REISSUE_QUERY_SAFE_BASENAME",
+    )?;
+    let query: Value = ck(
+        serde_json::from_slice(&read(&root.join(query_file), 1 << 20)?),
+        "S08_STARTUP_REISSUE_QUERY",
+    )?;
+    let decision: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("c2r-startup-reissue-owner-decision.json"),
+            65536,
+        )?),
+        "S08_STARTUP_REISSUE_DECISION",
+    )?;
+    need(
+        selected["schema"] == "cec-swaps-s08-c2r-startup-reissue-selection-v1"
+            && selected["offline_complete"] == true
+            && context["schema"] == "cec-swaps-s08-c2r-context-v1"
+            && context["startup_reissue"] == true
+            && context["root"] == root.to_string_lossy().as_ref()
+            && context["restored_owner"] == root.join("restored/bob").to_string_lossy().as_ref()
+            && context["expected"] == previous["context"]["expected"]
+            && context["original_ticks"] == 3
+            && context["effective_ticks"] == 4
+            && context["max_ticks"] == 64
+            && context["maximum_height"] == 4096
+            && context["monitor_max_height"] == 4095
+            && context["remaining_forecast"]["action_seconds"] == 2500
+            && context["remaining_forecast"]["cleanup_seconds"] == 600
+            && context["stopped"]["native_records"]
+                .as_u64()
+                .is_some_and(|n| n >= 152)
+            && selected["previous_selection_sha256"] == digest("s08-c2r-selection.json", 1 << 20)?
+            && selected["previous_execution_sha256"]
+                == digest("s08-c2r-execution-correction.json", 1 << 20)?
+            && selected["previous_supplement_sha256"] == digest("s08-c2r-started.json", 65536)?
+            && selected["owner_decision_sha256"]
+                == digest("c2r-startup-reissue-owner-decision.json", 65536)?
+            && context["owner_decision_sha256"] == selected["owner_decision_sha256"]
+            && selected["query_report_sha256"] == digest(query_file, 1 << 20)?
+            && context["query_report_sha256"] == selected["query_report_sha256"]
+            && selected["predecessor_consumption_sha256"] == query["consumed_record_sha256"]
+            && context["predecessor_consumption_sha256"]
+                == selected["predecessor_consumption_sha256"]
+            && context["predecessor_grant_digest_hex"] == query["consumed_grant_digest_hex"]
+            && context["retained_files"]["runtime.json"] == digest("runtime.json", 65536)?
+            && context["retained_files"]["native/manifest.json"]
+                == digest("native/manifest.json", 4 << 20)?,
+        "S08_STARTUP_REISSUE_EXACT_FUTURE_LINEAGE",
+    )?;
+    need(
+        decision["schema"] == "cec-swaps-s08-c2r-startup-reissue-owner-decision-v1"
+            && decision["explicit_owner_approval"] == true
+            && decision["scope"] == "S08-C2R-STARTUP-REISSUE"
+            && decision["budget_seconds"] == 7200
+            && decision["action_seconds"] == 6600
+            && decision["cleanup_reserve_seconds"] == 600
+            && decision["user_authorization_quote"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            && decision["predecessor_supplement_sha256"] == selected["previous_supplement_sha256"]
+            && decision["predecessor_consumption_sha256"]
+                == selected["predecessor_consumption_sha256"],
+        "S08_STARTUP_REISSUE_NEW_EXPLICIT_OWNER_DECISION_REQUIRED",
+    )?;
+    need(
+        query["schema"] == "cec-swaps-s08-c2r-consumption-reconciliation-v1"
+            && query["status"] == "PASS"
+            && query["source_bound"] == true
+            && query["selection_sha256"] == selected["previous_selection_sha256"]
+            && query["supplement_sha256"] == selected["previous_supplement_sha256"]
+            && query["original_command_id"] == context["expected"]["command_id_hex"]
+            && query["native_command_hex"] == context["expected"]["native_command_hex"]
+            && query["trade_id_hex"] == context["expected"]["trade_id_hex"]
+            && query["consumed_record"].is_object()
+            && query["unsigned_preparation_checked"] == true
+            && query["original_fee_lock_valid"] == true
+            && query["accepted_root_and_input_witnesses_valid"] == true
+            && query["original_outbox_tx_hex"].is_null()
+            && query["transaction_id_hex"].is_null()
+            && query["escrow_winner_hex"].is_null()
+            && query["original_fee_spent_by_hex"].is_null()
+            && query["proof_dispatched"] == true
+            && query["saved_policy_lifetimes"]["valid"] == true
+            && query["owner_actor_started"] == false
+            && query["financial_command_issued"] == false
+            && query["proof_jobs_started"] == 0
+            && query["network_jobs_started"] == 0
+            && query["normal_owner_stop"] == true,
+        "S08_STARTUP_REISSUE_ACTUAL_CONSUMED_UNSIGNED_QUERY_REQUIRED",
+    )?;
+    Ok((raw, selected))
+}
+
+fn swaps_s08_startup_reissue_clock(
+    root: &Path,
+    raw: &[u8],
+    selected: &Value,
+    marker: &Value,
+    now: u128,
+    end: u128,
+    phase: u128,
+) -> Check<bool> {
+    let path = root.join("s08-c2r-startup-reissue-started.json");
+    need(
+        std::env::var_os("CEC_SWAPS_S08_STARTUP_REISSUE_SUPPLEMENT").as_deref()
+            == Some(path.as_os_str()),
+        "S08_STARTUP_REISSUE_EXPLICIT_SUPPLEMENT",
+    )?;
+    let value: Value = ck(
+        serde_json::from_slice(&read(&path, 65536)?),
+        "S08_STARTUP_REISSUE_CLOCK",
+    )?;
+    for key in [
+        "previous_selection_sha256",
+        "previous_execution_sha256",
+        "previous_supplement_sha256",
+        "owner_decision_sha256",
+        "predecessor_consumption_sha256",
+        "query_report_sha256",
+    ] {
+        need(
+            value[key] == selected[key],
+            "S08_STARTUP_REISSUE_CURRENT_CLOCK_LINEAGE",
+        )?;
+    }
+    need(
+        value["selection_sha256"] == hex::encode(Sha256::digest(raw))
+            && value["expected"] == selected["context"]["expected"]
+            && value["original_parent_sha256"]
+                == hex::encode(Sha256::digest(read(
+                    &root.join("controller-parent.json"),
+                    4096,
+                )?))
+            && value["captured_policy_sha256"]
+                == hex::encode(Sha256::digest(read(
+                    &root.join("recovery-inputs/monitor-policy.json"),
+                    16384,
+                )?))
+            && selected["context"]["retained_files"]["original-owner-offline.json"]
+                == hex::encode(Sha256::digest(read(
+                    &root.join("original-owner-offline.json"),
+                    262144,
+                )?)),
+        "S08_STARTUP_REISSUE_CURRENT_CLOCK_AND_ORIGINAL_POLICY",
+    )?;
+    Ok(native_ready_swaps_s08_startup_reissue_parent(
+        marker, selected, &value, now, end, phase,
+    ))
+}
+
+fn select_swaps_s08_startup_reissue_workers(root: &Path, roles: &mut Value) -> Check<bool> {
+    if std::env::var_os("CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION").is_none() {
+        need(
+            !root.join("s08-c2r-startup-reissue-selection.json").exists(),
+            "S08_STARTUP_REISSUE_EXPLICIT_SELECTION_REQUIRED",
+        )?;
+        return Ok(false);
+    }
+    let (raw, selected) = swaps_s08_startup_reissue_selection(root)?;
+    let previous: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-c2r-execution-correction.json"),
+            1 << 20,
+        )?),
+        "S08_STARTUP_REISSUE_PRIOR_EXECUTION",
+    )?;
+    let chosen = swaps_s08_c1_authority_worker_roles(&previous["roles"], &selected)?;
+    for name in ["verifier", "supplemental_verifier"] {
+        let pin: PinnedFile = ck(
+            serde_json::from_value(chosen[name].clone()),
+            "S08_STARTUP_REISSUE_AUDITOR",
+        )?;
+        ck(pin.worker(), "S08_STARTUP_REISSUE_ACTUAL_AUDITOR_PIN")?;
+    }
+    if std::env::var("CEC_SWAPS_S08_PHASE").as_deref() != Ok("validate-profile") {
+        let marker: Value = ck(
+            serde_json::from_slice(&read(&root.join("original-owner-offline.json"), 262144)?),
+            "S08_STARTUP_REISSUE_LOSS_MARKER",
+        )?;
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                && clock.tv_sec >= 0
+                && clock.tv_nsec >= 0,
+            "S08_STARTUP_REISSUE_MONOTONIC",
+        )?;
+        let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+        let value: Value = ck(
+            serde_json::from_slice(&read(
+                &root.join("s08-c2r-startup-reissue-started.json"),
+                65536,
+            )?),
+            "S08_STARTUP_REISSUE_CURRENT_CLOCK",
+        )?;
+        let action = value["action_deadline_monotonic_ns"]
+            .as_u64()
+            .ok_or("S08_STARTUP_REISSUE_ACTION")? as u128;
+        need(
+            swaps_s08_startup_reissue_clock(root, &raw, &selected, &marker, now, action, action)?,
+            "S08_STARTUP_REISSUE_CURRENT_FINITE_PARENT",
+        )?;
+    }
+    *roles = chosen;
+    Ok(true)
+}
+
+fn swaps_s08_c2r_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
+    let path = root.join("s08-c2r-selection.json");
+    need(
+        cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+            && std::env::var_os("CEC_SWAPS_S08_C2R_SELECTION").as_deref() == Some(path.as_os_str()),
+        "S08_C2R_EXACT_SELECTION",
+    )?;
+    let raw = read(&path, 1 << 20)?;
+    let selected: Value = ck(serde_json::from_slice(&raw), "S08_C2R_SELECTION")?;
+    let context = &selected["context"];
+    let digest = |name: &str, cap| -> Check<String> {
+        Ok(hex::encode(Sha256::digest(read(&root.join(name), cap)?)))
+    };
+    let previous: Value = ck(
+        serde_json::from_slice(&read(&root.join("s08-c2-selection.json"), 1 << 20)?),
+        "S08_C2R_ORIGINAL_SELECTION",
+    )?;
+    need(
+        selected["schema"] == "cec-swaps-s08-c2r-selection-v1"
+            && selected["offline_complete"] == true
+            && context["schema"] == "cec-swaps-s08-c2r-context-v1"
+            && context["root"] == root.to_string_lossy().as_ref()
+            && context["restored_owner"] == root.join("restored/bob").to_string_lossy().as_ref()
+            && context["stopped"]["native_records"]
+                .as_u64()
+                .is_some_and(|n| n >= 152)
+            && context["original_ticks"] == 3
+            && context["effective_ticks"] == 4
+            && context["max_ticks"] == 64
+            && context["maximum_height"] == 4096
+            && context["monitor_max_height"] == 4095
+            && context["expected"] == previous["context"]["expected"]
+            && selected["previous_selection_sha256"] == digest("s08-c2-selection.json", 1 << 20)?
+            && selected["previous_execution_sha256"]
+                == digest("s08-c2-execution-correction.json", 1 << 20)?
+            && selected["previous_supplement_sha256"] == digest("s08-c2-started.json", 65536)?
+            && selected["owner_decision_sha256"] == digest("c2r-owner-decision.json", 65536)?
+            && context["owner_decision_sha256"] == selected["owner_decision_sha256"]
+            && context["final_query_sha256"] == digest("c2-final-original-query.json", 1 << 20)?
+            && context["retained_files"]["runtime.json"] == digest("runtime.json", 65536)?
+            && context["retained_files"]["native/manifest.json"]
+                == digest("native/manifest.json", 4 << 20)?,
+        "S08_C2R_PRESERVED_ORIGINAL_AND_OWNER_DECISION",
+    )?;
+    Ok((raw, selected))
+}
+
+fn swaps_s08_c2r_clock(
+    root: &Path,
+    raw: &[u8],
+    selected: &Value,
+    marker: &Value,
+    now: u128,
+    end: u128,
+    phase: u128,
+) -> Check<bool> {
+    let path = root.join("s08-c2r-started.json");
+    need(
+        std::env::var_os("CEC_SWAPS_S08_C2R_SUPPLEMENT").as_deref() == Some(path.as_os_str()),
+        "S08_C2R_EXACT_SUPPLEMENT",
+    )?;
+    let value: Value = ck(
+        serde_json::from_slice(&read(&path, 65536)?),
+        "S08_C2R_SUPPLEMENT",
+    )?;
+    let digest = |name: &str, cap| -> Check<String> {
+        Ok(hex::encode(Sha256::digest(read(&root.join(name), cap)?)))
+    };
+    need(
+        value["selection_sha256"] == hex::encode(Sha256::digest(raw))
+            && value["previous_selection_sha256"] == selected["previous_selection_sha256"]
+            && value["previous_execution_sha256"] == selected["previous_execution_sha256"]
+            && value["previous_supplement_sha256"] == selected["previous_supplement_sha256"]
+            && value["owner_decision_sha256"] == selected["owner_decision_sha256"]
+            && value["original_parent_sha256"] == digest("controller-parent.json", 4096)?
+            && value["captured_policy_sha256"]
+                == digest("recovery-inputs/monitor-policy.json", 16384)?
+            && selected["context"]["retained_files"]["original-owner-offline.json"]
+                == digest("original-owner-offline.json", 262144)?,
+        "S08_C2R_CURRENT_CLOCK_LINEAGE",
+    )?;
+    Ok(native_ready_swaps_s08_completion_parent(
+        marker, selected, &value, now, end, phase, true,
+    ))
+}
+
+fn select_swaps_s08_c2r_workers(root: &Path, roles: &mut Value) -> Check<bool> {
+    if std::env::var_os("CEC_SWAPS_S08_C2R_SELECTION").is_none() {
+        need(
+            !root.join("s08-c2r-selection.json").exists(),
+            "S08_C2R_EXPLICIT_SELECTION_REQUIRED",
+        )?;
+        return Ok(false);
+    }
+    let (raw, selected) = swaps_s08_c2r_selection(root)?;
+    let previous: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-c2-execution-correction.json"),
+            1 << 20,
+        )?),
+        "S08_C2R_PREVIOUS_EXECUTION",
+    )?;
+    let mut chosen = swaps_s08_c1_authority_worker_roles(&previous["roles"], &selected)?;
+    let correction_path = root.join("s08-c2r-execution-correction.json");
+    if let Some(explicit) = std::env::var_os("CEC_SWAPS_S08_C2R_EXECUTION_CORRECTION") {
+        need(
+            Path::new(&explicit) == correction_path,
+            "S08_C2R_EXACT_EXECUTION_CORRECTION",
+        )?;
+        let correction: Value = ck(
+            serde_json::from_slice(&read(&correction_path, 1 << 20)?),
+            "S08_C2R_EXECUTION_CORRECTION",
+        )?;
+        need(
+            correction["schema"] == "cec-swaps-s08-c2r-execution-correction-v1"
+                && correction["root"] == root.to_string_lossy().as_ref()
+                && correction["original_selection_sha256"] == hex::encode(Sha256::digest(&raw))
+                && correction["supplement_sha256"]
+                    == hex::encode(Sha256::digest(read(
+                        &root.join("s08-c2r-started.json"),
+                        65536,
+                    )?)),
+            "S08_C2R_EXECUTION_PRESERVES_SELECTION_AND_CLOCK",
+        )?;
+        let old = chosen.as_object().ok_or("S08_C2R_PRIOR_EXECUTION_ROLES")?;
+        let corrected = correction["roles"]
+            .as_object()
+            .ok_or("S08_C2R_EXECUTION_ROLES")?;
+        need(
+            old.keys().eq(corrected.keys())
+                && old.iter().all(|(name, value)| {
+                    matches!(name.as_str(), "wallet_test" | "supplemental_verifier")
+                        || corrected.get(name) == Some(value)
+                })
+                && corrected.get("wallet_test") != old.get("wallet_test")
+                && correction["supplemental_verifier"] == corrected["supplemental_verifier"]
+                && corrected.get("verifier") != corrected.get("supplemental_verifier"),
+            "S08_C2R_EXECUTION_ONLY_SDK_AND_CURRENT_SUPPLEMENT",
+        )?;
+        chosen = correction["roles"].clone();
+    } else {
+        need(
+            !correction_path.exists(),
+            "S08_C2R_EXPLICIT_EXECUTION_CORRECTION_REQUIRED",
+        )?;
+    }
+    if let Some(explicit) = std::env::var_os("CEC_SWAPS_S08_C2R_QUERY_SELECTION") {
+        let path = root.join("s08-c2r-query-selection.json");
+        need(
+            Path::new(&explicit) == path
+                && matches!(
+                    std::env::var("CEC_SWAPS_S08_PHASE").as_deref(),
+                    Ok("validate-profile" | "c2r-consumption-reconcile")
+                ),
+            "S08_C2R_QUERY_ONLY_SELECTION",
+        )?;
+        let query: Value = ck(
+            serde_json::from_slice(&read(&path, 1 << 20)?),
+            "S08_C2R_QUERY_SELECTION",
+        )?;
+        need(
+            query["schema"] == "cec-swaps-s08-c2r-query-selection-v1"
+                && query["root"] == root.to_string_lossy().as_ref()
+                && query["original_selection_sha256"] == hex::encode(Sha256::digest(&raw))
+                && query["supplement_sha256"]
+                    == hex::encode(Sha256::digest(read(
+                        &root.join("s08-c2r-started.json"),
+                        65536,
+                    )?))
+                && query["execution_correction_sha256"]
+                    == hex::encode(Sha256::digest(read(&correction_path, 1 << 20)?)),
+            "S08_C2R_QUERY_SAME_CLOCK_AND_HISTORY",
+        )?;
+        let before = chosen.as_object().ok_or("S08_C2R_QUERY_PRIOR_ROLES")?;
+        let after = query["roles"].as_object().ok_or("S08_C2R_QUERY_ROLES")?;
+        need(
+            before.keys().eq(after.keys())
+                && before.iter().all(|(name, value)| {
+                    matches!(name.as_str(), "wallet_test" | "supplemental_verifier")
+                        || after.get(name) == Some(value)
+                })
+                && query["supplemental_verifier"] == after["supplemental_verifier"]
+                && after.get("verifier") != after.get("supplemental_verifier"),
+            "S08_C2R_QUERY_ONLY_CURRENT_SDK_AND_AUDIT",
+        )?;
+        chosen = query["roles"].clone();
+    } else {
+        need(
+            std::env::var("CEC_SWAPS_S08_PHASE").as_deref() != Ok("c2r-consumption-reconcile"),
+            "S08_C2R_QUERY_SELECTION_REQUIRED",
+        )?;
+    }
+    for name in ["verifier", "supplemental_verifier"] {
+        let pin: PinnedFile = ck(
+            serde_json::from_value(chosen[name].clone()),
+            "S08_C2R_AUDITOR",
+        )?;
+        ck(pin.worker(), "S08_C2R_ACTUAL_AUDITOR_PIN")?;
+    }
+    if std::env::var("CEC_SWAPS_S08_PHASE").as_deref() != Ok("validate-profile") {
+        let marker: Value = ck(
+            serde_json::from_slice(&read(&root.join("original-owner-offline.json"), 262144)?),
+            "S08_C2R_LOSS_MARKER",
+        )?;
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                && clock.tv_sec >= 0
+                && clock.tv_nsec >= 0,
+            "S08_C2R_MONOTONIC",
+        )?;
+        let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+        let value: Value = ck(
+            serde_json::from_slice(&read(&root.join("s08-c2r-started.json"), 65536)?),
+            "S08_C2R_CLOCK",
+        )?;
+        let action = value["action_deadline_monotonic_ns"]
+            .as_u64()
+            .ok_or("S08_C2R_ACTION")? as u128;
+        need(
+            swaps_s08_c2r_clock(root, &raw, &selected, &marker, now, action, action)?,
+            "S08_C2R_CURRENT_FINITE_SUPPLEMENT",
+        )?;
+    }
+    *roles = chosen;
+    Ok(true)
+}
+
 fn select_swaps_s08_c2_workers(root: &Path, native: &Path, roles: &mut Value) -> Check<bool> {
     let selection_path = root.join("s08-c2-selection.json");
     let Some(explicit) = std::env::var_os("CEC_SWAPS_S08_C2_SELECTION") else {
@@ -1145,7 +1635,10 @@ impl Run {
         )?;
         let mut roles = selected_initial_workers(&root, &native, &input)?;
         select_archive_verifier(&root, &native, &input, &mut roles)?;
-        if !select_swaps_s08_c2_workers(&root, &native, &mut roles)? {
+        if !select_swaps_s08_startup_reissue_workers(&root, &mut roles)?
+            && !select_swaps_s08_c2r_workers(&root, &mut roles)?
+            && !select_swaps_s08_c2_workers(&root, &native, &mut roles)?
+        {
             select_swaps_s08_c1_workers(&root, &native, &mut roles)?;
         }
         select_current_discovery_input(&root, &native, &mut input, &roles)?;
@@ -1703,7 +2196,9 @@ impl Run {
                         .map_err(|_| "CURRENT_DISCOVERY_WORKER")?,
                     history_helper: ck(self.role("helper")?.worker(), "HELPER_PIN")?,
                     engine_genesis: self.engine.clone(),
-                    history_blocks: self.root.join("history"),
+                    history_blocks: PathBuf::from(
+                        config["history_blocks"].as_str().ok_or("HISTORY_BLOCKS")?,
+                    ),
                     public_pages: PathBuf::from(config["public_pages"].as_str().ok_or("PAGES")?),
                     required_until: s.required_until,
                 },
@@ -5742,6 +6237,33 @@ fn native_ready_swaps_s08_loss_parent(marker: &Value, now: u128, end: u128, phas
             .is_some_and(|limit| phase <= limit)
 }
 
+#[derive(Clone, Copy)]
+enum SwapsS08CompletionParent {
+    Ordinary,
+    Recovery,
+    StartupReissue,
+}
+
+fn native_ready_swaps_s08_startup_reissue_parent(
+    marker: &Value,
+    selected: &Value,
+    supplement: &Value,
+    now: u128,
+    end: u128,
+    phase: u128,
+) -> bool {
+    selected["context"]["startup_reissue"] == true
+        && native_ready_swaps_s08_selected_completion_parent(
+            marker,
+            selected,
+            supplement,
+            now,
+            end,
+            phase,
+            SwapsS08CompletionParent::StartupReissue,
+        )
+}
+
 fn native_ready_swaps_s08_c2_parent(
     marker: &Value,
     selection: &Value,
@@ -5750,6 +6272,57 @@ fn native_ready_swaps_s08_c2_parent(
     end: u128,
     phase: u128,
 ) -> bool {
+    native_ready_swaps_s08_completion_parent(marker, selection, supplement, now, end, phase, false)
+}
+
+fn native_ready_swaps_s08_completion_parent(
+    marker: &Value,
+    selection: &Value,
+    supplement: &Value,
+    now: u128,
+    end: u128,
+    phase: u128,
+    recovery: bool,
+) -> bool {
+    native_ready_swaps_s08_selected_completion_parent(
+        marker,
+        selection,
+        supplement,
+        now,
+        end,
+        phase,
+        if recovery {
+            SwapsS08CompletionParent::Recovery
+        } else {
+            SwapsS08CompletionParent::Ordinary
+        },
+    )
+}
+
+fn native_ready_swaps_s08_selected_completion_parent(
+    marker: &Value,
+    selection: &Value,
+    supplement: &Value,
+    now: u128,
+    end: u128,
+    phase: u128,
+    kind: SwapsS08CompletionParent,
+) -> bool {
+    let recovery = !matches!(kind, SwapsS08CompletionParent::Ordinary);
+    let selection_schema = match kind {
+        SwapsS08CompletionParent::Ordinary => "cec-swaps-s08-c2-selection-v1",
+        SwapsS08CompletionParent::Recovery => "cec-swaps-s08-c2r-selection-v1",
+        SwapsS08CompletionParent::StartupReissue => {
+            "cec-swaps-s08-c2r-startup-reissue-selection-v1"
+        }
+    };
+    let supplement_schema = match kind {
+        SwapsS08CompletionParent::Ordinary => "cec-swaps-s08-c2-local-supplement-v1",
+        SwapsS08CompletionParent::Recovery => "cec-swaps-s08-c2r-local-supplement-v1",
+        SwapsS08CompletionParent::StartupReissue => {
+            "cec-swaps-s08-c2r-startup-reissue-local-supplement-v1"
+        }
+    };
     let number = |name: &str| supplement[name].as_u64().map(u128::from);
     let (Some(start), Some(action), Some(deadline), Some(start_unix)) = (
         number("started_monotonic_ns"),
@@ -5764,15 +6337,28 @@ fn native_ready_swaps_s08_c2_parent(
         && marker["original_owner_processes_stopped"] == true
         && marker["original_private_sources_excluded"] == true
         && marker["original_deadline"]["schema"] == "cec-swaps-s08-parent-v1"
-        && selection["schema"] == "cec-swaps-s08-c2-selection-v1"
+        && selection["schema"] == selection_schema
         && selection["offline_complete"] == true
-        && context["schema"] == "cec-swaps-s08-c2-context-v1"
-        && supplement["schema"] == "cec-swaps-s08-c2-local-supplement-v1"
+        && context["schema"]
+            == if recovery {
+                "cec-swaps-s08-c2r-context-v1"
+            } else {
+                "cec-swaps-s08-c2-context-v1"
+            }
+        && supplement["schema"] == supplement_schema
         && supplement["root"] == cec_core::pndr_swaps_s08_binding::RUN_ROOT
         && supplement["restored_owner"] == cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT
         && context["root"] == supplement["root"]
         && context["restored_owner"] == supplement["restored_owner"]
-        && context["stopped"]["native_records"] == 104
+        && if recovery {
+            context["stopped"]["native_records"]
+                .as_u64()
+                .is_some_and(|n| n >= 152)
+                && supplement["current_stopped_verification"]["native_records"]
+                    == context["stopped"]["native_records"]
+        } else {
+            context["stopped"]["native_records"] == 104
+        }
         && context["original_ticks"] == supplement["original_ticks"]
         && supplement["original_ticks"] == 3
         && context["effective_ticks"] == supplement["effective_ticks"]
@@ -5850,6 +6436,214 @@ fn swaps_s08_c2_native_ready_preserves_c1_and_uses_distinct_current_bounds() {
         start + 6_600_000_000_000,
         end,
         end
+    ));
+    assert_eq!(marker["original_deadline"]["deadline_monotonic_ns"], 1);
+    let mut recovery_selection = selection.clone();
+    recovery_selection["schema"] = json!("cec-swaps-s08-c2r-selection-v1");
+    recovery_selection["context"]["schema"] = json!("cec-swaps-s08-c2r-context-v1");
+    recovery_selection["context"]["stopped"]["native_records"] = json!(152);
+    let mut recovery = supplement.clone();
+    recovery["schema"] = json!("cec-swaps-s08-c2r-local-supplement-v1");
+    recovery["current_stopped_verification"] = json!({"native_records":152});
+    assert!(native_ready_swaps_s08_completion_parent(
+        &marker,
+        &recovery_selection,
+        &recovery,
+        start + 1,
+        end,
+        end,
+        true
+    ));
+    assert!(!native_ready_swaps_s08_completion_parent(
+        &marker,
+        &recovery_selection,
+        &recovery,
+        start + 1,
+        end,
+        end,
+        false
+    ));
+    recovery["current_stopped_verification"]["native_records"] = json!(104);
+    assert!(!native_ready_swaps_s08_completion_parent(
+        &marker,
+        &recovery_selection,
+        &recovery,
+        start + 1,
+        end,
+        end,
+        true
+    ));
+    // A separately selected startup child has its actual new schemas and a
+    // current clock. Its predecessor is retained DATA, not a renewed deadline.
+    recovery["current_stopped_verification"]["native_records"] = json!(152);
+    let old_deadline = start + 7_200_000_000_000;
+    let new_start = start + 1_000_000_000_000;
+    assert!(new_start < old_deadline);
+    let expected = json!({"command_id_hex":"11".repeat(16),"native_command_hex":"22".repeat(32),
+        "trade_id_hex":"33".repeat(32),"escrow_hex":"44".repeat(32),
+        "consumption_hex":"55".repeat(32),"condition_hex":"66".repeat(32)});
+    let mut startup_selection = recovery_selection.clone();
+    startup_selection["schema"] = json!("cec-swaps-s08-c2r-startup-reissue-selection-v1");
+    startup_selection["context"]["startup_reissue"] = json!(true);
+    startup_selection["context"]["stopped"]["native_records"] = json!(184);
+    startup_selection["context"]["expected"] = expected.clone();
+    let mut startup = recovery.clone();
+    startup["schema"] = json!("cec-swaps-s08-c2r-startup-reissue-local-supplement-v1");
+    startup["current_stopped_verification"]["native_records"] = json!(184);
+    startup["expected"] = expected;
+    startup["started_monotonic_ns"] = json!(new_start as u64);
+    startup["action_deadline_monotonic_ns"] = json!((new_start + 6_600_000_000_000) as u64);
+    startup["deadline_monotonic_ns"] = json!((new_start + 7_200_000_000_000) as u64);
+    startup["start_unix"] = json!(1100);
+    startup["action_deadline_unix"] = json!(7700);
+    startup["deadline_unix"] = json!(8300);
+    let future_ready = |selected: &Value, current: &Value, now: u128, end: u128, phase: u128| {
+        native_ready_swaps_s08_startup_reissue_parent(&marker, selected, current, now, end, phase)
+    };
+    let new_end = new_start + 60_000_000_000;
+    assert!(future_ready(
+        &startup_selection,
+        &startup,
+        new_start + 1,
+        new_end,
+        new_end
+    ));
+    // Expiring the original recovery clock neither expires nor supplies the
+    // separately selected future clock; no wait for old expiry is imposed.
+    let after_old_expiry = old_deadline + 1;
+    let after_old_end = old_deadline + 60_000_000_000;
+    assert!(!native_ready_swaps_s08_completion_parent(
+        &marker,
+        &recovery_selection,
+        &recovery,
+        after_old_expiry,
+        after_old_end,
+        after_old_end,
+        true
+    ));
+    assert!(future_ready(
+        &startup_selection,
+        &startup,
+        after_old_expiry,
+        after_old_end,
+        after_old_end
+    ));
+    assert!(!native_ready_swaps_s08_completion_parent(
+        &marker,
+        &startup_selection,
+        &startup,
+        new_start + 1,
+        new_end,
+        new_end,
+        true
+    ));
+    for (name, value) in [
+        ("schema", json!("cec-swaps-s08-c2r-selection-v1")),
+        ("offline_complete", json!(false)),
+    ] {
+        let mut crossed = startup_selection.clone();
+        crossed[name] = value;
+        assert!(!future_ready(
+            &crossed,
+            &startup,
+            new_start + 1,
+            new_end,
+            new_end
+        ));
+    }
+    for (name, value) in [
+        ("schema", json!("cec-swaps-s08-c2-context-v1")),
+        ("startup_reissue", json!(false)),
+        ("root", json!("/wrong-original-root")),
+        ("restored_owner", json!("/wrong-owner")),
+        ("original_ticks", json!(4)),
+        ("effective_ticks", json!(3)),
+        ("stopped", json!({"native_records":152})),
+    ] {
+        let mut crossed = startup_selection.clone();
+        crossed["context"][name] = value;
+        assert!(!future_ready(
+            &crossed,
+            &startup,
+            new_start + 1,
+            new_end,
+            new_end
+        ));
+    }
+    for name in [
+        "command_id_hex",
+        "native_command_hex",
+        "trade_id_hex",
+        "escrow_hex",
+        "consumption_hex",
+        "condition_hex",
+    ] {
+        let mut crossed = startup_selection.clone();
+        crossed["context"]["expected"][name] = json!("crossed-original");
+        assert!(!future_ready(
+            &crossed,
+            &startup,
+            new_start + 1,
+            new_end,
+            new_end
+        ));
+    }
+    for (name, value) in [
+        ("schema", json!("cec-swaps-s08-c2r-local-supplement-v1")),
+        ("boot_id", json!("crossed-boot")),
+        ("original_ticks", json!(4)),
+        ("effective_ticks", json!(3)),
+        ("budget_seconds", json!(7201)),
+        ("cleanup_reserve_seconds", json!(599)),
+        ("maximum_height", json!(4097)),
+        ("monitor_max_height", json!(4096)),
+        ("max_ticks", json!(65)),
+        (
+            "current_stopped_verification",
+            json!({"native_records":152}),
+        ),
+        (
+            "action_deadline_monotonic_ns",
+            json!((new_start + 6_600_000_000_001) as u64),
+        ),
+        (
+            "deadline_monotonic_ns",
+            json!((new_start + 7_200_000_000_001) as u64),
+        ),
+        ("action_deadline_unix", json!(7701)),
+        ("deadline_unix", json!(8301)),
+    ] {
+        let mut crossed = startup.clone();
+        crossed[name] = value;
+        assert!(!future_ready(
+            &startup_selection,
+            &crossed,
+            new_start + 1,
+            new_end,
+            new_end
+        ));
+    }
+    let action = new_start + 6_600_000_000_000;
+    assert!(!future_ready(
+        &startup_selection,
+        &startup,
+        new_start + 1,
+        action + 1,
+        action + 1
+    ));
+    assert!(!future_ready(
+        &startup_selection,
+        &startup,
+        new_start + 1,
+        new_end,
+        action + 1
+    ));
+    assert!(!future_ready(
+        &startup_selection,
+        &startup,
+        action,
+        action,
+        action
     ));
     assert_eq!(marker["original_deadline"]["deadline_monotonic_ns"], 1);
 }
@@ -6043,6 +6837,38 @@ fn native_ready_owned_supervisor(
         let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
         let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
         if swaps_s08 {
+            if std::env::var_os("CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION").is_some() {
+                let (raw, selected) = swaps_s08_startup_reissue_selection(&root)?;
+                need(
+                    marker["original_deadline"]
+                        == ck(
+                            serde_json::from_slice::<Value>(&read(
+                                &root.join("controller-parent.json"),
+                                4096,
+                            )?),
+                            "S08_STARTUP_REISSUE_ORIGINAL_PARENT",
+                        )?,
+                    "S08_STARTUP_REISSUE_ORIGINAL_PARENT_RETAINED",
+                )?;
+                return swaps_s08_startup_reissue_clock(
+                    &root, &raw, &selected, &marker, now, end, phase,
+                );
+            }
+            if std::env::var_os("CEC_SWAPS_S08_C2R_SUPPLEMENT").is_some() {
+                let (raw, selected) = swaps_s08_c2r_selection(&root)?;
+                need(
+                    marker["original_deadline"]
+                        == ck(
+                            serde_json::from_slice::<Value>(&read(
+                                &root.join("controller-parent.json"),
+                                4096,
+                            )?),
+                            "S08_C2R_NATIVE_READY_ORIGINAL_PARENT",
+                        )?,
+                    "S08_C2R_NATIVE_READY_PRESERVED_PARENT",
+                )?;
+                return swaps_s08_c2r_clock(&root, &raw, &selected, &marker, now, end, phase);
+            }
             if let Some(path) = std::env::var_os("CEC_SWAPS_S08_C2_SUPPLEMENT") {
                 need(
                     Path::new(&path) == root.join("s08-c2-started.json"),

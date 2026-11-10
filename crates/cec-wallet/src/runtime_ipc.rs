@@ -36,6 +36,7 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
         command,
         TypedRuntimeCommand::Swap {
             operation: crate::swap_owner::Command::MonitorComplete { .. }
+                | crate::swap_owner::Command::MonitorRecoveryCheck { .. }
         }
     ) {
         // Exact completion authorization measured 197s across synchronous
@@ -1683,7 +1684,17 @@ mod tests {
                 command_reply_waits(&TypedRuntimeCommand::Swap {
                     operation: Swap::MonitorComplete {
                         trade_id_hex: "11".repeat(32),
-                        grant
+                        grant: grant.clone()
+                    }
+                }),
+                (Duration::from_secs(300), Duration::from_secs(602))
+            );
+            assert_eq!(
+                command_reply_waits(&TypedRuntimeCommand::Swap {
+                    operation: Swap::MonitorRecoveryCheck {
+                        trade_id_hex: "11".repeat(32),
+                        completion: grant,
+                        prior_completion_digest: [10; 32]
                     }
                 }),
                 (Duration::from_secs(300), Duration::from_secs(602))

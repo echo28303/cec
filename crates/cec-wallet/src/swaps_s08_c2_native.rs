@@ -82,7 +82,7 @@ impl Run {
         Ok((value, Sha256::digest(raw).into(), selection_digest))
     }
 
-    fn c2_original_status(
+    pub(super) fn c2_original_status(
         &self,
         response: &crate::runtime_ipc::RuntimeResponse,
         supplement: &Value,
@@ -202,8 +202,29 @@ impl Run {
     }
 
     pub(super) fn c2_continue(&self, target: u64) -> Check {
+        self.c2_continue_with_recovery(target, None)
+    }
+
+    pub(super) fn c2_continue_with_recovery(
+        &self,
+        target: u64,
+        recovery: Option<crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest>,
+    ) -> Check {
         use crate::runtime_ipc::TypedRuntimeCommand;
-        let (supplement, supplement_digest, _) = self.c2_context()?;
+        let recovering = recovery.is_some();
+        let startup_reissued = matches!(recovery.as_ref(),Some(
+            crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimStartupReissue { .. }));
+        let recovered_grant = match recovery.as_ref() {
+            Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaim(grant))
+            | Some(crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest::SwapClaimStartupReissue { grant, .. }) => Some(grant.clone()),
+            Some(_) => return Err("S08_C2_ONLY_EXACT_SWAP_CLAIM_RECOVERY".into()),
+            None => None,
+        };
+        let (supplement, supplement_digest, _) = if recovering {
+            self.c2r_context()?
+        } else {
+            self.c2_context()?
+        };
         let trade = supplement["expected"]["trade_id_hex"]
             .as_str()
             .ok_or("S08_C2_TRADE")?
@@ -213,23 +234,49 @@ impl Run {
             .ok_or("S08_C2_COMMAND")?
             .to_owned();
         let (deadline, ready) = native_ready_handoff()?.ok_or("S08_C2_NATIVE_READY_REQUIRED")?;
-        let label = self.unused_label("s08-c2-original-continue")?;
+        let label = self.unused_label(if recovering {
+            "s08-c2r-original-continue"
+        } else {
+            "s08-c2-original-continue"
+        })?;
         let socket = self.root.join("owner-1.sock");
         let start = Instant::now();
-        self.actor_until_with_recovery(1,target,true,&label,Some(deadline),Some(ready),None,None,|client,actor| {
+        self.actor_until_with_recovery(1,target,true,&label,Some(deadline),Some(ready),recovery,None,|client,actor| {
+            // Successful typed recovery startup owns the same current wallet,
+            // roots, original locks, policies and services checked at atomic
+            // consumption. Do not put a redundant slow status RPC between that
+            // one-use RAM permit and the exact original Continue.
+            let (mut response,completion,monitor,mut transaction)=if let Some(grant)=recovered_grant.as_ref(){
+                need(grant.base.binding.command.iter().copied().eq(ck(hex::decode(&command),"S08_C2_RECOVERY_COMMAND")?)
+                    && grant.base.binding.native_command==hash(supplement["expected"]["native_command_hex"].as_str().ok_or("S08_C2_RECOVERY_NATIVE")?)?
+                    && grant.trade==hash(&trade)? && grant.completion.supplement==supplement_digest
+                    && grant.completion.local_remaining().is_some(),"S08_C2_EXACT_TYPED_RECOVERY_STARTUP")?;
+                let startup=json!({"schema":"cec-swaps-s08-c2r-guarded-startup-v1",
+                    "grant_digest_hex":hex::encode(ck(grant.digest(),"S08_C2_RECOVERY_GRANT_DIGEST")?),
+                    "original_command_id":command,"native_command_hex":hex::encode(grant.base.binding.native_command),
+                    "runtime_start_returned":true,"financial_command_issued_before_startup":false,
+                    "boundary":"typed recovery startup completed its current guards and atomic consumption before exact original Continue"});
+                save(&self.root.join(format!("{label}-startup.json")),&startup)?;
+                let retained=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_C2_RETAIN_EXACT_ORIGINAL_CONTINUE")?;
+                let response=ck(client.deliver_once(&retained),"S08_C2_CONTINUE_EXACT_ORIGINAL")?;
+                save(&self.root.join(format!("{label}-continue.json")),&response)?;
+                need(matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed)
+                    && response.error_code.is_none(),"S08_C2_ORIGINAL_CONTINUE_REFUSED_OR_UNCERTAIN")?;
+                (response,grant.completion.clone(),startup,None)
+            }else{
             let first=ck(crate::runtime_ipc::call(&socket,TypedRuntimeCommand::Swap{operation:Swap::MonitorStatus{trade_id_hex:trade.clone()}}),"S08_C2_RECONCILE_BEFORE_CONTINUE")?;
-            self.c2_original_status(&first,&supplement)?;
             save(&self.root.join(format!("{label}-before.json")),&first)?;
+            self.c2_original_status(&first,&supplement)?;
             let swap=first.swap.as_ref().ok_or("S08_C2_ORIGINAL_STATUS")?;let monitor=&swap["monitor"];
-            let completion:crate::swap_monitor::CompletionGrant=ck(serde_json::from_value(monitor["completion"].clone()),"S08_C2_INSTALLED_COMPLETION")?;
+            let completion:crate::swap_monitor::CompletionGrant=ck(serde_json::from_value(monitor[if recovering {"recovery_completion"}else{"completion"}].clone()),"S08_C2_INSTALLED_COMPLETION")?;
             need(completion.supplement==supplement_digest && completion.local_remaining().is_some()
                 && monitor["public_preimage_eligibility"]["classification"]=="verified_public"
                 && monitor["public_preimage_eligibility"]["fact_digest_hex"]==hex::encode(completion.public_preimage_digest),
                 "S08_C2_MATCHING_COMPLETION_AND_PUBLIC_FACT")?;
             let mut response=first.clone();
             if monitor["original_outbox_tx_hex"].is_null(){
-                need(swap["proof_dispatched"]==false && swap["transaction_id_hex"].is_null()
-                    && monitor["escrow_winner_hex"].is_null() && monitor["reservations_valid"]==true
+                need(swap["proof_dispatched"]==recovering && swap["transaction_id_hex"].is_null()
+                    && monitor["escrow_winner_hex"].is_null() && monitor[if recovering {"recovery_reservations_valid"}else{"reservations_valid"}]==true
                     && monitor["saved_policy_lifetimes"]["valid"]==true,"S08_C2_EXACT_UNDISPATCHED_ORIGINAL_ONLY")?;
                 let retained=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_C2_RETAIN_EXACT_ORIGINAL_CONTINUE")?;
                 response=ck(client.deliver_once(&retained),"S08_C2_CONTINUE_EXACT_ORIGINAL")?;
@@ -237,11 +284,12 @@ impl Run {
                 need(matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed)
                     && response.error_code.is_none(),"S08_C2_ORIGINAL_CONTINUE_REFUSED_OR_UNCERTAIN")?;
             }
+            (response,completion,monitor.clone(),swap["transaction_id_hex"].as_str().map(str::to_owned))
+            };
             let mut calls=0u64;
             let mut queried=false;
             let mut progress=Instant::now();
             let mut last_projection=None;
-            let mut transaction=swap["transaction_id_hex"].as_str().map(str::to_owned);
             loop {
                 need(Instant::now()<deadline&&!actor.is_finished(),"S08_C2_ORIGINAL_COMPLETION_PARENT")?;
                 need(progress.elapsed()<Duration::from_secs(900),"S08_C2_ORIGINAL_NO_PROGRESS_DIAGNOSIS")?;
@@ -279,8 +327,11 @@ impl Run {
                             if output.exists(){let old:Value=ck(serde_json::from_slice(&read(&output,1<<20)?),"S08_C2_PREVIOUS_COMPLETION")?;need(old["transaction_id_hex"]==tx.as_str()&&old["same_original_continue"]==true,"S08_C2_SAME_PREVIOUS_COMPLETION")?;return Ok(())}
                             return save(&output,&json!({"status":"PASS","elapsed_seconds":start.elapsed().as_secs_f64(),
                                 "transaction_id_hex":tx,"same_original_continue":true,"initial_monitor_admission_repeated":false,
+                                "recovered_marked_original":recovering,
+                                "startup_reissued_original":startup_reissued,
                                 "controller_injected_preimage":false,"public_preimage_from_adapter":true,
-                                "completion_authority":completion,"original_monitor":monitor,"original_command_id":command,
+                                "completion_authority":completion,"original_monitor":if recovering{Value::Null}else{monitor.clone()},
+                                "recovery_startup":if recovering{monitor.clone()}else{Value::Null},"original_command_id":command,
                                 "status_calls":calls,"measurement_boundary":"recovered owner startup and exact-original Continue through native checkpoint; proof/protection stages retained separately"}));
                         }
                     }

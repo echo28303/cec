@@ -282,6 +282,7 @@ fn dispatch(
         contribution: None,
         authority_seed: Some(Zeroizing::new([21; 32])),
         swap: None,
+        swap_recovery: None,
     }
     .prove_current(&NativeCrypto::new())
     .unwrap();

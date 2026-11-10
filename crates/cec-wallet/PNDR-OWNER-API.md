@@ -711,6 +711,27 @@ authority, native C/N and original-command guards still apply. See the
 [S08 contract](../../docs/swaps/nam-swap-contract.md#s08-current-owner-monitoring-and-funded-recovery)
 for the bounded C2 controller and audit/reopen rules.
 
+The separately authorized C2R fixture uses metadata-only
+`MonitorRecoveryCheck { trade_id_hex, completion, prior_completion_digest }`
+to validate recovery of the exact marked original without an outbox or prior
+candidate. It returns the checked original binding, prospective recovery
+completion, current original reservations, policies and service authority;
+it does not consume proof authority or schedule financial work.
+Dedicated fixture startup can then atomically consume a Claim-only recovery
+grant and return one nonclone RAM permit. Exact-original Continue transfers
+that permit into proof preparation. The original dispatch/exposure records and
+C1/C2 rows remain retained. Ordinary reopen and consumed history produce no
+permit; administrative recovery and ordinary Swap continuation stay separate.
+
+A separately authorized, single `SwapClaimStartupReissue` may replace a permit
+lost before Continue. It binds the exact predecessor, new owner decision and
+failure evidence, current head and a new prospective completion clock; it never
+overwrites the predecessor consumed row or recreates a permit on reopen.
+Successful guarded startup proceeds to the exact original Continue directly.
+The fixture's separate consumption query opens the writer without an actor,
+recovery parameter or financial command and validates the retained original
+preparation, native inputs and locks as observations only.
+
 The selected S05 original protected-Claim continuation uses the optional private
 `OwnerRuntimeConfig.swap_claim_continuation: PinnedFile`. It names only the
 retained Bob Claim in the selected r1, after a fresh authenticated original query

@@ -65,6 +65,11 @@ pub enum Command {
         trade_id_hex: String,
         grant: crate::swap_monitor::CompletionGrant,
     },
+    MonitorRecoveryCheck {
+        trade_id_hex: String,
+        completion: crate::swap_monitor::CompletionGrant,
+        prior_completion_digest: Id,
+    },
     MonitorSet {
         trade_id_hex: String,
         mode: crate::swap_monitor::Mode,
@@ -146,6 +151,15 @@ impl Command {
                 trade_id_hex,
                 grant,
             } => hex_id(trade_id_hex, 64) && grant.valid(),
+            Self::MonitorRecoveryCheck {
+                trade_id_hex,
+                completion,
+                prior_completion_digest,
+            } => {
+                hex_id(trade_id_hex, 64)
+                    && completion.valid()
+                    && *prior_completion_digest != [0; 32]
+            }
             Self::MonitorPublicKnowledge { trade_id_hex }
             | Self::MonitorSet { trade_id_hex, .. }
             | Self::MonitorTick { trade_id_hex }

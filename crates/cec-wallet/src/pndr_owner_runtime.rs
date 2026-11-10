@@ -1786,10 +1786,9 @@ impl OwnerRuntimeHandle {
                     preparation_error = Some(Error::Configuration);
                     return Err(ActorError::Backend);
                 }
-                if backend
-                    .consume_owner_authorized_proof_recovery(recovery)
-                    .is_err()
-                {
+                if let Err(_error) = backend.consume_owner_authorized_proof_recovery(recovery) {
+                    #[cfg(test)]
+                    eprintln!("PNDR_OWNER_STARTUP stage=RECOVERY_PREPARATION class={_error}");
                     preparation_error = Some(Error::Wallet);
                     return Err(ActorError::Backend);
                 }
