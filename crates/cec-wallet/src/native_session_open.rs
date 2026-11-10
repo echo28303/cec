@@ -295,6 +295,34 @@ impl NativeOpening {
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
     ) -> Result<(NativeWallet, Session, crate::protected_setup::Status)> {
+        let (wallet, session, status, ()) =
+            self.initialize_hardware_inner(slot, hint, binding, request, env, |_, _| Ok(()))?;
+        Ok((wallet, session, status))
+    }
+    /// Trusted qualification may inspect the already authenticated constructor
+    /// state inside this same opening, without a second factor ceremony. This
+    /// callback and its private result do not exist in the public native API.
+    #[cfg(test)]
+    pub(crate) fn initialize_hardware_checked<T>(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        inspect: impl FnOnce(&ProtectedSetup, &crate::protected_setup::Status) -> Result<T>,
+    ) -> Result<(NativeWallet, Session, crate::protected_setup::Status, T)> {
+        self.initialize_hardware_inner(slot, hint, binding, request, env, inspect)
+    }
+    fn initialize_hardware_inner<T>(
+        self,
+        slot: [u8; 16],
+        hint: crate::native_hardware::DeviceHint,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        inspect: impl FnOnce(&ProtectedSetup, &crate::protected_setup::Status) -> Result<T>,
+    ) -> Result<(NativeWallet, Session, crate::protected_setup::Status, T)> {
         let deadline = Instant::now() + Duration::from_secs(120);
         let operation = random()?;
         let material = self.authenticate_hardware(slot, hint, operation, deadline)?;
@@ -307,6 +335,8 @@ impl NativeOpening {
             ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
         let status = setup.initialize(current, binding, request, env)?;
         self.hardware_check(deadline)?;
+        let checked = inspect(&setup, &status)?;
+        self.hardware_check(deadline)?;
         let result = NativeWallet::from_authenticated(
             &self.directory,
             self.vault_id,
@@ -318,7 +348,7 @@ impl NativeOpening {
         );
         drop(setup);
         let (wallet, session) = self.complete_finished(result)?;
-        Ok((wallet, session, status))
+        Ok((wallet, session, status, checked))
     }
     pub fn open_hardware(
         self,

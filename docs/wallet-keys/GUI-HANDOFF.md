@@ -377,7 +377,8 @@ source and vectors remain stable; freeze decisions must preserve the exact
 committed byte contract or introduce a reviewed new version. W04/W05 S01A/S01B
 local password, selected owner and original recovery custody are implemented.
 S02 native unlock/action grants and the S03 Linux USB HID factor adapter are
-implemented. Physical support is limited to the recorded S03 results; platform
+implemented. Physical support is qualified only for the recorded owner-selected Linux USB
+HID/libfido2 route and its Client PIN/UP/UV policy; platform
 passkeys, recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
 and real-fund use are not qualified/authorized by S09.
 
@@ -493,3 +494,14 @@ selected slot only. It does not delete device credentials or revoke copied vault
 This seam does not qualify browser origins, synced/platform passkeys, portable
 recovery, NFC, hardware transaction signing or another desktop. S04 must define
 its own real provider and origin binding while preserving these native gates.
+
+
+S03 physical qualification passed on the owner-selected USB key identified in
+[local custody](LOCAL-CUSTODY.md#s03-native-local-security-key), including actual
+financial custody through `initialize_hardware`, independent-process key-only
+reopening and exact saved-candidate continuation. The initial failed key attempt
+and all interrupted results remain retained; they are not relabeled as successes.
+The coordinator exposes local method scope and typed errors, keeps transient
+factor material inside one owned operation, and requires a new ceremony for
+later sensitive actions. Native host event subscriptions, NFC, other desktops,
+synced/platform passkeys and portable recovery are not qualified by this result.

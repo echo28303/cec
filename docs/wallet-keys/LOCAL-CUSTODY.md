@@ -428,12 +428,15 @@ Linux USB HID route through the installed libfido2 ABI. Its development-only RP
 is `cec-wallet-local.dev.invalid`. This is local vault unlocking: the token does
 not hold CEC financial keys or sign CEC transactions. Portable recovery methods,
 synced/platform passkeys, other transports and other desktops are separate work.
-The observed development route is Yubico `YubiKey FIDO+CCID` on USB HID,
-libfido2 `1.14.0-1build3`, getInfo firmwareVersion `329476` (`0x050704`).
-Read-only discovery passed; physical unlocking remains unqualified after the
-first registration returned an uncertain result with no saved descriptor.
-Actual evidence and retained attempt identity belong to the support
-`reports/CEC-W04-W05/S03/SUMMARY.md`; implementation alone is not qualification.
+The qualified development route is the owner-selected Yubico `YubiKey FIDO+CCID`,
+AAGUID `d7781e5d-e353-46aa-afe2-3ca49f13332a`, over USB HID on Linux Mint 22.3,
+kernel `7.0.0-42-generic`, with libfido2 `1.14.0-1build3`. Actual getInfo
+firmwareVersion is `329476` (`0x050704`). Enrollment/readback, key-only financial
+custody, new-process reopening, fresh actions, refusal/cancellation, removal and
+exact interrupted AddHardware continuation passed on that route. NFC is only
+advertised, not qualified. The first key's uncertain registration remains
+retained and unqualified. Exact evidence and attempt identities belong to support
+`reports/CEC-W04-W05/S03/SUMMARY.md`; other models/platforms receive no claim.
 
 The selected credential is non-discoverable ES256 with ordinary CTAP2
 `hmac-secret`, required presence and signed user verification through an existing
@@ -522,14 +525,22 @@ that cause retroactively. An intent without a usable original registration
 receipt remains guarded; it is not authority for another makeCredential call.
 
 
-The owner-selected second USB key (AAGUID
-`d7781e5d-e353-46aa-afe2-3ca49f13332a`, getInfo firmwareVersion `329476`)
-completed validated registration. Its original descriptor/intent is retained;
-assertion/readback and financial-custody qualification remain pending. The
-explicit fixture continuation uses `CEC_S03_CONTINUE_REGISTERED_CREATE=1` with
-that same private root. It validates the exact original intent and metadata,
-reuses public genesis and calls `resume_registered_hardware_create` only; it
-never reenrolls or accepts already progressed CURRENT/CANDIDATE for creation.
+The maintained ignored physical selector is
+`protected_setup::native_hardware_tests::physical_hardware_financial_custody`,
+compiled with `wallet-accounts-candidate,pndr-local-network-candidate`. It uses
+one fresh private fixture and three independent processes. Each native check
+names its purpose and expected prompts. USB absence and matching reconnection
+are checked before admitting the test action; an Enter press cannot substitute
+for actual absence. Financial inspection shares its exact authenticated opening,
+so internal inspection does not add another factor ceremony. Later sensitive
+actions still need fresh assertions.
+
+The fixture's comparison metadata retains its original version and permits only
+an atomic advisory method-generation update with unchanged financial identity.
+It is not wallet authority. Failed attempts and exact continuation callers/source
+remain private under `.local/s03-build/`; expired attempt-specific controller
+modes are not maintained as a recovery framework.
+
 
 The native PIN prompt states that each ceremony needs PIN entry. Local empty,
 invalid-UTF8 or overlong input has a typed `PinInput` cause before any PIN

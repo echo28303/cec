@@ -143,37 +143,196 @@ fn hint() -> DeviceHint {
     );
     hints.remove(0)
 }
+fn progress(message: &str) {
+    use std::io::Write;
+    let mut tty = OpenOptions::new()
+        .write(true)
+        .open("/dev/tty")
+        .expect("trusted native terminal");
+    writeln!(tty, "\nCEC hardware qualification: {message}").unwrap();
+    tty.flush().unwrap();
+}
+
 // Non-secret operator instructions go only to the controlling native terminal.
 // The PIN prompt is exclusively provider-owned and its input is never read here.
-fn operator(message: &str) {
-    use std::io::{BufRead, Write};
+fn operator_until(message: &str, deadline: Instant) {
+    use std::{io::Write, os::fd::AsRawFd};
     let mut tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .expect("trusted native terminal");
-    tty.write_all(message.as_bytes()).unwrap();
-    tty.write_all(b"\nPress Enter when ready.\n").unwrap();
+    writeln!(tty, "{message}\nPress Enter when ready.").unwrap();
     tty.flush().unwrap();
-    let mut line = String::new();
-    std::io::BufReader::new(&tty).read_line(&mut line).unwrap();
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "native readiness deadline reached; no further ceremony will start"
+        );
+        let mut poll = libc::pollfd {
+            fd: tty.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+        assert!(ready >= 0, "native readiness terminal unavailable");
+        if ready == 0 {
+            continue;
+        }
+        let mut byte = [0u8; 1];
+        // Read just the polled byte: a partial/noncanonical terminal input must
+        // never turn readiness into an unbounded line read past this deadline.
+        let count = unsafe { libc::read(tty.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        assert_eq!(count, 1, "native readiness terminal closed");
+        assert!(
+            matches!(byte[0], b'\n' | b'\r'),
+            "only Enter belongs in this readiness prompt"
+        );
+        break;
+    }
     assert!(
-        line.trim().is_empty(),
-        "only readiness confirmation belongs in this prompt"
+        Instant::now() < deadline,
+        "native readiness deadline reached"
     );
+}
+fn confirmed_absence() {
+    let deadline = Instant::now() + MAX_OPERATION;
+    loop {
+        operator_until(
+            "Remove the security key from USB. Discovery must confirm no connected key before the test admits a sensitive action.",
+            deadline,
+        );
+        if NativeHardware::discover().unwrap().is_empty() {
+            return;
+        }
+        progress(
+            "The key is still connected. No authentication or method action started; unplug it and confirm again.",
+        );
+    }
+}
+fn confirmed_reconnect(profile: &crate::native_hardware::DeviceCapabilities) -> DeviceHint {
+    let deadline = Instant::now() + MAX_OPERATION;
+    loop {
+        operator_until(
+            "Reconnect the original key. At the next PIN prompt press Escape immediately; do not enter a PIN for cancellation.",
+            deadline,
+        );
+        let devices = NativeHardware::discover().unwrap();
+        if devices.len() == 1 {
+            let observed = NativeHardware::inspect(&devices[0]).unwrap();
+            if observed.aaguid == profile.aaguid
+                && observed.product == profile.product
+                && observed.firmware_version == profile.firmware_version
+                && observed.ctap2 == profile.ctap2
+                && observed.hmac_secret == profile.hmac_secret
+                && observed.client_pin_set == profile.client_pin_set
+                && observed.es256 == profile.es256
+                && observed.pin_protocols == profile.pin_protocols
+                && observed.library_path == profile.library_path
+            {
+                return devices.into_iter().next().unwrap();
+            }
+        }
+        progress(
+            "Exactly the original single-key profile must be connected. No PIN attempt started; check the USB connection and confirm again.",
+        );
+    }
+}
+// Log only the typed error projection. Successful custody, descriptors and
+// native handles are never formatted, even for an unexpected positive result.
+fn observed<T>(label: &str, result: Result<T>) -> Result<T> {
+    eprintln!(
+        "S03_PHYSICAL check={label} result_error={:?}",
+        result.as_ref().err()
+    );
+    result
+}
+fn expect_absent<T>(result: Result<T>) {
+    let error = result.err();
+    eprintln!("S03_PHYSICAL absence_result={error:?}");
+    assert!(
+        matches!(
+            error,
+            Some(WalletError::Hardware(crate::native_hardware::Error::Absent))
+        ),
+        "absence did not return its required refusal; preserve actual effects for reconciliation"
+    );
+}
+fn absence_and_cancel(
+    native: &mut NativeWallet,
+    session: &crate::native_session::Session,
+    device: &DeviceHint,
+    change: MethodChange<'_>,
+) -> (crate::native_session::MethodPreview, DeviceHint) {
+    let profile = NativeHardware::inspect(device).unwrap();
+    confirmed_absence();
+    // Admission happens only after actual empty discovery, never merely Enter.
+    let preview = native
+        .preview_method(session, random().unwrap(), change)
+        .unwrap();
+    let original = fs::read(native.directory.join("vault-v1/CURRENT")).unwrap();
+    expect_absent(native.change_method_hardware(session, &preview, HARDWARE_SLOT, device.clone()));
+    assert!(
+        observed(
+            "session-survives-factor-refusal",
+            native.method_display(session, &preview)
+        )
+        .is_ok()
+    );
+    let absent = NativeWallet::begin_open(&native.directory, VAULT).unwrap();
+    let _registered_absent_lifecycle = absent.lifecycle_handle();
+    expect_absent(absent.open_methods_hardware(HARDWARE_SLOT, device.clone()));
+    assert!(
+        observed(
+            "session-survives-factor-refusal",
+            native.method_display(session, &preview)
+        )
+        .is_ok()
+    );
+    assert!(fs::read(native.directory.join("vault-v1/CURRENT")).unwrap() == original);
+    progress(
+        "Completed: actual key absence refused both sensitive authentication and opening; original session and CURRENT remain intact.",
+    );
+    eprintln!("S03_PHYSICAL stage=REAL_ABSENCE_PRESERVES_VALID_SESSION PASS");
+    let device = confirmed_reconnect(&profile);
+    assert!(matches!(
+        observed(
+            "native-cancellation",
+            native.change_method_hardware(session, &preview, HARDWARE_SLOT, device.clone())
+        ),
+        Err(WalletError::Hardware(
+            crate::native_hardware::Error::Cancelled
+        ))
+    ));
+    assert!(
+        observed(
+            "session-survives-factor-refusal",
+            native.method_display(session, &preview)
+        )
+        .is_ok()
+    );
+    assert!(fs::read(native.directory.join("vault-v1/CURRENT")).unwrap() == original);
+    progress(
+        "Completed: Escape cancellation preserved the same session and CURRENT. The next request needs the known PIN.",
+    );
+    eprintln!("S03_PHYSICAL stage=REAL_NATIVE_CANCELLATION_PRESERVES_VALID_SESSION PASS");
+    (preview, device)
 }
 fn current(directory: &Path, slot: [u8; 16], device: &DeviceHint) -> (Id, HardwareMaterial) {
     let descriptor =
         ProtectedSetup::locked_hardware_descriptor(directory, VAULT, slot, false).unwrap();
     let operation = random().unwrap();
-    let material = HardwareWorker::authenticate(
-        descriptor,
-        operation,
-        Instant::now() + MAX_OPERATION,
-        device.clone(),
+    let material = observed(
+        "fresh-current-assertion",
+        HardwareWorker::authenticate(
+            descriptor,
+            operation,
+            Instant::now() + MAX_OPERATION,
+            device.clone(),
+        )
+        .and_then(|worker| worker.join())
+        .map_err(WalletError::Hardware),
     )
-    .unwrap()
-    .join()
     .expect("fresh real CURRENT assertion");
     (operation, material)
 }
@@ -300,110 +459,120 @@ fn matches_expected(actual: &Expected, expected: &Expected) {
     assert!(actual.material == expected.material);
 }
 fn save_expected(root: &Path, expected: &Expected) {
+    let path = root.join("expected-private.json");
+    let updated = serde_json::to_vec(expected).unwrap();
+    if !path.exists() {
+        write_metadata(&path, &updated).unwrap();
+        return;
+    }
+    let original = fs::read(&path).unwrap();
+    let previous: Expected = serde_json::from_slice(&original).unwrap();
+    // Only the advisory method base changes after the one admitted fault. The
+    // authenticated financial identity and custody comparison must not change.
+    matches_expected(expected, &previous);
+    if expected.method_generation == previous.method_generation {
+        return;
+    }
+    assert!(expected.method_generation > previous.method_generation);
     write_metadata(
-        &root.join("expected-private.json"),
-        &serde_json::to_vec(expected).unwrap(),
+        &root.join("expected-private.before-method-update.json"),
+        &original,
     )
     .unwrap();
+    let next = root.join("expected-private.next.json");
+    write_metadata(&next, &updated).unwrap();
+    assert!(fs::read(&path).unwrap() == original);
+    fs::rename(&next, &path).unwrap();
+    File::open(root).unwrap().sync_all().unwrap();
 }
 fn load_expected(root: &Path) -> Expected {
     serde_json::from_slice(&fs::read(root.join("expected-private.json")).unwrap()).unwrap()
 }
 
-fn enroll(root: &Path, resume_registered: bool) {
+#[test]
+fn expected_method_generation_update_preserves_identity_and_original_version() {
+    let root = std::env::temp_dir().join(format!(
+        "cec-s03-expected-{}-{}",
+        std::process::id(),
+        hex::encode(random().unwrap())
+    ));
+    crate::secret_store::create_private_dir(&root).unwrap();
+    let initial = Expected {
+        wallet_id: [1; 32],
+        head: [2; 32],
+        generation: 3,
+        material: [[4; 32]; 5],
+        method_generation: 5,
+    };
+    save_expected(&root, &initial);
+    let original = fs::read(root.join("expected-private.json")).unwrap();
+    let mut updated: Expected = serde_json::from_slice(&original).unwrap();
+    updated.method_generation = 6;
+    save_expected(&root, &updated);
+    let selected = fs::read(root.join("expected-private.json")).unwrap();
+    let saved: Expected = serde_json::from_slice(&selected).unwrap();
+    matches_expected(&saved, &initial);
+    assert_eq!(saved.method_generation, 6);
+    assert!(fs::read(root.join("expected-private.before-method-update.json")).unwrap() == original);
+    save_expected(&root, &updated);
+    assert!(fs::read(root.join("expected-private.json")).unwrap() == selected);
+    assert!(fs::read(root.join("expected-private.before-method-update.json")).unwrap() == original);
+    updated.wallet_id[0] ^= 1;
+    assert!(std::panic::catch_unwind(|| save_expected(&root, &updated)).is_err());
+    assert!(fs::read(root.join("expected-private.json")).unwrap() == selected);
+    assert!(fs::read(root.join("expected-private.before-method-update.json")).unwrap() == original);
+    assert!(!root.join("expected-private.next.json").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn enroll(root: &Path) {
     let directory = root.join("wallet");
-    // Continuation accepts only the original known registration, before any
-    // vault payload exists. Loading the offline fixture must not rewrite its
-    // original public genesis or enroll another device credential.
-    let retained = resume_registered.then(|| {
-        let genesis = fs::read(root.join("engine-genesis.json")).unwrap();
-        let intent = fs::read(directory.join("vault-v1/HARDWARE-INTENT")).unwrap();
-        assert_eq!(
-            intent.len(),
-            128,
-            "exact canonical registered-create intent"
-        );
-        let operation: Id = intent[96..128].try_into().unwrap();
-        assert!(
-            operation == [9; 32],
-            "original allocation operation required"
-        );
-        let bytes = fs::read(directory.join("vault-v1/HARDWARE-DESCRIPTOR")).unwrap();
-        let descriptor = ProtectedSetup::locked_enrollment_descriptor(
-            &directory,
-            VAULT,
-            [0; 32],
-            0,
-            HARDWARE_SLOT,
-            operation,
-        )
-        .unwrap();
-        assert!(descriptor.encode() == bytes);
-        (genesis, bytes)
-    });
-    let offline = Offline::new(root, !resume_registered);
+    let offline = Offline::new(root, true);
     let device = hint();
+    progress(
+        "Create hardware-only custody: registration, first derivation, and saved readback each need their own PIN prompt.",
+    );
     let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
     let _registered_lifecycle = opening.lifecycle_handle();
-    let (native, _session) = if resume_registered {
-        // Existing native preflight refuses CURRENT/CANDIDATE or any other
-        // progressed state before an assertion or possible root generation.
-        opening.resume_registered_hardware_create(
-            HARDWARE_SLOT,
-            device.clone(),
-            [9; 32],
-            [3; 32],
-            "S03 physical offline",
-        )
-    } else {
+    let (native, _session) = observed(
+        "direct-hardware-create",
         opening.create_hardware(
             HARDWARE_SLOT,
             device.clone(),
             [9; 32],
             [3; 32],
             "S03 physical offline",
-        )
-    }
+        ),
+    )
     .unwrap();
     drop(native);
-    if let Some((genesis, descriptor)) = &retained {
-        assert!(fs::read(root.join("engine-genesis.json")).unwrap() == *genesis);
-        assert!(
-            ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, HARDWARE_SLOT, false)
-                .unwrap()
-                .encode()
-                == *descriptor
-        );
-        eprintln!(
-            "S03_PHYSICAL stage=EXACT_REGISTERED_CREATE_AND_SAVED_READBACK_CONTINUATION PASS"
-        );
-    } else {
-        eprintln!("S03_PHYSICAL stage=DIRECT_HARDWARE_CREATE_AND_SAVED_READBACK PASS");
-    }
+    eprintln!("S03_PHYSICAL stage=DIRECT_HARDWARE_CREATE_AND_SAVED_READBACK PASS");
     let binding = offline.binding();
     let request = request(&directory);
     let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
     let _registered_lifecycle = opening.lifecycle_handle();
-    let (mut native, session, status) = opening
-        .initialize_hardware(
+    progress(
+        "Check 1/12: authenticate and inspect the original financial custody (one PIN prompt; no extra inspection prompt).",
+    );
+    let (mut native, session, status, expected) = observed(
+        "authenticated-financial-constructor",
+        opening.initialize_hardware_checked(
             HARDWARE_SLOT,
             device.clone(),
             &binding,
             &request,
             &offline.environment(),
-        )
-        .unwrap();
+            |wallet, _| Ok(financial(wallet, &binding, &request)),
+        ),
+    )
+    .unwrap();
     assert_eq!(status.state, State::RecoveryEnrollmentRequired);
     assert_eq!(status.verified_height, 0);
-    // Inspect persisted private custody separately after the genuine public
-    // native constructor. The returned session contains no financial/root key.
-    let (operation, material) = current(&directory, HARDWARE_SLOT, &device);
-    let wallet = ProtectedSetup::open(&directory, VAULT, credential(operation, &material)).unwrap();
-    let expected = financial(&wallet, &binding, &request);
     assert!(status.wallet_id == expected.wallet_id && status.selected_head == expected.head);
     save_expected(root, &expected);
-    drop(wallet);
-    drop(material);
+    progress(
+        "Completed check 1/12: actual original account, root, catalog, financial seed and selected head verified.",
+    );
     eprintln!("S03_PHYSICAL stage=GENUINE_OFFLINE_FINANCIAL_INITIALIZATION PASS");
     // An independent password is tested here, then lost at process exit. The
     // second process is never supplied that value and uses hardware only.
@@ -420,10 +589,19 @@ fn enroll(root: &Path, resume_registered: bool) {
             },
         )
         .unwrap();
+    progress(
+        "Check 2/12: fresh authorization to add an independent temporary CEC password (one PIN prompt). Password-only custody test follows without the key.",
+    );
     native
         .change_method_hardware(&session, &preview, HARDWARE_SLOT, device)
         .unwrap();
-    assert!(native.method_display(&session, &preview).is_err());
+    assert!(
+        observed(
+            "old-session-after-password-add",
+            native.method_display(&session, &preview)
+        )
+        .is_err()
+    );
     drop(native);
     let wallet = ProtectedSetup::open(
         &directory,
@@ -437,15 +615,7 @@ fn enroll(root: &Path, resume_registered: bool) {
     matches_expected(&financial(&wallet, &binding, &request), &expected);
     drop(wallet);
     drop(password);
-    if let Some((genesis, descriptor)) = &retained {
-        assert!(fs::read(root.join("engine-genesis.json")).unwrap() == *genesis);
-        assert!(
-            ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, HARDWARE_SLOT, false)
-                .unwrap()
-                .encode()
-                == *descriptor
-        );
-    }
+    progress("Completed check 2/12: password alone opened unchanged protected financial custody.");
     eprintln!("S03_PHYSICAL stage=PASSWORD_OR_ALTERNATIVE PASS");
 }
 fn reopen(root: &Path) {
@@ -457,85 +627,84 @@ fn reopen(root: &Path) {
     let request = request(&directory);
     let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
     let _registered_lifecycle = opening.lifecycle_handle();
-    let (mut native, session, status) = opening
-        .initialize_hardware(
+    progress(
+        "Check 3/12: new-process key-only financial opening and inspection (one PIN prompt; no CEC password).",
+    );
+    let (mut native, session, status, actual) = observed(
+        "authenticated-financial-constructor",
+        opening.initialize_hardware_checked(
             HARDWARE_SLOT,
             device.clone(),
             &binding,
             &request,
             &offline.environment(),
-        )
-        .unwrap();
+            |wallet, _| Ok(financial(wallet, &binding, &request)),
+        ),
+    )
+    .unwrap();
     assert_eq!(status.state, State::RecoveryEnrollmentRequired);
     assert_eq!(status.verified_height, 0);
     assert!(status.wallet_id == expected.wallet_id && status.selected_head == expected.head);
     assert_eq!(status.private_generation, expected.generation);
-    let (operation, material) = current(&directory, HARDWARE_SLOT, &device);
-    let wallet = ProtectedSetup::open(&directory, VAULT, credential(operation, &material)).unwrap();
-    matches_expected(&financial(&wallet, &binding, &request), &expected);
-    drop(wallet);
-    drop(material);
+    matches_expected(&actual, &expected);
+    progress(
+        "Completed check 3/12: separate process recovered the same actual financial custody with the key alone.",
+    );
     eprintln!("S03_PHYSICAL stage=SEPARATE_PROCESS_KEY_ONLY_FINANCIAL_REOPEN PASS");
     let _registered_lifecycle = native.lifecycle_handle();
-    let preview = native
-        .preview_method(
-            &session,
-            random().unwrap(),
-            MethodChange::RemovePassword {
-                slot: PASSWORD_SLOT,
-            },
-        )
-        .unwrap();
-    let original_current = fs::read(directory.join("vault-v1/CURRENT")).unwrap();
-    operator(
-        "Remove the security key from USB. This tests an actual absent-key sensitive action, without a password fallback.",
+    progress(
+        "Check 4/12: confirm actual absence, cancel with Escape, then freshly authorize the original password-removal action.",
     );
-    assert!(matches!(
-        native.change_method_hardware(&session, &preview, HARDWARE_SLOT, device.clone()),
-        Err(WalletError::Hardware(crate::native_hardware::Error::Absent))
-    ));
-    assert!(native.method_display(&session, &preview).is_ok());
-    let absent = NativeWallet::begin_open(&directory, VAULT).unwrap();
-    let _registered_absent_lifecycle = absent.lifecycle_handle();
-    assert!(matches!(
-        absent.open_methods_hardware(HARDWARE_SLOT, device.clone()),
-        Err(WalletError::Hardware(crate::native_hardware::Error::Absent))
-    ));
-    assert!(native.method_display(&session, &preview).is_ok());
-    assert!(fs::read(directory.join("vault-v1/CURRENT")).unwrap() == original_current);
-    eprintln!("S03_PHYSICAL stage=REAL_ABSENCE_PRESERVES_VALID_SESSION PASS");
-    operator(
-        "Reconnect the same security key. In the next native PIN prompt, press Escape immediately to cancel. Do not enter a PIN for that prompt.",
+    let (preview, device) = absence_and_cancel(
+        &mut native,
+        &session,
+        &device,
+        MethodChange::RemovePassword {
+            slot: PASSWORD_SLOT,
+        },
     );
-    // Linux may allocate a different hidraw number after the actual unplug.
-    // Discovery is a route hint; the enrolled credential still authenticates it.
-    let device = hint();
-    assert!(matches!(
-        native.change_method_hardware(&session, &preview, HARDWARE_SLOT, device.clone()),
-        Err(WalletError::Hardware(
-            crate::native_hardware::Error::Cancelled
-        ))
-    ));
-    assert!(native.method_display(&session, &preview).is_ok());
-    assert!(fs::read(directory.join("vault-v1/CURRENT")).unwrap() == original_current);
-    eprintln!("S03_PHYSICAL stage=REAL_NATIVE_CANCELLATION_PRESERVES_VALID_SESSION PASS");
+    progress(
+        "Check 4/12, final part: absence and cancellation passed. Enter the known PIN now to authorize the exact password removal.",
+    );
     native
         .change_method_hardware(&session, &preview, HARDWARE_SLOT, device.clone())
         .unwrap();
-    assert!(native.method_display(&session, &preview).is_err());
     assert!(
-        native
-            .change_method_hardware(&session, &preview, HARDWARE_SLOT, device.clone())
-            .is_err()
+        observed(
+            "old-session-after-password-remove",
+            native.method_display(&session, &preview)
+        )
+        .is_err()
+    );
+    assert!(
+        observed(
+            "reused-password-removal",
+            native.change_method_hardware(&session, &preview, HARDWARE_SLOT, device.clone())
+        )
+        .is_err()
     );
     drop(native);
-    assert!(ProtectedSetup::open(&directory, VAULT, Credential::Unprotected).is_err());
+    assert!(
+        observed(
+            "unprotected-open-after-removal",
+            ProtectedSetup::open(&directory, VAULT, Credential::Unprotected)
+        )
+        .is_err()
+    );
+    progress(
+        "Completed check 4/12: fresh exact removal succeeded; the old session and reused approval refuse.",
+    );
     eprintln!("S03_PHYSICAL stage=FRESH_EXACT_SENSITIVE_REMOVE_PASSWORD PASS");
+    progress(
+        "Check 5/12: reopen with the sole key (one PIN), then freshly attempt to remove that final method (one more PIN; must refuse).",
+    );
     let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
     let _registered_lifecycle = opening.lifecycle_handle();
-    let (mut native, session) = opening
-        .open_methods_hardware(HARDWARE_SLOT, device.clone())
-        .unwrap();
+    let (mut native, session) = observed(
+        "hardware-method-opening",
+        opening.open_methods_hardware(HARDWARE_SLOT, device.clone()),
+    )
+    .unwrap();
     let _registered_lifecycle = native.lifecycle_handle();
     let preview = native
         .preview_method(
@@ -546,23 +715,38 @@ fn reopen(root: &Path) {
             },
         )
         .unwrap();
-    assert!(
-        native
-            .change_method_hardware(&session, &preview, HARDWARE_SLOT, device.clone())
-            .is_err()
-    );
+    assert!(matches!(
+        observed(
+            "authenticated-final-slot-refusal",
+            native.change_method_hardware(&session, &preview, HARDWARE_SLOT, device.clone())
+        ),
+        Err(WalletError::RecoveryGuarded)
+    ));
     drop(native);
-    let (operation, material) = current(&directory, HARDWARE_SLOT, &device);
-    let wallet = ProtectedSetup::open(&directory, VAULT, credential(operation, &material)).unwrap();
-    matches_expected(&financial(&wallet, &binding, &request), &expected);
-    drop(wallet);
-    drop(material);
+    assert!(
+        observed(
+            "final-slot-still-present",
+            ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, HARDWARE_SLOT, false)
+        )
+        .is_ok()
+    );
+    progress(
+        "Completed check 5/12: final usable method removal refused. Financial identity will be checked with the final remaining-key opening.",
+    );
     eprintln!("S03_PHYSICAL stage=FINAL_METHOD_REMOVAL_REFUSAL PASS");
+    add_hardware_fault(root, &directory, device, expected);
+}
+fn add_hardware_fault(root: &Path, directory: &Path, device: DeviceHint, expected: Expected) {
+    progress(
+        "Check 6/12, opening: authenticate the original key (one PIN) before staging the dedicated second local credential.",
+    );
     let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
     let _registered_lifecycle = opening.lifecycle_handle();
-    let (mut native, session) = opening
-        .open_methods_hardware(HARDWARE_SLOT, device.clone())
-        .unwrap();
+    let (mut native, session) = observed(
+        "hardware-method-opening",
+        opening.open_methods_hardware(HARDWARE_SLOT, device.clone()),
+    )
+    .unwrap();
     let generation = native.configuration_generation;
     let _registered_lifecycle = native.lifecycle_handle();
     let preview = native
@@ -574,24 +758,38 @@ fn reopen(root: &Path) {
             HardwareScope::LocalVault,
         )
         .unwrap();
+    progress(
+        "Check 6/12, enrollment: three PIN prompts authorize CURRENT, register the dedicated second credential, and derive its wrapping key. The test then deliberately interrupts before saved-candidate readback.",
+    );
     vault::fail_next_selection();
     assert!(
-        native
-            .change_hardware_method_with_key(
+        observed(
+            "add-hardware-durable-interruption",
+            native.change_hardware_method_with_key(
                 &session,
                 &preview,
                 HARDWARE_SLOT,
                 device.clone(),
                 device
             )
-            .is_err()
+        )
+        .is_err()
     );
     drop(native);
     let mut expected = expected;
     expected.method_generation = generation;
     save_expected(root, &expected);
     assert!(directory.join("vault-v1/CANDIDATE").exists());
-    assert!(ProtectedSetup::open(&directory, VAULT, Credential::Unprotected).is_err());
+    assert!(
+        observed(
+            "unprotected-open-during-candidate",
+            ProtectedSetup::open(&directory, VAULT, Credential::Unprotected)
+        )
+        .is_err()
+    );
+    progress(
+        "Completed check 6/12: exact candidate is saved and guarded. The next process resumes it without creating another credential.",
+    );
     eprintln!("S03_PHYSICAL stage=ADD_HARDWARE_INTERRUPTED_AFTER_DURABLE_CANDIDATE PASS");
 }
 fn resume(root: &Path) {
@@ -604,8 +802,17 @@ fn resume(root: &Path) {
         ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, SECOND_SLOT, true).unwrap();
     // CURRENT metadata is readable but cannot confer custody while a candidate
     // is pending. A genuine CURRENT assertion still cannot ordinarily open it.
+    progress(
+        "Check 7/12: one original-key PIN prompt checks guarded ordinary opening and wrong continuation identity, generation and descriptor.",
+    );
     let (operation, material) = current(&directory, HARDWARE_SLOT, &device);
-    assert!(ProtectedSetup::open(&directory, VAULT, credential(operation, &material)).is_err());
+    assert!(
+        observed(
+            "ordinary-open-guarded-by-candidate",
+            ProtectedSetup::open(&directory, VAULT, credential(operation, &material))
+        )
+        .is_err()
+    );
     let readback = crate::native_hardware::NativeHardwareReadback::new(
         device.clone(),
         INTERRUPTED_MUTATION,
@@ -616,18 +823,21 @@ fn resume(root: &Path) {
         (INTERRUPTED_MUTATION, expected.method_generation + 1),
     ] {
         assert!(
-            ProtectedSetup::resume_method(
-                &directory,
-                VAULT,
-                mutation,
-                generation,
-                credential(operation, &material),
-                MethodChange::AddHardware {
-                    descriptor: &saved,
-                    enrollment: None,
-                    operation_id: INTERRUPTED_MUTATION,
-                    readback: &readback
-                }
+            observed(
+                "wrong-resume-id-or-generation",
+                ProtectedSetup::resume_method(
+                    &directory,
+                    VAULT,
+                    mutation,
+                    generation,
+                    credential(operation, &material),
+                    MethodChange::AddHardware {
+                        descriptor: &saved,
+                        enrollment: None,
+                        operation_id: INTERRUPTED_MUTATION,
+                        readback: &readback
+                    }
+                )
             )
             .is_err()
         );
@@ -635,18 +845,21 @@ fn resume(root: &Path) {
     }
     let foreign = material.descriptor();
     assert!(
-        ProtectedSetup::resume_method(
-            &directory,
-            VAULT,
-            INTERRUPTED_MUTATION,
-            expected.method_generation,
-            credential(operation, &material),
-            MethodChange::AddHardware {
-                descriptor: foreign,
-                enrollment: None,
-                operation_id: INTERRUPTED_MUTATION,
-                readback: &readback
-            }
+        observed(
+            "wrong-resume-descriptor",
+            ProtectedSetup::resume_method(
+                &directory,
+                VAULT,
+                INTERRUPTED_MUTATION,
+                expected.method_generation,
+                credential(operation, &material),
+                MethodChange::AddHardware {
+                    descriptor: foreign,
+                    enrollment: None,
+                    operation_id: INTERRUPTED_MUTATION,
+                    readback: &readback
+                }
+            )
         )
         .is_err()
     );
@@ -655,8 +868,12 @@ fn resume(root: &Path) {
     eprintln!("S03_PHYSICAL stage=WRONG_CONTINUATION_ID_GENERATION_DESCRIPTOR_REFUSAL PASS");
     let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
     let _registered_lifecycle = opening.lifecycle_handle();
-    let (native, _session) = opening
-        .resume_interrupted_hardware_method_with_key(
+    progress(
+        "Check 8/12: exact restart continuation needs two PIN prompts: authenticate original CURRENT, then unwrap the already saved candidate with its registered second credential.",
+    );
+    let (mut native, session) = observed(
+        "exact-candidate-restart",
+        opening.resume_interrupted_hardware_method_with_key(
             INTERRUPTED_MUTATION,
             expected.method_generation,
             HARDWARE_SLOT,
@@ -664,9 +881,9 @@ fn resume(root: &Path) {
             SECOND_SLOT,
             false,
             device.clone(),
-        )
-        .unwrap();
-    drop(native);
+        ),
+    )
+    .unwrap();
     assert!(!directory.join("vault-v1/CANDIDATE").exists());
     let selected =
         ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, SECOND_SLOT, false).unwrap();
@@ -675,25 +892,38 @@ fn resume(root: &Path) {
         "resume must select original credential without enrolling replacement"
     );
     assert!(fs::read(directory.join("vault-v1/CURRENT")).unwrap() == candidate);
-    // Both independently authenticated slots still recover identical custody.
-    for slot in [HARDWARE_SLOT, SECOND_SLOT] {
-        let (operation, material) = current(&directory, slot, &device);
-        let wallet =
-            ProtectedSetup::open(&directory, VAULT, credential(operation, &material)).unwrap();
-        matches_expected(
-            &financial(&wallet, &offline.binding(), &request(&directory)),
-            &expected,
-        );
-        drop(wallet);
-        drop(material);
-    }
+    progress(
+        "Completed check 8/12: the exact saved candidate is now CURRENT; no replacement enrollment occurred.",
+    );
     eprintln!("S03_PHYSICAL stage=EXACT_INTERRUPTED_ADD_HARDWARE_CONTINUATION PASS");
-    // A real assertion for credential B is not authority to unwrap slot A or
-    // another vault. No provider-output or reusable KEK is projected publicly.
+    progress(
+        "Check 9/12: open actual financial custody using the second credential alone (one PIN); the same operation also checks wrong vault and operation refusal.",
+    );
     let (operation, material) = current(&directory, SECOND_SLOT, &device);
-    assert!(ProtectedSetup::open(&directory, [86; 32], credential(operation, &material)).is_err());
-    assert!(ProtectedSetup::open(&directory, VAULT, credential([87; 32], &material)).is_err());
+    let wallet = ProtectedSetup::open(&directory, VAULT, credential(operation, &material)).unwrap();
+    matches_expected(
+        &financial(&wallet, &offline.binding(), &request(&directory)),
+        &expected,
+    );
+    drop(wallet);
+    assert!(
+        observed(
+            "wrong-vault",
+            ProtectedSetup::open(&directory, [86; 32], credential(operation, &material))
+        )
+        .is_err()
+    );
+    assert!(
+        observed(
+            "wrong-operation",
+            ProtectedSetup::open(&directory, VAULT, credential([87; 32], &material))
+        )
+        .is_err()
+    );
     drop(material);
+    progress(
+        "Completed check 9/12: second credential recovered unchanged financial custody; wrong contexts refused.",
+    );
     eprintln!("S03_PHYSICAL stage=WRONG_VAULT_AND_OPERATION_REFUSAL PASS");
     let first = ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, HARDWARE_SLOT, false)
         .unwrap()
@@ -710,33 +940,41 @@ fn resume(root: &Path) {
     wrong.extend_from_slice(&second[length_offset..length_offset + 2 + second_length]);
     wrong.extend_from_slice(&first[length_offset + 2 + first_length..]);
     let wrong = crate::native_hardware::HardwareDescriptor::decode(&wrong).unwrap();
+    progress(
+        "Check 10/12: one real assertion requests credential B under credential A's expected public key. Enter the correct known PIN; the signed mismatch must refuse.",
+    );
     assert!(matches!(
-        HardwareWorker::authenticate(
-            wrong,
-            random().unwrap(),
-            Instant::now() + MAX_OPERATION,
-            device.clone()
-        )
-        .unwrap()
-        .join(),
-        Err(crate::native_hardware::Error::WrongCredential)
+        observed(
+            "real-wrong-credential",
+            HardwareWorker::authenticate(
+                wrong,
+                random().unwrap(),
+                Instant::now() + MAX_OPERATION,
+                device.clone()
+            )
+            .and_then(|worker| worker.join())
+            .map_err(WalletError::Hardware)
+        ),
+        Err(WalletError::Hardware(
+            crate::native_hardware::Error::WrongCredential
+        ))
     ));
     eprintln!("S03_PHYSICAL stage=REAL_SAME_DEVICE_WRONG_CREDENTIAL_REFUSAL PASS");
-    let opening = NativeWallet::begin_open(&directory, VAULT).unwrap();
-    let _registered_lifecycle = opening.lifecycle_handle();
-    let (mut native, session) = opening
-        .open_methods_hardware(HARDWARE_SLOT, device.clone())
-        .unwrap();
+    progress(
+        "Check 11/12: use the existing resumed session, then one fresh original-key PIN prompt removes only the second local method.",
+    );
     assert!(
-        native
-            .preview_hardware_method(
+        observed(
+            "portable-scope-refusal",
+            native.preview_hardware_method(
                 &session,
                 random().unwrap(),
                 [88; 16],
                 false,
                 HardwareScope::PortableRecovery
             )
-            .is_err()
+        )
+        .is_err()
     );
     let _registered_lifecycle = native.lifecycle_handle();
     let preview = native
@@ -749,23 +987,48 @@ fn resume(root: &Path) {
     native
         .change_method_hardware(&session, &preview, HARDWARE_SLOT, device.clone())
         .unwrap();
-    assert!(native.method_display(&session, &preview).is_err());
+    assert!(
+        observed(
+            "old-session-after-second-method-removal",
+            native.method_display(&session, &preview)
+        )
+        .is_err()
+    );
     drop(native);
     assert!(
-        ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, SECOND_SLOT, false).is_err()
+        observed(
+            "removed-second-descriptor",
+            ProtectedSetup::locked_hardware_descriptor(&directory, VAULT, SECOND_SLOT, false)
+        )
+        .is_err()
+    );
+    progress(
+        "Check 12/12, removed method: one PIN tests the removed credential's actual assertion; it must no longer open this vault.",
     );
     let operation = random().unwrap();
-    let removed = HardwareWorker::authenticate(
-        saved,
-        operation,
-        Instant::now() + MAX_OPERATION,
-        device.clone(),
+    let removed = observed(
+        "removed-credential-actual-assertion",
+        HardwareWorker::authenticate(
+            saved,
+            operation,
+            Instant::now() + MAX_OPERATION,
+            device.clone(),
+        )
+        .and_then(|worker| worker.join())
+        .map_err(WalletError::Hardware),
     )
-    .unwrap()
-    .join()
     .unwrap();
-    assert!(ProtectedSetup::open(&directory, VAULT, credential(operation, &removed)).is_err());
+    assert!(
+        observed(
+            "removed-method-open",
+            ProtectedSetup::open(&directory, VAULT, credential(operation, &removed))
+        )
+        .is_err()
+    );
     drop(removed);
+    progress(
+        "Check 12/12, final custody: one final original-key PIN prompt checks unchanged financial custody after scoped removal.",
+    );
     let (operation, material) = current(&directory, HARDWARE_SLOT, &device);
     let wallet = ProtectedSetup::open(&directory, VAULT, credential(operation, &material)).unwrap();
     matches_expected(
@@ -774,13 +1037,16 @@ fn resume(root: &Path) {
     );
     drop(wallet);
     drop(material);
+    progress(
+        "Completed check 12/12: removed method refused; original key retained the same protected financial custody. No further PIN prompts.",
+    );
     eprintln!("S03_PHYSICAL stage=LOCAL_SCOPE_REMOVAL_AND_REMAINING_HARDWARE_CUSTODY PASS");
 }
 
 /// Controller executes each phase in an independent process with an empty
 /// environment. Only retained encrypted/public fixture paths cross processes.
-/// Failure preserves the exact state and stops. An existing root is accepted
-/// only with explicit registered-create continuation, which cannot reenroll.
+/// Failure preserves the exact state and stops. The controller requires a new
+/// root; retained evidence and qualified historical callers are kept privately.
 #[test]
 #[ignore = "physical USB key effects and trusted terminal interaction; explicit CEC_S03_PHYSICAL=1 only"]
 fn physical_hardware_financial_custody() {
@@ -789,24 +1055,10 @@ fn physical_hardware_financial_custody() {
         std::env::var_os("CEC_S03_STORAGE").expect("fresh absolute private storage path"),
     );
     assert!(root.is_absolute());
-    let resume_registered = match std::env::var_os("CEC_S03_CONTINUE_REGISTERED_CREATE") {
-        None => false,
-        Some(value) => {
-            assert_eq!(value, "1", "explicit registered-create continuation only");
-            true
-        }
-    };
     if let Some(stage) = std::env::var_os("CEC_S03_STAGE") {
         setup::private_directory(&root).unwrap();
         match stage.to_str().unwrap() {
-            "enroll" => {
-                assert!(!resume_registered);
-                enroll(&root, false);
-            }
-            "resume-registered-create" => {
-                assert!(resume_registered);
-                enroll(&root, true);
-            }
+            "enroll" => enroll(&root),
             "reopen" => reopen(&root),
             "resume" => resume(&root),
             _ => panic!("unsupported physical fixture stage"),
@@ -816,18 +1068,12 @@ fn physical_hardware_financial_custody() {
     let helper =
         PathBuf::from(std::env::var_os("CEC_S01A_NATIVE_HELPER").expect("pinned helper path"));
     assert!(helper.is_absolute());
-    let stages = if resume_registered {
-        setup::private_directory(&root).unwrap();
-        ["resume-registered-create", "reopen", "resume"]
-    } else {
-        assert!(
-            !root.exists(),
-            "refuse reuse of retained physical fixture or failed candidate"
-        );
-        crate::secret_store::create_private_dir(&root).unwrap();
-        ["enroll", "reopen", "resume"]
-    };
-    for stage in stages {
+    assert!(
+        !root.exists(),
+        "refuse reuse of retained physical fixture or failed candidate"
+    );
+    crate::secret_store::create_private_dir(&root).unwrap();
+    for stage in ["enroll", "reopen", "resume"] {
         eprintln!("S03_PHYSICAL stage={stage} START");
         let mut command = ProcessCommand::new(std::env::current_exe().unwrap());
         command
@@ -846,9 +1092,6 @@ fn physical_hardware_financial_custody() {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        if resume_registered {
-            command.env("CEC_S03_CONTINUE_REGISTERED_CREATE", "1");
-        }
         let status = command.status().unwrap();
         assert!(
             status.success(),
