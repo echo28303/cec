@@ -548,7 +548,74 @@ fn select_swaps_s08_retained_completion_workers(root: &Path, roles: &mut Value) 
         )?),
         "S08_RETAINED_COMPLETION_PRIOR_ROLES",
     )?;
-    let chosen = swaps_s08_retained_worker_roles(&prior["roles"], &selected)?;
+    let mut chosen = swaps_s08_retained_worker_roles(&prior["roles"], &selected)?;
+    let correction_path = root.join("s08-retained-completion-execution-correction.json");
+    if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_EXECUTION_CORRECTION").is_some() {
+        need(
+            std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_EXECUTION_CORRECTION").as_deref()
+                == Some(correction_path.as_os_str()),
+            "S08_RETAINED_EXECUTION_EXPLICIT_CORRECTION",
+        )?;
+        let correction: Value = ck(
+            serde_json::from_slice(&read(&correction_path, 1 << 20)?),
+            "S08_RETAINED_EXECUTION_CORRECTION",
+        )?;
+        let selection_raw = read(
+            &root.join("s08-retained-completion-selection.json"),
+            1 << 20,
+        )?;
+        let supplement_raw = read(&root.join("s08-retained-completion-started.json"), 65536)?;
+        need(
+            correction["schema"] == "cec-swaps-s08-retained-completion-execution-correction-v1"
+                && correction["root"] == root.to_string_lossy().as_ref()
+                && correction["original_selection_sha256"]
+                    == hex::encode(Sha256::digest(&selection_raw))
+                && correction["supplement_sha256"] == hex::encode(Sha256::digest(&supplement_raw))
+                && correction["owner_decision_sha256"] == selected["owner_decision_sha256"],
+            "S08_RETAINED_EXECUTION_SAME_SELECTION_CLOCK_AND_RUNTIME",
+        )?;
+        let retained = correction["context"]["retained_files"]
+            .as_object()
+            .ok_or("S08_RETAINED_EXECUTION_RETAINED_METADATA")?;
+        // Original actor/client/capture paths remain source-denied in the
+        // guest. The controller checks their hashes; this reader authenticates
+        // only the copied metadata closure needed for the software override.
+        for name in [
+            "retained-completion-first-stopped-state.json",
+            "retained-candidate-reconciliation.json",
+            "retained-completion-preflight.json",
+        ] {
+            need(
+                retained.get(name)
+                    == Some(&json!(hex::encode(Sha256::digest(read(
+                        &root.join(name),
+                        1 << 20
+                    )?)))),
+                "S08_RETAINED_EXECUTION_ACTUAL_METADATA_BYTES",
+            )?;
+        }
+        let stopped: Value = ck(
+            serde_json::from_slice(&read(
+                &root.join("retained-completion-first-stopped-state.json"),
+                1 << 20,
+            )?),
+            "S08_RETAINED_EXECUTION_STOPPED_METADATA",
+        )?;
+        need(
+            stopped["schema"] == "cec-swaps-s08-retained-completion-first-stopped-v1"
+                && stopped["status"] == "PASS"
+                && stopped["scope"] == "STOPPED_INVENTORY_ONLY"
+                && stopped["selection_sha256"] == correction["original_selection_sha256"]
+                && stopped["supplement_sha256"] == correction["supplement_sha256"],
+            "S08_RETAINED_EXECUTION_SAME_STOPPED_ATTEMPT",
+        )?;
+        chosen = swaps_s08_retained_execution_roles(&chosen, &correction)?;
+    } else {
+        need(
+            !correction_path.exists(),
+            "S08_RETAINED_EXECUTION_CORRECTION_REQUIRED",
+        )?;
+    }
     for name in ["wallet_test", "wallet", "verifier", "supplemental_verifier"] {
         let pin: PinnedFile = ck(
             serde_json::from_value(chosen[name].clone()),
@@ -872,6 +939,25 @@ fn swaps_s08_retained_worker_roles(prior: &Value, selected: &Value) -> Check<Val
         "S08_RETAINED_ONLY_CURRENT_WALLETS_AND_OPTIONAL_AUDITOR",
     )?;
     Ok(selected["roles"].clone())
+}
+
+fn swaps_s08_retained_execution_roles(prior: &Value, correction: &Value) -> Check<Value> {
+    let old = prior
+        .as_object()
+        .ok_or("S08_RETAINED_EXECUTION_PREVIOUS_ROLES")?;
+    let next = correction["roles"]
+        .as_object()
+        .ok_or("S08_RETAINED_EXECUTION_ROLES")?;
+    need(
+        old.keys().eq(next.keys())
+            && next["wallet_test"] != old["wallet_test"]
+            && old
+                .iter()
+                .all(|(name, value)| name == "wallet_test" || next.get(name) == Some(value))
+            && next["supplemental_verifier"] == correction["supplemental_verifier"],
+        "S08_RETAINED_EXECUTION_ONLY_SDK_CHANGE",
+    )?;
+    Ok(correction["roles"].clone())
 }
 
 fn select_swaps_s08_unit4_completion_workers(root: &Path, roles: &mut Value) -> Check<bool> {
@@ -9637,6 +9723,24 @@ fn native_two_payment_phase() {
     }
     assert!(result.is_ok(), "NAM_S07_PHASE_FAILED");
     println!("NAM_S07_PHASE_PASS");
+}
+
+#[test]
+fn swaps_s08_retained_execution_override_changes_only_sdk() {
+    let prior = json!({"wallet_test":{"sha256_hex":"old-sdk"},"wallet":{"sha256_hex":"same-cli"},"verifier":{"sha256_hex":"primary"},"supplemental_verifier":{"sha256_hex":"same-auditor"},"history":{"sha256_hex":"history"}});
+    let mut correction =
+        json!({"roles":prior.clone(),"supplemental_verifier":prior["supplemental_verifier"]});
+    assert!(swaps_s08_retained_execution_roles(&prior, &correction).is_err());
+    correction["roles"]["wallet_test"]["sha256_hex"] = json!("new-sdk");
+    assert!(swaps_s08_retained_execution_roles(&prior, &correction).is_ok());
+    for role in ["wallet", "verifier", "supplemental_verifier", "history"] {
+        let mut crossed = correction.clone();
+        crossed["roles"][role]["sha256_hex"] = json!("crossed");
+        assert!(swaps_s08_retained_execution_roles(&prior, &crossed).is_err());
+    }
+    let mut crossed = correction.clone();
+    crossed["roles"]["extra"] = json!({"sha256_hex":"extra"});
+    assert!(swaps_s08_retained_execution_roles(&prior, &crossed).is_err());
 }
 
 #[test]

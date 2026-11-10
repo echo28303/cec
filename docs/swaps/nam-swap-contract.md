@@ -830,6 +830,16 @@ protection/release; historical DATA remains auditable after expiry or settlement
 Its optional monitor/snapshot fields omit absent values, preserving prior
 authenticated serialization and digests.
 
+An exact empty `UNKNOWN / QUERY_COMMAND` reply to ordinary retained Continue
+remains uncertainty: retain it and issue an actual original-operation query,
+then observe that command without repeating Continue. Explicit refusals and
+crossed or guarded results still stop. One fixed SDK correction after verified
+normal zero-job stop may retry under the same selection, installed time grant
+and clock; bind the failed attempt and current stopped inventory. Query the
+original operation before another Continue. The strict metadata gate still
+records and stops on already-applied state; it never turns settlement into
+permission for another release.
+
 Successful Claim completion still requires the exact 40-CEC payout, only that
 payout paying 39 CEC to Alice plus fee 1, and the original three-effect
 accounting and signed final replay.

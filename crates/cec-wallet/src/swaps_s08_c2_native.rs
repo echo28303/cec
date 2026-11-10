@@ -28,6 +28,67 @@ fn pending_original_query(
         && response.snapshot_job.is_none()
 }
 
+/// An effect whose reply expires is uncertainty, never an acknowledgement.
+/// Only this exact empty envelope can enter retained query-only observation.
+fn retained_continue_uncertain(
+    response: &crate::runtime_ipc::RuntimeResponse,
+    command: &str,
+) -> bool {
+    response.schema == crate::runtime_ipc::SCHEMA
+        && response.status == ResponseStatus::Unknown
+        && response.error_code == Some(crate::runtime_ipc::ResponseCode::QueryCommand)
+        && response.private_control_delivery.is_none()
+        && pending_original_query(response, command, true)
+}
+
+/// A real original-operation query precedes any restarted ordinary Continue.
+/// true means the unchanged unprotected pending outbox may reach its normal
+/// backend guards; false means finality is observed without another command.
+fn retained_operation_query(
+    response: &crate::runtime_ipc::RuntimeResponse,
+    command: &str,
+    transaction: &str,
+) -> Check<bool> {
+    need(
+        response.schema == crate::runtime_ipc::SCHEMA
+            && response.status == ResponseStatus::Observed
+            && response.error_code.is_none()
+            && response.command_id.as_deref() == Some(command)
+            && response.payload.is_none()
+            && response.received_spendability.is_none()
+            && response.swap.is_none()
+            && response.staking.is_none()
+            && response.disclosure_preview.is_none()
+            && response.disclosure_export.is_none()
+            && response.control_preview.is_none()
+            && response.control_job.is_none()
+            && response.snapshot_preview.is_none()
+            && response.snapshot_job.is_none()
+            && response.private_control_delivery.is_none(),
+        "S08_RETAINED_EXACT_OPERATION_QUERY",
+    )?;
+    let Some(Response::Operation { operation }) = &response.contact_payment else {
+        return Err("S08_RETAINED_ORIGINAL_OPERATION_REQUIRED".into());
+    };
+    need(
+        operation.valid()
+            && operation.command_id.as_deref() == Some(command)
+            && operation.transaction_id_hex.as_deref() == Some(transaction)
+            && operation.freshness != api::Freshness::Guarded,
+        "S08_RETAINED_QUERY_SAME_CANDIDATE_UNGUARDED",
+    )?;
+    if operation.financial == api::FinancialState::VerifiedFinal {
+        return Ok(false);
+    }
+    need(
+        operation.financial == api::FinancialState::OutcomeUncertain
+            && operation.initial_protection == api::InitialProtection::NotEstablished
+            && operation.protection == api::ProtectionState::NotEstablished,
+        "S08_RETAINED_QUERY_UNPROTECTED_PENDING_ONLY",
+    )?;
+    Ok(true)
+}
+
 fn retained_candidate_ready(query: &Value) -> bool {
     [
         "source_bound",
@@ -92,17 +153,83 @@ fn s08_c2_original_read_timeout_never_authorizes_continue_or_crossed_data() {
         response.command_id = Some(command.clone());
         response.error_code = Some(code);
         assert!(pending_original_query(&response, &command, true));
+        assert_eq!(
+            retained_continue_uncertain(&response, &command),
+            status == ResponseStatus::Unknown
+        );
+        assert!(!retained_continue_uncertain(&response, &"43".repeat(16)));
         assert!(!pending_original_query(&response, &command, false));
         assert!(!pending_original_query(&response, &"43".repeat(16), true));
         response.swap = Some(json!({"proof_dispatched":false}));
         assert!(!pending_original_query(&response, &command, true));
+        assert!(!retained_continue_uncertain(&response, &command));
         response.swap = None;
         response.status = ResponseStatus::Refused;
         assert!(!pending_original_query(&response, &command, true));
         response.status = status;
         response.error_code = Some(ResponseCode::AuthorityGuarded);
         assert!(!pending_original_query(&response, &command, true));
+        assert!(!retained_continue_uncertain(&response, &command));
     }
+    let transaction = "44".repeat(32);
+    let item = api::ActivityItem {
+        activity_id: format!("outgoing:{command}"),
+        direction: api::ActivityDirection::Outgoing,
+        command_id: Some(command.clone()),
+        sender_identity: api::SenderIdentity::Unverified,
+        transaction_id_hex: Some(transaction.clone()),
+        legs: vec![api::PaymentLeg {
+            root_hex: "45".repeat(32),
+            asset_hex: "46".repeat(32),
+            amount: 40,
+        }],
+        supply: None,
+        contribution: None,
+        reserve_only: false,
+        fee: Some(1),
+        request_id: None,
+        financial: api::FinancialState::OutcomeUncertain,
+        delivery: api::DeliveryState::NotDispatched,
+        protection: api::ProtectionState::NotEstablished,
+        initial_protection: api::InitialProtection::NotEstablished,
+        display: api::DisplayState::CheckingPayment,
+        freshness: api::Freshness::Cached,
+        verified_height: 1,
+    };
+    let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+    response.command_id = Some(command.clone());
+    response.contact_payment = Some(Response::Operation {
+        operation: item.clone(),
+    });
+    assert_eq!(
+        retained_operation_query(&response, &command, &transaction).unwrap(),
+        true
+    );
+    for fault in 0..4 {
+        let mut crossed = response.clone();
+        let Some(Response::Operation { operation }) = crossed.contact_payment.as_mut() else {
+            unreachable!()
+        };
+        match fault {
+            0 => operation.transaction_id_hex = Some("47".repeat(32)),
+            1 => operation.command_id = Some("48".repeat(16)),
+            2 => operation.freshness = api::Freshness::Guarded,
+            _ => {
+                operation.initial_protection = api::InitialProtection::Established;
+                operation.protection = api::ProtectionState::Protected;
+            }
+        }
+        assert!(retained_operation_query(&crossed, &command, &transaction).is_err());
+    }
+    let Some(Response::Operation { operation }) = response.contact_payment.as_mut() else {
+        unreachable!()
+    };
+    operation.financial = api::FinancialState::VerifiedFinal;
+    operation.display = api::DisplayState::CheckingPayment;
+    assert_eq!(
+        retained_operation_query(&response, &command, &transaction).unwrap(),
+        false
+    );
 }
 
 impl Run {
@@ -612,13 +739,40 @@ impl Run {
                 let completion:crate::swap_monitor::CompletionGrant=ck(serde_json::from_value(query["completion_authority"].clone()),"S08_RETAINED_COMPLETION")?;
                 need(completion.supplement==supplement_digest&&completion.local_remaining().is_some(),"S08_RETAINED_SAME_CURRENT_COMPLETION")?;
                 if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some(){need(query["retained_time_installed"]==true,"S08_RETAINED_INSTALLED_TIME_REQUIRED")?;}
-                need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(2500),
-                    "S08_RETAINED_FULL_TAIL_HEADROOM")?;
-                let request=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_RETAINED_RETAIN_ORDINARY_CONTINUE")?;
-                let response=ck(client.deliver_once(&request),"S08_RETAINED_ORDINARY_CONTINUE")?;
-                save(&self.root.join(format!("{label}-continue.json")),&response)?;
-                need(matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed)&&response.error_code.is_none(),"S08_RETAINED_ORDINARY_CONTINUE_REQUIRED")?;
-                (response,completion,query.clone(),Some(query["transaction_id_hex"].as_str().ok_or("S08_RETAINED_TX")?.to_owned()))
+                let transaction=query["transaction_id_hex"].as_str().ok_or("S08_RETAINED_TX")?.to_owned();
+                let mut before=ck(crate::runtime_ipc::call(&socket,TypedRuntimeCommand::ContactPayment{
+                    operation:api::Command::Query{command_id:command.clone()}}),"S08_RETAINED_QUERY_ORIGINAL_BEFORE_CONTINUE")?;
+                save(&self.root.join(format!("{label}-operation-before.json")),&before)?;
+                while before.schema==crate::runtime_ipc::SCHEMA&&before.private_control_delivery.is_none()&&pending_original_query(&before,&command,true) {
+                    need(Instant::now()<deadline&&!actor.is_finished(),"S08_RETAINED_QUERY_PARENT")?;
+                    std::thread::sleep(Duration::from_secs(1));
+                    before=ck(crate::runtime_ipc::call(&socket,TypedRuntimeCommand::ContactPayment{
+                        operation:api::Command::Query{command_id:command.clone()}}),"S08_RETAINED_QUERY_ORIGINAL_BEFORE_CONTINUE")?;
+                }
+                save(&self.root.join(format!("{label}-operation-reconciled.json")),&before)?;
+                let response=if retained_operation_query(&before,&command,&transaction)? {
+                    need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(2500),
+                        "S08_RETAINED_FULL_TAIL_HEADROOM")?;
+                    let request=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_RETAINED_RETAIN_ORDINARY_CONTINUE")?;
+                    let response=ck(client.deliver_once(&request),"S08_RETAINED_ORDINARY_CONTINUE")?;
+                    save(&self.root.join(format!("{label}-continue.json")),&response)?;
+                    if retained_continue_uncertain(&response,&command) {
+                        save(&self.root.join(format!("{label}-continue-uncertainty.json")),&json!({"schema":"cec-swaps-s08-retained-continue-uncertainty-v1",
+                            "original_command_id":command,"transaction_id_hex":transaction,"outcome":"UNKNOWN","accepted_not_inferred":true,"continue_redelivered":false,"next_action":"query_exact_original"}))?;
+                        let observed=ck(crate::runtime_ipc::call(&socket,TypedRuntimeCommand::ContactPayment{
+                            operation:api::Command::Query{command_id:command.clone()}}),"S08_RETAINED_QUERY_AFTER_UNKNOWN_CONTINUE")?;
+                        save(&self.root.join(format!("{label}-after-unknown-query.json")),&observed)?;
+                        observed
+                    }else{
+                        need(matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed)&&response.error_code.is_none()
+                            &&response.schema==crate::runtime_ipc::SCHEMA&&response.command_id.as_deref()==Some(command.as_str())
+                            &&response.swap.as_ref().is_some_and(|s|s["transaction_id_hex"]==transaction.as_str()
+                                &&s["native_command_hex"]==query["native_command_hex"]&&s["trade_id_hex"]==query["trade_id_hex"]&&s["branch"]==2),
+                            "S08_RETAINED_ORDINARY_CONTINUE_REQUIRED")?;
+                        response
+                    }
+                }else{before};
+                (response,completion,query.clone(),Some(transaction))
             }else if let Some(grant)=recovered_grant.as_ref(){
                 need(grant.base.binding.command.iter().copied().eq(ck(hex::decode(&command),"S08_C2_RECOVERY_COMMAND")?)
                     && grant.base.binding.native_command==hash(supplement["expected"]["native_command_hex"].as_str().ok_or("S08_C2_RECOVERY_NATIVE")?)?
@@ -660,7 +814,7 @@ impl Run {
             (response,completion,monitor.clone(),swap["transaction_id_hex"].as_str().map(str::to_owned))
             };
             let mut calls=0u64;
-            let mut queried=false;
+            let mut queried=retained;
             let mut progress=Instant::now();
             let mut last_projection=None;
             let mut unchanged_diagnostic=false;
@@ -677,11 +831,12 @@ impl Run {
                 // Only an exact observational query may report the already
                 // owned job busy or time out behind synchronous preparation.
                 // Neither response repeats Continue or grants another effect.
-                let busy=pending_original_query(&response,&command,queried);
+                let busy=pending_original_query(&response,&command,queried)
+                    &&(!retained||(response.schema==crate::runtime_ipc::SCHEMA&&response.private_control_delivery.is_none()));
                 let guarded=matches!(&response.contact_payment,Some(Response::Operation{operation})
                     if operation.command_id.as_deref()==Some(command.as_str())
                         && operation.freshness==api::Freshness::Guarded
-                        && operation.protection==api::ProtectionState::NeedsAttention);
+                        && (retained||operation.protection==api::ProtectionState::NeedsAttention));
                 if !busy && (!matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed)
                     || response.error_code.is_some() || guarded) {
                     save(&self.root.join(format!("{label}-refusal.json")),&response)?;

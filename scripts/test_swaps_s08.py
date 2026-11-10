@@ -2560,4 +2560,63 @@ class RetainedCompletionTimeTests(unittest.TestCase):
                     with self.subTest(key=key),self.assertRaises(RuntimeError):journey.retained_completion_decision()
 
 
+class RetainedExecutionTests(unittest.TestCase):
+    def scaffold(self,root):
+        save,original,selected,decision=RetainedCompletionTimeTests.scaffold(self,root)
+        with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'unit4_completion_selection',return_value=original),mock.patch.object(journey,'unit4_postproof_stopped',return_value=selected['context']['stopped']):parent=journey.start_retained_completion(selected)
+        files={}
+        for name in (journey.RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json'):
+            save(name,dict(retained='actual failure metadata'));files[name]=journey.sha(root/name)
+        correction=dict(schema='cec-swaps-s08-retained-completion-execution-correction-v1',root=str(root),original_selection_sha256=journey.sha(root/journey.RETAINED_COMPLETION_SELECTION),supplement_sha256=journey.sha(root/journey.RETAINED_COMPLETION_SUPPLEMENT),owner_decision_sha256=selected['owner_decision_sha256'],
+            context=dict(retained_files=files,stopped=dict(native_records=264,absent_pids=[],closed_ports=[]),pre_effect_forecast=dict(required_pre_start_seconds=3750,financial_tail_seconds=2500,pre_effect_query_and_actor_seconds=900)),roles=copy.deepcopy(selected['roles']),supplemental_verifier=selected['supplemental_verifier'])
+        correction['roles']['wallet_test']=dict(path='/objects/query-first-sdk',sha256_hex='query-first-sdk');save(journey.RETAINED_EXECUTION,correction)
+        return save,original,selected,parent,correction
+
+    def test_fixed_execution_is_sdk_only_same_clock_and_binds_failure_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,original,selected,parent,correction=self.scaffold(root)
+            before={name:(root/name).read_bytes() for name in (journey.RETAINED_COMPLETION_SELECTION,journey.RETAINED_COMPLETION_SUPPLEMENT,journey.RETAINED_COMPLETION_DECISION)}
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'unit4_completion_selection',return_value=original):
+                journey.retained_execution_selection()
+                for key in ('original_selection_sha256','supplement_sha256','owner_decision_sha256'):
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.retained_execution_selection(dict(correction,**{key:'crossed'}))
+                for role in ('wallet','verifier','supplemental_verifier','provider'):
+                    bad=copy.deepcopy(correction);bad['roles'][role]=bad['roles']['wallet_test']
+                    with self.subTest(role=role),self.assertRaises(RuntimeError):journey.retained_execution_selection(bad)
+                with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']):
+                    with self.assertRaises(RuntimeError):journey.retained_execution_selection()
+                save('retained-candidate-reconciliation.json',dict(changed=True))
+                with self.assertRaises(RuntimeError):journey.retained_execution_selection(check_retained=False)
+            for name,raw in before.items():self.assertEqual((root/name).read_bytes(),raw)
+
+    def test_corrected_phase_and_core_bind_extra_software_without_changing_financial_selector(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,original,selected,parent,correction=self.scaffold(root);calls=[]
+            class Capture:
+                deadline_ns=parent['action_deadline_monotonic_ns']
+                def call(self,label,argv,env,**options):
+                    calls.append(env);folder=root/'capture';folder.mkdir(exist_ok=True);(folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored SWAPS_S08_PHASE_PASS');return folder
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'unit4_completion_selection',return_value=original):
+                journey.phase(Capture(),correction['roles'],'retained-completion-continue');env=calls[-1];journey.require_c1_env(env)
+                self.assertEqual(env['CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION'],str(root/journey.RETAINED_COMPLETION_SELECTION))
+                self.assertEqual(env['CEC_SWAPS_S08_RETAINED_COMPLETION_EXECUTION_CORRECTION'],str(root/journey.RETAINED_EXECUTION))
+                with self.assertRaises(RuntimeError):journey.require_c1_env(dict(env,CEC_SWAPS_S08_RETAINED_COMPLETION_EXECUTION_CORRECTION=str(root/'crossed')))
+                manifest=dict(retained_completion_selection_sha256=journey.sha(root/journey.RETAINED_COMPLETION_SELECTION),parent_sha256=journey.sha(root/journey.RETAINED_COMPLETION_SUPPLEMENT),deadline_monotonic_ns=parent['action_deadline_monotonic_ns'],retained_execution_sha256=journey.sha(root/journey.RETAINED_EXECUTION))
+                journey.require_service_selection(manifest)
+                with self.assertRaises(RuntimeError):journey.require_service_selection(dict(manifest,retained_execution_sha256='crossed'))
+
+    def test_retry_measured_query_budget_preserves_full_tail_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,original,selected,parent,correction=self.scaffold(root);value=object.__new__(journey.Journey)
+            value.postproof=selected;value.postproof_correction=correction;value.total_deadline_ns=parent['deadline_monotonic_ns']
+            value.height=lambda:2000;save('clock-origin.json',dict(unix_seconds=0));save('limits.json',dict(funded_seconds=100000))
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'unit4_completion_selection',return_value=original),mock.patch.object(journey,'validate_retained_completion_supplement',return_value=(parent['deadline_monotonic_ns'],parent['action_deadline_monotonic_ns'])),mock.patch.object(journey.time,'time',return_value=100):
+                with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']-3751*10**9):value.require_postproof_headroom(startup=True)
+                with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']-3750*10**9):
+                    with self.assertRaises(RuntimeError):value.require_postproof_headroom(startup=True)
+                with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']-3401*10**9):value.require_postproof_headroom()
+                with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']-3400*10**9):
+                    with self.assertRaises(RuntimeError):value.require_postproof_headroom()
+
+
 if __name__=='__main__':unittest.main()

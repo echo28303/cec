@@ -150,7 +150,7 @@ def service_mounts(roles,query_only=False):
     tree = view/'root'
     # These records select independently reviewed software and public native
     # context. Original request/results/history trees never enter this view.
-    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json'):
+    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json'):
         source = ROOT/name
         if source.exists():
             need(source.is_file() and not source.is_symlink(),'S08_SAFE_SERVICE_RECORD')
@@ -232,6 +232,8 @@ def service_mounts(roles,query_only=False):
         manifest['c2r_execution_correction_sha256']=sha(ROOT/C2R_EXECUTION)
     if (ROOT/RETAINED_COMPLETION_SELECTION).exists():
         retained_completion_selection(check_retained=False);manifest['retained_completion_selection_sha256']=sha(ROOT/RETAINED_COMPLETION_SELECTION)
+        if (ROOT/RETAINED_EXECUTION).exists():
+            retained_execution_selection(check_retained=False);manifest['retained_execution_sha256']=sha(ROOT/RETAINED_EXECUTION)
     elif (ROOT/UNIT4_COMPLETION_SELECTION).exists():
         manifest['unit4_completion_selection_sha256']=sha(ROOT/UNIT4_COMPLETION_SELECTION)
         if (ROOT/UNIT4_POSTPROOF_SELECTION).exists():
@@ -477,7 +479,7 @@ def supervisor():
                     allowed={'CEC_SWAPS_S08_ROOT','CEC_SWAPS_S08_PHASE','CEC_SWAPS_S08_HEIGHT','CEC_SWAPS_S08_REQUEST',
                         'CEC_SWAPS_S08_OWNER','CEC_SWAPS_S08_LABEL','CEC_SWAPS_S08_TRADE','CEC_NAM_PHASE_DEADLINE_NS',
                         'CEC_NAM_NATIVE_READY_NONCE','CEC_NAM_NATIVE_READY_DEADLINE_NS','CEC_NAM_NATIVE_READY_CONTROLLER_PID',
-                        'CEC_SWAPS_S08_C1_SUPPLEMENT','CEC_SWAPS_S08_C1_EXECUTION_CORRECTION','CEC_SWAPS_S08_C1_AUTHORITY_CORRECTION','CEC_SWAPS_S08_C1_PREPROOF_CORRECTION','CEC_SWAPS_S08_C2_SELECTION','CEC_SWAPS_S08_C2_SUPPLEMENT','CEC_SWAPS_S08_C2_EXECUTION_CORRECTION','CEC_SWAPS_S08_C2R_SELECTION','CEC_SWAPS_S08_C2R_SUPPLEMENT','CEC_SWAPS_S08_C2R_EXECUTION_CORRECTION','CEC_SWAPS_S08_C2R_QUERY_SELECTION','CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION','CEC_SWAPS_S08_STARTUP_REISSUE_SUPPLEMENT','CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT2_QUERY_SELECTION','CEC_SWAPS_S08_UNIT2_SUPPLEMENT','CEC_SWAPS_S08_UNIT3_SELECTION','CEC_SWAPS_S08_UNIT3_SUPPLEMENT','CEC_SWAPS_S08_UNIT3_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT4_SELECTION','CEC_SWAPS_S08_UNIT4_SUPPLEMENT','CEC_SWAPS_S08_UNIT4_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION','CEC_SWAPS_S08_UNIT4_COMPLETION_SUPPLEMENT','CEC_SWAPS_S08_UNIT4_POSTPROOF_SELECTION','CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION','CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT'}
+                        'CEC_SWAPS_S08_C1_SUPPLEMENT','CEC_SWAPS_S08_C1_EXECUTION_CORRECTION','CEC_SWAPS_S08_C1_AUTHORITY_CORRECTION','CEC_SWAPS_S08_C1_PREPROOF_CORRECTION','CEC_SWAPS_S08_C2_SELECTION','CEC_SWAPS_S08_C2_SUPPLEMENT','CEC_SWAPS_S08_C2_EXECUTION_CORRECTION','CEC_SWAPS_S08_C2R_SELECTION','CEC_SWAPS_S08_C2R_SUPPLEMENT','CEC_SWAPS_S08_C2R_EXECUTION_CORRECTION','CEC_SWAPS_S08_C2R_QUERY_SELECTION','CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION','CEC_SWAPS_S08_STARTUP_REISSUE_SUPPLEMENT','CEC_SWAPS_S08_STARTUP_REISSUE_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT2_QUERY_SELECTION','CEC_SWAPS_S08_UNIT2_SUPPLEMENT','CEC_SWAPS_S08_UNIT3_SELECTION','CEC_SWAPS_S08_UNIT3_SUPPLEMENT','CEC_SWAPS_S08_UNIT3_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT4_SELECTION','CEC_SWAPS_S08_UNIT4_SUPPLEMENT','CEC_SWAPS_S08_UNIT4_EXECUTION_CORRECTION','CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION','CEC_SWAPS_S08_UNIT4_COMPLETION_SUPPLEMENT','CEC_SWAPS_S08_UNIT4_POSTPROOF_SELECTION','CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION','CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT','CEC_SWAPS_S08_RETAINED_COMPLETION_EXECUTION_CORRECTION'}
                     need(set(env) <= allowed and env.get('CEC_SWAPS_S08_ROOT') == str(ROOT),'S08_SUPERVISOR_ENV_SCOPE')
                     require_service_selection(selection)
                     require_c1_env(env)
@@ -552,6 +554,7 @@ def phase(capture,roles,name,height=1,native_ready=None,completed_without_ready=
     if (ROOT/RETAINED_COMPLETION_SELECTION).exists():
         env['CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION']=str(ROOT/RETAINED_COMPLETION_SELECTION)
         if (ROOT/RETAINED_COMPLETION_SUPPLEMENT).exists():env['CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT']=str(ROOT/RETAINED_COMPLETION_SUPPLEMENT)
+        if (ROOT/RETAINED_EXECUTION).exists():env['CEC_SWAPS_S08_RETAINED_COMPLETION_EXECUTION_CORRECTION']=str(ROOT/RETAINED_EXECUTION)
         require_retained_completion_env(env,profile=True)
     elif (ROOT/UNIT4_COMPLETION_SELECTION).exists():
         env['CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION']=str(ROOT/UNIT4_COMPLETION_SELECTION)
@@ -2564,6 +2567,94 @@ RETAINED_COMPLETION_JOINS=('original_selection_sha256','prior_supplement_sha256'
     'prior_time_owner_decision_sha256','owner_decision_sha256','time_owner_decision_sha256','expected_consumed_grant_digest_hex','stopped_state_sha256')
 
 
+RETAINED_EXECUTION='s08-retained-completion-execution-correction.json'
+RETAINED_EXECUTION_STARTED='s08-retained-completion-execution-started.json'
+RETAINED_EXECUTION_STOPPED='retained-completion-first-stopped-state.json'
+RETAINED_EXECUTION_PREFIX='core/service-view/root/s08-retained-original-continue'
+RETAINED_EXECUTION_REQUEST='restored/bob/owner/client/4a957adc629ac7c46c8a96062794e77f.request.json'
+
+
+def retained_execution_stopped():
+    result=unit3_stopped(retry=True);record=read(ROOT/RETAINED_EXECUTION_STOPPED);parent=read(ROOT/RETAINED_COMPLETION_SUPPLEMENT)
+    pids=set(result['absent_pids'])|set(record['absent_owned_pids']);cleanup=read(ROOT/record['cleanup_file'])
+    need(record['schema']=='cec-swaps-s08-retained-completion-first-stopped-v1' and record['status']=='PASS' and record['scope']=='STOPPED_INVENTORY_ONLY'
+         and record['selection_sha256']==sha(ROOT/RETAINED_COMPLETION_SELECTION) and record['supplement_sha256']==sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT)
+         and record['retained_files_unchanged'] is True and record['owner_endpoints_absent'] is True
+         and record['native_records']==result['native_records'] and record['closed_ports']==result['closed_ports']
+         and all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds']==0
+         and cleanup['original_parent_deadline_ns']==parent['deadline_monotonic_ns'] and sha(ROOT/record['cleanup_file'])==record['cleanup_sha256'],
+         'S08_RETAINED_EXECUTION_CURRENT_NORMAL_STOP')
+    result.update(absent_pids=sorted(pids),cleanup_file=record['cleanup_file'],cleanup_sha256=record['cleanup_sha256']);return result
+
+
+def retained_execution_failure():
+    original=retained_completion_selection();record=read(ROOT/RETAINED_EXECUTION_STOPPED);stopped=retained_execution_stopped()
+    prefix=RETAINED_EXECUTION_PREFIX;request=RETAINED_EXECUTION_REQUEST;receipt=request.replace('.request.json','.receipt.json')
+    reply=read(ROOT/(prefix+'-continue.json'));actor=read(ROOT/(prefix+'-actor.json'));asked=read(ROOT/request);delivered=read(ROOT/receipt)
+    query=read(ROOT/'retained-candidate-reconciliation.json');preflight=read(ROOT/'retained-completion-preflight.json')
+    need(record['actor_file']==prefix+'-actor.json' and record['actor_sha256']==sha(ROOT/record['actor_file'])
+         and actor['outcome']=='stopped' and actor['proof_jobs_started']==actor['network_jobs_started']==actor['worker_failures']==0
+         and record['original_continue_outcome']=='UNKNOWN_QUERY_COMMAND' and record['new_proof_jobs']==record['new_network_jobs']==0
+         and record['continue_result_file']==prefix+'-continue.json' and record['continue_result_sha256']==sha(ROOT/record['continue_result_file'])
+         and reply['status']=='unknown' and reply['error_code']=='QUERY_COMMAND' and reply['command_id']==C1_COMMAND
+         and asked['request']['command']==dict(command='swap',operation=dict(op='continue',command_id=C1_COMMAND))
+         and delivered['request_sha256_hex']==asked['request_sha256_hex'] and delivered['phase']=='delivery_attempted_unknown'
+         and delivered['response']==reply and read(ROOT/'captures/s08-retained-completion-continue/wait.json')==dict(actual_exit=101,native_ready_handoff=True,timed_out=False)
+         and preflight['status']=='PASS' and preflight['query_file']=='retained-candidate-reconciliation.json' and preflight['query_sha256']==sha(ROOT/'retained-candidate-reconciliation.json')
+         and all(row['source_bound'] is True and row['retained_time_installed'] is True and row['outbox_present'] is True
+             and row['selection_sha256']==sha(ROOT/RETAINED_COMPLETION_SELECTION) and row['supplement_sha256']==sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT)
+             and row['consumed_grant_digest_hex']==original['expected_consumed_grant_digest_hex'] for row in (query,preflight)),
+         'S08_RETAINED_EXECUTION_EXACT_UNKNOWN_REPLY_AND_NORMAL_ZERO_JOB_STOP')
+    phase='captures/s08-retained-completion-continue/process.json';saved=prefix+'-config.json';checked='core/service-view/root/retained-completion-preflight.json'
+    timestamps={name:(ROOT/name).stat().st_mtime_ns for name in (RETAINED_COMPLETION_SUPPLEMENT,phase,checked,saved,request)}
+    startup=(timestamps[phase]-timestamps[RETAINED_COMPLETION_SUPPLEMENT])/10**9
+    query_actor=(timestamps[request]-timestamps[phase])/10**9
+    need(0<startup<350 and 450<query_actor<900 and timestamps[phase]<timestamps[checked]<=timestamps[saved]<timestamps[request],
+         'S08_RETAINED_EXECUTION_MEASURED_PRE_EFFECT_FORECAST')
+    forecast=dict(service_startup_seconds=350,pre_effect_query_and_actor_seconds=900,financial_tail_seconds=2500,cleanup_seconds=600,
+        required_pre_start_seconds=3750,measured_service_startup_seconds=startup,measured_query_and_actor_seconds=query_actor,observed_mtime_ns=timestamps)
+    files=dict(original['context']['retained_files'])
+    for name in (RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_EXECUTION_STOPPED,stopped['cleanup_file'],
+                 'retained-candidate-reconciliation.json','retained-completion-preflight.json',checked,saved,request,receipt,prefix+'-actor.json',prefix+'-continue.json',
+                 phase,'captures/s08-retained-completion-continue/stderr','captures/s08-retained-completion-continue/stdout','captures/s08-retained-completion-continue/wait.json'):
+        files[name]=sha(ROOT/name)
+    return dict(reason='lost exact-original Continue reply requires query-first reconciliation; SDK fixture correction only',stopped=stopped,pre_effect_forecast=forecast,retained_files=files)
+
+
+def retained_execution_selection(value=None,check_retained=True):
+    value=read(ROOT/RETAINED_EXECUTION) if value is None else value;original=retained_completion_selection(check_retained=check_retained);roles=value['roles']
+    need(value['schema']=='cec-swaps-s08-retained-completion-execution-correction-v1' and value['root']==str(ROOT)
+         and value['original_selection_sha256']==sha(ROOT/RETAINED_COMPLETION_SELECTION) and value['supplement_sha256']==sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT)
+         and value['owner_decision_sha256']==original['owner_decision_sha256'] and set(roles)==set(original['roles'])
+         and {name for name in roles if roles[name]!=original['roles'][name]}=={'wallet_test'}
+         and value['supplemental_verifier']==original['supplemental_verifier']==roles['supplemental_verifier']
+         and value['context']['pre_effect_forecast']['required_pre_start_seconds']==3750
+         and value['context']['pre_effect_forecast']['financial_tail_seconds']==2500
+         and value['context']['pre_effect_forecast']['pre_effect_query_and_actor_seconds']==900,'S08_RETAINED_EXECUTION_SAME_CLOCK_ONLY_NEW_SDK')
+    validate_retained_completion_supplement(read(ROOT/RETAINED_COMPLETION_SUPPLEMENT))
+    need(all(value['context']['retained_files'].get(name)==sha(ROOT/name) for name in
+        (RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json')),'S08_RETAINED_EXECUTION_EXACT_GUEST_METADATA')
+    if check_retained:need(all(sha(ROOT/name)==digest for name,digest in value['context']['retained_files'].items()),'S08_RETAINED_EXECUTION_FAILURE_SOURCE_UNCHANGED')
+    return value
+
+
+def publish_retained_execution(roles_path):
+    need(not os.path.lexists(ROOT/RETAINED_EXECUTION) and not os.path.lexists(ROOT/RETAINED_EXECUTION_STARTED),'S08_RETAINED_EXECUTION_ONE_FIXED_CORRECTION')
+    original=retained_completion_selection();validate_retained_completion_supplement(read(ROOT/RETAINED_COMPLETION_SUPPLEMENT));context=retained_execution_failure()
+    pin=original['supplemental_verifier'];need(read(roles_path)['supplemental_verifier']==pin,'S08_RETAINED_EXECUTION_AUDITOR_UNCHANGED')
+    _,store,runtime_id,worker_id,runtime,workers,roles=publish_selection(roles_path,context,extra_role=pin)
+    _,old_runtime=base.validated_build_selection(store,original['runtime_build']);_,old_workers=base.validated_build_selection(store,original['worker_build'])
+    require_only_wallet_test_changed(old_runtime,old_workers,runtime,workers)
+    digest=runtime['roles']['wallet']['sha256'];roles.update(wallet=dict(path=str(store.object(digest)),sha256_hex=digest),supplemental_verifier=pin)
+    supplemental_build=store.publish_build({'supplemental_verifier':Path(pin['path'])},runtime['provenance'])
+    need(retained_execution_stopped()==context['stopped'],'S08_RETAINED_EXECUTION_CURRENT_STOP_UNCHANGED')
+    value=dict(schema='cec-swaps-s08-retained-completion-execution-correction-v1',root=str(ROOT),original_selection_sha256=sha(ROOT/RETAINED_COMPLETION_SELECTION),
+        supplement_sha256=sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT),owner_decision_sha256=original['owner_decision_sha256'],context=context,
+        runtime_build=runtime_id,worker_build=worker_id,supplemental_build=supplemental_build,roles=roles,supplemental_verifier=pin)
+    retained_execution_selection(value);persist_c1_record(ROOT/RETAINED_EXECUTION,value)
+
+
 def retained_completion_decision():
     value=read(ROOT/RETAINED_COMPLETION_DECISION);previous=read(ROOT/UNIT4_COMPLETION_DECISION)
     name=value['headroom_refusal_file'];need(Path(name).name==name and name=='retained-completion-headroom-refusal.json','S08_RETAINED_TIME_SAFE_HEADROOM_RECEIPT')
@@ -2645,6 +2736,10 @@ def require_retained_completion_env(env,profile=False):
         need(int(env['CEC_NAM_PHASE_DEADLINE_NS'])<=action,'S08_RETAINED_TIME_SUBORDINATE_PHASE')
     else:need(profile and env['CEC_SWAPS_S08_PHASE']=='validate-profile','S08_RETAINED_TIME_START_BEFORE_SERVICES')
 
+    if (ROOT/RETAINED_EXECUTION).exists():
+        need(env.get('CEC_SWAPS_S08_RETAINED_COMPLETION_EXECUTION_CORRECTION')==str(ROOT/RETAINED_EXECUTION),'S08_RETAINED_EXECUTION_EXPLICIT_SOFTWARE')
+        retained_execution_selection(check_retained=False)
+    else:need('CEC_SWAPS_S08_RETAINED_COMPLETION_EXECUTION_CORRECTION' not in env,'S08_RETAINED_EXECUTION_UNSELECTED_ENV')
 
 def unit4_postproof_stopped():
     result=unit3_stopped(retry=True);record=read(ROOT/UNIT4_POSTPROOF_STOPPED);pids=set(result['absent_pids'])|set(record['absent_owned_pids'])
@@ -4275,7 +4370,11 @@ def require_service_selection(selection):
     if (ROOT/RETAINED_COMPLETION_SELECTION).exists():
         _,action=validate_retained_completion_supplement(read(ROOT/RETAINED_COMPLETION_SUPPLEMENT))
         need(not selection.get('query_only',False) and selection['retained_completion_selection_sha256']==sha(ROOT/RETAINED_COMPLETION_SELECTION)
-             and selection['parent_sha256']==sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT) and selection['deadline_monotonic_ns']==action,'S08_RETAINED_TIME_EXACT_CORE_PARENT');return
+             and selection['parent_sha256']==sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT) and selection['deadline_monotonic_ns']==action,'S08_RETAINED_TIME_EXACT_CORE_PARENT')
+        if (ROOT/RETAINED_EXECUTION).exists():
+            retained_execution_selection(check_retained=False)
+            need(selection['retained_execution_sha256']==sha(ROOT/RETAINED_EXECUTION),'S08_RETAINED_EXECUTION_EXACT_CORE_SOFTWARE')
+        return
     if (ROOT/UNIT4_COMPLETION_SELECTION).exists():
         _,action=validate_unit4_completion_supplement(read(ROOT/UNIT4_COMPLETION_SUPPLEMENT))
         need(not selection.get('query_only',False) and selection['unit4_completion_selection_sha256']==sha(ROOT/UNIT4_COMPLETION_SELECTION)
@@ -4351,6 +4450,7 @@ class Journey(native.Journey):
         need(not (ROOT/UNIT4_POSTPROOF_SELECTION).exists() or postproof,'S08_POSTPROOF_EXPLICIT_ACTION')
         need(not postproof or unit4_completion,'S08_POSTPROOF_CURRENT_COMPLETION_CLOCK_ONLY')
         self.postproof=(retained_completion_selection() if (ROOT/RETAINED_COMPLETION_SELECTION).exists() else unit4_postproof_selection()) if postproof else None
+        self.postproof_correction=retained_execution_selection() if postproof and (ROOT/RETAINED_EXECUTION).exists() else None
         need(not (ROOT/UNIT4_COMPLETION_SELECTION).exists() or unit4_completion,'S08_UNIT4_COMPLETION_EXPLICIT_TIME_ACTION')
         self.unit4_completion=unit4_completion
         need(not (ROOT/UNIT4_SELECTION).exists() or unit4 or unit4_completion,'S08_UNIT4_EXPLICIT_NEW_ACTION')
@@ -4397,7 +4497,7 @@ class Journey(native.Journey):
         if self.c1_authority is not None:correction=self.c1_authority
         if self.c1_preproof is not None:correction=self.c1_preproof
         if self.unit2_query is not None:correction=self.unit2_query
-        if self.unit3 is not None:correction=self.postproof or self.unit3_correction or self.unit3
+        if self.unit3 is not None:correction=self.postproof_correction or self.postproof or self.unit3_correction or self.unit3
         self.preterms_correction=correction
         selected_runtime=runtime['runtime_build'] if correction is None else correction['runtime_build']
         selected_workers=runtime['worker_build'] if correction is None else correction['worker_build']
@@ -4406,11 +4506,12 @@ class Journey(native.Journey):
         if correction is not None:
             original=read(ROOT/'artifact-bindings.json')
             if self.c2 is not None:
-                previous=self.unit3 if self.postproof else read(ROOT/UNIT4_EXECUTION) if self.unit4_completion else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else read(ROOT/UNIT3_SELECTION)) if self.unit4 else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT2_QUERY_SELECTION)) if self.unit3 is not None else read(ROOT/STARTUP_REISSUE_EXECUTION_2) if self.unit2_query is not None else self.startup_reissue if self.startup_execution is not None else read(ROOT/C2R_EXECUTION) if self.startup_reissue is not None else self.c2r if self.query_selection is not None or self.c2r_execution is not None else read(ROOT/C2_EXECUTION) if self.c2r is not None else self.c2 if self.c2_execution is not None else read(ROOT/C1_PREPROOF)
-                current=self.postproof or self.unit3_correction or self.unit3 or self.unit2_query or self.startup_execution or self.startup_reissue or self.query_selection or self.c2r_execution or self.c2r or self.c2_execution or self.c2
+                previous=self.postproof if self.postproof_correction else self.unit3 if self.postproof else read(ROOT/UNIT4_EXECUTION) if self.unit4_completion else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else read(ROOT/UNIT3_SELECTION)) if self.unit4 else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT2_QUERY_SELECTION)) if self.unit3 is not None else read(ROOT/STARTUP_REISSUE_EXECUTION_2) if self.unit2_query is not None else self.startup_reissue if self.startup_execution is not None else read(ROOT/C2R_EXECUTION) if self.startup_reissue is not None else self.c2r if self.query_selection is not None or self.c2r_execution is not None else read(ROOT/C2_EXECUTION) if self.c2r is not None else self.c2 if self.c2_execution is not None else read(ROOT/C1_PREPROOF)
+                current=self.postproof_correction or self.postproof or self.unit3_correction or self.unit3 or self.unit2_query or self.startup_execution or self.startup_reissue or self.query_selection or self.c2r_execution or self.c2r or self.c2_execution or self.c2
                 _,old_runtime=base.validated_build_selection(store,previous['runtime_build'])
                 _,old_workers=base.validated_build_selection(store,previous['worker_build'])
-                if self.startup_reissue is not None or self.query_selection is not None or self.c2r_execution is not None:require_c2r_execution_roles(old_runtime,old_workers,build,workers)
+                if self.postproof_correction is not None:require_only_wallet_test_changed(old_runtime,old_workers,build,workers)
+                elif self.startup_reissue is not None or self.query_selection is not None or self.c2r_execution is not None:require_c2r_execution_roles(old_runtime,old_workers,build,workers)
                 else:require_c1_authority_roles(old_runtime,old_workers,build,workers)
                 _,auditor=base.validated_build_selection(store,current['supplemental_build'])
                 need(auditor['provenance']==build['provenance'] and auditor['roles']['supplemental_verifier']['sha256']==current['supplemental_verifier']['sha256_hex'],
@@ -4441,7 +4542,7 @@ class Journey(native.Journey):
         expected = {n:dict(path=str(store.object(v['sha256'])),sha256_hex=v['sha256']) for n,v in workers['roles'].items()}
         expected['helper'] = dict(path=str(store.object(build['roles']['helper']['sha256'])),sha256_hex=build['roles']['helper']['sha256'])
         if (ROOT/RETAINED_COMPLETION_SELECTION).exists():expected['wallet']=dict(path=str(store.object(build['roles']['wallet']['sha256'])),sha256_hex=build['roles']['wallet']['sha256'])
-        if self.c2 is not None:expected['supplemental_verifier']=(self.postproof or self.unit3_correction or self.unit3 or self.unit2_query or self.startup_execution or self.startup_reissue or self.query_selection or self.c2r_execution or self.c2r or self.c2_execution or self.c2)['supplemental_verifier']
+        if self.c2 is not None:expected['supplemental_verifier']=(self.postproof_correction or self.postproof or self.unit3_correction or self.unit3 or self.unit2_query or self.startup_execution or self.startup_reissue or self.query_selection or self.c2r_execution or self.c2r or self.c2_execution or self.c2)['supplemental_verifier']
         elif self.c1_execution is not None:
             expected['supplemental_verifier']=(self.c1_preproof or self.c1_authority or self.c1_execution)['supplemental_verifier']
         if correction is None:
@@ -4958,19 +5059,24 @@ class Journey(native.Journey):
     def require_postproof_headroom(self,startup=False):
         _,action=validate_retained_clock(read(ROOT/retained_supplement_file()))
         seconds=self.postproof['context']['remaining_forecast']['action_seconds']
-        # Preserve the full tail after the measured pre-effect opens: 350s
-        # services plus 450s writer query/actor startup (prior actor ~239s).
-        need(seconds==2500 and (action-time.monotonic_ns())/10**9>seconds+450+(350 if startup else 0)
+        correction=getattr(self,'postproof_correction',None)
+        before_effect=correction['context']['pre_effect_forecast']['pre_effect_query_and_actor_seconds'] if correction else 450
+        # The retry retains actual 705.134s query/actor evidence plus margin.
+        need(seconds==2500 and before_effect in (450,900) and (action-time.monotonic_ns())/10**9>seconds+before_effect+(350 if startup else 0)
              and self.total_deadline_ns-action==600*10**9,'S08_POSTPROOF_COMPLETE_TAIL_AND_CLEANUP_HEADROOM')
         if not startup:
             now=time.time();height=self.height()
             horizon=read(ROOT/'clock-origin.json')['unix_seconds']+read(ROOT/'limits.json')['funded_seconds']
             need(now+seconds<horizon and height+(seconds+11)//12<4095,'S08_POSTPROOF_UNCHANGED_SERVICE_AND_HEIGHT_HEADROOM')
 
-    def execute_postproof(self):
+    def execute_postproof(self,retry=False):
         need(self.postproof is not None and self.unit4_completion,'S08_POSTPROOF_EXPLICIT_RETAINED_ACTION')
         prospective=(ROOT/RETAINED_COMPLETION_SELECTION).exists()
-        if prospective:
+        if retry:
+            need(prospective and self.postproof_correction is not None and not os.path.lexists(ROOT/RETAINED_EXECUTION_STARTED),'S08_RETAINED_EXECUTION_ONE_EXPLICIT_CORRECTED_RETRY')
+            parent=read(ROOT/RETAINED_COMPLETION_SUPPLEMENT)
+            self.total_deadline_ns,self.capture.deadline_ns=validate_retained_completion_supplement(parent)
+        elif prospective:
             need(not os.path.lexists(ROOT/RETAINED_COMPLETION_SUPPLEMENT),'S08_RETAINED_TIME_ONCE_NO_AUTOMATIC_RENEWAL')
         else:
             parent=read(ROOT/UNIT4_COMPLETION_SUPPLEMENT)
@@ -4980,14 +5086,18 @@ class Journey(native.Journey):
         offline=read(ROOT/'offline-validation.json')
         need(offline['status']=='PASS' and offline['clocks_started'] is False
              and offline['native_services_started'] is False and offline['actual_epoch_blocks']==5,'S08_POSTPROOF_OFFLINE_PROFILE_BEFORE_RESTART')
-        if prospective:
+        if prospective and not retry:
             parent=start_retained_completion(self.postproof)
             self.total_deadline_ns,self.capture.deadline_ns=validate_retained_completion_supplement(parent)
         self.recovery_deadline_ns=self.capture.deadline_ns
         self.require_postproof_headroom(startup=True)
-        stopped=unit4_postproof_stopped()
-        need(stopped==self.postproof['context']['stopped'],'S08_POSTPROOF_SELECTED_CURRENT_STOPPED_STATE')
-        if not prospective:
+        stopped=retained_execution_stopped() if retry else unit4_postproof_stopped()
+        need(stopped==(self.postproof_correction if retry else self.postproof)['context']['stopped'],'S08_POSTPROOF_SELECTED_CURRENT_STOPPED_STATE')
+        if retry:
+            persist_c1_record(ROOT/RETAINED_EXECUTION_STARTED,dict(schema='cec-swaps-s08-retained-completion-execution-started-v1',
+                correction_sha256=sha(ROOT/RETAINED_EXECUTION),original_selection_sha256=sha(ROOT/RETAINED_COMPLETION_SELECTION),supplement_sha256=sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT),
+                **{key:parent[key] for key in ('started_monotonic_ns','action_deadline_monotonic_ns','deadline_monotonic_ns')},checked_monotonic_ns=time.monotonic_ns(),current_stopped_verification=stopped))
+        elif not prospective:
             # An execution audit selects software only; the old clock is copied.
             persist_c1_record(ROOT/UNIT4_POSTPROOF_STARTED,dict(schema='cec-swaps-s08-unit4-postproof-execution-started-v1',
                 mode=UNIT4_POSTPROOF_MODE,selection_sha256=sha(ROOT/UNIT4_POSTPROOF_SELECTION),supplement_sha256=sha(ROOT/UNIT4_COMPLETION_SUPPLEMENT),
@@ -5440,7 +5550,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
+    parser.add_argument('action',choices=('prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
@@ -5460,6 +5570,12 @@ def main():
         need(all(path is not None and path.is_file() and not path.is_symlink()
                  for path in (args.roles,args.plan,args.engine_guard_candidate)),'S08_REQUIRED_PREPARE_INPUTS')
         prepare(args)
+    elif args.action == 'prepare-retained-completion-execution-correction':
+        need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_RETAINED_EXECUTION_OFFLINE_ROLES')
+        publish_retained_execution(args.roles)
+    elif args.action == 'retry-retained-completion':
+        need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,'S08_RETAINED_EXECUTION_FROZEN_RETRY')
+        Journey(unit4_completion=True,postproof=True).execute_postproof(retry=True)
     elif args.action == 'prepare-retained-completion':
         need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_RETAINED_TIME_OFFLINE_ROLES')
         publish_unit4_postproof(args.roles,prospective=True)
