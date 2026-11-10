@@ -568,16 +568,26 @@ impl Run {
             "discovery_key_cipher":pin(&material.join(if change {"change-key-cipher"} else {"receive-key-cipher"}))?,
             "archive_worker":self.role("archive")?,"archive_verifier":self.role("verifier")?,"envelope_worker":self.role("envelope")?,
             "provider_worker":self.role("provider")?,"current_discovery_worker":if self.swaps_s08_journey() && !change {Some(self.role("current_discovery")?)}else{None},"required_until":trust.required_until});
-        Ok(
-            json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":root,"wallet_directory":paths["indexed_wallet"],
+        let mut config = json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":root,"wallet_directory":paths["indexed_wallet"],
             "restored_indexed_directory":paths["indexed_wallet"],"keyring_directory":paths["keyring"],"socket":self.root.join("owner-1.sock"),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":hex::encode(trust.receive_root),"own_change_root_hex":hex::encode(trust.change_root),
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,
             "history_blocks":paths["history_cache"],"public_pages":paths["public_pages"],"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,"services":services,
             "release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][1]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"swap_external":if self.swaps_s08_journey() && !guarded {Some(pin(&PathBuf::from(paths["indexed_wallet"].as_str().ok_or("RECOVERY_WALLET_PATH")?).parent().ok_or("RECOVERY_WALLET_PATH")?.join("swap-external-selection.json"))?)}else{None},"escrow_worker":if self.s04_journey() || self.swaps_s08_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":target}),
-        )
+            "requests":null,"swap_external":if self.swaps_s08_journey() && !guarded {Some(pin(&PathBuf::from(paths["indexed_wallet"].as_str().ok_or("RECOVERY_WALLET_PATH")?).parent().ok_or("RECOVERY_WALLET_PATH")?.join("swap-external-selection.json"))?)}else{None},"escrow_worker":if self.s04_journey() || self.swaps_s08_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":target});
+        if self.swaps_s08_journey()
+            && !guarded
+            && change
+            && std::env::var_os(PROTECTED_CLAIM_ENV).is_some()
+            && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("protected-claim-continue")
+        {
+            let path = root.join(crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_PIN);
+            if path.exists() {
+                config["swap_claim_continuation"] = json!(pin(&path)?);
+            }
+        }
+        Ok(config)
     }
     fn recovery_request(
         &self,

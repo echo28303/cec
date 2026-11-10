@@ -48,6 +48,7 @@ fn retained_operation_query(
     response: &crate::runtime_ipc::RuntimeResponse,
     command: &str,
     transaction: &str,
+    protected: bool,
 ) -> Check<bool> {
     need(
         response.schema == crate::runtime_ipc::SCHEMA
@@ -80,16 +81,27 @@ fn retained_operation_query(
     if operation.financial == api::FinancialState::VerifiedFinal {
         return Ok(false);
     }
+    let (initial, protection) = if protected {
+        (
+            api::InitialProtection::Established,
+            api::ProtectionState::Protected,
+        )
+    } else {
+        (
+            api::InitialProtection::NotEstablished,
+            api::ProtectionState::NotEstablished,
+        )
+    };
     need(
         operation.financial == api::FinancialState::OutcomeUncertain
-            && operation.initial_protection == api::InitialProtection::NotEstablished
-            && operation.protection == api::ProtectionState::NotEstablished,
-        "S08_RETAINED_QUERY_UNPROTECTED_PENDING_ONLY",
+            && operation.initial_protection == initial
+            && operation.protection == protection,
+        "S08_RETAINED_QUERY_EXACT_PENDING_STAGE",
     )?;
     Ok(true)
 }
 
-fn retained_candidate_ready(query: &Value) -> bool {
+fn retained_candidate_ready(query: &Value, protected: bool) -> bool {
     [
         "source_bound",
         "candidate_identity_verified",
@@ -110,7 +122,8 @@ fn retained_candidate_ready(query: &Value) -> bool {
         && query["applied"].is_null()
         && query["escrow_winner_hex"].is_null()
         && query["original_fee_spent_by_hex"].is_null()
-        && query["initial_protection"] == false
+        && query["initial_protection"] == protected
+        && (!protected || query["selected_candidate_matches"] == true)
         && query["retained_frames"]
             .as_u64()
             .is_some_and(|n| n > 0 && Some(n) == query["retained_outputs"].as_u64())
@@ -119,7 +132,7 @@ fn retained_candidate_ready(query: &Value) -> bool {
 #[test]
 fn s08_retained_candidate_gate_refuses_proof_or_release_fallback() {
     let mut query = json!({"source_bound":true,"candidate_identity_verified":true,"intent_is_proved":true,"pending":true,"original_fee_lock_valid":true,"proof_dispatched":true,"signed_stage_verified":true,"saved_policies_valid":true,"request_digest_matches":true,"intent_digest_matches":true,"same_original_inputs":true,"same_original_escrow":true,"no_new_proof_recovery":true,"initial_protection":false,"retained_frames":2,"retained_outputs":2});
-    assert!(retained_candidate_ready(&query));
+    assert!(retained_candidate_ready(&query, false));
     for field in [
         "intent_is_proved",
         "pending",
@@ -129,16 +142,19 @@ fn s08_retained_candidate_gate_refuses_proof_or_release_fallback() {
     ] {
         let mut bad = query.clone();
         bad[field] = json!(false);
-        assert!(!retained_candidate_ready(&bad));
+        assert!(!retained_candidate_ready(&bad, false));
     }
     query["initial_protection"] = json!(true);
-    assert!(!retained_candidate_ready(&query));
+    assert!(!retained_candidate_ready(&query, false));
+    assert!(!retained_candidate_ready(&query, true));
+    query["selected_candidate_matches"] = json!(true);
+    assert!(retained_candidate_ready(&query, true));
     query["initial_protection"] = json!(false);
     query["applied"] = json!([1, 0]);
-    assert!(!retained_candidate_ready(&query));
+    assert!(!retained_candidate_ready(&query, false));
     query["applied"] = Value::Null;
     query["retained_frames"] = json!(1);
-    assert!(!retained_candidate_ready(&query));
+    assert!(!retained_candidate_ready(&query, false));
 }
 
 #[test]
@@ -202,9 +218,10 @@ fn s08_c2_original_read_timeout_never_authorizes_continue_or_crossed_data() {
         operation: item.clone(),
     });
     assert_eq!(
-        retained_operation_query(&response, &command, &transaction).unwrap(),
+        retained_operation_query(&response, &command, &transaction, false).unwrap(),
         true
     );
+    assert!(retained_operation_query(&response, &command, &transaction, true).is_err());
     for fault in 0..4 {
         let mut crossed = response.clone();
         let Some(Response::Operation { operation }) = crossed.contact_payment.as_mut() else {
@@ -219,15 +236,22 @@ fn s08_c2_original_read_timeout_never_authorizes_continue_or_crossed_data() {
                 operation.protection = api::ProtectionState::Protected;
             }
         }
-        assert!(retained_operation_query(&crossed, &command, &transaction).is_err());
+        assert!(retained_operation_query(&crossed, &command, &transaction, false).is_err());
     }
     let Some(Response::Operation { operation }) = response.contact_payment.as_mut() else {
         unreachable!()
     };
+    operation.initial_protection = api::InitialProtection::Established;
+    operation.protection = api::ProtectionState::Protected;
+    operation.delivery = api::DeliveryState::Protected;
+    assert!(retained_operation_query(&response, &command, &transaction, true).unwrap());
+    let Some(Response::Operation { operation }) = response.contact_payment.as_mut() else {
+        unreachable!()
+    };
     operation.financial = api::FinancialState::VerifiedFinal;
-    operation.display = api::DisplayState::CheckingPayment;
+    operation.display = api::DisplayState::Sent;
     assert_eq!(
-        retained_operation_query(&response, &command, &transaction).unwrap(),
+        retained_operation_query(&response, &command, &transaction, false).unwrap(),
         false
     );
 }
@@ -296,9 +320,14 @@ impl Run {
     }
 
     fn retained_candidate_query(&self, target: u64) -> Check<(Value, String)> {
+        use crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_QUERY;
         use crate::wallet_store::{CurrentState, IntentState};
-        let new_time = std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some();
-        let (selected, selection_digest, supplement, supplement_digest) = if new_time {
+        let protected = std::env::var_os(PROTECTED_CLAIM_ENV).is_some();
+        let new_time =
+            protected || std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some();
+        let (selected, selection_digest, supplement, supplement_digest) = if protected {
+            swaps_s08_protected_claim_context(&self.root)?
+        } else if new_time {
             swaps_s08_retained_completion_context(&self.root)?
         } else {
             let (raw, selected) = swaps_s08_unit4_postproof_selection(&self.root)?;
@@ -368,7 +397,27 @@ impl Run {
                 && ck(serde_json::to_value(&state), "S08_RETAINED_MODE")?["mode"] == "enabled",
             "S08_RETAINED_ACTUAL_CURRENT_UNIT4",
         )?;
-        let mut completion = grant.completion.clone();
+        let predecessor = if protected {
+            let row = ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_swap_retained_candidate_completion(&native),
+                "S08_PROTECTED_PREVIOUS_TIME",
+            )?
+            .ok_or("S08_PROTECTED_PREVIOUS_TIME_REQUIRED")?;
+            need(
+                hex::encode(row.completion.supplement) == selected["previous_clock_sha256"],
+                "S08_PROTECTED_PREVIOUS_TIME_MATCH",
+            )?;
+            Some(row)
+        } else {
+            None
+        };
+        let previous = predecessor
+            .as_ref()
+            .map_or(&grant.completion, |row| &row.completion);
+        let mut completion = previous.clone();
         if new_time {
             completion.supplement = supplement_digest;
             completion.boot_id = supplement["boot_id"]
@@ -388,7 +437,7 @@ impl Run {
                 .as_u64()
                 .ok_or("S08_RETAINED_NEW_END_UNIX")?;
             ck(
-                completion.check_retained_successor(&grant.completion),
+                completion.check_retained_successor(previous),
                 "S08_RETAINED_SAME_PROVED_ORIGINAL_NEW_TIME",
             )?;
         }
@@ -470,7 +519,7 @@ impl Run {
             "intent_is_proved":proved,"pending":pending,"applied":applied,"escrow_winner_hex":winner.map(hex::encode),"original_fee_spent_by_hex":fee_spent.map(hex::encode),
             "original_fee_lock_valid":lock.is_some_and(|l|l.original==outbox.tx),"initial_protection":initial,
             "proof_dispatched":proof_dispatched,"retained_frames":frames.as_ref().map(Vec::len),"retained_outputs":outbox.outputs.len()});
-        let checks = json!({"signed_stage_verified":matches!(signed_stage,Ok(false)),"saved_policies_valid":policies,
+        let checks = json!({"signed_stage_verified":signed_stage.is_ok_and(|value| value == protected),"saved_policies_valid":policies,
             "request_digest_matches":digests.0==grant.completion.request_digest,"intent_digest_matches":digests.1==grant.completion.intent_digest,
             "same_original_inputs":intent.inputs==vec![fee]&&operation.native_command==native&&operation.command==command,
             "same_original_escrow":hex::encode(saved_trade.escrow)==expected["escrow_hex"]&&hex::encode(saved_trade.consumption)==expected["consumption_hex"],
@@ -502,7 +551,14 @@ impl Run {
             );
         report["completion_authority"] =
             ck(serde_json::to_value(&completion), "S08_RETAINED_TIME_GRANT")?;
-        if new_time && retained_candidate_ready(&report) {
+        if protected {
+            let frozen = &selected["context"]["candidate_identity"];
+            report["selected_candidate_matches"] =
+                json!([
+                "transaction_id_hex", "candidate_sha256", "proof_sha256",
+            ].iter().all(|field| frozen[*field].is_string() && frozen[*field] == report[*field]));
+        }
+        if new_time && retained_candidate_ready(&report, protected) {
             // The genuine signed-stage check above observes no protection or
             // bootstrap effect. Service/policy and view guards are fresh again
             // before this fixed time row is selected; no proof is reconstructed.
@@ -529,36 +585,68 @@ impl Run {
                 ),
                 "S08_RETAINED_TIME_CURRENT_POLICIES",
             )?;
-            let row = crate::wallet_store::pndr_workflow_store::RetainedCandidateCompletion {
-                command,
-                native_command: native,
-                trade,
-                consumed_unit4_grant_digest: ck(grant.digest(), "S08_RETAINED_TIME_CONSUMED")?,
-                transaction: outbox.tx,
-                candidate_sha256: Sha256::digest(&outbox.bytes).into(),
-                proof_sha256: Sha256::digest(&candidate.proof).into(),
-                completion,
-            };
-            ck(
-                owner
-                    .wallet
-                    .store
-                    .retain_swap_retained_candidate_completion(row.clone(), &mut owner.view),
-                "S08_RETAINED_INSTALL_FIXED_TIME",
-            )?;
-            report["retained_completion"] =
-                ck(serde_json::to_value(&row), "S08_RETAINED_FIXED_TIME_ROW")?;
+            if let Some(previous) = predecessor {
+                let row = crate::wallet_store::pndr_workflow_store::ProtectedCandidateCompletion {
+                    native_command: native,
+                    previous_retained_completion_digest: ck(
+                        previous.digest(),
+                        "S08_PROTECTED_PREVIOUS_DIGEST",
+                    )?,
+                    completion,
+                };
+                ck(
+                    owner
+                        .wallet
+                        .store
+                        .retain_swap_protected_candidate_completion(row, &mut owner.view),
+                    "S08_PROTECTED_INSTALL_FIXED_TIME",
+                )?;
+                report["protected_time_installed"] = json!(true);
+            } else {
+                let row = crate::wallet_store::pndr_workflow_store::RetainedCandidateCompletion {
+                    command,
+                    native_command: native,
+                    trade,
+                    consumed_unit4_grant_digest: ck(grant.digest(), "S08_RETAINED_TIME_CONSUMED")?,
+                    transaction: outbox.tx,
+                    candidate_sha256: Sha256::digest(&outbox.bytes).into(),
+                    proof_sha256: Sha256::digest(&candidate.proof).into(),
+                    completion,
+                };
+                ck(
+                    owner
+                        .wallet
+                        .store
+                        .retain_swap_retained_candidate_completion(row.clone(), &mut owner.view),
+                    "S08_RETAINED_INSTALL_FIXED_TIME",
+                )?;
+                report["retained_completion"] =
+                    ck(serde_json::to_value(&row), "S08_RETAINED_FIXED_TIME_ROW")?;
+            }
             report["retained_time_installed"] = json!(true);
             report["service_credit_authorization_verified"] = json!(true);
         }
         drop(owner);
-        let name = format!(
-            "{}.json",
-            self.unused_label("retained-candidate-reconciliation")?
-        );
+        let name = if protected {
+            report["schema"] = json!("cec-swaps-s08-protected-claim-query-v1");
+            report["time_owner_decision_sha256"] = supplement["time_owner_decision_sha256"].clone();
+            report["status"] = json!(if retained_candidate_ready(&report, true)
+                && report["protected_time_installed"] == true
+            {
+                "PASS"
+            } else {
+                "REFUSED"
+            });
+            S08_PROTECTED_QUERY.to_owned()
+        } else {
+            format!(
+                "{}.json",
+                self.unused_label("retained-candidate-reconciliation")?
+            )
+        };
         save(&self.root.join(&name), &report)?;
         need(
-            retained_candidate_ready(&report),
+            retained_candidate_ready(&report, protected),
             "S08_RETAINED_ORIGINAL_SIGNED_STAGE_REQUIRED",
         )?;
         Ok((report, name))
@@ -580,6 +668,27 @@ impl Run {
                 self.unused_label("retained-completion-preflight")?
             )),
             &report,
+        )?;
+        self.c2_continue_mode(target, None, Some(report))
+    }
+
+    pub(super) fn protected_claim_continue(&self, target: u64) -> Check {
+        use crate::pndr_owner_backend::claim_continuation::{
+            S08_PROTECTED_CLOCK, S08_PROTECTED_PIN, S08_PROTECTED_PIN_SCHEMA,
+        };
+        need(
+            std::env::var_os(PROTECTED_CLAIM_ENV).is_some(),
+            "S08_PROTECTED_PHASE_SELECTION",
+        )?;
+        let (report, name) = self.retained_candidate_query(target)?;
+        need(report["status"] == "PASS", "S08_PROTECTED_QUERY_REQUIRED")?;
+        save(
+            &self.owner(1).join(S08_PROTECTED_PIN),
+            &json!({
+                "schema": S08_PROTECTED_PIN_SCHEMA,
+                "clock": pin(&self.root.join(S08_PROTECTED_CLOCK))?,
+                "query": pin(&self.root.join(name))?,
+            }),
         )?;
         self.c2_continue_mode(target, None, Some(report))
     }
@@ -689,6 +798,7 @@ impl Run {
     ) -> Check {
         use crate::runtime_ipc::TypedRuntimeCommand;
         let retained = retained_candidate.is_some();
+        let protected = std::env::var_os(PROTECTED_CLAIM_ENV).is_some();
         need(
             !retained || recovery.is_none(),
             "S08_RETAINED_NO_RECOVERY_PARAMETER",
@@ -706,7 +816,11 @@ impl Run {
             Some(_) => return Err("S08_C2_ONLY_EXACT_SWAP_CLAIM_RECOVERY".into()),
             None => None,
         };
-        let (supplement, supplement_digest, _) = if recovering || retained {
+        let (supplement, supplement_digest, _) = if protected {
+            let (_, selection, current, supplement) =
+                swaps_s08_protected_claim_context(&self.root)?;
+            (current, supplement, selection)
+        } else if recovering || retained {
             self.c2r_context()?
         } else {
             self.c2_context()?
@@ -720,7 +834,9 @@ impl Run {
             .ok_or("S08_C2_COMMAND")?
             .to_owned();
         let (deadline, ready) = native_ready_handoff()?.ok_or("S08_C2_NATIVE_READY_REQUIRED")?;
-        let label = self.unused_label(if retained {
+        let label = self.unused_label(if protected {
+            "s08-protected-original-continue"
+        } else if retained {
             "s08-retained-original-continue"
         } else if recovering {
             "s08-c2r-original-continue"
@@ -735,7 +851,7 @@ impl Run {
             // consumption. Do not put a redundant slow status RPC between that
             // one-use RAM permit and the exact original Continue.
             let (mut response,completion,monitor,mut transaction)=if let Some(query)=retained_candidate.as_ref(){
-                need(retained_candidate_ready(query),"S08_RETAINED_PRECHECK_REQUIRED")?;
+                need(retained_candidate_ready(query,protected),"S08_RETAINED_PRECHECK_REQUIRED")?;
                 let completion:crate::swap_monitor::CompletionGrant=ck(serde_json::from_value(query["completion_authority"].clone()),"S08_RETAINED_COMPLETION")?;
                 need(completion.supplement==supplement_digest&&completion.local_remaining().is_some(),"S08_RETAINED_SAME_CURRENT_COMPLETION")?;
                 if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some(){need(query["retained_time_installed"]==true,"S08_RETAINED_INSTALLED_TIME_REQUIRED")?;}
@@ -750,8 +866,8 @@ impl Run {
                         operation:api::Command::Query{command_id:command.clone()}}),"S08_RETAINED_QUERY_ORIGINAL_BEFORE_CONTINUE")?;
                 }
                 save(&self.root.join(format!("{label}-operation-reconciled.json")),&before)?;
-                let response=if retained_operation_query(&before,&command,&transaction)? {
-                    need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(2500),
+                let response=if retained_operation_query(&before,&command,&transaction,protected)? {
+                    need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(if protected { 3000 } else { 2500 }),
                         "S08_RETAINED_FULL_TAIL_HEADROOM")?;
                     let request=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_RETAINED_RETAIN_ORDINARY_CONTINUE")?;
                     let response=ck(client.deliver_once(&request),"S08_RETAINED_ORDINARY_CONTINUE")?;
@@ -865,6 +981,7 @@ impl Run {
                                 "transaction_id_hex":tx,"same_original_continue":true,"initial_monitor_admission_repeated":false,
                                 "recovered_marked_original":recovering||retained,
                                 "ordinary_retained_outbox_continue":retained,"no_new_proof_recovery":retained,
+                                "protected_original_continue":protected,
                                 "startup_reissued_original":startup_reissued,"unknown_reissued_original":unknown_reissued,"unit4_reissued_original":unit4_reissued,
                                 "controller_injected_preimage":false,"public_preimage_from_adapter":true,
                                 "time_owner_decision_sha256":supplement["time_owner_decision_sha256"],"completion_authority":completion,"original_monitor":if recovering{Value::Null}else{monitor.clone()},

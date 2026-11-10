@@ -347,6 +347,220 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
     Ok(correction["roles"].clone())
 }
 
+const PROTECTED_CLAIM_SELECTION: &str = "s08-protected-claim-selection.json";
+const PROTECTED_CLAIM_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_SELECTION";
+const PROTECTED_CLOCK_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK";
+
+fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
+    let path = root.join(PROTECTED_CLAIM_SELECTION);
+    need(
+        cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+            && std::env::var_os(PROTECTED_CLAIM_ENV).as_deref() == Some(path.as_os_str())
+            && matches!(
+                std::env::var("CEC_SWAPS_S08_PHASE").as_deref(),
+                Ok("validate-profile"
+                    | "protected-claim-continue"
+                    | "snapshot"
+                    | "transfer"
+                    | "command")
+            )
+            && !std::env::vars_os().any(|(name, _)| {
+                let name = name.to_string_lossy();
+                [
+                    "C1_",
+                    "C2_",
+                    "C2R_",
+                    "UNIT2_",
+                    "UNIT3_",
+                    "UNIT4_",
+                    "STARTUP_REISSUE_",
+                    "RETAINED_COMPLETION_",
+                ]
+                .iter()
+                .any(|prefix| {
+                    name.strip_prefix("CEC_SWAPS_S08_")
+                        .is_some_and(|name| name.starts_with(prefix))
+                })
+            }),
+        "S08_PROTECTED_EXACT_SELECTION_AND_PHASE",
+    )?;
+    let raw = read(&path, 1 << 20)?;
+    let selected: Value = ck(serde_json::from_slice(&raw), "S08_PROTECTED_SELECTION")?;
+    let context = &selected["context"];
+    need(
+        selected["schema"] == "cec-swaps-s08-protected-claim-selection-v1"
+            && selected["scope"] == "PROTECTED_ORIGINAL_CLAIM_ONLY"
+            && selected["mode"] == "PROTECTED_RETAINED_CANDIDATE_ONLY"
+            && selected["offline_complete"] == true
+            && selected["root"] == root.to_string_lossy().as_ref()
+            && context["protected_claim"] == true
+            && context["root"] == selected["root"]
+            && context["restored_owner"] == cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT,
+        "S08_PROTECTED_SELECTED_EXACT_ORIGINAL",
+    )?;
+    for (field, file) in [
+        (
+            "original_selection_sha256",
+            "s08-retained-completion-selection.json",
+        ),
+        (
+            "previous_clock_sha256",
+            "s08-retained-completion-started.json",
+        ),
+        (
+            "previous_execution_sha256",
+            "s08-retained-completion-execution-correction.json",
+        ),
+        (
+            "stopped_state_sha256",
+            "retained-completion-terminal-stopped-state.json",
+        ),
+        (
+            "stopped_reconciliation_sha256",
+            "protected-claim-stopped-reconciliation.json",
+        ),
+        (
+            "time_owner_decision_sha256",
+            "protected-claim-owner-decision.json",
+        ),
+    ] {
+        need(
+            selected[field] == hex::encode(Sha256::digest(read(&root.join(file), 1 << 20)?)),
+            "S08_PROTECTED_AUTHENTICATED_PREDECESSORS",
+        )?;
+    }
+    Ok((raw, selected))
+}
+
+fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id)> {
+    use crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_CLOCK;
+    let (raw, selected) = swaps_s08_protected_claim_selection(root)?;
+    let path = root.join(S08_PROTECTED_CLOCK);
+    need(
+        std::env::var_os(PROTECTED_CLOCK_ENV).as_deref() == Some(path.as_os_str()),
+        "S08_PROTECTED_EXPLICIT_CLOCK",
+    )?;
+    let bytes = read(&path, 65536)?;
+    let current: Value = ck(serde_json::from_slice(&bytes), "S08_PROTECTED_CLOCK")?;
+    let selection: Id = Sha256::digest(raw).into();
+    need(
+        current["selection_sha256"] == hex::encode(selection),
+        "S08_PROTECTED_SELECTED_CLOCK",
+    )?;
+    for field in [
+        "original_selection_sha256",
+        "previous_clock_sha256",
+        "previous_execution_sha256",
+        "financial_owner_decision_sha256",
+        "prior_time_owner_decision_sha256",
+        "time_owner_decision_sha256",
+        "stopped_state_sha256",
+        "stopped_reconciliation_sha256",
+        "expected_consumed_grant_digest_hex",
+    ] {
+        need(
+            current[field] == selected[field] && current[field].is_string(),
+            "S08_PROTECTED_CLOCK_LINEAGE",
+        )?;
+    }
+    let marker = ck(
+        serde_json::from_slice(&read(&root.join("original-owner-offline.json"), 262144)?),
+        "S08_PROTECTED_SOURCE_DENIAL",
+    )?;
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+            && clock.tv_sec >= 0
+            && clock.tv_nsec >= 0,
+        "S08_PROTECTED_MONOTONIC",
+    )?;
+    let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+    let phase = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+        .map_err(|_| "S08_PROTECTED_PHASE")?
+        .parse::<u128>()
+        .map_err(|_| "S08_PROTECTED_PHASE")?;
+    need(
+        native_ready_swaps_s08_selected_completion_parent(
+            &marker,
+            &selected,
+            &current,
+            now,
+            phase,
+            phase,
+            SwapsS08CompletionParent::ProtectedCandidate,
+        ),
+        "S08_PROTECTED_CURRENT_CLOCK",
+    )?;
+    Ok((selected, selection, current, Sha256::digest(bytes).into()))
+}
+
+fn select_swaps_s08_protected_claim_workers(root: &Path, roles: &mut Value) -> Check<bool> {
+    if std::env::var_os(PROTECTED_CLAIM_ENV).is_none() {
+        need(
+            !root.join(PROTECTED_CLAIM_SELECTION).exists(),
+            "S08_PROTECTED_EXPLICIT_SELECTION_REQUIRED",
+        )?;
+        return Ok(false);
+    }
+    let (_, selected) = swaps_s08_protected_claim_selection(root)?;
+    let prior: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-retained-completion-execution-correction.json"),
+            1 << 20,
+        )?),
+        "S08_PROTECTED_PRIOR_ROLES",
+    )?;
+    check_swaps_s08_protected_roles(&prior["roles"], &selected)?;
+    for name in ["wallet_test", "wallet", "verifier", "supplemental_verifier"] {
+        let pin: PinnedFile = ck(
+            serde_json::from_value(selected["roles"][name].clone()),
+            "S08_PROTECTED_PINNED_ROLE",
+        )?;
+        ck(pin.worker(), "S08_PROTECTED_ACTUAL_ROLE")?;
+    }
+    if std::env::var("CEC_SWAPS_S08_PHASE").as_deref() != Ok("validate-profile") {
+        swaps_s08_protected_claim_context(root)?;
+    }
+    *roles = selected["roles"].clone();
+    Ok(true)
+}
+
+fn check_swaps_s08_protected_roles(previous: &Value, selected: &Value) -> Check {
+    let chosen = selected["roles"].as_object().ok_or("S08_PROTECTED_ROLES")?;
+    let before = previous.as_object().ok_or("S08_PROTECTED_PRIOR_ROLES")?;
+    need(
+        chosen.len() == before.len()
+            && before.iter().all(|(name, pin)| {
+                chosen.get(name).is_some_and(|current| {
+                    matches!(
+                        name.as_str(),
+                        "wallet_test" | "wallet" | "supplemental_verifier"
+                    ) || pin == current
+                })
+            })
+            && chosen.get("wallet_test") != before.get("wallet_test")
+            && chosen.get("supplemental_verifier").is_some_and(|pin| {
+                *pin == selected["supplemental_verifier"] && Some(pin) != chosen.get("verifier")
+            }),
+        "S08_PROTECTED_UNCHANGED_WORKERS",
+    )
+}
+
+#[test]
+fn s08_protected_roles_select_current_auditor_and_preserve_primary() {
+    let previous = json!({"wallet_test":"prior-sdk","wallet":"prior-wallet",
+        "verifier":"enrolled-primary","supplemental_verifier":"prior-auditor","provider":"original"});
+    let selected = json!({"roles":{"wallet_test":"new-sdk","wallet":"new-wallet",
+        "verifier":"enrolled-primary","supplemental_verifier":"new-auditor","provider":"original"},
+        "supplemental_verifier":"new-auditor"});
+    check_swaps_s08_protected_roles(&previous, &selected).unwrap();
+    for name in ["verifier", "supplemental_verifier", "provider"] {
+        let mut crossed = selected.clone();
+        crossed["roles"][name] = json!("different");
+        assert!(check_swaps_s08_protected_roles(&previous, &crossed).is_err());
+    }
+}
+
 fn swaps_s08_retained_completion_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
     let path = root.join("s08-retained-completion-selection.json");
     need(
@@ -3347,7 +3561,8 @@ impl Run {
         )?;
         let mut roles = selected_initial_workers(&root, &native, &input)?;
         select_archive_verifier(&root, &native, &input, &mut roles)?;
-        if !select_swaps_s08_retained_completion_workers(&root, &mut roles)?
+        if !select_swaps_s08_protected_claim_workers(&root, &mut roles)?
+            && !select_swaps_s08_retained_completion_workers(&root, &mut roles)?
             && !select_swaps_s08_unit4_completion_workers(&root, &mut roles)?
             && !select_swaps_s08_unit4_workers(&root, &mut roles)?
             && !select_swaps_s08_unit3_workers(&root, &mut roles)?
@@ -7949,6 +8164,7 @@ enum SwapsS08CompletionParent {
     Unit4Reissue,
     Unit4CompletionAllowance,
     RetainedCandidate,
+    ProtectedCandidate,
 }
 
 fn native_ready_swaps_s08_startup_reissue_parent(
@@ -8030,6 +8246,9 @@ fn native_ready_swaps_s08_selected_completion_parent(
         SwapsS08CompletionParent::RetainedCandidate => {
             "cec-swaps-s08-retained-completion-selection-v1"
         }
+        SwapsS08CompletionParent::ProtectedCandidate => {
+            "cec-swaps-s08-protected-claim-selection-v1"
+        }
     };
     let supplement_schema = match kind {
         SwapsS08CompletionParent::Ordinary => "cec-swaps-s08-c2-local-supplement-v1",
@@ -8044,6 +8263,9 @@ fn native_ready_swaps_s08_selected_completion_parent(
         }
         SwapsS08CompletionParent::RetainedCandidate => {
             "cec-swaps-s08-retained-completion-local-supplement-v1"
+        }
+        SwapsS08CompletionParent::ProtectedCandidate => {
+            crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_CLOCK_SCHEMA
         }
     };
     let number = |name: &str| supplement[name].as_u64().map(u128::from);
@@ -8095,6 +8317,15 @@ fn native_ready_swaps_s08_selected_completion_parent(
                 && supplement["time_owner_decision_sha256"]
                     == selection["time_owner_decision_sha256"]
                 && selection["time_owner_decision_sha256"] != selection["owner_decision_sha256"]
+        } else {
+            true
+        }
+        && if matches!(kind, SwapsS08CompletionParent::ProtectedCandidate) {
+            context["protected_claim"] == true
+                && selection["scope"] == "PROTECTED_ORIGINAL_CLAIM_ONLY"
+                && supplement["scope"] == selection["scope"]
+                && selection["mode"] == "PROTECTED_RETAINED_CANDIDATE_ONLY"
+                && supplement["mode"] == selection["mode"]
         } else {
             true
         }
@@ -8840,6 +9071,18 @@ fn native_ready_owned_supervisor(
         let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
         let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
         if swaps_s08 {
+            if std::env::var_os(PROTECTED_CLAIM_ENV).is_some() {
+                let (selected, _, current, _) = swaps_s08_protected_claim_context(&root)?;
+                return Ok(native_ready_swaps_s08_selected_completion_parent(
+                    &marker,
+                    &selected,
+                    &current,
+                    now,
+                    end,
+                    phase,
+                    SwapsS08CompletionParent::ProtectedCandidate,
+                ));
+            }
             if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some() {
                 let (selected, _, current, _) = swaps_s08_retained_completion_context(&root)?;
                 return Ok(native_ready_swaps_s08_selected_completion_parent(

@@ -1176,6 +1176,7 @@ fn native_swaps_s08_phase() {
             "monitor-successor-activate" => run.s08_c1_monitor(target, true),
             "monitor-successor-reconcile" => run.s08_c1_monitor(target, false),
             "retained-completion-continue" => run.retained_completion_continue(target),
+            "protected-claim-continue" => run.protected_claim_continue(target),
             "completion-authorize" => run.c2_authorize(target),
             "completion-continue" => run.c2_continue(target),
             "startup-reissue-unit2-consumption-reconcile" => {

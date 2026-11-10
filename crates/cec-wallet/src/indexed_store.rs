@@ -347,6 +347,28 @@ impl FrozenExport {
             native,
         )
     }
+    /// Protected completion time and its original retained lineage.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_protected_candidate_completion_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<Option<crate::wallet_store::pndr_workflow_store::ProtectedCandidateCompletion>>
+    {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_protected_candidate_completion_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.

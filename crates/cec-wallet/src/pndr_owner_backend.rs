@@ -3831,13 +3831,21 @@ impl PndrOwnerBackend {
         Ok(())
     }
     fn check_monitor_completion(&mut self, row: &crate::swap_monitor::MonitorData) -> Result<()> {
+        let mut protected = None;
         let retained = if row.retained_completion.is_some() {
             let retained = self
                 .wallet
                 .store
                 .pndr_swap_retained_candidate_completion(&row.native_command)?
                 .ok_or(WalletError::RecoveryGuarded)?;
-            if row.retained_completion.as_ref() != Some(&retained.completion)
+            protected = self
+                .wallet
+                .store
+                .pndr_swap_protected_candidate_completion(&row.native_command)?;
+            let effective = protected
+                .as_ref()
+                .map_or(&retained.completion, |row| &row.completion);
+            if row.retained_completion.as_ref() != Some(effective)
                 || retained.trade != row.trade
                 || retained.command != row.policy.command
                 || retained.native_command != row.native_command
@@ -3897,7 +3905,9 @@ impl PndrOwnerBackend {
             .or(row.recovery_completion.as_ref())
             .or(row.completion.as_ref())
             .ok_or(WalletError::RecoveryGuarded)?;
-        let (supplement_env, schema) = if retained.is_some() {
+        let (supplement_env, schema) = if protected.is_some() {
+            ("", claim_continuation::S08_PROTECTED_CLOCK_SCHEMA)
+        } else if retained.is_some() {
             if std::env::vars_os().any(|(name, _)| {
                 let name = name.to_string_lossy();
                 [
@@ -3966,15 +3976,27 @@ impl PndrOwnerBackend {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let path = std::env::var_os(supplement_env).ok_or(WalletError::RecoveryGuarded)?;
-        let metadata = std::fs::metadata(&path).map_err(|_| WalletError::RecoveryGuarded)?;
-        if !metadata.is_file() || metadata.len() > 65536 {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        let raw = std::fs::read(path).map_err(|_| WalletError::RecoveryGuarded)?;
-        let value: serde_json::Value =
-            serde_json::from_slice(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
-        if let Some(retained) = &retained {
+        let (value, digest) = if protected.is_some() {
+            // The authenticated time row cannot itself authorize resubmission.
+            // Only this actor's consumed exact-original capability can use it.
+            let value = self
+                .config
+                .swap_original_continuation
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .protected_s08_clock(grant)?;
+            (value, grant.supplement)
+        } else {
+            let path = std::env::var_os(supplement_env).ok_or(WalletError::RecoveryGuarded)?;
+            let metadata = std::fs::metadata(&path).map_err(|_| WalletError::RecoveryGuarded)?;
+            if !metadata.is_file() || metadata.len() > 65536 {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let raw = std::fs::read(path).map_err(|_| WalletError::RecoveryGuarded)?;
+            let value = serde_json::from_slice(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
+            (value, Sha256::digest(&raw).into())
+        };
+        if let Some(retained) = retained.as_ref().filter(|_| protected.is_none()) {
             let root = std::path::Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
             let selection_path = root.join("s08-retained-completion-selection.json");
             if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").as_deref()
@@ -4027,7 +4049,7 @@ impl PndrOwnerBackend {
         let expected = &value["expected"];
         let previous = row.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let trade = self.wallet.store.swap_trade(&row.trade)?;
-        if <Id>::from(Sha256::digest(&raw)) != grant.supplement
+        if digest != grant.supplement
             || value["schema"] != schema
             || value["start_unix"].as_u64() != Some(grant.bounds.start_unix)
             || value["action_deadline_unix"].as_u64() != Some(grant.bounds.deadline_unix)

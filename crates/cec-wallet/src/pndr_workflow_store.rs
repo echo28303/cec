@@ -29,6 +29,7 @@ const SWAP_CLAIM_UNKNOWN_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-unkn
 const SWAP_CLAIM_UNIT4_REISSUE: &[u8] = b"p/swap-claim-proof-recovery-unit4-reissue/";
 const SWAP_CLAIM_UNIT4_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-unit4-reissue-state/";
 const SWAP_RETAINED_COMPLETION: &[u8] = b"p/swap-retained-candidate-completion/";
+const SWAP_PROTECTED_COMPLETION: &[u8] = b"p/swap-protected-candidate-completion/";
 pub(crate) const ROTATION_RECOVERY_COMMAND: &str = "cfc4740bc9c41ebc24d075b3e9b4b1f7";
 pub(crate) const ROTATION_RECOVERY_NATIVE: &str =
     "06aa4c12a272f258c00a02074e113f3fca1e3da2e0bad0eca188c2dc5b47dfc8";
@@ -423,6 +424,12 @@ pub(crate) struct RetainedCandidateCompletion {
     pub completion: crate::swap_monitor::CompletionGrant,
 }
 impl RetainedCandidateCompletion {
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/retained-candidate-completion/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
     pub(super) fn check_snapshot(&self, previous: &SwapClaimRecoveryUnit4Reissue) -> Result<()> {
         let grant = &previous.consumed.grant;
         if self.command != grant.base.binding.command
@@ -436,6 +443,26 @@ impl RetainedCandidateCompletion {
             return Err(WalletError::History);
         }
         self.completion.check_retained_successor(&grant.completion)
+    }
+}
+/// One fixed prospective completion window for the same protected candidate.
+/// The predecessor supplies the exact candidate and all financial identities.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProtectedCandidateCompletion {
+    pub native_command: Id,
+    pub previous_retained_completion_digest: Id,
+    pub completion: crate::swap_monitor::CompletionGrant,
+}
+impl ProtectedCandidateCompletion {
+    pub(super) fn check_snapshot(&self, previous: &RetainedCandidateCompletion) -> Result<()> {
+        if self.native_command != previous.native_command
+            || self.previous_retained_completion_digest != previous.digest()?
+        {
+            return Err(WalletError::History);
+        }
+        self.completion
+            .check_retained_successor(&previous.completion)
     }
 }
 impl SwapClaimRecoveryConsumed {
@@ -1394,6 +1421,117 @@ impl WalletStore {
         }
         Ok(row)
     }
+    pub(crate) fn pndr_swap_protected_candidate_completion(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<ProtectedCandidateCompletion>> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let row = frozen.swap_protected_candidate_completion_data(&context, wallet, native)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(row);
+        }
+        self.swap_protected_candidate_completion_rows(native, None)
+    }
+    fn swap_protected_candidate_completion_rows(
+        &mut self,
+        native: &Id,
+        previous: Option<&RetainedCandidateCompletion>,
+    ) -> Result<Option<ProtectedCandidateCompletion>> {
+        self.ensure_committed()?;
+        let row: Option<ProtectedCandidateCompletion> =
+            self.optional(&key(SWAP_PROTECTED_COMPLETION, native))?;
+        if let Some(row) = row.as_ref() {
+            if row.native_command != *native {
+                return Err(WalletError::History);
+            }
+            if let Some(previous) = previous {
+                row.check_snapshot(previous)?;
+            } else {
+                let previous = self
+                    .swap_retained_candidate_completion_rows(native)?
+                    .ok_or(WalletError::History)?;
+                row.check_snapshot(&previous)?;
+            }
+        }
+        Ok(row)
+    }
+    /// The caller checks the genuine protected stage and current services before
+    /// installing this window. Only the original pending candidate qualifies.
+    pub(crate) fn retain_swap_protected_candidate_completion(
+        &mut self,
+        row: ProtectedCandidateCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<bool> {
+        let previous = self.check_protected_candidate_current(&row, view)?;
+        self.select_swap_protected_candidate_completion(row, &previous)
+    }
+    /// Validate the current protected candidate without selecting a new row.
+    pub(crate) fn check_protected_candidate_current(
+        &mut self,
+        row: &ProtectedCandidateCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<RetainedCandidateCompletion> {
+        self.check_native_writable()?;
+        self.check_joint_selection(view.selection_hash())?;
+        let previous = self
+            .pndr_swap_retained_candidate_completion(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        row.check_snapshot(&previous)?;
+        self.check_retained_completion_install(&previous, &row.completion, view, true)?;
+        let frames = self
+            .pndr_frames(&row.native_command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let outbox = self
+            .pndr_outbox(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        if frames.is_empty()
+            || frames.len() != outbox.outputs.len()
+            || !self.pndr_workflow_proof_dispatched(&row.native_command)?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_native_writable()?;
+        self.check_joint_selection(view.selection_hash())?;
+        if row.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(previous)
+    }
+    fn select_swap_protected_candidate_completion(
+        &mut self,
+        row: ProtectedCandidateCompletion,
+        previous: &RetainedCandidateCompletion,
+    ) -> Result<bool> {
+        if let Some(old) =
+            self.swap_protected_candidate_completion_rows(&row.native_command, Some(previous))?
+        {
+            if old != row || row.completion.local_remaining().is_none() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(false);
+        }
+        row.check_snapshot(previous)?;
+        let mut batch = self.batch();
+        batch.retained(key(SWAP_PROTECTED_COMPLETION, &row.native_command), &row)?;
+        if row.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.commit(batch)?;
+        if self
+            .pndr_swap_protected_candidate_completion(&row.native_command)?
+            .as_ref()
+            != Some(&row)
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(true)
+    }
     /// The caller first checks the genuine retained signed stage and current
     /// saved policies/service admission. This boundary independently checks
     /// current writer/view, Pending candidate, native spends, locks and expiry.
@@ -1404,19 +1542,30 @@ impl WalletStore {
     ) -> Result<bool> {
         self.check_native_writable()?;
         self.check_joint_selection(view.selection_hash())?;
+        self.check_retained_completion_install(&row, &row.completion, view, false)?;
+        self.select_swap_retained_candidate_completion(row)
+    }
+    fn check_retained_completion_install(
+        &mut self,
+        row: &RetainedCandidateCompletion,
+        completion: &crate::swap_monitor::CompletionGrant,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        initial_protection: bool,
+    ) -> Result<()> {
         let native = row.native_command;
-        let (_, state) = self
-            .pndr_swap_claim_recovery_unit4_reissue(&native)?
+        let (consumed, state) = self
+            .pndr_swap_claim_recovery(&native)?
             .ok_or(WalletError::History)?;
-        if !state.enabled()
-            || row.completion.local_remaining().is_none()
-            || view.height() > row.completion.bounds.max_height
+        if consumed.grant.digest()? != row.consumed_unit4_grant_digest
+            || !state.enabled()
+            || completion.local_remaining().is_none()
+            || view.height() > completion.bounds.max_height
             || self
                 .joint_head()?
                 .wallet_identity()
                 .map_err(|_| WalletError::History)?
-                != row.completion.authority.wallet
-            || self.pndr_workflow_initial_protection(&native)?
+                != completion.authority.wallet
+            || self.pndr_workflow_initial_protection(&native)? != initial_protection
             || self
                 .state_data(&row.transaction)?
                 .is_none_or(|s| s.state != CurrentState::Pending)
@@ -1445,7 +1594,7 @@ impl WalletStore {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
-        self.select_swap_retained_candidate_completion(row)
+        Ok(())
     }
     fn select_swap_retained_candidate_completion(
         &mut self,
@@ -1492,15 +1641,17 @@ impl WalletStore {
         &mut self,
         old: &crate::swap_monitor::MonitorData,
     ) -> Result<crate::swap_monitor::MonitorData> {
-        let Some(retained) = self.pndr_swap_retained_candidate_completion(&old.native_command)?
-        else {
+        let retained = self.pndr_swap_retained_candidate_completion(&old.native_command)?;
+        let protected =
+            self.swap_protected_candidate_completion_rows(&old.native_command, retained.as_ref())?;
+        let Some(retained) = retained else {
             return Ok(old.clone());
         };
         let mut row = old.clone();
         if row.trade != retained.trade || row.policy.command != retained.command {
             return Err(WalletError::History);
         }
-        row.retained_completion = Some(retained.completion);
+        row.retained_completion = Some(protected.map_or(retained.completion, |row| row.completion));
         row.check(&self.swap_trade(&row.trade)?)?;
         Ok(row)
     }
@@ -1519,6 +1670,26 @@ impl WalletStore {
             if k != key(SWAP_RETAINED_COMPLETION, &row.native_command)
                 || self
                     .pndr_swap_retained_candidate_completion(&row.native_command)?
+                    .as_ref()
+                    != Some(&row)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        let protected = self.engine.prefix(
+            SWAP_PROTECTED_COMPLETION,
+            None,
+            65,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if protected.next.is_some() || protected.rows.len() > 64 {
+            return Err(WalletError::History);
+        }
+        for (k, raw) in protected.rows {
+            let row: ProtectedCandidateCompletion = decode(&raw)?;
+            if k != key(SWAP_PROTECTED_COMPLETION, &row.native_command)
+                || self
+                    .pndr_swap_protected_candidate_completion(&row.native_command)?
                     .as_ref()
                     != Some(&row)
             {
@@ -3565,6 +3736,24 @@ pub(crate) fn swap_retained_candidate_completion_data(
     Ok(row)
 }
 
+pub(crate) fn swap_protected_candidate_completion_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    native: &Id,
+) -> Result<Option<ProtectedCandidateCompletion>> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    let row = data.swap_protected_candidate_completion_rows(native, None)?;
+    if row
+        .as_ref()
+        .is_some_and(|row| row.completion.authority.wallet != wallet)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(row)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3679,6 +3868,16 @@ pub(crate) mod tests {
         }
         if fault == 13 {
             rows.retain(|(key, _)| !key.starts_with(SWAP_RETAINED_COMPLETION));
+        }
+        if fault == 14 {
+            let (_, raw) = rows
+                .iter_mut()
+                .find(|(key, _)| key.starts_with(SWAP_PROTECTED_COMPLETION))
+                .ok_or(WalletError::Request)?;
+            let mut row: ProtectedCandidateCompletion = decode(raw)?;
+            row.completion.action_deadline_monotonic_ns = row.completion.started_monotonic_ns + 1;
+            row.completion.bounds.deadline_unix = row.completion.bounds.start_unix + 1;
+            *raw = encode(&row)?.to_vec();
         }
         if fault == 10 {
             rows.retain(|(key, _)| !key.starts_with(b"p/nam-send-outbox/"));
@@ -3850,7 +4049,7 @@ pub(crate) mod tests {
         trade: &crate::wallet_store::swap_owner_store::TradeData,
         previous: &SwapClaimRecoveryUnit4Reissue,
         wallet: Id,
-    ) -> RetainedCandidateCompletion {
+    ) -> ProtectedCandidateCompletion {
         use crate::wallet_store::pndr_send_store::{
             ExposurePresumption, RetainedOutput, SignedOutboxData,
         };
@@ -4041,6 +4240,89 @@ pub(crate) mod tests {
             .unwrap();
         assert!(expired_monitor.local_action_remaining().is_none());
         assert!(!expired_monitor.permits_action(retained.completion.bounds.start_unix, 0));
+        let old_bytes = store
+            .engine
+            .read(&key(SWAP_RETAINED_COMPLETION, &native))
+            .unwrap()
+            .unwrap();
+        let mut completion = retained.completion.clone();
+        completion.supplement = [132; 32];
+        completion.started_monotonic_ns += 1;
+        completion.action_deadline_monotonic_ns += 1;
+        completion.bounds.start_unix += 1;
+        completion.bounds.deadline_unix += 1;
+        let protected = ProtectedCandidateCompletion {
+            native_command: native,
+            previous_retained_completion_digest: retained.digest().unwrap(),
+            completion,
+        };
+        // Component DATA selects through the private storage kernel. The live
+        // installer separately requires verified current protected stage and inputs.
+        let mut crossed = protected.clone();
+        crossed.previous_retained_completion_digest[0] ^= 1;
+        assert!(
+            store
+                .select_swap_protected_candidate_completion(crossed, &retained)
+                .is_err()
+        );
+        let mut expired = protected.clone();
+        expired.completion.action_deadline_monotonic_ns =
+            expired.completion.started_monotonic_ns + 1;
+        expired.completion.bounds.deadline_unix = expired.completion.bounds.start_unix + 1;
+        assert!(
+            store
+                .select_swap_protected_candidate_completion(expired, &retained)
+                .is_err()
+        );
+        assert!(
+            store
+                .pndr_swap_protected_candidate_completion(&native)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .select_swap_protected_candidate_completion(protected.clone(), &retained)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .select_swap_protected_candidate_completion(protected.clone(), &retained)
+                .unwrap()
+        );
+        let mut replacement = protected.clone();
+        replacement.completion.supplement[0] ^= 1;
+        assert!(
+            store
+                .select_swap_protected_candidate_completion(replacement, &retained)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .engine
+                .read(&key(SWAP_RETAINED_COMPLETION, &native))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            old_bytes.as_slice()
+        );
+        for fault in [0, 10, 12, 13, 14] {
+            let observed = claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+                frozen.swap_protected_candidate_completion_data(context, wallet, &native)
+            });
+            match fault {
+                0 => assert!(observed.unwrap().as_ref() == Some(&protected)),
+                14 => assert!(
+                    observed
+                        .unwrap()
+                        .unwrap()
+                        .completion
+                        .local_remaining()
+                        .is_none()
+                ),
+                _ => assert!(observed.is_err()),
+            }
+        }
         let mut batch = store.batch();
         batch
             .current(
@@ -4069,8 +4351,15 @@ pub(crate) mod tests {
             .as_ref()
                 == Some(&retained)
         );
+        assert!(
+            store
+                .pndr_swap_protected_candidate_completion(&native)
+                .unwrap()
+                .as_ref()
+                == Some(&protected)
+        );
         claim_recovery_snapshot_case(store, trade, native);
-        retained
+        protected
     }
     fn claim_recovery_snapshot_case(
         store: &mut WalletStore,
@@ -4153,6 +4442,9 @@ pub(crate) mod tests {
             retained_candidate_completion: store
                 .pndr_swap_retained_candidate_completion(&native)
                 .unwrap(),
+            protected_candidate_completion: store
+                .pndr_swap_protected_candidate_completion(&native)
+                .unwrap(),
             bitcoin_approval: None,
             bitcoin_reservations: vec![],
             funding: vec![],
@@ -4162,6 +4454,20 @@ pub(crate) mod tests {
         let reopened = NativeRecoveryState::from_canonical(&raw).unwrap();
         assert!(reopened.claim_recovery_unit4_reissue.as_ref() == Some(&unit4));
         assert!(reopened.claim_recovery_unit4_reissue_state.as_ref() == Some(&unit4_state));
+        assert!(reopened.protected_candidate_completion == snapshot.protected_candidate_completion);
+        if reopened.protected_candidate_completion.is_some() {
+            let mut missing = reopened.clone();
+            missing.retained_candidate_completion = None;
+            assert!(missing.validate().is_err());
+        } else {
+            assert!(
+                !serde_json::to_value(&reopened)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .contains_key("protected_candidate_completion")
+            );
+        }
         assert_eq!(
             reopened.canonical_bytes().unwrap().as_slice(),
             raw.as_slice()

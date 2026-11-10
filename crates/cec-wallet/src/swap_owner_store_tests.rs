@@ -1540,6 +1540,7 @@ fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
         claim_recovery_unit4_reissue: None,
         claim_recovery_unit4_reissue_state: None,
         retained_candidate_completion: None,
+        protected_candidate_completion: None,
         bitcoin_approval: None,
         bitcoin_reservations: vec![],
         funding: vec![],

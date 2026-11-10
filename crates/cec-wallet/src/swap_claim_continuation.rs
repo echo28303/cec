@@ -1,4 +1,4 @@
-//! Independently selected exact original S05 Claim and bounded S06 Fund releases.
+//! Independently selected original S05/S08 Claim and bounded S06 Fund releases.
 //! Ordinary protected Continue stays guarded. No Begin, proof or replacement path.
 use super::*;
 use crate::pndr_owner_runtime::{OwnerRuntimeConfig, PinnedFile, ReleaseSettings};
@@ -274,12 +274,223 @@ struct Selection {
     failed_native_stop: Option<PinnedFile>,
     readiness_evidence: Option<ReadinessEvidence>,
 }
-pub(crate) struct OriginalContinuation {
+pub(crate) struct LegacyContinuation {
     scope: Scope,
     selected: Selection,
     pin: PinnedFile,
     deadline: Instant,
     used: bool,
+}
+pub(crate) const S08_PROTECTED_PIN: &str = "swap-s08-protected-claim-continuation.json";
+pub(crate) const S08_PROTECTED_CLOCK: &str = "s08-protected-claim-started.json";
+pub(crate) const S08_PROTECTED_QUERY: &str = "s08-protected-claim-query.json";
+pub(crate) const S08_PROTECTED_CLOCK_SCHEMA: &str = "cec-swaps-s08-protected-claim-clock-v1";
+pub(crate) const S08_PROTECTED_PIN_SCHEMA: &str = "cec-swaps-s08-protected-claim-pin-v1";
+const S08_COMMAND: &str = "629d90668817ea2307fa1ed66ed5cc7f";
+const S08_NATIVE: &str = "e14a6bb9d98e0e9d4af56a6dfbf274f58b0ad4fc0cca55f7b4e6337c4e6942de";
+const S08_TRADE: &str = "ce89a486c7d35d60eac64a6d58022b333b443ed35a63939fda1205177789dd24";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectedSelection {
+    schema: String,
+    clock: PinnedFile,
+    query: PinnedFile,
+}
+
+pub(crate) struct ProtectedS08 {
+    selected: ProtectedSelection,
+    pin: PinnedFile,
+    deadline: Instant,
+    used: bool,
+}
+
+pub(crate) enum OriginalContinuation {
+    Legacy(LegacyContinuation),
+    ProtectedS08(ProtectedS08),
+}
+
+impl OriginalContinuation {
+    pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
+        let owner = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
+        if let Some(pin) = config
+            .swap_claim_continuation
+            .as_ref()
+            .filter(|pin| pin.path == owner.join(S08_PROTECTED_PIN))
+        {
+            return ProtectedS08::load(config, owner, pin)
+                .map(|selected| Some(Self::ProtectedS08(selected)));
+        }
+        Ok(LegacyContinuation::load(config)?.map(Self::Legacy))
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        match self {
+            Self::Legacy(selected) => selected.deadline(),
+            Self::ProtectedS08(selected) => selected.deadline,
+        }
+    }
+
+    pub(crate) fn allows(&self, command: &TypedRuntimeCommand) -> bool {
+        match self {
+            Self::Legacy(selected) => selected.allows(command),
+            Self::ProtectedS08(_) => match command {
+                TypedRuntimeCommand::Status => true,
+                TypedRuntimeCommand::CommandStatus { command_id }
+                | TypedRuntimeCommand::ContactPayment {
+                    operation: crate::pndr_api::Command::Query { command_id },
+                }
+                | TypedRuntimeCommand::Swap {
+                    operation: crate::swap_owner::Command::Continue { command_id },
+                } => command_id == S08_COMMAND,
+                _ => false,
+            },
+        }
+    }
+
+    pub(crate) fn consume(
+        &mut self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+        now: u64,
+    ) -> Result<()> {
+        match self {
+            Self::Legacy(selected) => selected.consume(wallet, view, operation, now),
+            Self::ProtectedS08(selected) => selected.consume(wallet, view, operation),
+        }
+    }
+
+    pub(crate) fn protected_s08_clock(
+        &self,
+        grant: &crate::swap_monitor::CompletionGrant,
+    ) -> Result<serde_json::Value> {
+        let Self::ProtectedS08(selected) = self else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        require(selected.used)?;
+        selected.check_clock(grant)
+    }
+}
+
+impl ProtectedS08 {
+    fn load(config: &OwnerRuntimeConfig, owner: &Path, pin: &PinnedFile) -> Result<Self> {
+        let root = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
+        let data = owner.join("restored/data");
+        require(
+            config.owner_root == owner
+                && config.wallet_directory == data
+                && config.restored_indexed_directory.as_ref() == Some(&data)
+                && config.keyring_directory == owner.join("restored/keyring")
+                && matches!(
+                    config.open_mode,
+                    crate::pndr_owner_runtime::OpenMode::Published
+                )
+                && local_release(&config.release)
+                && config.swap_fund_continuation.is_none(),
+        )?;
+        let selected: ProtectedSelection = serde_json::from_slice(
+            &pin.private_bytes(32768)
+                .map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        require(
+            selected.schema == S08_PROTECTED_PIN_SCHEMA
+                && selected.clock.path == root.join(S08_PROTECTED_CLOCK)
+                && selected.query.path == root.join(S08_PROTECTED_QUERY),
+        )?;
+        let clock = json(&selected.clock)?;
+        let deadline = original_deadline(
+            clock["action_deadline_monotonic_ns"]
+                .as_u64()
+                .ok_or(WalletError::Artifact)?,
+            monotonic_ns()?,
+            Instant::now(),
+        )?;
+        Ok(Self {
+            selected,
+            pin: pin.clone(),
+            deadline,
+            used: false,
+        })
+    }
+
+    fn check_clock(
+        &self,
+        grant: &crate::swap_monitor::CompletionGrant,
+    ) -> Result<serde_json::Value> {
+        require(
+            Instant::now() < self.deadline
+                && grant.local_remaining().is_some()
+                && full_id(&self.selected.clock.sha256_hex)? == grant.supplement,
+        )?;
+        let clock = json(&self.selected.clock)?;
+        require(
+            clock["schema"] == S08_PROTECTED_CLOCK_SCHEMA
+                && clock["expected"]["command_id_hex"] == S08_COMMAND
+                && clock["expected"]["native_command_hex"] == S08_NATIVE
+                && clock["expected"]["trade_id_hex"] == S08_TRADE
+                && clock["boot_id"] == grant.boot_id
+                && clock["started_monotonic_ns"] == grant.started_monotonic_ns
+                && clock["action_deadline_monotonic_ns"] == grant.action_deadline_monotonic_ns
+                && clock["start_unix"] == grant.bounds.start_unix
+                && clock["action_deadline_unix"] == grant.bounds.deadline_unix,
+        )?;
+        Ok(clock)
+    }
+
+    fn consume(
+        &mut self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+    ) -> Result<()> {
+        require(
+            !self.used
+                && view.network_descriptor().swaps_s08_local()
+                && hex::encode(operation.command) == S08_COMMAND
+                && hex::encode(operation.native_command) == S08_NATIVE,
+        )?;
+        let approval = operation.swap().ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            approval.branch == 2 && approval.fee == 1 && hex::encode(approval.trade) == S08_TRADE,
+        )?;
+        let native = operation.native_command;
+        let protected = wallet
+            .store
+            .pndr_swap_protected_candidate_completion(&native)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let retained = wallet
+            .store
+            .check_protected_candidate_current(&protected, view)?;
+        let clock = self.check_clock(&protected.completion)?;
+        self.pin
+            .private_bytes(32768)
+            .map_err(|_| WalletError::Artifact)?;
+        let query = json(&self.selected.query)?;
+        require(
+            query["schema"] == "cec-swaps-s08-protected-claim-query-v1"
+                && query["original_command_id"] == S08_COMMAND
+                && query["native_command_hex"] == S08_NATIVE
+                && query["trade_id_hex"] == S08_TRADE
+                && query["supplement_sha256"] == self.selected.clock.sha256_hex
+                && query["selection_sha256"] == clock["selection_sha256"]
+                && query["initial_protection"] == true
+                && query["signed_stage_verified"] == true
+                && query["retained_time_installed"] == true
+                && query["financial_command_issued"] == false
+                && query["transaction_id_hex"] == hex::encode(retained.transaction)
+                && query["candidate_sha256"] == hex::encode(retained.candidate_sha256)
+                && query["proof_sha256"] == hex::encode(retained.proof_sha256),
+        )?;
+        self.check_clock(&protected.completion)?;
+        consume_marker(
+            &self.pin.path.with_extension("used"),
+            self.pin.sha256_hex.as_bytes(),
+        )?;
+        self.used = true;
+        Ok(())
+    }
 }
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -1053,7 +1264,7 @@ fn exact_admission(
             && pin == owner.join(scope.pin_name()),
     )
 }
-impl OriginalContinuation {
+impl LegacyContinuation {
     pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
         let Some((scope, pin)) = selected_pin(
             config.swap_claim_continuation.as_ref(),
@@ -1266,7 +1477,7 @@ mod tests {
             serde_json::from_slice(&raw).expect("original runtime config codec");
         let marker = root.join("w/q/swap-claim-continuation.used");
         assert!(std::fs::symlink_metadata(&marker).is_err());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("retained exact continuation evidence")
             .expect("explicit selection");
         assert_eq!(
@@ -1527,7 +1738,7 @@ mod tests {
             serde_json::from_slice(&raw).expect("actual owner config codec");
         assert!(config.swap_claim_continuation.is_none());
         assert!(config.swap_fund_continuation.is_some());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("exact evidence and config")
             .expect("explicit S06 selection");
         assert_eq!(selected.scope, Scope::S06Fund);
@@ -1562,7 +1773,7 @@ mod tests {
         let raw = crate::secret_store::read_private(&path, 262144).unwrap();
         let config: OwnerRuntimeConfig = serde_json::from_slice(&raw).unwrap();
         assert!(config.swap_claim_continuation.is_none());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("exact retained collection evidence")
             .expect("explicit new collection selection");
         assert_eq!(selected.scope, Scope::S06FundCollection);
@@ -1591,7 +1802,7 @@ mod tests {
             serde_json::from_slice(&crate::secret_store::read_private(&path, 262144).unwrap())
                 .unwrap();
         assert!(config.swap_claim_continuation.is_none());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("exact r3 original query and failure evidence")
             .expect("explicit r3 selection");
         assert_eq!(selected.scope, Scope::S06R3Fund);
@@ -1670,7 +1881,7 @@ mod tests {
             serde_json::from_slice(&crate::secret_store::read_private(&path, 262144).unwrap())
                 .unwrap();
         assert!(config.swap_claim_continuation.is_none());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("exact consumed cap and readiness failure evidence")
             .expect("explicit readiness selection");
         assert_eq!(selected.scope, Scope::S06R3Readiness);

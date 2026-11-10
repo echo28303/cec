@@ -561,7 +561,7 @@ class S08C1Tests(unittest.TestCase):
                 self.assertFalse((view/'root/w').exists())
 
     def test_completed_tail_reuses_carol_receipts_and_only_dispatches_restored_bob(self):
-        for continuation in (True,False,'c2','c2r','startup-reissue','unit3','unit4','unit4-completion','postproof'):
+        for continuation in (True,False,'c2','c2r','startup-reissue','unit3','unit4','unit4-completion','postproof','protected'):
             with self.subTest(c1=continuation),tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);(root/'results').mkdir()
                 def save(name,value):
@@ -581,7 +581,7 @@ class S08C1Tests(unittest.TestCase):
                 save('results/external-terminal-external-fund.json',dict(owner=1,action='Fund',transaction_id_hex=fund,
                     canonical_charge=dict(block=dict(height=158),paid=1000)))
                 save('monitor-completion.json',dict(status='PASS',duplicate_tick_same_original=True,
-                    controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True,ordinary_retained_outbox_continue=True,no_new_proof_recovery=True,time_owner_decision_sha256='0b'*32))
+                    controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True,ordinary_retained_outbox_continue=True,protected_original_continue=True,original_command_id=journey.C1_COMMAND,no_new_proof_recovery=True,time_owner_decision_sha256='0b'*32))
                 selected=dict(time_owner_decision_sha256='0b'*32,context=dict(retained_files={name:journey.sha(root/name) for name in
                     ('results/external-claim-delivery.json','results/external-claim-query-0.json')}))
                 calls=[]
@@ -603,13 +603,14 @@ class S08C1Tests(unittest.TestCase):
                     def assert_operation(self,operation):
                         if operation!='getrawtransaction':raise AssertionError(operation)
                 value=object.__new__(journey.Journey);value.c1=continuation;value.post_activation_correction=False
-                value.c2={'selected':'C2'} if continuation in ('c2','c2r','startup-reissue','unit3','unit4','unit4-completion','postproof') else None
-                value.c2r={'selected':'C2R'} if continuation in ('c2r','startup-reissue','unit3','unit4','unit4-completion','postproof') else None
-                value.startup_reissue={'selected':'explicit-new-startup-child'} if continuation in ('startup-reissue','unit3','unit4','unit4-completion','postproof') else None
-                value.unit3={'selected':'explicit-final-unknown-amendment','time_owner_decision_sha256':'0b'*32} if continuation in ('unit3','unit4','unit4-completion','postproof') else None
-                value.unit4=continuation in ('unit4','unit4-completion','postproof')
-                value.unit4_completion=continuation in ('unit4-completion','postproof')
-                value.postproof=selected if continuation=='postproof' else None
+                value.c2={'selected':'C2'} if continuation in ('c2','c2r','startup-reissue','unit3','unit4','unit4-completion','postproof','protected') else None
+                value.c2r={'selected':'C2R'} if continuation in ('c2r','startup-reissue','unit3','unit4','unit4-completion','postproof','protected') else None
+                value.startup_reissue={'selected':'explicit-new-startup-child'} if continuation in ('startup-reissue','unit3','unit4','unit4-completion','postproof','protected') else None
+                value.unit3={'selected':'explicit-final-unknown-amendment','time_owner_decision_sha256':'0b'*32} if continuation in ('unit3','unit4','unit4-completion','postproof','protected') else None
+                value.unit4=continuation in ('unit4','unit4-completion','postproof','protected')
+                value.unit4_completion=continuation in ('unit4-completion','postproof','protected')
+                value.postproof=selected if continuation in ('postproof','protected') else None
+                value.protected_claim=selected if continuation=='protected' else None
                 value.require_postproof_headroom=lambda:calls.append('postproof-headroom')
                 value.core=Core();value.btc=type('BTC',(),dict(sats=staticmethod(int)))();value.plan=journey.default_plan()
                 value.require_c1_tail_headroom=lambda:calls.append('headroom')
@@ -636,11 +637,14 @@ class S08C1Tests(unittest.TestCase):
                 value.abort_check=abort;value.history=lambda height:calls.append(('history',height))
                 setup=dict(fee_satoshis=dict(Fund=1000,Claim=1000),policy=dict(minimum_sat_vbyte=1,refund_fee_reserve='reserve:0'),
                     actors=dict(bob=dict(script='bob-script'),carol=dict(script='carol-script')),setup_transactions=[])
-                with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_selection',return_value=selected),mock.patch.object(journey,'load_retained_completion_preflight',return_value=dict(transaction_id_hex='native-claim')):
+                with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_selection',return_value=selected),mock.patch.object(journey,'load_retained_completion_preflight',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_protected_claim_query',return_value=dict(transaction_id_hex='native-claim')):
                     value.finish_activated_monitor_tail(setup,journey.C1_TRADE,'native-fund',{},backing,{}, {},
                         dict(elapsed_seconds=54),journey.time.monotonic_ns())
                 owners=[call[1] for call in calls if isinstance(call,tuple) and call[0]=='owner-command']
                 self.assertEqual(owners,[1] if continuation else [2,1])
+                if continuation=='protected':
+                    self.assertTrue(any(isinstance(call,tuple) and call[0]=='protected-claim-continue' for call in calls))
+                    self.assertFalse(any(isinstance(call,tuple) and call[0] in ('retained-completion-continue','unit4-recovery-continue','monitor-tick') for call in calls))
                 if continuation=='postproof':
                     self.assertTrue(any(isinstance(call,tuple) and call[0]=='retained-completion-continue' for call in calls))
                     self.assertFalse(any(isinstance(call,tuple) and call[0] in ('unit4-recovery-continue','unit4-recovery-preflight','monitor-tick') for call in calls))
@@ -674,7 +678,7 @@ class S08C1Tests(unittest.TestCase):
                     bad=copy.deepcopy(carol);bad['checked_delivery']['principal_sats']=999999
                     save('results/external-claim-delivery.json',dict(response=dict(status='observed',swap=bad)))
                     selected['context']['retained_files']['results/external-claim-delivery.json']=journey.sha(root/'results/external-claim-delivery.json')
-                    with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_selection',return_value=selected),mock.patch.object(journey,'load_retained_completion_preflight',return_value=dict(transaction_id_hex='native-claim')):
+                    with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_selection',return_value=selected),mock.patch.object(journey,'load_retained_completion_preflight',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_protected_claim_query',return_value=dict(transaction_id_hex='native-claim')):
                         with self.assertRaises(RuntimeError):value.retained_c1_carol_claim(journey.C1_TRADE)
 
     def execution_scaffold(self,root):
@@ -2617,6 +2621,93 @@ class RetainedExecutionTests(unittest.TestCase):
                 with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']-3401*10**9):value.require_postproof_headroom()
                 with mock.patch.object(journey.time,'monotonic_ns',return_value=parent['action_deadline_monotonic_ns']-3400*10**9):
                     with self.assertRaises(RuntimeError):value.require_postproof_headroom()
+
+
+class ProtectedClaimControllerTests(unittest.TestCase):
+    def scaffold(self, root):
+        save, _, prior, _, correction = RetainedExecutionTests.scaffold(self, root)
+        save(journey.PROTECTED_STOPPED, dict(native_records=272))
+        save(journey.PROTECTED_RECONCILIATION, dict(checked_height=2311, signed_successor=2312))
+        decision = dict(schema='cec-swaps-s08-protected-claim-owner-decision-v1', scope=journey.PROTECTED_SCOPE,
+                        mode=journey.PROTECTED_MODE, explicit_owner_approval=True, authorization_basis='CONTINUING_COMPLETION_AUTHORITY',
+                        new_independent_user_reply=False, financial_slot=4, existing_unit4_slot_only=True,
+                        new_proofs_authorized=0, new_financial_children_authorized=0, budget_seconds=7200, action_seconds=6600, cleanup_reserve_seconds=600,
+                        expected_consumed_grant_digest_hex=prior['expected_consumed_grant_digest_hex'])
+        previous = journey.read(root/journey.RETAINED_COMPLETION_DECISION)
+        for key in ('user_authorization_quote', 'completion_quote', 'authorization_context_question'):
+            decision[key] = previous[key]
+        decision.update({key: journey.sha(root/name) for key, name in journey.PROTECTED_LINEAGE.items()})
+        save(journey.PROTECTED_DECISION, decision)
+        context = dict(prior['context'], scope=journey.PROTECTED_SCOPE, protected_claim=True, stopped=dict(native_records=272),
+                       stopped_state_file=journey.PROTECTED_STOPPED, retained_files=dict(correction['context']['retained_files']),
+                       remaining_forecast=dict(action_seconds=3400,cleanup_seconds=600),
+                       candidate_identity=dict(transaction_id_hex='11'*32,candidate_sha256='22'*32,proof_sha256='33'*32))
+        roles = copy.deepcopy(correction['roles'])
+        roles['wallet_test'] = dict(path='/objects/protected-sdk',sha256_hex='protected-sdk')
+        selected = dict(schema='cec-swaps-s08-protected-claim-selection-v1', root=str(root), scope=journey.PROTECTED_SCOPE, mode=journey.PROTECTED_MODE,
+                        offline_complete=True, context=context, roles=roles, supplemental_verifier=roles['supplemental_verifier'],
+                        **{key: decision[key] for key in journey.PROTECTED_JOINS if key != 'time_owner_decision_sha256'},
+                        time_owner_decision_sha256=journey.sha(root/journey.PROTECTED_DECISION))
+        save(journey.PROTECTED_SELECTION, selected)
+        return save, prior, selected
+
+    def test_new_protected_clock_does_not_select_the_previous_clock_or_unprotected_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,prior,selected=self.scaffold(root)
+            old=(root/journey.RETAINED_COMPLETION_SUPPLEMENT).read_bytes()
+            calls=[]
+            class Capture:
+                deadline_ns=journey.time.monotonic_ns()+1800*10**9
+                def call(self,label,argv,env,**options):
+                    calls.append(env)
+                    folder=root/'capture';folder.mkdir(exist_ok=True)
+                    (folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored SWAPS_S08_PHASE_PASS')
+                    return folder
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'retained_completion_selection',return_value=prior),mock.patch.object(journey,'protected_claim_stopped',return_value=selected['context']['stopped']),mock.patch.object(journey,'validate_retained_completion_supplement',side_effect=AssertionError('previous clock selected')):
+                capture=Capture();journey.phase(capture,selected['roles'],'validate-profile')
+                self.assertFalse((root/journey.PROTECTED_CLOCK).exists())
+                with self.assertRaises(RuntimeError):journey.phase(capture,selected['roles'],'protected-claim-continue',CEC_SWAPS_S08_TRADE=journey.C1_TRADE)
+                marker=journey.start_protected_claim(selected)
+                capture.deadline_ns=marker['action_deadline_monotonic_ns']
+                self.assertEqual(marker['action_deadline_monotonic_ns']-marker['started_monotonic_ns'],6600*10**9)
+                self.assertEqual(marker['deadline_monotonic_ns']-marker['action_deadline_monotonic_ns'],600*10**9)
+                for key in journey.PROTECTED_JOINS:self.assertEqual(marker[key],selected[key])
+                journey.phase(capture,selected['roles'],'protected-claim-continue',CEC_SWAPS_S08_TRADE=journey.C1_TRADE)
+                env=calls[-1];journey.require_c1_env(env);self.assertEqual(journey.selected_service_parent(),marker)
+                self.assertNotIn('CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT',env)
+                with self.assertRaises(RuntimeError):journey.phase(capture,selected['roles'],'retained-completion-continue')
+                with self.assertRaises(RuntimeError):journey.require_c1_env(dict(env,CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT=str(root/journey.RETAINED_COMPLETION_SUPPLEMENT)))
+                with self.assertRaises(RuntimeError):journey.start_protected_claim(selected)
+                with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(marker,now=marker['action_deadline_monotonic_ns'])
+                with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(dict(marker,previous_clock_sha256='crossed'))
+                core=dict(protected_claim_selection_sha256=journey.sha(root/journey.PROTECTED_SELECTION),parent_sha256=journey.sha(root/journey.PROTECTED_CLOCK),deadline_monotonic_ns=marker['action_deadline_monotonic_ns'])
+                journey.require_service_selection(core)
+                with self.assertRaises(RuntimeError):journey.require_service_selection(dict(core,parent_sha256=selected['previous_clock_sha256']))
+            self.assertEqual((root/journey.RETAINED_COMPLETION_SUPPLEMENT).read_bytes(),old)
+
+    def test_query_and_onward_require_the_same_protected_candidate_and_exact_payout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,prior,selected=self.scaffold(root)
+            save(journey.PROTECTED_CLOCK,dict(test='protected clock'))
+            query=dict(schema='cec-swaps-s08-protected-claim-query-v1',status='PASS',source_bound=True,signed_stage_verified=True,initial_protection=True,
+                       protected_time_installed=True,retained_time_installed=True,financial_command_issued=False,owner_actor_started=False,
+                       proof_jobs_started=0,network_jobs_started=0,selection_sha256=journey.sha(root/journey.PROTECTED_SELECTION),supplement_sha256=journey.sha(root/journey.PROTECTED_CLOCK),
+                       time_owner_decision_sha256=selected['time_owner_decision_sha256'],consumed_grant_digest_hex=selected['expected_consumed_grant_digest_hex'],
+                       original_command_id=journey.C1_COMMAND,native_command_hex=journey.C1_NATIVE_COMMAND,trade_id_hex=journey.C1_TRADE,**selected['context']['candidate_identity'])
+            save(journey.PROTECTED_QUERY,query)
+            note=dict(origin=query['transaction_id_hex'],asset=journey.CEC,amount=40,index=0,eligible=True,spent=False,nullifier='exact payout')
+            save('s08-native-payout-reopened-owner-1-snapshot.json',dict(notes=[note]))
+            with mock.patch.object(journey,'ROOT',root):
+                journey.load_protected_claim_query(0,selected)
+                onward=dict(label='native-onward',owner=1,recipient=0,asset_hex=journey.CEC,amount=39,fee=1,required_input='exact payout')
+                journey.require_protected_tail_request('transfer',onward)
+                with self.assertRaises(RuntimeError):journey.require_protected_tail_request('transfer',dict(onward,required_input='different forty'))
+                with self.assertRaises(RuntimeError):journey.require_protected_tail_request('transfer',dict(onward,owner=2))
+                abort=dict(label='other-label',owner=1,operation=dict(op='external',trade_id_hex=journey.C1_TRADE,operation=dict(operation='abort')))
+                with self.assertRaises(RuntimeError):journey.require_protected_tail_request('command',abort)
+                for key,value in [('initial_protection',False),('protected_time_installed',False),('proof_sha256','44'*32),('transaction_id_hex','55'*32)]:
+                    save(journey.PROTECTED_QUERY,dict(query,**{key:value}))
+                    with self.subTest(key=key),self.assertRaises(RuntimeError):journey.load_protected_claim_query(0,selected)
 
 
 if __name__=='__main__':unittest.main()
