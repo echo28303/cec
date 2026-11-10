@@ -729,7 +729,7 @@ impl Run {
     }
     fn s08_activate(&self) -> Check {
         use crate::swap_recovery::NativeExpectation;
-        use crate::swap_recovery_activation::{activate_native, ExternalActivation};
+        use crate::swap_recovery_activation::{ExternalActivation, activate_native};
         let package = import_package(self)?;
         let selected = intended(self)?;
         let NativeExpectation::Original { trust, .. } = selected.native else {

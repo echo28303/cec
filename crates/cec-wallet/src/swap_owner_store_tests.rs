@@ -1539,6 +1539,7 @@ fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
         claim_recovery_unknown_reissue_state: None,
         claim_recovery_unit4_reissue: None,
         claim_recovery_unit4_reissue_state: None,
+        retained_candidate_completion: None,
         bitcoin_approval: None,
         bitcoin_reservations: vec![],
         funding: vec![],
@@ -1845,7 +1846,19 @@ fn s08_c2r_swap_claim_recovery_consumption_keeps_old_rows_and_requires_exact_ret
             .encode()
             .unwrap(),
     );
-    let request = request(&mut store, &mut intent, plan);
+    let mut request = request(&mut store, &mut intent, plan);
+    // This case now retains a complete candidate, including its fee change.
+    // Bind the request correctly before any original preparation/grant exists.
+    request.changes = request
+        .swap
+        .as_ref()
+        .unwrap()
+        .fee_change_openings()
+        .unwrap()
+        .into_iter()
+        .map(|opening| (opening.asset, opening.amount))
+        .collect();
+    intent.receiver = request.intent_commitment().unwrap().to_vec();
     let mut batch = store.batch();
     store
         .nam_stage_note(

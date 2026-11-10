@@ -3774,7 +3774,10 @@ impl PndrOwnerBackend {
         })
     }
     fn check_monitor_successor(&mut self, row: &crate::swap_monitor::MonitorData) -> Result<()> {
-        if row.completion.is_some() || row.recovery_completion.is_some() {
+        if row.retained_completion.is_some()
+            || row.completion.is_some()
+            || row.recovery_completion.is_some()
+        {
             return self.check_monitor_completion(row);
         }
         let Some(grant) = &row.successor else {
@@ -3828,12 +3831,94 @@ impl PndrOwnerBackend {
         Ok(())
     }
     fn check_monitor_completion(&mut self, row: &crate::swap_monitor::MonitorData) -> Result<()> {
+        let retained = if row.retained_completion.is_some() {
+            let retained = self
+                .wallet
+                .store
+                .pndr_swap_retained_candidate_completion(&row.native_command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if row.retained_completion.as_ref() != Some(&retained.completion)
+                || retained.trade != row.trade
+                || retained.command != row.policy.command
+                || retained.native_command != row.native_command
+                || self.owner_recovery.is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let outbox = self
+                .wallet
+                .store
+                .pndr_outbox(&row.native_command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if outbox.tx != retained.transaction
+                || self
+                    .view
+                    .applied(&outbox.tx)
+                    .map_err(|_| WalletError::History)?
+                    .is_some()
+                || self
+                    .wallet
+                    .store
+                    .state_data(&outbox.tx)?
+                    .ok_or(WalletError::Artifact)?
+                    .state
+                    != crate::wallet_store::CurrentState::Pending
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let intent = self.wallet.store.intent_data(&row.native_command)?;
+            let trade = self.wallet.store.swap_trade(&row.trade)?;
+            if self
+                .view
+                .spend(&trade.consumption)
+                .map_err(|_| WalletError::History)?
+                .is_some()
+                || intent.inputs.iter().any(|nf| {
+                    self.view.spend(nf).map_or(true, |spent| spent.is_some())
+                        || self.wallet.store.lock_data(nf).map_or(true, |lock| {
+                            lock.is_none_or(|lock| lock.original != outbox.tx)
+                        })
+                })
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Some(retained)
+        } else {
+            if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some()
+                || std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT").is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            None
+        };
         let grant = row
-            .recovery_completion
+            .retained_completion
             .as_ref()
+            .or(row.recovery_completion.as_ref())
             .or(row.completion.as_ref())
             .ok_or(WalletError::RecoveryGuarded)?;
-        let (supplement_env, schema) = if row.recovery_completion.is_some()
+        let (supplement_env, schema) = if retained.is_some() {
+            if std::env::vars_os().any(|(name, _)| {
+                let name = name.to_string_lossy();
+                [
+                    "CEC_SWAPS_S08_C1_",
+                    "CEC_SWAPS_S08_C2_",
+                    "CEC_SWAPS_S08_C2R_",
+                    "CEC_SWAPS_S08_STARTUP_REISSUE_",
+                    "CEC_SWAPS_S08_UNIT2_",
+                    "CEC_SWAPS_S08_UNIT3_",
+                    "CEC_SWAPS_S08_UNIT4_",
+                ]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            }) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            (
+                "CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT",
+                "cec-swaps-s08-retained-completion-local-supplement-v1",
+            )
+        } else if row.recovery_completion.is_some()
             && std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SUPPLEMENT").is_some()
         {
             (
@@ -3889,6 +3974,56 @@ impl PndrOwnerBackend {
         let raw = std::fs::read(path).map_err(|_| WalletError::RecoveryGuarded)?;
         let value: serde_json::Value =
             serde_json::from_slice(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
+        if let Some(retained) = &retained {
+            let root = std::path::Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
+            let selection_path = root.join("s08-retained-completion-selection.json");
+            if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").as_deref()
+                != Some(selection_path.as_os_str())
+                || std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT").as_deref()
+                    != Some(
+                        root.join("s08-retained-completion-started.json")
+                            .as_os_str(),
+                    )
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let selected_meta =
+                std::fs::metadata(&selection_path).map_err(|_| WalletError::RecoveryGuarded)?;
+            if !selected_meta.is_file() || selected_meta.len() > 1 << 20 {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let selected_raw =
+                std::fs::read(selection_path).map_err(|_| WalletError::RecoveryGuarded)?;
+            let selected: serde_json::Value =
+                serde_json::from_slice(&selected_raw).map_err(|_| WalletError::RecoveryGuarded)?;
+            if selected["schema"] != "cec-swaps-s08-retained-completion-selection-v1"
+                || selected["mode"] != "ORDINARY_RETAINED_OUTBOX_ONLY"
+                || selected["scope"] != "RETAINED_PROVED_ORIGINAL_TIME_ONLY"
+                || selected["offline_complete"] != true
+                || selected["root"] != root.to_string_lossy().as_ref()
+                || value["scope"] != selected["scope"]
+                || value["selection_sha256"] != hex::encode(Sha256::digest(&selected_raw))
+                || value["expected_consumed_grant_digest_hex"]
+                    != hex::encode(retained.consumed_unit4_grant_digest)
+                || value["expected"] != selected["context"]["expected"]
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            for key in [
+                "owner_decision_sha256",
+                "time_owner_decision_sha256",
+                "original_selection_sha256",
+                "prior_supplement_sha256",
+                "financial_owner_decision_sha256",
+                "prior_time_owner_decision_sha256",
+                "expected_consumed_grant_digest_hex",
+                "stopped_state_sha256",
+            ] {
+                if value[key] != selected[key] {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+        }
         let expected = &value["expected"];
         let previous = row.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let trade = self.wallet.store.swap_trade(&row.trade)?;

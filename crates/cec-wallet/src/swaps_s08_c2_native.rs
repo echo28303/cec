@@ -170,8 +170,14 @@ impl Run {
 
     fn retained_candidate_query(&self, target: u64) -> Check<(Value, String)> {
         use crate::wallet_store::{CurrentState, IntentState};
-        let (selection_raw, selected) = swaps_s08_unit4_postproof_selection(&self.root)?;
-        let (supplement, supplement_digest, _) = self.c2r_context()?;
+        let new_time = std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some();
+        let (selected, selection_digest, supplement, supplement_digest) = if new_time {
+            swaps_s08_retained_completion_context(&self.root)?
+        } else {
+            let (raw, selected) = swaps_s08_unit4_postproof_selection(&self.root)?;
+            let (supplement, digest, _) = self.c2r_context()?;
+            (selected, Sha256::digest(raw).into(), supplement, digest)
+        };
         let expected = &supplement["expected"];
         let native = hash(
             expected["native_command_hex"]
@@ -229,10 +235,39 @@ impl Run {
                 && grant.base.binding.native_command == native
                 && grant.trade == trade
                 && consumed_digest == selected["expected_consumed_grant_digest_hex"]
-                && grant.completion.supplement == supplement_digest
-                && grant.completion.local_remaining().is_some()
+                && (new_time
+                    || (grant.completion.supplement == supplement_digest
+                        && grant.completion.local_remaining().is_some()))
                 && ck(serde_json::to_value(&state), "S08_RETAINED_MODE")?["mode"] == "enabled",
             "S08_RETAINED_ACTUAL_CURRENT_UNIT4",
+        )?;
+        let mut completion = grant.completion.clone();
+        if new_time {
+            completion.supplement = supplement_digest;
+            completion.boot_id = supplement["boot_id"]
+                .as_str()
+                .ok_or("S08_RETAINED_NEW_BOOT")?
+                .to_owned();
+            completion.started_monotonic_ns = supplement["started_monotonic_ns"]
+                .as_u64()
+                .ok_or("S08_RETAINED_NEW_START")?;
+            completion.action_deadline_monotonic_ns = supplement["action_deadline_monotonic_ns"]
+                .as_u64()
+                .ok_or("S08_RETAINED_NEW_END")?;
+            completion.bounds.start_unix = supplement["start_unix"]
+                .as_u64()
+                .ok_or("S08_RETAINED_NEW_START_UNIX")?;
+            completion.bounds.deadline_unix = supplement["action_deadline_unix"]
+                .as_u64()
+                .ok_or("S08_RETAINED_NEW_END_UNIX")?;
+            ck(
+                completion.check_retained_successor(&grant.completion),
+                "S08_RETAINED_SAME_PROVED_ORIGINAL_NEW_TIME",
+            )?;
+        }
+        need(
+            completion.local_remaining().is_some(),
+            "S08_RETAINED_CURRENT_TIME_REQUIRED",
         )?;
         let operation = ck(
             owner.wallet.store.pndr_workflow_operation(&command),
@@ -300,7 +335,7 @@ impl Run {
         )?
         .ok_or("S08_RETAINED_ORIGINAL_DIGESTS_REQUIRED")?;
         let mut report = json!({"schema":"cec-swaps-s08-retained-candidate-reconciliation-v1","source_bound":true,
-            "selection_sha256":hex::encode(Sha256::digest(selection_raw)),"supplement_sha256":hex::encode(supplement_digest),
+            "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),
             "original_command_id":hex::encode(command),"native_command_hex":hex::encode(native),"trade_id_hex":hex::encode(trade),
             "consumed_grant_digest_hex":consumed_digest,"consumed_record":child.consumed,"active_unit4_state":state,
             "transaction_id_hex":hex::encode(outbox.tx),"candidate_sha256":hex::encode(Sha256::digest(&outbox.bytes)),
@@ -338,6 +373,57 @@ impl Run {
                     .ok_or("S08_RETAINED_QUERY_EXTRAS")?
                     .clone(),
             );
+        report["completion_authority"] =
+            ck(serde_json::to_value(&completion), "S08_RETAINED_TIME_GRANT")?;
+        if new_time && retained_candidate_ready(&report) {
+            // The genuine signed-stage check above observes no protection or
+            // bootstrap effect. Service/policy and view guards are fresh again
+            // before this fixed time row is selected; no proof is reconstructed.
+            let capacity = ck(
+                services.preflight_full_workflow(
+                    &mut owner.wallet,
+                    native,
+                    services.send_publication_bound(),
+                ),
+                "S08_RETAINED_TIME_SERVICES",
+            )?;
+            need(
+                capacity.service_credit_authorization_verified,
+                "S08_RETAINED_TIME_SERVICES_REQUIRED",
+            )?;
+            ck(
+                owner.wallet.refresh_view(&mut owner.view),
+                "S08_RETAINED_TIME_CURRENT_VIEW",
+            )?;
+            ck(
+                owner.wallet.pndr_check_saved_creation(
+                    &request,
+                    ck(services.trusted_now(), "S08_RETAINED_TIME_POLICY_TIME")?,
+                ),
+                "S08_RETAINED_TIME_CURRENT_POLICIES",
+            )?;
+            let row = crate::wallet_store::pndr_workflow_store::RetainedCandidateCompletion {
+                command,
+                native_command: native,
+                trade,
+                consumed_unit4_grant_digest: ck(grant.digest(), "S08_RETAINED_TIME_CONSUMED")?,
+                transaction: outbox.tx,
+                candidate_sha256: Sha256::digest(&outbox.bytes).into(),
+                proof_sha256: Sha256::digest(&candidate.proof).into(),
+                completion,
+            };
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .retain_swap_retained_candidate_completion(row.clone(), &mut owner.view),
+                "S08_RETAINED_INSTALL_FIXED_TIME",
+            )?;
+            report["retained_completion"] =
+                ck(serde_json::to_value(&row), "S08_RETAINED_FIXED_TIME_ROW")?;
+            report["retained_time_installed"] = json!(true);
+            report["service_credit_authorization_verified"] = json!(true);
+        }
         drop(owner);
         let name = format!(
             "{}.json",
@@ -523,15 +609,16 @@ impl Run {
             // one-use RAM permit and the exact original Continue.
             let (mut response,completion,monitor,mut transaction)=if let Some(query)=retained_candidate.as_ref(){
                 need(retained_candidate_ready(query),"S08_RETAINED_PRECHECK_REQUIRED")?;
-                let consumed:crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryConsumed=ck(serde_json::from_value(query["consumed_record"].clone()),"S08_RETAINED_CONSUMED")?;
-                need(consumed.grant.completion.supplement==supplement_digest&&consumed.grant.completion.local_remaining().is_some(),"S08_RETAINED_SAME_CURRENT_COMPLETION")?;
+                let completion:crate::swap_monitor::CompletionGrant=ck(serde_json::from_value(query["completion_authority"].clone()),"S08_RETAINED_COMPLETION")?;
+                need(completion.supplement==supplement_digest&&completion.local_remaining().is_some(),"S08_RETAINED_SAME_CURRENT_COMPLETION")?;
+                if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some(){need(query["retained_time_installed"]==true,"S08_RETAINED_INSTALLED_TIME_REQUIRED")?;}
                 need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(2500),
                     "S08_RETAINED_FULL_TAIL_HEADROOM")?;
                 let request=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_RETAINED_RETAIN_ORDINARY_CONTINUE")?;
                 let response=ck(client.deliver_once(&request),"S08_RETAINED_ORDINARY_CONTINUE")?;
                 save(&self.root.join(format!("{label}-continue.json")),&response)?;
                 need(matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed)&&response.error_code.is_none(),"S08_RETAINED_ORDINARY_CONTINUE_REQUIRED")?;
-                (response,consumed.grant.completion,query.clone(),Some(query["transaction_id_hex"].as_str().ok_or("S08_RETAINED_TX")?.to_owned()))
+                (response,completion,query.clone(),Some(query["transaction_id_hex"].as_str().ok_or("S08_RETAINED_TX")?.to_owned()))
             }else if let Some(grant)=recovered_grant.as_ref(){
                 need(grant.base.binding.command.iter().copied().eq(ck(hex::decode(&command),"S08_C2_RECOVERY_COMMAND")?)
                     && grant.base.binding.native_command==hash(supplement["expected"]["native_command_hex"].as_str().ok_or("S08_C2_RECOVERY_NATIVE")?)?

@@ -20,7 +20,7 @@ use crate::{
 use cec_abci::{genesis::ApplicationGenesis, incremental::VerifiedIncremental};
 use cec_core::Id;
 use rand_core::{OsRng, RngCore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -35,11 +35,7 @@ fn ck<T, E>(value: Result<T, E>, class: &str) -> Check<T> {
     value.map_err(|_| class.to_owned())
 }
 fn need(value: bool, class: &str) -> Check {
-    if value {
-        Ok(())
-    } else {
-        Err(class.to_owned())
-    }
+    if value { Ok(()) } else { Err(class.to_owned()) }
 }
 fn read(path: &Path, cap: usize) -> Check<Vec<u8>> {
     ck(setup::read(path, cap), "PRIVATE_READ").map(|v| v.to_vec())
@@ -351,6 +347,224 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
     Ok(correction["roles"].clone())
 }
 
+fn swaps_s08_retained_completion_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
+    let path = root.join("s08-retained-completion-selection.json");
+    need(
+        cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+            && std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").as_deref()
+                == Some(path.as_os_str()),
+        "S08_RETAINED_COMPLETION_EXPLICIT_SELECTION",
+    )?;
+    need(
+        !std::env::vars_os().any(|(name, _)| {
+            let name = name.to_string_lossy();
+            [
+                "CEC_SWAPS_S08_C1_",
+                "CEC_SWAPS_S08_C2_",
+                "CEC_SWAPS_S08_C2R_",
+                "CEC_SWAPS_S08_STARTUP_REISSUE_",
+                "CEC_SWAPS_S08_UNIT2_",
+                "CEC_SWAPS_S08_UNIT3_",
+                "CEC_SWAPS_S08_UNIT4_",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        }),
+        "S08_RETAINED_COMPLETION_NO_OLD_ACTIVE_CLOCK",
+    )?;
+    need(
+        matches!(
+            std::env::var("CEC_SWAPS_S08_PHASE").as_deref(),
+            Ok("validate-profile"
+                | "retained-completion-continue"
+                | "snapshot"
+                | "transfer"
+                | "command")
+        ),
+        "S08_RETAINED_COMPLETION_ORDINARY_PHASE_ONLY",
+    )?;
+    let raw = read(&path, 1 << 20)?;
+    let selected: Value = ck(
+        serde_json::from_slice(&raw),
+        "S08_RETAINED_COMPLETION_SELECTION",
+    )?;
+    let digest = |file: &str, cap| -> Check<String> {
+        Ok(hex::encode(Sha256::digest(read(&root.join(file), cap)?)))
+    };
+    // Earlier selections and clocks are retained lineage DATA, never active timers.
+    let prior: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-unit4-completion-allowance-selection.json"),
+            1 << 20,
+        )?),
+        "S08_RETAINED_COMPLETION_PRIOR_DATA",
+    )?;
+    let decision: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("retained-completion-owner-decision.json"),
+            65536,
+        )?),
+        "S08_RETAINED_COMPLETION_OWNER_DECISION",
+    )?;
+    let context = &selected["context"];
+    need(
+        selected["schema"] == "cec-swaps-s08-retained-completion-selection-v1"
+            && selected["mode"] == "ORDINARY_RETAINED_OUTBOX_ONLY"
+            && selected["scope"] == "RETAINED_PROVED_ORIGINAL_TIME_ONLY"
+            && selected["offline_complete"] == true
+            && selected["root"] == root.to_string_lossy().as_ref()
+            && context["root"] == selected["root"]
+            && context["schema"] == "cec-swaps-s08-c2r-context-v1"
+            && context["restored_owner"] == root.join("restored/bob").to_string_lossy().as_ref()
+            && context["retained_completion"] == true
+            && context["expected"] == prior["context"]["expected"]
+            && context["original_ticks"] == 3
+            && context["effective_ticks"] == 4
+            && context["max_ticks"] == 64
+            && context["maximum_height"] == 4096
+            && context["monitor_max_height"] == 4095
+            && context["remaining_forecast"]["action_seconds"] == 2500
+            && context["remaining_forecast"]["cleanup_seconds"] == 600
+            && selected["stopped_state_file"] == "unit4-completion-allowance-stopped-state.json"
+            && context["stopped_state_file"] == selected["stopped_state_file"]
+            && selected["stopped_state_sha256"]
+                == digest("unit4-completion-allowance-stopped-state.json", 1 << 20)?
+            && selected["original_selection_sha256"]
+                == digest("s08-unit4-completion-allowance-selection.json", 1 << 20)?
+            && selected["prior_supplement_sha256"]
+                == digest("s08-unit4-completion-allowance-started.json", 65536)?
+            && selected["financial_owner_decision_sha256"]
+                == prior["financial_owner_decision_sha256"]
+            && selected["prior_time_owner_decision_sha256"] == prior["time_owner_decision_sha256"]
+            && selected["owner_decision_sha256"]
+                == digest("retained-completion-owner-decision.json", 65536)?
+            && selected["time_owner_decision_sha256"] == selected["owner_decision_sha256"]
+            && selected["expected_consumed_grant_digest_hex"]
+                .as_str()
+                .is_some_and(|s| {
+                    hex::decode(s).is_ok_and(|v| v.len() == 32 && v.iter().any(|b| *b != 0))
+                }),
+        "S08_RETAINED_COMPLETION_EXACT_PROVED_LINEAGE",
+    )?;
+    need(
+        decision["schema"] == "cec-swaps-s08-retained-completion-owner-decision-v1"
+            && decision["explicit_owner_approval"] == true
+            && decision["scope"] == "RETAINED_PROVED_ORIGINAL_TIME_ONLY"
+            && decision["new_financial_children_authorized"] == 0
+            && decision["new_proofs_authorized"] == 0
+            && decision["financial_slot"] == 4
+            && decision["existing_unit4_slot_only"] == true
+            && decision["budget_seconds"] == 7200
+            && decision["action_seconds"] == 6600
+            && decision["cleanup_reserve_seconds"] == 600,
+        "S08_RETAINED_COMPLETION_EXPLICIT_TIME_ONLY_AUTHORITY",
+    )?;
+    Ok((raw, selected))
+}
+
+fn swaps_s08_retained_completion_context(root: &Path) -> Check<(Value, Id, Value, Id)> {
+    let (raw, selected) = swaps_s08_retained_completion_selection(root)?;
+    let path = root.join("s08-retained-completion-started.json");
+    need(
+        std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT").as_deref()
+            == Some(path.as_os_str()),
+        "S08_RETAINED_COMPLETION_EXPLICIT_NEW_CLOCK",
+    )?;
+    let bytes = read(&path, 65536)?;
+    let current: Value = ck(
+        serde_json::from_slice(&bytes),
+        "S08_RETAINED_COMPLETION_CLOCK",
+    )?;
+    let selection_digest: Id = Sha256::digest(raw).into();
+    need(
+        current["selection_sha256"] == hex::encode(selection_digest)
+            && current["scope"] == "RETAINED_PROVED_ORIGINAL_TIME_ONLY",
+        "S08_RETAINED_COMPLETION_SELECTED_NEW_CLOCK",
+    )?;
+    for key in [
+        "owner_decision_sha256",
+        "time_owner_decision_sha256",
+        "original_selection_sha256",
+        "prior_supplement_sha256",
+        "financial_owner_decision_sha256",
+        "prior_time_owner_decision_sha256",
+        "expected_consumed_grant_digest_hex",
+        "stopped_state_sha256",
+    ] {
+        need(
+            current[key] == selected[key],
+            "S08_RETAINED_COMPLETION_CLOCK_LINEAGE",
+        )?;
+    }
+    let marker: Value = ck(
+        serde_json::from_slice(&read(&root.join("original-owner-offline.json"), 262144)?),
+        "S08_RETAINED_COMPLETION_SOURCE_DENIAL",
+    )?;
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+            && clock.tv_sec >= 0
+            && clock.tv_nsec >= 0,
+        "S08_RETAINED_COMPLETION_MONOTONIC",
+    )?;
+    let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+    let phase = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+        .map_err(|_| "S08_RETAINED_COMPLETION_PHASE")?
+        .parse::<u128>()
+        .map_err(|_| "S08_RETAINED_COMPLETION_PHASE_ENCODING")?;
+    need(
+        native_ready_swaps_s08_selected_completion_parent(
+            &marker,
+            &selected,
+            &current,
+            now,
+            phase,
+            phase,
+            SwapsS08CompletionParent::RetainedCandidate,
+        ),
+        "S08_RETAINED_COMPLETION_BOUNDED_PROSPECTIVE_TIME",
+    )?;
+    Ok((
+        selected,
+        selection_digest,
+        current,
+        Sha256::digest(bytes).into(),
+    ))
+}
+
+fn select_swaps_s08_retained_completion_workers(root: &Path, roles: &mut Value) -> Check<bool> {
+    if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_none() {
+        need(
+            !root.join("s08-retained-completion-selection.json").exists(),
+            "S08_RETAINED_COMPLETION_EXPLICIT_SELECTION_REQUIRED",
+        )?;
+        return Ok(false);
+    }
+    let (_, selected) = swaps_s08_retained_completion_selection(root)?;
+    let prior: Value = ck(
+        serde_json::from_slice(&read(
+            &root.join("s08-unit4-completion-allowance-selection.json"),
+            1 << 20,
+        )?),
+        "S08_RETAINED_COMPLETION_PRIOR_ROLES",
+    )?;
+    let chosen = swaps_s08_retained_worker_roles(&prior["roles"], &selected)?;
+    for name in ["wallet_test", "wallet", "verifier", "supplemental_verifier"] {
+        let pin: PinnedFile = ck(
+            serde_json::from_value(chosen[name].clone()),
+            "S08_RETAINED_COMPLETION_ROLE",
+        )?;
+        ck(pin.worker(), "S08_RETAINED_COMPLETION_ACTUAL_ROLE")?;
+    }
+    if std::env::var("CEC_SWAPS_S08_PHASE").as_deref() != Ok("validate-profile")
+        || root.join("s08-retained-completion-started.json").exists()
+    {
+        swaps_s08_retained_completion_context(root)?;
+    }
+    *roles = chosen;
+    Ok(true)
+}
+
 fn swaps_s08_unit4_completion_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
     let path = root.join("s08-unit4-completion-allowance-selection.json");
     need(
@@ -633,6 +847,29 @@ fn swaps_s08_postproof_worker_roles(prior: &Value, selected: &Value) -> Check<Va
             && next["supplemental_verifier"] == selected["supplemental_verifier"]
             && next["verifier"] != next["supplemental_verifier"],
         "S08_POSTPROOF_ONLY_CURRENT_SDK_AND_OPTIONAL_AUDITOR",
+    )?;
+    Ok(selected["roles"].clone())
+}
+
+fn swaps_s08_retained_worker_roles(prior: &Value, selected: &Value) -> Check<Value> {
+    let old = prior.as_object().ok_or("S08_RETAINED_PREVIOUS_ROLES")?;
+    let next = selected["roles"].as_object().ok_or("S08_RETAINED_ROLES")?;
+    need(
+        old.keys().all(|name| next.contains_key(name))
+            && next
+                .keys()
+                .all(|name| old.contains_key(name) || name == "wallet")
+            && next.contains_key("wallet")
+            && next["wallet_test"] != old["wallet_test"]
+            && old.iter().all(|(name, value)| {
+                matches!(
+                    name.as_str(),
+                    "wallet_test" | "wallet" | "supplemental_verifier"
+                ) || next.get(name) == Some(value)
+            })
+            && next["supplemental_verifier"] == selected["supplemental_verifier"]
+            && next["verifier"] != next["supplemental_verifier"],
+        "S08_RETAINED_ONLY_CURRENT_WALLETS_AND_OPTIONAL_AUDITOR",
     )?;
     Ok(selected["roles"].clone())
 }
@@ -3024,7 +3261,8 @@ impl Run {
         )?;
         let mut roles = selected_initial_workers(&root, &native, &input)?;
         select_archive_verifier(&root, &native, &input, &mut roles)?;
-        if !select_swaps_s08_unit4_completion_workers(&root, &mut roles)?
+        if !select_swaps_s08_retained_completion_workers(&root, &mut roles)?
+            && !select_swaps_s08_unit4_completion_workers(&root, &mut roles)?
             && !select_swaps_s08_unit4_workers(&root, &mut roles)?
             && !select_swaps_s08_unit3_workers(&root, &mut roles)?
             && !select_swaps_s08_unit2_query_workers(&root, &mut roles)?
@@ -5531,11 +5769,7 @@ impl Run {
                 need(
                     amount(n, &asset)?
                         == if n == 0 {
-                            if asset == "01".repeat(32) {
-                                700
-                            } else {
-                                900
-                            }
+                            if asset == "01".repeat(32) { 700 } else { 900 }
                         } else {
                             0
                         },
@@ -5832,11 +6066,7 @@ impl Run {
         }))
     }
     fn supply_sender(stage: usize) -> usize {
-        if stage == 4 {
-            1
-        } else {
-            0
-        }
+        if stage == 4 { 1 } else { 0 }
     }
     fn supply_outputs(stage: usize) -> usize {
         match stage {
@@ -7101,9 +7331,11 @@ impl Run {
             summary["proof_or_signing_dispatch_retained"] = json!(dispatched);
             summary["outbox_exists"] = json!(outbox.is_some());
             summary["transaction"] = json!(transaction.map(hex::encode));
-            summary["candidate_sha256"] = json!(outbox
-                .as_ref()
-                .map(|row| hex::encode(Sha256::digest(&row.bytes))));
+            summary["candidate_sha256"] = json!(
+                outbox
+                    .as_ref()
+                    .map(|row| hex::encode(Sha256::digest(&row.bytes)))
+            );
             summary["intent_state"] = json!(intent_state);
             summary["state"] = json!(state);
             summary["retained_frame_count"] = json!(frames);
@@ -7630,6 +7862,7 @@ enum SwapsS08CompletionParent {
     UnknownReissue,
     Unit4Reissue,
     Unit4CompletionAllowance,
+    RetainedCandidate,
 }
 
 fn native_ready_swaps_s08_startup_reissue_parent(
@@ -7708,6 +7941,9 @@ fn native_ready_swaps_s08_selected_completion_parent(
         SwapsS08CompletionParent::Unit4CompletionAllowance => {
             "cec-swaps-s08-unit4-completion-allowance-selection-v1"
         }
+        SwapsS08CompletionParent::RetainedCandidate => {
+            "cec-swaps-s08-retained-completion-selection-v1"
+        }
     };
     let supplement_schema = match kind {
         SwapsS08CompletionParent::Ordinary => "cec-swaps-s08-c2-local-supplement-v1",
@@ -7719,6 +7955,9 @@ fn native_ready_swaps_s08_selected_completion_parent(
         SwapsS08CompletionParent::Unit4Reissue => "cec-swaps-s08-unit4-local-supplement-v1",
         SwapsS08CompletionParent::Unit4CompletionAllowance => {
             "cec-swaps-s08-unit4-completion-allowance-local-supplement-v1"
+        }
+        SwapsS08CompletionParent::RetainedCandidate => {
+            "cec-swaps-s08-retained-completion-local-supplement-v1"
         }
     };
     let number = |name: &str| supplement[name].as_u64().map(u128::from);
@@ -7744,6 +7983,21 @@ fn native_ready_swaps_s08_selected_completion_parent(
                 "cec-swaps-s08-c2-context-v1"
             }
         && supplement["schema"] == supplement_schema
+        && if matches!(kind, SwapsS08CompletionParent::RetainedCandidate) {
+            context["retained_completion"] == true
+                && selection["mode"] == "ORDINARY_RETAINED_OUTBOX_ONLY"
+                && selection["scope"] == "RETAINED_PROVED_ORIGINAL_TIME_ONLY"
+                && supplement["scope"] == selection["scope"]
+                && supplement["owner_decision_sha256"] == selection["owner_decision_sha256"]
+                && supplement["time_owner_decision_sha256"]
+                    == selection["time_owner_decision_sha256"]
+                && supplement["financial_owner_decision_sha256"]
+                    == selection["financial_owner_decision_sha256"]
+                && selection["owner_decision_sha256"]
+                    != selection["financial_owner_decision_sha256"]
+        } else {
+            true
+        }
         && if matches!(kind, SwapsS08CompletionParent::Unit4CompletionAllowance) {
             selection["financial_slot"] == 4
                 && selection["existing_unit4_slot_only"] == true
@@ -8121,6 +8375,53 @@ fn unused_label_preserves_existing_plain_json_capture() {
 }
 
 #[test]
+fn swaps_s08_retained_candidate_uses_only_prospective_time_bounds() {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let root = cec_core::pndr_swaps_s08_binding::RUN_ROOT;
+    let restored = cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT;
+    let marker = json!({"schema":"cec-swaps-s08-device-loss-v1","original_owner_processes_stopped":true,"original_private_sources_excluded":true,"original_deadline":{"schema":"cec-swaps-s08-parent-v1","deadline_monotonic_ns":1}});
+    let selected = json!({"schema":"cec-swaps-s08-retained-completion-selection-v1","mode":"ORDINARY_RETAINED_OUTBOX_ONLY","scope":"RETAINED_PROVED_ORIGINAL_TIME_ONLY","offline_complete":true,"owner_decision_sha256":"11".repeat(32),"time_owner_decision_sha256":"11".repeat(32),"financial_owner_decision_sha256":"22".repeat(32),"context":{"schema":"cec-swaps-s08-c2r-context-v1","retained_completion":true,"root":root,"restored_owner":restored,"stopped":{"native_records":256},"original_ticks":3,"effective_ticks":4,"expected":{"native_command_hex":"33".repeat(32)}}});
+    let start = 100_000_000_000u128;
+    let end = start + 60_000_000_000;
+    let current = json!({"schema":"cec-swaps-s08-retained-completion-local-supplement-v1","scope":"RETAINED_PROVED_ORIGINAL_TIME_ONLY","root":root,"restored_owner":restored,"owner_decision_sha256":selected["owner_decision_sha256"],"time_owner_decision_sha256":selected["time_owner_decision_sha256"],"financial_owner_decision_sha256":selected["financial_owner_decision_sha256"],"expected":selected["context"]["expected"],"original_ticks":3,"effective_ticks":4,"current_stopped_verification":{"native_records":256},"boot_id":boot.trim(),"budget_seconds":7200,"cleanup_reserve_seconds":600,"maximum_height":4096,"monitor_max_height":4095,"max_ticks":64,"started_monotonic_ns":start as u64,"action_deadline_monotonic_ns":(start+6_600_000_000_000) as u64,"deadline_monotonic_ns":(start+7_200_000_000_000) as u64,"start_unix":1000,"action_deadline_unix":7600,"deadline_unix":8200});
+    let check = |selection: &Value, supplement: &Value, now, end| {
+        native_ready_swaps_s08_selected_completion_parent(
+            &marker,
+            selection,
+            supplement,
+            now,
+            end,
+            end,
+            SwapsS08CompletionParent::RetainedCandidate,
+        )
+    };
+    assert!(check(&selected, &current, start + 1, end));
+    assert!(!check(
+        &selected,
+        &current,
+        start + 6_600_000_000_000,
+        start + 6_600_000_000_000
+    ));
+    for (key, value) in [
+        ("boot_id", json!("crossed")),
+        ("action_deadline_unix", json!(7601)),
+        ("time_owner_decision_sha256", json!("crossed")),
+        (
+            "current_stopped_verification",
+            json!({"native_records":255}),
+        ),
+    ] {
+        let mut crossed = current.clone();
+        crossed[key] = value;
+        assert!(!check(&selected, &crossed, start + 1, end));
+    }
+    let mut crossed = selected.clone();
+    crossed["context"]["retained_completion"] = json!(false);
+    assert!(!check(&crossed, &current, start + 1, end));
+    assert_eq!(marker["original_deadline"]["deadline_monotonic_ns"], 1);
+}
+
+#[test]
 fn swaps_s08_unit4_completion_clock_keeps_existing_financial_slot() {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
     let root = cec_core::pndr_swaps_s08_binding::RUN_ROOT;
@@ -8453,6 +8754,18 @@ fn native_ready_owned_supervisor(
         let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
         let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
         if swaps_s08 {
+            if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some() {
+                let (selected, _, current, _) = swaps_s08_retained_completion_context(&root)?;
+                return Ok(native_ready_swaps_s08_selected_completion_parent(
+                    &marker,
+                    &selected,
+                    &current,
+                    now,
+                    end,
+                    phase,
+                    SwapsS08CompletionParent::RetainedCandidate,
+                ));
+            }
             if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some()
                 || std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some()
             {
@@ -9324,6 +9637,30 @@ fn native_two_payment_phase() {
     }
     assert!(result.is_ok(), "NAM_S07_PHASE_FAILED");
     println!("NAM_S07_PHASE_PASS");
+}
+
+#[test]
+fn swaps_s08_retained_worker_override_allows_actual_wallet_and_sdk_only() {
+    let prior = json!({"wallet_test":{"sha256_hex":"old-sdk"},"wallet":{"sha256_hex":"old-cli"},"verifier":{"sha256_hex":"primary"},"supplemental_verifier":{"sha256_hex":"audit"},"history":{"sha256_hex":"history"}});
+    let mut selected =
+        json!({"roles":prior.clone(),"supplemental_verifier":prior["supplemental_verifier"]});
+    selected["roles"]["wallet_test"]["sha256_hex"] = json!("new-sdk");
+    // A reproducibly identical CLI remains valid; its digest need not change.
+    assert!(swaps_s08_retained_worker_roles(&prior, &selected).is_ok());
+    selected["roles"]["wallet"]["sha256_hex"] = json!("new-cli");
+    assert!(swaps_s08_retained_worker_roles(&prior, &selected).is_ok());
+    assert!(swaps_s08_postproof_worker_roles(&prior, &selected).is_err());
+    let mut old_without_wallet = prior.clone();
+    old_without_wallet.as_object_mut().unwrap().remove("wallet");
+    assert!(swaps_s08_retained_worker_roles(&old_without_wallet, &selected).is_ok());
+    let mut extra = selected.clone();
+    extra["roles"]["extra"] = json!({"sha256_hex":"unselected"});
+    assert!(swaps_s08_retained_worker_roles(&old_without_wallet, &extra).is_err());
+    for role in ["verifier", "history"] {
+        let mut crossed = selected.clone();
+        crossed["roles"][role]["sha256_hex"] = json!("crossed");
+        assert!(swaps_s08_retained_worker_roles(&prior, &crossed).is_err());
+    }
 }
 
 #[test]

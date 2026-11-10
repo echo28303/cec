@@ -750,6 +750,9 @@ pub(crate) struct NativeRecoveryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_recovery_unit4_reissue_state:
         Option<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_candidate_completion:
+        Option<crate::wallet_store::pndr_workflow_store::RetainedCandidateCompletion>,
     pub bitcoin_approval: Option<BitcoinApprovalData>,
     pub bitcoin_reservations: Vec<BitcoinReservationData>,
     pub funding: Vec<FundingData>,
@@ -1008,6 +1011,30 @@ impl NativeRecoveryState {
                 )?;
             }
             _ => return Err(WalletError::History),
+        }
+        if let Some(retained) = &self.retained_candidate_completion {
+            retained.check_snapshot(
+                self.claim_recovery_unit4_reissue
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+            )?;
+            let saved = self
+                .commands
+                .iter()
+                .find(|command| command.command == retained.native_command)
+                .ok_or(WalletError::History)?;
+            let outbox: Option<super::pndr_send_store::SignedOutboxData> =
+                snapshot_decode(&saved.outbox)?;
+            let outbox = outbox.ok_or(WalletError::History)?;
+            let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
+                .map_err(|_| WalletError::Artifact)?;
+            if outbox.tx != retained.transaction
+                || Sha256::digest(&outbox.bytes).as_slice() != retained.candidate_sha256
+                || Sha256::digest(&candidate.proof).as_slice() != retained.proof_sha256
+                || !matches!(snapshot_decode::<Option<IntentState>>(&saved.intent_state)?,Some(IntentState::Proved{tx}) if tx==retained.transaction)
+            {
+                return Err(WalletError::History);
+            }
         }
         if let Some(b) = &self.bitcoin_approval {
             if b.approval != self.approval.id
@@ -1546,7 +1573,10 @@ impl WalletStore {
         let c1 = self.swap_monitor_successor(trade)?.or(original);
         let selected = self.swap_monitor_completion(trade)?.or(c1);
         match selected {
-            Some(row) => Ok(self.swap_claim_recovery_monitor(&row)?.or(Some(row))),
+            Some(row) => {
+                let selected = self.swap_claim_recovery_monitor(&row)?.unwrap_or(row);
+                self.swap_retained_candidate_monitor(&selected).map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -1903,6 +1933,17 @@ impl WalletStore {
         {
             return Err(WalletError::History);
         }
+        let retained = match snapshot
+            .monitor_successor
+            .as_ref()
+            .or(snapshot.monitor.as_ref())
+        {
+            Some(row) => self.pndr_swap_retained_candidate_completion(&row.native_command)?,
+            None => None,
+        };
+        if retained != snapshot.retained_candidate_completion {
+            return Err(WalletError::History);
+        }
         let completion = self.swap_monitor_completion(&snapshot.trade.id)?;
         let completion_enrollment: Option<crate::swap_monitor::MonitorData> =
             self.optional(&key(MONITOR_COMPLETION, &snapshot.trade.id))?;
@@ -2180,6 +2221,10 @@ impl WalletStore {
                 Some((row, state)) => (Some(row), Some(state)),
                 None => (None, None),
             };
+        let retained_candidate_completion = match monitor_successor.as_ref().or(monitor.as_ref()) {
+            Some(row) => self.pndr_swap_retained_candidate_completion(&row.native_command)?,
+            None => None,
+        };
         let monitor_completion_enrollment = self.optional(&key(MONITOR_COMPLETION, &trade.id))?;
         let public_preimage = match monitor_successor.as_ref().or(monitor.as_ref()) {
             Some(monitor) => self.swap_public_preimage(&monitor.native_command)?,
@@ -2275,6 +2320,7 @@ impl WalletStore {
             claim_recovery_unknown_reissue_state,
             claim_recovery_unit4_reissue,
             claim_recovery_unit4_reissue_state,
+            retained_candidate_completion,
             bitcoin_approval,
             bitcoin_reservations,
             funding,
@@ -3460,6 +3506,7 @@ impl WalletStore {
                 return Err(WalletError::Artifact);
             }
         }
+        self.audit_swap_retained_completions()?;
         Ok(())
     }
 }
@@ -3477,7 +3524,11 @@ pub(crate) fn swap_monitor_data(
     let row = data.swap_monitor_rows(trade)?;
     if row
         .as_ref()
-        .and_then(|row| row.recovery_completion.as_ref())
+        .and_then(|row| {
+            row.retained_completion
+                .as_ref()
+                .or(row.recovery_completion.as_ref())
+        })
         .is_some_and(|grant| grant.authority.wallet != wallet)
     {
         return Err(WalletError::History);

@@ -1487,6 +1487,15 @@ impl Run {
     }
 
     pub(super) fn c2r_context(&self) -> Check<(Value, Id, Id)> {
+        if std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some() {
+            let (_, selection, current, supplement) =
+                swaps_s08_retained_completion_context(&self.root)?;
+            need(
+                current["expected"]["trade_id_hex"] == hex::encode(intended(self)?.inputs.trade),
+                "S08_RETAINED_COMPLETION_EXACT_ORIGINAL_TRADE",
+            )?;
+            return Ok((current, supplement, selection));
+        }
         if std::env::var_os("CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION").is_some()
             || std::env::var_os("CEC_SWAPS_S08_UNIT4_SELECTION").is_some()
         {

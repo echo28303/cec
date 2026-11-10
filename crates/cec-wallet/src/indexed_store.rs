@@ -326,6 +326,27 @@ impl FrozenExport {
             native,
         )
     }
+    /// Fixed retained-candidate time DATA, never a new proof/recovery permit.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_retained_candidate_completion_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<Option<crate::wallet_store::pndr_workflow_store::RetainedCandidateCompletion>> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_retained_candidate_completion_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.

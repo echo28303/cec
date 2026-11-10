@@ -819,6 +819,17 @@ outbox remains guarded by this path. A projection unchanged for
 900 seconds produces a diagnostic instead of aborting progressing synchronous
 work; the absolute action deadline and normal refusal/ESCAPE checks still apply.
 
+Continuing owner authority can explicitly select one new prospective allowance
+for that already signed candidate. A separately retained candidate-completion
+row binds the consumed Unit4 grant, original request/intent/public fact, exact
+transaction and candidate/proof hashes to the new clock. Installation requires
+fresh signed-stage, policy, service, C/N and original fee-lock checks before
+ordinary Continue. It supplies no proof permit or financial child. Old grants
+and clocks stay unchanged. The new time applies only to the bound outbox's
+protection/release; historical DATA remains auditable after expiry or settlement.
+Its optional monitor/snapshot fields omit absent values, preserving prior
+authenticated serialization and digests.
+
 Successful Claim completion still requires the exact 40-CEC payout, only that
 payout paying 39 CEC to Alice plus fee 1, and the original three-effect
 accounting and signed final replay.

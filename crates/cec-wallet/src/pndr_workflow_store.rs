@@ -28,6 +28,7 @@ const SWAP_CLAIM_UNKNOWN_REISSUE: &[u8] = b"p/swap-claim-proof-recovery-unknown-
 const SWAP_CLAIM_UNKNOWN_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-unknown-reissue-state/";
 const SWAP_CLAIM_UNIT4_REISSUE: &[u8] = b"p/swap-claim-proof-recovery-unit4-reissue/";
 const SWAP_CLAIM_UNIT4_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-unit4-reissue-state/";
+const SWAP_RETAINED_COMPLETION: &[u8] = b"p/swap-retained-candidate-completion/";
 pub(crate) const ROTATION_RECOVERY_COMMAND: &str = "cfc4740bc9c41ebc24d075b3e9b4b1f7";
 pub(crate) const ROTATION_RECOVERY_NATIVE: &str =
     "06aa4c12a272f258c00a02074e113f3fca1e3da2e0bad0eca188c2dc5b47dfc8";
@@ -405,6 +406,36 @@ impl SwapClaimRecoveryUnit4Reissue {
         self.consumed
             .grant
             .validate_unit4_reissue(&self.predecessor)
+    }
+}
+/// One fixed time authority for the already retained Unit4 signed candidate.
+/// This row never creates a proof permit or replaces an outbox or old grant.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetainedCandidateCompletion {
+    pub command: [u8; 16],
+    pub native_command: Id,
+    pub trade: Id,
+    pub consumed_unit4_grant_digest: Id,
+    pub transaction: Id,
+    pub candidate_sha256: Id,
+    pub proof_sha256: Id,
+    pub completion: crate::swap_monitor::CompletionGrant,
+}
+impl RetainedCandidateCompletion {
+    pub(super) fn check_snapshot(&self, previous: &SwapClaimRecoveryUnit4Reissue) -> Result<()> {
+        let grant = &previous.consumed.grant;
+        if self.command != grant.base.binding.command
+            || self.native_command != grant.base.binding.native_command
+            || self.trade != grant.trade
+            || self.consumed_unit4_grant_digest != grant.digest()?
+            || [self.transaction, self.candidate_sha256, self.proof_sha256]
+                .iter()
+                .any(|id| *id == [0; 32])
+        {
+            return Err(WalletError::History);
+        }
+        self.completion.check_retained_successor(&grant.completion)
     }
 }
 impl SwapClaimRecoveryConsumed {
@@ -1317,6 +1348,185 @@ impl WalletStore {
             _ => Err(WalletError::History),
         }
     }
+    pub(crate) fn pndr_swap_retained_candidate_completion(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<RetainedCandidateCompletion>> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let row = frozen.swap_retained_candidate_completion_data(&context, wallet, native)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(row);
+        }
+        self.swap_retained_candidate_completion_rows(native)
+    }
+    fn swap_retained_candidate_completion_rows(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<RetainedCandidateCompletion>> {
+        self.ensure_committed()?;
+        let row: Option<RetainedCandidateCompletion> =
+            self.optional(&key(SWAP_RETAINED_COMPLETION, native))?;
+        if let Some(row) = row.as_ref() {
+            if row.native_command != *native {
+                return Err(WalletError::History);
+            }
+            let (previous, _) = self
+                .pndr_swap_claim_recovery_unit4_reissue(native)?
+                .ok_or(WalletError::History)?;
+            row.check_snapshot(&previous)?;
+            let outbox = self.pndr_outbox(native)?.ok_or(WalletError::History)?;
+            let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
+                .map_err(|_| WalletError::Artifact)?;
+            if outbox.tx != row.transaction
+                || outbox.command != *native
+                || Sha256::digest(&outbox.bytes).as_slice() != row.candidate_sha256
+                || Sha256::digest(&candidate.proof).as_slice() != row.proof_sha256
+                || !matches!(self.intent_state(native)?,Some(IntentState::Proved{tx}) if tx==row.transaction)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Ok(row)
+    }
+    /// The caller first checks the genuine retained signed stage and current
+    /// saved policies/service admission. This boundary independently checks
+    /// current writer/view, Pending candidate, native spends, locks and expiry.
+    pub(crate) fn retain_swap_retained_candidate_completion(
+        &mut self,
+        row: RetainedCandidateCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<bool> {
+        self.check_native_writable()?;
+        self.check_joint_selection(view.selection_hash())?;
+        let native = row.native_command;
+        let (_, state) = self
+            .pndr_swap_claim_recovery_unit4_reissue(&native)?
+            .ok_or(WalletError::History)?;
+        if !state.enabled()
+            || row.completion.local_remaining().is_none()
+            || view.height() > row.completion.bounds.max_height
+            || self
+                .joint_head()?
+                .wallet_identity()
+                .map_err(|_| WalletError::History)?
+                != row.completion.authority.wallet
+            || self.pndr_workflow_initial_protection(&native)?
+            || self
+                .state_data(&row.transaction)?
+                .is_none_or(|s| s.state != CurrentState::Pending)
+            || view
+                .applied(&row.transaction)
+                .map_err(|_| WalletError::History)?
+                .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let intent = self.intent_data(&native)?;
+        let trade = self.swap_trade(&row.trade)?;
+        if view
+            .spend(&trade.consumption)
+            .map_err(|_| WalletError::History)?
+            .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for nf in &intent.inputs {
+            if view.spend(nf).map_err(|_| WalletError::History)?.is_some()
+                || self
+                    .lock_data(nf)?
+                    .is_none_or(|lock| lock.original != row.transaction)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        self.select_swap_retained_candidate_completion(row)
+    }
+    fn select_swap_retained_candidate_completion(
+        &mut self,
+        row: RetainedCandidateCompletion,
+    ) -> Result<bool> {
+        if let Some(old) = self.pndr_swap_retained_candidate_completion(&row.native_command)? {
+            if old != row {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(false);
+        }
+        let (previous, _) = self
+            .pndr_swap_claim_recovery_unit4_reissue(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        row.check_snapshot(&previous)?;
+        let outbox = self
+            .pndr_outbox(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
+            .map_err(|_| WalletError::Artifact)?;
+        if outbox.tx != row.transaction
+            || Sha256::digest(&outbox.bytes).as_slice() != row.candidate_sha256
+            || Sha256::digest(&candidate.proof).as_slice() != row.proof_sha256
+            || !matches!(self.intent_state(&row.native_command)?,Some(IntentState::Proved{tx}) if tx==row.transaction)
+        {
+            return Err(WalletError::History);
+        }
+        let mut batch = self.batch();
+        batch.retained(key(SWAP_RETAINED_COMPLETION, &row.native_command), &row)?;
+        if row.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.commit(batch)?;
+        if self
+            .pndr_swap_retained_candidate_completion(&row.native_command)?
+            .as_ref()
+            != Some(&row)
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(true)
+    }
+    pub(super) fn swap_retained_candidate_monitor(
+        &mut self,
+        old: &crate::swap_monitor::MonitorData,
+    ) -> Result<crate::swap_monitor::MonitorData> {
+        let Some(retained) = self.pndr_swap_retained_candidate_completion(&old.native_command)?
+        else {
+            return Ok(old.clone());
+        };
+        let mut row = old.clone();
+        if row.trade != retained.trade || row.policy.command != retained.command {
+            return Err(WalletError::History);
+        }
+        row.retained_completion = Some(retained.completion);
+        row.check(&self.swap_trade(&row.trade)?)?;
+        Ok(row)
+    }
+    pub(super) fn audit_swap_retained_completions(&mut self) -> Result<()> {
+        let rows = self.engine.prefix(
+            SWAP_RETAINED_COMPLETION,
+            None,
+            65,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if rows.next.is_some() || rows.rows.len() > 64 {
+            return Err(WalletError::History);
+        }
+        for (k, raw) in rows.rows {
+            let row: RetainedCandidateCompletion = decode(&raw)?;
+            if k != key(SWAP_RETAINED_COMPLETION, &row.native_command)
+                || self
+                    .pndr_swap_retained_candidate_completion(&row.native_command)?
+                    .as_ref()
+                    != Some(&row)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn pndr_swap_claim_recovery(
         &mut self,
         native: &Id,
@@ -1751,6 +1961,7 @@ impl WalletStore {
             consumed.grant.prior_completion_digest,
             &consumed.grant.completion,
         )?;
+        expected = self.swap_retained_candidate_monitor(&expected)?;
         expected.mode = row.mode;
         if expected != *row
             || (state.mode == crate::swap_monitor::Mode::Revoked && row.mode != state.mode)
@@ -3279,6 +3490,7 @@ impl WalletStore {
             reissued.remove(&native);
         }
 
+        self.audit_swap_retained_completions()?;
         Ok(())
     }
 }
@@ -3333,6 +3545,24 @@ pub(crate) fn swap_claim_recovery_binding_data(
         preparation,
         source_head,
     })
+}
+
+pub(crate) fn swap_retained_candidate_completion_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    native: &Id,
+) -> Result<Option<RetainedCandidateCompletion>> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    let row = data.swap_retained_candidate_completion_rows(native)?;
+    if row
+        .as_ref()
+        .is_some_and(|row| row.completion.authority.wallet != wallet)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(row)
 }
 
 #[cfg(test)]
@@ -3446,6 +3676,27 @@ pub(crate) mod tests {
                 let dispatch_key = current_key(PROOF_DISPATCH, &native)?;
                 rows.retain(|(key, _)| key.as_slice() != dispatch_key.as_bytes());
             }
+        }
+        if fault == 13 {
+            rows.retain(|(key, _)| !key.starts_with(SWAP_RETAINED_COMPLETION));
+        }
+        if fault == 10 {
+            rows.retain(|(key, _)| !key.starts_with(b"p/nam-send-outbox/"));
+        }
+        if fault == 11 || fault == 12 {
+            let index = rows
+                .iter()
+                .position(|(key, _)| key.starts_with(SWAP_RETAINED_COMPLETION))
+                .ok_or(WalletError::Request)?;
+            let mut row: RetainedCandidateCompletion = decode(&rows[index].1)?;
+            if fault == 11 {
+                row.candidate_sha256[0] ^= 1;
+            } else {
+                row.completion.action_deadline_monotonic_ns =
+                    row.completion.started_monotonic_ns + 1;
+                row.completion.bounds.deadline_unix = row.completion.bounds.start_unix + 1;
+            }
+            rows[index].1 = encode(&row)?.to_vec();
         }
         let (directory, mut reader) = indexed_store::tests::workflow_audit_snapshot(
             encode(&store.metadata)?.to_vec(),
@@ -3594,6 +3845,233 @@ pub(crate) mod tests {
             Ok(())
         })
     }
+    fn claim_retained_time_data_case(
+        store: &mut WalletStore,
+        trade: &crate::wallet_store::swap_owner_store::TradeData,
+        previous: &SwapClaimRecoveryUnit4Reissue,
+        wallet: Id,
+    ) -> RetainedCandidateCompletion {
+        use crate::wallet_store::pndr_send_store::{
+            ExposurePresumption, RetainedOutput, SignedOutboxData,
+        };
+        let native = previous.consumed.grant.base.binding.native_command;
+        let request = store.pndr_send_request(&native).unwrap().unwrap();
+        let plan = request.swap.as_ref().unwrap();
+        assert_eq!(
+            request.legs.len() + request.changes.len(),
+            plan.ordinary_outputs().unwrap().len()
+        );
+        let (approved, _) = trade.restore(&trade.native, trade.owner).unwrap();
+        // The existing fixture is structural DATA: these exact openings and
+        // contexts are real, but the one-byte proof is never a native proof or
+        // monetary acceptance claim. The authorized native run owns that case.
+        let candidate = cec_nam::operation::Candidate {
+            body: plan
+                .public()
+                .unwrap()
+                .body(approved.intent().context.clone())
+                .unwrap(),
+            proof: vec![1],
+            signature: None,
+        };
+        let tx = candidate.identity().unwrap();
+        let mut outputs = Vec::new();
+        for (index, opening) in plan.ordinary_outputs().unwrap() {
+            let (context, key, recovery_key, role, leg) = if (index as usize) < request.legs.len() {
+                let leg = &request.legs[index as usize];
+                (
+                    &leg.recipient.context,
+                    &leg.recipient.key,
+                    &leg.recipient.recovery_key,
+                    1,
+                    Some(index as usize),
+                )
+            } else {
+                (
+                    &request.change_context,
+                    &request.sender_key,
+                    &request.sender_recovery_key,
+                    2,
+                    None,
+                )
+            };
+            let context = cec_crypto::pndr_nd1::Context::decode(context).unwrap();
+            let payload = cec_nam::private::Payload {
+                context: candidate.body.context.identity(),
+                transaction: tx,
+                output_index: index,
+                association: cec_nam::private::Association {
+                    recipient: opening.owner.bytes(),
+                    delivery_key: cec_crypto::pndr_nd1::key_id(key).unwrap(),
+                    recovery_key: cec_crypto::pndr_nd1::key_id(recovery_key).unwrap(),
+                    generation: context.generation(),
+                    purpose: cec_nam::private::KeyPurpose::Delivery,
+                },
+                opening,
+            };
+            outputs.push(RetainedOutput {
+                payload: payload.encode().unwrap().to_vec(),
+                role,
+                leg,
+            });
+        }
+        let outbox = SignedOutboxData {
+            command: native,
+            tx,
+            bytes: candidate.encode().unwrap(),
+            outputs,
+            exposure: ExposurePresumption::PotentialExternalExposure,
+        };
+        let mut batch = store.batch();
+        batch
+            .retained(key(b"p/nam-send-outbox/", &native), &outbox)
+            .unwrap();
+        batch
+            .current(
+                current_key(b"proof-intent/", &native).unwrap(),
+                &IntentState::Proved { tx },
+            )
+            .unwrap();
+        batch
+            .current(
+                state_key(&tx).unwrap(),
+                &StateData {
+                    state: CurrentState::Pending,
+                    latest_event: 0,
+                },
+            )
+            .unwrap();
+        let intent = store.intent_data(&native).unwrap();
+        for nf in &intent.inputs {
+            batch
+                .current(lock_key(nf).unwrap(), &LockData { original: tx })
+                .unwrap();
+        }
+        store.commit(batch).unwrap();
+        store.pndr_outbox(&native).unwrap().unwrap();
+        let mut completion = previous.consumed.grant.completion.clone();
+        completion.supplement = [131; 32];
+        completion.started_monotonic_ns += 1;
+        completion.action_deadline_monotonic_ns += 1;
+        completion.bounds.start_unix += 1;
+        completion.bounds.deadline_unix += 1;
+        let retained = RetainedCandidateCompletion {
+            command: previous.consumed.grant.base.binding.command,
+            native_command: native,
+            trade: trade.id,
+            consumed_unit4_grant_digest: previous.consumed.grant.digest().unwrap(),
+            transaction: tx,
+            candidate_sha256: Sha256::digest(&outbox.bytes).into(),
+            proof_sha256: Sha256::digest(&candidate.proof).into(),
+            completion,
+        };
+        retained.check_snapshot(previous).unwrap();
+        for field in 0..4 {
+            let mut crossed = retained.clone();
+            match field {
+                0 => crossed.completion.request_digest[0] ^= 1,
+                1 => crossed.completion.authority.wallet[0] ^= 1,
+                2 => crossed.completion.bounds.max_height += 1,
+                _ => crossed.completion.supplement = previous.consumed.grant.completion.supplement,
+            }
+            assert!(crossed.check_snapshot(previous).is_err());
+        }
+        let mut expired = retained.clone();
+        expired.completion.action_deadline_monotonic_ns =
+            expired.completion.started_monotonic_ns + 1;
+        expired.completion.bounds.deadline_unix = expired.completion.bounds.start_unix + 1;
+        assert!(
+            store
+                .select_swap_retained_candidate_completion(expired)
+                .is_err()
+        );
+        assert!(
+            store
+                .pndr_swap_retained_candidate_completion(&native)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .select_swap_retained_candidate_completion(retained.clone())
+                .unwrap()
+        );
+        assert!(
+            !store
+                .select_swap_retained_candidate_completion(retained.clone())
+                .unwrap()
+        );
+        for field in 0..4 {
+            let mut crossed = retained.clone();
+            match field {
+                0 => crossed.transaction[0] ^= 1,
+                1 => crossed.candidate_sha256[0] ^= 1,
+                2 => crossed.consumed_unit4_grant_digest[0] ^= 1,
+                _ => crossed.completion.supplement[0] ^= 1,
+            }
+            assert!(
+                store
+                    .select_swap_retained_candidate_completion(crossed)
+                    .is_err()
+            );
+        }
+        for fault in [0, 1, 2, 3, 6, 10, 11] {
+            let result = claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+                frozen.swap_retained_candidate_completion_data(context, wallet, &native)
+            });
+            if fault == 0 {
+                assert!(result.unwrap().as_ref() == Some(&retained));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        let expired = claim_frozen_case(store, wallet, 12, |frozen, context, wallet| {
+            frozen.swap_retained_candidate_completion_data(context, wallet, &native)
+        })
+        .unwrap()
+        .unwrap();
+        assert!(expired.completion.local_remaining().is_none());
+        let absent_time = claim_monitor_frozen_case(store, wallet, &trade.id, 13)
+            .unwrap()
+            .unwrap();
+        assert!(absent_time.retained_completion.is_none());
+        assert!(absent_time.action_bounds() == &previous.consumed.grant.completion.bounds);
+        let expired_monitor = claim_monitor_frozen_case(store, wallet, &trade.id, 12)
+            .unwrap()
+            .unwrap();
+        assert!(expired_monitor.local_action_remaining().is_none());
+        assert!(!expired_monitor.permits_action(retained.completion.bounds.start_unix, 0));
+        let mut batch = store.batch();
+        batch
+            .current(
+                state_key(&tx).unwrap(),
+                &StateData {
+                    state: CurrentState::Final,
+                    latest_event: 0,
+                },
+            )
+            .unwrap();
+        for nf in &intent.inputs {
+            batch.removed.push(lock_key(nf).unwrap());
+        }
+        store.commit(batch).unwrap();
+        assert!(
+            store
+                .pndr_swap_retained_candidate_completion(&native)
+                .unwrap()
+                .as_ref()
+                == Some(&retained)
+        );
+        assert!(
+            claim_frozen_case(store, wallet, 0, |frozen, context, wallet| frozen
+                .swap_retained_candidate_completion_data(context, wallet, &native))
+            .unwrap()
+            .as_ref()
+                == Some(&retained)
+        );
+        claim_recovery_snapshot_case(store, trade, native);
+        retained
+    }
     fn claim_recovery_snapshot_case(
         store: &mut WalletStore,
         trade: &crate::wallet_store::swap_owner_store::TradeData,
@@ -3672,6 +4150,9 @@ pub(crate) mod tests {
             claim_recovery_unknown_reissue_state: Some(unit3_state),
             claim_recovery_unit4_reissue: Some(unit4.clone()),
             claim_recovery_unit4_reissue_state: Some(unit4_state.clone()),
+            retained_candidate_completion: store
+                .pndr_swap_retained_candidate_completion(&native)
+                .unwrap(),
             bitcoin_approval: None,
             bitcoin_reservations: vec![],
             funding: vec![],
@@ -3746,6 +4227,18 @@ pub(crate) mod tests {
         };
         grant.validate().unwrap();
         let before = encode(&old).unwrap();
+        let old_json = serde_json::to_vec(&old).unwrap();
+        let old_digest = old.progress_digest().unwrap();
+        assert!(
+            !serde_json::to_value(&old)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("retained_completion")
+        );
+        let reopened: crate::swap_monitor::MonitorData = serde_json::from_slice(&old_json).unwrap();
+        assert_eq!(serde_json::to_vec(&reopened).unwrap(), old_json);
+        assert_eq!(reopened.progress_digest().unwrap(), old_digest);
         // Component DATA is deliberately no current writer. The public
         // consumption boundary must refuse it; only its atomic storage kernel
         // is selected below to test durable joins and the opaque RAM result.
@@ -4351,10 +4844,30 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(encode(&still_original).unwrap(), original_bytes);
         assert_eq!(encode(&still_original_mode).unwrap(), original_state_bytes);
+        let retained_time = claim_retained_time_data_case(store, trade, &unit4_row, wallet);
+        assert_eq!(
+            encode(
+                &store
+                    .pndr_swap_claim_recovery_unit4_reissue(&native)
+                    .unwrap()
+                    .unwrap()
+                    .0
+            )
+            .unwrap(),
+            encode(&unit4_row).unwrap()
+        );
         let reissued = unit4_permit;
         let replacement = unit4_grant;
         let mut projected = store.swap_monitor(&trade.id).unwrap().unwrap();
         assert!(projected.recovery_completion.as_ref() == Some(&replacement.completion));
+        let mut historical_progress = projected.clone();
+        historical_progress.next_due_unix = replacement.completion.bounds.start_unix;
+        historical_progress.last_check_unix = Some(replacement.completion.bounds.start_unix);
+        historical_progress.last_verified_height = Some(10);
+        historical_progress.check(trade).unwrap();
+        assert!(
+            historical_progress.retained_completion.as_ref() == Some(&retained_time.completion)
+        );
         projected.mode = crate::swap_monitor::Mode::Paused;
         store.retain_swap_monitor(&projected).unwrap();
         assert!(
@@ -4387,9 +4900,20 @@ pub(crate) mod tests {
             claim_presence_frozen_case(store, wallet, &native, 0).unwrap(),
             (true, true)
         );
-        store
-            .pndr_check_owner_recovery_permit(&reissued, &operation)
-            .unwrap();
+        assert!(
+            store
+                .pndr_check_owner_recovery_permit(&reissued, &operation)
+                .is_err()
+        );
+        assert!(
+            store
+                .swap_monitor(&trade.id)
+                .unwrap()
+                .unwrap()
+                .retained_completion
+                .as_ref()
+                == Some(&retained_time.completion)
+        );
         projected.mode = crate::swap_monitor::Mode::Revoked;
         store.retain_swap_monitor(&projected).unwrap();
         assert!(

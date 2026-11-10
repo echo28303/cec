@@ -231,6 +231,30 @@ impl CompletionGrant {
             self.action_deadline_monotonic_ns,
         )
     }
+    /// A prospective clock for the exact already proved candidate. It cannot
+    /// change any request, private intent, public fact or recovered authority.
+    pub(crate) fn check_retained_successor(&self, previous: &Self) -> Result<()> {
+        if !self.valid()
+            || !previous.valid()
+            || self.c1_progress_digest != previous.c1_progress_digest
+            || self.c1_grant_digest != previous.c1_grant_digest
+            || self.request_digest != previous.request_digest
+            || self.intent_digest != previous.intent_digest
+            || self.public_preimage_digest != previous.public_preimage_digest
+            || self.authority != previous.authority
+            || self.supplement == previous.supplement
+            || self.boot_id != previous.boot_id
+            || self.started_monotonic_ns <= previous.started_monotonic_ns
+            || self.bounds.start_unix <= previous.bounds.start_unix
+            || self.bounds.max_height > previous.bounds.max_height
+            || self.bounds.max_ticks != previous.bounds.max_ticks
+            || self.bounds.poll_seconds != previous.bounds.poll_seconds
+            || self.bounds.max_backoff_seconds != previous.bounds.max_backoff_seconds
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
     pub(crate) fn check_c1(&self, c1: &MonitorData) -> Result<()> {
         let previous = c1.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         if !self.valid()
@@ -296,6 +320,9 @@ pub(crate) struct MonitorData {
     pub completion: Option<CompletionGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_completion: Option<CompletionGrant>,
+    /// Current time only for an independently checked exact retained outbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_completion: Option<CompletionGrant>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
@@ -324,6 +351,7 @@ impl MonitorData {
             successor: None,
             completion: None,
             recovery_completion: None,
+            retained_completion: None,
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -366,7 +394,20 @@ impl MonitorData {
         }) {
             return Err(WalletError::History);
         }
+        if let Some(grant) = &self.retained_completion {
+            grant.check_retained_successor(
+                self.recovery_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+            )?;
+        }
         let bounds = self.action_bounds();
+        // A time-only overlay preserves the actual prior recovery progress;
+        // those authenticated timestamps do not become new action authority.
+        let prior_recovery = self
+            .retained_completion
+            .as_ref()
+            .and(self.recovery_completion.as_ref());
         if self.schema != "cec-swap-monitor-v1"
             || self.trade != self.policy.trade
             || self.policy_digest != self.policy.digest()?
@@ -378,11 +419,18 @@ impl MonitorData {
                     self.recovery_completion.is_none()
                         || self.next_due_unix < grant.bounds.start_unix
                         || self.next_due_unix > grant.bounds.deadline_unix
+                })
+                && prior_recovery.is_none_or(|grant| {
+                    self.next_due_unix < grant.bounds.start_unix
+                        || self.next_due_unix > grant.bounds.deadline_unix
                 }))
             || self.last_check_unix.is_some_and(|t| {
                 (t < self.policy.bounds.start_unix || t >= self.policy.bounds.deadline_unix)
                     && (t < bounds.start_unix || t >= bounds.deadline_unix)
                     && self.successor.as_ref().is_none_or(|grant| {
+                        t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
+                    })
+                    && prior_recovery.is_none_or(|grant| {
                         t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
                     })
             })
@@ -400,6 +448,7 @@ impl MonitorData {
             && self.successor == other.successor
             && self.completion == other.completion
             && self.recovery_completion == other.recovery_completion
+            && self.retained_completion == other.retained_completion
     }
     pub(crate) fn check_original_operation(
         &self,
@@ -435,14 +484,18 @@ impl MonitorData {
         ))
     }
     pub(crate) fn action_bounds(&self) -> &Bounds {
-        self.recovery_completion
+        self.retained_completion
             .as_ref()
             .map(|grant| &grant.bounds)
+            .or_else(|| self.recovery_completion.as_ref().map(|grant| &grant.bounds))
             .or_else(|| self.completion.as_ref().map(|grant| &grant.bounds))
             .or_else(|| self.successor.as_ref().map(|grant| &grant.bounds))
             .unwrap_or(&self.policy.bounds)
     }
     pub(crate) fn local_action_remaining(&self) -> Option<std::time::Duration> {
+        if let Some(grant) = &self.retained_completion {
+            return grant.local_remaining();
+        }
         if let Some(grant) = &self.recovery_completion {
             return grant.local_remaining();
         }
