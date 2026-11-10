@@ -246,6 +246,11 @@ and independently pinned recent-header rebootstrap. Historical replay retains it
 inspection meaning. Operational pin authentication, protected clock/restart
 semantics and wallet integration remain separate OPEN-10 work.
 
+The [P9 continuity guard](dpos-s07-p9-client-continuity.md) now preserves accepted
+anchor/state facts and a committed local-time floor for the explicitly guarded
+reader across normal reopen. It requires fresh independent pin authentication and
+genuine replay; restoring an older valid local frontier copy is outside its guarantee.
+
 Current S07 state is CECSTK v14/CECMON05 with a fresh S07-H01 profile; old formats are
 rejected without conversion. Retained P1/P2 artifacts and histories are unchanged.
 Monetary decode limits bind the immutable genesis population, not the smaller

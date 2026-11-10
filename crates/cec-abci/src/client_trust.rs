@@ -33,6 +33,8 @@ pub enum ClientTrustError {
     Expired,
     #[error(transparent)]
     Replay(#[from] ReplayError),
+    #[error(transparent)]
+    Guard(#[from] ClientGuardError),
 }
 type Result<T> = std::result::Result<T, ClientTrustError>;
 
@@ -58,7 +60,8 @@ fn checked_time(time: ConsensusTime) -> Result<ConsensusTime> {
     time.validate().map_err(|_| ClientTrustError::Clock)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChainIdentity {
     chain_id: String,
     engine_genesis_sha256: Id,
@@ -236,6 +239,8 @@ pub struct CurrentObservation {
     anchor_time: ConsensusTime,
     evaluated_at: ConsensusTime,
     expires_at: ConsensusTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuity: Option<continuity::ContinuityReceipt>,
 }
 
 /// Sealed, process-local authorization. No public fields, serde, Clone or
@@ -264,6 +269,18 @@ impl ClientTrust {
         }
         let before = checked_time(clock.now()?)?;
         let (replay, anchor) = Self::verify_pin(genesis, helper, engine, blocks, &pin, deadline)?;
+        Self::finish_bootstrap(identity, replay, anchor, before, clock)
+    }
+    // Only internally verified replay/header values reach this helper. P9 exact
+    // recovery can select historical constraint DATA first, while current
+    // authority still has to pass these unchanged P8 before/after time checks.
+    fn finish_bootstrap(
+        identity: ChainIdentity,
+        replay: VerifiedReplay,
+        anchor: Anchor,
+        before: ConsensusTime,
+        clock: &mut impl ClientClock,
+    ) -> Result<Self> {
         let mut trust = Self {
             identity,
             replay,
@@ -331,6 +348,7 @@ impl ClientTrust {
             anchor_time: self.anchor.time,
             evaluated_at: now,
             expires_at: self.anchor.expires,
+            continuity: None,
         })
     }
     /// Extend the exact authenticated prefix, while the OLD anchor remains valid
@@ -427,3 +445,10 @@ impl ClientTrust {
 #[cfg(test)]
 #[path = "client_trust_tests.rs"]
 mod tests;
+
+#[path = "client_guard_store.rs"]
+mod guard_store;
+pub use guard_store::ClientGuardError;
+#[path = "client_continuity.rs"]
+mod continuity;
+pub use continuity::{GuardMode, guarded_observe};

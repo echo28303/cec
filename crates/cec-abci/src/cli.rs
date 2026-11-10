@@ -2,7 +2,8 @@
 use crate::{
     application::CecApplication,
     client_trust::{
-        ClientClock, ClientTrust, CurrentObservation, IndependentHeaderPin, SystemClock,
+        ClientClock, ClientTrust, CurrentObservation, GuardMode, IndependentHeaderPin, SystemClock,
+        guarded_observe,
     },
     genesis::ApplicationGenesis,
     observer::VerifiedReplay,
@@ -202,6 +203,8 @@ pub struct NodeOptions {
     pub replay: bool,
     pub s07_client_observe: bool,
     pub s07_development: bool,
+    pub create_client_guard: bool,
+    pub recover_client_guard: bool,
 }
 impl NodeOptions {
     pub fn parse(arguments: impl Iterator<Item = String>) -> CliResult<Self> {
@@ -213,6 +216,8 @@ impl NodeOptions {
             replay: false,
             s07_client_observe: false,
             s07_development: false,
+            create_client_guard: false,
+            recover_client_guard: false,
         };
         while let Some(key) = arguments.next() {
             let switch = match key.as_str() {
@@ -221,6 +226,8 @@ impl NodeOptions {
                 "--replay" => Some(&mut result.replay),
                 "--s07-client-observe" => Some(&mut result.s07_client_observe),
                 "--s07-development" => Some(&mut result.s07_development),
+                "--create-client-guard" => Some(&mut result.create_client_guard),
+                "--recover-client-guard" => Some(&mut result.recover_client_guard),
                 _ => None,
             };
             if let Some(switch) = switch {
@@ -244,6 +251,7 @@ impl NodeOptions {
                 "--dpos-local-authorization",
                 "--engine-rpc",
                 "--trusted-header",
+                "--client-guard",
             ]
             .contains(&key.as_str())
             {
@@ -265,6 +273,18 @@ impl NodeOptions {
         }
         if self.s07_development && !self.replay {
             return Err("--s07-development is restricted to historical --replay".into());
+        }
+        if self.create_client_guard && self.recover_client_guard {
+            return Err("client guard create and recovery are mutually exclusive".into());
+        }
+        let guarded = self.values.contains_key("--client-guard");
+        if (guarded || self.create_client_guard || self.recover_client_guard)
+            && !self.s07_client_observe
+        {
+            return Err("client guard options require --s07-client-observe".into());
+        }
+        if (self.create_client_guard || self.recover_client_guard) && !guarded {
+            return Err("client guard create/recovery requires --client-guard PATH".into());
         }
         if self.values.contains_key("--trusted-header") && !self.s07_client_observe {
             return Err("--trusted-header requires --s07-client-observe".into());
@@ -436,6 +456,28 @@ impl NodeOptions {
         let pin = IndependentHeaderPin::load(self.path("--trusted-header")?)?;
         if pin.header_height() != height.checked_add(1).ok_or("S07 header height overflow")? {
             return Err("independent trusted header must be exactly F+1 for --height F".into());
+        }
+        if let Some(guard_path) = self.values.get("--client-guard") {
+            let mode = if self.create_client_guard {
+                GuardMode::Create
+            } else if self.recover_client_guard {
+                GuardMode::Recover
+            } else {
+                GuardMode::Open
+            };
+            // Guard selection is mandatory: propagate every storage/trust
+            // refusal without attempting one-shot or historical observation.
+            return Ok(guarded_observe(
+                &genesis,
+                self.path("--native-helper")?,
+                self.path("--genesis")?,
+                self.path("--blocks")?,
+                pin,
+                clock,
+                std::time::Instant::now() + PUBLIC_NATIVE_WAIT,
+                Path::new(guard_path),
+                mode,
+            )?);
         }
         let mut trust = ClientTrust::bootstrap(
             &genesis,

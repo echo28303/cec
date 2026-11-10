@@ -122,6 +122,11 @@ clock monotonicity and rollback-proof checkpoint retention are not established;
 a fresh independent pin cannot make a compromised local clock secure. Old public
 history remains useful to replay but cannot by itself revive expired client trust.
 
+The separately selected [P9 continuity guard](dpos-s07-p9-client-continuity.md)
+adds retained anchor facts and a durable time floor across normal reopen. It still
+requires independent pins and genuine verification; the no-guard P8 mode retains
+the restart limits described above.
+
 ## Command and output
 
 With the public profile directory's existing `initialization-trust.json`,
