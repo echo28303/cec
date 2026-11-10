@@ -1355,11 +1355,32 @@ impl State {
                         continue;
                     }
 
+                    if cec_nam::dpos::admin::RemoveAfterRotation::is_request(receipt) {
+                        let request = cec_nam::dpos::admin::RemoveAfterRotation::decode(receipt)
+                            .map_err(|_| StoreError::Integrity)?;
+                        let state = self.ledger.staking().ok_or(StoreError::Integrity)?;
+                        if !state.config().rotation_removal()
+                            || state
+                                .removal_after_rotation_receipt()
+                                .is_none_or(|r| r.request != request)
+                            || request.context
+                                != self.ledger.descriptor().rotation_removal_context(state)
+                        {
+                            return Err(StoreError::Integrity);
+                        }
+                        self.ledger
+                            .descriptor()
+                            .check_rotation_removal_state(state)?;
+                        // Skip financial indexing only after canonical control,
+                        // selected context and authenticated receipt match.
+                        continue;
+                    }
+
                     if cec_nam::dpos::admin::Rotate::is_request(receipt) {
                         let request = cec_nam::dpos::admin::Rotate::decode(receipt)
                             .map_err(|_| StoreError::Integrity)?;
                         let state = self.ledger.staking().ok_or(StoreError::Integrity)?;
-                        if !state.config().rotation()
+                        if !state.config().rotation_history()
                             || state
                                 .rotation_receipt()
                                 .is_none_or(|r| r.request != request)

@@ -2826,3 +2826,6 @@ pub(super) fn pr01_fixture() -> State {
 
 #[path = "emergency_removal_tests.rs"]
 mod emergency_removal_tests;
+
+#[path = "rotation_removal_tests.rs"]
+mod rotation_removal_tests;

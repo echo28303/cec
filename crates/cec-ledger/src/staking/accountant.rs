@@ -720,7 +720,7 @@ impl State {
                 digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
                 s.outputs[0].1.clone(),
             )?;
-            if next.config.retirement() || next.config.emergency_removal() {
+            if next.config.retirement() || next.config.removal_history() {
                 next.entries
                     .get_mut(&s.entitlement)
                     .ok_or(Reject::State)?
@@ -765,7 +765,7 @@ impl State {
                 s.nullifiers[0].bytes(),
                 scheduler::Request {
                     mode: scheduler::RequestMode::Move(redelegation::MoveRecord {
-                        accepted_operation: if self.config.emergency_removal() {
+                        accepted_operation: if self.config.removal_history() {
                             operation_index.ok_or(Reject::Context)?
                         } else {
                             0

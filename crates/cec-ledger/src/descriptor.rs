@@ -99,11 +99,14 @@ impl NetworkDescriptor {
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
+        let rotation_removal_core =
+            v["schema_version"] == "cec-network-dpos-s08-rotation-removal-core-v1";
         let emergency_removal_core =
             v["schema_version"] == "cec-network-dpos-s08-emergency-removal-core-v1";
         let rotation_core = v["schema_version"] == "cec-network-dpos-s08-rotation-core-v1";
         let s08_core = v["schema_version"] == "cec-network-dpos-s08-retirement-core-v1";
-        let s07_core = emergency_removal_core
+        let s07_core = rotation_removal_core
+            || emergency_removal_core
             || rotation_core
             || s08_core
             || v["schema_version"] == "cec-network-dpos-s07-core-v1";
@@ -195,6 +198,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if rotation_removal_core {
+                        crate::staking::rotation_removal_profile()
                     } else if emergency_removal_core {
                         crate::staking::emergency_removal_profile()
                     } else if rotation_core {
@@ -534,12 +539,27 @@ impl NetworkDescriptor {
         }
         Ok(())
     }
+    pub fn rotation_removal_context(
+        &self,
+        state: &crate::staking::State,
+    ) -> cec_nam::dpos::admin::Context {
+        self.retirement_context(state)
+    }
+    pub fn check_rotation_removal_state(&self, state: &crate::staking::State) -> Result<()> {
+        if state
+            .removal_after_rotation_receipt()
+            .is_some_and(|r| r.request.context != self.rotation_removal_context(state))
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        self.check_rotation_state(state)
+    }
     /// Immutable stable-pool -> original financial slot, derived only from the
     /// authenticated original descriptor and bootstrap registrations.
     pub fn financial_pool_slots(&self) -> Result<Vec<Id>> {
         if !self
             .staking
-            .is_some_and(|c| c.rotation() || c.emergency_removal())
+            .is_some_and(|c| c.rotation_history() || c.emergency_removal())
             || self.members.len() != 4
             || self.genesis.partition().pools().len() != 4
         {

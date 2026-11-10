@@ -320,6 +320,18 @@ impl NativeExecutable {
             include_bytes!("../../../artifacts/abci-observer-s08-rotation-lock.json"),
         )
     }
+    pub fn pin_rotation_removal_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s08-rotation-removal-lock.json"),
+        )
+    }
     fn pin_evidence_controlled(
         binary: &Path,
         cancel: Arc<AtomicBool>,

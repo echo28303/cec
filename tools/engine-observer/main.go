@@ -41,6 +41,7 @@ const maxReplayBatch int64 = 2048
 const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
 const s08EmergencyRemovalProfile = "5e743d29f53ea1cb7e805221db1cd6ea27c555faefeed9811511b629c74a34ec"
+const s08RotationRemovalProfile = "f9fccc8600a9d6c7cf08527e833b385c4eaaca3e4fcdc178265473cd4ff9c4db"
 const s08RotationProfile = "3a98cf7febbcd61ba462ccab9a8bb74575dcfc0d00fad63033eca86a6e4316e8"
 const s08RetirementProfile = "0f87207ec325ca4551d2c959aa888e4374e1671ebe331e39f2d78966560a684c"
 const s07KnownSubsetProfile = "f5570084872b5ef4f400ff6c7c31aa3c9f2a15c8b7b806eeebd89b939575226a"
@@ -89,7 +90,8 @@ func nativeCapabilityFor(genesis *types.GenesisDoc, rotation bool) (knownSubsetC
 	}
 	var capability knownSubsetCapability
 	switch {
-	case rotation && descriptor.Schema == "cec-network-dpos-s08-rotation-core-v1" && descriptor.Staking.Profile == s08RotationProfile:
+	case rotation && (descriptor.Schema == "cec-network-dpos-s08-rotation-core-v1" && descriptor.Staking.Profile == s08RotationProfile ||
+		descriptor.Schema == "cec-network-dpos-s08-rotation-removal-core-v1" && descriptor.Staking.Profile == s08RotationRemovalProfile):
 		capability = s08RotationCapability
 	case rotation:
 		return 0, errors.New("rotation schema/profile mismatch")
@@ -1317,6 +1319,19 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 	// does not grant admission to either live finalized inspection path.
 	if capability, err := subsetCapabilityFor(genesis); err == nil && capability == s08EmergencyRemovalCapability {
 		return errors.New("emergency removal is an offline-only capability")
+	}
+	// P4 reuses keyed offline verification, never live RPC authority. Keep the
+	// earlier profiles' admission contracts unchanged.
+	var wrapper struct {
+		Descriptor string `json:"network_descriptor_hex"`
+	}
+	var descriptor struct {
+		Schema string `json:"schema_version"`
+	}
+	if json.Unmarshal(genesis.AppState, &wrapper) == nil {
+		if raw, err := hex.DecodeString(wrapper.Descriptor); err == nil && json.Unmarshal(raw, &descriptor) == nil && descriptor.Schema == "cec-network-dpos-s08-rotation-removal-core-v1" {
+			return errors.New("rotation/removal is an offline-only capability")
+		}
 	}
 	endpoint, err := url.Parse(rpc)
 	if err != nil || endpoint.Scheme != "http" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Path != "" && endpoint.Path != "/" || endpoint.Port() == "" {

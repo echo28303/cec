@@ -17,6 +17,7 @@ mod reserve;
 mod retirement;
 mod rewards;
 mod rotation;
+mod rotation_removal;
 mod scheduler;
 mod target;
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub use rewards::{
     CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
 };
 pub use rotation::{RotationReceipt, rotation_profile};
+pub use rotation_removal::{RemovalAfterRotationReceipt, rotation_removal_profile};
 pub use scheduler::{
     BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitDimension, ExitResult,
     ObservedEvidence, PoolAccrual as PoolFunding, TerminalHalt, TerminalHaltReason,
@@ -83,6 +85,15 @@ impl Config {
     }
     pub fn rotation(self) -> bool {
         self.local_profile == rotation_profile()
+    }
+    pub fn rotation_removal(self) -> bool {
+        self.local_profile == rotation_removal_profile()
+    }
+    pub fn rotation_history(self) -> bool {
+        self.rotation() || self.rotation_removal()
+    }
+    pub(crate) fn removal_history(self) -> bool {
+        self.emergency_removal() || self.rotation_removal()
     }
     pub fn retirement(self) -> bool {
         self.local_profile == s08_profile()
@@ -211,6 +222,7 @@ pub struct State {
     entries: BTreeMap<Id, entry::EntryRecord>,
     retirement: Option<RetirementReceipt>,
     rotation: Option<RotationReceipt>,
+    removal_after_rotation: Option<RemovalAfterRotationReceipt>,
     emergency_removal: Option<EmergencyRemovalReceipt>,
     height: u64,
     seconds: u64,
@@ -341,7 +353,7 @@ impl State {
         {
             return Err(Reject::Bounds);
         }
-        if config.rotation()
+        if config.rotation_history()
             && (pools.len() != 4
                 || pools
                     .iter()
@@ -446,6 +458,7 @@ impl State {
             entries: BTreeMap::new(),
             retirement: None,
             rotation: None,
+            removal_after_rotation: None,
             emergency_removal: None,
             height: config.initial_height - 1,
             seconds: 0,
@@ -506,6 +519,7 @@ impl State {
             .and_then(|n| n.checked_add(self.evidence.len()))
             .and_then(|n| n.checked_add(usize::from(self.retirement.is_some())))
             .and_then(|n| n.checked_add(usize::from(self.rotation.is_some())))
+            .and_then(|n| n.checked_add(usize::from(self.removal_after_rotation.is_some())))
             .and_then(|n| {
                 n.checked_add(
                     self.pools
@@ -521,7 +535,8 @@ impl State {
         let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
         Ok(cec_nam::fees::ResourceUsage {
             auth_signatures: u64::from(self.retirement.is_some())
-                + 2 * u64::from(self.rotation.is_some()),
+                + 2 * u64::from(self.rotation.is_some())
+                + u64::from(self.removal_after_rotation.is_some()),
             // Fixed checkpoint framing is added by the common caller. These
             // are mandatory native authority/evidence records, not tx bytes.
             decode_items: 4u64
@@ -768,7 +783,7 @@ impl State {
                     p.registration.pool == power.pool
                         && power.consensus
                             == height
-                                .filter(|_| self.config.rotation())
+                                .filter(|_| self.config.rotation_history())
                                 .and_then(|height| {
                                     self.rotation
                                         .as_ref()

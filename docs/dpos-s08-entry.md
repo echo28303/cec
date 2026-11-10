@@ -3,7 +3,8 @@
 The subsequent owner-authorized S08-P1 construction is maintained in
 [authenticated routine retirement](dpos-s08-retirement.md), and S08-P2 in
 [authenticated routine consensus-key rotation](dpos-s08-rotation.md). S08-P3 adds
-[authenticated emergency consensus-key removal](dpos-s08-emergency-removal.md). The P13 inventory
+[authenticated emergency consensus-key removal](dpos-s08-emergency-removal.md). S08-P4 composes one
+[routine rotation followed by same-pool removal](dpos-s08-rotation-removal.md). The P13 inventory
 and its original execution boundary below remain historical context.
 
 **Design/work order only; S08 execution is not authorized by P13.** This inventory

@@ -39,7 +39,7 @@ fn sign(state: &State, r: &mut Rotate, new: &SigningKey) {
     r.admin_signature = key.sign(&r.admin_message().unwrap()).to_bytes();
     r.possession = new.sign(&r.possession_message().unwrap()).to_bytes();
 }
-fn request(state: &State, pool: Id, new: &SigningKey) -> Rotate {
+pub(super) fn request(state: &State, pool: Id, new: &SigningKey) -> Rotate {
     let mut r = Rotate {
         context: Context {
             network: state.genesis.allocations().bootstrap().network,

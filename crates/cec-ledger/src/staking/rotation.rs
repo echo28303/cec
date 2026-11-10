@@ -47,7 +47,7 @@ impl State {
         expected: Context,
         financial_keys: &[Id],
     ) -> Result<CheckedRotate> {
-        if !self.config.rotation() || expected.state_binding != self.binding {
+        if !self.config.rotation_history() || expected.state_binding != self.binding {
             return Err(Reject::Authorization);
         }
         let registration = &self
@@ -75,7 +75,7 @@ impl State {
         operation: u32,
     ) -> Result<()> {
         let request = checked.request();
-        if !self.config.rotation()
+        if !self.config.rotation_history()
             || self.in_progress.is_none()
             || request.context.state_binding != self.binding
         {
@@ -196,7 +196,7 @@ impl State {
         let Some(r) = &self.rotation else {
             return Ok(());
         };
-        if !self.config.rotation() || self.retirement.is_some() {
+        if !self.config.rotation_history() || self.retirement.is_some() {
             return Err(Reject::State);
         }
         self.check_rotation(&r.request, r.request.context, &[])?;

@@ -1003,6 +1003,7 @@ impl State {
         }
         next.observe_rotation()?;
         next.observe_emergency_removal()?;
+        next.observe_remove_after_rotation()?;
         next.validate()?;
         let effects = BlockEffects {
             validator_update,

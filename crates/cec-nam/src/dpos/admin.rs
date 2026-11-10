@@ -10,6 +10,12 @@ mod rotation;
 pub use emergency_removal::{CheckedEmergencyRemove, EMERGENCY_REMOVAL_BYTES, EmergencyRemove};
 pub use rotation::{CheckedRotate, ROTATION_BYTES, Rotate};
 
+#[path = "admin_rotation_removal.rs"]
+mod rotation_removal;
+pub use rotation_removal::{
+    CheckedRemoveAfterRotation, REMOVAL_AFTER_ROTATION_BYTES, RemoveAfterRotation,
+};
+
 const TAG: &[u8; 8] = b"CECRET01";
 pub const REQUEST_BYTES: usize = 8 + 8 * 32 + 1 + 8 + 64;
 
