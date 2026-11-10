@@ -1343,8 +1343,12 @@ positive projection; it is no approved cancellation, source retention or halt.
 No new successor, unbonding clock, refund, cohort, minimum, recapitalization,
 debt erasure or corrective-power rule is implemented. Additional safe examples
 cannot decide either remaining universal inequality. The P6 report records the
-bounded result, checks and publication; a new policy decision requires actual
-reachability first.
+bounded result, checks and publication; it authorizes no policy implementation.
+
+The owner-authorized [P6 / PR01 precedent comparison](dpos-s07-p6-pr01.md)
+separately recommends a precisely specified snapshot-H settlement amendment with
+a source-exposure bridge for approval. It does not require a reachable zero to
+recommend a complete specification, change this runtime policy, or close Z1/Z2.
 
 ### One source obligation, distinct destination entry
 
