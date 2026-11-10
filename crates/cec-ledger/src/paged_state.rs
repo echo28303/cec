@@ -1171,6 +1171,7 @@ impl PagedLedger {
             self.state_hash(),
             block,
             native,
+            self.staking(),
         )?;
         let evaluation = Evaluator::new(self, &descriptor, context)
             .with_block_context(block)

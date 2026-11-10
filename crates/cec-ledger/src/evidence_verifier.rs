@@ -86,7 +86,7 @@ impl EvidenceVerifier {
         rpc: &str,
         genesis_sha: Id,
     ) -> Result<Self> {
-        if !executable.s07_evidence()
+        if !(executable.s07_evidence() || executable.operational_entry())
             || genesis_sha == [0; 32]
             || !genesis.is_file()
             || rpc.is_empty()
@@ -108,6 +108,12 @@ impl EvidenceVerifier {
     pub fn genesis_sha(&self) -> Id {
         self.genesis_sha
     }
+    pub(crate) fn operational_entry(&self) -> bool {
+        self.executable.operational_entry()
+    }
+    pub(crate) fn rpc_matches(&self, rpc: &str) -> bool {
+        matches!(&self.source, EvidenceSource::Rpc(endpoint) if endpoint == rpc)
+    }
     pub(crate) fn history_matches(&self, path: &Path) -> bool {
         matches!(&self.source, EvidenceSource::History(history)
             if path.canonicalize().is_ok_and(|path| path == *history))
@@ -120,6 +126,7 @@ impl EvidenceVerifier {
         parent: Id,
         block: BlockContext,
         native: &NativeBlockInput,
+        staking: Option<&crate::staking::State>,
     ) -> Result<CheckedEvidenceBatch> {
         if native_genesis != self.genesis_sha || parent == [0; 32] {
             return Err(LedgerError::PublicStateCorrupt);
@@ -165,14 +172,24 @@ impl EvidenceVerifier {
                             serde_json::json!({"consensus_key_hex": hex::encode(p.consensus), "power": p.power})
                         }).collect::<Vec<_>>()
                 };
-                Some(
-                    serde_json::to_vec(&serde_json::json!({
-                        "current_validators":wire(&native.current),
-                        "next_validators":wire(&native.next),
-                        "app_hash_hex":hex::encode(parent),
-                    }))
-                    .map_err(|_| LedgerError::PublicStateCorrupt)?,
-                )
+                let mut authority = serde_json::json!({
+                    "current_validators":wire(&native.current),
+                    "next_validators":wire(&native.next),
+                    "app_hash_hex":hex::encode(parent),
+                });
+                if self.operational_entry() {
+                    let staking = staking.ok_or(LedgerError::PublicStateCorrupt)?;
+                    let previous = if block.height == staking.config().initial_height {
+                        Vec::new()
+                    } else {
+                        let height = block.height.checked_sub(1).ok_or(LedgerError::Height)?;
+                        crate::staking::native_powers(
+                            staking.authority_at(height).map_err(LedgerError::Staking)?,
+                        )
+                    };
+                    authority["last_commit_validators"] = serde_json::json!(wire(&previous));
+                }
+                Some(serde_json::to_vec(&authority).map_err(|_| LedgerError::PublicStateCorrupt)?)
             }
         };
         let mut process = NativeProcess::spawn_pinned(

@@ -1,0 +1,627 @@
+package main
+
+// The local execution side of operational entry. The projection is produced
+// by the pinned CEC writer after durable activation. A verified native
+// parent authenticates its prior app hash and next set, while Comet's
+// persisted post-state joins the resulting application hash.
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"syscall"
+	"time"
+
+	"github.com/cometbft/cometbft/crypto/ed25519"
+	"github.com/cometbft/cometbft/libs/log"
+	"github.com/cometbft/cometbft/node"
+	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	sm "github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/store"
+	"github.com/cometbft/cometbft/types"
+)
+
+const operationalProjectionSchema = "cec-native-authority-operational-entry-v1"
+const operationalMaxHeight = 4096
+
+type operationalMember struct {
+	PoolHex      string `json:"pool_hex"`
+	OperatorHex  string `json:"operator_hex"`
+	ConsensusHex string `json:"consensus_hex"`
+	FinancialHex string `json:"financial_hex"`
+}
+
+type operationalPower struct {
+	KeyHex string `json:"key_hex"`
+	Power  int64  `json:"power"`
+}
+
+type operationalRotation struct {
+	RequestHex        string `json:"request_hex"`
+	IDHex             string `json:"id_hex"`
+	AcceptedHeight    int64  `json:"accepted_height"`
+	AcceptedOperation uint32 `json:"accepted_operation"`
+	EmittedHeight     *int64 `json:"emitted_height"`
+	EffectiveHeight   *int64 `json:"effective_height"`
+}
+
+type operationalProjection struct {
+	Schema              string               `json:"schema"`
+	ProfileHex          string               `json:"profile_hex"`
+	ChainID             string               `json:"chain_id"`
+	ConfigHex           string               `json:"config_hex"`
+	EngineGenesisSHA256 string               `json:"engine_genesis_sha256"`
+	NetworkHex          string               `json:"network_hex"`
+	GenesisHex          string               `json:"genesis_hex"`
+	ProofHex            string               `json:"proof_hex"`
+	StateBindingHex     string               `json:"state_binding_hex"`
+	Roster              []operationalMember  `json:"roster"`
+	Height              int64                `json:"height"`
+	BlockHashHex        string               `json:"block_hash_hex"`
+	PreviousAppHashHex  string               `json:"previous_app_hash_hex"`
+	AppHashHex          string               `json:"app_hash_hex"`
+	Seconds             int64                `json:"seconds"`
+	Nanos               int32                `json:"nanos"`
+	Previous            []operationalPower   `json:"previous"`
+	Current             []operationalPower   `json:"current"`
+	Next                []operationalPower   `json:"next"`
+	NextPlusOne         []operationalPower   `json:"next_plus_one"`
+	Rotation            *operationalRotation `json:"rotation"`
+	Terminal            bool                 `json:"terminal"`
+}
+
+func readOperationalProjection(home string) (operationalProjection, error) {
+	var p operationalProjection
+	config := filepath.Join(home, "config")
+	if err := privateDir(config); err != nil {
+		return p, err
+	}
+	raw, err := readFile(filepath.Join(config, "cec-native-authority.json"), true, maxPrivateFile)
+	if err != nil || strictJSON(raw, &p) != nil || p.Schema != operationalProjectionSchema || p.ProfileHex != operationalProfile {
+		return p, errors.New("operational projection unavailable or wrong profile")
+	}
+	// Retain explicit presence of nullable fields. This distinguishes an
+	// incomplete projection from a legitimate pending receipt.
+	var fields map[string]json.RawMessage
+	wantFields, _ := json.Marshal(operationalProjection{})
+	var want map[string]json.RawMessage
+	_ = json.Unmarshal(wantFields, &want)
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != len(want) {
+		return p, errors.New("operational projection incomplete")
+	}
+	for name := range want {
+		if _, ok := fields[name]; !ok {
+			return p, errors.New("operational projection field missing")
+		}
+	}
+	if p.Height < 0 || p.Height > operationalMaxHeight || p.Nanos < 0 || p.Nanos >= 1_000_000_000 ||
+		!lowerHex(p.EngineGenesisSHA256, 32) || !lowerHex(p.ConfigHex, 32) || p.ChainID != "cec0-"+p.ConfigHex[:40] ||
+		!lowerHex(p.NetworkHex, 32) || !lowerHex(p.GenesisHex, 32) || !lowerHex(p.ProofHex, 32) ||
+		!lowerHex(p.StateBindingHex, 32) || !lowerHex(p.AppHashHex, 32) || len(p.Roster) != 4 {
+		return p, errors.New("operational projection context")
+	}
+	if p.Height == 0 {
+		if p.BlockHashHex != "" || p.PreviousAppHashHex != "" || p.Seconds != 0 || p.Nanos != 0 ||
+			p.Rotation != nil || p.Terminal || len(p.Previous) != 0 || len(p.Current) != 0 {
+			return p, errors.New("operational genesis projection shape")
+		}
+	} else if !lowerHex(p.BlockHashHex, 32) || !lowerHex(p.PreviousAppHashHex, 32) || p.Seconds < 0 {
+		return p, errors.New("operational committed projection shape")
+	}
+	return p, nil
+}
+
+func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3DescriptorData, b binding) error {
+	if d == nil || gen == nil || d.Schema != operationalDescriptorSchema || d.Staking.Profile != operationalProfile ||
+		p.ConfigHex != b.CECConfigHash || p.EngineGenesisSHA256 != b.GenesisSHA256 || p.ChainID != b.ChainID ||
+		p.ChainID != gen.ChainID || p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
+		return errors.New("operational projection differs from frozen context")
+	}
+	pools, operators := map[string]bool{}, map[string]bool{}
+	for i, m := range p.Roster {
+		consensus, cec := d.Roster[i].Consensus, d.Roster[i].CEC
+		network, _ := hex.DecodeString(p.NetworkHex)
+		operator, _ := hex.DecodeString(m.OperatorHex)
+		pool := hex.EncodeToString(namGenesisDigest("NAM/DPoS/stable-pool/v1", network, operator))
+		if m.ConsensusHex != consensus || m.FinancialHex != cec || !lowerHex(m.PoolHex, 32) ||
+			!lowerHex(m.OperatorHex, 32) || pools[m.PoolHex] || operators[m.OperatorHex] ||
+			m.OperatorHex == consensus || m.PoolHex != pool {
+			return errors.New("operational projection original slot mapping")
+		}
+		pools[m.PoolHex], operators[m.OperatorHex] = true, true
+	}
+	return nil
+}
+
+// The checked receipt comes from the pinned application. Validate its
+// canonical body and context again when using it to distinguish the only
+// admissible non-genesis key. PoP authorization is separately checked in
+// the custody lane and by the Rust application.
+type operationalKeys struct {
+	original  map[string]bool
+	old, next string
+	effective int64
+}
+
+func (p operationalProjection) keys() (operationalKeys, error) {
+	keys := operationalKeys{original: make(map[string]bool)}
+	for _, m := range p.Roster {
+		keys.original[m.ConsensusHex] = true
+	}
+	r := p.Rotation
+	if r == nil {
+		return keys, nil
+	}
+	const bodyLen = 8 + 9*32 + 1 + 8
+	if !lowerHex(r.RequestHex, bodyLen+128) || !lowerHex(r.IDHex, 32) ||
+		r.AcceptedHeight < 1 || r.AcceptedHeight > p.Height {
+		return keys, errors.New("operational rotation receipt shape")
+	}
+	raw, _ := hex.DecodeString(r.RequestHex)
+	if string(raw[:8]) != "CECROT01" || raw[bodyLen-9] != 2 ||
+		binary.LittleEndian.Uint64(raw[bodyLen-8:bodyLen]) != 1 ||
+		hex.EncodeToString(namGenesisDigest("CEC/DPoS/rotation-request/v1", raw)) != r.IDHex {
+		return keys, errors.New("operational rotation receipt encoding")
+	}
+	for i, want := range []string{p.NetworkHex, p.GenesisHex, p.ConfigHex, p.ProofHex, p.StateBindingHex} {
+		if hex.EncodeToString(raw[8+i*32:8+(i+1)*32]) != want {
+			return keys, errors.New("operational rotation receipt context")
+		}
+	}
+	pool := hex.EncodeToString(raw[168:200])
+	keys.old, keys.next = hex.EncodeToString(raw[200:232]), hex.EncodeToString(raw[232:264])
+	var operator []byte
+	for _, m := range p.Roster {
+		if keys.next == m.OperatorHex || keys.next == m.FinancialHex || keys.next == m.ConsensusHex {
+			return keys, errors.New("operational successor role collision")
+		}
+		if m.PoolHex == pool && m.ConsensusHex == keys.old {
+			operator, _ = hex.DecodeString(m.OperatorHex)
+		}
+	}
+	if len(operator) != 32 ||
+		!verifyRotationSignature(operator, namGenesisDigest("CEC/DPoS/operator-rotation/v1", raw[:bodyLen]), raw[bodyLen:bodyLen+64]) ||
+		!verifyRotationSignature(raw[232:264], namGenesisDigest("CEC/DPoS/rotation-new-key-possession/v1", raw[:bodyLen]), raw[bodyLen+64:]) {
+		return keys, errors.New("operational rotation receipt signatures")
+	}
+	if r.EmittedHeight != nil {
+		h := *r.EmittedHeight
+		if h < r.AcceptedHeight || h > p.Height || h%5 != 0 {
+			return keys, errors.New("operational rotation emission chronology")
+		}
+		keys.effective = h + 2
+	}
+	if r.EffectiveHeight != nil && (keys.effective == 0 || *r.EffectiveHeight != keys.effective || keys.effective > p.Height) {
+		return keys, errors.New("operational rotation effectiveness chronology")
+	}
+	return keys, nil
+}
+
+func (k operationalKeys) set(rows []operationalPower, height int64) (*types.ValidatorSet, error) {
+	if len(rows) < 1 || len(rows) > 4 {
+		return nil, errors.New("operational validator set bound")
+	}
+	vals := make([]*types.Validator, 0, len(rows))
+	var total int64
+	previous := ""
+	for _, row := range rows {
+		eligible := k.original[row.KeyHex]
+		if k.effective != 0 && height >= k.effective {
+			eligible = row.KeyHex == k.next || (eligible && row.KeyHex != k.old)
+		}
+		if !lowerHex(row.KeyHex, 32) || row.KeyHex <= previous || !eligible || row.Power <= 0 ||
+			row.Power > types.MaxTotalVotingPower-total {
+			return nil, errors.New("operational validator key/power refused")
+		}
+		key, _ := hex.DecodeString(row.KeyHex)
+		vals = append(vals, types.NewValidator(ed25519.PubKey(key), row.Power))
+		previous, total = row.KeyHex, total+row.Power
+	}
+	set := types.NewValidatorSet(vals)
+	if err := set.ValidateBasic(); err != nil {
+		return nil, errors.New("operational validator set shape")
+	}
+	return set, nil
+}
+
+type operationalFloor struct {
+	Height                int64  `json:"height"`
+	BlockHashHex          string `json:"block_hash_hex"`
+	PartSetTotal          uint32 `json:"part_set_total"`
+	PartSetHashHex        string `json:"part_set_hash_hex"`
+	AppHashHex            string `json:"app_hash_hex"`
+	NextValidatorsHashHex string `json:"next_validators_hash_hex"`
+}
+
+func (f operationalFloor) valid() bool {
+	if f.Height < 0 || f.Height > operationalMaxHeight || !lowerHex(f.AppHashHex, 32) ||
+		!lowerHex(f.NextValidatorsHashHex, 32) {
+		return false
+	}
+	if f.Height == 0 {
+		return f.BlockHashHex == "" && f.PartSetHashHex == "" && f.PartSetTotal == 0
+	}
+	return lowerHex(f.BlockHashHex, 32) && lowerHex(f.PartSetHashHex, 32) && f.PartSetTotal != 0
+}
+
+func decodeOperationalFloor(raw string) (operationalFloor, error) {
+	var f operationalFloor
+	fields := []string{"height", "block_hash_hex", "part_set_total", "part_set_hash_hex", "app_hash_hex", "next_validators_hash_hex"}
+	_, exact := syncExactObject([]byte(raw), fields)
+	if len(raw) > 1024 || !exact || strictJSON([]byte(raw), &f) != nil || !f.valid() || f.Height == 0 {
+		return f, errors.New("operational retained floor refused")
+	}
+	return f, nil
+}
+
+func (f operationalFloor) matchesID(id types.BlockID) bool {
+	return f.BlockHashHex == hex.EncodeToString(id.Hash) && f.PartSetHashHex == hex.EncodeToString(id.PartSetHeader.Hash) &&
+		f.PartSetTotal == id.PartSetHeader.Total
+}
+
+type operationalAuthority struct {
+	home          string
+	genesis       *types.GenesisDoc
+	descriptor    *dposP3DescriptorData
+	logger        log.Logger
+	state         sm.Store
+	blocks        *store.BlockStore
+	closedThrough int64
+	view          *operationalView
+}
+
+type operationalView struct {
+	projection operationalProjection
+	state      sm.State
+	floor      operationalFloor
+}
+
+func lockIdentity(f *os.File) (uint64, uint64, error) {
+	if f == nil || sameNamedFile(f) != nil {
+		return 0, 0, errors.New("operational slot lease identity unavailable")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return 0, 0, errors.New("operational slot lease stat failed")
+	}
+	s, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || s.Ino == 0 {
+		return 0, 0, errors.New("operational slot lease inode unavailable")
+	}
+	return uint64(s.Dev), s.Ino, nil
+}
+
+func (g *guard) installOperationalAuthority(n *node.Node, rawFloor string) error {
+	rpc, err := n.ConfigureRPC()
+	if err != nil || rpc == nil || rpc.StateStore == nil || n.BlockStore() == nil {
+		return errors.New("operational managed stores unavailable")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	a := g.operational
+	a.state, a.blocks = rpc.StateStore, n.BlockStore()
+	view, err := g.readOperationalView()
+	if err != nil {
+		return err
+	}
+	if g.successor != nil {
+		floor, err := decodeOperationalFloor(rawFloor)
+		r := view.projection.Rotation
+		if err != nil || floor != view.floor || r == nil || r.EmittedHeight == nil ||
+			floor.Height != *r.EmittedHeight+1 || r.EffectiveHeight != nil || r.IDHex != g.successor.RequestIdentity {
+			return errors.New("operational pre-start retained E-1 mismatch")
+		}
+		if _, val := view.state.Validators.GetByAddress(g.publicAddress()); val == nil ||
+			hex.EncodeToString(val.PubKey.Bytes()) != g.id.PublicKey {
+			return errors.New("operational successor missing from promised set")
+		}
+		a.logger.Info("CEC_OPERATIONAL_ENTRY_FLOOR", "height", floor.Height, "block_hash", floor.BlockHashHex,
+			"part_set_total", floor.PartSetTotal, "part_set_hash", floor.PartSetHashHex,
+			"app_hash", floor.AppHashHex, "next_validators_hash", floor.NextValidatorsHashHex)
+	}
+	return nil
+}
+
+func (g *guard) publicAddress() []byte {
+	pub, _ := hex.DecodeString(g.id.PublicKey)
+	return ed25519.PubKey(pub).Address()
+}
+
+// Called only with g.mu held. The mutex covers the live finalization barrier
+// and all private signature decisions. Never call consensus GetState here.
+func (g *guard) readOperationalView() (*operationalView, error) {
+	a := g.operational
+	if a == nil || a.state == nil || a.blocks == nil || g.closed || g.halted || g.pending != nil || g.terminalFence != nil {
+		return nil, errors.New("operational authority unavailable")
+	}
+	lease := g.directoryLock
+	if g.successor != nil {
+		lease = g.slotLease
+	}
+	device, inode, err := lockIdentity(lease)
+	if err != nil || device != g.bound.LeaseDevice || inode != g.bound.LeaseInode {
+		return nil, errors.New("operational slot lease changed")
+	}
+	p, err := readOperationalProjection(a.home)
+	if err != nil || p.Terminal || p.Height < a.closedThrough {
+		return nil, errors.New("operational committed view closed")
+	}
+	if err = p.matchContext(a.genesis, a.descriptor, *g.bound); err != nil {
+		return nil, err
+	}
+	st, err := a.state.Load()
+	if err != nil || st.LastBlockHeight != p.Height || st.ChainID != p.ChainID || st.InitialHeight != 1 ||
+		!reflect.DeepEqual(st.ConsensusParams, *a.genesis.ConsensusParams) ||
+		p.AppHashHex != hex.EncodeToString(st.AppHash) || a.blocks.Height() != p.Height {
+		return nil, errors.New("operational native and CEC heads disagree")
+	}
+	if a.view != nil && a.view.state.Equals(st) && reflect.DeepEqual(a.view.projection, p) {
+		return a.view, nil
+	}
+	view, err := a.verifyView(p, st)
+	if err != nil {
+		return nil, err
+	}
+	if a.view != nil && (p.Height <= a.view.floor.Height || !a.extends(a.view.floor, view.floor)) {
+		return nil, errors.New("operational view does not extend prior verified head")
+	}
+	if g.authority != nil && !a.extends(g.authority.Floor, view.floor) {
+		return nil, errors.New("operational view does not extend retained authority")
+	}
+	if g.successor != nil {
+		r := p.Rotation
+		if r == nil || r.IDHex != g.successor.RequestIdentity || r.AcceptedHeight != int64(g.successor.AcceptedHeight) ||
+			r.AcceptedOperation != g.successor.AcceptedOperation {
+			return nil, errors.New("operational successor receipt changed")
+		}
+	}
+	a.view = view
+	return view, nil
+}
+
+func (a *operationalAuthority) verifyView(p operationalProjection, st sm.State) (*operationalView, error) {
+	keys, err := p.keys()
+	if err != nil {
+		return nil, err
+	}
+	h := p.Height
+	next, err := keys.set(p.Next, h+1)
+	if err != nil {
+		return nil, err
+	}
+	later, err := keys.set(p.NextPlusOne, h+2)
+	if err != nil {
+		return nil, err
+	}
+	if !operationalEqualSet(next, st.Validators) || !operationalEqualSet(later, st.NextValidators) {
+		return nil, errors.New("operational scheduled sets differ from native stores")
+	}
+	floor := operationalFloor{Height: h, AppHashHex: p.AppHashHex, NextValidatorsHashHex: hex.EncodeToString(next.Hash())}
+	if h == 0 {
+		genesis := make([]*types.Validator, 0, len(a.genesis.Validators))
+		for _, v := range a.genesis.Validators {
+			genesis = append(genesis, types.NewValidator(v.PubKey, v.Power))
+		}
+		if !st.LastBlockID.IsZero() || !operationalEqualSet(next, types.NewValidatorSet(genesis)) || !operationalEqualSet(next, later) ||
+			!bytes.Equal(a.genesis.AppHash, st.AppHash) {
+			return nil, errors.New("operational genesis base mismatch")
+		}
+		return &operationalView{projection: p, state: st, floor: floor}, nil
+	}
+	current, err := keys.set(p.Current, h)
+	if err != nil || !operationalEqualSet(current, st.LastValidators) {
+		return nil, errors.New("operational parent current set mismatch")
+	}
+	block := a.blocks.LoadBlock(h)
+	meta := a.blocks.LoadBlockMeta(h)
+	if block == nil || meta == nil || block.ValidateBasic() != nil || block.Height != h || block.ChainID != p.ChainID ||
+		!block.Time.Equal(time.Unix(p.Seconds, int64(p.Nanos))) || !block.Time.Equal(st.LastBlockTime) ||
+		block.Version != st.Version.Consensus || !bytes.Equal(block.ConsensusHash, st.ConsensusParams.Hash()) ||
+		hex.EncodeToString(block.AppHash) != p.PreviousAppHashHex ||
+		!bytes.Equal(block.ValidatorsHash, current.Hash()) || !bytes.Equal(block.NextValidatorsHash, next.Hash()) ||
+		!bytes.Equal(block.Hash(), st.LastBlockID.Hash) || hex.EncodeToString(block.Hash()) != p.BlockHashHex ||
+		!current.HasAddress(block.ProposerAddress) || int64(block.Size()) > st.ConsensusParams.Block.MaxBytes {
+		return nil, errors.New("operational parent header refused")
+	}
+	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+	if err != nil || parts == nil {
+		return nil, errors.New("operational parent part-set unavailable")
+	}
+	id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
+	if !id.Equals(st.LastBlockID) || !id.Equals(meta.BlockID) {
+		return nil, errors.New("operational parent full BlockID mismatch")
+	}
+	commit := a.blocks.LoadSeenCommit(h)
+	if commit == nil {
+		commit = a.blocks.LoadBlockCommit(h)
+	}
+	if err = operationalVerifyCommit(block, current, id, commit); err != nil {
+		return nil, err
+	}
+	response, err := a.state.LoadFinalizeBlockResponse(h)
+	if err != nil || response == nil || !bytes.Equal(response.AppHash, st.AppHash) ||
+		!bytes.Equal(sm.TxResultsHash(response.TxResults), st.LastResultsHash) {
+		return nil, errors.New("operational retained ABCI result mismatch")
+	}
+	if h > 1 {
+		previous, err := keys.set(p.Previous, h-1)
+		previousMeta := a.blocks.LoadBlockMeta(h - 1)
+		previousResult, resultErr := a.state.LoadFinalizeBlockResponse(h - 1)
+		if err != nil || previousMeta == nil || !previousMeta.BlockID.Equals(block.LastBlockID) ||
+			previousMeta.Header.ChainID != p.ChainID || previousMeta.Header.Height != h-1 ||
+			!block.Time.After(previousMeta.Header.Time) ||
+			!bytes.Equal(previousMeta.Header.Hash(), block.LastBlockID.Hash) ||
+			!bytes.Equal(previousMeta.Header.ValidatorsHash, previous.Hash()) ||
+			!bytes.Equal(previousMeta.Header.NextValidatorsHash, current.Hash()) ||
+			block.LastCommit == nil || block.LastCommit.ValidateBasic() != nil ||
+			previous.VerifyCommit(p.ChainID, block.LastBlockID, h-1, block.LastCommit) != nil ||
+			resultErr != nil || previousResult == nil || !bytes.Equal(previousResult.AppHash, block.AppHash) ||
+			!bytes.Equal(sm.TxResultsHash(previousResult.TxResults), block.LastResultsHash) {
+			return nil, errors.New("operational parent previous linkage mismatch")
+		}
+	} else if len(p.Previous) != 0 || !block.LastBlockID.IsZero() || !bytes.Equal(block.AppHash, a.genesis.AppHash) ||
+		!block.Time.Equal(a.genesis.GenesisTime) || block.LastCommit == nil || len(block.LastCommit.Signatures) != 0 {
+		return nil, errors.New("operational initial native link mismatch")
+	}
+	floor.BlockHashHex = p.BlockHashHex
+	floor.PartSetTotal = id.PartSetHeader.Total
+	floor.PartSetHashHex = hex.EncodeToString(id.PartSetHeader.Hash)
+	return &operationalView{projection: p, state: st, floor: floor}, nil
+}
+
+func operationalVerifyCommit(block *types.Block, validators *types.ValidatorSet, id types.BlockID, commit *types.Commit) error {
+	if commit == nil {
+		return errors.New("operational parent commit unavailable")
+	}
+	signed := types.SignedHeader{Header: &block.Header, Commit: commit}
+	if signed.ValidateBasic(block.ChainID) != nil || validators.VerifyCommit(block.ChainID, id, block.Height, commit) != nil {
+		return errors.New("operational parent commit invalid")
+	}
+	return nil
+}
+
+func operationalEqualSet(want, got *types.ValidatorSet) bool {
+	if want == nil || got == nil || len(want.Validators) != len(got.Validators) || got.ValidateBasic() != nil {
+		return false
+	}
+	for i, v := range want.Validators {
+		candidate := got.Validators[i]
+		if candidate == nil || candidate.PubKey == nil || candidate.PubKey.Type() != "ed25519" ||
+			!bytes.Equal(v.PubKey.Bytes(), candidate.PubKey.Bytes()) ||
+			!bytes.Equal(v.Address, candidate.Address) || v.VotingPower != candidate.VotingPower {
+			return false
+		}
+	}
+	return true
+}
+
+// The checked current head must extend the earlier full BlockID. The
+// in-process store and the pinned CEC writer supplied all applied states.
+func (a *operationalAuthority) extends(old, next operationalFloor) bool {
+	if old.Height > next.Height {
+		return false
+	}
+	if old.Height == next.Height {
+		return old == next
+	}
+	nextMeta := a.blocks.LoadBlockMeta(next.Height)
+	if nextMeta == nil || !next.matchesID(nextMeta.BlockID) {
+		return false
+	}
+	parent := nextMeta.Header.LastBlockID
+	for h := next.Height - 1; h > old.Height; h-- {
+		meta := a.blocks.LoadBlockMeta(h)
+		if meta == nil || meta.Header.Height != h || meta.Header.ChainID != a.genesis.ChainID ||
+			!meta.BlockID.Equals(parent) || !bytes.Equal(meta.Header.Hash(), parent.Hash) {
+			return false
+		}
+		parent = meta.Header.LastBlockID
+	}
+	if !old.matchesID(parent) {
+		return false
+	}
+	// The next header's prior AppHash authenticates the recorded post-state.
+	meta := a.blocks.LoadBlockMeta(old.Height + 1)
+	return meta != nil && hex.EncodeToString(meta.Header.AppHash) == old.AppHashHex &&
+		hex.EncodeToString(meta.Header.ValidatorsHash) == old.NextValidatorsHashHex
+}
+
+type operationalAuthorityRecord struct {
+	Floor              operationalFloor `json:"floor"`
+	PreviousAppHashHex string           `json:"previous_app_hash_hex"`
+	ParentSetHashHex   string           `json:"parent_set_hash_hex"`
+	FutureSetHashHex   string           `json:"future_set_hash_hex"`
+	RequestIdentity    string           `json:"rotation_id_hex"`
+	KeyHex             string           `json:"key_hex"`
+	ValidatorIndex     int32            `json:"validator_index"`
+}
+
+func (g *guard) acceptOperationalAuthority(r record) error {
+	if g.bound == nil || !g.bound.Operational || g.pending != nil || g.terminalFence != nil {
+		return errors.New("operational authority record outside bound signing state")
+	}
+	var v operationalAuthorityRecord
+	if strictJSON(r.Data, &v) != nil || !v.Floor.valid() || v.KeyHex != g.id.PublicKey ||
+		v.ValidatorIndex < 0 || v.ValidatorIndex >= 4 || !lowerHex(v.FutureSetHashHex, 32) ||
+		(v.Floor.Height != 0 && (!lowerHex(v.PreviousAppHashHex, 32) || !lowerHex(v.ParentSetHashHex, 32))) ||
+		(v.Floor.Height == 0 && (v.PreviousAppHashHex != "" || v.ParentSetHashHex != "" || v.RequestIdentity != "")) ||
+		(v.RequestIdentity != "" && !lowerHex(v.RequestIdentity, 32)) ||
+		(g.successor != nil && v.RequestIdentity != g.successor.RequestIdentity) ||
+		(g.authority != nil && (v.Floor.Height <= g.authority.Floor.Height ||
+			(g.authority.RequestIdentity != "" && v.RequestIdentity != g.authority.RequestIdentity))) {
+		return errors.New("operational authority record shape or order")
+	}
+	_, last, _, _, err := stateFields(g.expectedState)
+	if err != nil || last > v.Floor.Height {
+		return errors.New("operational authority regresses private signing state")
+	}
+	g.authority, g.authoritySequence = &v, r.Sequence
+	return nil
+}
+
+func operationalRequestRole(request interface{}, parent int64, index int32) bool {
+	switch v := request.(type) {
+	case *cmtproto.Vote:
+		return v.Height == parent+1 && v.ValidatorIndex == index && len(v.Signature) == 0 && len(v.ExtensionSignature) == 0
+	case *cmtproto.Proposal:
+		// The pinned in-process Comet caller owns proposer/round selection.
+		return v.Height == parent+1 && v.PolRound < v.Round && len(v.Signature) == 0
+	}
+	return false
+}
+
+type operationalRetry struct {
+	kind, request, response string
+	floor                   operationalFloor
+}
+
+func (g *guard) operationalRequest(kind, encoded string, request interface{}) ([]byte, error) {
+	v, err := g.readOperationalView()
+	if err != nil {
+		return nil, err
+	}
+	index, validator := v.state.Validators.GetByAddress(g.publicAddress())
+	if validator == nil || hex.EncodeToString(validator.PubKey.Bytes()) != g.id.PublicKey ||
+		!operationalRequestRole(request, v.floor.Height, index) {
+		r := g.operationalRetry
+		// Only the latest committed response is retained. The exact previous
+		// request, including timestamp, must extend to this joined chain view.
+		if r == nil || r.kind != kind || r.request != encoded || r.floor.Height >= v.floor.Height ||
+			!g.operational.extends(r.floor, v.floor) {
+			return nil, errors.New("operational signing height/role refused")
+		}
+		return hex.DecodeString(r.response)
+	}
+	if g.successor != nil && g.operationalRetry == nil {
+		h := v.floor.Height + 1
+		r := v.projection.Rotation
+		if r == nil || r.EmittedHeight == nil || h != *r.EmittedHeight+2 ||
+			g.operational.blocks.Height() != h-1 || g.operational.blocks.LoadSeenCommit(h) != nil ||
+			g.operational.blocks.LoadBlockCommit(h) != nil {
+			return nil, errors.New("first successor signing requires its verified pre-E floor")
+		}
+	}
+	record := operationalAuthorityRecord{Floor: v.floor, KeyHex: g.id.PublicKey, ValidatorIndex: index,
+		PreviousAppHashHex: v.projection.PreviousAppHashHex, FutureSetHashHex: hex.EncodeToString(v.state.NextValidators.Hash())}
+	if v.floor.Height != 0 {
+		record.ParentSetHashHex = hex.EncodeToString(v.state.LastValidators.Hash())
+	}
+	if r := v.projection.Rotation; r != nil {
+		record.RequestIdentity = r.IDHex
+	}
+	if g.authority != nil && *g.authority == record {
+		return nil, nil
+	}
+	// The durable authority fact precedes any native PREPARE under it.
+	sequence, err := g.journal.append("OPERATIONAL_AUTHORITY", record, "operational_authority")
+	if err != nil {
+		g.halted = true
+		return nil, err
+	}
+	g.authority, g.authoritySequence = &record, sequence
+	return nil, nil
+}

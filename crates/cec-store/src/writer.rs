@@ -109,6 +109,35 @@ pub struct CheckpointRecord {
     pub entries: Vec<Vec<u8>>,
     pub committed: bool,
 }
+/// Immutable public context of an original descriptor slot. The native key
+/// remains the bootstrap key even after the pool rotates to its successor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeAuthorityMember {
+    pub pool: Id,
+    pub operator: Id,
+    pub consensus: Id,
+    pub financial: Id,
+}
+
+/// Committed ledger and native checkpoint facts sampled under one writer lock.
+/// The provider independently joins these facts with its native stores and
+/// verifies the parent commit before they can authorize a new signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAuthorityProjection {
+    pub height: u64,
+    pub time: Option<ConsensusTime>,
+    pub block_hash: Option<Id>,
+    pub previous_app_hash: Option<Id>,
+    pub app_hash: Id,
+    pub previous: Vec<cec_ledger::staking::Power>,
+    pub current: Vec<cec_ledger::staking::Power>,
+    pub next: Vec<cec_ledger::staking::Power>,
+    pub next_plus_one: Vec<cec_ledger::staking::Power>,
+    pub rotation: Option<cec_ledger::staking::RotationReceipt>,
+    pub terminal: bool,
+    pub context: cec_nam::dpos::admin::Context,
+    pub members: Vec<NativeAuthorityMember>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterStatus {
     pub reserve_count: u64,
@@ -2241,6 +2270,115 @@ impl DurableWriter {
             tree_size: l.tree_size(),
             history: l.history(),
         })
+    }
+    /// Read only the activated state and its exact retained checkpoint. A
+    /// staged future block may coexist with this view, but cannot advance it.
+    pub fn native_authority_projection(&self) -> Result<NativeAuthorityProjection, StoreError> {
+        let guard = self.lock()?;
+        if guard.failed || guard.state.integrity_halt {
+            return Err(StoreError::Integrity);
+        }
+        let ledger = &guard.state.ledger;
+        let descriptor = ledger.descriptor();
+        let staking = ledger
+            .staking()
+            .filter(|staking| {
+                descriptor.dpos_operational_entry() && staking.config().operational_entry()
+            })
+            .ok_or(StoreError::Configuration)?;
+        let height = ledger.height();
+        let app_hash = ledger.state_hash();
+        let terminal = staking.terminal_halt();
+        let authority = |at| {
+            staking
+                .authority_at(at)
+                .map_err(cec_ledger::LedgerError::Staking)
+        };
+        let next_height = height.checked_add(1).ok_or(StoreError::Limit)?;
+        let next = authority(next_height)?;
+        let next_plus_one = if terminal.is_some() {
+            Vec::new()
+        } else {
+            authority(next_height.checked_add(1).ok_or(StoreError::Limit)?)?
+        };
+        let mut projection = NativeAuthorityProjection {
+            height,
+            time: None,
+            block_hash: None,
+            previous_app_hash: None,
+            app_hash,
+            previous: Vec::new(),
+            current: Vec::new(),
+            next,
+            next_plus_one,
+            rotation: staking.rotation_receipt().cloned(),
+            terminal: terminal.is_some(),
+            context: descriptor.retirement_context(staking),
+            members: descriptor
+                .financial_pool_slots()?
+                .into_iter()
+                .zip(descriptor.members())
+                .map(|(pool, member)| {
+                    let registration = descriptor
+                        .nam_genesis()
+                        .partition()
+                        .pools()
+                        .iter()
+                        .find(|entry| entry.registration.pool == pool)
+                        .ok_or(StoreError::Integrity)?;
+                    Ok(NativeAuthorityMember {
+                        pool,
+                        operator: registration.registration.operator,
+                        consensus: member.comet_public_key,
+                        financial: member.cec_public_key,
+                    })
+                })
+                .collect::<Result<_, StoreError>>()?,
+        };
+        if height == 0 {
+            return Ok(projection);
+        }
+        let record = guard
+            .state
+            .checkpoints
+            .get(&height)
+            .ok_or(StoreError::Integrity)?;
+        let context = staking
+            .committed_native_context(height)
+            .map_err(cec_ledger::LedgerError::Staking)?;
+        if !record.committed
+            || record.state_hash != app_hash
+            || context != ledger.block_context()
+            || context.engine_hash != Some(record.engine_block_hash)
+            || context.time != record.time
+            || terminal != record.terminal_halt
+        {
+            return Err(StoreError::Integrity);
+        }
+        projection.time = context.time;
+        projection.block_hash = context.engine_hash;
+        projection.previous_app_hash = Some(record.previous_hash);
+        projection.current = authority(height)?;
+        if height > staking.config().initial_height {
+            projection.previous = authority(height - 1)?;
+        }
+        let native = record.native_input.as_ref().ok_or(StoreError::Integrity)?;
+        let powers = |values: &[cec_ledger::staking::Power]| {
+            let mut rows = values
+                .iter()
+                .map(|value| cec_ledger::NativePower {
+                    consensus: value.consensus,
+                    power: value.power,
+                })
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|row| row.consensus);
+            rows
+        };
+        if native.current != powers(&projection.current) || native.next != powers(&projection.next)
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok(projection)
     }
     pub fn status(&self) -> Result<WriterStatus, StoreError> {
         let g = self.lock()?;

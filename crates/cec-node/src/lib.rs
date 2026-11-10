@@ -705,7 +705,11 @@ impl Node {
         request: Request,
         authorization: Option<String>,
     ) -> Result<Value> {
-        self.require_network_admission()?;
+        // The exact closed operational fixture exposes only read-only health.
+        // All transaction, financial-control and peer admission stays closed.
+        if !(self.descriptor.dpos_operational_entry() && matches!(&request, Request::GetHealth)) {
+            self.require_network_admission()?;
+        }
         // Reward-only admission is enforced before decoding client candidates,
         // scheduling proofs or creating any durable financial reservation.
         if self.descriptor.dpos_reward_only() && !reward_only_read_request(&request) {
@@ -779,7 +783,8 @@ impl Node {
                 let head = snapshot.head;
                 let writer = snapshot.status;
                 let payment_backlog = health::payment_backlog(snapshot.payment_backlog);
-                let financial = if node.descriptor.dpos_native_financial() {
+                let financial = if node.descriptor.dpos_native_financial()
+                    || node.descriptor.dpos_operational_entry() {
                     let status = node.writer.financial_handover_status().map_err(error::store)?;
                     json!({"ready":status.ready,"sealed":status.sealed,"installed_root_hex":status.installed.map(hex::encode)})
                 } else { Value::Null };

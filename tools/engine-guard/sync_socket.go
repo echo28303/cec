@@ -66,14 +66,22 @@ func startNativeSyncServer(control *nativeSyncControl, g *guard, storage ...*nat
 		return nil, errors.New("native sync listener startup refused")
 	}
 	g.mu.Lock()
+	nodeID, directoryName := g.id.NodeID, g.id.GuardDirectory
+	if g.successor != nil {
+		device, inode, err := lockIdentity(g.slotLease)
+		if err != nil || device != g.successor.LeaseDevice || inode != g.successor.LeaseInode {
+			g.mu.Unlock()
+			return nil, errors.New("operational control slot lease refused")
+		}
+		nodeID, directoryName = g.successor.OriginalNodeID, g.successor.OriginalGuardDirectory
+	}
 	if g.closed || g.halted || g.bound == nil || g.directoryLock == nil || g.keyLock == nil ||
 		g.bound.RunID != control.context.RunID || g.bound.CECConfigHash != control.context.CECConfigHash ||
-		g.bound.GenesisSHA256 != control.context.GenesisSHA256 || g.id.NodeID != control.context.NodeID ||
+		g.bound.GenesisSHA256 != control.context.GenesisSHA256 || nodeID != control.context.NodeID ||
 		sameNamedFile(g.directoryLock) != nil || sameNamedFile(g.keyLock) != nil {
 		g.mu.Unlock()
 		return nil, errors.New("native sync owner lock refused")
 	}
-	directoryName := g.id.GuardDirectory
 	g.mu.Unlock()
 	if err := privateDir(directoryName); err != nil {
 		return nil, errors.New("native sync private directory refused")

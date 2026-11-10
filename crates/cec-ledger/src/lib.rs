@@ -991,7 +991,9 @@ fn check_evidence_verifier_binding(
     descriptor: &NetworkDescriptor,
     verifier: &evidence_verifier::EvidenceVerifier,
 ) -> Result<()> {
-    if !descriptor.dpos_s07_core() {
+    if !descriptor.dpos_s07_core()
+        || descriptor.dpos_operational_entry() != verifier.operational_entry()
+    {
         return Err(LedgerError::Profile);
     }
     if descriptor.native_genesis_sha() != Some(verifier.genesis_sha()) {
@@ -1007,6 +1009,7 @@ fn verify_native_evidence(
     parent_hash: Id,
     block: BlockContext,
     native: &NativeBlockInput,
+    staking: Option<&staking::State>,
 ) -> Result<Option<evidence_verifier::CheckedEvidenceBatch>> {
     // An empty caller list cannot suppress evidence in the signed block.
     if !descriptor.dpos_s07_core() {
@@ -1023,6 +1026,7 @@ fn verify_native_evidence(
             parent_hash,
             block,
             native,
+            staking,
         )
         .map(Some)
 }
@@ -1033,6 +1037,12 @@ impl Ledger {
         self.evidence_verifier
             .as_ref()
             .is_some_and(|v| v.history_matches(path))
+    }
+    /// Live finalization cannot silently use an offline replay verifier.
+    pub fn evidence_rpc_matches(&self, rpc: &str) -> bool {
+        self.evidence_verifier
+            .as_ref()
+            .is_some_and(|v| v.rpc_matches(rpc))
     }
     pub fn initialize_nam(
         _crypto: &NativeCrypto,
@@ -1592,6 +1602,7 @@ impl Ledger {
             self.state_hash(),
             block,
             native,
+            self.staking(),
         )?;
         let mut view = state_view::MemoryView { ledger: self };
         let evaluation = state_view::Evaluator::new(&mut view, self.descriptor(), self.context())

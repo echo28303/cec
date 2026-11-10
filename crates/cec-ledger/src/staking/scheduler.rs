@@ -1090,7 +1090,7 @@ impl State {
 }
 
 /// Native wire order is consensus-key order, distinct from stable pool allocation order.
-pub(super) fn native_powers(powers: Vec<Power>) -> Vec<crate::NativePower> {
+pub(crate) fn native_powers(powers: Vec<Power>) -> Vec<crate::NativePower> {
     let mut result = powers
         .into_iter()
         .map(|p| crate::NativePower {

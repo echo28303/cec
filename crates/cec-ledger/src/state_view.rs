@@ -422,6 +422,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         outer.finish()?;
+        if self.descriptor.dpos_operational_entry()
+            && !cec_nam::dpos::admin::Rotate::is_request(body)
+        {
+            return Err(LedgerError::UnsupportedKind);
+        }
         if cec_nam::dpos::admin::Retire::is_request(body) {
             let request = cec_nam::dpos::admin::Retire::decode(body).map_err(LedgerError::Nam)?;
             let state = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
@@ -513,7 +518,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     /// Validate resource envelopes before starting independently bounded proof
     /// workers. Both replay backends execute this same preflight and fold.
     pub(crate) fn preflight(&self, height: u64, entries: &[Vec<u8>]) -> Result<StateSummary> {
-        if self.descriptor.dpos_reward_only() && !entries.is_empty() {
+        if (self.descriptor.dpos_reward_only() && !entries.is_empty())
+            || (self.descriptor.dpos_operational_entry() && entries.len() > 1)
+        {
             return Err(LedgerError::UnsupportedKind);
         }
         let base = self.view.summary();

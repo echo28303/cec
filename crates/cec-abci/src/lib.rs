@@ -40,3 +40,5 @@ mod s07_h01_component_tests;
 mod s07_native_tests;
 #[cfg(test)]
 mod s07_terminal_tests;
+#[cfg(test)]
+mod s08_operational_entry_tests;

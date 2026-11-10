@@ -12,7 +12,7 @@ use cec_abci::{
 use cec_api::{Code, Result};
 use cec_network::fixed::{self, NetworkConfig};
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
-use libp2p::{Multiaddr, PeerId, identity};
+use libp2p::{Multiaddr, PeerId, identity, multiaddr::Protocol};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,6 +40,9 @@ pub struct Config {
     /// Explicit local S18 opt-in. Absent for every ordinary production config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pndr_local_authorization: Option<PathBuf>,
+    /// The exact closed S08 native-entry fixture. This enables no client API.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dpos_operational_entry: bool,
     pub schema: String,
     pub engine_genesis: PathBuf,
     pub engine_genesis_sha256_hex: String,
@@ -308,12 +311,48 @@ where
     run_inner(config, create, wrap).await
 }
 
+fn operational_entry_local_route(route: &Route) -> bool {
+    let Ok(address) = route.address.parse::<Multiaddr>() else {
+        return false;
+    };
+    let mut protocols = address.iter();
+    let loopback = match protocols.next() {
+        Some(Protocol::Ip4(ip)) => ip.is_loopback(),
+        Some(Protocol::Ip6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    loopback
+        && matches!(protocols.next(), Some(Protocol::Tcp(port)) if port != 0)
+        && protocols.next().is_none()
+}
+
 /// Production startup's complete native-genesis and descriptor admission seam.
 /// No durable state, command queue, transport or listener is opened here.
 fn load_admitted_genesis(
     config: &Config,
     profile: &NamProfileFiles,
 ) -> Result<Arc<ApplicationGenesis>> {
+    if config.dpos_operational_entry {
+        if config.pndr_local_authorization.is_some()
+            || [config.abci_address, config.api_address, config.engine_rpc]
+                .iter()
+                .any(|address| !address.ip().is_loopback() || address.port() == 0)
+            || !config.routes.iter().all(operational_entry_local_route)
+        {
+            return Err(Code::WrongProfile);
+        }
+        return ApplicationGenesis::load_operational_entry(
+            &config.native_observer,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+            cec_api::id(&config.engine_genesis_sha256_hex)?,
+            cec_api::id(&config.config_hash_hex)?,
+            profile.artifacts(),
+            profile.trust(),
+        )
+        .map(Arc::new)
+        .map_err(|_| Code::SafetyHalt);
+    }
     if let Some(path) = &config.pndr_local_authorization {
         #[cfg(feature = "pndr-local-network-candidate")]
         {
@@ -361,7 +400,14 @@ fn assemble_application(
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
 ) -> Result<CecApplication> {
-    if genesis.ledger().descriptor().nam_fee_local() {
+    if genesis.ledger().descriptor().dpos_operational_entry() {
+        CecApplication::new_dpos_operational_entry(
+            writer,
+            genesis,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+        )
+    } else if genesis.ledger().descriptor().nam_fee_local() {
         CecApplication::new_nam_fee_local(
             writer,
             genesis,
@@ -477,7 +523,9 @@ where
         // The distinctly bound P5 domain retains eight complete all-four
         // handovers. Its prospective completion credit exceeds the ordinary
         // writer's 16GiB budget; no other profile's limit changes.
-        max_journal_bytes: if genesis.ledger().descriptor().dpos_native_financial() {
+        max_journal_bytes: if genesis.ledger().descriptor().dpos_native_financial()
+            || genesis.ledger().descriptor().dpos_operational_entry()
+        {
             64 * 1024 * 1024 * 1024
         } else {
             WriterResourceLimits::default().max_journal_bytes
@@ -780,7 +828,9 @@ where
         // Only independently committed IDs leave this retry cache.
         let mut attempts = BTreeMap::<cec_core::Id, (u8, Instant)>::new();
         loop {
-            if relay_node.ready.load(Ordering::Acquire) && !relay_node.descriptor.dpos_reward_only()
+            if relay_node.ready.load(Ordering::Acquire)
+                && !relay_node.descriptor.dpos_reward_only()
+                && relay_node.descriptor.network_admission_allowed()
             {
                 let ids = attempts.keys().copied().collect::<Vec<_>>();
                 let writer = relay_node.writer.clone();

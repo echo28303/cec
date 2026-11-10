@@ -7,6 +7,14 @@ pub fn rotation_profile() -> Id {
     digest(b"CEC/DPoS/S08-rotation/development/v1", &[&s07_profile(),
         b"one-original-admin-and-new-key-pop;sequence1;bounded-five-used-native-keys;stable-original-four-financial-slots;routine-H+2;actual-successor-E;historical-offense-key;LastCommit-height-lag;M01-PR01-H;five-block-epochs;scripted-offline-S07-one-second-fixture"])
 }
+/// Cadence authenticated by the isolated operational-entry semantic profile.
+pub const OPERATIONAL_ENTRY_BLOCK_INTERVAL_MS: u64 = 12_000;
+
+pub fn operational_entry_profile() -> Id {
+    digest(b"CEC/DPoS/S08-operational-entry/local/v1", &[&s07_profile(),
+        b"one-original-operator-routine-rotation;sequence1;five-native-keys;original-four-financial-slots;M01-PR01-H;guarded-same-slot-entry;12000ms;five-block-epochs;skip-timeout-commit-false"])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotationReceipt {
     pub request: Rotate,

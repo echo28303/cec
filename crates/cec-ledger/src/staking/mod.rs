@@ -48,8 +48,12 @@ pub use retirement::{RetirementReceipt, pr01_h_profile, s08_profile};
 pub use rewards::{
     CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
 };
-pub use rotation::{RotationReceipt, rotation_profile};
+pub use rotation::{
+    OPERATIONAL_ENTRY_BLOCK_INTERVAL_MS, RotationReceipt, operational_entry_profile,
+    rotation_profile,
+};
 pub use rotation_removal::{RemovalAfterRotationReceipt, rotation_removal_profile};
+pub(crate) use scheduler::native_powers;
 pub use scheduler::{
     BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitDimension, ExitResult,
     ObservedEvidence, PoolAccrual as PoolFunding, TerminalHalt, TerminalHaltReason,
@@ -89,8 +93,11 @@ impl Config {
     pub fn rotation_removal(self) -> bool {
         self.local_profile == rotation_removal_profile()
     }
+    pub fn operational_entry(self) -> bool {
+        self.local_profile == operational_entry_profile()
+    }
     pub fn rotation_history(self) -> bool {
-        self.rotation() || self.rotation_removal()
+        self.rotation() || self.rotation_removal() || self.operational_entry()
     }
     pub(crate) fn removal_history(self) -> bool {
         self.emergency_removal() || self.rotation_removal()

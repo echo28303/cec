@@ -49,6 +49,37 @@ impl Ledger {
             .validate_checkpoint_entry(crypto, raw)?;
         Ok(ValidatedEntry::from_checked(checked))
     }
+    /// Check the single operational-entry Rotate for this prospective block.
+    /// The existing hypothetical fold applies prior promises to a private
+    /// clone. This returns no checkpoint, native evidence or authority. The
+    /// finalized path independently checks eligibility after native evidence.
+    pub fn validate_operational_entry_rotation(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        raw: &[u8],
+    ) -> Result<()> {
+        if !self.descriptor().dpos_operational_entry() {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        let mut view = state_view::MemoryView { ledger: self };
+        let mut evaluator =
+            state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+                .with_block_context(block);
+        let checked = evaluator.validate_checkpoint_entry(crypto, raw)?;
+        let Some(state_view::CheckedAdmin::Rotate(rotation)) = checked.admin else {
+            return Err(LedgerError::UnsupportedKind);
+        };
+        evaluator.preflight(block.height, &[raw.to_vec()])?;
+        let mut staking = self
+            .staking()
+            .cloned()
+            .ok_or(LedgerError::UnsupportedKind)?;
+        staking
+            .begin_commission_proposal(block.height)
+            .and_then(|()| staking.accept_rotation(&rotation, 0))
+            .map_err(LedgerError::Staking)
+    }
     pub fn validate_checkpoint_candidates_with_context(
         &self,
         crypto: &NativeCrypto,

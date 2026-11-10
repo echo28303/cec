@@ -19,6 +19,11 @@ func options(command string, args []string) (launchOptions, error) {
 		f.StringVar(&o.CECConfigHash, "cec-config-hash", "", "frozen CEC descriptor hash in lowercase hex")
 		f.StringVar(&o.GenesisSHA256, "genesis-sha256", "", "exact native genesis file SHA-256")
 	}
+	if command == "start" {
+		f.StringVar(&o.SuccessorHome, "successor-home", "", "bound successor FilePV home")
+		f.StringVar(&o.SuccessorGuardDirectory, "successor-guard-dir", "", "bound successor guard directory")
+		f.StringVar(&o.Floor, "floor", "", "exact retained operational handoff floor JSON")
+	}
 	if err := f.Parse(args); err != nil {
 		return o, err
 	}
@@ -31,6 +36,17 @@ func options(command string, args []string) (launchOptions, error) {
 	if _, err := absolute(o.GuardDirectory); err != nil {
 		return o, err
 	}
+	if o.SuccessorHome != "" || o.SuccessorGuardDirectory != "" || o.Floor != "" {
+		if _, err := absolute(o.SuccessorHome); err != nil {
+			return o, err
+		}
+		if _, err := absolute(o.SuccessorGuardDirectory); err != nil {
+			return o, err
+		}
+		if _, err := decodeOperationalFloor(o.Floor); err != nil {
+			return o, err
+		}
+	}
 	return o, nil
 }
 
@@ -39,6 +55,9 @@ func run(args []string) error {
 		return errors.New("command required: provision, bind, start")
 	}
 	command := args[0]
+	if command == "successor-provision" || command == "rotation-pop" || command == "successor-bind" {
+		return runRotationCustody(command, args[1:])
+	}
 	if command == "genesis-pop" {
 		return runGenesisPop(args[1:])
 	}

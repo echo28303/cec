@@ -9,6 +9,8 @@ S08 removal uses --isolated --s08-emergency-removal --candidate-lock with the
 same original-key subset protocol and a fresh matched lock.
 S08 composition uses --isolated --s08-rotation-removal --candidate-lock with
 the existing keyed rotation protocol and a fresh matched lock.
+S08 operational entry uses --isolated --s08-operational-entry --candidate-lock
+for the keyed live and retained replay capability.
 These selections leave the original lock and executable untouched for review.
 """
 import argparse
@@ -51,12 +53,19 @@ def main():
                         help='build the closed offline S08 emergency-removal subset verifier')
     parser.add_argument('--s08-rotation-removal', action='store_true',
                         help='build the closed offline S08 composed rotation/removal verifier')
+    parser.add_argument('--s08-operational-entry', action='store_true',
+                        help='build the closed S08-P6 keyed live and retained verifier')
     parser.add_argument('--candidate-lock', type=Path,
                         help='write a new private candidate lock; never replace the original public lock')
     args = parser.parse_args()
     candidate_lock = None
-    if args.s06_known_subset or args.swaps_s04_fixed_four or args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal or args.candidate_lock is not None:
-        if (sum((args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence, args.s08_rotation, args.s08_emergency_removal, args.s08_rotation_removal)) != 1
+    capabilities = (
+        args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence,
+        args.s08_rotation, args.s08_emergency_removal, args.s08_rotation_removal,
+        args.s08_operational_entry,
+    )
+    if any(capabilities) or args.candidate_lock is not None:
+        if (sum(capabilities) != 1
                 or args.candidate_lock is None or not args.isolated or args.record_reviewed_build):
             parser.error('one selected capability requires --isolated --candidate-lock and forbids --record-reviewed-build')
         candidate_lock = args.candidate_lock.absolute()
@@ -81,15 +90,17 @@ def main():
     source = support / 'upstream/cometbft-v0.38.26-cec-reference'
     source_files = [ROOT / 'tools/engine-observer' / name for name in [
         'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go', 'consensus_time_test.go']]
-    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal:
+    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal or args.s08_operational_entry:
         source_files += [ROOT / 'tools/engine-observer' / name for name in
                          ['swaps_fixture_test.go', 's07_evidence_test.go', 's07_native_test.go', 's07_terminal_native_test.go']]
-    if args.s08_rotation or args.s08_rotation_removal:
+    if args.s08_rotation or args.s08_rotation_removal or args.s08_operational_entry:
         source_files.append(ROOT / 'tools/engine-observer/s08_rotation_test.go')
     if args.s08_emergency_removal:
         source_files.append(ROOT / 'tools/engine-observer/s08_emergency_removal_test.go')
     if args.s08_rotation_removal:
         source_files.append(ROOT / 'tools/engine-observer/s08_rotation_removal_test.go')
+    if args.s08_operational_entry:
+        source_files.append(ROOT / 'tools/engine-observer/s08_operational_entry_test.go')
     source_hashes = {str(path.relative_to(ROOT)): sha(path) for path in source_files}
     # The signed 8192 fixture test explicitly skips without its exact compiled
     # fixture driver. That qualification runs separately with recorded pins.
@@ -161,7 +172,8 @@ def main():
     lock_path = original_lock_path
     if candidate_lock is not None:
         lock.update(original_observer_binary_sha256=original_lock['binary_sha256'],
-                    capability=('cec-dpos-s08-rotation-v1' if args.s08_rotation or args.s08_rotation_removal else
+                    capability=('cec-dpos-s08-operational-entry-v1' if args.s08_operational_entry else
+                                'cec-dpos-s08-rotation-v1' if args.s08_rotation or args.s08_rotation_removal else
                                 'cec-dpos-s07-evidence-v1' if args.s07_evidence or args.s08_emergency_removal else
                                 'cec-swaps-s04-fixed-four-v1' if args.swaps_s04_fixed_four else
                                 'cec-dpos-s06-known-subset-v1'))

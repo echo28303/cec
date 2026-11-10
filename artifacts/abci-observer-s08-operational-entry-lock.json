@@ -1,0 +1,41 @@
+{
+  "schema": "cec-native-observer-build-v1",
+  "replay_protocol": "cec-native-observer-frames-v2",
+  "status": "VERIFIED_LOCAL_BUILD",
+  "engine_lock_sha256": "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097",
+  "engine_commit": "94d77f9f51a72e2b7d832798859f6222f08028f8",
+  "engine_go_mod_sha256": "de45a74f02eda50d5285a0a297993212586dc47f343482f5a3be49260062d6f6",
+  "engine_go_sum_sha256": "fcb08779131fa9ea99ad9e418585f67f3592a9b530ae53b0585b48bfb728f81a",
+  "go_toolchain": {
+    "version": "go1.27.1",
+    "os": "linux",
+    "arch": "amd64",
+    "url": "https://go.dev/dl/go1.27.1.linux-amd64.tar.gz",
+    "archive_sha256": "63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445",
+    "bin_go_sha256": "30969f97169d7f43fe6a085873d75613adc21e30818a8c61d95bd27275df4624"
+  },
+  "sources_sha256": {
+    "tools/engine-observer/main.go": "4e6d2a5ac9b57b53e1f9049de89c1f20069595d1367aac1baf173ca94e99e81b",
+    "tools/engine-observer/main_test.go": "c7129bdec246d58faf3cb39bac0837912af417a0fda984fcdbe9aa7792670114",
+    "tools/engine-observer/llwr_suffix_test.go": "85276ac87ccb538c5e602b2e108fd9125a2cb9ff96691c3803b039fcb3d2258b",
+    "tools/engine-observer/llwr_history_fixture_test.go": "e88f2a1937afb42a98b95d728d45bb12c8b47651c0ea4f33b41cd96a7d220c56",
+    "tools/engine-observer/llwr_competing_prefix_test.go": "f432543ffcb5f2a7f6a5c6ad80bba6a1184c9b993dd4f5069b58ad3859fb6383",
+    "tools/engine-observer/consensus_time_test.go": "7eefbf9777d4fc278f09e7e08107e823e9b3906a5ab3048946411b4ff778bc5f",
+    "tools/engine-observer/swaps_fixture_test.go": "0202ae056350a25012f3481116eb3207b367b3e2018cdbf582391766838755a9",
+    "tools/engine-observer/s07_evidence_test.go": "397e6fdf7f21a67260057a770d1f63348df6556aa2382a2c80da86738625f361",
+    "tools/engine-observer/s07_native_test.go": "5c393b5cace4a6648c88bd47580af0090b243c2f5e3e3cda8a55db6566805022",
+    "tools/engine-observer/s07_terminal_native_test.go": "0e53d01a51bb7a995f17111b7f38211ed6c8a85ae5d502e726831cf6a9996d97",
+    "tools/engine-observer/s08_rotation_test.go": "dd154b7be6bbd662595f1374c1e01f7ebd12c32c615d68619d26a37f39b9902d",
+    "tools/engine-observer/s08_operational_entry_test.go": "351f6762140cf45e2f2244cc1f41b53263a55e8c945ec0e4aefa41d2416d2ff1"
+  },
+  "binary_sha256": "2f94330386657511e1bf07ecbbce17726f3cbf947db7161cc6b42dc4e179d878",
+  "build_flags": [
+    "-p",
+    "2",
+    "-trimpath",
+    "-mod=readonly"
+  ],
+  "GOTOOLCHAIN": "local",
+  "original_observer_binary_sha256": "339586ba735a69e781ff08882cded4779832d66cd61219497a4db27cc127418d",
+  "capability": "cec-dpos-s08-operational-entry-v1"
+}

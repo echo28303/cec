@@ -597,7 +597,7 @@ impl State {
                 ROTATION_REMOVAL_MAGIC
             } else if config.emergency_removal() {
                 EMERGENCY_REMOVAL_MAGIC
-            } else if config.rotation() {
+            } else if config.rotation_history() {
                 ROTATION_MAGIC
             } else if config.retirement() {
                 S08_MAGIC
