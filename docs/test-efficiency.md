@@ -296,7 +296,7 @@ python3 scripts/swaps-s08.py resume-operational-extension --root "$S08_ROOT"
 Run the publisher once: it creates the fixed private permit with O_EXCL and
 fsync. For an existing permit, use the verify command; overwrite is refused.
 The frozen enrolled primary verifier has its own 4096-history bound. The exact
-extension therefore requires a typed `s08-operational-extension-reader-adoption.json`
+extension therefore requires a typed `s08-operational-extension-reader-adoption-r2.json`
 record pinned by the roles metadata. Existing standing completion authorization
 and the approved operational envelope authorize this reader implementation update;
 no new owner reply or allowance is implied. The original enrolled verifier identity,
@@ -317,3 +317,12 @@ opening a writer. Resume requires
 the fresh stopped receipt before starting the selected clock; every live effect
 remains bounded by it. Historical replay may verify the same permit after expiry.
 Native completion and any performance improvement remain unverified.
+
+The first offline reader check accepted the archive in its primary process but
+exhausted the shared 60-second deadline in the sequential supplemental process.
+The corrected prestart selection uses the `-r2` selection/roles/reader-adoption/
+stopped-state filenames, preserving all first-selection DATA and that failed check.
+Only the typed adoption path runs the two isolated audits concurrently under the
+same absolute deadline and accepts their equal successful results. The single
+prospective clock filename and financial capability remain unchanged and unused
+until the required checks finish.

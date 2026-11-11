@@ -313,7 +313,7 @@ fn check_operational_effect_clock(
     let permit =
         read_operational_effect_file(&root.join("s08-operational-extension-permit.json"), 16384)?;
     let selection = read_operational_effect_file(
-        &root.join("s08-operational-extension-selection.json"),
+        &root.join("s08-operational-extension-selection-r2.json"),
         1 << 20,
     )?;
     let selected_clock =
@@ -1464,7 +1464,7 @@ mod tests {
             "s08-operational-extension-permit.json",
             permit.canonical_bytes(),
         );
-        write("s08-operational-extension-selection.json", selection);
+        write("s08-operational-extension-selection-r2.json", selection);
         write("s08-operational-extension-started.json", &raw);
         assert_eq!(check_operational_effect_clock(None, None, &root), Ok(()));
         assert_eq!(
@@ -1473,14 +1473,14 @@ mod tests {
         );
         check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
         write(
-            "s08-operational-extension-selection.json",
+            "s08-operational-extension-selection-r2.json",
             b"crossed selected execution",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-selection.json", selection);
+        write("s08-operational-extension-selection-r2.json", selection);
         write("s08-operational-extension-started.json", b"crossed clock");
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),

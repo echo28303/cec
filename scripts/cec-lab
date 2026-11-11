@@ -1329,7 +1329,7 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        require(path == root / "s08-operational-extension-selection.json"
+        require(path == root / "s08-operational-extension-selection-r2.json"
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)

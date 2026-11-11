@@ -574,7 +574,7 @@ impl VerifiedOperationalTailParticipant {
 }
 
 pub const READER_ADOPTION_SCHEMA: &str = "cec-swaps-s08-operational-reader-adoption-v1";
-pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption.json";
+pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r2.json";
 pub const READER_ADOPTION_SCOPE: &str = "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION";
 pub const READER_ADOPTION_BASIS: &str =
     "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION";
@@ -689,7 +689,7 @@ impl VerifiedReaderAdoption {
     pub fn check_current(&self) -> Result<()> {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
-        let selection_path = root.join("s08-operational-extension-selection.json");
+        let selection_path = root.join("s08-operational-extension-selection-r2.json");
         let permit_path = root.join("s08-operational-extension-permit.json");
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
             != Some(selection_path.as_os_str())
@@ -727,7 +727,7 @@ impl VerifiedReaderAdoption {
         let roles = cj::parse_unique(
             &reader_pin(
                 &selection["roles"],
-                &root.join("s08-operational-extension-roles.json"),
+                &root.join("s08-operational-extension-roles-r2.json"),
                 1 << 20,
             )?,
             1 << 20,

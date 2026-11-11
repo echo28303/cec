@@ -8,7 +8,7 @@ use cec_core::pndr_swaps_s08_extension::{
 
 pub(super) const PIN: &str = "swap-s08-operational-extension.json";
 const PERMIT: &str = "s08-operational-extension-permit.json";
-const SELECTION: &str = "s08-operational-extension-selection.json";
+const SELECTION: &str = "s08-operational-extension-selection-r2.json";
 const CLOCK: &str = "s08-operational-extension-started.json";
 const QUERY: &str = "s08-operational-extension-query.json";
 

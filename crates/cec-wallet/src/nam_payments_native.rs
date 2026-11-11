@@ -3638,13 +3638,13 @@ fn swaps_s08_operational_selection(
             && Path::new(&permit_path) == root.join("s08-operational-extension-permit.json")
             && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
                 == Some(
-                    root.join("s08-operational-extension-selection.json")
+                    root.join("s08-operational-extension-selection-r2.json")
                         .as_os_str(),
                 ),
         "S08_EXTENSION_EXACT_SELECTION",
     )?;
     let raw = read(
-        &root.join("s08-operational-extension-selection.json"),
+        &root.join("s08-operational-extension-selection-r2.json"),
         1 << 20,
     )?;
     let selected = ck(

@@ -111,6 +111,11 @@ impl Verifier {
             || self.binary != adoption.reader_identity()
             || supplemental.binary != adoption.supplemental_identity()
             || adoption.enrolled_identity() == self.binary
+            || self.root.canonicalize().map_err(|_| Error::Permissions)?
+                == supplemental
+                    .root
+                    .canonicalize()
+                    .map_err(|_| Error::Permissions)?
         {
             return Err(Error::Protocol);
         }
@@ -183,35 +188,109 @@ impl Verifier {
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(seconds))
             .ok_or(Error::Protocol)?;
-        let primary = self.verify_before(
-            original,
-            binding,
-            head,
-            source_head,
-            source_private,
-            identity,
-            archive,
-            deadline,
-        )?;
-        if let Some(supplemental) = &self.supplemental {
-            self.check_reader_selection()?;
-            let checked = supplemental.verify_before(
+        let primary = if self.reader_adoption.is_some() {
+            self.verify_parallel_before(
+                self.supplemental.as_deref().ok_or(Error::Protocol)?,
                 original,
-                primary.binding.clone(),
+                binding,
                 head,
                 source_head,
                 source_private,
                 identity,
-                primary.bytes.clone(),
+                archive,
+                deadline,
+            )?
+        } else {
+            let primary = self.verify_before(
+                original,
+                binding,
+                head,
+                source_head,
+                source_private,
+                identity,
+                archive,
                 deadline,
             )?;
-            if checked.descriptor != primary.descriptor {
-                return Err(Error::Protocol);
+            if let Some(supplemental) = &self.supplemental {
+                self.check_reader_selection()?;
+                let checked = supplemental.verify_before(
+                    original,
+                    primary.binding.clone(),
+                    head,
+                    source_head,
+                    source_private,
+                    identity,
+                    primary.bytes.clone(),
+                    deadline,
+                )?;
+                if checked.descriptor != primary.descriptor {
+                    return Err(Error::Protocol);
+                }
             }
-        }
+            primary
+        };
         final_reader_check(deadline, || self.check_reader_selection())?;
         // Actual execution and enrolled identity remain separate, even when a
         // checked implementation adoption preserves an older enrollment.
+        Ok(primary)
+    }
+    /// Only the checked adoption lane calls this in production. Each existing
+    /// subprocess path retains its own child, writer, timeout, kill and reap.
+    fn verify_parallel_before(
+        &self,
+        supplemental: &Verifier,
+        original: [u8; 160],
+        binding: NativeBinding,
+        head: &[u8],
+        source_head: &[u8],
+        source_private: &[u8],
+        identity: &[u8],
+        archive: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<ProtectedArchive> {
+        if self.root.canonicalize().map_err(|_| Error::Permissions)?
+            == supplemental
+                .root
+                .canonicalize()
+                .map_err(|_| Error::Permissions)?
+        {
+            return Err(Error::Protocol);
+        }
+        let supplemental_binding = binding.clone();
+        let supplemental_archive = archive.clone();
+        let (primary, checked) = std::thread::scope(|scope| {
+            let secondary = scope.spawn(move || {
+                supplemental.verify_before(
+                    original,
+                    supplemental_binding,
+                    head,
+                    source_head,
+                    source_private,
+                    identity,
+                    supplemental_archive,
+                    deadline,
+                )
+            });
+            let primary = self.verify_before(
+                original,
+                binding,
+                head,
+                source_head,
+                source_private,
+                identity,
+                archive,
+                deadline,
+            );
+            // Join even on primary refusal. Both owned subprocesses must finish
+            // or reach the same existing absolute kill/reap deadline.
+            let checked = secondary.join().map_err(|_| Error::Io);
+            (primary, checked)
+        });
+        let primary = primary?;
+        let checked = checked??;
+        if checked.descriptor != primary.descriptor {
+            return Err(Error::Protocol);
+        }
         Ok(primary)
     }
     fn verify_before(
@@ -644,6 +723,60 @@ mod tests {
         assert!(!root.0.join("expired.ran").exists());
     }
     #[test]
+    fn parallel_reader_join_requires_both_helpers_equal_descriptor_and_shared_deadline() {
+        // Exercise the private execution join, not typed adoption eligibility.
+        // Its successful helpers are framing DATA; real archive acceptance uses
+        // the separate opt-in retained-data test below.
+        for (primary_mode, extra_mode, delay, accepted) in [
+            (0, 0, 600, true),
+            (1, 0, 20, false),
+            (0, 1, 20, false),
+            (0, 2, 0, false),
+            (0, 3, 0, false),
+            (0, 0, 1200, false),
+        ] {
+            let primary_root = Scratch::new();
+            let extra_root = Scratch::new();
+            let primary = primary_root.helper("parallel-primary", primary_mode, delay);
+            let extra = extra_root.helper("parallel-extra", extra_mode, delay);
+            let (binding, archive) = data();
+            let result = primary.verify_parallel_before(
+                &extra,
+                ORIGINAL,
+                binding,
+                HEAD,
+                SOURCE,
+                PRIVATE,
+                IDENTITY,
+                archive,
+                Instant::now() + Duration::from_secs(1),
+            );
+            assert!(result.is_ok() == accepted);
+            assert!(primary_root.0.join("parallel-primary.ran").exists());
+            assert!(extra_root.0.join("parallel-extra.ran").exists());
+            if delay == 1200 {
+                assert!(matches!(result, Err(Error::Guarded)));
+                for directory in [&primary_root.0, &extra_root.0] {
+                    let statuses = fs::read_dir(directory)
+                        .unwrap()
+                        .filter_map(|row| {
+                            let path = row.unwrap().path();
+                            path.extension()
+                                .is_some_and(|v| v == "status")
+                                .then_some(path)
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(statuses.len() == 1);
+                    assert!(
+                        fs::read_to_string(&statuses[0])
+                            .unwrap()
+                            .contains("timeout=true")
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn final_reader_revalidation_cannot_return_after_shared_deadline() {
         let mut checked = false;
         let result = final_reader_check(Instant::now() + Duration::from_millis(1), || {
@@ -831,13 +964,16 @@ mod genuine_reader_adoption_tests {
         adoption.check_original(&original).unwrap();
         let selected = cec_core::cj::parse_unique(
             &read_private(
-                &root.join("s08-operational-extension-selection.json"),
+                &root.join("s08-operational-extension-selection-r2.json"),
                 1 << 20,
             ),
             1 << 20,
         )
         .unwrap();
-        let roles_raw = read_private(&root.join("s08-operational-extension-roles.json"), 1 << 20);
+        let roles_raw = read_private(
+            &root.join("s08-operational-extension-roles-r2.json"),
+            1 << 20,
+        );
         assert!(selected["roles"]["sha256_hex"] == hex::encode(digest(&roles_raw)));
         let roles = cec_core::cj::parse_unique(&roles_raw, 1 << 20).unwrap();
         let reader_path = PathBuf::from(roles["supplemental_verifier"]["path"].as_str().unwrap());
