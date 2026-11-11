@@ -434,6 +434,22 @@ pub struct MigrationPublicationContext {
     pub ready: bool,
 }
 impl Store {
+    /// Qualify an original-only local provider before accepting requests.
+    /// Migration enrollment is owner-local and absent from Node's wire and
+    /// Control API, so this fact holds while this Node exclusively owns the DB.
+    pub(crate) fn require_original_catalog_delivery(&self) -> Result<()> {
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        self.guarded((|| {
+            if self.migration_config()?.is_some() {
+                return Err(Error::Denied);
+            }
+            self.barrier()
+        })())
+    }
+
     pub(super) fn migration_enabled(&self) -> Result<bool> {
         Ok(self.migration_config()?.is_some())
     }

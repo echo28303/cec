@@ -303,6 +303,56 @@ impl VerifiedIncremental {
     pub fn network_descriptor(&self) -> &cec_ledger::descriptor::NetworkDescriptor {
         self.ledger.network_descriptor()
     }
+    /// Check selected immutable extension DATA under the current protected
+    /// lease. The exact original anchor remains unencoded until H3827; later
+    /// state must carry the same authenticated extension identity.
+    pub fn check_operational_extension(
+        &self,
+        extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<(), ReplayError> {
+        self.check_current()?;
+        let result = (|| {
+            let context = self.ledger.context();
+            let descriptor = self.ledger.network_descriptor();
+            let original = extension.original_context();
+            let descriptor_sha: Id = Sha256::digest(descriptor.bytes()).into();
+            if !extension.matches_context(
+                context.network,
+                context.config,
+                context.profile,
+                self.genesis_hash(),
+            ) || descriptor_sha != original.descriptor_sha256
+                || cec_ledger::descriptor_digest(descriptor.bytes()) != original.descriptor_identity
+                || descriptor.native_genesis_sha() != Some(extension.engine_genesis_sha256())
+                || *descriptor.nam_genesis().context() != original.nam.operation_context()
+                || self.height() > extension.max_native_height()
+            {
+                return Err(ReplayError::Evidence);
+            }
+            let anchor = extension.anchor();
+            if self.height() == anchor.height {
+                if self.state_hash() != anchor.state_hash
+                    || self.prefix.block_hash()? != anchor.block_hash
+                    || self.header_previous_app_hash != anchor.header_app_hash
+                {
+                    return Err(ReplayError::Evidence);
+                }
+            } else if self.height() <= anchor.height
+                || self
+                    .ledger
+                    .descriptor()
+                    .operational_extension()
+                    .map(|active| active.identity())
+                    != Some(extension.identity())
+            {
+                return Err(ReplayError::Evidence);
+            }
+            Ok(())
+        })();
+        self.check_current()?;
+        result
+    }
+
     /// Current authenticated supply/issuer state from this selected history.
     /// Reading the immutable genesis registry would miss later authorization.
     pub fn nam_registry(&self) -> Result<cec_nam::registry::Registry, ReplayError> {
@@ -944,6 +994,30 @@ fn complete(
     {
         return Err(ReplayError::Evidence);
     }
+    let active_descriptor = ledger.descriptor();
+    if active_descriptor
+        .operational_extension()
+        .is_some_and(|active| {
+            genesis
+                .operational_extension()
+                .map(|selected| selected.identity())
+                != Some(active.identity())
+        })
+    {
+        return Err(ReplayError::Evidence);
+    }
+    if let Some(extension) = genesis.operational_extension()
+        && start == extension.anchor().height
+    {
+        let anchor = extension.anchor();
+        if prefix.block_hash()? != anchor.block_hash
+            || retained_header_app_hash != anchor.header_app_hash
+            || ledger.state_hash() != anchor.state_hash
+        {
+            return Err(ReplayError::Evidence);
+        }
+        ledger.arm_operational_extension(extension)?;
+    }
     let crypto = genesis.crypto();
     let before = crypto.verification_stats();
     let mut work = ReplayWork {
@@ -955,7 +1029,7 @@ fn complete(
     // Freeze the complete input before native verification. The observer hashes
     // these exact immutable bytes; a moving RPC cache is never archived later.
     let captured = if end_height > start {
-        crate::recovery_history::Captured::freeze(
+        crate::recovery_history::Captured::freeze_with_extension(
             directory,
             blocks_directory,
             start + 1,
@@ -963,6 +1037,7 @@ fn complete(
             &cancel,
             deadline,
             evidence.publication_budget(),
+            genesis.operational_extension(),
         )
         .map_err(|_| ReplayError::ProtectedState)?
     } else {
@@ -985,6 +1060,15 @@ fn complete(
                 crate::native::check_control(&cancel, deadline)?;
                 if app_hash != ledger.state_hash() {
                     return Err(ReplayError::Evidence);
+                }
+                if let Some(extension) = genesis.operational_extension() {
+                    let anchor = extension.anchor();
+                    if context.height == anchor.height
+                        && (context.engine_hash != Some(anchor.block_hash)
+                            || app_hash != anchor.header_app_hash)
+                    {
+                        return Err(ReplayError::Evidence);
+                    }
                 }
                 observer::check_staking_authority(ledger.staking(), context.height, native)?;
                 let prepared = if ledger.staking().is_some() {
@@ -1010,6 +1094,11 @@ fn complete(
                         selected_tree_work_unknown_attempts: ledger
                             .selected_tree_work_unknown_attempts(),
                     })?;
+                if let Some(extension) = genesis.operational_extension()
+                    && ledger.height() == extension.anchor().height
+                {
+                    ledger.arm_operational_extension(extension)?;
+                }
                 Ok((
                     ledger.state_hash(),
                     prepared.resource_usage(),

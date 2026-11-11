@@ -187,6 +187,7 @@ pub struct PagedStateDescriptor {
     nam_genesis: Vec<u8>,
     registry: Vec<u8>,
     staking: Option<Vec<u8>>,
+    operational_extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
     native_context: Option<Id>,
     native_genesis_sha: Option<Id>,
     genesis_rights: Vec<u8>,
@@ -196,6 +197,12 @@ pub struct PagedStateDescriptor {
     block_context: crate::BlockContext,
 }
 impl PagedStateDescriptor {
+    /// Present only in the authenticated successor staking encoding.
+    pub fn operational_extension(
+        &self,
+    ) -> Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
+        self.operational_extension.as_ref()
+    }
     /// Check a protected current target before replay. This is a DATA binding
     /// check only; the observer supplies authentication and selection authority.
     pub fn check_reconstruction_target(&self, target: &PagedStateDescriptor) -> Result<()> {
@@ -353,7 +360,8 @@ impl PagedStateDescriptor {
             .collect::<Result<Vec<_>>>()?
             .try_into()
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
-        let result = Self {
+        let mut result = Self {
+            operational_extension: None,
             context,
             native_genesis_sha: v.get("native_genesis_sha256").map(id).transpose()?,
             genesis: id(&v["genesis"])?,
@@ -377,6 +385,29 @@ impl PagedStateDescriptor {
             tree,
             roots,
         };
+        if let Some(raw) = &result.staking {
+            if let Some(staking) =
+                crate::staking::State::decode_operational_data(&result.nam_genesis, raw)
+                    .map_err(LedgerError::Staking)?
+            {
+                let extension = staking
+                    .operational_extension()
+                    .ok_or(LedgerError::PublicStateCorrupt)?;
+                if staking.height() != result.height()
+                    || result.genesis != extension.original_context().genesis
+                    || !extension.matches_context(
+                        result.context.network,
+                        result.context.config,
+                        result.context.profile,
+                        result.genesis,
+                    )
+                    || result.native_genesis_sha != Some(extension.engine_genesis_sha256())
+                {
+                    return corrupt();
+                }
+                result.operational_extension = Some(extension.clone());
+            }
+        }
         result.check_shape()?;
         if result.encode()? != raw {
             return corrupt();
@@ -793,6 +824,11 @@ impl PagedLedger {
         })?;
         measure(&mut observation, Stage::DescriptorSummaryValidation, |_| {
             let head = PagedStateDescriptor {
+                operational_extension: ledger
+                    .staking()
+                    .filter(|s| s.height() > cec_core::pndr_swaps_s08_extension::ACTIVATION_HEIGHT)
+                    .and_then(|s| s.operational_extension())
+                    .cloned(),
                 block_context: ledger.block_context(),
                 native_genesis_sha: if ledger.descriptor().swaps_enabled()
                     || ledger.descriptor().dpos_s07_core()
@@ -1094,6 +1130,33 @@ impl PagedLedger {
     pub fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
         StateView::fee_holding(self, block)
     }
+    pub fn arm_operational_extension(
+        &mut self,
+        extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let descriptor_sha: Id = Sha256::digest(self.descriptor.bytes()).into();
+        if descriptor_sha != extension.original_context().descriptor_sha256
+            || crate::descriptor_digest(self.descriptor.bytes())
+                != extension.original_context().descriptor_identity
+            || self.height() != extension.anchor().height
+            || self.state_hash() != extension.anchor().state_hash
+            || !extension.matches_context(
+                self.context().network,
+                self.context().config,
+                self.context().profile,
+                self.head.genesis,
+            )
+            || self.head.native_genesis_sha != Some(extension.engine_genesis_sha256())
+        {
+            return corrupt();
+        }
+        self.staking
+            .as_mut()
+            .ok_or(LedgerError::PublicStateCorrupt)?
+            .arm_operational_extension(extension)
+            .map_err(LedgerError::Staking)
+    }
     pub fn staking(&self) -> Option<&crate::staking::State> {
         self.staking.as_ref()
     }
@@ -1184,6 +1247,11 @@ impl PagedLedger {
             .map(crate::staking::State::encode)
             .transpose()
             .map_err(LedgerError::Staking)?;
+        next.operational_extension = staking
+            .as_ref()
+            .filter(|s| s.height() > cec_core::pndr_swaps_s08_extension::ACTIVATION_HEIGHT)
+            .and_then(|s| s.operational_extension())
+            .cloned();
         next.native_context = evaluation.native_context.or(next.native_context);
         if let Some(registry) = &effects.registry {
             next.registry = registry.encode().map_err(LedgerError::Nam)?;

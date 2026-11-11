@@ -277,9 +277,262 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
     Ok(())
 }
 
+const S08_EXTENSION_ENV: &str = "CEC_SWAPS_S08_OPERATIONAL_EXTENSION";
+const S08_EXTENSION_SELECTION_ENV: &str = "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION";
+const S08_EXTENSION_CLOCK_ENV: &str = "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK";
+const S08_EXTENSION_DECISION: &str =
+    "0f4c532d8615eea6af51e1f548c61afda415a5b58e4d3ed2f5e3538d5fb73bc8";
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtensionPin {
+    path: std::path::PathBuf,
+    sha256_hex: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtensionSelection {
+    schema: String,
+    root: std::path::PathBuf,
+    owner_decision_sha256: String,
+    permit: ExtensionPin,
+    roles: ExtensionPin,
+    node: ExtensionPin,
+    generator: ExtensionPin,
+    source_head: String,
+    stopped_reconciliation_sha256: String,
+}
+fn extension_root(config: &Config) -> Result<std::path::PathBuf> {
+    let root = std::path::PathBuf::from(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
+    if config.pndr_local_authorization.as_deref()
+        != Some(root.join("native/pndr-local-authorization.json").as_path())
+        || !config.database.starts_with(root.join("native/validators"))
+    {
+        return Err(Code::WrongNetwork);
+    }
+    Ok(root)
+}
+fn selected_path(name: &str, expected: &Path) -> Result<()> {
+    if std::env::var_os(name).as_deref() != Some(expected.as_os_str())
+        || expected.canonicalize().map_err(|_| Code::WrongNetwork)? != expected
+    {
+        return Err(Code::WrongNetwork);
+    }
+    Ok(())
+}
+fn check_pin(pin: &ExtensionPin, maximum: u64) -> Result<Vec<u8>> {
+    if pin.path.canonicalize().map_err(|_| Code::WrongNetwork)? != pin.path {
+        return Err(Code::WrongNetwork);
+    }
+    let metadata = fs::symlink_metadata(&pin.path).map_err(|_| Code::WrongNetwork)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > maximum
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let raw = fs::read(&pin.path).map_err(|_| Code::WrongNetwork)?;
+    if cec_api::id(&pin.sha256_hex)? != <[u8; 32]>::from(Sha256::digest(&raw)) {
+        return Err(Code::WrongNetwork);
+    }
+    Ok(raw)
+}
+/// Pure checked DATA attachment. No journal activation or live authority here.
+pub(crate) fn attach_selected_extension(
+    config: &Config,
+    genesis: ApplicationGenesis,
+) -> Result<ApplicationGenesis> {
+    if std::env::var_os(S08_EXTENSION_ENV).is_none() {
+        if std::env::var_os(S08_EXTENSION_SELECTION_ENV).is_some()
+            || std::env::var_os(S08_EXTENSION_CLOCK_ENV).is_some()
+        {
+            return Err(Code::WrongNetwork);
+        }
+        return Ok(genesis);
+    }
+    let root = extension_root(config)?;
+    let path = root.join("s08-operational-extension-permit.json");
+    selected_path(S08_EXTENSION_ENV, &path)?;
+    let raw = super::runtime::private(&path, 131072)?;
+    let extension = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&raw)
+        .map_err(|_| Code::WrongNetwork)?;
+    genesis
+        .with_operational_extension(extension)
+        .map_err(|_| Code::WrongNetwork)
+}
+/// Process selection is separate from original enrollment. These immutable
+/// files and actual executable remain pinned across every live effect check.
+pub(crate) struct OperationalLaunch {
+    pub extension: cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    pub clock: Vec<u8>,
+    pub selection_digest: cec_core::Id,
+    pub provenance: Value,
+    selection: ExtensionPin,
+    permit: ExtensionPin,
+    clock_pin: ExtensionPin,
+    roles: ExtensionPin,
+    evidence: Vec<ExtensionPin>,
+}
+impl OperationalLaunch {
+    pub(crate) fn check_live(&self) -> Result<()> {
+        check_pin(&self.selection, 1048576)?;
+        check_pin(&self.permit, 131072)?;
+        check_pin(&self.roles, 1048576)?;
+        for pin in &self.evidence {
+            check_pin(pin, 131072)?;
+        }
+        if check_pin(&self.clock_pin, 65536)? != self.clock {
+            return Err(Code::WrongNetwork);
+        }
+        self.extension
+            .check_live_clock(&self.clock, self.selection_digest)
+            .map_err(|_| Code::LocalAuthRequired)
+    }
+}
+pub(crate) fn operational_launch(
+    config: &Config,
+    genesis: &ApplicationGenesis,
+) -> Result<Option<OperationalLaunch>> {
+    let Some(extension) = genesis.operational_extension() else {
+        return Ok(None);
+    };
+    let root = extension_root(config)?;
+    let selection_path = root.join("s08-operational-extension-selection.json");
+    let clock_path = root.join("s08-operational-extension-started.json");
+    selected_path(S08_EXTENSION_SELECTION_ENV, &selection_path)?;
+    selected_path(S08_EXTENSION_CLOCK_ENV, &clock_path)?;
+    let selection_raw = super::runtime::private(&selection_path, 1048576)?;
+    let selection_digest: cec_core::Id = Sha256::digest(&selection_raw).into();
+    let selected: ExtensionSelection =
+        serde_json::from_slice(&selection_raw).map_err(|_| Code::WrongNetwork)?;
+    if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
+        || selected.root != root
+        || selected.owner_decision_sha256 != S08_EXTENSION_DECISION
+        || selected.permit.path != root.join("s08-operational-extension-permit.json")
+        || selected.source_head.len() != 40
+        || !selected
+            .source_head
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(Code::WrongNetwork);
+    }
+    cec_api::id(&selected.stopped_reconciliation_sha256)?;
+    let permit_raw = check_pin(&selected.permit, 131072)?;
+    let actual =
+        cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&permit_raw)
+            .map_err(|_| Code::WrongNetwork)?;
+    if actual.identity() != extension.identity() {
+        return Err(Code::WrongNetwork);
+    }
+    let roles: Value = serde_json::from_slice(&check_pin(&selected.roles, 1048576)?)
+        .map_err(|_| Code::WrongNetwork)?;
+    for (name, pin) in [("node", &selected.node), ("generator", &selected.generator)] {
+        if roles[name]["path"].as_str() != pin.path.to_str()
+            || roles[name]["sha256_hex"] != pin.sha256_hex
+        {
+            return Err(Code::WrongNetwork);
+        }
+    }
+    let executable = fs::metadata("/proc/self/exe").map_err(|_| Code::WrongNetwork)?;
+    let selected_executable = fs::metadata(&selected.node.path).map_err(|_| Code::WrongNetwork)?;
+    if executable.dev() != selected_executable.dev()
+        || executable.ino() != selected_executable.ino()
+        || !selected_executable.is_file()
+        || selected_executable.mode() & 0o222 != 0
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let provenance = crate::health::provenance()?;
+    if provenance["node_binary_sha256"] != selected.node.sha256_hex {
+        return Err(Code::WrongNetwork);
+    }
+    let original = extension.original_claim();
+    let evidence = vec![
+        ExtensionPin {
+            path: root.join("protected-claim-operational-extension-owner-decision.json"),
+            sha256_hex: S08_EXTENSION_DECISION.to_owned(),
+        },
+        ExtensionPin {
+            path: root.join("restored/bob/swap-s08-protected-claim-handover.used"),
+            sha256_hex: hex::encode(original.consumed_marker_sha256),
+        },
+        ExtensionPin {
+            path: root.join("restored/bob/swap-s08-protected-claim-handover-time.json"),
+            sha256_hex: hex::encode(original.consumed_pin_sha256),
+        },
+    ];
+    let clock = super::runtime::private(&clock_path, 65536)?;
+    let clock_digest = hex::encode(Sha256::digest(&clock));
+    let launch = OperationalLaunch {
+        extension: extension.clone(),
+        clock,
+        selection_digest,
+        provenance,
+        selection: ExtensionPin {
+            path: selection_path,
+            sha256_hex: hex::encode(selection_digest),
+        },
+        permit: selected.permit,
+        roles: selected.roles,
+        evidence,
+        clock_pin: ExtensionPin {
+            path: clock_path,
+            sha256_hex: clock_digest,
+        },
+    };
+    launch.check_live()?;
+    Ok(Some(launch))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn operational_extension_file_pin_refuses_missing_changed_and_writable_metadata() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!(
+            "cec-s08-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("pin.json");
+        let raw = b"{\"bound\":true}\n";
+        let pin = ExtensionPin {
+            path: path.clone(),
+            sha256_hex: hex::encode(Sha256::digest(raw)),
+        };
+        assert!(check_pin(&pin, 128).is_err());
+        fs::write(&path, raw).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(check_pin(&pin, 128).unwrap(), raw);
+        assert!(check_pin(&pin, 1).is_err());
+        fs::write(&path, b"changed").unwrap();
+        assert!(check_pin(&pin, 128).is_err());
+        fs::write(&path, raw).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(check_pin(&pin, 128).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = root.join("alias.json");
+        symlink(&path, &alias).unwrap();
+        assert!(
+            check_pin(
+                &ExtensionPin {
+                    path: alias,
+                    sha256_hex: pin.sha256_hex.clone()
+                },
+                128
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn guarded_settings_refuse_ambiguous_toml() {
         for raw in [

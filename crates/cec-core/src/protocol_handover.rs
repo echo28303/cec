@@ -46,6 +46,49 @@ impl LocalState {
         self.handover_capacity = Some(selected);
         Ok(())
     }
+    /// A separate operational allowance never reselects the signed envelope.
+    pub fn installed_transition_allowance(&self) -> u8 {
+        self.operational_extension.as_ref().map_or_else(
+            || self.handover_capacity.map_or(0, Capacity::max_transitions),
+            |e| e.max_handovers(),
+        )
+    }
+    pub fn completed_handovers(&self) -> u8 {
+        self.handover_count
+    }
+    pub fn operational_extension(
+        &self,
+    ) -> Option<&crate::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
+        self.operational_extension.as_ref()
+    }
+    pub fn install_operational_extension(
+        &mut self,
+        extension: crate::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+        genesis: Id,
+    ) -> Result<()> {
+        if let Some(old) = self.operational_extension.as_ref() {
+            return if old == &extension {
+                Ok(())
+            } else {
+                Err(Error::InvalidAuthorization)
+            };
+        }
+        if self.handover_capacity != Some(Capacity::Legacy)
+            || self.handover_count != crate::pndr_swaps_s08_extension::PRIOR_HANDOVERS
+            || self.halted
+            || self.pending_handover_transition().is_some()
+            || !extension.matches_context(
+                self.context.network,
+                self.context.config,
+                self.context.profile,
+                genesis,
+            )
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        self.operational_extension = Some(extension);
+        Ok(())
+    }
     pub fn handover_capacity(&self) -> Option<Capacity> {
         self.handover_capacity
     }
@@ -92,11 +135,7 @@ impl LocalState {
                 && !self.handover_originated.contains(&payment.tx)
                 && (self.handover_originated.len() >= handover::MAX_LOCAL_PAYMENTS
                     || (!prepaid_completion
-                        && self.handover_count
-                            >= self
-                                .handover_capacity
-                                .ok_or(Error::InvalidState)?
-                                .max_transitions()))
+                        && self.handover_count >= self.installed_transition_allowance()))
             {
                 return Err(Error::CapacityExhausted);
             }
@@ -329,11 +368,7 @@ impl LocalState {
             || t.target.tag.effective_height <= t.old.tag.effective_height
             || !t.old.contains_signer(signer)
             || cut == 0
-            || self.handover_count
-                >= self
-                    .handover_capacity
-                    .ok_or(Error::InvalidState)?
-                    .max_transitions()
+            || self.handover_count >= self.installed_transition_allowance()
         {
             return Err(Error::InvalidState);
         }
@@ -650,6 +685,90 @@ mod completion_capacity_tests {
             .verify(&context, roster)
             .unwrap()
     }
+    #[test]
+    fn s08_operational_allowance_preserves_legacy_capacity_and_refuses_fifteenth() {
+        use crate::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_permit_bytes,
+        };
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+        let (_, _, keys, roster) = fixture();
+        let original = permit.original_context();
+        let context = Context {
+            network: original.network,
+            config: original.config,
+            profile: original.profile,
+        };
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        state.enable_handover().unwrap();
+        assert!(
+            state
+                .install_operational_extension(permit.clone(), original.genesis)
+                .is_err()
+        );
+        state.handover_count = 8;
+        let mut crossed = state.clone();
+        assert!(
+            crossed
+                .install_operational_extension(permit.clone(), [2; 32])
+                .is_err()
+        );
+        state
+            .install_operational_extension(permit.clone(), original.genesis)
+            .unwrap();
+        state
+            .install_operational_extension(permit.clone(), original.genesis)
+            .unwrap();
+        assert_eq!(state.handover_capacity(), Some(Capacity::Legacy));
+        assert_eq!(state.installed_transition_allowance(), 14);
+        // COMPONENT: seed the retained count with fresh fixture keys; no r2
+        // signing history or real activation is claimed by this limit test.
+        let target = Roster::from_weighted_keys(
+            &keys
+                .iter()
+                .zip([10, 70, 10, 10])
+                .map(|(key, power)| (key.verifying_key().to_bytes(), power))
+                .collect::<Vec<_>>(),
+            2,
+            [10; 32],
+        )
+        .unwrap();
+        let transition = Transition::new(context, &roster, &target, [14; 32]).unwrap();
+        let mut ninth = state.clone();
+        ninth.transition_authority(&target).unwrap();
+        let projection = ninth
+            .seal_handover_with_capacity(&transition, 0, 1, Capacity::Legacy)
+            .unwrap();
+        let mut report = handover::Report {
+            transition: transition.clone(),
+            signer: 0,
+            cut: 1,
+            projection,
+            dependencies: vec![],
+            signature: [0; 64],
+        };
+        report.signature = keys[0]
+            .sign(&report.statement_with_capacity(Capacity::Legacy).unwrap())
+            .to_bytes();
+        let raw = report.encode_with_capacity(Capacity::Legacy).unwrap();
+        let decoded = handover::Report::decode_with_capacity(&raw, Capacity::Legacy).unwrap();
+        decoded
+            .verify_with_capacity(&roster, &target, Capacity::Legacy)
+            .unwrap();
+        let mut fifteenth = state.clone();
+        fifteenth.handover_count = 14;
+        fifteenth.transition_authority(&target).unwrap();
+        assert_eq!(
+            fifteenth.seal_handover_with_capacity(&transition, 0, 1, Capacity::Legacy),
+            Err(Error::InvalidState)
+        );
+        state.handover_count = 13;
+        assert_eq!(state.reserve(&facts(940)), Ok(Outcome::NewIntent));
+        state.handover_count = 14;
+        assert_eq!(state.reserve(&facts(941)), Err(Error::CapacityExhausted));
+        assert_eq!(state.reserve(&facts(940)), Ok(Outcome::ExistingIntent));
+    }
+
     #[test]
     fn selected_s06_is_immutable_and_fresh_admission_uses_fifty() {
         let (legacy, context, _keys, roster) = fixture();

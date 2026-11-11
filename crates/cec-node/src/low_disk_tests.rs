@@ -573,6 +573,8 @@ async fn case(readiness_handoff: bool) -> TestResult {
         metrics_authorization: "Bearer local-component-unused".to_owned(),
         run_id: config.anchor_sync.run_id.clone(),
         provenance: health::provenance()?,
+        #[cfg(feature = "pndr-local-network-candidate")]
+        operational_launch: None,
         database: config.database.clone(),
         minimum_free_disk_bytes: if readiness_handoff { 1 } else { minimum },
         anchor_sync: crate::anchor_sync::Shared::new()?,

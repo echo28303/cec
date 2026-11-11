@@ -344,7 +344,7 @@ impl State {
                 || self.config.local_profile == financial_handover_core_profile()
                 || self.config.reserve_capture())
             || self.blocks.contains_key(&height)
-            || self.blocks.len() >= MAX_BLOCKS
+            || self.blocks.len() >= self.max_native_height() as usize
         {
             return Err(Reject::Authorization);
         }
@@ -515,7 +515,7 @@ impl State {
             || (seconds, nanos) < (self.seconds, self.nanos)
             || block == [0; 32]
             || evidence_hash == [0; 32]
-            || self.blocks.len() >= MAX_BLOCKS
+            || self.blocks.len() >= self.max_native_height() as usize
         {
             return Err(Reject::Context);
         }

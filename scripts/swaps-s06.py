@@ -249,7 +249,7 @@ class Journey(native.Journey):
             authority = bytes.fromhex(window)
             need(len(authority) == 40,'S06_WINDOW_AUTHORITY_TAG')
             self.fee_height = int.from_bytes(authority[:8],'little')-1
-            need(0 < self.fee_height < 4096,'S06_WINDOW_REFERENCE')
+            need(0 < self.fee_height < self.native_height_bounds()[0],'S06_WINDOW_REFERENCE')
             # Handover assembly uses validated genesis and signed reports/ACKs.
             # Keep history catch-up before the window to leave time for final ESCAPE.
             def wait_current(label,financial):
@@ -292,7 +292,7 @@ class Journey(native.Journey):
 
     def step(self,name,height=None,release=False,completed_without_ready=False,**extra):
         target = max(1,self.height()-1) if height is None else height
-        need(0 < target < 4095,'S06_FINITE_CUT')
+        need(0 < target < self.native_height_bounds()[1],'S06_FINITE_CUT')
         self.until(self.height,lambda h:h>target,'S06_SIGNED_SUCCESSOR',seconds=240)
         self.history(target+1); self.start_recovery_history(target+1)
         def ready(deadline):

@@ -727,7 +727,7 @@ pub(super) fn coverage(
     until: u64,
 ) -> Result<p::Id> {
     if !enabled(driver) {
-        return driver.coverage_digest(global, until);
+        return driver.coverage_digest(global, command, until);
     }
     let registration = driver
         .aggregate_routes
@@ -739,7 +739,7 @@ pub(super) fn coverage(
     bytes.extend(global);
     for (route, child) in registration.children {
         let coverage = with_route(driver, route, Some(registration.command), |driver| {
-            driver.coverage_digest(child, until)
+            driver.coverage_digest(child, registration.command, until)
         })?;
         bytes.extend(route);
         bytes.extend(child);

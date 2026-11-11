@@ -3925,6 +3925,53 @@ impl PndrOwnerBackend {
             }
             None
         };
+        if let Some(operational) = &row.operational_completion {
+            // The original outbox/C/N/locks and complete predecessor lineage
+            // above remain mandatory. Only the new contained time is selected.
+            if retained.is_none() || protected.is_none() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let selected = claim_continuation::load_selected_operational_runtime()?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let current = self
+                .wallet
+                .store
+                .pndr_swap_operational_completion(&row.native_command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if &current != operational {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            self.wallet.store.check_operational_completion_current(
+                &current,
+                &mut self.view,
+                &selected.permit,
+            )?;
+            let grant = &current.completion;
+            let claim = selected.permit.original_claim();
+            let trade = self.wallet.store.swap_trade(&row.trade)?;
+            let previous = row.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+            if grant.authority != self.recovered_monitor_authority()?
+                || grant.local_remaining().is_none()
+                || self
+                    .config
+                    .observation_deadline
+                    .is_none_or(|d| d <= Instant::now())
+                || row.native_command != claim.native_command
+                || row.policy.command != claim.command
+                || row.trade != claim.trade
+                || trade.escrow != claim.escrow
+                || trade.consumption != claim.consumption
+                || previous.fee_nullifier != claim.fee_nullifier
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            self.config
+                .swap_original_continuation
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .operational_s08_clock(&current)?;
+            return Ok(());
+        }
         let grant = row
             .retained_completion
             .as_ref()

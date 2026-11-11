@@ -669,6 +669,7 @@ pub struct Ledger {
     // Process-local authority, never decoded from state or public exports.
     evidence_verifier: Option<Arc<evidence_verifier::EvidenceVerifier>>,
     state: State,
+    operational_extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
 }
 
 /// Independently checked offers for one proposal, inseparably paired with their
@@ -1114,8 +1115,66 @@ impl Ledger {
                 bundles: genesis_bytes.to_vec(),
             }),
             evidence_verifier: None,
+            operational_extension: None,
             state,
         })
+    }
+    /// Attach checked historical DATA without changing the original genesis or state.
+    pub fn with_operational_extension(
+        mut self,
+        extension: cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<Self> {
+        let c = extension.original_context();
+        use sha2::{Digest, Sha256};
+        let descriptor_sha: Id = Sha256::digest(self.descriptor.bytes()).into();
+        if !extension.matches_context(
+            self.context.network,
+            self.context.config,
+            self.context.profile,
+            self.genesis_hash,
+        ) || descriptor_sha != c.descriptor_sha256
+            || crate::descriptor_digest(self.descriptor.bytes()) != c.descriptor_identity
+            || self.descriptor.native_genesis_sha() != Some(extension.engine_genesis_sha256())
+            || *self.descriptor.nam_genesis().context() != c.nam.operation_context()
+            || self
+                .operational_extension
+                .as_ref()
+                .is_some_and(|old| old != &extension)
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        self.operational_extension = Some(extension);
+        Ok(self)
+    }
+    pub fn operational_extension(
+        &self,
+    ) -> Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
+        self.operational_extension.as_ref()
+    }
+    /// The anchor is checked before arming; its bytes remain the old encoding.
+    pub fn arm_operational_extension(
+        &mut self,
+        extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<()> {
+        if self.operational_extension.as_ref() != Some(extension)
+            || self.height() != extension.anchor().height
+            || self.state_hash() != extension.anchor().state_hash
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        let staking = self
+            .state
+            .staking
+            .as_mut()
+            .ok_or(LedgerError::PublicStateCorrupt)?;
+        let before = staking.encode().map_err(LedgerError::Staking)?;
+        staking
+            .arm_operational_extension(extension)
+            .map_err(LedgerError::Staking)?;
+        if staking.encode().map_err(LedgerError::Staking)? != before {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        Ok(())
     }
     /// Bind the pinned evidence verifier to this exact component genesis.
     pub fn bind_evidence_verifier(

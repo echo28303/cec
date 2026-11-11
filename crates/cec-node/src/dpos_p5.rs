@@ -267,6 +267,9 @@ async fn control_for_profile(
     };
     // This allowlist reaches no swap, recovery, arbitrary signing or store setter.
     // Handover/history traffic deliberately does not call financial readiness.
+    if !matches!(&action, Action::Status {} | Action::CandidateStatus { .. }) {
+        node.require_operational_clock()?;
+    }
     let install_action = matches!(&action, Action::Install { .. });
     match action {
         Action::LearnReservation { payment_b64, reservation_b64 } => {
@@ -280,12 +283,19 @@ async fn control_for_profile(
         }
         Action::Status {} => node.read(move |node| {
             let status = node.writer.financial_handover_status().map_err(error::store)?;
+            let extension = node.writer.operational_extension().map_err(error::store)?;
+            let operational_extension = extension.as_ref().map(|extension| json!({
+                "permit_digest_hex":hex::encode(extension.identity()),
+                "max_handovers":extension.max_handovers(),
+                "max_native_height":extension.max_native_height(),
+                "monitor_max_height":extension.monitor_max_height()}));
             let pending = node.writer.pending_financial_transition().map_err(error::store)?;
             let pending_transition_b64 = pending.as_ref().map(|t| t.encode().map(|raw| cec_api::encode(&raw))).transpose().map_err(error::core)?;
             let pending_transition_id_hex = pending.as_ref().map(|t| t.id().map(hex::encode)).transpose().map_err(error::core)?;
             let tag = |tag: Option<cec_core::certificate::AuthorityTag>| tag.map(|tag| hex::encode(tag.encode()));
             Ok(json!({"consensus_ready":node.ready.load(std::sync::atomic::Ordering::Acquire),
-                "financial_ready":status.ready,"effective_authority_hex":tag(status.effective),
+                "financial_ready":status.ready,"operational_extension":operational_extension,
+                "effective_authority_hex":tag(status.effective),
                 "financial_authority_hex":tag(status.financial),"sealed":status.sealed,
                 "pending_transition_b64":pending_transition_b64,"pending_transition_id_hex":pending_transition_id_hex,
                 "installed_root_hex":status.installed.map(hex::encode),"reserved_journal_bytes":status.reserved_journal_bytes,"max_journal_bytes":status.max_journal_bytes,

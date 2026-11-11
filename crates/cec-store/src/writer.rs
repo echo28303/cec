@@ -287,6 +287,13 @@ struct State {
     reference_records: bool,
     integrity_halt: bool,
     financial: FinancialState,
+    operational_clock: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock>,
+    // Component-only injection: no synthetic r2 activation or signing authority.
+    #[cfg(test)]
+    emission_clock_probe: Option<(
+        cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+        cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
+    )>,
 }
 struct Inner {
     store: Store,
@@ -814,6 +821,9 @@ impl State {
             reference_records: false,
             integrity_halt: false,
             financial,
+            operational_clock: None,
+            #[cfg(test)]
+            emission_clock_probe: None,
         })
     }
     fn vote_permitted(&self, phase: Phase, tx: Id) -> bool {
@@ -906,6 +916,43 @@ impl State {
         }
         Ok(())
     }
+    fn operational_extension_delta(
+        &self,
+        extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<u64, StoreError> {
+        let anchor = extension.anchor();
+        let checkpoint = self
+            .checkpoints
+            .get(&anchor.height)
+            .ok_or(StoreError::Integrity)?;
+        if self.ledger.operational_extension() != Some(extension)
+            || self.ledger.height() != anchor.height
+            || self.ledger.state_hash() != anchor.state_hash
+            || !checkpoint.committed
+            || checkpoint.engine_block_hash != anchor.block_hash
+            || checkpoint.previous_hash != anchor.header_app_hash
+            || self.local.completed_handovers()
+                != cec_core::pndr_swaps_s08_extension::PRIOR_HANDOVERS
+            || self.local.operational_extension().is_some()
+            || !self.staged.is_empty()
+            || self.financial.pending_transition()?.is_some()
+        {
+            return Err(StoreError::Integrity);
+        }
+        let old_remaining = (self.local.installed_transition_allowance() as usize)
+            .checked_sub(self.financial.releases.len())
+            .ok_or(StoreError::Integrity)?;
+        let old = financial_handover::financial_headroom(&self.ledger, old_remaining)?;
+        let mut extended = self.ledger.as_ref().clone();
+        extended.arm_operational_extension(extension)?;
+        let remaining = (extension.max_handovers() as usize)
+            .checked_sub(self.financial.releases.len())
+            .ok_or(StoreError::Integrity)?;
+        financial_handover::financial_headroom(&extended, remaining)?
+            .checked_sub(old)
+            .filter(|v| *v > 0)
+            .ok_or(StoreError::Integrity)
+    }
     fn apply(
         &mut self,
         crypto: &NativeCrypto,
@@ -941,6 +988,41 @@ impl State {
         let mut records = Vec::new();
         let mut outcome = None;
         match event {
+            Event::OperationalExtension {
+                permit,
+                additional_credit,
+                selection,
+                clock,
+            } => {
+                let extension =
+                    cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(
+                        permit,
+                    )?;
+                let checked_clock = extension.verify_clock_binding(clock, *selection)?;
+                let delta = self.operational_extension_delta(&extension)?;
+                if delta != *additional_credit {
+                    return Err(StoreError::Integrity);
+                }
+                Arc::make_mut(&mut self.ledger).arm_operational_extension(&extension)?;
+                self.local
+                    .install_operational_extension(extension.clone(), self.ledger.genesis_hash())?;
+                self.operational_clock = Some(checked_clock);
+                self.financial.credit = self
+                    .financial
+                    .credit
+                    .checked_add(delta)
+                    .ok_or(StoreError::Limit)?;
+                records.push(Record::new(
+                    "meta",
+                    b"swaps-s08-operational-extension",
+                    permit.clone(),
+                ));
+                records.push(Record::new(
+                    "meta",
+                    b"swaps-s08-operational-reservation",
+                    delta.to_le_bytes(),
+                ));
+            }
             Event::Initialize(b) => {
                 if seq != 1 || b != self.initialization.as_ref() {
                     return Err(StoreError::Integrity);
@@ -1671,6 +1753,20 @@ impl Inner {
         }
         Ok(())
     }
+    fn check_operational_clock(&self) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if let Some((extension, clock)) = &self.state.emission_clock_probe {
+            clock.check_live(extension)?;
+        }
+        if let Some(extension) = self.state.local.operational_extension() {
+            self.state
+                .operational_clock
+                .as_ref()
+                .ok_or(StoreError::Configuration)?
+                .check_live(extension)?;
+        }
+        Ok(())
+    }
     fn persist(
         &mut self,
         crypto: &NativeCrypto,
@@ -1679,6 +1775,17 @@ impl Inner {
     ) -> Result<Option<Outcome>, StoreError> {
         if self.failed {
             return Err(StoreError::SigningHalted);
+        }
+        self.check_operational_clock()?;
+        if let Event::OperationalExtension {
+            permit,
+            selection,
+            clock,
+            ..
+        } = &event
+        {
+            cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(permit)?
+                .check_live_clock(clock, *selection)?;
         }
         let metrics = Arc::clone(&self.metrics);
         metrics.increment(Counter::PersistStateCloneCalls);
@@ -1699,6 +1806,13 @@ impl Inner {
             self.check_new_intent()?;
         }
 
+        self.check_operational_clock()?;
+        if let Some(extension) = next.local.operational_extension() {
+            next.operational_clock
+                .as_ref()
+                .ok_or(StoreError::Integrity)?
+                .check_live(extension)?;
+        }
         let result = (|| {
             #[cfg(test)]
             self.hit(crate::tests::Point::BeforePrepare)?;
@@ -1756,6 +1870,7 @@ impl Inner {
         phase: Phase,
         tx: Id,
     ) -> Result<VoteOutcome, StoreError> {
+        self.check_operational_clock()?;
         if self.state.terminal_fenced() {
             return Ok(VoteOutcome::SafetyHalt);
         }
@@ -1808,6 +1923,7 @@ impl Inner {
         let statement = &approved[6..];
         #[cfg(test)]
         self.hit(crate::tests::Point::BeforeSign)?;
+        self.check_operational_clock()?;
         let vote = Vote {
             phase,
             tx,
@@ -1972,6 +2088,60 @@ impl DurableWriter {
             resources,
             nam_s10_optional_height: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+    pub fn open_nam_with_operational_extension(
+        config: WriterConfig,
+        genesis: Ledger,
+        resources: WriterResourceLimits,
+        extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
+    ) -> Result<Self, StoreError> {
+        let genesis = if let Some(extension) = extension {
+            genesis.with_operational_extension(extension)?
+        } else {
+            genesis
+        };
+        Self::open_nam_with_limits(config, genesis, resources)
+    }
+    pub fn operational_extension(
+        &self,
+    ) -> Result<Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>, StoreError>
+    {
+        Ok(self.lock()?.state.local.operational_extension().cloned())
+    }
+    pub fn activate_operational_extension(
+        &self,
+        extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+        clock: &[u8],
+        selection: Id,
+    ) -> Result<(), StoreError> {
+        let clock = extension.verify_live_clock(clock, selection)?;
+        let mut g = self.lock()?;
+        if g.resources.max_journal_bytes != cec_core::pndr_swaps_s08_extension::JOURNAL_MAX_BYTES {
+            return Err(StoreError::Configuration);
+        }
+        if let Some(current) = g.state.local.operational_extension() {
+            if current != extension {
+                return Err(StoreError::Integrity);
+            }
+            if g.state.operational_clock.as_ref() != Some(&clock) {
+                return Err(StoreError::Integrity);
+            }
+            return Ok(());
+        }
+        let delta = g.state.operational_extension_delta(extension)?;
+        // Actual batch size plus unchanged credit and its additive extension are
+        // checked by persist before the guarded append.
+        g.persist(
+            &self.crypto,
+            Event::OperationalExtension {
+                permit: extension.canonical_bytes().to_vec(),
+                additional_credit: delta,
+                selection,
+                clock: clock.canonical_bytes().to_vec(),
+            },
+            None,
+        )?;
+        Ok(())
     }
     pub fn open_nam(config: WriterConfig, genesis: Ledger) -> Result<Self, StoreError> {
         Self::open_nam_with_limits(config, genesis, WriterResourceLimits::default())
@@ -2995,6 +3165,14 @@ mod authority_signing_tests {
     #[test]
     #[ignore = "genuine current artifacts, real authority certificates and durable signing/reopen"]
     fn authority_supersession_retires_saved_unsigned_and_signed_votes() {
+        authority_response_case(false);
+    }
+    #[test]
+    #[ignore = "genuine durable cached vote with injected checked expiry; no r2 activation"]
+    fn s08_expired_operational_clock_refuses_cached_and_delivered_signed_emission() {
+        authority_response_case(true);
+    }
+    fn authority_response_case(emission_only: bool) {
         let root = std::env::temp_dir().join(format!(
             "cec-s08-authority-{}-{}",
             std::process::id(),
@@ -3061,6 +3239,9 @@ mod authority_signing_tests {
         let genesis = Genesis::authenticate(&bytes, &trust).unwrap();
         let crypto = NativeCrypto::new();
         for signed in [false, true] {
+            if emission_only && !signed {
+                continue;
+            }
             let config = WriterConfig {
                 database: root.join(format!("db-{signed}")),
                 identity: root.join(format!("identity-{signed}")),
@@ -3116,7 +3297,68 @@ mod authority_signing_tests {
             let mut writer =
                 DurableWriter::create_nam(config.clone(), identity, initial.clone()).unwrap();
             if signed {
-                assert!(matches!(writer.reserve(&a).unwrap(), VoteOutcome::Vote(_)));
+                let pending = match writer.reserve(&a).unwrap() {
+                    VoteOutcome::Vote(vote) => vote,
+                    _ => panic!("expected actual durable vote"),
+                };
+                writer.validate_signed_vote_emission(&pending.vote).unwrap();
+                if emission_only {
+                    use cec_core::pndr_swaps_s08_extension::{
+                        CLOCK_SCHEMA, DECISION_SHA256, RUN_ROOT, VerifiedOperationalExtension,
+                        approved_permit_bytes,
+                    };
+                    let extension =
+                        VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap())
+                            .unwrap();
+                    let unix = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        - 9001;
+                    let selection = [53; 32];
+                    let raw = cj::encode(&json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+                        "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(extension.permit_sha256()),
+                        "boot_id":fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
+                        "started_monotonic_ns":1,"action_deadline_monotonic_ns":8_400_000_000_001u64,"deadline_monotonic_ns":9_000_000_000_001u64,
+                        "start_unix":unix,"action_deadline_unix":unix+8400,"deadline_unix":unix+9000,"budget_seconds":9000,"cleanup_reserve_seconds":600})).unwrap();
+                    let expired = extension.verify_clock_binding(&raw, selection).unwrap();
+                    let before = writer
+                        .lock()
+                        .unwrap()
+                        .state
+                        .votes
+                        .get(&(pending.vote.phase, pending.vote.tx))
+                        .unwrap()
+                        .clone();
+                    writer.lock().unwrap().state.emission_clock_probe =
+                        Some((extension.clone(), expired.clone()));
+                    assert!(matches!(
+                        writer.validate_signed_vote_emission(&pending.vote),
+                        Err(StoreError::Core(cec_core::Error::InvalidAuthorization))
+                    ));
+                    writer.lock().unwrap().state.emission_clock_probe = None;
+                    writer.mark_delivered(pending.id).unwrap();
+                    writer.validate_signed_vote_emission(&pending.vote).unwrap();
+                    writer.lock().unwrap().state.emission_clock_probe = Some((extension, expired));
+                    assert!(matches!(
+                        writer.validate_signed_vote_emission(&pending.vote),
+                        Err(StoreError::Core(cec_core::Error::InvalidAuthorization))
+                    ));
+                    let retained = writer
+                        .lock()
+                        .unwrap()
+                        .state
+                        .votes
+                        .get(&(pending.vote.phase, pending.vote.tx))
+                        .unwrap()
+                        .clone();
+                    assert_eq!(retained.vote, before.vote);
+                    assert!(retained.delivered);
+                    writer.lock().unwrap().state.emission_clock_probe = None;
+                    writer.validate_signed_vote_emission(&pending.vote).unwrap();
+                    drop(writer);
+                    continue;
+                }
             } else {
                 writer.inject(crate::tests::Fault {
                     point: crate::tests::Point::BeforeSign,
@@ -3222,5 +3464,447 @@ mod fee_completion_relay_tests {
         group.publish = Some(vec![3]);
         assert!(automatic_checkpoint_receipt(&group.encode().unwrap()).unwrap());
         assert!(automatic_checkpoint_receipt(b"ordinary authenticated receipt").unwrap());
+    }
+}
+
+/// Explicitly opted-in stopped-history COPY validation. It never launches a
+/// service, signs a vote, opens the original database, or creates a run clock.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod operational_copy_tests {
+    use super::*;
+    use cec_core::{
+        cj,
+        pndr_swaps_s08_extension::{self as extension, VerifiedOperationalExtension},
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::{Read, Write},
+        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        path::Path,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    fn hash_file(path: &Path, limit: Option<u64>) -> Id {
+        let mut file = fs::File::open(path)
+            .unwrap()
+            .take(limit.unwrap_or(u64::MAX));
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            let length = file.read(&mut buffer).unwrap();
+            if length == 0 {
+                break;
+            }
+            hash.update(&buffer[..length]);
+        }
+        hash.finalize().into()
+    }
+    fn inventory(path: &Path, root: &Path, result: &mut BTreeMap<PathBuf, (u64, u32, Id)>) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                inventory(&entry.unwrap().path(), root, result);
+            }
+        } else {
+            assert!(metadata.is_file());
+            result.insert(
+                path.strip_prefix(root).unwrap().to_owned(),
+                (
+                    metadata.len(),
+                    metadata.permissions().mode(),
+                    hash_file(path, None),
+                ),
+            );
+        }
+    }
+    fn source_inventory(root: &Path) -> BTreeMap<PathBuf, (u64, u32, Id)> {
+        let mut result = BTreeMap::new();
+        for relative in [
+            "native/app-state.json",
+            "native/engine-genesis.json",
+            "native/pndr-local-authorization.json",
+            "native/validators/v000/identity",
+            "native/validators/v000/cec-data",
+        ] {
+            inventory(&root.join(relative), root, &mut result);
+        }
+        result
+    }
+    fn copy_private(source: &Path, target: &Path) {
+        let metadata = fs::symlink_metadata(source).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        if metadata.is_dir() {
+            fs::DirBuilder::new().mode(0o700).create(target).unwrap();
+            for entry in fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                copy_private(&entry.path(), &target.join(entry.file_name()));
+            }
+        } else {
+            assert!(metadata.is_file());
+            let mut input = fs::File::open(source).unwrap();
+            let mut output = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(target)
+                .unwrap();
+            fs::set_permissions(target, fs::Permissions::from_mode(0o600)).unwrap();
+            std::io::copy(&mut input, &mut output).unwrap();
+            output.flush().unwrap();
+            output.sync_all().unwrap();
+            let copied = output.metadata().unwrap();
+            assert_ne!(
+                (metadata.dev(), metadata.ino()),
+                (copied.dev(), copied.ino())
+            );
+        }
+    }
+    fn unix_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+    fn fixture_clock(permit: &VerifiedOperationalExtension, selection: Id) -> serde_json::Value {
+        // Leave 120 seconds for the unsigned append/idempotence checks; full
+        // historical reopen then exercises an actually expired persisted clock.
+        let uptime = fs::read_to_string("/proc/uptime").unwrap();
+        let uptime = uptime.split_whitespace().next().unwrap();
+        let (seconds, fraction) = uptime.split_once('.').unwrap();
+        let mono = seconds.parse::<u64>().unwrap() * 1_000_000_000
+            + fraction.parse::<u64>().unwrap() * 10u64.pow(9 - fraction.len() as u32);
+        let start = mono
+            .checked_sub(8280 * 1_000_000_000)
+            .expect("fixture needs existing boot longer than 8280 seconds");
+        let unix = unix_now() - 8280;
+        serde_json::json!({"schema":extension::CLOCK_SCHEMA,"root":extension::RUN_ROOT,
+            "owner_decision_sha256":extension::DECISION_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
+            "started_monotonic_ns":start,"action_deadline_monotonic_ns":start+8_400_000_000_000u64,
+            "deadline_monotonic_ns":start+9_000_000_000_000u64,"start_unix":unix,
+            "action_deadline_unix":unix+8400,"deadline_unix":unix+9000,"budget_seconds":9000,"cleanup_reserve_seconds":600})
+    }
+    fn genesis(copy: &Path, permit: &VerifiedOperationalExtension) -> Ledger {
+        let app: serde_json::Value =
+            serde_json::from_slice(&fs::read(copy.join("app-state.json")).unwrap()).unwrap();
+        let descriptor = hex::decode(app["network_descriptor_hex"].as_str().unwrap()).unwrap();
+        let nam = hex::decode(app["nam_genesis_hex"].as_str().unwrap()).unwrap();
+        let context = permit.original_context();
+        let trust = cec_ledger::InitializationTrust {
+            descriptor: context.descriptor_identity,
+            genesis: cec_nam::genesis::Trust {
+                artifact: hex::decode(
+                    "5be6c52cee0b441fc11f12b5339045a1b088b9584f1aa6a66e6afd9dfcc27f02",
+                )
+                .unwrap()
+                .try_into()
+                .unwrap(),
+                proof: context.nam.proof,
+                policy: context.nam.policy,
+            },
+        };
+        let crypto = NativeCrypto::new();
+        let artifacts = Arc::new(cec_nam::proof::Artifacts::derive().unwrap());
+        let mut ledger =
+            Ledger::initialize_nam(&crypto, artifacts, &descriptor, &nam, &trust).unwrap();
+        let binding = cec_ledger::native_context::NativeGenesisBinding::verify_bytes(
+            &fs::read(copy.join("engine-genesis.json")).unwrap(),
+            permit.engine_genesis_sha256(),
+            &ledger,
+        )
+        .unwrap();
+        ledger.bind_native_genesis(binding).unwrap();
+        ledger
+            .authorize_swaps_s08_local(
+                &fs::read(copy.join("pndr-local-authorization.json")).unwrap(),
+                permit.engine_genesis_sha256(),
+            )
+            .unwrap();
+        ledger
+    }
+    fn validate_copy(root: &Path, copy: &Path) {
+        let total = std::time::Instant::now();
+        eprintln!(
+            "S08_ACTIVATION_COPY clock_scope=ISOLATED_COPY_TEST_NOT_CONTINUATION stage=copy START"
+        );
+        for name in [
+            "app-state.json",
+            "engine-genesis.json",
+            "pndr-local-authorization.json",
+        ] {
+            copy_private(&root.join("native").join(name), &copy.join(name));
+        }
+        for name in ["identity", "cec-data"] {
+            copy_private(
+                &root.join("native/validators/v000").join(name),
+                &copy.join(name),
+            );
+        }
+        eprintln!(
+            "S08_ACTIVATION_COPY stage=copy END elapsed_seconds={:.3}",
+            total.elapsed().as_secs_f64()
+        );
+        let permit =
+            VerifiedOperationalExtension::verify(&extension::approved_permit_bytes().unwrap())
+                .unwrap();
+        let initial = genesis(copy, &permit);
+        let config = WriterConfig {
+            database: copy.join("cec-data"),
+            identity: copy.join("identity"),
+        };
+        let resources = WriterResourceLimits {
+            max_journal_bytes: extension::JOURNAL_MAX_BYTES,
+            ..Default::default()
+        };
+        // This is the complete ordinary private-history replay, not a public
+        // reconstruction or a copied application-state substitute.
+        eprintln!(
+            "S08_ACTIVATION_COPY stage=original-private-replay START elapsed_seconds={:.3}",
+            total.elapsed().as_secs_f64()
+        );
+        let writer = DurableWriter::open_nam_with_operational_extension(
+            config.clone(),
+            initial.clone(),
+            resources,
+            Some(permit.clone()),
+        )
+        .unwrap();
+        eprintln!(
+            "S08_ACTIVATION_COPY stage=original-private-replay END elapsed_seconds={:.3}",
+            total.elapsed().as_secs_f64()
+        );
+        let before = writer.snapshot().unwrap();
+        assert_eq!(before.height(), permit.anchor().height);
+        assert_eq!(before.state_hash(), permit.anchor().state_hash);
+        let staking_bytes = before.staking().unwrap().encode().unwrap();
+        let (sequence, credit, batches, delta) = {
+            let g = writer.lock().unwrap();
+            assert_eq!(g.state.local.completed_handovers(), 8);
+            assert!(g.state.local.operational_extension().is_none());
+            (
+                g.guard.committed_seq,
+                g.state.financial.credit,
+                g.guard.batches.len(),
+                g.state.operational_extension_delta(&permit).unwrap(),
+            )
+        };
+        assert!(delta > 0);
+        let journal = config.identity.join("cec-continuity.bin");
+        let prefix_length = fs::metadata(&journal).unwrap().len();
+        let prefix = hash_file(&journal, None);
+        let selection: Id =
+            Sha256::digest(b"UNSIGNED_ISOLATED_S08_ACTIVATION_COPY_TEST_ONLY").into();
+        let clock = fixture_clock(&permit, selection);
+        let raw_clock = cj::encode(&clock).unwrap();
+        // Actual capacity admission must refuse an unfunded append atomically.
+        writer.lock().unwrap().state.financial.credit = extension::JOURNAL_MAX_BYTES;
+        assert!(matches!(
+            writer.activate_operational_extension(&permit, &raw_clock, selection),
+            Err(StoreError::Busy)
+        ));
+        {
+            let mut g = writer.lock().unwrap();
+            assert_eq!(g.guard.committed_seq, sequence);
+            assert!(g.state.local.operational_extension().is_none());
+            g.state.financial.credit = credit;
+        }
+        eprintln!(
+            "S08_ACTIVATION_COPY stage=unsigned-activation START elapsed_seconds={:.3}",
+            total.elapsed().as_secs_f64()
+        );
+        writer
+            .activate_operational_extension(&permit, &raw_clock, selection)
+            .unwrap();
+        writer
+            .activate_operational_extension(&permit, &raw_clock, selection)
+            .unwrap();
+        {
+            let g = writer.lock().unwrap();
+            assert_eq!(g.guard.committed_seq, sequence + 1);
+            assert_eq!(g.guard.batches.len(), batches + 1);
+            assert_eq!(g.state.financial.credit, credit.checked_add(delta).unwrap());
+            assert_eq!(g.state.local.completed_handovers(), 8);
+            assert_eq!(g.state.local.installed_transition_allowance(), 14);
+            assert!(
+                g.guard
+                    .len()
+                    .unwrap()
+                    .checked_add(g.state.financial.credit)
+                    .unwrap()
+                    <= extension::JOURNAL_MAX_BYTES
+            );
+        }
+        let mut changed = clock.clone();
+        for field in [
+            "started_monotonic_ns",
+            "action_deadline_monotonic_ns",
+            "deadline_monotonic_ns",
+        ] {
+            changed[field] = (changed[field].as_u64().unwrap() + 1_000_000_000).into();
+        }
+        for field in ["start_unix", "action_deadline_unix", "deadline_unix"] {
+            changed[field] = (changed[field].as_u64().unwrap() + 1).into();
+        }
+        assert!(matches!(
+            writer.activate_operational_extension(
+                &permit,
+                &cj::encode(&changed).unwrap(),
+                selection
+            ),
+            Err(StoreError::Integrity)
+        ));
+        changed = clock.clone();
+        changed["selection_sha256"] = hex::encode([37; 32]).into();
+        assert!(matches!(
+            writer.activate_operational_extension(
+                &permit,
+                &cj::encode(&changed).unwrap(),
+                [37; 32]
+            ),
+            Err(StoreError::Integrity)
+        ));
+        let mut crossed: serde_json::Value =
+            serde_json::from_slice(permit.canonical_bytes()).unwrap();
+        crossed["anchor"]["state_hash"] = hex::encode([37; 32]).into();
+        assert!(VerifiedOperationalExtension::verify(&cj::encode(&crossed).unwrap()).is_err());
+        assert_eq!(writer.snapshot().unwrap().state_hash(), before.state_hash());
+        assert_eq!(
+            writer
+                .snapshot()
+                .unwrap()
+                .staking()
+                .unwrap()
+                .encode()
+                .unwrap(),
+            staking_bytes
+        );
+        assert_eq!(hash_file(&journal, Some(prefix_length)), prefix);
+        drop(writer);
+        let expires = clock["action_deadline_unix"].as_u64().unwrap();
+        loop {
+            let remaining = expires.saturating_add(1).saturating_sub(unix_now());
+            if remaining == 0 {
+                break;
+            }
+            eprintln!(
+                "S08_ACTIVATION_COPY stage=fixture-expiry-wait remaining_seconds={remaining}"
+            );
+            std::thread::sleep(Duration::from_secs(remaining.min(60)));
+        }
+        eprintln!(
+            "S08_ACTIVATION_COPY stage=expired-private-reopen START elapsed_seconds={:.3}",
+            total.elapsed().as_secs_f64()
+        );
+        // Replay uses only authenticated retained clock DATA. It must not ask
+        // that its old effect interval is still live while reopening history.
+        let writer = DurableWriter::open_nam_with_operational_extension(
+            config,
+            initial,
+            resources,
+            Some(permit.clone()),
+        )
+        .unwrap();
+        assert_eq!(writer.snapshot().unwrap().state_hash(), before.state_hash());
+        assert_eq!(
+            writer
+                .snapshot()
+                .unwrap()
+                .staking()
+                .unwrap()
+                .encode()
+                .unwrap(),
+            staking_bytes
+        );
+        {
+            let g = writer.lock().unwrap();
+            assert_eq!(g.guard.committed_seq, sequence + 1);
+            assert_eq!(g.state.financial.credit, credit + delta);
+            assert_eq!(
+                g.state
+                    .operational_clock
+                    .as_ref()
+                    .unwrap()
+                    .canonical_bytes(),
+                raw_clock
+            );
+        }
+        eprintln!(
+            "S08_ACTIVATION_COPY stage=expired-private-reopen END elapsed_seconds={:.3}",
+            total.elapsed().as_secs_f64()
+        );
+        assert!(permit.check_live_clock(&raw_clock, selection).is_err());
+        assert_eq!(writer.snapshot().unwrap().state_hash(), before.state_hash());
+        let vote = writer
+            .lock()
+            .unwrap()
+            .state
+            .votes
+            .values()
+            .next()
+            .expect("actual retained signed vote")
+            .vote
+            .clone();
+        assert!(matches!(
+            writer.validate_signed_vote_emission(&vote),
+            Err(StoreError::Core(cec_core::Error::InvalidAuthorization))
+        ));
+        assert!(
+            writer
+                .activate_operational_extension(&permit, &raw_clock, selection)
+                .is_err()
+        );
+        assert_eq!(hash_file(&journal, Some(prefix_length)), prefix);
+    }
+    #[test]
+    #[ignore = "explicit stopped r2 history COPY, about 5GiB disk plus complete replay twice; never signs"]
+    fn s08_actual_stopped_anchor_unsigned_activation_reopen_copy() {
+        let selected = std::env::var_os("CEC_S08_OPERATIONAL_COPY_ROOT")
+            .expect("explicit opt-in source root required");
+        let root = PathBuf::from(selected).canonicalize().unwrap();
+        assert_eq!(
+            root,
+            PathBuf::from(extension::RUN_ROOT).canonicalize().unwrap()
+        );
+        let original_clock = root.join("s08-operational-extension-started.json");
+        assert!(
+            !original_clock.exists(),
+            "original operational clock must remain absent"
+        );
+        eprintln!(
+            "S08_ACTIVATION_COPY clock_scope=ISOLATED_COPY_TEST_NOT_CONTINUATION stage=source-fingerprint START"
+        );
+        let original = source_inventory(&root);
+        eprintln!(
+            "S08_ACTIVATION_COPY stage=source-fingerprint END original_files={} original_bytes={}",
+            original.len(),
+            original.values().map(|row| row.0).sum::<u64>()
+        );
+        let mut random = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+        let copy = std::env::temp_dir().join(format!(
+            "cec-s08-unsigned-activation-copy-{}-{}",
+            std::process::id(),
+            hex::encode(random)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&copy).unwrap();
+        let result = std::panic::catch_unwind(|| validate_copy(&root, &copy));
+        assert!(
+            !original_clock.exists(),
+            "test must never create original operational clock"
+        );
+        eprintln!("S08_ACTIVATION_COPY stage=source-refingerprint START");
+        assert_eq!(
+            source_inventory(&root),
+            original,
+            "original stopped inputs changed"
+        );
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+        fs::remove_dir_all(&copy).unwrap();
+        eprintln!(
+            "S08_ACTIVATION_COPY clock_scope=ISOLATED_COPY_TEST_NOT_CONTINUATION status=PASS original_inputs_unchanged=true new_signatures=0 new_native_blocks=0"
+        );
     }
 }

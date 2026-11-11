@@ -1491,6 +1491,35 @@ impl ApplicationGenesis {
         }
         Ok(())
     }
+    /// Separately checked operational DATA. Attaching it does not change any
+    /// original descriptor, genesis ledger, profile or native authorization byte.
+    pub fn with_operational_extension(
+        mut self,
+        extension: cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<Self, BootstrapError> {
+        let context = self.ledger.context();
+        if self
+            .operational_extension()
+            .is_some_and(|prior| prior != &extension)
+            || !self.ledger.descriptor().swaps_s08_local()
+            || !extension.matches_context(
+                context.network,
+                context.config,
+                context.profile,
+                self.ledger.genesis_hash(),
+            )
+            || extension.engine_genesis_sha256() != self.engine_sha256
+        {
+            return Err(BootstrapError::Contract);
+        }
+        self.ledger = self.ledger.with_operational_extension(extension)?;
+        Ok(self)
+    }
+    pub fn operational_extension(
+        &self,
+    ) -> Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
+        self.ledger.operational_extension()
+    }
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }

@@ -183,6 +183,7 @@ pub struct State {
     // Immutable authenticated construction retained outside the mutable codec.
     genesis: Genesis,
     config: Config,
+    operational_extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
     binding: Id,
     pools: BTreeMap<Id, PoolAccount>,
     commitments: Vec<FieldBytes>,
@@ -435,12 +436,60 @@ impl State {
             transient_reserve_captures: BTreeMap::new(),
             transient_move_flows: BTreeMap::new(),
             transient_entry_units: BTreeMap::new(),
+            operational_extension: None,
         };
         if config.local_profile == s07_profile() {
             state.monetary = Some(state.initial_monetary_book()?);
         }
         state.validate()?;
         Ok(state)
+    }
+    pub fn operational_extension(
+        &self,
+    ) -> Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
+        self.operational_extension.as_ref()
+    }
+    pub fn max_native_height(&self) -> u64 {
+        self.operational_extension
+            .as_ref()
+            .map_or(MAX_BLOCKS as u64, |e| e.max_native_height())
+    }
+    pub fn arm_operational_extension(
+        &mut self,
+        extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<()> {
+        self.check_operational_extension_context(extension)?;
+        if let Some(old) = &self.operational_extension {
+            return if old == extension {
+                Ok(())
+            } else {
+                Err(Reject::Authorization)
+            };
+        }
+        if self.height != extension.anchor().height || self.in_progress.is_some() {
+            return Err(Reject::Authorization);
+        }
+        self.operational_extension = Some(extension.clone());
+        Ok(())
+    }
+    fn check_operational_extension_context(
+        &self,
+        extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<()> {
+        let expected = Config {
+            initial_height: 1,
+            protocol_minimum: 1_000_000,
+            trust_seconds: 86400,
+            evidence_seconds: 103680,
+            unbonding_seconds: 120960,
+            local_profile: cec_core::pndr_s28_capacity::SwapsS08Local::identity(),
+        };
+        if self.config != expected
+            || self.genesis.context() != &extension.original_context().nam.operation_context()
+        {
+            return Err(Reject::Authorization);
+        }
+        Ok(())
     }
     pub fn binding(&self) -> Id {
         self.binding
@@ -779,7 +828,7 @@ impl State {
         if self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()
             > MAX_CLAIMS
             || self.requests.len() + self.entries.len() > MAX_CLAIMS
-            || self.blocks.len() > MAX_BLOCKS
+            || self.blocks.len() > self.max_native_height() as usize
             || self.evidence.len() > MAX_CLAIMS
         {
             return Err(Reject::State);

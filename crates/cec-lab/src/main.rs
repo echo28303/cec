@@ -50,6 +50,12 @@ fn internal(args: &[String]) -> Result<serde_json::Value> {
         Some("__replay_identity") if args.len() == 4 => {
             cec_lab::replay_identity(Path::new(&args[1]), Path::new(&args[2]), args[3].parse()?)
         }
+        Some("__s08_operational_extension_prepare") if args.len() == 3 => {
+            cec_lab::prepare_s08_operational_extension(Path::new(&args[1]), Path::new(&args[2]))
+        }
+        Some("__s08_operational_extension_verify") if args.len() == 3 => {
+            cec_lab::verify_s08_operational_extension(Path::new(&args[1]), Path::new(&args[2]))
+        }
         Some("__replay") if args.len() == 4 => {
             cec_lab::replay(Path::new(&args[1]), Path::new(&args[2]), args[3].parse()?)
         }

@@ -3617,6 +3617,196 @@ fn swaps_s08_c1_authority_correction_keeps_primary_and_other_roles() {
     }
 }
 
+fn swaps_s08_operational_selection(
+    root: &Path,
+) -> Check<
+    Option<(
+        cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+        Value,
+    )>,
+> {
+    let Some(permit_path) = std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION") else {
+        need(
+            std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").is_none()
+                && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").is_none(),
+            "S08_EXTENSION_COMPLETE_SELECTION",
+        )?;
+        return Ok(None);
+    };
+    need(
+        cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+            && Path::new(&permit_path) == root.join("s08-operational-extension-permit.json")
+            && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
+                == Some(
+                    root.join("s08-operational-extension-selection.json")
+                        .as_os_str(),
+                ),
+        "S08_EXTENSION_EXACT_SELECTION",
+    )?;
+    let raw = read(
+        &root.join("s08-operational-extension-selection.json"),
+        1 << 20,
+    )?;
+    let selected = ck(
+        cec_core::cj::parse_unique(&raw, 1 << 20),
+        "S08_EXTENSION_SELECTION_JSON",
+    )?;
+    ck(
+        cec_core::cj::exact_fields(
+            &selected,
+            &[
+                "schema",
+                "root",
+                "owner_decision_sha256",
+                "permit",
+                "roles",
+                "node",
+                "generator",
+                "source_head",
+                "stopped_reconciliation_sha256",
+            ],
+        ),
+        "S08_EXTENSION_SELECTION_FIELDS",
+    )?;
+    need(
+        selected["schema"] == "cec-swaps-s08-operational-extension-selection-v1"
+            && selected["root"].as_str() == root.to_str()
+            && selected["owner_decision_sha256"]
+                == cec_core::pndr_swaps_s08_extension::DECISION_SHA256,
+        "S08_EXTENSION_SELECTION_CONTEXT",
+    )?;
+    let permit: PinnedFile = ck(
+        serde_json::from_value(selected["permit"].clone()),
+        "S08_EXTENSION_PERMIT_PIN",
+    )?;
+    need(
+        permit.path == Path::new(&permit_path),
+        "S08_EXTENSION_PERMIT_PATH",
+    )?;
+    let token = ck(
+        cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&ck(
+            permit.private_bytes(131072),
+            "S08_EXTENSION_PERMIT_BYTES",
+        )?),
+        "S08_EXTENSION_PERMIT",
+    )?;
+    let decision = read(
+        &root.join("protected-claim-operational-extension-owner-decision.json"),
+        131072,
+    )?;
+    need(
+        hex::encode(Sha256::digest(decision))
+            == cec_core::pndr_swaps_s08_extension::DECISION_SHA256,
+        "S08_EXTENSION_OWNER_DECISION",
+    )?;
+    Ok(Some((token, selected)))
+}
+fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check<bool> {
+    let Some((_, selected)) = swaps_s08_operational_selection(root)? else {
+        return Ok(false);
+    };
+    let file: PinnedFile = ck(
+        serde_json::from_value(selected["roles"].clone()),
+        "S08_EXTENSION_ROLES_PIN",
+    )?;
+    let bytes = ck(file.private_bytes(1 << 20), "S08_EXTENSION_ROLES_BYTES")?;
+    let chosen = ck(
+        cec_core::cj::parse_unique(&bytes, 1 << 20),
+        "S08_EXTENSION_ROLES_JSON",
+    )?;
+    let before = roles.as_object().ok_or("S08_EXTENSION_PRIOR_ROLES")?;
+    let after = chosen.as_object().ok_or("S08_EXTENSION_ROLES")?;
+    need(
+        after.keys().all(|name| {
+            before.contains_key(name)
+                || matches!(
+                    name.as_str(),
+                    "wallet" | "node" | "generator" | "_build_metadata"
+                )
+        }) && chosen["verifier"] == roles["verifier"]
+            && before.iter().all(|(name, previous)| {
+                after.get(name).is_some_and(|current| {
+                    matches!(
+                        name.as_str(),
+                        "wallet_test"
+                            | "wallet"
+                            | "supplemental_verifier"
+                            | "provider"
+                            | "current_discovery"
+                    ) || current == previous
+                })
+            })
+            && ["node", "generator"]
+                .iter()
+                .all(|name| chosen[*name] == selected[*name]),
+        "S08_EXTENSION_RETAINED_ROLES",
+    )?;
+    let metadata = chosen
+        .get("_build_metadata")
+        .and_then(Value::as_object)
+        .ok_or("S08_EXTENSION_BUILD_METADATA")?;
+    for name in ["runtime_build", "worker_build", "supplemental_build"] {
+        hash(
+            metadata
+                .get(name)
+                .and_then(Value::as_str)
+                .ok_or("S08_EXTENSION_BUILD_ID")?,
+        )?;
+    }
+    need(
+        chosen["provider"] == chosen["current_discovery"]
+            && chosen["provider"] != roles["provider"]
+            && chosen["current_discovery"] != roles["current_discovery"]
+            && chosen["_build_metadata"]["compiled_contents_equal_committed_head"]
+                == selected["source_head"]
+            && [
+                "wallet_test",
+                "wallet",
+                "supplemental_verifier",
+                "provider",
+                "current_discovery",
+                "node",
+                "generator",
+            ]
+            .iter()
+            .all(|name| {
+                chosen["_build_metadata"]["selected_role_sha256"][*name]
+                    == chosen[*name]["sha256_hex"]
+            }),
+        "S08_EXTENSION_QUALIFIED_WORKER_BUILD",
+    )?;
+    for name in [
+        "wallet_test",
+        "wallet",
+        "supplemental_verifier",
+        "provider",
+        "node",
+        "generator",
+    ] {
+        let pin: PinnedFile = ck(
+            serde_json::from_value(chosen[name].clone()),
+            "S08_EXTENSION_ACTUAL_ROLE",
+        )?;
+        ck(pin.worker(), "S08_EXTENSION_ACTUAL_ROLE")?;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let actual = ck(
+        std::fs::metadata(ck(std::env::current_exe(), "S08_EXTENSION_SELF")?),
+        "S08_EXTENSION_SELF",
+    )?;
+    let expected: PinnedFile = ck(
+        serde_json::from_value(chosen["wallet_test"].clone()),
+        "S08_EXTENSION_SDK",
+    )?;
+    let expected = ck(std::fs::metadata(&expected.path), "S08_EXTENSION_SDK")?;
+    need(
+        actual.dev() == expected.dev() && actual.ino() == expected.ino(),
+        "S08_EXTENSION_ACTUAL_SDK",
+    )?;
+    *roles = chosen;
+    Ok(true)
+}
+
 fn selected_initial_workers(root: &Path, native: &Path, input: &Value) -> Check<Value> {
     let mut roles = input["roles"].clone();
     let path = root.join("pre-enrollment-worker-selection.json");
@@ -4021,7 +4211,8 @@ impl Run {
         )?;
         let mut roles = selected_initial_workers(&root, &native, &input)?;
         select_archive_verifier(&root, &native, &input, &mut roles)?;
-        if !select_swaps_s08_protected_claim_workers(&root, &mut roles)?
+        if !select_swaps_s08_operational_workers(&root, &mut roles)?
+            && !select_swaps_s08_protected_claim_workers(&root, &mut roles)?
             && !select_swaps_s08_retained_completion_workers(&root, &mut roles)?
             && !select_swaps_s08_unit4_completion_workers(&root, &mut roles)?
             && !select_swaps_s08_unit4_workers(&root, &mut roles)?
@@ -4082,6 +4273,14 @@ impl Run {
             ),
             "CURRENT_GENESIS",
         )?;
+        let genesis = if let Some((extension, _)) = swaps_s08_operational_selection(&root)? {
+            ck(
+                genesis.with_operational_extension(extension),
+                "S08_EXTENSION_GENESIS",
+            )?
+        } else {
+            genesis
+        };
         if cec_core::pndr_dpos_s06_binding::VIEW_ROOTS
             .iter()
             .chain(cec_core::pndr_dpos_s06_binding::VIEW_INTEGRATED_ROOTS.iter())
@@ -4304,11 +4503,12 @@ impl Run {
             "discovery_key_cipher":pin(&owner.join(if change{"change-key.cipher"}else{"receive-key.cipher"}))?,
             "archive_worker":self.role("archive")?,"archive_verifier":self.role("verifier")?,"envelope_worker":self.role("envelope")?,"provider_worker":self.role("provider")?,"required_until":self.until()?});
         if !setup_mode && !change {
-            if let Some(current) = self
-                .input
-                .get("current_discovery")
-                .filter(|value| !value.is_null())
-            {
+            let current = if self.genesis.operational_extension().is_some() {
+                self.roles.get("current_discovery")
+            } else {
+                self.input.get("current_discovery")
+            };
+            if let Some(current) = current.filter(|value| !value.is_null()) {
                 let selected: PinnedFile = ck(
                     serde_json::from_value(current.clone()),
                     "CURRENT_DISCOVERY_PIN",
@@ -4482,7 +4682,32 @@ impl Run {
             "W03_S05_Q_OFFLINE_NO_FINANCIAL_CONFIG",
         )?;
         if self.restored_bob_selected() && n == 1 {
-            return self.recovery_config(target, change);
+            let mut config = self.recovery_config(target, change)?;
+            if self.swaps_s08_journey()
+                && std::env::var("CEC_SWAPS_S08_PHASE").as_deref()
+                    == Ok("operational-extension-continue")
+            {
+                need(
+                    swaps_s08_operational_selection(&self.root)?.is_some()
+                        && self.genesis.operational_extension().is_some()
+                        && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").as_deref()
+                            == Some(
+                                self.root
+                                    .join("s08-operational-extension-started.json")
+                                    .as_os_str(),
+                            ),
+                    "S08_EXTENSION_CONTINUE_SELECTED",
+                )?;
+                let path = self
+                    .root
+                    .join("restored/bob/swap-s08-operational-extension.json");
+                // The metadata-only initial query precedes publication. The
+                // ordinary Continue caller recomputes config after that write.
+                if path.exists() {
+                    config["swap_claim_continuation"] = json!(pin(&path)?);
+                }
+            }
+            return Ok(config);
         }
         let owner = self.owner(n);
         let c = self.genesis.ledger().context();

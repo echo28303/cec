@@ -59,12 +59,21 @@ pub struct Node {
     metrics_authorization: String,
     run_id: String,
     provenance: Value,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    operational_launch: Option<local_authorization::OperationalLaunch>,
     database: std::path::PathBuf,
     minimum_free_disk_bytes: u64,
     anchor_sync: Arc<anchor_sync::Shared>,
     p5_stage: Mutex<Option<dpos_p5::Staged>>,
 }
 impl Node {
+    pub(crate) fn require_operational_clock(&self) -> Result<()> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(selected) = &self.operational_launch {
+            selected.check_live()?;
+        }
+        Ok(())
+    }
     pub(crate) fn current_roster(&self) -> Result<cec_core::certificate::Roster> {
         let ledger = self.writer.snapshot().map_err(error::store)?;
         ledger
@@ -158,6 +167,7 @@ impl Node {
         Ok(())
     }
     pub fn require_ready(&self) -> Result<()> {
+        self.require_operational_clock()?;
         self.require_consensus_ready()?;
         if self.descriptor.dpos_native_financial()
             && !self
@@ -789,7 +799,16 @@ impl Node {
                 let payment_backlog = health::payment_backlog(snapshot.payment_backlog);
                 let financial = if node.descriptor.dpos_native_financial() {
                     let status = node.writer.financial_handover_status().map_err(error::store)?;
-                    json!({"ready":status.ready,"sealed":status.sealed,"installed_root_hex":status.installed.map(hex::encode)})
+                    let extension = node.writer.operational_extension().map_err(error::store)?;
+                    let extension = extension.map(|extension| json!({
+                        "permit_digest_hex":hex::encode(extension.identity()),
+                        "max_handovers":extension.max_handovers(),
+                        "max_native_height":extension.max_native_height(),
+                        "monitor_max_height":extension.monitor_max_height()}));
+                    let mut financial = json!({"ready":status.ready,"sealed":status.sealed,
+                        "installed_root_hex":status.installed.map(hex::encode)});
+                    if let Some(extension) = extension { financial["operational_extension"] = extension; }
+                    financial
                 } else { Value::Null };
                 Ok(
                     json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire),"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),

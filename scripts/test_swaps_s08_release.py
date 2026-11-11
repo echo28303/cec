@@ -519,5 +519,179 @@ class ProtectedReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'ACTUAL_STOPPED_INVENTORY'):journey.c2r_stopped(root,initial=False)
 
 
+class OperationalExtensionTests(unittest.TestCase):
+    def scaffold(self,root):
+        def save(name,value):
+            path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(journey.base.encoded(value));return path
+        def pin(name,raw):
+            path=root/'objects'/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw);path.chmod(0o500)
+            return dict(path=str(path),sha256_hex=journey.sha(path))
+        old={name:pin(name,name.encode()) for name in journey.WORKERS|{'helper','wallet','supplemental_verifier'}}
+        old['verifier']=pin('primary',b'primary')
+        context=dict(candidate_identity=dict(transaction_id_hex='11'*32,candidate_sha256='22'*32,proof_sha256='33'*32))
+        save(journey.PROTECTED_HANDOVER_TIME_STARTUP_SELECTION,dict(roles=old,context=context))
+        roles=copy.deepcopy(old)
+        for name in journey.OPERATIONAL_MUTABLE_ROLES:roles[name]=pin('current-'+name,('current-'+name).encode())
+        roles['current_discovery']=copy.deepcopy(roles['provider'])
+        roles['_build_metadata']=dict(actual_build_ids='bound by separately validated artifact manifests')
+        save(journey.OPERATIONAL_ROLES,roles);save(journey.OPERATIONAL_PERMIT,dict(approved_data=True))
+        decision_path=save(journey.OPERATIONAL_DECISION,dict(consumed_handover_marker_sha256='44'*32))
+        save(journey.OPERATIONAL_STOPPED,dict(retained_inventory=True))
+        selected=dict(schema='cec-swaps-s08-operational-extension-selection-v1',root=str(root),
+            owner_decision_sha256=journey.sha(decision_path),source_head='a'*40,stopped_reconciliation_sha256=journey.sha(root/journey.OPERATIONAL_STOPPED),
+            permit=dict(path=str(root/journey.OPERATIONAL_PERMIT),sha256_hex=journey.sha(root/journey.OPERATIONAL_PERMIT)),
+            roles=dict(path=str(root/journey.OPERATIONAL_ROLES),sha256_hex=journey.sha(root/journey.OPERATIONAL_ROLES)),node=roles['node'],generator=roles['generator'])
+        save(journey.OPERATIONAL_SELECTION,selected)
+        now=journey.time.monotonic_ns();unix=int(journey.time.time())
+        clock=dict(schema='cec-swaps-s08-operational-extension-clock-v1',root=str(root),owner_decision_sha256=selected['owner_decision_sha256'],
+            selection_sha256=journey.sha(root/journey.OPERATIONAL_SELECTION),permit_sha256=selected['permit']['sha256_hex'],
+            boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),started_monotonic_ns=now,action_deadline_monotonic_ns=now+8400*10**9,
+            deadline_monotonic_ns=now+9000*10**9,start_unix=unix,action_deadline_unix=unix+8400,deadline_unix=unix+9000,budget_seconds=9000,cleanup_reserve_seconds=600)
+        helper=dict(schema='cec-swaps-s08-operational-extension-verified-v1',status='VERIFIED_OPERATIONAL_EXTENSION_DATA',
+            permit_file_sha256=selected['permit']['sha256_hex'],native_directory=str(root/'native'),anchor_height=3826,
+            max_handovers=14,max_native_height=4608,monitor_max_height=4607,permit_digest_hex='55'*32,
+            clock_started=False,writer_opened=False,financial_authority=False)
+        return save,selected,roles,clock,helper,old['verifier']['sha256_hex']
+
+    def patches(self,root,selected,primary):
+        stack=journey.contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(journey,'ROOT',root))
+        stack.enter_context(mock.patch.object(journey,'OPERATIONAL_OWNER_SHA',selected['owner_decision_sha256']))
+        stack.enter_context(mock.patch.object(journey,'C1_PRIMARY_SHA',primary))
+        stack.enter_context(mock.patch.object(journey,'_operational_source_head',return_value='a'*40))
+        return stack
+
+    def test_actual_helper_factory_roles_and_changed_selection_refuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root)
+            with self.patches(root,selected,primary):
+                run=mock.Mock();run.select_s08_operational_extension.return_value=helper
+                token=journey.VerifiedOperationalExtension.from_run(run)
+                self.assertEqual(journey.operational_extension_height_bounds(token),(4608,4607))
+                run.select_s08_operational_extension.assert_called_once_with(root/journey.OPERATIONAL_SELECTION,journey.sha(root/journey.OPERATIONAL_SELECTION))
+                with self.assertRaisesRegex(RuntimeError,'COMMON_VERIFIER_REQUIRED'):journey.VerifiedOperationalExtension(helper)
+                crossed=copy.deepcopy(roles);crossed['escrow']=roles['wallet_test']
+                with self.assertRaisesRegex(RuntimeError,'UNAFFECTED_ROLE_PINS'):journey.operational_roles(crossed)
+                helper['writer_opened']=True
+                with self.assertRaisesRegex(RuntimeError,'ACTUAL_HELPER_DATA'):journey.VerifiedOperationalExtension.from_run(run)
+                save(journey.OPERATIONAL_SELECTION,dict(selected,source_head='b'*40))
+                with self.assertRaisesRegex(RuntimeError,'CURRENT_SELECTION_BINDING'):journey.operational_extension_height_bounds(token)
+
+    def test_inherited_history_uses_selected_bound_and_historical_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root)
+            history=root/'history';history.mkdir()
+            class Checkpoint:
+                height=4100
+                block=journey.base.encoded(dict(block=dict(header=dict(validators_hash='same',next_validators_hash='same'))))
+                commit=b'authentic-checkpoint-shape'
+                replay=type('Replay',(),dict(state_hash=b's'*32,root=b'r'*32,tree_size=4100,engine_block_hash=b'e'*32))()
+            value=object.__new__(journey.Journey);value.lab=type('Lab',(),dict(checkpoints=type('Types',(),dict(Checkpoint=Checkpoint))))()
+            value.until=lambda action,predicate,*args,**kwargs:journey.need(predicate(action()),'test-stable-history')
+            calls=[]
+            def api(index,operation,**kwargs):
+                calls.append((operation,kwargs))
+                return dict(height=4102) if operation=='get_health' else Checkpoint()
+            value.api=api
+            actual_exists=Path.exists
+            def exists(path):
+                if path.parent==history and path.stem.split('-')[0] in ('block','commit','replay') and path.stem.split('-')[-1].isdigit() and int(path.stem.split('-')[-1])<4100:return True
+                return actual_exists(path)
+            with self.patches(root,selected,primary),mock.patch.object(journey.base,'ROOT',root),mock.patch.object(Path,'exists',exists):
+                with self.assertRaisesRegex(RuntimeError,'FINITE_HISTORY'):journey.native.history_helpers.Journey.history(value,4100)
+                run=mock.Mock();run.select_s08_operational_extension.return_value=helper
+                value.operational_extension=journey.VerifiedOperationalExtension.from_run(run)
+                journey.native.history_helpers.Journey.history(value,4100)
+                self.assertEqual(journey.read(history/'replay-4100.json')['tree_size'],4100)
+                self.assertEqual([r for r in calls if r[0]=='get_checkpoint'],[('get_checkpoint',dict(height=4100))])
+                with self.assertRaisesRegex(RuntimeError,'FINITE_HISTORY'):journey.native.history_helpers.Journey.history(value,4609)
+
+    def test_finite_new_clock_and_subordinate_phase_preserve_old_expired_clocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root)
+            old=save(journey.PROTECTED_HANDOVER_TIME_STARTUP_CLOCK,dict(expired=True));old_bytes=old.read_bytes()
+            with self.patches(root,selected,primary),mock.patch.object(journey,'validate_protected_claim_clock',side_effect=AssertionError('old clock selected')):
+                save(journey.OPERATIONAL_CLOCK,clock)
+                self.assertEqual(journey.validate_operational_clock(clock),(clock['deadline_monotonic_ns'],clock['action_deadline_monotonic_ns']))
+                env=dict(journey.operational_environment(),CEC_SWAPS_S08_PHASE='operational-extension-continue',CEC_SWAPS_S08_TRADE=journey.C1_TRADE,
+                    CEC_NAM_PHASE_DEADLINE_NS=str(clock['action_deadline_monotonic_ns']))
+                journey.require_operational_env(env)
+                for change in ('selection','permit','budget','boot','expired','subordinate','oldenv','phase'):
+                    with self.subTest(change=change):
+                        bad=copy.deepcopy(clock);bad_env=copy.deepcopy(env)
+                        if change=='selection':bad['selection_sha256']='00'*32
+                        elif change=='permit':bad['permit_sha256']='00'*32
+                        elif change=='budget':bad['budget_seconds']=7200
+                        elif change=='boot':bad['boot_id']='crossed'
+                        elif change=='expired':
+                            with self.assertRaises(RuntimeError):journey.validate_operational_clock(bad,now=bad['action_deadline_monotonic_ns'],unix=bad['action_deadline_unix'])
+                            continue
+                        elif change=='subordinate':bad_env['CEC_NAM_PHASE_DEADLINE_NS']=str(clock['action_deadline_monotonic_ns']+1)
+                        elif change=='oldenv':bad_env['CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK']=str(old)
+                        else:bad_env['CEC_SWAPS_S08_PHASE']='monitor-tick'
+                        with self.assertRaises(RuntimeError):
+                            journey.require_operational_env(bad_env) if change in ('subordinate','oldenv','phase') else journey.validate_operational_clock(bad)
+                self.assertEqual(old.read_bytes(),old_bytes)
+
+    def test_source_denied_core_view_selects_new_parent_and_only_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root)
+            save(journey.OPERATIONAL_CLOCK,clock)
+            save(journey.PROTECTED_HANDOVER_TIME_QUERY,dict(retained_predecessor_candidate=True))
+            for name in ('owners.json','runtime.json','limits.json','original-owner-offline.json'):save(name,{})
+            def file(name):
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'public-bound-record');return path
+            for name in ('core/data','native/profile','q/routes'):(root/name).mkdir(parents=True,exist_ok=True)
+            for name in ('manifest.json','engine-genesis.json','pndr-local-authorization.json'):file('native/'+name)
+            for name in ('c.sock','enrollment','own-receive-enrollment','original-recovery-kit','sa/config','sb/config','ra/config','rb/config','sa/m.sock','sb/m.sock','ra/m.sock','rb/m.sock'):file('q/'+name)
+            for name in ('clock','tools/bitcoin-cli','tools/bitcoind','w/bob/private','w/carol/private','original-note-selection.json'):file(name)
+            core=type('Core',(),dict(TOOLS=root/'tools'))()
+            with self.patches(root,selected,primary),mock.patch.object(journey,'core_module',return_value=core):
+                args,view=journey.service_mounts({name:row for name,row in roles.items() if name!='_build_metadata'})
+                manifest=journey.read(view/'control/selection.json');journey.require_service_selection(manifest)
+                self.assertEqual(manifest['parent_sha256'],journey.sha(root/journey.OPERATIONAL_CLOCK))
+                self.assertEqual(manifest['deadline_monotonic_ns'],clock['action_deadline_monotonic_ns'])
+                for name in (journey.OPERATIONAL_SELECTION,journey.OPERATIONAL_CLOCK,journey.OPERATIONAL_PERMIT,journey.OPERATIONAL_ROLES,journey.PROTECTED_HANDOVER_TIME_QUERY):
+                    self.assertEqual((view/'root'/name).read_bytes(),(root/name).read_bytes())
+                for forbidden in ('w/bob','w/carol','original-note-selection.json','/proc/1/root'):
+                    self.assertFalse(any(forbidden in arg for arg in args),forbidden)
+                with self.assertRaisesRegex(RuntimeError,'EXACT_CORE_PARENT'):journey.require_service_selection(dict(manifest,parent_sha256='expired-clock'))
+                with journey.operational_environment_scope():self.assertTrue(all(journey.os.environ[k]==v for k,v in journey.operational_environment().items()))
+
+    def test_strict_query_pins_actual_inner_grant_and_consumed_new_capability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root)
+            save(journey.OPERATIONAL_CLOCK,clock)
+            grant=dict(boot_id=clock['boot_id'],supplement=list(bytes.fromhex(journey.sha(root/journey.OPERATIONAL_CLOCK))),
+                started_monotonic_ns=clock['started_monotonic_ns']+1000*10**9,action_deadline_monotonic_ns=clock['started_monotonic_ns']+7600*10**9,
+                bounds=dict(start_unix=clock['start_unix']+1000,deadline_unix=clock['start_unix']+7600,max_height=4607,max_ticks=64))
+            query=dict(schema='cec-swaps-s08-operational-extension-query-v1',original_command_id=journey.C1_COMMAND,native_command_hex=journey.C1_NATIVE_COMMAND,
+                trade_id_hex=journey.C1_TRADE,transaction_id_hex='11'*32,candidate_sha256='22'*32,proof_sha256='33'*32,
+                selection_sha256=journey.sha(root/journey.OPERATIONAL_SELECTION),supplement_sha256=journey.sha(root/journey.OPERATIONAL_CLOCK),
+                operational_extension_identity='55'*32,predecessor_consumed_marker_sha256='44'*32,initial_protection=True,signed_stage_verified=True,
+                retained_time_installed=True,financial_command_issued=False,completion_authority=grant,
+                observation=dict(status='PASS',source_bound=True,saved_policies_valid=True,service_credit_authorization_verified=True,
+                    current_height=3900,owner_actor_started=False,proof_jobs_started=0,network_jobs_started=0))
+            path=save(journey.OPERATIONAL_QUERY,query)
+            pin=dict(schema='cec-swaps-s08-operational-extension-pin-v1',clock=dict(path=str(root/journey.OPERATIONAL_CLOCK),sha256_hex=journey.sha(root/journey.OPERATIONAL_CLOCK)),
+                query=dict(path=str(path),sha256_hex=journey.sha(path)),permit=selected['permit'],execution_selection=dict(path=str(root/journey.OPERATIONAL_SELECTION),sha256_hex=journey.sha(root/journey.OPERATIONAL_SELECTION)),
+                predecessor_used=dict(path=str(root/journey.PREVIOUS_HANDOVER_USED),sha256_hex='44'*32))
+            pin_path=save('restored/bob/swap-s08-operational-extension.json',pin);pin_path.with_suffix('.used').write_bytes(journey.sha(pin_path).encode())
+            with self.patches(root,selected,primary):
+                run=mock.Mock();run.select_s08_operational_extension.return_value=helper;token=journey.VerifiedOperationalExtension.from_run(run)
+                self.assertEqual(journey.load_operational_query(0,token),query)
+                for change in ('unknown-root','candidate','inner-too-long','outside-outer','old-height','unsafe-observation'):
+                    with self.subTest(change=change):
+                        bad=copy.deepcopy(query)
+                        if change=='unknown-root':bad['status']='PASS'
+                        elif change=='candidate':bad['candidate_sha256']='ff'*32
+                        elif change=='inner-too-long':bad['completion_authority']['started_monotonic_ns']-=10**9
+                        elif change=='outside-outer':bad['completion_authority']['action_deadline_monotonic_ns']=clock['action_deadline_monotonic_ns']+1
+                        elif change=='old-height':bad['completion_authority']['bounds']['max_height']=4095
+                        else:bad['observation']['source_bound']=False
+                        save(journey.OPERATIONAL_QUERY,bad)
+                        with self.assertRaises(RuntimeError):journey.load_operational_query(0,token)
+
+
 if __name__ == '__main__':
     unittest.main()

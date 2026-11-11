@@ -756,7 +756,8 @@ class Journey(base.Journey):
 
     def history(self,through):
         root = base.ROOT
-        need(0 < through <= 4096,'S06_FINITE_HISTORY')
+        maximum = self.native_height_bounds()[0] if hasattr(self,'native_height_bounds') else 4096
+        need(0 < through <= maximum,'S06_FINITE_HISTORY')
         stable = False
         for height in range(1,through+1):
             paths = [root/'history'/f'{stem}-{height}.json' for stem in ('block','commit','replay')]

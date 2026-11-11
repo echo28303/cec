@@ -1434,6 +1434,15 @@ impl OwnerRuntimeHandle {
             )
         }
         .map_err(|_| Error::Genesis)?;
+        let genesis =
+            match crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()
+                .map_err(|_| Error::Configuration)?
+            {
+                Some(selected) => genesis
+                    .with_operational_extension(selected.permit)
+                    .map_err(|_| Error::Genesis)?,
+                None => genesis,
+            };
         let genesis = Arc::new(genesis);
         let context = genesis.ledger().context();
         if context.network != expected_context.network

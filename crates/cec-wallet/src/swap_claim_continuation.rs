@@ -12,6 +12,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "swap_operational_continuation.rs"]
+mod operational;
+pub(crate) use operational::{
+    SelectedOperationalRuntime, completion_operational_interval_matches,
+    load_selected_operational_runtime, stamp_operational_inner_clock,
+};
+
 const COMMAND: &str = "08f3f999ac683faf46af2490cac9571e";
 const NATIVE: &str = "60d070d29e153b1a30e9aa0bf75ad8cd0bd68c23e9fb0088f8c78f46fe6ffea1";
 const TRADE: &str = "b1f9797b9f359baeceb78689293634e02e96d4720889f217b3f236261b54badf";
@@ -330,11 +337,20 @@ pub(crate) struct ProtectedS08 {
 pub(crate) enum OriginalContinuation {
     Legacy(LegacyContinuation),
     ProtectedS08(ProtectedS08),
+    OperationalS08(operational::OperationalS08),
 }
 
 impl OriginalContinuation {
     pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
         let owner = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
+        if let Some(pin) = config
+            .swap_claim_continuation
+            .as_ref()
+            .filter(|pin| pin.path == owner.join(operational::PIN))
+        {
+            return operational::OperationalS08::load(config, owner, pin)
+                .map(|selected| Some(Self::OperationalS08(selected)));
+        }
         if let Some(pin) = config.swap_claim_continuation.as_ref().filter(|pin| {
             pin.path == owner.join(S08_PROTECTED_PIN)
                 || pin.path == owner.join(S08_READINESS_PIN)
@@ -352,13 +368,14 @@ impl OriginalContinuation {
         match self {
             Self::Legacy(selected) => selected.deadline(),
             Self::ProtectedS08(selected) => selected.deadline,
+            Self::OperationalS08(selected) => selected.deadline,
         }
     }
 
     pub(crate) fn allows(&self, command: &TypedRuntimeCommand) -> bool {
         match self {
             Self::Legacy(selected) => selected.allows(command),
-            Self::ProtectedS08(_) => match command {
+            Self::ProtectedS08(_) | Self::OperationalS08(_) => match command {
                 TypedRuntimeCommand::Status => true,
                 TypedRuntimeCommand::CommandStatus { command_id }
                 | TypedRuntimeCommand::ContactPayment {
@@ -382,6 +399,17 @@ impl OriginalContinuation {
         match self {
             Self::Legacy(selected) => selected.consume(wallet, view, operation, now),
             Self::ProtectedS08(selected) => selected.consume(wallet, view, operation, now),
+            Self::OperationalS08(selected) => selected.consume(wallet, view, operation, now),
+        }
+    }
+
+    pub(crate) fn operational_s08_clock(
+        &self,
+        row: &crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion,
+    ) -> Result<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock> {
+        match self {
+            Self::OperationalS08(selected) => selected.effect_clock(row),
+            _ => Err(WalletError::RecoveryGuarded),
         }
     }
 

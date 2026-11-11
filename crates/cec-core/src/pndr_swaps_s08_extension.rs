@@ -1,0 +1,567 @@
+//! One reviewed r2 operational extension. Static DATA only: neither this permit
+//! nor its digest supplies a clock, signing authority, funds, or a payment.
+use crate::{Error, Id, Result, cj};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const RUN_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S08/r2";
+pub const SCHEMA: &str = "cec-swaps-s08-operational-extension-permit-v1";
+pub const CLOCK_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v1";
+pub const ACTIVATION_HEIGHT: u64 = 3826;
+pub const PRIOR_HANDOVERS: u8 = 8;
+pub const MAX_HANDOVERS: u8 = 14;
+pub const MAX_NATIVE_HEIGHT: u64 = 4608;
+pub const MONITOR_MAX_HEIGHT: u64 = 4607;
+pub const JOURNAL_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub const MAX_PERMIT_BYTES: usize = 16 * 1024;
+pub const DECISION_SHA256: &str =
+    "0f4c532d8615eea6af51e1f548c61afda415a5b58e4d3ed2f5e3538d5fb73bc8";
+// Filled from the independently replayed stopped anchor, never a header's
+// previous application hash disguised as the post-height state.
+pub const ANCHOR_STATE_HASH_HEX: &str =
+    "670f540dcb7aae088d0981b4e61501441a189f9f0ec6b74ddaf87f0bdc370251";
+pub const PUBLICATION_PAIR_ID_HEX: &str =
+    "89534a22514b5953695f6725d3afed6b6f9c40701a66a24f8d7597b730d84210";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    pub height: u64,
+    pub block_hash: Id,
+    pub header_app_hash: Id,
+    pub state_hash: Id,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginalNamContext {
+    pub bootstrap: Id,
+    pub genesis: Id,
+    pub proof: Id,
+    pub policy: Id,
+}
+impl OriginalNamContext {
+    pub fn operation_context(self) -> cec_nam::operation::Context {
+        cec_nam::operation::Context {
+            bootstrap: self.bootstrap,
+            genesis: self.genesis,
+            proof: self.proof,
+            policy: self.policy,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginalContext {
+    pub network: Id,
+    pub config: Id,
+    pub profile: Id,
+    pub genesis: Id,
+    pub descriptor_sha256: Id,
+    pub descriptor_identity: Id,
+    pub engine_genesis_sha256: Id,
+    pub suite: u32,
+    pub nam: OriginalNamContext,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginalClaim {
+    pub command: [u8; 16],
+    pub native_command: Id,
+    pub trade: Id,
+    pub transaction: Id,
+    pub candidate_sha256: Id,
+    pub proof_sha256: Id,
+    pub escrow: Id,
+    pub consumption: Id,
+    pub fee_nullifier: Id,
+    pub consumed_marker_sha256: Id,
+    pub consumed_pin_sha256: Id,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Permit {
+    schema: String,
+    root: String,
+    owner_decision_sha256: String,
+    original_context: ContextWire,
+    anchor: AnchorWire,
+    original_claim: ClaimWire,
+    publication_pair_identity: String,
+    bounds: Bounds,
+    scope: String,
+    new_claim_proof_allowed: bool,
+    new_financial_command_allowed: bool,
+    onward_recipient: String,
+    onward_amount: u64,
+    onward_fee: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextWire {
+    network: String,
+    config: String,
+    profile: String,
+    genesis: String,
+    descriptor_sha256: String,
+    descriptor_identity: String,
+    engine_genesis_sha256: String,
+    suite: u32,
+    nam_bootstrap: String,
+    nam_genesis: String,
+    nam_proof: String,
+    nam_policy: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnchorWire {
+    height: u64,
+    block_hash: String,
+    header_app_hash: String,
+    state_hash: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimWire {
+    command: String,
+    native_command: String,
+    trade: String,
+    transaction: String,
+    candidate_sha256: String,
+    proof_sha256: String,
+    escrow: String,
+    consumption: String,
+    fee_nullifier: String,
+    consumed_marker_sha256: String,
+    consumed_pin_sha256: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bounds {
+    prior_handovers: u8,
+    max_total_handovers: u8,
+    native_max_height: u64,
+    monitor_max_height: u64,
+    total_seconds: u64,
+    action_seconds: u64,
+    cleanup_seconds: u64,
+    full_tail_forecast_seconds: u64,
+    late_tail_forecast_seconds: u64,
+    block_interval_ms: u64,
+    epoch_blocks: u64,
+    journal_max_bytes: u64,
+    reservation_rule: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOperationalExtension {
+    identity: Id,
+    raw: Vec<u8>,
+    context: OriginalContext,
+    anchor: Anchor,
+    pair: Id,
+}
+fn id(raw: &str) -> Result<Id> {
+    if raw.len() != 64
+        || raw
+            .bytes()
+            .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::Malformed);
+    }
+    let value: Id = hex::decode(raw)
+        .map_err(|_| Error::Malformed)?
+        .try_into()
+        .map_err(|_| Error::Malformed)?;
+    if value == [0; 32] {
+        return Err(Error::InvalidAuthorization);
+    }
+    Ok(value)
+}
+fn approved() -> Permit {
+    Permit {
+        schema: SCHEMA.into(),
+        root: RUN_ROOT.into(),
+        owner_decision_sha256: DECISION_SHA256.into(),
+        original_context: ContextWire {
+            network: "3aa96942b287f564427e297b6df2c85d76923e8b1da49c5492a91b2a6f0ce331".into(),
+            config: "8a71edd7137adaebfb931b0ef1530aedf3ddc8487455cb0f3f94c409a2a305a9".into(),
+            profile: "5a9b6fa1c3e0b8f5c5fd2778ed8d6e442799257d0259999b3b1a14b9b95f822b".into(),
+            genesis: "2b1e1622e6c1266aff58de8c76656e4172fee14e58283c81ee103ac80934cbc0".into(),
+            descriptor_sha256: "d8b67ebf5a0f4cc18a73ba824761c8fd2bb0a826fa4c8f84161cb471191c77f6"
+                .into(),
+            descriptor_identity: "109e6d260159ed6246a8ea74c9236d56abefda1febb4fed89ec8d01fdbea319c"
+                .into(),
+            engine_genesis_sha256:
+                "173d18fdae0ce0ab8f9910eb7e66ee838b0855f9a84694802c050170d28360bd".into(),
+            suite: 1,
+            nam_bootstrap: "25b64e28af7688db5f81c2ed38ac400031d37f32f505e6e49d001b9af6716178"
+                .into(),
+            nam_genesis: "2b1e1622e6c1266aff58de8c76656e4172fee14e58283c81ee103ac80934cbc0".into(),
+            nam_proof: "5a9b6fa1c3e0b8f5c5fd2778ed8d6e442799257d0259999b3b1a14b9b95f822b".into(),
+            nam_policy: "fd5d41eadb2214e341ccb2cbfcc66427490d53b2aabb7f13453e546b83cdef49".into(),
+        },
+        anchor: AnchorWire {
+            height: ACTIVATION_HEIGHT,
+            block_hash: "4f6117cf921faaa7f144017268d47f65d43144eabf41b8e0e68df418adb1f6a6".into(),
+            header_app_hash: "9ecb5fabea2eff3e48d79cbabf77fdfc34aaa5293377390694629a5ef6ea5eaf"
+                .into(),
+            state_hash: ANCHOR_STATE_HASH_HEX.into(),
+        },
+        original_claim: ClaimWire {
+            command: "629d90668817ea2307fa1ed66ed5cc7f".into(),
+            native_command: "e14a6bb9d98e0e9d4af56a6dfbf274f58b0ad4fc0cca55f7b4e6337c4e6942de"
+                .into(),
+            trade: "ce89a486c7d35d60eac64a6d58022b333b443ed35a63939fda1205177789dd24".into(),
+            transaction: "1debc93ea9c56aa85f6a5e34d08edaf3ccf038fe734fe2fe99aa2b3febc99a0c".into(),
+            candidate_sha256: "e4f359934f919eb930e92ca42e8322bdc8bf06714da4c5990a83231afc73d706"
+                .into(),
+            proof_sha256: "1b4f20469d1985186f9ab04d022cf4bc09338caf8e5ef04e9a8671859aaedafe".into(),
+            escrow: "08222355764b8bc15a59c639ce30fed07f1f6e9b0a3d7798f0896567f2fa5513".into(),
+            consumption: "11ab51be6aea22c3576124a0b72960b32ae660f50411621c63aa087f1c31782d".into(),
+            fee_nullifier: "ea489484b53fc2e823ea190c64c6a40d29c39e2b129f7ff40f43477701115039"
+                .into(),
+            consumed_marker_sha256:
+                "d63cee9acc0eabd089f4785fe84e892152353ffb7ce90276794e878f6b600bff".into(),
+            consumed_pin_sha256: "2f4ea115a7cc7cb087ed83f3d6863c0013bc1543aae3083b0f6498290f2bd8da"
+                .into(),
+        },
+        publication_pair_identity: PUBLICATION_PAIR_ID_HEX.into(),
+        bounds: Bounds {
+            prior_handovers: 8,
+            max_total_handovers: 14,
+            native_max_height: 4608,
+            monitor_max_height: 4607,
+            total_seconds: 9000,
+            action_seconds: 8400,
+            cleanup_seconds: 600,
+            full_tail_forecast_seconds: 6300,
+            late_tail_forecast_seconds: 4700,
+            block_interval_ms: 12000,
+            epoch_blocks: 5,
+            journal_max_bytes: JOURNAL_MAX_BYTES,
+            reservation_rule: "additive_remaining_handover_and_native_headroom_v1".into(),
+        },
+        scope: "EXACT_ORIGINAL_S08_R2_CLAIM_AND_EXACT_PAYOUT_ONWARD".into(),
+        new_claim_proof_allowed: false,
+        new_financial_command_allowed: false,
+        onward_recipient: "alice".into(),
+        onward_amount: 39,
+        onward_fee: 1,
+    }
+}
+/// Exact approved DATA for publication and tests, not a checked constructor.
+pub fn approved_permit_bytes() -> Result<Vec<u8>> {
+    cj::encode(&serde_json::to_value(approved()).map_err(|_| Error::Malformed)?)
+}
+impl VerifiedOperationalExtension {
+    pub fn verify(raw: &[u8]) -> Result<Self> {
+        let input_raw = raw;
+        let value = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
+        let wire: Permit = serde_json::from_value(value).map_err(|_| Error::Malformed)?;
+        if wire != approved() {
+            return Err(Error::InvalidAuthorization);
+        }
+        let c = &wire.original_context;
+        let context = OriginalContext {
+            network: id(&c.network)?,
+            config: id(&c.config)?,
+            profile: id(&c.profile)?,
+            genesis: id(&c.genesis)?,
+            descriptor_sha256: id(&c.descriptor_sha256)?,
+            descriptor_identity: id(&c.descriptor_identity)?,
+            engine_genesis_sha256: id(&c.engine_genesis_sha256)?,
+            suite: c.suite,
+            nam: OriginalNamContext {
+                bootstrap: id(&c.nam_bootstrap)?,
+                genesis: id(&c.nam_genesis)?,
+                proof: id(&c.nam_proof)?,
+                policy: id(&c.nam_policy)?,
+            },
+        };
+        let a = &wire.anchor;
+        let anchor = Anchor {
+            height: a.height,
+            block_hash: id(&a.block_hash)?,
+            header_app_hash: id(&a.header_app_hash)?,
+            state_hash: id(&a.state_hash)?,
+        };
+        let raw = cj::encode(&serde_json::to_value(&wire).map_err(|_| Error::Malformed)?)?;
+        if raw.as_slice() != input_raw {
+            return Err(Error::Malformed);
+        }
+        let identity = cec_nam::digest(b"CEC/SWAPS/S08/operational-extension/v1", &[&raw]);
+        Ok(Self {
+            identity,
+            raw,
+            context,
+            anchor,
+            pair: id(&wire.publication_pair_identity)?,
+        })
+    }
+    pub fn permit_sha256(&self) -> Id {
+        Sha256::digest(&self.raw).into()
+    }
+    pub fn identity(&self) -> Id {
+        self.identity
+    }
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn anchor(&self) -> Anchor {
+        self.anchor
+    }
+    pub fn original_context(&self) -> &OriginalContext {
+        &self.context
+    }
+    pub fn matches_context(&self, network: Id, config: Id, profile: Id, genesis: Id) -> bool {
+        (network, config, profile, genesis)
+            == (
+                self.context.network,
+                self.context.config,
+                self.context.profile,
+                self.context.genesis,
+            )
+    }
+    pub fn engine_genesis_sha256(&self) -> Id {
+        self.context.engine_genesis_sha256
+    }
+    pub fn publication_pair_identity(&self) -> Id {
+        self.pair
+    }
+    pub fn max_handovers(&self) -> u8 {
+        MAX_HANDOVERS
+    }
+    pub fn max_native_height(&self) -> u64 {
+        MAX_NATIVE_HEIGHT
+    }
+    pub fn monitor_max_height(&self) -> u64 {
+        MONITOR_MAX_HEIGHT
+    }
+    pub fn original_claim(&self) -> OriginalClaim {
+        let c = approved().original_claim;
+        OriginalClaim {
+            command: hex::decode(&c.command)
+                .expect("fixed command")
+                .try_into()
+                .expect("fixed command width"),
+            native_command: id(&c.native_command).expect("fixed claim"),
+            trade: id(&c.trade).expect("fixed claim"),
+            transaction: id(&c.transaction).expect("fixed claim"),
+            candidate_sha256: id(&c.candidate_sha256).expect("fixed claim"),
+            proof_sha256: id(&c.proof_sha256).expect("fixed claim"),
+            escrow: id(&c.escrow).expect("fixed claim"),
+            consumption: id(&c.consumption).expect("fixed claim"),
+            fee_nullifier: id(&c.fee_nullifier).expect("fixed claim"),
+            consumed_marker_sha256: id(&c.consumed_marker_sha256).expect("fixed claim"),
+            consumed_pin_sha256: id(&c.consumed_pin_sha256).expect("fixed claim"),
+        }
+    }
+    pub fn claim_transaction(&self) -> Id {
+        id(&approved().original_claim.transaction).expect("fixed approved transaction")
+    }
+    pub fn consumption(&self) -> Id {
+        id(&approved().original_claim.consumption).expect("fixed approved consumption")
+    }
+    pub fn fee_nullifier(&self) -> Id {
+        id(&approved().original_claim.fee_nullifier).expect("fixed approved fee")
+    }
+    pub fn verify_live_clock(&self, raw: &[u8], selection: Id) -> Result<VerifiedOperationalClock> {
+        self.check_live_clock(raw, selection)?;
+        self.verify_clock_binding(raw, selection)
+    }
+    /// Historical binding validation, never current effect authority.
+    pub fn verify_clock_binding(
+        &self,
+        raw: &[u8],
+        selection: Id,
+    ) -> Result<VerifiedOperationalClock> {
+        self.check_clock_binding(raw, selection)?;
+        Ok(VerifiedOperationalClock {
+            raw: raw.to_vec(),
+            selection,
+            permit: self.identity,
+        })
+    }
+    fn check_clock_binding(&self, raw: &[u8], selection: Id) -> Result<()> {
+        let v = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
+        cj::exact_fields(
+            &v,
+            &[
+                "schema",
+                "root",
+                "owner_decision_sha256",
+                "selection_sha256",
+                "permit_sha256",
+                "boot_id",
+                "started_monotonic_ns",
+                "action_deadline_monotonic_ns",
+                "deadline_monotonic_ns",
+                "start_unix",
+                "action_deadline_unix",
+                "deadline_unix",
+                "budget_seconds",
+                "cleanup_reserve_seconds",
+            ],
+        )?;
+        let n = |k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
+        if selection == [0; 32]
+            || v["schema"] != CLOCK_SCHEMA
+            || v["root"] != RUN_ROOT
+            || v["permit_sha256"] != hex::encode(self.permit_sha256())
+            || v["selection_sha256"] != hex::encode(selection)
+            || v["owner_decision_sha256"] != DECISION_SHA256
+            || n("budget_seconds")? != 9000
+            || n("cleanup_reserve_seconds")? != 600
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        let start = n("started_monotonic_ns")?;
+        let action = n("action_deadline_monotonic_ns")?;
+        let total = n("deadline_monotonic_ns")?;
+        let unix = n("start_unix")?;
+        if start.checked_add(8_400_000_000_000) != Some(action)
+            || start.checked_add(9_000_000_000_000) != Some(total)
+            || unix.checked_add(8400) != Some(n("action_deadline_unix")?)
+            || unix.checked_add(9000) != Some(n("deadline_unix")?)
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        if v["boot_id"].as_str().is_none_or(|s| s.is_empty()) {
+            return Err(Error::InvalidAuthorization);
+        }
+        Ok(())
+    }
+    pub fn check_live_clock(&self, raw: &[u8], selection: Id) -> Result<()> {
+        self.check_clock_binding(raw, selection)?;
+        let v = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
+        let n = |k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
+        let (now, mono, boot) = live_now()?;
+        if v["boot_id"] != boot
+            || now < n("start_unix")?
+            || now >= n("action_deadline_unix")?
+            || mono < n("started_monotonic_ns")?
+            || mono >= n("action_deadline_monotonic_ns")?
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        Ok(())
+    }
+}
+/// An immutable current-clock binding. It supplies no ledger or signing
+/// authority and must be rechecked immediately before every actual effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOperationalClock {
+    raw: Vec<u8>,
+    selection: Id,
+    permit: Id,
+}
+impl VerifiedOperationalClock {
+    pub fn check_live(&self, permit: &VerifiedOperationalExtension) -> Result<()> {
+        if self.permit != permit.identity {
+            return Err(Error::InvalidAuthorization);
+        }
+        permit.check_live_clock(&self.raw, self.selection)
+    }
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn selection_digest(&self) -> Id {
+        self.selection
+    }
+}
+#[cfg(target_os = "linux")]
+fn live_now() -> Result<(u64, u64, String)> {
+    #[repr(C)]
+    struct Timespec {
+        seconds: std::os::raw::c_long,
+        nanos: std::os::raw::c_long,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, out: *mut Timespec) -> i32;
+    }
+    let mut time = Timespec {
+        seconds: 0,
+        nanos: 0,
+    };
+    if unsafe { clock_gettime(1, &mut time) } != 0
+        || time.seconds < 0
+        || !(0..1_000_000_000).contains(&time.nanos)
+    {
+        return Err(Error::InvalidAuthorization);
+    }
+    let mono = (time.seconds as u64)
+        .checked_mul(1_000_000_000)
+        .and_then(|n| n.checked_add(time.nanos as u64))
+        .ok_or(Error::LimitExceeded)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::InvalidAuthorization)?
+        .as_secs();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|_| Error::InvalidAuthorization)?
+        .trim()
+        .to_owned();
+    Ok((now, mono, boot))
+}
+#[cfg(not(target_os = "linux"))]
+fn live_now() -> Result<(u64, u64, String)> {
+    Err(Error::InvalidAuthorization)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn s08_operational_extension_strict_permit_and_live_clock() {
+        let raw = approved_permit_bytes().unwrap();
+        let permit = VerifiedOperationalExtension::verify(&raw).unwrap();
+        assert_eq!(
+            (
+                permit.max_handovers(),
+                permit.max_native_height(),
+                permit.monitor_max_height()
+            ),
+            (14, 4608, 4607)
+        );
+        assert_eq!(permit.canonical_bytes(), raw);
+        let mut crossed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        crossed["bounds"]["max_total_handovers"] = 15.into();
+        assert!(VerifiedOperationalExtension::verify(&cj::encode(&crossed).unwrap()).is_err());
+        crossed = serde_json::from_slice(&raw).unwrap();
+        crossed["original_context"]["genesis"] = hex::encode([4; 32]).into();
+        assert!(VerifiedOperationalExtension::verify(&cj::encode(&crossed).unwrap()).is_err());
+        let mut extended = raw.clone();
+        extended.push(b'\n');
+        assert!(VerifiedOperationalExtension::verify(&extended).is_err());
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [42; 32];
+        let mut clock = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,
+            "owner_decision_sha256":DECISION_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot,
+            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,
+            "deadline_monotonic_ns":mono+9_000_000_000_000u64,"start_unix":unix,
+            "action_deadline_unix":unix+8400,"deadline_unix":unix+9000,"budget_seconds":9000,
+            "cleanup_reserve_seconds":600});
+        let raw = cj::encode(&clock).unwrap();
+        permit
+            .verify_live_clock(&raw, selection)
+            .unwrap()
+            .check_live(&permit)
+            .unwrap();
+        assert!(permit.check_live_clock(&raw, [41; 32]).is_err());
+        clock["boot_id"] = "crossed".into();
+        assert!(
+            permit
+                .check_live_clock(&cj::encode(&clock).unwrap(), selection)
+                .is_err()
+        );
+        clock["boot_id"] = boot.into();
+        clock["start_unix"] = (unix - 9001).into();
+        clock["action_deadline_unix"] = (unix - 601).into();
+        clock["deadline_unix"] = (unix - 1).into();
+        let expired = cj::encode(&clock).unwrap();
+        assert!(permit.verify_clock_binding(&expired, selection).is_ok());
+        assert!(permit.check_live_clock(&expired, selection).is_err());
+        // Replaying old activation DATA and renewing effect authority are distinct.
+        assert_ne!(
+            permit.verify_clock_binding(&expired, selection).unwrap(),
+            permit.verify_clock_binding(&raw, selection).unwrap()
+        );
+    }
+}

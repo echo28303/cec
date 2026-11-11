@@ -1093,7 +1093,7 @@ impl State {
         if self.financial.new_optional {
             self.financial.credit = financial_headroom(
                 &self.ledger,
-                (handover_capacity(&self.ledger).max_transitions() as usize)
+                (self.local.installed_transition_allowance() as usize)
                     .checked_sub(self.financial.releases.len())
                     .ok_or(StoreError::Integrity)?,
             )?;
@@ -1503,6 +1503,7 @@ impl Inner {
         tx: Id,
         authority: AuthorityTag,
     ) -> Result<VoteOutcome, StoreError> {
+        self.check_operational_clock()?;
         if self.failed
             || self.state.integrity_halt
             || self.state.local.halted()
@@ -1520,7 +1521,9 @@ impl Inner {
         }
         let key = (phase, tx, authority);
         if let Some(vote) = self.state.financial.votes.get(&key) {
-            return Ok(VoteOutcome::Vote(vote.clone()));
+            let vote = vote.clone();
+            self.check_operational_clock()?;
+            return Ok(VoteOutcome::Vote(vote));
         }
         if !self.state.financial.continuations.contains(&key) {
             return Err(StoreError::HistoryUnavailable);
@@ -1535,6 +1538,7 @@ impl Inner {
         }
         #[cfg(test)]
         self.hit(crate::tests::Point::BeforeSign)?;
+        self.check_operational_clock()?;
         let vote = Vote {
             phase,
             tx,
@@ -1553,6 +1557,7 @@ impl Inner {
         )?;
         #[cfg(test)]
         self.hit(crate::tests::Point::BeforeReturn)?;
+        self.check_operational_clock()?;
         Ok(VoteOutcome::Vote(
             self.state
                 .financial
@@ -1598,7 +1603,13 @@ fn s06_continuation_headroom(candidate: usize, transitions: usize) -> Result<u64
 pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<u64, StoreError> {
     let h = |n: usize| u64::try_from(n).map_err(|_| StoreError::Limit);
     let capacity = handover_capacity(ledger);
-    if transitions > capacity.max_transitions() as usize {
+    let maximum = ledger
+        .staking()
+        .and_then(|s| s.operational_extension())
+        .map_or(capacity.max_transitions(), |extension| {
+            extension.max_handovers()
+        });
+    if transitions > maximum as usize {
         return Err(StoreError::Limit);
     }
     let report = h(capacity.max_report_bytes())?;
@@ -1636,7 +1647,7 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .height()
         .saturating_add(1)
         .saturating_sub(staking.config().initial_height);
-    let blocks = (cec_ledger::staking::MAX_BLOCKS as u64).saturating_sub(processed);
+    let blocks = staking.max_native_height().saturating_sub(processed);
     // Keep all four encoded copies. The native encoder's field counts bound
     // emitted bytes more tightly than its unchanged outer parsing envelope.
     let per_native_block = h(staking
@@ -1684,6 +1695,7 @@ impl DurableWriter {
     /// their exact retained bytes and their own authority-specific intent.
     pub fn validate_vote_emission(&self, pending: &PendingVote) -> Result<(), StoreError> {
         let g = self.lock()?;
+        g.check_operational_clock()?;
         if g.failed
             || g.state.integrity_halt
             || g.state.local.halted()
@@ -1701,6 +1713,7 @@ impl DurableWriter {
     /// own current signing authority.
     pub fn validate_signed_vote_emission(&self, vote: &Vote) -> Result<(), StoreError> {
         let g = self.lock()?;
+        g.check_operational_clock()?;
         if g.failed
             || g.state.integrity_halt
             || g.state.local.halted()
@@ -1741,6 +1754,7 @@ impl DurableWriter {
     }
     pub fn seal_financial(&self, transition: &Transition) -> Result<FinancialReport, StoreError> {
         let mut g = self.lock()?;
+        g.check_operational_clock()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed || g.state.terminal_fenced() {
@@ -1759,7 +1773,9 @@ impl DurableWriter {
         }
         let id = transition.id()?;
         if let Some(report) = g.state.financial.reports.get(&id) {
-            return Ok(report.clone());
+            let report = report.clone();
+            g.check_operational_clock()?;
+            return Ok(report);
         }
         if !g.state.financial.seals.contains_key(&id) {
             if Some(transition.old.tag) != g.state.local.financial_authority_tag() {
@@ -1798,10 +1814,9 @@ impl DurableWriter {
             g.failed = true;
             return Err(StoreError::Integrity);
         }
-        report.signature = g
-            .key
-            .sign(&report.statement_with_capacity(capacity)?)
-            .to_bytes();
+        let statement = report.statement_with_capacity(capacity)?;
+        g.check_operational_clock()?;
+        report.signature = g.key.sign(&statement).to_bytes();
         g.persist(
             &self.crypto,
             Event::FinancialReport(report.encode_with_capacity(capacity)?),
@@ -1809,10 +1824,12 @@ impl DurableWriter {
         )?;
         #[cfg(test)]
         g.hit(crate::tests::Point::BeforeReturn)?;
+        g.check_operational_clock()?;
         Ok(report)
     }
     pub fn install_financial(&self, manifest: &Manifest) -> Result<InstallAck, StoreError> {
         let mut g = self.lock()?;
+        g.check_operational_clock()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed || g.state.terminal_fenced() {
@@ -1878,7 +1895,9 @@ impl DurableWriter {
             }
         }
         if let Some(ack) = g.state.financial.acks.get(&id) {
-            return Ok(ack.clone());
+            let ack = ack.clone();
+            g.check_operational_clock()?;
+            return Ok(ack);
         }
         let raw = g
             .store
@@ -1894,14 +1913,18 @@ impl DurableWriter {
             signer: g.state.signer,
             signature: [0; 64],
         };
-        ack.signature = g.key.sign(&ack.statement()?).to_bytes();
+        let statement = ack.statement()?;
+        g.check_operational_clock()?;
+        ack.signature = g.key.sign(&statement).to_bytes();
         g.persist(&self.crypto, Event::FinancialAck(ack.encode()?), None)?;
         #[cfg(test)]
         g.hit(crate::tests::Point::BeforeReturn)?;
+        g.check_operational_clock()?;
         Ok(ack)
     }
     pub fn release_financial(&self, completion: &Completion) -> Result<(), StoreError> {
         let mut g = self.lock()?;
+        g.check_operational_clock()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed || g.state.terminal_fenced() {
@@ -1909,7 +1932,9 @@ impl DurableWriter {
         }
         let id = completion.manifest.transition()?.id()?;
         if let Some(prior) = g.state.financial.releases.get(&id) {
-            return if prior == completion {
+            let matches = prior == completion;
+            g.check_operational_clock()?;
+            return if matches {
                 Ok(())
             } else {
                 Err(StoreError::Integrity)
@@ -1920,6 +1945,7 @@ impl DurableWriter {
             Event::FinancialRelease(completion.encode_with_capacity(capacity)?),
             None,
         )?;
+        g.check_operational_clock()?;
         Ok(())
     }
     pub fn continue_financial(
@@ -1930,6 +1956,7 @@ impl DurableWriter {
     ) -> Result<VoteOutcome, StoreError> {
         let authority = {
             let g = self.lock()?;
+            g.check_operational_clock()?;
             g.state.require_handover()?;
             g.state
                 .local
@@ -1947,6 +1974,7 @@ impl DurableWriter {
         let p = validated.payment.as_ref().ok_or(StoreError::Integrity)?;
         let tx = *p.tx_id();
         let mut g = self.lock()?;
+        g.check_operational_clock()?;
         validated.check_current(&g.state.ledger, &event)?;
         if !g
             .state

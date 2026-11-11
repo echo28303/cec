@@ -4,7 +4,7 @@ use super::*;
 
 /// Pair actual local wall/monotonic time. The provider clock remains an
 /// independently checked source for current service/policy eligibility.
-fn retained_inner_clock_now() -> Check<(u64, u64)> {
+pub(super) fn retained_inner_clock_now() -> Check<(u64, u64)> {
     let unix = ck(
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),
         "S08_INNER_SYSTEM_CLOCK",
@@ -123,7 +123,12 @@ fn retained_operation_query(
     Ok(true)
 }
 
-fn retained_candidate_ready(query: &Value, protected: bool) -> bool {
+pub(super) fn retained_candidate_ready(query: &Value, protected: bool) -> bool {
+    let query = if query["schema"] == "cec-swaps-s08-operational-extension-query-v1" {
+        &query["observation"]
+    } else {
+        query
+    };
     [
         "source_bound",
         "candidate_identity_verified",
@@ -446,6 +451,7 @@ impl Run {
             readiness: selected_readiness,
             release: selected_release,
             handover: selected_handover,
+            operational_completion: _,
             operation,
             request,
             intent,
@@ -1021,7 +1027,7 @@ impl Run {
         self.c2_continue_mode(target, recovery, None)
     }
 
-    fn c2_continue_mode(
+    pub(super) fn c2_continue_mode(
         &self,
         target: u64,
         recovery: Option<crate::wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest>,
@@ -1029,7 +1035,16 @@ impl Run {
     ) -> Check {
         use crate::runtime_ipc::TypedRuntimeCommand;
         let retained = retained_candidate.is_some();
-        let protected = std::env::var_os(PROTECTED_CLAIM_ENV).is_some();
+        let operational = retained_candidate
+            .as_ref()
+            .is_some_and(|query| query["schema"] == "cec-swaps-s08-operational-extension-query-v1");
+        let protected = operational || std::env::var_os(PROTECTED_CLAIM_ENV).is_some();
+        let operational_selection = if operational {
+            Some(ck(crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime(),
+                "S08_OPERATIONAL_CONTINUE_SELECTION")?.ok_or("S08_OPERATIONAL_CONTINUE_SELECTION_REQUIRED")?)
+        } else {
+            None
+        };
         need(
             !retained || recovery.is_none(),
             "S08_RETAINED_NO_RECOVERY_PARAMETER",
@@ -1047,25 +1062,57 @@ impl Run {
             Some(_) => return Err("S08_C2_ONLY_EXACT_SWAP_CLAIM_RECOVERY".into()),
             None => None,
         };
-        let (supplement, supplement_digest, _) = if protected {
-            let (_, selection, current, supplement) =
-                swaps_s08_protected_claim_context(&self.root)?;
-            (current, supplement, selection)
-        } else if recovering || retained {
-            self.c2r_context()?
+        let (supplement, supplement_digest, _) =
+            if let Some(selected) = operational_selection.as_ref() {
+                let clock = selected
+                    .clock
+                    .as_ref()
+                    .ok_or("S08_OPERATIONAL_CONTINUE_CLOCK")?;
+                ck(
+                    clock.check_live(&selected.permit),
+                    "S08_OPERATIONAL_CONTINUE_LIVE",
+                )?;
+                let raw = read(
+                    &self.root.join("s08-operational-extension-started.json"),
+                    16384,
+                )?;
+                (
+                    ck(serde_json::from_slice(&raw), "S08_OPERATIONAL_CLOCK_JSON")?,
+                    <Id>::from(Sha256::digest(&raw)),
+                    ck(
+                        selected.selection_digest(),
+                        "S08_OPERATIONAL_SELECTION_DIGEST",
+                    )?,
+                )
+            } else if protected {
+                let (_, selection, current, supplement) =
+                    swaps_s08_protected_claim_context(&self.root)?;
+                (current, supplement, selection)
+            } else if recovering || retained {
+                self.c2r_context()?
+            } else {
+                self.c2_context()?
+            };
+        let trade = if let Some(selected) = operational_selection.as_ref() {
+            hex::encode(selected.permit.original_claim().trade)
         } else {
-            self.c2_context()?
+            supplement["expected"]["trade_id_hex"]
+                .as_str()
+                .ok_or("S08_C2_TRADE")?
+                .to_owned()
         };
-        let trade = supplement["expected"]["trade_id_hex"]
-            .as_str()
-            .ok_or("S08_C2_TRADE")?
-            .to_owned();
-        let command = supplement["expected"]["command_id_hex"]
-            .as_str()
-            .ok_or("S08_C2_COMMAND")?
-            .to_owned();
+        let command = if let Some(selected) = operational_selection.as_ref() {
+            hex::encode(selected.permit.original_claim().command)
+        } else {
+            supplement["expected"]["command_id_hex"]
+                .as_str()
+                .ok_or("S08_C2_COMMAND")?
+                .to_owned()
+        };
         let (deadline, ready) = native_ready_handoff()?.ok_or("S08_C2_NATIVE_READY_REQUIRED")?;
-        let label = self.unused_label(if protected {
+        let label = self.unused_label(if operational {
+            "s08-operational-original-continue"
+        } else if protected {
             "s08-protected-original-continue"
         } else if retained {
             "s08-retained-original-continue"
@@ -1102,11 +1149,11 @@ impl Run {
                     // Its late4700 covers the fully priced future4595; no DATA savings credit.
                     // Original RELEASE/HANDOVER keep their independently selected late4200 bound.
                     let outer_remaining = deadline.saturating_duration_since(Instant::now());
-                    let remaining = if protected_handover_time_selected(&self.root) {
+                    let remaining = if operational || protected_handover_time_selected(&self.root) {
                         outer_remaining.min(completion.local_remaining().ok_or("S08_RETAINED_INNER_EXPIRED")?)
                             .min(Duration::from_secs(completion.bounds.deadline_unix.saturating_sub(ck(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),"S08_RETAINED_WALL_CLOCK")?.as_secs())))
                     } else { outer_remaining };
-                    need(remaining >= Duration::from_secs(if protected_handover_time_selected(&self.root) { 4700 } else if protected_handover_selected(&self.root) || protected_release_selected(&self.root) { 4200 } else if protected { 3000 } else { 2500 }),
+                    need(remaining >= Duration::from_secs(if operational || protected_handover_time_selected(&self.root) { 4700 } else if protected_handover_selected(&self.root) || protected_release_selected(&self.root) { 4200 } else if protected { 3000 } else { 2500 }),
                         "S08_RETAINED_FULL_TAIL_HEADROOM")?;
                     let request=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_RETAINED_RETAIN_ORDINARY_CONTINUE")?;
                     let response=ck(client.deliver_once(&request),"S08_RETAINED_ORDINARY_CONTINUE")?;
@@ -1221,9 +1268,10 @@ impl Run {
                                 "recovered_marked_original":recovering||retained,
                                 "ordinary_retained_outbox_continue":retained,"no_new_proof_recovery":retained,
                                 "protected_original_continue":protected,
+                                "operational_original_continue":operational,
                                 "startup_reissued_original":startup_reissued,"unknown_reissued_original":unknown_reissued,"unit4_reissued_original":unit4_reissued,
                                 "controller_injected_preimage":false,"public_preimage_from_adapter":true,
-                                "time_owner_decision_sha256":supplement["time_owner_decision_sha256"],"completion_authority":completion,"original_monitor":if recovering{Value::Null}else{monitor.clone()},
+                                "time_owner_decision_sha256":if operational{json!(cec_core::pndr_swaps_s08_extension::DECISION_SHA256)}else{supplement["time_owner_decision_sha256"].clone()},"completion_authority":completion,"original_monitor":if recovering{Value::Null}else{monitor.clone()},
                                 "recovery_startup":if recovering{monitor.clone()}else{Value::Null},"original_command_id":command,
                                 "status_calls":calls,"measurement_boundary":"recovered owner startup and exact-original Continue through native checkpoint; proof/protection stages retained separately"}));
                         }

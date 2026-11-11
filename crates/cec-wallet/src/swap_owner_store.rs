@@ -765,6 +765,9 @@ pub(crate) struct NativeRecoveryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_handover_completion:
         Option<crate::wallet_store::pndr_workflow_store::ProtectedHandoverCompletion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_completion:
+        Option<crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion>,
     pub bitcoin_approval: Option<BitcoinApprovalData>,
     pub bitcoin_reservations: Vec<BitcoinReservationData>,
     pub funding: Vec<FundingData>,
@@ -1075,6 +1078,52 @@ impl NativeRecoveryState {
                     .as_ref()
                     .ok_or(WalletError::History)?,
             )?;
+        }
+        if let Some(operational) = &self.operational_completion {
+            let permit = operational.checked_permit()?;
+            operational.check_snapshot(
+                self.protected_handover_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+                &permit,
+            )?;
+            operational.check_original(
+                self.retained_candidate_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+                &permit,
+            )?;
+            let claim = permit.original_claim();
+            if self.trade.id != claim.trade
+                || self.trade.escrow != claim.escrow
+                || self.trade.consumption != claim.consumption
+                || !permit.matches_context(
+                    self.trade.native.network,
+                    self.trade.native.configuration,
+                    self.trade.native.profile,
+                    self.trade.native.nam.genesis,
+                )
+            {
+                return Err(WalletError::History);
+            }
+        }
+        if [
+            &self.monitor_enrollment,
+            &self.monitor,
+            &self.monitor_successor_enrollment,
+            &self.monitor_successor,
+            &self.monitor_completion_enrollment,
+            &self.monitor_completion,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|monitor| {
+            monitor
+                .operational_completion
+                .as_ref()
+                .is_some_and(|row| self.operational_completion.as_ref() != Some(row))
+        }) {
+            return Err(WalletError::History);
         }
         if let Some(b) = &self.bitcoin_approval {
             if b.approval != self.approval.id
@@ -2028,6 +2077,17 @@ impl WalletStore {
         if handover != snapshot.protected_handover_completion {
             return Err(WalletError::History);
         }
+        let operational = match snapshot
+            .monitor_successor
+            .as_ref()
+            .or(snapshot.monitor.as_ref())
+        {
+            Some(row) => self.pndr_swap_operational_completion(&row.native_command)?,
+            None => None,
+        };
+        if operational != snapshot.operational_completion {
+            return Err(WalletError::History);
+        }
         let completion = self.swap_monitor_completion(&snapshot.trade.id)?;
         let completion_enrollment: Option<crate::swap_monitor::MonitorData> =
             self.optional(&key(MONITOR_COMPLETION, &snapshot.trade.id))?;
@@ -2325,6 +2385,10 @@ impl WalletStore {
             Some(row) => self.pndr_swap_protected_handover_completion(&row.native_command)?,
             None => None,
         };
+        let operational_completion = match monitor_successor.as_ref().or(monitor.as_ref()) {
+            Some(row) => self.pndr_swap_operational_completion(&row.native_command)?,
+            None => None,
+        };
         let monitor_completion_enrollment = self.optional(&key(MONITOR_COMPLETION, &trade.id))?;
         let public_preimage = match monitor_successor.as_ref().or(monitor.as_ref()) {
             Some(monitor) => self.swap_public_preimage(&monitor.native_command)?,
@@ -2425,6 +2489,7 @@ impl WalletStore {
             protected_readiness_completion,
             protected_release_completion,
             protected_handover_completion,
+            operational_completion,
             bitcoin_approval,
             bitcoin_reservations,
             funding,
@@ -3629,8 +3694,10 @@ pub(crate) fn swap_monitor_data(
     if row
         .as_ref()
         .and_then(|row| {
-            row.retained_completion
+            row.operational_completion
                 .as_ref()
+                .map(|row| &row.completion)
+                .or(row.retained_completion.as_ref())
                 .or(row.recovery_completion.as_ref())
         })
         .is_some_and(|grant| grant.authority.wallet != wallet)

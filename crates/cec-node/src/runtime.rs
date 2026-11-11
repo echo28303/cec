@@ -314,22 +314,34 @@ fn load_admitted_genesis(
     config: &Config,
     profile: &NamProfileFiles,
 ) -> Result<Arc<ApplicationGenesis>> {
+    if config.pndr_local_authorization.is_none()
+        && [
+            "CEC_SWAPS_S08_OPERATIONAL_EXTENSION",
+            "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION",
+            "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return Err(Code::WrongNetwork);
+    }
     if let Some(path) = &config.pndr_local_authorization {
         #[cfg(feature = "pndr-local-network-candidate")]
         {
             let authorization = private(path, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64)?;
-            let genesis = Arc::new(
-                profile
-                    .load_application(
-                        &config.native_observer,
-                        &config.engine_genesis,
-                        cec_api::id(&config.engine_genesis_sha256_hex)?,
-                        cec_api::id(&config.config_hash_hex)?,
-                        Some(&authorization),
-                        std::time::Instant::now() + cec_abci::cli::PUBLIC_NATIVE_WAIT,
-                    )
-                    .map_err(|_| Code::SafetyHalt)?,
-            );
+            let genesis = profile
+                .load_application(
+                    &config.native_observer,
+                    &config.engine_genesis,
+                    cec_api::id(&config.engine_genesis_sha256_hex)?,
+                    cec_api::id(&config.config_hash_hex)?,
+                    Some(&authorization),
+                    std::time::Instant::now() + cec_abci::cli::PUBLIC_NATIVE_WAIT,
+                )
+                .map_err(|_| Code::SafetyHalt)?;
+            let genesis = Arc::new(crate::local_authorization::attach_selected_extension(
+                config, genesis,
+            )?);
             crate::local_authorization::validate_configuration(config, &genesis)?;
             return Ok(genesis);
         }
@@ -442,6 +454,11 @@ where
     }
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let operational_launch = crate::local_authorization::operational_launch(&config, &genesis)?;
+    if create && genesis.operational_extension().is_some() {
+        return Err(Code::WrongNetwork);
+    }
     // Prepare the unchanged claim verifier before this admitted I5 node serves
     // requests. First-use setup must not consume a submit response deadline.
     if genesis.ledger().descriptor().dpos_enabled()
@@ -528,10 +545,28 @@ where
                 resources,
             )
         } else {
-            DurableWriter::open_nam_with_limits(writer_config, genesis.ledger().clone(), resources)
+            DurableWriter::open_nam_with_operational_extension(
+                writer_config,
+                genesis.ledger().clone(),
+                resources,
+                genesis.operational_extension().cloned(),
+            )
         }
         .map_err(error::store)?,
     );
+    // Original writer replay has completed. The store owns the exact anchor,
+    // eight completed handovers, empty pending slot and funded-reservation join.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if let Some(selected) = &operational_launch {
+        selected.check_live()?;
+        writer
+            .activate_operational_extension(
+                &selected.extension,
+                &selected.clock,
+                selected.selection_digest,
+            )
+            .map_err(error::store)?;
+    }
     let key = identity::Keypair::from_protobuf_encoding(&private(&config.transport_key, 4096)?)
         .map_err(|_| Code::Malformed)?;
     let own_peer = key.public().to_peer_id();
@@ -665,7 +700,21 @@ where
         metrics: Metrics::default(),
         metrics_authorization: format!("Bearer {token}"),
         run_id: config.anchor_sync.run_id.clone(),
-        provenance: crate::health::provenance()?,
+        provenance: {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            {
+                match &operational_launch {
+                    Some(selected) => selected.provenance.clone(),
+                    None => crate::health::provenance()?,
+                }
+            }
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
+            {
+                crate::health::provenance()?
+            }
+        },
+        #[cfg(feature = "pndr-local-network-candidate")]
+        operational_launch,
         database: config.database.clone(),
         minimum_free_disk_bytes: config.minimum_free_disk_bytes,
         anchor_sync: shared_sync,
