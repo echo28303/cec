@@ -26,6 +26,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[path = "protected_owner.rs"]
 mod owner;
 pub use owner::{SelectedAnnotations, SelectedOwner};
+pub(crate) use owner::{DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner};
 #[path = "protected_capture.rs"]
 mod capture;
 pub(crate) use capture::{ProtectedCapture, ProtectedComposedCapture};

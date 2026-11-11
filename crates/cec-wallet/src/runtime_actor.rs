@@ -186,6 +186,14 @@ pub(crate) trait Backend: Send + 'static {
         reason: DeferReason,
     ) -> std::result::Result<(), ActorError>;
     fn cancel_all_durable(&mut self, reason: DeferReason) -> std::result::Result<(), ActorError>;
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    fn shared_writer_lane_idle(&self) -> bool {
+        false
+    }
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    fn shared_writer_source(&mut self) -> crate::Result<crate::native_session::shared_writer::Source> {
+        Err(crate::WalletError::RecoveryGuarded)
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ActorStats {
@@ -467,6 +475,9 @@ impl<B: Backend> Drop for StartupBackend<B> {
     }
 }
 
+#[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+type WriterHandoff = Box<dyn FnOnce(crate::Result<crate::native_session::shared_writer::Source>) + Send>;
+
 /// Crate-private owner; no public API can attach an arbitrary authority backend.
 /// Drop requests orderly durable cancellation and joins all owned threads. A
 /// caller that needs the final fixed result and counters uses shutdown/join.
@@ -474,6 +485,8 @@ pub(crate) struct RuntimeActor {
     authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
     channels: RuntimeChannels,
     stopping: Arc<AtomicBool>,
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    writer_handoff: Arc<Mutex<Option<WriterHandoff>>>,
     thread: Option<JoinHandle<ActorReport>>,
 }
 impl RuntimeActor {
@@ -520,6 +533,10 @@ impl RuntimeActor {
         prepare(backend.0.as_mut().expect("OWNED_BACKEND"))?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
+        #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+        let writer_handoff = Arc::new(Mutex::new(None));
+        #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+        let actor_handoff = writer_handoff.clone();
         let thread = thread::Builder::new()
             .name("cec-wallet-actor".into())
             .spawn(move || {
@@ -530,6 +547,8 @@ impl RuntimeActor {
                     crx,
                     erx,
                     stop,
+                    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+                    actor_handoff,
                     #[cfg(test)]
                     probe,
                 )
@@ -539,6 +558,8 @@ impl RuntimeActor {
             authority,
             channels,
             stopping,
+            #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+            writer_handoff,
             thread: Some(thread),
         })
     }
@@ -564,6 +585,29 @@ impl RuntimeActor {
         }
         self.stopping.store(true, Ordering::Release);
     }
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub(crate) fn shutdown_for_writer_handoff<T: Send + 'static>(
+        self,
+        handoff: impl FnOnce(crate::native_session::shared_writer::Source) -> crate::Result<T>
+            + Send
+            + 'static,
+    ) -> crate::Result<T> {
+        let (reply, result) = mpsc::sync_channel(1);
+        {
+            let mut slot = self.writer_handoff.lock().map_err(|_| crate::WalletError::RecoveryGuarded)?;
+            if slot.is_some() || self.is_finished() {
+                return Err(crate::WalletError::RecoveryGuarded);
+            }
+            *slot = Some(Box::new(move |source| {
+                let _ = reply.send(source.and_then(handoff));
+            }));
+            self.request_stop();
+        }
+        let report = self.shutdown().map_err(|_| crate::WalletError::RecoveryGuarded)?;
+        report.result.map_err(|_| crate::WalletError::RecoveryGuarded)?;
+        result.recv().map_err(|_| crate::WalletError::RecoveryGuarded)?
+    }
+
     pub(crate) fn shutdown(mut self) -> std::result::Result<ActorReport, ActorError> {
         self.request_stop();
         self.thread
@@ -840,6 +884,8 @@ fn run<B: Backend>(
     control: Receiver<ActorMessage>,
     emergency: Receiver<ActorMessage>,
     stopping: Arc<AtomicBool>,
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    writer_handoff: Arc<Mutex<Option<WriterHandoff>>>,
     #[cfg(test)] probe: Option<Arc<ShutdownProbe>>,
 ) -> ActorReport {
     let (completed, completion_rx) = mpsc::sync_channel(COMPLETION_CAPACITY);
@@ -1236,6 +1282,13 @@ fn run<B: Backend>(
         gate.revoke();
     }
     stopping.store(true, Ordering::Release);
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    let writer_idle = writer_handoff.lock().is_ok_and(|request| {
+        request.is_some()
+            && proof_outstanding == 0
+            && network_outstanding == 0
+            && backend.shared_writer_lane_idle()
+    });
     let cancelled = if cancellation_done {
         Ok(())
     } else {
@@ -1268,6 +1321,24 @@ fn run<B: Backend>(
             } else {
                 Err(ActorError::Worker)
             });
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    let result = if result.is_ok() {
+        catch_unwind(AssertUnwindSafe(|| {
+            let request = writer_handoff.lock().map_err(|_| ActorError::Backend)?.take();
+            if let Some(handoff) = request {
+                let source = if writer_idle {
+                    backend.shared_writer_source()
+                } else {
+                    Err(crate::WalletError::RecoveryGuarded)
+                };
+                handoff(source);
+            }
+            Ok(())
+        }))
+        .unwrap_or(Err(ActorError::Panic))
+    } else {
+        result
+    };
     ActorReport { stats, result }
 }
 

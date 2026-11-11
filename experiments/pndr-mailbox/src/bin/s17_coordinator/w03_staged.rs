@@ -2,9 +2,10 @@
 //! later peers add delivery routes without changing any original enrollment.
 use super::*;
 pub(super) const TAG: &[u8] = b"PNDRW03STAGE\x01";
+pub(super) const S08_TAG: &[u8] = b"PNDRW08STAGE\x01";
 const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
-    if l::is_wallet_s01b_root(root) {
+    if l::is_wallet_s01b_root(root) || l::is_wallet_s08_root(root) {
         return true;
     }
     pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
@@ -23,7 +24,8 @@ struct Selection {
 impl Selection {
     fn parse(raw: &[u8]) -> Result<Self> {
         let mut r = l::Cursor::new(raw);
-        r.tag(TAG)?;
+        let s08 = raw.starts_with(S08_TAG);
+        r.tag(if s08 { S08_TAG } else { TAG })?;
         let mode = r.byte()?;
         let root = r.path()?;
         let clock = r.path()?;
@@ -33,6 +35,7 @@ impl Selection {
         l::need(
             matches!(mode, 1..=3)
                 && is_root(&root)
+                && s08 == l::is_wallet_s08_root(&root)
                 && (!pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS
                     .iter()
                     .any(|r| root == Path::new(r))
@@ -42,7 +45,8 @@ impl Selection {
                 && hash != [0; 32]
                 && (1..=2).contains(&count),
         )?;
-        if l::is_wallet_s01b_root(&root) {
+        let protected = l::is_wallet_s01b_root(&root) || s08;
+        if protected {
             super::super::wallet_s01b::admission(&root)?;
             // One independently enrolled original; no later peer, renewal or
             // replacement-device provisioning is authorized by this fixture.
@@ -53,7 +57,7 @@ impl Selection {
             owners.push(r.byte()? as usize);
         }
         r.end()?;
-        if l::is_wallet_s01b_root(&root) {
+        if protected {
             l::need(owners == [0])?;
         }
         l::need(if mode == 3 {
@@ -509,13 +513,16 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         if s.mode == 3 {
             normalize_restored_factors(&s, n, d)?;
         }
-        startup(if n == 0 { "INVENTORY_P" } else { "INVENTORY_Q" }, || {
-            s26::restore_current_startup_inventory(d)
-        })?;
+        let device_fence_pending = startup("S08_FENCE_STARTUP", || device_fence::restart(d))?;
+        if !device_fence_pending {
+            startup(if n == 0 { "INVENTORY_P" } else { "INVENTORY_Q" }, || {
+                s26::restore_current_startup_inventory(d)
+            })?;
+        }
         startup("STAGED_ROUTES", || {
             multi_routes::initialize_staged(d, &l::read(&owner.change, 65536)?, &peers)
         })?;
-        if s.mode == 1 {
+        if s.mode == 1 && !device_fence_pending {
             startup(if n == 0 { "KEY_P" } else { "KEY_Q" }, || {
                 s26::protect_keys(
                     d,

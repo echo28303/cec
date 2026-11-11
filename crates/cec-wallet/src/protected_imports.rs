@@ -128,6 +128,9 @@ impl ImportedSpending {
     pub fn receipt(&self) -> &ImportReceipt {
         &self.receipt
     }
+    pub(crate) fn authority(&self) -> &SelectedSpending {
+        &self._authority
+    }
     pub fn status(&self) -> &'static str {
         "INACTIVE_IMPORT"
     }
@@ -480,6 +483,32 @@ impl ProtectedSetup {
             ),
         )
     }
+    /// Separate writer-admission custody derived from the nonportable import
+    /// record secret. FullWallet Catalog material cannot derive either key.
+    pub(super) fn shared_writer_custody(
+        &self,
+        receipt_binding: Id,
+        association: Id,
+    ) -> Result<(SelectedRecordKey, Zeroizing<Id>)> {
+        let data = self.load()?;
+        let custody = data.imports.as_ref().ok_or_else(refused)?;
+        let hkdf = hkdf::Hkdf::<Sha256>::new(Some(&receipt_binding), &custody.record_key);
+        let mut local = Zeroizing::new([0; 32]);
+        hkdf.expand(b"CEC-S08-IMPORT-WRITER-RECORD-v1", local.as_mut())
+            .map_err(|_| refused())?;
+        let records = SelectedRecordKey::from_persisted(
+            *local,
+            self.id,
+            association,
+            receipt_binding,
+            &self.directory,
+        )
+        .map_err(|_| refused())?;
+        hkdf.expand(b"CEC-S08-IMPORT-WRITER-EPOCH-v1", local.as_mut())
+            .map_err(|_| refused())?;
+        Ok((records, local))
+    }
+
     fn receiving_identity(&self, data: &Payload) -> Result<x25519::Identity> {
         setup::private_directory(&self.import_root())?;
         data.imports.as_ref().ok_or_else(refused)?.identity()

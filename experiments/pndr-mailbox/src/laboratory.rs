@@ -83,6 +83,9 @@ pub fn is_nam_s12_root(path: &Path) -> bool {
 pub fn is_wallet_s01b_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT).as_os_str()
 }
+pub fn is_wallet_s08_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S08_ROOT).as_os_str()
+}
 /// Exact files emitted by the two staged provider children. Plans name their
 /// request digest; captures and exit records use a fresh 32-byte random nonce.
 fn is_wallet_s01b_provider_file(path: &Path, root: &Path) -> bool {
@@ -109,34 +112,33 @@ fn is_wallet_s01b_provider_file(path: &Path, root: &Path) -> bool {
         && matches!(suffix, "plan" | "stdout" | "stderr" | "exit")
 }
 
-fn is_wallet_s01b_path(path: &Path) -> bool {
-    let root = Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT);
+fn wallet_local_root(path: &Path) -> Option<&'static Path> {
     let Some(text) = path.to_str() else {
-        return false;
+        return None;
     };
     if text
         .split('/')
         .skip(1)
         .any(|part| matches!(part, "" | "." | ".."))
     {
-        return false;
+        return None;
     }
-    if path.as_os_str() == root.as_os_str() {
-        return true;
-    }
-    // One original owner, one successor destination and bounded helper inputs.
-    // The provider endpoint remains p/c.sock; the destination is not a new pair.
-    [
-        "p",
-        "w/p",
-        "retained/v/account",
-        "restored/p",
-        "protected-worker",
-        "native",
-    ]
-    .into_iter()
-    .any(|scope| path.starts_with(root.join(scope)))
-        || [
+    for base in [
+        crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
+        crate::pndr_s28_grant::WALLET_W04_W05_S08_ROOT,
+    ] {
+        let root = Path::new(base);
+        let local_scope = if is_wallet_s01b_root(root) {
+            ["retained/v/account", "restored/p", "protected-worker"]
+        } else {
+            ["a/account", "b/shared", "a/shared"]
+        };
+        if path.as_os_str() == root.as_os_str()
+            || ["p", "w/p", "native"]
+                .into_iter()
+                .chain(local_scope)
+                .any(|scope| path.starts_with(root.join(scope)))
+            || [
             "services.plan",
             "clock",
             "funding-origin",
@@ -150,7 +152,12 @@ fn is_wallet_s01b_path(path: &Path) -> bool {
         ]
         .into_iter()
         .any(|name| path.as_os_str() == root.join(name).as_os_str())
-        || is_wallet_s01b_provider_file(path, root)
+            || is_wallet_s01b_provider_file(path, root)
+        {
+            return Some(root);
+        }
+    }
+    None
 }
 
 /// Fresh S06 routing only; native permission and original grants authenticate
@@ -226,6 +233,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
         || is_nam_s12_root(path)
         || is_dpos_s06_root(path)
         || is_wallet_s01b_root(path)
+        || is_wallet_s08_root(path)
         || is_swaps_local_root(path)
         || is_dpos_i5_root(path)
         || is_dpos_p6_root(path)
@@ -325,10 +333,8 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     if crate::in_process::component_active() {
         return crate::in_process::component_root(path);
     }
-    if is_wallet_s01b_path(path) {
-        return Some(PathBuf::from(
-            crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
-        ));
+    if let Some(root) = wallet_local_root(path) {
+        return Some(root.to_path_buf());
     }
     if !path.is_absolute()
         || !path.components().all(|part| {
@@ -402,7 +408,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
     if crate::in_process::component_active() {
         return crate::in_process::component_root(path).is_some();
     }
-    if is_wallet_s01b_path(path) {
+    if wallet_local_root(path).is_some() {
         return true;
     }
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
@@ -505,11 +511,17 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
     {
         return false;
     }
-    for probe in [
-        Path::new("/"),
-        Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT),
-        parent,
-    ] {
+    let fixture = [
+        crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
+        crate::pndr_s28_grant::WALLET_W04_W05_S08_ROOT,
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|root| root.exists());
+    let Some(fixture) = fixture else {
+        return false;
+    };
+    for probe in [Path::new("/"), fixture, parent] {
         let Ok(name) = CString::new(probe.as_os_str().as_bytes()) else {
             return false;
         };

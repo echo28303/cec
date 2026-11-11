@@ -689,3 +689,24 @@ The backend supplies bounded QR text. Camera UI, mobile or other desktop
 integration, returned acknowledgements and writer handoff are outside this
 surface. See the [QR and carrier format](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format)
 and [custody rules](LOCAL-CUSTODY.md#s07-paired-exchange-custody).
+
+## S08 shared-account readiness
+
+A native host establishes a protected relationship for the selected Spending
+import through exact enrollment approvals on both wallets. Ordinary Start on
+the destination then asks the native coordinator for readiness before a quote.
+The coordinator selects an exact retained operation or stages an authenticated
+destination and asks the current holder's actor to quiesce. The source refuses
+while monetary commands, worker results, reservations or publication remain
+unresolved. The destination starts through the same financial runtime after
+guarded restoration under the committed writer epoch. Payment approval still
+binds the exact ordinary command and quote.
+
+The local coordinator accepts authenticated native handles for its current
+holder and destination. A transport between independent hosts must preserve
+this admission boundary and deliver the exact protected operation through
+restart. A provider or holder that cannot be reached leaves the account guarded.
+The initial relationship remains account scoped. Lock and session revocation
+conceal runtime projections and preserve any admitted durable operation.
+
+See [selected-account sharing](SELECTED-ACCOUNT-SHARING.md#s08-shared-spending-writer).

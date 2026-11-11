@@ -27,7 +27,7 @@ fn tmpfs(path: &Path) -> Result<()> {
 /// A normal checkout can never select this route by adding its pathname.
 /// The fixture launcher exposes only encrypted account directories from host.
 pub(super) fn admission(root: &Path) -> Result<()> {
-    l::need(l::is_wallet_s01b_root(root))?;
+    l::need(l::is_wallet_s01b_root(root) || l::is_wallet_s08_root(root))?;
     tmpfs(Path::new("/"))?;
     tmpfs(root)?;
     l::need(!Path::new("/home").exists() && !Path::new("/run").exists())?;

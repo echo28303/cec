@@ -16,6 +16,10 @@ pub use views::SelectedAnnotations;
 #[path = "protected_restore_owner.rs"]
 mod restore_owner;
 
+#[path = "protected_shared_owner.rs"]
+mod shared_owner;
+pub(crate) use shared_owner::{DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner};
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum OperationPhase {
     Keys,

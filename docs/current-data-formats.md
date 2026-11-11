@@ -396,3 +396,19 @@ owner proof; the common reducer owns current monetary legality. Ordinary financi
 admission remains disabled; the explicit test-only S07 application admits only
 empty transaction blocks for the bounded evidence/removal qualification. See the
 [S07 evidence and monetary boundary](dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
+
+## W04/W05 S08 device writer handoff
+
+The local S08 coordinator uses op 47 for dispatch and op 48 for exact
+reconciliation of a retained same-pair FENCE. A canonical signed device request
+commits the pair, operation ID, destination and staged-state digest, predecessor
+statement, effective writer epoch and head, successor session and both grants.
+The existing provider FENCE request field commits this request. The provider
+statement and five-record certificate retain their existing format.
+
+Each wallet protects its relationship, operation intent and decision under
+local custody. The destination's guarded restore retains its exact admitted
+epoch and archive opening under its own protection. The original financial
+archive ciphertext, account identity, Catalog origins and original provider
+history remain bound to the selected account. S07 exchange outputs remain
+inactive.

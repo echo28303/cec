@@ -1474,6 +1474,9 @@ fn i5_unsealed_parent_matches(
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
     startup_pending_stage("LOAD_PENDING", || load_startup_pending_at(driver, false))
 }
+pub(super) fn require_no_pending_publication(driver: &Driver) -> Result<()> {
+    l::need(load_startup_pending(driver)?.is_none())
+}
 fn pending_predecessor(
     driver: &Driver,
     binding: &w::NativeBinding,

@@ -233,10 +233,20 @@ impl Coordinator {
     }
 
     fn install_writer(&mut self, proof: &w::Committed) -> Result<()> {
+        let directory = self.work.clone();
+        self.install_writer_at(proof, &directory, true)
+    }
+    fn install_writer_at(
+        &mut self,
+        proof: &w::Committed,
+        directory: &Path,
+        retrieve: bool,
+    ) -> Result<()> {
         // A writer credential is minted only after both exact FENCE effects
         // and Asettle. Neither a recovery capability nor a data capsule is one.
+        let mut writers = [None, None];
         for i in 0..2 {
-            let saved = self.work.join(if self.s13.is_some() {
+            let saved = directory.join(if self.s13.is_some() {
                 format!(
                     "recovered-writer-{}-{i}",
                     proof
@@ -251,6 +261,7 @@ impl Coordinator {
             let raw = if saved.exists() {
                 l::read(&saved, j::CAP_LEN12)?.to_vec()
             } else {
+                l::need(retrieve)?;
                 self.call(
                     i,
                     v::WRITER,
@@ -275,7 +286,10 @@ impl Coordinator {
                     ),
             )?;
             self.stable(&saved, &raw)?;
-            self.services[i].writer = Some(writer);
+            writers[i] = Some(writer);
+        }
+        for (service, writer) in self.services.iter_mut().zip(writers) {
+            service.writer = writer;
         }
         let mut floors = [(0, [0; 32]); 2];
         for record in proof.records() {

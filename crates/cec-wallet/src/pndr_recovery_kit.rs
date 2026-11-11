@@ -986,7 +986,10 @@ fn semantic_check(
         crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
     if matches!(
         history.profile.as_str(),
-        "nam-s12-local-v1" | "dpos-s06-local-v3" | "wallet-w04-w05-s01b-local-v1"
+        "nam-s12-local-v1"
+            | "dpos-s06-local-v3"
+            | "wallet-w04-w05-s01b-local-v1"
+            | "wallet-w04-w05-s08-local-v1"
     ) && (sender.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
         || checked
             .files
@@ -1121,6 +1124,56 @@ impl SoftwareRecoveryKitV1 {
             material: material.ok_or(WalletError::Artifact)?,
             roles: checked.files.iter().map(|(role, _)| *role).collect(),
         })
+    }
+
+    /// Recheck only the selected original factors and expose them within an
+    /// owned tmpfs workspace. This carries no local wrapping identity or
+    /// current writer authority.
+    pub(crate) fn materialize_selected_spending(
+        request: &KitCheckRequest,
+        expected: &ExpectedKitAccount,
+    ) -> Result<ProtectedKitInputs> {
+        let raw = read(&request.kit, MAX_KIT)?;
+        let (candidate, _) = decode_checked(&raw, &request.trust)?;
+        selected_scope::check(&candidate, &request.trust, expected)?;
+        let (checked, material) = Self::checked_with_isolation(request, Some(expected), true)?;
+        selected_scope::check(&checked, &request.trust, expected)?;
+        Self::stage_protected_inputs(
+            &request.trust,
+            &request.kit,
+            checked,
+            material.ok_or(WalletError::Artifact)?,
+            crate::protected_worker::MemoryWorkspace::new()?,
+        )
+    }
+
+    fn stage_protected_inputs(
+        trust: &KitTrust,
+        kit: &Path,
+        checked: Checked,
+        material: CheckedKitMaterial,
+        workspace: crate::protected_worker::MemoryWorkspace,
+    ) -> Result<ProtectedKitInputs> {
+        write(&workspace.path().join("original"), &trust.original)?;
+        write(&workspace.path().join("software-backend"), &checked.backend)?;
+        for (role, bytes) in &checked.files {
+            write(&workspace.path().join(role.file_name()), bytes)?;
+        }
+        write(
+            &workspace.path().join("kit-materialized"),
+            b"CEC-S26-ORIGINAL-INPUTS-ONLY\n",
+        )?;
+        let report = BoundKitCheckReport {
+            report: KitCheckReport {
+                kit: kit.to_owned(),
+                read_back_authenticated: true,
+                original_files: checked.files.len(),
+                transport: trust.transport,
+            },
+            material,
+            roles: checked.files.iter().map(|(role, _)| *role).collect(),
+        };
+        Ok(ProtectedKitInputs { workspace, report })
     }
 
     fn protected_worker(
@@ -1281,26 +1334,7 @@ impl SoftwareRecoveryKitV1 {
             Some(custody.expected),
         )?
         .ok_or(WalletError::Artifact)?;
-        write(&workspace.path().join("original"), &custody.trust.original)?;
-        write(&backend, &checked.backend)?;
-        for (role, bytes) in &checked.files {
-            write(&workspace.path().join(role.file_name()), bytes)?;
-        }
-        write(
-            &workspace.path().join("kit-materialized"),
-            b"CEC-S26-ORIGINAL-INPUTS-ONLY\n",
-        )?;
-        let report = BoundKitCheckReport {
-            report: KitCheckReport {
-                kit: kit.to_owned(),
-                read_back_authenticated: true,
-                original_files: checked.files.len(),
-                transport: custody.trust.transport,
-            },
-            material,
-            roles: checked.files.iter().map(|(role, _)| *role).collect(),
-        };
-        Ok(ProtectedKitInputs { workspace, report })
+        Self::stage_protected_inputs(custody.trust, kit, checked, material, workspace)
     }
     /// Inspect original public identity DATA, without claiming authenticity.
     /// Restore may use this when the user trusts custody of the original secret

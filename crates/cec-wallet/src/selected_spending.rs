@@ -178,6 +178,23 @@ impl SelectedSpending {
         require(value.encode_authority()?.as_slice() == raw)?;
         Ok(value)
     }
+    pub(crate) fn restore_trust(&self) -> &KitTrust {
+        &self.trust
+    }
+
+    pub(crate) fn association(&self) -> Id {
+        self.expected.association
+    }
+
+    pub(crate) fn materialize(
+        &self,
+        checker: &OfflineChecker,
+    ) -> Result<crate::pndr_recovery_kit::ProtectedKitInputs> {
+        self.with_kit_request(checker, |request| {
+            SoftwareRecoveryKitV1::materialize_selected_spending(request, &self.expected)
+        })
+    }
+
     fn check(&self, checker: &OfflineChecker) -> Result<()> {
         require(!self.kit.is_empty() && self.kit.len() <= 3 * 1024 * 1024)?;
         require(
@@ -200,25 +217,34 @@ impl SelectedSpending {
                 && self.trust.transport == TransportMode::Off,
         )?;
         require(parse_card(&self.card)? == self.trust)?;
+        self.with_kit_request(checker, |request| {
+            SoftwareRecoveryKitV1::self_check_selected_spending(request, &self.expected).map(|_| ())
+        })
+    }
+
+    fn with_kit_request<T>(
+        &self,
+        checker: &OfflineChecker,
+        f: impl FnOnce(&KitCheckRequest) -> Result<T>,
+    ) -> Result<T> {
         crate::protected_worker::require_tmpfs(&checker.workspace)?;
         let scratch = files::Scratch::new(&checker.workspace)?;
         let kit = scratch.path.join("selected-original-kit");
         files::publish_tmpfs_new(&kit, &self.kit)?;
-        SoftwareRecoveryKitV1::self_check_selected_spending(
-            &KitCheckRequest {
-                trust: self.trust.clone(),
-                factor: RecoveryFactor::SoftwareRecoveryKitV1,
-                kit,
-                worker: ArchiveWorkerPin {
-                    path: checker.worker.path.clone(),
-                    sha256: checker.worker.sha256,
-                },
-                workspace: scratch.path.join("check"),
+        let result = f(&KitCheckRequest {
+            trust: self.trust.clone(),
+            factor: RecoveryFactor::SoftwareRecoveryKitV1,
+            kit,
+            worker: ArchiveWorkerPin {
+                path: checker.worker.path.clone(),
+                sha256: checker.worker.sha256,
             },
-            &self.expected,
-        )?;
-        scratch.finish()
+            workspace: scratch.path.join("check"),
+        });
+        scratch.finish()?;
+        result
     }
+
     pub(crate) fn inventory(&self) -> SpendingFactorInventory {
         SpendingFactorInventory::SUPPORTED_ORIGINAL
     }

@@ -155,6 +155,9 @@ impl SelectedRecordKey {
             .fold(0u8, |difference, (left, right)| difference | (left ^ right))
             == 0
     }
+    pub(crate) fn root(&self) -> &Path {
+        &self.0.root
+    }
     /// Nonsecret selected vault identity; this exposes no key material.
     pub(crate) fn vault_id(&self) -> [u8; 32] {
         self.0.vault

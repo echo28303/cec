@@ -35,6 +35,33 @@ fn ck<T, E>(value: Result<T, E>, code: &str) -> Check<T> {
 fn need(value: bool, code: &str) -> Check<()> {
     if value { Ok(()) } else { Err(code.to_owned()) }
 }
+
+fn s08_genesis_seed(path: &Path, purpose: &str) -> Check<Zeroizing<[u8; 32]>> {
+    let directory = path.parent().ok_or("S08_GENESIS_CUSTODY")?;
+    ck(crate::protected_worker::require_tmpfs(directory), "S08_GENESIS_TMPFS")?;
+    need(path.is_absolute() && path.canonicalize().ok().as_deref() == Some(path), "S08_GENESIS_CUSTODY")?;
+    let seed = ck(setup::read(path, 32), "S08_GENESIS_CUSTODY")?;
+    need(seed.len() == 32, "S08_GENESIS_SEED_LENGTH")?;
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-WALLET-W04-W05-S08-SYNTHETIC-GENESIS-v1\0");
+    digest.update(purpose.as_bytes());
+    digest.update(&*seed);
+    Ok(Zeroizing::new(digest.finalize().into()))
+}
+
+#[cfg(all(test, feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn s08_admission_key(path: &Path) -> Check<[u8; 32]> {
+    let seed = s08_genesis_seed(path, "admission")?;
+    Ok(SigningKey::from_bytes(&seed).verifying_key().to_bytes())
+}
+
+fn selected_s08_genesis_seed(purpose: &str) -> Check<Zeroizing<[u8; 32]>> {
+    let path = std::env::var_os("CEC_W04_W05_S08_GENESIS_SEED")
+        .map(PathBuf::from)
+        .ok_or("S08_GENESIS_CUSTODY")?;
+    need(path.starts_with("/dev/shm"), "S08_GENESIS_CUSTODY")?;
+    s08_genesis_seed(&path, purpose)
+}
 fn id(value: &str) -> Check<[u8; 32]> {
     let bytes = ck(hex::decode(value), "DPOS_GENESIS_HEX")?;
     need(hex::encode(&bytes) == value, "DPOS_GENESIS_HEX")?;
@@ -574,6 +601,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[0],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS[1],
             cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS[0],
+            cec_core::pndr_wallet_s08_binding::RUN_ROOT,
         ]
         .into_iter()
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
@@ -746,6 +774,10 @@ mod p3 {
             .contains(&purpose),
             "DPOS_P3_KEY_PURPOSE",
         )?;
+        if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
+            let seed = selected_s08_genesis_seed(purpose)?;
+            return Ok(SigningKey::from_bytes(&seed));
+        }
         let master = ck(
             setup::read(
                 &root.join(
@@ -801,6 +833,7 @@ mod p3 {
     }
 
     fn identities(root: &Path, input: &Path, output: &Path) -> Check<Value> {
+        need(!cec_core::pndr_wallet_s08_binding::is_fixture_root(root), "S08_PROTECTED_IDENTITY_REQUIRED")?;
         let request: IdentityInput = read(input)?;
         need(
             request.schema == schema(root, "identity") && request.root == root,
@@ -1428,7 +1461,7 @@ mod p3 {
             ),
             "DPOS_P3_REGISTRY",
         )?;
-        let allocations = allocation_plan(
+        let mut allocations = allocation_plan(
             root,
             &owners,
             owner("reserve")?,
@@ -1440,6 +1473,27 @@ mod p3 {
                 None
             },
         )?;
+        let pool_owners = if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
+            let binding = ck(
+                cec_core::pndr_wallet_s08_binding::verify(&plan["dpos_s06_binding"]),
+                "S08_GENESIS_BINDING",
+            )?;
+            need(binding.owners[0].owner_key == owners[0].bytes(), "S08_GENESIS_OWNER")?;
+            let mut pool_owners = Vec::with_capacity(4);
+            for (index, ordinal) in ORDINALS.into_iter().enumerate() {
+                let seed = selected_s08_genesis_seed(&format!("pool-owner-{index}"))?;
+                let pool_owner = ck(crate::nam_owner_from_seed(&seed), "S08_GENESIS_POOL_OWNER")?;
+                let pool_owner = ck(FieldBytes::new(pool_owner), "S08_GENESIS_POOL_OWNER")?;
+                let allocation = allocations.iter_mut()
+                    .find(|row| row.asset == NATIVE && row.ordinal == ordinal)
+                    .ok_or("S08_GENESIS_POOL_ALLOCATION")?;
+                allocation.owner = pool_owner;
+                pool_owners.push(pool_owner);
+            }
+            pool_owners
+        } else {
+            owners.clone()
+        };
         let allocations = ck(
             supply::encode_allocations(&allocations),
             "DPOS_P3_ALLOCATIONS",
@@ -1519,7 +1573,7 @@ mod p3 {
                 financial_owner_hex: hex::encode(if commission_owner(root) && i == 1 {
                     owner("operator")?.bytes()
                 } else {
-                    owners[i].bytes()
+                    pool_owners[i].bytes()
                 }),
                 initial_commission: rates(root)[i],
                 commission: rates(root)[i],
@@ -1732,7 +1786,10 @@ mod p3 {
                 && matches!(owner, "p" | "q");
             #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
             let derived = false;
-            let secret = if derived {
+            let secret = if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
+                let seed = selected_s08_genesis_seed(&format!("pool-owner-{i}"))?;
+                ck(crate::nam_spending_secret(&seed), "S08_GENESIS_POOL_SECRET")?
+            } else if derived {
                 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
                 {
                     if super::w03_fixture::staged_root(root) {
@@ -1836,7 +1893,11 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if let Some(root) = cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
+            if input.starts_with(cec_core::pndr_wallet_s08_binding::RUN_ROOT)
+                || output.starts_with(cec_core::pndr_wallet_s08_binding::RUN_ROOT)
+            {
+                cec_core::pndr_wallet_s08_binding::RUN_ROOT
+            } else if let Some(root) = cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS
                 .into_iter()
                 .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS)
                 .find(|root| input.starts_with(root) || output.starts_with(root))

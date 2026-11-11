@@ -95,8 +95,13 @@ impl MemoryWorkspace {
     /// the selected endpoint. Keep that exact namespace on verified tmpfs;
     /// this constructor grants no provider or financial authority.
     pub(crate) fn new_under_selected_endpoint(endpoint: &Path) -> Result<Self> {
-        let expected = Path::new(cec_core::pndr_wallet_s01b_binding::RUN_ROOT).join("p");
-        if endpoint != expected
+        let selected = [
+            cec_core::pndr_wallet_s01b_binding::RUN_ROOT,
+            cec_core::pndr_wallet_s08_binding::RUN_ROOT,
+        ]
+        .into_iter()
+        .any(|root| endpoint == Path::new(root).join("p"));
+        if !selected
             || endpoint
                 .canonicalize()
                 .map_err(|_| WalletError::Permissions)?

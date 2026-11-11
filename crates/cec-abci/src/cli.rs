@@ -122,7 +122,10 @@ impl NamProfileFiles {
                     Some("cec-swaps-s04-local-network-authorization-v1") => {
                         ApplicationGenesis::load_swaps_s04_local_with_cancel
                     }
-                    Some("cec-dpos-s06-local-network-authorization-v3") => {
+                    Some(
+                        "cec-dpos-s06-local-network-authorization-v3"
+                        | cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA,
+                    ) => {
                         ApplicationGenesis::load_dpos_s06_local_with_cancel
                     }
                     Some("cec-nam-s12-local-network-authorization-v1") => {

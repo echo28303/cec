@@ -864,3 +864,32 @@ retained operation or opaque FullWallet result relies on it.
 
 See the [native ceremony](GUI-HANDOFF.md#s07-paired-device-exchange) and
 [protected carrier format](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format).
+
+## S08 shared-account destination custody
+
+The destination reopens the original Spending receipt and checks the protected
+material and recovery floor through its own vault and Catalog. An independent
+local wrapping identity is retained under a key derived from the destination's
+nonportable import custody, independently of its Catalog key. The restored
+operation uses a separate scoped record key bound to the actual relationship
+and exact operation. The original protected vault,
+root, Catalog key, sibling accounts and allocation records stay local to
+their respective wallets.
+
+The static selected kit supplies the original software backend and the eight
+account-specific recovery roles. The immutable current archive still has the
+encryption identity of the selected financial ciphertext. After validating the
+signed FENCE and reconstructing and auditing that archive, native code seals
+the archive opening key to the destination wrapping identity in its selected
+protected record. This preserves the signed native head and encrypted archive
+bytes. The runtime opens the original ciphertext through that recovered key.
+The reconstruction worker receives the selected destination, checked original
+factors and immutable worker inputs in a private namespace. Source vault and
+source-local keys stay with the source. Plaintext scratch uses checked tmpfs.
+
+Only a complete matching operation issues the private runtime capability.
+Reopening checks the destination's retained certificate, original account
+binding, disk selection and admitted epoch. The ordinary runtime still
+requires current dual-provider authority. A lock, restart or uncertain reply
+preserves reservations, Catalog origin and the retained epoch. A historical
+epoch refuses writable use. See the [shared spending contract](SELECTED-ACCOUNT-SHARING.md#s08-shared-spending-writer).

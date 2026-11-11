@@ -2436,7 +2436,7 @@ fn protect_third_own_keys(
 }
 
 fn run_at(raw: &[u8]) -> Result<()> {
-    if raw.starts_with(w03_staged::TAG) {
+    if raw.starts_with(w03_staged::TAG) || raw.starts_with(w03_staged::S08_TAG) {
         return w03_staged::run(raw);
     }
     if raw.get(TAG.len()) == Some(&3) {

@@ -35,6 +35,8 @@ pub const S06_ROOTS: [&str; 2] = [
 /// original enrollment, native authority and service grants remain mandatory.
 pub const WALLET_W04_W05_S01B_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native";
+pub const WALLET_W04_W05_S08_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r2";
 /// Finite W03 S03 native account integration scopes; no wildcard enrollment.
 pub const WALLET_W03_S03_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03/r1",
@@ -850,6 +852,9 @@ pub fn verify_local_endpoint_files(
     let wallet_s01b = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S01B_ROOT));
+    let wallet_s08 = root
+        .parent()
+        .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S08_ROOT));
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
             .iter()
@@ -862,7 +867,7 @@ pub fn verify_local_endpoint_files(
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
-        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06 || swaps || wallet_s01b)
+        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06 || swaps || wallet_s01b || wallet_s08)
             == (expected_capacity == DposI5Local::identity()),
     )?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
@@ -875,6 +880,10 @@ pub fn verify_local_endpoint_files(
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    let s08 = std::path::Path::new(WALLET_W04_W05_S08_ROOT).join("p");
+    if endpoint == s08.join("c.sock") {
+        return Ok(s08);
+    }
     let s01b = std::path::Path::new(WALLET_W04_W05_S01B_ROOT).join("p");
     if endpoint.as_os_str() == s01b.join("c.sock").as_os_str() {
         return Ok(s01b);

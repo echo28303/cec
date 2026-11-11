@@ -670,7 +670,17 @@ impl ServiceProcess {
         label: &str,
         selected: &crate::protected_setup::SelectedOwner,
     ) -> Self {
-        let captures = root().join("runtime-captures");
+        Self::start_at(root(), role, args, label, selected, false)
+    }
+    pub(crate) fn start_at(
+        run: &Path,
+        role: &Role,
+        args: &[&std::ffi::OsStr],
+        label: &str,
+        selected: &crate::protected_setup::SelectedOwner,
+        isolate_network: bool,
+    ) -> Self {
+        let captures = run.join("runtime-captures");
         if !captures.exists() {
             directory(&captures);
         }
@@ -683,7 +693,32 @@ impl ServiceProcess {
                 .open(captures.join(format!("{label}.{kind}")))
                 .unwrap()
         };
-        let mut command = Command::new(&role.path);
+        let mut command = if isolate_network {
+            // The outer caller has the native loopback API. The Unix-only
+            // coordinator keeps the existing empty-network admission check.
+            let mut sandbox = Command::new("/usr/bin/bwrap");
+            sandbox.args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-net",
+                "--die-with-parent",
+                "--bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+            ]);
+            sandbox
+                .arg(run.join("a"))
+                .arg("--tmpfs")
+                .arg(run.join("b"))
+                .args(["--tmpfs", "/inputs"]);
+            sandbox.args(["--remount-ro", "/", "--"]).arg(&role.path);
+            sandbox
+        } else {
+            Command::new(&role.path)
+        };
         command
             .args(args)
             .env_clear()
@@ -726,7 +761,7 @@ impl ServiceProcess {
             saved.join(saved_label),
         )
     }
-    fn wait_path(&mut self, path: &Path, deadline: Instant) {
+    pub(crate) fn wait_path(&mut self, path: &Path, deadline: Instant) {
         while !path.exists() {
             assert!(
                 self.0.try_wait().unwrap().is_none(),
@@ -785,7 +820,7 @@ impl Drop for ServiceProcess {
         }
     }
 }
-fn path_blob(out: &mut Vec<u8>, path: &Path) {
+pub(crate) fn path_blob(out: &mut Vec<u8>, path: &Path) {
     let raw = path.as_os_str().as_bytes();
     assert!(raw.len() <= 1000);
     out.extend((raw.len() as u32).to_be_bytes());
@@ -960,7 +995,7 @@ impl NativeFixture {
             "startup_timeout_seconds":300,"proof_timeout_seconds":300,"seal_timeout_ms":30000,"history_target":2})).unwrap()
     }
 }
-fn settings_value(s: &crate::pndr_owner_runtime::ServiceSettings) -> Value {
+pub(crate) fn settings_value(s: &crate::pndr_owner_runtime::ServiceSettings) -> Value {
     let recipients = s
         .recipients
         .iter()

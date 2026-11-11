@@ -149,6 +149,13 @@ mod wallet_w04_w05_s06_native;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s07_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s08_native;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;

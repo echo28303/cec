@@ -2,8 +2,9 @@
 
 This Linux native backend shares one original account between independent
 wallets. The receiving wallet keeps its own protected root, Catalog, derived
-accounts and allocation history. A selected import is inactive custody. There
-is no writer handoff, financial actor, restore, FENCE or allocator authority.
+accounts and allocation history. Import establishes inactive custody.
+[S08 writer admission](#s08-shared-spending-writer) is a separate operation
+available only for a validated Spending origin.
 
 | Kind | Authority retained |
 | --- | --- |
@@ -78,3 +79,35 @@ An admitted S07 request accepts only the original QR2 and exact saved carrier
 bytes on reconciliation. The selected import receipt remains the original
 Catalog result. The separate exchange receipt records the exact inactive
 acceptance locally.
+
+## S08 shared spending writer
+
+Initial sensitive enrollment associates one original derived spending account
+with one existing Spending import under independent wallet custody. Both sides
+retain the relationship under their own protected records. It binds the
+original native identity, material, the import receipt through the receiving
+custody commitment, and the host's authenticated coordinator. Reopening the
+old S07 receipt supplies entitlement evidence. The relationship is established
+by its own exact initial authorization.
+
+Normal selected-account readiness invokes coordination for the already enrolled
+relationship. The source actor stops admitting work and checks its retained
+payment commands, protection and input locks before admitting a transition.
+Unresolved money or unavailable authority leaves readiness guarded. Payment
+confirmation stays bound to its exact quote and ordinary approval. Each
+handoff commits its destination and staged predecessor through the signed same-pair PNDR
+FENCE request. A lost reply retains the original intent and successor, and
+continuation reconciles that operation against both providers.
+
+The destination opens its original Spending receipt, reconstructs the current
+private state and verifies authenticated native history. It wraps the inner
+archive opening key under its own operation-bound local custody. The exact
+signed FENCE, restored state and persisted local epoch are required for
+writable use. Returning to the source uses a guarded continuation of the
+original derived account and allocation. Viewing and FullWallet exchanges
+remain inactive.
+
+The implementation targets the bounded Linux native host and signed S08
+profile. Its execution report records which handoff, payment and interruption
+cases have been verified. Physical-device transport and writable root and
+Catalog recovery are outside this slice.

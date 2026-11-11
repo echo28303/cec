@@ -222,3 +222,18 @@ fresh audits, authority, response limits and WAL requirements above still apply.
 Keep the 3300-second inner and 3600-second outer budgets; diagnose the first
 failed stage before any new attempt. A missed completion report after real
 reservation calls for reconciliation of that original, not another Confirm.
+
+### S08 live shared-account fixture
+
+The S08 runner admits a fresh signed DposS06Local chain with 12000 ms
+checkpoints and five-block epochs. It uses the native payment endpoint and
+independent signed-history endpoint from the S08 permit. The S01B/S02
+retained-history services remain setup and recovery fixtures.
+
+Select the current immutable wallet caller, source-including coordinator and
+provider, and matching archive, contact, history, engine and proof artifacts
+through the S08 launcher. Its preflight checks the current source closure,
+S08 purpose, roles and pinned Cargo.lock. Reserve cleanup time before setup.
+The focused journey uses one payment before transfer and one after restore.
+Return readiness uses a fresh quote. Preserve original proof, candidate,
+request and provider-decision records through any interrupted continuation.

@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
 };
 mod controls;
+mod device_fence;
 pub(super) mod current_local;
 pub(super) mod delivery;
 pub(crate) mod in_process;
@@ -1476,7 +1477,7 @@ impl Driver {
                 .map_err(|_| Error::StorageUnavailable)
         };
         if l::current_local_root(&self.sender.work)
-            .is_some_and(|root| l::is_wallet_s01b_root(&root))
+            .is_some_and(|root| l::is_wallet_s01b_root(&root) || l::is_wallet_s08_root(&root))
         {
             let mut call = wallet_s01b::worker(self, role, paths)?;
             call.command
@@ -2625,6 +2626,18 @@ impl Driver {
         result
     }
     fn handle_inner(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        if let Some(root) = device_fence::root(self) {
+            if matches!(op, w::device_fence::OPERATION | w::device_fence::RECONCILE_OPERATION) {
+                let _deadline = l::s23_request_scope(Instant::now() + Duration::from_secs(600));
+                return device_fence::handle(
+                    self,
+                    &root,
+                    body,
+                    op == w::device_fence::RECONCILE_OPERATION,
+                );
+            }
+            device_fence::check_admission(self, op)?;
+        }
         if self.replacement.is_some()
             && (matches!(op, 32 | 33 | 36 | 40..=43)
                 || (op == 44 && body.is_empty() && s30::is_nam_replacement(self)))
