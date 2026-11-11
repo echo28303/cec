@@ -309,15 +309,22 @@ fn check_operational_effect_clock(
         };
     };
     let clock = clock.ok_or(Error::Guarded)?;
+    let lease = clock.effect_lease().ok_or(Error::Guarded)?;
+    if lease.run_ordinal != 3
+        || hex::encode(lease.predecessor_clock_sha256)
+            != cec_core::pndr_swaps_s08_extension::RUN3_PREDECESSOR_CLOCK_SHA256
+    {
+        return Err(Error::Guarded);
+    }
     clock.check_live(extension).map_err(|_| Error::Guarded)?;
     let permit =
         read_operational_effect_file(&root.join("s08-operational-extension-permit.json"), 16384)?;
     let selection = read_operational_effect_file(
-        &root.join("s08-operational-extension-selection-r5.json"),
+        &root.join("s08-operational-extension-selection-r6.json"),
         1 << 20,
     )?;
     let selected_clock = read_operational_effect_file(
-        &root.join("s08-operational-extension-started-r5.json"),
+        &root.join("s08-operational-extension-started-r6.json"),
         16384,
     )?;
     if permit != extension.canonical_bytes()
@@ -1408,8 +1415,9 @@ mod tests {
     #[test]
     fn operational_effect_clock_requires_live_current_files_but_not_for_historical_data() {
         use cec_core::pndr_swaps_s08_extension::{
-            CLOCK_SCHEMA, DECISION_SHA256, RUN_ROOT, VerifiedOperationalExtension,
-            approved_permit_bytes,
+            CLOCK_RUN3_SCHEMA, DECISION_SHA256, EFFECT_MASTER_SHA256, RUN_ROOT,
+            RUN3_CHECKPOINT_BLOCK_HEX, RUN3_CHECKPOINT_HEIGHT, RUN3_CHECKPOINT_STATE_HEX,
+            RUN3_PREDECESSOR_CLOCK_SHA256, VerifiedOperationalExtension, approved_permit_bytes,
         };
         use std::os::unix::fs::DirBuilderExt;
         #[repr(C)]
@@ -1456,42 +1464,61 @@ mod tests {
         let selection = b"immutable selected operational execution DATA";
         let selection_id: Id = Sha256::digest(selection).into();
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        let mut value = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
+        let mut value = serde_json::json!({"schema":CLOCK_RUN3_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
             "selection_sha256":hex::encode(selection_id),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot.trim(),
-            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,"deadline_monotonic_ns":mono+9_000_000_000_000u64,
-            "start_unix":unix,"action_deadline_unix":unix+8400,"deadline_unix":unix+9000,"budget_seconds":9000,"cleanup_reserve_seconds":600});
+            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+10_200_000_000_000u64,"deadline_monotonic_ns":mono+10_800_000_000_000u64,
+            "start_unix":unix,"action_deadline_unix":unix+10200,"deadline_unix":unix+10800,"budget_seconds":10800,"cleanup_reserve_seconds":600,
+            "master_authorization_sha256":EFFECT_MASTER_SHA256,"run_ordinal":3,"predecessor_clock_sha256":RUN3_PREDECESSOR_CLOCK_SHA256,
+            "checkpoint_height":RUN3_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":RUN3_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":RUN3_CHECKPOINT_STATE_HEX});
         let raw = cec_core::cj::encode(&value).unwrap();
         let clock = permit.verify_live_clock(&raw, selection_id).unwrap();
         write(
             "s08-operational-extension-permit.json",
             permit.canonical_bytes(),
         );
-        write("s08-operational-extension-selection-r5.json", selection);
-        write("s08-operational-extension-started-r5.json", &raw);
+        write("s08-operational-extension-selection-r6.json", selection);
+        write("s08-operational-extension-started-r6.json", &raw);
         assert_eq!(check_operational_effect_clock(None, None, &root), Ok(()));
         assert_eq!(
             check_operational_effect_clock(Some(&permit), None, &root),
             Err(Error::Guarded)
         );
         check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
+        let mut prior = value.clone();
+        prior["schema"] = cec_core::pndr_swaps_s08_extension::CLOCK_LEASE_SCHEMA.into();
+        prior["run_ordinal"] = 2.into();
+        prior["checkpoint_height"] =
+            cec_core::pndr_swaps_s08_extension::EFFECT_CHECKPOINT_HEIGHT.into();
+        prior["checkpoint_block_hash_hex"] =
+            cec_core::pndr_swaps_s08_extension::EFFECT_CHECKPOINT_BLOCK_HEX.into();
+        prior["checkpoint_state_hash_hex"] =
+            cec_core::pndr_swaps_s08_extension::EFFECT_CHECKPOINT_STATE_HEX.into();
+        let prior_raw = cec_core::cj::encode(&prior).unwrap();
+        let prior_clock = permit.verify_live_clock(&prior_raw, selection_id).unwrap();
+        write("s08-operational-extension-started-r6.json", &prior_raw);
+        assert_eq!(
+            check_operational_effect_clock(Some(&permit), Some(&prior_clock), &root),
+            Err(Error::Guarded)
+        );
+        write("s08-operational-extension-started-r6.json", &raw);
         write(
-            "s08-operational-extension-selection-r5.json",
+            "s08-operational-extension-selection-r6.json",
             b"crossed selected execution",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-selection-r5.json", selection);
+        write("s08-operational-extension-selection-r6.json", selection);
         write(
-            "s08-operational-extension-started-r5.json",
+            "s08-operational-extension-started-r6.json",
             b"crossed clock",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-started-r5.json", &raw);
+        write("s08-operational-extension-started-r6.json", &raw);
         write("s08-operational-extension-permit.json", b"crossed permit");
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
@@ -1501,16 +1528,16 @@ mod tests {
             "s08-operational-extension-permit.json",
             permit.canonical_bytes(),
         );
-        value["started_monotonic_ns"] = mono.saturating_sub(9_001_000_000_000).into();
+        value["started_monotonic_ns"] = mono.saturating_sub(10_801_000_000_000).into();
         let start = value["started_monotonic_ns"].as_u64().unwrap();
-        value["action_deadline_monotonic_ns"] = (start + 8_400_000_000_000u64).into();
-        value["deadline_monotonic_ns"] = (start + 9_000_000_000_000u64).into();
-        value["start_unix"] = (unix - 9001).into();
+        value["action_deadline_monotonic_ns"] = (start + 10_200_000_000_000u64).into();
+        value["deadline_monotonic_ns"] = (start + 10_800_000_000_000u64).into();
+        value["start_unix"] = (unix - 10801).into();
         value["action_deadline_unix"] = (unix - 601).into();
         value["deadline_unix"] = (unix - 1).into();
         let expired = cec_core::cj::encode(&value).unwrap();
         let historical_clock = permit.verify_clock_binding(&expired, selection_id).unwrap();
-        write("s08-operational-extension-started-r5.json", &expired);
+        write("s08-operational-extension-started-r6.json", &expired);
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&historical_clock), &root),
             Err(Error::Guarded)
