@@ -1044,6 +1044,33 @@ impl Ledger {
             .as_ref()
             .is_some_and(|v| v.rpc_matches(rpc))
     }
+    /// Derive a retained-replay source from this authenticated live binding.
+    /// Neither this ledger nor checkpoints prepared from it change source.
+    pub fn replay_history_verifier(
+        &self,
+        history: &std::path::Path,
+    ) -> Result<evidence_verifier::ReplayHistoryVerifier> {
+        let live = self
+            .evidence_verifier
+            .as_ref()
+            .ok_or(LedgerError::PublicStateCorrupt)?;
+        check_evidence_verifier_binding(self.descriptor(), live)?;
+        live.replay_history(history)
+    }
+    /// Refuse a history source derived from a different live application.
+    pub fn check_replay_history_verifier(
+        &self,
+        replay: &evidence_verifier::ReplayHistoryVerifier,
+    ) -> Result<()> {
+        if !self
+            .evidence_verifier
+            .as_ref()
+            .is_some_and(|live| replay.matches_live(live))
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        check_evidence_verifier_binding(self.descriptor(), &replay.history)
+    }
     pub fn initialize_nam(
         _crypto: &NativeCrypto,
         artifacts: Arc<cec_nam::proof::Artifacts>,
@@ -1595,9 +1622,38 @@ impl Ledger {
         entries: &[Vec<u8>],
         native: &NativeBlockInput,
     ) -> Result<PreparedCheckpoint> {
+        self.prepare_with_native_verifier(
+            crypto,
+            block,
+            entries,
+            native,
+            self.evidence_verifier.as_deref(),
+        )
+    }
+    /// Authenticate one retained Stage using explicit signed history. The
+    /// ordinary native callback continues to use the original live RPC source.
+    pub fn prepare_replay_with_native_context(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+        replay: &evidence_verifier::ReplayHistoryVerifier,
+    ) -> Result<PreparedCheckpoint> {
+        self.check_replay_history_verifier(replay)?;
+        self.prepare_with_native_verifier(crypto, block, entries, native, Some(&replay.history))
+    }
+    fn prepare_with_native_verifier(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+        verifier: Option<&evidence_verifier::EvidenceVerifier>,
+    ) -> Result<PreparedCheckpoint> {
         let checked = verify_native_evidence(
             self.descriptor(),
-            self.evidence_verifier.as_deref(),
+            verifier,
             self.context(),
             self.state_hash(),
             block,

@@ -28,6 +28,9 @@ mod operational_entry_cli_tests;
 #[cfg(test)]
 #[path = "s11_local_service_tests.rs"]
 mod s11_local_service_tests;
+#[cfg(test)]
+#[path = "s11_retained_replay_tests.rs"]
+mod s11_retained_replay_tests;
 
 /// Local operational-entry admission policy, shared by pristine creation and
 /// retained opening. Consensus capacities and ordinary writer defaults stay owned
@@ -283,6 +286,7 @@ impl NodeOptions {
                 "--height",
                 "--dpos-local-authorization",
                 "--engine-rpc",
+                "--reopen-native-history",
                 "--trusted-header",
                 "--client-guard",
             ]
@@ -301,6 +305,9 @@ impl NodeOptions {
     fn validate_modes(&self) -> CliResult<()> {
         if self.dpos_operational_entry {
             return self.validate_operational_entry();
+        }
+        if self.values.contains_key("--reopen-native-history") {
+            return Err("--reopen-native-history requires retained operational entry".into());
         }
         if self.audit_dpos_native_genesis {
             if self.audit_dpos_genesis
@@ -422,6 +429,18 @@ impl NodeOptions {
         if !cfg!(feature = "pndr-local-network-candidate") {
             return Err("operational entry is unavailable in this build".into());
         }
+        const REQUIRED: [&str; 9] = [
+            "--genesis",
+            "--genesis-sha256",
+            "--config-hash",
+            "--native-helper",
+            "--profile",
+            "--store",
+            "--identity",
+            "--listen",
+            "--engine-rpc",
+        ];
+        let history = self.values.get("--reopen-native-history");
         if !self.dpos_operational_entry
             || self.audit_dpos_genesis
             || self.audit_dpos_native_genesis
@@ -431,25 +450,29 @@ impl NodeOptions {
             || self.s07_development
             || self.create_client_guard
             || self.recover_client_guard
-            || self.values.len() != 9
-            || self.values.keys().any(|key| {
-                ![
-                    "--genesis",
-                    "--genesis-sha256",
-                    "--config-hash",
-                    "--native-helper",
-                    "--profile",
-                    "--store",
-                    "--identity",
-                    "--listen",
-                    "--engine-rpc",
-                ]
-                .contains(&key.as_str())
-            })
+            || (self.create && history.is_some())
+            || self.values.len() != REQUIRED.len() + usize::from(history.is_some())
+            || self
+                .values
+                .keys()
+                .any(|key| !REQUIRED.contains(&key.as_str()) && key != "--reopen-native-history")
         {
             return Err(
-                "operational entry accepts only its nine required options and --create".into(),
+                "operational entry requires its nine options; history is only allowed for retained opening".into(),
             );
+        }
+        // Validate each original key, rather than allowing history to replace a
+        // required value. Complete cheap syntax checks before filesystem access.
+        for key in REQUIRED {
+            let value = self.value(key)?;
+            if value.is_empty() || value.starts_with("--") {
+                return Err("operational entry requires nonempty option values".into());
+            }
+        }
+        if history.is_some_and(|value| {
+            value.is_empty() || value.starts_with("--") || !Path::new(value).is_absolute()
+        }) {
+            return Err("operational entry history requires a nonempty absolute directory".into());
         }
         for key in [
             "--genesis",
@@ -488,6 +511,9 @@ impl NodeOptions {
             || genesis.canonicalize()?.as_os_str() != genesis.as_os_str()
         {
             return Err("operational entry requires canonical <home>/config/genesis.json".into());
+        }
+        if history.is_some_and(|value| !Path::new(value).is_dir()) {
+            return Err("operational entry history requires an existing directory".into());
         }
         Ok(())
     }
@@ -605,11 +631,25 @@ impl NodeOptions {
                 DurableWriter::create_nam(config, identity, genesis.ledger().clone())?
             }
         } else if self.dpos_operational_entry {
-            DurableWriter::open_nam_with_limits(
-                config,
-                genesis.ledger().clone(),
-                operational_entry_writer_limits(),
-            )?
+            if let Some(history) = self.values.get("--reopen-native-history") {
+                // This derives only a per-opening replay dependency. The live
+                // genesis, writer ledgers and application keep their RPC source.
+                let history = genesis
+                    .ledger()
+                    .replay_history_verifier(Path::new(history))?;
+                DurableWriter::open_nam_with_limits_and_replay_history(
+                    config,
+                    genesis.ledger().clone(),
+                    operational_entry_writer_limits(),
+                    &history,
+                )?
+            } else {
+                DurableWriter::open_nam_with_limits(
+                    config,
+                    genesis.ledger().clone(),
+                    operational_entry_writer_limits(),
+                )?
+            }
         } else {
             DurableWriter::open_nam(config, genesis.ledger().clone())?
         }))

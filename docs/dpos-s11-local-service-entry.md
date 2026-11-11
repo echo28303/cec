@@ -1,5 +1,12 @@
 # S11 closed operational-entry service contract
 
+**P4-F1 amendment/result:** explicit `--reopen-native-history ABS_DIR` is now
+allowed only for retained operational opening. Retained Stage replay with the
+captured F2 signed history succeeded while live ledgers kept RPC. Full P4
+acceptance remains **BLOCKED** after the one-use F1 allowance expired before
+actual service reopening/C3/H4. See [F1](#p4-f1-explicit-retained-history-amendment).
+The P3/P4 paragraphs below preserve their original dated contracts and results.
+
 **P4 implementation update:** the explicit route is implemented, but retained
 ordinary-node reopening is **BLOCKED** by the unchanged live-RPC verifier during
 writer replay. See [the P4 result](#p4-implementation-and-retained-reopen-blocker).
@@ -459,3 +466,66 @@ and startup evidence, not completed P4 startup/reopen acceptance. OPEN-10/20/21,
 L01 observation-only, Z1/Z2, disabled jail/unjail/Treasury payout and the separate
 OPEN-22/23 limitations remain as above. Whole S07–S11/testnet remain unqualified.
 P4 stops at this read-only dependency blocker, before S11-P5/S12.
+
+## P4-F1 explicit retained-history amendment
+
+The subsequent F1 instruction narrowly lifts P3/P4's dependency restriction for
+ledger/store replay-source plumbing and this ordinary CLI input. All nine
+original options remain individually required. Retained open may additionally
+select exactly one `--reopen-native-history ABS_DIR`, with a nonempty absolute
+existing directory. Empty/missing/`--`-prefixed values, duplicates, eight original
+values plus history, create/history, mixed or generic use refuse. Feature/mode/
+syntax checks precede history/private access and callable handlers revalidate.
+No-argument open retains its previous behavior. Creation and resource policy are
+unchanged; F1 performs no creation or provisioning.
+
+`Ledger::replay_history_verifier` derives an opaque replay source from the same
+authenticated live-genesis verifier Arc, already pinned executable, native
+pathname and digest. Existing `EvidenceVerifier::from_pinned` verifies untrusted
+history bytes with the unchanged signed-history helper. The optional source flows
+only through retained `State::apply`/`Validated` Stage validation and shared native
+Ledger preparation. It is never installed into a ledger, snapshot or prepared
+checkpoint; their original live RPC source remains throughout. Exact Stage input,
+context, time, parent, authority, evidence (including empty sets), results, root,
+history, updates and persisted records still compare. Missing/crossed history
+refuses; there is no RPC-failure fallback or persistent verification cache.
+Guard/observer production bytes/pins, encodings, protocol and profile are unchanged.
+
+F1's finite test-only stopped reader holds existing native owner leases, requires
+existing LevelDB locks and opens state/block stores read-only/error-if-missing.
+Bounded fingerprints compare after close on success and failure. It reuses the
+operational guard's same-tip joins and verifies full block/meta/parts, retained
+responses, parameters, ancestry/authority and real quorum. The tip uses actual
+`LoadSeenCommit`, canonical=false. Public provisioning receipts retain their old
+mode; a bounded no-follow/single-link/owner read authenticates their independent
+pin and original guard identity rather than imposing a new custody permission.
+No private credential or production file reader was relaxed.
+
+On the same original run-01 instance, all three stopped native stores authenticated
+F=2 and their real seen-commit certificates, with unchanged source fingerprints.
+Frozen F2 closure is separate from P4 evidence. This authenticates native block 2,
+not independently post-state S(2). History-assisted retained opening reconstructed
+all three exact F2 ledgers/checkpoints and original financial associations. Live
+snapshots retained RPC and new native-context preparations with RPC absent refused.
+Readiness was computed true; resources stayed 2/64/4096/64 GiB, with no pending
+votes/reservations/transition or signing halt. Signed H3 authentication of S(2)
+and signed H4/S(3) remain NOT_RUN.
+
+The one-use 300-second F1 allowance began before stopped capture, independently
+of the historical P4 allowances. It was not renewed. Two receipt-reader failures
+and a bad-authority test's modification of an unused reference file are retained.
+The latter input was corrected to the signed block's validator hash; its corrected
+runtime refusal remains NOT_RUN. A full construction-comparison prefix then timed
+out; mandatory cleanup ended at 300.003468 seconds (recorded overrun/FAIL).
+No native engine started. Actual three-service reopen/pre-progress comparison,
+fresh C3/H4, strict S2/S3 replay and later closure are NOT_RUN. All original cuts,
+receipts/custody/history bytes remain retained; no proof, identity, binding,
+slot-3 preflight, create or allowance reset occurred. No substitute RPC service
+was started. All owned processes were reaped.
+
+The replay repair and stopped F2 component evidence are demonstrated; full P4
+acceptance remains BLOCKED across the original startup prefix and this incomplete
+follow-up. See support `reports/CEC-DPoS/S11-P4/FOLLOWUP-01.md` for hashes, commands,
+actual scope/failures and publication. Existing recovery effects, pathname-read,
+rollback and physical-fault limitations remain. All open gates and whole-slice
+nonqualification remain; stop before S11-P5/S12.

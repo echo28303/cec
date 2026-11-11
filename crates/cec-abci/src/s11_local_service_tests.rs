@@ -210,7 +210,7 @@ fn authority(tag: Option<AuthorityTag>) -> Value {
     })
 }
 
-fn ledger_facts(ledger: &Ledger) -> Value {
+pub(super) fn ledger_facts(ledger: &Ledger) -> Value {
     let staking = ledger.staking().unwrap();
     let economics = staking.diagnostics();
     assert!(staking.rotation_receipt().is_none());
@@ -240,7 +240,7 @@ fn ledger_facts(ledger: &Ledger) -> Value {
                 .collect::<Vec<_>>()})}).collect::<Vec<_>>(),"rotation_receipt":false})
 }
 
-fn checkpoint_facts(checkpoint: &CheckpointRecord) -> Value {
+pub(super) fn checkpoint_facts(checkpoint: &CheckpointRecord) -> Value {
     assert!(checkpoint.committed);
     assert!(checkpoint.entries.is_empty());
     json!({"height":checkpoint.height,"state_hash_hex":hex::encode(checkpoint.state_hash),
@@ -477,7 +477,15 @@ fn preflight(root: &Path, helper: &Path, retained_create: bool) {
 // Existing loopback Query is the service observation interface. This phase
 // cannot open the writer because each actual reopened node owns its guard.
 fn reopened_client(root: &Path) {
-    let stopped = read(root.join("stopped.json"));
+    reopened_client_at(
+        root,
+        &root.join("stopped.json"),
+        &root.join("reopened.json"),
+    );
+}
+
+pub(super) fn reopened_client_at(root: &Path, stopped_path: &Path, output: &Path) {
+    let stopped = read(stopped_path);
     let network = network(root);
     let public = read(root.join("public.json"));
     let rows = (0..3)
@@ -556,7 +564,7 @@ fn reopened_client(root: &Path) {
         })
         .collect::<Vec<_>>();
     save(
-        root.join("reopened.json"),
+        output,
         &json!({"schema":"cec-s11-p4-reopened-service-v1",
         "status":"PASS_ACTUAL_REOPENED_BEFORE_ENGINES","writers":rows}),
     );

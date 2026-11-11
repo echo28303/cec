@@ -25,7 +25,9 @@ use cec_core::{
     wire::{Phase, Reader},
 };
 use cec_crypto::{CheckedPayment, NativeCrypto};
-use cec_ledger::{CheckpointDelta, Ledger, PreparedCheckpoint};
+use cec_ledger::{
+    CheckpointDelta, Ledger, PreparedCheckpoint, evidence_verifier::ReplayHistoryVerifier,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use im::{OrdMap, OrdSet};
 use std::{
@@ -973,6 +975,17 @@ impl State {
         validated: Option<&Validated>,
         metrics: Option<&PerformanceMetrics>,
     ) -> Result<(codec::CheckedRecords, Option<Outcome>), StoreError> {
+        self.apply_replay(crypto, event, seq, validated, metrics, None)
+    }
+    fn apply_replay(
+        &mut self,
+        crypto: &NativeCrypto,
+        event: &Event,
+        seq: u64,
+        validated: Option<&Validated>,
+        metrics: Option<&PerformanceMetrics>,
+        replay: Option<&ReplayHistoryVerifier>,
+    ) -> Result<(codec::CheckedRecords, Option<Outcome>), StoreError> {
         let replay_validation;
         let checked = if let Some(v) = validated {
             Some(v)
@@ -987,7 +1000,7 @@ impl State {
                 | Event::ConditionalPublish { .. }
                 | Event::FeeGroup(_)
         ) {
-            replay_validation = Validated::new(&self.ledger, crypto, event)?;
+            replay_validation = Validated::replay(&self.ledger, crypto, event, replay)?;
             Some(&replay_validation)
         } else {
             None
@@ -2118,6 +2131,25 @@ impl DurableWriter {
         genesis: Ledger,
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
+        Self::open_nam_selected(config, genesis, resources, None)
+    }
+    /// Replay existing Stages against explicit signed history while retaining
+    /// the supplied ledger's original live source for every new callback.
+    pub fn open_nam_with_limits_and_replay_history(
+        config: WriterConfig,
+        genesis: Ledger,
+        resources: WriterResourceLimits,
+        replay: &ReplayHistoryVerifier,
+    ) -> Result<Self, StoreError> {
+        genesis.check_replay_history_verifier(replay)?;
+        Self::open_nam_selected(config, genesis, resources, Some(replay))
+    }
+    fn open_nam_selected(
+        config: WriterConfig,
+        genesis: Ledger,
+        resources: WriterResourceLimits,
+        replay: Option<&ReplayHistoryVerifier>,
+    ) -> Result<Self, StoreError> {
         resources.check()?;
         let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
@@ -2155,7 +2187,8 @@ impl DurableWriter {
         let mut publications = PublicationIndex::default();
         for (index, batch) in guard.batches.iter().enumerate() {
             let event = batch_event(batch)?;
-            let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
+            let (records, _) =
+                state.apply_replay(&crypto, &event, batch.seq, None, None, replay)?;
             if records.records() != batch.records.records() {
                 return Err(StoreError::Integrity);
             }

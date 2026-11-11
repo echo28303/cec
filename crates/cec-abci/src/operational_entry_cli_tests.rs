@@ -24,6 +24,9 @@ fn operational_entry_feature_refuses_before_paths_or_material() {
     assert_eq!(error, "operational entry is unavailable in this build");
     let mut direct = NodeOptions::parse(std::iter::empty()).unwrap();
     direct.dpos_operational_entry = true;
+    direct
+        .values
+        .insert("--reopen-native-history".into(), "/missing-history".into());
     assert_eq!(direct.application().err().unwrap().to_string(), error);
     assert_eq!(direct.execute().err().unwrap().to_string(), error);
 }
@@ -85,6 +88,151 @@ mod candidate {
     fn replace(args: &mut [String], key: &str, value: &str) {
         let i = args.iter().position(|v| v == key).unwrap();
         args[i + 1] = value.into();
+    }
+    fn with_history(data: &Data) -> Vec<String> {
+        let mut args = data.args();
+        args.extend([
+            "--reopen-native-history".into(),
+            data.root.display().to_string(),
+        ]);
+        args
+    }
+
+    #[test]
+    fn operational_entry_history_is_optional_retained_only_with_every_original_key() {
+        let data = Data::new();
+        let base = with_history(&data);
+        let open = NodeOptions::parse(base.clone().into_iter()).unwrap();
+        assert!(!open.create);
+        assert_eq!(open.values.len(), 10);
+        // Eight original options plus history must never satisfy the contract.
+        for i in (1..19).step_by(2) {
+            let mut missing = base.clone();
+            missing.drain(i..i + 2);
+            assert!(
+                NodeOptions::parse(missing.into_iter()).is_err(),
+                "{}",
+                base[i]
+            );
+        }
+        for extra in [
+            vec!["--create"],
+            vec!["--reopen-native-history", "/another-history"],
+            vec!["--audit-dpos-genesis"],
+            vec!["--audit-dpos-native-genesis"],
+            vec!["--inspect"],
+            vec!["--replay"],
+            vec!["--s07-client-observe"],
+            vec!["--s07-development"],
+            vec!["--create-client-guard"],
+            vec!["--recover-client-guard"],
+        ] {
+            let mut bad = base.clone();
+            bad.extend(extra.iter().map(|v| (*v).to_owned()));
+            assert!(NodeOptions::parse(bad.into_iter()).is_err(), "{extra:?}");
+        }
+        for mode in [None, Some("--create"), Some("--inspect"), Some("--replay")] {
+            let mut generic = base[1..].to_vec();
+            generic.extend(mode.map(str::to_owned));
+            assert_eq!(
+                NodeOptions::parse(generic.into_iter())
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "--reopen-native-history requires retained operational entry",
+            );
+        }
+        let mut missing_value = data.args();
+        missing_value.push("--reopen-native-history".into());
+        assert!(NodeOptions::parse(missing_value.into_iter()).is_err());
+    }
+
+    #[test]
+    fn operational_entry_history_syntax_precedes_access_and_handlers_revalidate() {
+        let data = Data::new();
+        let base = with_history(&data);
+        for value in ["", "relative/history", "--create", "--not-an-option"] {
+            let mut bad = base.clone();
+            replace(&mut bad, "--reopen-native-history", value);
+            assert!(NodeOptions::parse(bad.into_iter()).is_err(), "{value}");
+        }
+        for path in [
+            data.root.join("missing-history"),
+            data.root.join("config/genesis.json"),
+        ] {
+            let mut bad = base.clone();
+            replace(
+                &mut bad,
+                "--reopen-native-history",
+                &path.display().to_string(),
+            );
+            assert_eq!(
+                NodeOptions::parse(bad.into_iter())
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "operational entry history requires an existing directory",
+            );
+        }
+        for mutation in 0..5 {
+            let mut bad = NodeOptions::parse(base.clone().into_iter()).unwrap();
+            match mutation {
+                0 => bad.create = true,
+                1 => bad.dpos_operational_entry = false,
+                2 => {
+                    bad.values.remove("--listen");
+                }
+                3 => {
+                    bad.values
+                        .insert("--reopen-native-history".into(), "--create".into());
+                }
+                _ => {
+                    bad.values.insert(
+                        "--reopen-native-history".into(),
+                        data.root.join("missing-history").display().to_string(),
+                    );
+                }
+            }
+            let expected = bad.validate_modes().unwrap_err().to_string();
+            assert_eq!(bad.application().err().unwrap().to_string(), expected);
+            assert_eq!(bad.execute().err().unwrap().to_string(), expected);
+        }
+        // A missing genesis makes any accidental filesystem access observable:
+        // public option/mode syntax must still be rejected first.
+        fs::remove_file(data.root.join("config/genesis.json")).unwrap();
+        for key in [
+            "--listen",
+            "--engine-rpc",
+            "--genesis-sha256",
+            "--profile",
+            "--reopen-native-history",
+        ] {
+            let mut bad = base.clone();
+            replace(&mut bad, key, "--invalid-value");
+            assert_eq!(
+                NodeOptions::parse(bad.into_iter())
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                if key == "--reopen-native-history" {
+                    "operational entry history requires a nonempty absolute directory"
+                } else {
+                    "operational entry requires nonempty option values"
+                },
+            );
+        }
+        let mut bad = base;
+        bad.push("--create".into());
+        assert_eq!(
+            NodeOptions::parse(bad.into_iter())
+                .err()
+                .unwrap()
+                .to_string(),
+            "operational entry requires its nine options; history is only allowed for retained opening",
+        );
+        assert!(!data.root.join("missing-identity").exists());
+        assert!(!data.root.join("missing-writer").exists());
+        assert!(!data.root.join("missing-history").exists());
     }
 
     #[test]

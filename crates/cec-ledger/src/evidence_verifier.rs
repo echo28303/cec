@@ -28,11 +28,43 @@ pub struct EvidenceVerifier {
     source: EvidenceSource,
     genesis_sha: Id,
 }
+/// A per-opening signed-history source derived from one existing live verifier.
+/// This owns no authority verdict and cannot replace the live ledger's source.
+pub struct ReplayHistoryVerifier {
+    live: Arc<EvidenceVerifier>,
+    pub(crate) history: EvidenceVerifier,
+}
+impl ReplayHistoryVerifier {
+    pub(crate) fn matches_live(&self, live: &Arc<EvidenceVerifier>) -> bool {
+        Arc::ptr_eq(live, &self.live)
+    }
+}
 enum EvidenceSource {
     History(PathBuf),
     Rpc(String),
 }
 impl EvidenceVerifier {
+    pub(crate) fn replay_history(
+        self: &Arc<Self>,
+        history: &Path,
+    ) -> Result<ReplayHistoryVerifier> {
+        if !self.operational_entry() || !matches!(&self.source, EvidenceSource::Rpc(_)) {
+            return Err(LedgerError::Profile);
+        }
+        if !history.is_absolute() {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        let verifier = Self::from_pinned(
+            Arc::clone(&self.executable),
+            &self.genesis,
+            history,
+            self.genesis_sha,
+        )?;
+        Ok(ReplayHistoryVerifier {
+            live: Arc::clone(self),
+            history: verifier,
+        })
+    }
     pub fn open(binary: &Path, genesis: &Path, history: &Path, genesis_sha: Id) -> Result<Self> {
         if genesis_sha == [0; 32] || !genesis.is_file() || !history.is_dir() {
             return Err(LedgerError::PublicStateCorrupt);
@@ -498,6 +530,58 @@ fn id(value: &str) -> Result<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// DATA: consume an existing exact helper and public files only. This checks
+    /// constructor/source identity, not signed-history validity or a native run.
+    #[test]
+    #[ignore = "explicit existing pinned operational helper and public genesis/history paths"]
+    fn replay_history_source_is_bound_to_original_live_verifier() {
+        let path = |name| PathBuf::from(std::env::var_os(name).expect(name));
+        let binary = path("CEC_REPLAY_SOURCE_OBSERVER");
+        let genesis = path("CEC_REPLAY_SOURCE_GENESIS");
+        let history = path("CEC_REPLAY_SOURCE_HISTORY");
+        let genesis_sha = Sha256::digest(std::fs::read(&genesis).unwrap()).into();
+        let executable = Arc::new(
+            NativeExecutable::pin_operational_entry_controlled(
+                &binary,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + VERIFY_BUDGET,
+            )
+            .unwrap(),
+        );
+        let rpc = "http://127.0.0.1:1";
+        let live = Arc::new(
+            EvidenceVerifier::from_pinned_rpc(Arc::clone(&executable), &genesis, rpc, genesis_sha)
+                .unwrap(),
+        );
+        let replay = live.replay_history(&history).unwrap();
+        assert!(replay.matches_live(&live));
+        assert!(replay.matches_live(&Arc::clone(&live)));
+        assert!(Arc::ptr_eq(&live.executable, &replay.history.executable));
+        assert_eq!(live.genesis, replay.history.genesis);
+        assert_eq!(live.genesis_sha, replay.history.genesis_sha);
+        assert!(live.rpc_matches(rpc));
+        assert!(!live.history_matches(&history));
+        assert!(replay.history.history_matches(&history));
+        assert!(!replay.history.rpc_matches(rpc));
+        let offline = Arc::new(
+            EvidenceVerifier::from_pinned(Arc::clone(&executable), &genesis, &history, genesis_sha)
+                .unwrap(),
+        );
+        assert!(matches!(
+            offline.replay_history(&history),
+            Err(LedgerError::Profile)
+        ));
+        let separate = Arc::new(
+            EvidenceVerifier::from_pinned_rpc(executable, &genesis, rpc, genesis_sha).unwrap(),
+        );
+        assert!(!replay.matches_live(&separate));
+        assert!(live.replay_history(Path::new("relative-history")).is_err());
+        assert!(
+            live.replay_history(&history.join("missing-history"))
+                .is_err()
+        );
+        assert!(live.rpc_matches(rpc));
+    }
     /// Mapping DATA is not verification. Even a pinned helper's decoded output
     /// cannot admit an unsupported or locally undecidable economic hold.
     #[test]

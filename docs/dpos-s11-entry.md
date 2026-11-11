@@ -406,3 +406,14 @@ Reopened state, fresh C3/signed H4 and strict replay remain **NOT_RUN**; the two
 earlier setup/collector failures and the one original fixture remain retained.
 Neither accepted audit is changed or promoted to operational readiness. P4 stops
 before S11-P5/S12 and whole-slice nonqualification remains.
+
+
+P4-F1 explicitly adds retained-only `--reopen-native-history`, using the same
+pinned native verifier only for authenticated Stage replay while every live
+ledger/prepared checkpoint keeps RPC. On the original F2 instance, stopped stores
+and real tip seen commits authenticated; all three retained writer opens and live
+RPC isolation passed. The one-use F1 allowance expired during construction checks
+before actual services/native continuation. Full P4 acceptance remains BLOCKED;
+C3/H4 and strict S2/S3 remain NOT_RUN. See the
+[F1 amendment/result](dpos-s11-local-service-entry.md#p4-f1-explicit-retained-history-amendment).
+Original P4 failures and reconstructed slot-3 wording remain historical evidence.
