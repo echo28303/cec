@@ -452,6 +452,7 @@ impl Run {
             release: selected_release,
             handover: selected_handover,
             operational_completion: _,
+            operational_effect_lease: _,
             operation,
             request,
             intent,
@@ -1072,10 +1073,7 @@ impl Run {
                     clock.check_live(&selected.permit),
                     "S08_OPERATIONAL_CONTINUE_LIVE",
                 )?;
-                let raw = read(
-                    &self.root.join("s08-operational-extension-started-r4.json"),
-                    16384,
-                )?;
+                let raw = clock.canonical_bytes().to_vec();
                 (
                     ck(serde_json::from_slice(&raw), "S08_OPERATIONAL_CLOCK_JSON")?,
                     <Id>::from(Sha256::digest(&raw)),

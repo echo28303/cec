@@ -775,6 +775,22 @@ fn initialization(genesis: &Ledger, signer: u32, nonce: Id) -> Result<Vec<u8>, S
     Ok(b)
 }
 
+/// DATA transition validation shared by replay and the guarded live append.
+/// Only its caller binds `checkpoint` to the currently committed private history.
+fn checked_operational_effect_lease(
+    extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    previous: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
+    raw: &[u8],
+    selection: Id,
+    checkpoint: cec_core::pndr_swaps_s08_extension::OperationalCheckpoint,
+) -> Result<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock, StoreError> {
+    let next = extension.verify_clock_binding(raw, selection)?;
+    next.check_successor_of(previous)?;
+    if next.effect_lease().ok_or(StoreError::Integrity)?.checkpoint != checkpoint {
+        return Err(StoreError::Integrity);
+    }
+    Ok(next)
+}
 impl State {
     /// A verified, durable terminal Stage closes financial signing while H is
     /// completed. Only the activated ledger claims that H has committed.
@@ -916,6 +932,30 @@ impl State {
         }
         Ok(())
     }
+    fn operational_checkpoint(
+        &self,
+    ) -> Result<cec_core::pndr_swaps_s08_extension::OperationalCheckpoint, StoreError> {
+        let extension = self
+            .local
+            .operational_extension()
+            .ok_or(StoreError::Integrity)?;
+        let row = self
+            .checkpoints
+            .get(&self.ledger.height())
+            .ok_or(StoreError::Integrity)?;
+        if self.ledger.operational_extension() != Some(extension)
+            || !row.committed
+            || row.state_hash != self.ledger.state_hash()
+            || self.ledger.block_context().engine_hash != Some(row.engine_block_hash)
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok(cec_core::pndr_swaps_s08_extension::OperationalCheckpoint {
+            height: row.height,
+            block_hash: row.engine_block_hash,
+            state_hash: row.state_hash,
+        })
+    }
     fn operational_extension_delta(
         &self,
         extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
@@ -984,10 +1024,43 @@ impl State {
             v.check_current(&self.ledger, event)?;
         }
 
-        self.retain_financial_dependencies(event, checked)?;
+        let effect_lease = matches!(event, Event::OperationalEffectLease { .. });
+        if !effect_lease {
+            self.retain_financial_dependencies(event, checked)?;
+        }
         let mut records = Vec::new();
         let mut outcome = None;
         match event {
+            Event::OperationalEffectLease {
+                permit_identity,
+                selection,
+                clock,
+            } => {
+                let extension = self
+                    .local
+                    .operational_extension()
+                    .ok_or(StoreError::Integrity)?;
+                if extension.identity() != *permit_identity {
+                    return Err(StoreError::Integrity);
+                }
+                let previous = self
+                    .operational_clock
+                    .as_ref()
+                    .ok_or(StoreError::Integrity)?;
+                let next = checked_operational_effect_lease(
+                    extension,
+                    previous,
+                    clock,
+                    *selection,
+                    self.operational_checkpoint()?,
+                )?;
+                self.operational_clock = Some(next);
+                records.push(Record::new(
+                    "meta",
+                    b"swaps-s08-operational-effect-lease-2",
+                    event.encode()?,
+                ));
+            }
             Event::OperationalExtension {
                 permit,
                 additional_credit,
@@ -999,6 +1072,9 @@ impl State {
                         permit,
                     )?;
                 let checked_clock = extension.verify_clock_binding(clock, *selection)?;
+                if checked_clock.effect_lease().is_some() {
+                    return Err(StoreError::Integrity);
+                }
                 let delta = self.operational_extension_delta(&extension)?;
                 if delta != *additional_credit {
                     return Err(StoreError::Integrity);
@@ -1477,7 +1553,9 @@ impl State {
         records.push(Record::new("meta", codec::event_key(seq), event.encode()?));
         // Bound the complete atomic batch before touching the guard or database.
         let records = codec::CheckedRecords::new(records)?;
-        self.account_financial_credit(event, &records)?;
+        if !effect_lease {
+            self.account_financial_credit(event, &records)?;
+        }
 
         Ok((records, outcome))
     }
@@ -1767,6 +1845,30 @@ impl Inner {
         }
         Ok(())
     }
+    fn check_effect_event_clock(&self, event: &Event) -> Result<(), StoreError> {
+        if let Event::OperationalEffectLease {
+            permit_identity,
+            selection,
+            clock,
+        } = event
+        {
+            let extension = self
+                .state
+                .local
+                .operational_extension()
+                .ok_or(StoreError::Integrity)?;
+            if extension.identity() != *permit_identity {
+                return Err(StoreError::Integrity);
+            }
+            let checked = extension.verify_live_clock(clock, *selection)?;
+            if checked.effect_lease().is_none() {
+                return Err(StoreError::Integrity);
+            }
+            Ok(())
+        } else {
+            self.check_operational_clock()
+        }
+    }
     fn persist(
         &mut self,
         crypto: &NativeCrypto,
@@ -1776,7 +1878,7 @@ impl Inner {
         if self.failed {
             return Err(StoreError::SigningHalted);
         }
-        self.check_operational_clock()?;
+        self.check_effect_event_clock(&event)?;
         if let Event::OperationalExtension {
             permit,
             selection,
@@ -1799,14 +1901,24 @@ impl Inner {
             let _span = metrics.span(Timing::RecordGeneration);
             next.apply(crypto, &event, seq, validated, Some(&metrics))?
         };
-        self.check_financial_capacity(&next, &records, &event)?;
+        if matches!(&event, Event::OperationalEffectLease { .. }) {
+            // A clock-only event must not recalculate/debit monetary credit or
+            // reinterpret the preceding operation's accounting flags.
+            check_journal_headroom(
+                self.guard.projected_len(&records)?,
+                next.financial.credit,
+                self.resources.max_journal_bytes,
+            )?;
+        } else {
+            self.check_financial_capacity(&next, &records, &event)?;
+        }
         // Native workers may complete in any order. Resource admission is
         // rechecked under the same writer lock as all input conflicts.
         if next.intents.len() > self.state.intents.len() {
             self.check_new_intent()?;
         }
 
-        self.check_operational_clock()?;
+        self.check_effect_event_clock(&event)?;
         if let Some(extension) = next.local.operational_extension() {
             next.operational_clock
                 .as_ref()
@@ -1824,6 +1936,9 @@ impl Inner {
             self.hit(crate::tests::Point::AfterPrepare)?;
             {
                 let _span = metrics.span(Timing::DatabaseWrite);
+                if matches!(&event, Event::OperationalEffectLease { .. }) {
+                    self.check_effect_event_clock(&event)?;
+                }
                 self.store
                     .write_records(batch.records.records(), batch.seq, batch.hash)?;
             }
@@ -1831,6 +1946,9 @@ impl Inner {
             self.hit(crate::tests::Point::AfterDatabase)?;
             {
                 let _span = metrics.span(Timing::GuardCommit);
+                if matches!(&event, Event::OperationalEffectLease { .. }) {
+                    self.check_effect_event_clock(&event)?;
+                }
                 self.guard.commit()?;
             }
             #[cfg(test)]
@@ -2108,6 +2226,53 @@ impl DurableWriter {
     {
         Ok(self.lock()?.state.local.operational_extension().cloned())
     }
+    /// Journal-derived immutable DATA for health; never a signing capability.
+    pub fn operational_effect_clock(
+        &self,
+    ) -> Result<Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock>, StoreError>
+    {
+        Ok(self.lock()?.state.operational_clock.clone())
+    }
+    pub fn renew_operational_effect_lease(
+        &self,
+        extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+        raw: &[u8],
+        selection: Id,
+    ) -> Result<(), StoreError> {
+        let next = extension.verify_live_clock(raw, selection)?;
+        if next.effect_lease().is_none() {
+            return Err(StoreError::Integrity);
+        }
+        let mut g = self.lock()?;
+        if g.state.local.operational_extension() != Some(extension) {
+            return Err(StoreError::Integrity);
+        }
+        let previous = g
+            .state
+            .operational_clock
+            .as_ref()
+            .ok_or(StoreError::Integrity)?;
+        if previous == &next {
+            return Ok(());
+        }
+        checked_operational_effect_lease(
+            extension,
+            previous,
+            raw,
+            selection,
+            g.state.operational_checkpoint()?,
+        )?;
+        g.persist(
+            &self.crypto,
+            Event::OperationalEffectLease {
+                permit_identity: extension.identity(),
+                selection,
+                clock: raw.to_vec(),
+            },
+            None,
+        )?;
+        Ok(())
+    }
     pub fn activate_operational_extension(
         &self,
         extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
@@ -2115,6 +2280,9 @@ impl DurableWriter {
         selection: Id,
     ) -> Result<(), StoreError> {
         let clock = extension.verify_live_clock(clock, selection)?;
+        if clock.effect_lease().is_some() {
+            return Err(StoreError::Integrity);
+        }
         let mut g = self.lock()?;
         if g.resources.max_journal_bytes != cec_core::pndr_swaps_s08_extension::JOURNAL_MAX_BYTES {
             return Err(StoreError::Configuration);
@@ -3906,5 +4074,161 @@ mod operational_copy_tests {
         eprintln!(
             "S08_ACTIVATION_COPY clock_scope=ISOLATED_COPY_TEST_NOT_CONTINUATION status=PASS original_inputs_unchanged=true new_signatures=0 new_native_blocks=0"
         );
+    }
+}
+
+#[cfg(test)]
+mod operational_effect_lease_tests {
+    use super::*;
+    use cec_core::{
+        cj,
+        pndr_swaps_s08_extension::{
+            self as ext, OperationalCheckpoint, VerifiedOperationalExtension,
+        },
+    };
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn s08_operational_effect_lease_data_survives_guard_store_reopen_without_reset() {
+        // Genuine checked time DATA and real Guard/Store durability. The tuple
+        // is the independently checked stopped checkpoint; this component does
+        // not forge its ledger, activate r2, or claim financial authority.
+        let permit =
+            VerifiedOperationalExtension::verify(&ext::approved_permit_bytes().unwrap()).unwrap();
+        let old_selection = [42; 32];
+        let selection = [45; 32];
+        let old_raw = cj::encode(&serde_json::json!({"schema":ext::CLOCK_SCHEMA,"root":ext::RUN_ROOT,"owner_decision_sha256":ext::DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([43;32]),"selection_sha256":hex::encode(old_selection),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":"component-expired-boot",
+            "started_monotonic_ns":1,"action_deadline_monotonic_ns":8_400_000_000_001u64,"deadline_monotonic_ns":9_000_000_000_001u64,
+            "start_unix":1,"action_deadline_unix":8401,"deadline_unix":9001,"budget_seconds":9000,"cleanup_reserve_seconds":600})).unwrap();
+        let old = permit
+            .verify_clock_binding(&old_raw, old_selection)
+            .unwrap();
+        let mut new = serde_json::json!({"schema":ext::CLOCK_LEASE_SCHEMA,"root":ext::RUN_ROOT,"owner_decision_sha256":ext::DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([44;32]),"selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":"component-expired-boot",
+            "started_monotonic_ns":2,"action_deadline_monotonic_ns":10_200_000_000_002u64,"deadline_monotonic_ns":10_800_000_000_002u64,
+            "start_unix":2,"action_deadline_unix":10202,"deadline_unix":10802,"budget_seconds":10800,"cleanup_reserve_seconds":600,
+            "master_authorization_sha256":ext::EFFECT_MASTER_SHA256,"run_ordinal":2,"predecessor_clock_sha256":hex::encode(old.clock_sha256()),
+            "checkpoint_height":ext::EFFECT_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":ext::EFFECT_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":ext::EFFECT_CHECKPOINT_STATE_HEX});
+        let checkpoint = OperationalCheckpoint {
+            height: ext::EFFECT_CHECKPOINT_HEIGHT,
+            block_hash: fixed_id(ext::EFFECT_CHECKPOINT_BLOCK_HEX),
+            state_hash: fixed_id(ext::EFFECT_CHECKPOINT_STATE_HEX),
+        };
+        let raw = cj::encode(&new).unwrap();
+        let next =
+            checked_operational_effect_lease(&permit, &old, &raw, selection, checkpoint).unwrap();
+        assert!(next.check_live(&permit).is_err());
+        assert!(
+            checked_operational_effect_lease(&permit, &next, &raw, selection, checkpoint).is_err()
+        );
+        let mut crossed = checkpoint;
+        crossed.state_hash = [8; 32];
+        assert!(checked_operational_effect_lease(&permit, &old, &raw, selection, crossed).is_err());
+        new["predecessor_clock_sha256"] = hex::encode([9; 32]).into();
+        assert!(
+            checked_operational_effect_lease(
+                &permit,
+                &old,
+                &cj::encode(&new).unwrap(),
+                selection,
+                checkpoint
+            )
+            .is_err()
+        );
+
+        let mut random = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+        let root = std::env::temp_dir().join(format!(
+            "cec-s08-effect-lease-data-{}-{}",
+            std::process::id(),
+            hex::encode(random)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let identity = ProvisionedIdentity::provision(&root.join("identity")).unwrap();
+        let guard_path = identity.directory().join("cec-continuity.bin");
+        let public = identity.public_key();
+        let (mut guard, ()) = Guard::open_checked(&guard_path, |g| {
+            g.require_pristine()?;
+            if g.public_key != public {
+                return Err(StoreError::Integrity);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut store = Store::create(&root.join("database")).unwrap();
+        let persist = |store: &mut Store, guard: &mut Guard, rows: Vec<Record>| {
+            let rows = codec::CheckedRecords::new(rows).unwrap();
+            let batch = guard.prepare(&rows).unwrap();
+            store
+                .write_records(batch.records.records(), batch.seq, batch.hash)
+                .unwrap();
+            guard.commit().unwrap();
+        };
+        persist(
+            &mut store,
+            &mut guard,
+            vec![
+                Record::new("meta", b"base-clock", old_raw.clone()),
+                Record::new("meta", b"ledger", checkpoint.state_hash),
+                Record::new("meta", b"credit", 31u64.to_le_bytes()),
+                Record::new("meta", b"handover-count", [8]),
+            ],
+        );
+        let prefix = fs::read(&guard_path).unwrap();
+        let event = Event::OperationalEffectLease {
+            permit_identity: permit.identity(),
+            selection,
+            clock: raw.clone(),
+        };
+        persist(
+            &mut store,
+            &mut guard,
+            vec![
+                Record::new("meta", codec::event_key(2), event.encode().unwrap()),
+                Record::new("meta", b"effect-lease-2", raw.clone()),
+            ],
+        );
+        let current_hash = guard.committed_hash;
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix));
+        drop(guard);
+        drop(store);
+        let (guard, ()) = Guard::open_checked(&guard_path, |g| {
+            if g.public_key != public || g.committed_seq != 2 || g.committed_hash != current_hash {
+                return Err(StoreError::Integrity);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let store = Store::open_existing(&root.join("database")).unwrap();
+        assert!(batch_event(guard.batches.last().unwrap()).unwrap() == event);
+        assert_eq!(store.get("meta", b"base-clock").unwrap().unwrap(), old_raw);
+        assert_eq!(
+            store.get("meta", b"ledger").unwrap().unwrap(),
+            checkpoint.state_hash
+        );
+        assert_eq!(
+            store.get("meta", b"credit").unwrap().unwrap(),
+            31u64.to_le_bytes()
+        );
+        assert_eq!(store.get("meta", b"handover-count").unwrap().unwrap(), [8]);
+        let retained = store.get("meta", b"effect-lease-2").unwrap().unwrap();
+        assert_eq!(
+            checked_operational_effect_lease(&permit, &old, &retained, selection, checkpoint)
+                .unwrap(),
+            next
+        );
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&retained)),
+            next.clock_sha256()
+        );
+        drop(store);
+        drop(guard);
+        drop(identity);
+        fs::remove_dir_all(root).unwrap();
+    }
+    fn fixed_id(raw: &str) -> Id {
+        hex::decode(raw).unwrap().try_into().unwrap()
     }
 }

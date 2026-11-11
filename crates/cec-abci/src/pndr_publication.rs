@@ -313,11 +313,11 @@ fn check_operational_effect_clock(
     let permit =
         read_operational_effect_file(&root.join("s08-operational-extension-permit.json"), 16384)?;
     let selection = read_operational_effect_file(
-        &root.join("s08-operational-extension-selection-r4.json"),
+        &root.join("s08-operational-extension-selection-r5.json"),
         1 << 20,
     )?;
     let selected_clock = read_operational_effect_file(
-        &root.join("s08-operational-extension-started-r4.json"),
+        &root.join("s08-operational-extension-started-r5.json"),
         16384,
     )?;
     if permit != extension.canonical_bytes()
@@ -1466,8 +1466,8 @@ mod tests {
             "s08-operational-extension-permit.json",
             permit.canonical_bytes(),
         );
-        write("s08-operational-extension-selection-r4.json", selection);
-        write("s08-operational-extension-started-r4.json", &raw);
+        write("s08-operational-extension-selection-r5.json", selection);
+        write("s08-operational-extension-started-r5.json", &raw);
         assert_eq!(check_operational_effect_clock(None, None, &root), Ok(()));
         assert_eq!(
             check_operational_effect_clock(Some(&permit), None, &root),
@@ -1475,23 +1475,23 @@ mod tests {
         );
         check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
         write(
-            "s08-operational-extension-selection-r4.json",
+            "s08-operational-extension-selection-r5.json",
             b"crossed selected execution",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-selection-r4.json", selection);
+        write("s08-operational-extension-selection-r5.json", selection);
         write(
-            "s08-operational-extension-started-r4.json",
+            "s08-operational-extension-started-r5.json",
             b"crossed clock",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-started-r4.json", &raw);
+        write("s08-operational-extension-started-r5.json", &raw);
         write("s08-operational-extension-permit.json", b"crossed permit");
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
@@ -1510,7 +1510,7 @@ mod tests {
         value["deadline_unix"] = (unix - 1).into();
         let expired = cec_core::cj::encode(&value).unwrap();
         let historical_clock = permit.verify_clock_binding(&expired, selection_id).unwrap();
-        write("s08-operational-extension-started-r4.json", &expired);
+        write("s08-operational-extension-started-r5.json", &expired);
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&historical_clock), &root),
             Err(Error::Guarded)

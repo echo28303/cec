@@ -360,3 +360,38 @@ old selection, clock and stopped failure. The v2 clock binds that decision's
 SHA256. An absent approval refuses startup. Do not create that record from the
 old allowance or restart/reset an old clock. Existing financial commands,
 candidate/proof, locks, UNKNOWN records and consumed predecessors remain intact.
+
+
+The first r4 run completed genuine four-node reopening and fresh query validation,
+then refused `NATIVE_READY_OWNED_SUPERVISOR`: the SDK operational family was missing
+from the inherited private-PID handoff dispatcher and fell back to the expired
+original device-loss clock. The fix selects the checked operational clock while
+retaining the actual socket peer, UID, declared controller, nonce, CLOEXEC and
+7200-second child bounds. The disposable inherited-socket probe exercises that
+real handoff without opening a wallet or native service.
+
+Run 1 installed its completion record and original pin before this refusal; its
+original `.used` marker is absent. Do not reinstall, erase or reissue that record.
+Run 2 uses a separate effect lease over the same exact record, candidate/proof,
+old pin/query and consumption slot. Only its contained time grant changes; all
+non-time financial and authority bindings remain checked. Snapshot/audit/reopen
+must preserve that lease and refuse missing, crossed or rolled-back data.
+
+The native extension is already installed. A distinct private journal event27
+renews only its effect clock under a fixed owner-authorized Run2 v3 clock; it
+must not rearm, add capacity/credit, change ledger hash or reset signing history.
+Historical event26/v2 clocks remain readable after expiry. The renewal path
+checks the new live clock at each persistence boundary; all ordinary events keep
+the current clock guard. Before appending, full native replay must match the
+expected stopped H3951 checkpoint and post-state; a header's previous app hash
+is not the post-state hash.
+
+The owner authorized five additional runs and per-run limit adjustments. Run2
+selects **10800 total seconds: 10200 action + 600 cleanup**, with the same
+14/4608/4607 material permit. The original 6300-second full-tail forecast already
+includes fresh reconciliation, Claim and the late tail; do not add query time
+twice. Keep the 4700-second late-tail and 1300-second startup forecasts plus a
+fresh actual-height check. A larger time allowance never overrides the height,
+policy, funded-service or financial guards. The new r5 selection/roles/adoption,
+query/lease and clock files preserve all r4 records and the actual first-run
+clock; starting remains after offline checks and stopped inventory.

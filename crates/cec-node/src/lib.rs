@@ -800,11 +800,16 @@ impl Node {
                 let financial = if node.descriptor.dpos_native_financial() {
                     let status = node.writer.financial_handover_status().map_err(error::store)?;
                     let extension = node.writer.operational_extension().map_err(error::store)?;
+                    let effect_lease = node.writer.operational_effect_clock().map_err(error::store)?.and_then(|clock| clock.effect_lease().map(|lease| json!({
+                        "clock_sha256_hex":hex::encode(clock.clock_sha256()),"selection_sha256_hex":hex::encode(clock.selection_digest()),
+                        "run_ordinal":lease.run_ordinal,"master_authorization_sha256":hex::encode(lease.master_authorization_sha256),
+                        "predecessor_clock_sha256":hex::encode(lease.predecessor_clock_sha256),"checkpoint_height":lease.checkpoint.height,
+                        "checkpoint_block_hash_hex":hex::encode(lease.checkpoint.block_hash),"checkpoint_state_hash_hex":hex::encode(lease.checkpoint.state_hash)})));
                     let extension = extension.map(|extension| json!({
                         "permit_digest_hex":hex::encode(extension.identity()),
                         "max_handovers":extension.max_handovers(),
                         "max_native_height":extension.max_native_height(),
-                        "monitor_max_height":extension.monitor_max_height()}));
+                        "monitor_max_height":extension.monitor_max_height(),"effect_lease":effect_lease}));
                     let mut financial = json!({"ready":status.ready,"sealed":status.sealed,
                         "installed_root_hex":status.installed.map(hex::encode)});
                     if let Some(extension) = extension { financial["operational_extension"] = extension; }

@@ -47,10 +47,64 @@ impl Run {
             ),
             "S08_OPERATIONAL_RECONCILIATION_DATA",
         )?;
+        let base = data.operational_completion.as_ref();
         need(
-            data.operational_completion.is_none(),
-            "S08_OPERATIONAL_ROW_NOT_RESELECTED",
+            base.is_some() == selected.is_effect_lease(),
+            "S08_OPERATIONAL_EXACT_ROW_SELECTION",
         )?;
+        need(
+            data.operational_effect_lease.is_none(),
+            "S08_OPERATIONAL_RUN2_LEASE_NOT_RESELECTED",
+        )?;
+        let base_pin_path = self.owner(1).join("swap-s08-operational-extension.json");
+        need(
+            std::fs::symlink_metadata(base_pin_path.with_extension("used"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "S08_OPERATIONAL_ORIGINAL_SLOT_UNUSED",
+        )?;
+        let base_lineage = if let Some(base) = base {
+            let base_pin = pin(&base_pin_path)?;
+            need(
+                base_pin.sha256_hex
+                    == crate::wallet_store::pndr_workflow_store::OPERATIONAL_BASE_PIN_SHA256,
+                "S08_OPERATIONAL_BASE_PIN_RETAINED_BYTES",
+            )?;
+            let raw = read(&base_pin_path, 32768)?;
+            let old: Value = ck(serde_json::from_slice(&raw), "S08_OPERATIONAL_BASE_PIN")?;
+            need(
+                old["schema"] == "cec-swaps-s08-operational-extension-pin-v1",
+                "S08_OPERATIONAL_BASE_PIN_SCHEMA",
+            )?;
+            let query_pin: crate::pndr_owner_runtime::PinnedFile = ck(
+                serde_json::from_value(old["query"].clone()),
+                "S08_OPERATIONAL_BASE_QUERY_PIN",
+            )?;
+            need(
+                query_pin.path == self.root.join("s08-operational-extension-query.json")
+                    && query_pin.sha256_hex
+                        == crate::wallet_store::pndr_workflow_store::OPERATIONAL_BASE_QUERY_SHA256,
+                "S08_OPERATIONAL_BASE_QUERY_PATH",
+            )?;
+            let old_query: Value = ck(
+                serde_json::from_slice(&ck(
+                    query_pin.private_bytes(32768),
+                    "S08_OPERATIONAL_BASE_QUERY_BYTES",
+                )?),
+                "S08_OPERATIONAL_BASE_QUERY",
+            )?;
+            let old_grant: crate::swap_monitor::CompletionGrant = ck(
+                serde_json::from_value(old_query["completion_authority"].clone()),
+                "S08_OPERATIONAL_BASE_GRANT",
+            )?;
+            need(
+                old_grant == base.completion
+                    && old["clock"]["sha256_hex"] == hex::encode(base.completion.supplement),
+                "S08_OPERATIONAL_BASE_ACTUAL_GRANT",
+            )?;
+            Some((base_pin, query_pin))
+        } else {
+            None
+        };
         let previous = data
             .handover
             .as_ref()
@@ -128,10 +182,7 @@ impl Run {
             .wallet
             .pndr_check_saved_creation(&data.request, now)
             .is_ok();
-        let signed_stage = services
-            .observe_retained_signed_stage(&mut owner.wallet, &mut owner.view, &data.operation)
-            .is_ok_and(|value| value);
-        let observation = json!({"status":"PASS", "source_bound":true,
+        let mut observation = json!({"status":"PASS", "source_bound":true,
             "candidate_identity_verified":candidate_id == claim.transaction
                 && data.outbox.tx == claim.transaction && data.outbox.command == claim.native_command,
             "selected_candidate_matches":candidate_sha == claim.candidate_sha256 && proof_sha == claim.proof_sha256,
@@ -139,7 +190,7 @@ impl Run {
             "pending":data.current_state.as_ref().is_some_and(|row| row.state == CurrentState::Pending),
             "original_fee_lock_valid":data.fee_lock.as_ref().is_some_and(|row| row.original == claim.transaction),
             "proof_dispatched":data.proof_dispatched,"initial_protection":data.initial_protection,
-            "signed_stage_verified":signed_stage,"saved_policies_valid":policies,
+            "signed_stage_verified":false,"saved_policies_valid":policies,
             "request_digest_matches":data.binding_digests.0 == original.completion.request_digest,
             "intent_digest_matches":data.binding_digests.1 == original.completion.intent_digest,
             "same_original_inputs":data.intent.inputs == vec![claim.fee_nullifier],
@@ -153,10 +204,6 @@ impl Run {
             "saved_policy_lifetimes":{"valid":policies,"sender_until_unix":data.request.sender_until,
                 "recipient_until_unix":data.request.legs.iter().map(|leg|leg.recipient.until).collect::<Vec<_>>(),
                 "verified_at_unix":now}});
-        need(
-            super::c2::retained_candidate_ready(&observation, true),
-            "S08_OPERATIONAL_GENUINE_PROTECTED_ORIGINAL_REQUIRED",
-        )?;
         let capacity = ck(
             services.preflight_full_workflow(
                 &mut owner.wallet,
@@ -177,33 +224,102 @@ impl Run {
             clock.check_live(permit),
             "S08_OPERATIONAL_CURRENT_INSTALL_CLOCK",
         )?;
-        let mut completion = previous.completion.clone();
+        let fresh_now = ck(services.trusted_now(), "S08_OPERATIONAL_INSTALL_NOW")?;
+        ck(
+            owner
+                .wallet
+                .pndr_check_saved_creation(&data.request, fresh_now),
+            "S08_OPERATIONAL_INSTALL_SAVED_POLICIES",
+        )?;
+        need(
+            ck(
+                services.observe_retained_signed_stage(
+                    &mut owner.wallet,
+                    &mut owner.view,
+                    &data.operation,
+                ),
+                "S08_OPERATIONAL_INSTALL_SIGNED_STAGE",
+            )?,
+            "S08_OPERATIONAL_INSTALL_CURRENT_SIGNED_STAGE",
+        )?;
+        observation["signed_stage_verified"] = json!(true);
+        need(
+            super::c2::retained_candidate_ready(&observation, true),
+            "S08_OPERATIONAL_GENUINE_PROTECTED_ORIGINAL_REQUIRED",
+        )?;
+        let mut completion =
+            base.map_or_else(|| previous.completion.clone(), |row| row.completion.clone());
         let (mono, unix) = super::c2::retained_inner_clock_now()?;
         ck(
             stamp_operational_inner_clock(&mut completion, clock, mono, unix),
             "S08_OPERATIONAL_CONTAINED_INNER_CLOCK",
         )?;
-        let row = crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion {
-            native_command: claim.native_command,
-            previous_handover_completion_digest: ck(
-                previous.digest(),
-                "S08_OPERATIONAL_PREVIOUS_DIGEST",
-            )?,
-            operational_extension_identity: permit.identity(),
-            predecessor_consumed_marker_digest: claim.consumed_marker_sha256,
-            completion: completion.clone(),
+        let lease = if let Some(base) = base {
+            let (base_pin, base_query) = base_lineage
+                .as_ref()
+                .ok_or("S08_OPERATIONAL_BASE_LINEAGE")?;
+            let binding = clock.effect_lease().ok_or("S08_OPERATIONAL_RUN2_CLOCK")?;
+            let row = crate::wallet_store::pndr_workflow_store::OperationalEffectLease {
+                native_command: claim.native_command,
+                base_operational_completion_digest: ck(
+                    base.digest(),
+                    "S08_OPERATIONAL_BASE_DIGEST",
+                )?,
+                base_pin_sha256: ck(
+                    hex::decode(&base_pin.sha256_hex),
+                    "S08_OPERATIONAL_BASE_PIN_DIGEST",
+                )?
+                .try_into()
+                .map_err(|_| "S08_OPERATIONAL_BASE_PIN_DIGEST_SIZE")?,
+                base_query_sha256: ck(
+                    hex::decode(&base_query.sha256_hex),
+                    "S08_OPERATIONAL_BASE_QUERY_DIGEST",
+                )?
+                .try_into()
+                .map_err(|_| "S08_OPERATIONAL_BASE_QUERY_DIGEST_SIZE")?,
+                operational_extension_identity: permit.identity(),
+                execution_selection_sha256: ck(
+                    selected.selection_digest(),
+                    "S08_OPERATIONAL_LEASE_SELECTION",
+                )?,
+                predecessor_clock_sha256: binding.predecessor_clock_sha256,
+                master_authorization_sha256: binding.master_authorization_sha256,
+                run_ordinal: binding.run_ordinal,
+                completion: completion.clone(),
+            };
+            ck(
+                owner.wallet.store.retain_swap_operational_effect_lease(
+                    row.clone(),
+                    &mut owner.view,
+                    permit,
+                    clock,
+                ),
+                "S08_OPERATIONAL_RETAIN_RUN2_EFFECT_LEASE",
+            )?;
+            Some(row)
+        } else {
+            let row = crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion {
+                native_command: claim.native_command,
+                previous_handover_completion_digest: ck(
+                    previous.digest(),
+                    "S08_OPERATIONAL_PREVIOUS_DIGEST",
+                )?,
+                operational_extension_identity: permit.identity(),
+                predecessor_consumed_marker_digest: claim.consumed_marker_sha256,
+                completion: completion.clone(),
+            };
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .retain_swap_operational_completion(row, &mut owner.view, permit),
+                "S08_OPERATIONAL_INSTALL_DISTINCT_COMPLETION",
+            )?;
+            None
         };
-        ck(
-            owner
-                .wallet
-                .store
-                .retain_swap_operational_completion(row, &mut owner.view, permit),
-            "S08_OPERATIONAL_INSTALL_DISTINCT_COMPLETION",
-        )?;
-        let mut observation = observation;
         observation["service_credit_authorization_verified"] = json!(true);
         observation["current_height"] = json!(owner.view.height());
-        let query = json!({"schema":"cec-swaps-s08-operational-extension-query-v1",
+        let mut query = json!({"schema":"cec-swaps-s08-operational-extension-query-v1",
             "original_command_id":hex::encode(claim.command),"native_command_hex":hex::encode(claim.native_command),
             "trade_id_hex":hex::encode(claim.trade),"transaction_id_hex":hex::encode(claim.transaction),
             "candidate_sha256":hex::encode(candidate_sha),"proof_sha256":hex::encode(proof_sha),
@@ -213,18 +329,51 @@ impl Run {
             "predecessor_consumed_marker_sha256":hex::encode(claim.consumed_marker_sha256),
             "initial_protection":true,"signed_stage_verified":true,"retained_time_installed":true,
             "financial_command_issued":false,"completion_authority":completion,"observation":observation});
-        let query_path = self.root.join("s08-operational-extension-query.json");
+        if let Some(lease) = &lease {
+            query["base_operational_completion_digest"] =
+                json!(hex::encode(lease.base_operational_completion_digest));
+            query["base_pin_sha256"] = json!(hex::encode(lease.base_pin_sha256));
+            query["base_query_sha256"] = json!(hex::encode(lease.base_query_sha256));
+            query["effect_lease_digest"] = json!(hex::encode(ck(
+                lease.digest(),
+                "S08_OPERATIONAL_LEASE_DIGEST"
+            )?));
+            query["master_authorization_sha256"] =
+                json!(hex::encode(lease.master_authorization_sha256));
+            query["run_ordinal"] = json!(lease.run_ordinal);
+        }
+        let query_path = self.root.join(if lease.is_some() {
+            "s08-operational-extension-query-r5.json"
+        } else {
+            "s08-operational-extension-query.json"
+        });
         save(&query_path, &query)?;
         drop(owner);
-        save(
-            &self.owner(1).join("swap-s08-operational-extension.json"),
-            &json!({
-            "schema":"cec-swaps-s08-operational-extension-pin-v1",
-            "clock":pin(&self.root.join("s08-operational-extension-started-r4.json"))?,
-            "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
-            "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r4.json"))?,
-            "predecessor_used":pin(&before_used)?}),
-        )?;
+        if let Some((base_pin, base_query)) = base_lineage {
+            save(
+                &self
+                    .owner(1)
+                    .join("swap-s08-operational-effect-lease-r5.json"),
+                &json!({
+                    "schema":"cec-swaps-s08-operational-effect-lease-pin-v1",
+                    "base_pin":base_pin,"base_query":base_query,
+                    "clock":pin(&self.root.join("s08-operational-extension-started-r5.json"))?,
+                    "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
+                    "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r5.json"))?
+                }),
+            )?;
+        } else {
+            save(
+                &base_pin_path,
+                &json!({
+                    "schema":"cec-swaps-s08-operational-extension-pin-v1",
+                    "clock":pin(&self.root.join("s08-operational-extension-started-r4.json"))?,
+                    "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
+                    "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r4.json"))?,
+                    "predecessor_used":pin(&before_used)?
+                }),
+            )?;
+        }
         self.c2_continue_mode(target, None, Some(query))
     }
 }
