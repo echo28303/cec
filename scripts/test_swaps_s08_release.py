@@ -55,10 +55,10 @@ class ProtectedReleaseTests(unittest.TestCase):
 
     def guarded_selection(self, previous):
         original = journey.protected_claim_selection
-        def select(value=None, check_retained=True, readiness=False, release=False, execution=False,handover=False,handover_time=False):
+        def select(value=None, check_retained=True, readiness=False, release=False, execution=False,handover=False,handover_time=False,handover_time_startup=False):
             if readiness and not release:
                 return previous
-            return original(value,check_retained,readiness,release,execution,handover,handover_time)
+            return original(value,check_retained,readiness,release,execution,handover,handover_time,handover_time_startup)
         return mock.patch.object(journey,'protected_claim_selection',side_effect=select)
 
     def test_release_clock_preserves_predecessor_and_requires_explicit_entry(self):
@@ -232,9 +232,9 @@ class ProtectedReleaseTests(unittest.TestCase):
             save(journey.PROTECTED_HANDOVER_SELECTION,selected)
             before = {name:(root/name).read_bytes() for name in journey.PROTECTED_HANDOVER_LINEAGE.values()}
             original = journey.protected_claim_selection
-            def select(value=None,check_retained=True,readiness=False,release=False,execution=False,handover=False,handover_time=False):
+            def select(value=None,check_retained=True,readiness=False,release=False,execution=False,handover=False,handover_time=False,handover_time_startup=False):
                 if execution:return executed
-                return original(value,check_retained,readiness,release,execution,handover,handover_time)
+                return original(value,check_retained,readiness,release,execution,handover,handover_time,handover_time_startup)
             with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'protected_claim_selection',side_effect=select),mock.patch.object(journey,'protected_claim_stopped',return_value=selected['context']['stopped']):
                 journey.protected_claim_selection(selected,handover=True)
                 with self.assertRaisesRegex(RuntimeError,'HANDOVER_EXPLICIT_ACTION'):journey.Journey(unit4_completion=True,postproof=True,protected=True,release=True,release_execution=True)
@@ -314,9 +314,9 @@ class ProtectedReleaseTests(unittest.TestCase):
             save(journey.PROTECTED_HANDOVER_TIME_SELECTION,selected)
             before = {name:(root/name).read_bytes() for name in journey.PROTECTED_HANDOVER_TIME_LINEAGE.values()}
             original = journey.protected_claim_selection
-            def select(value=None,check_retained=True,readiness=False,release=False,execution=False,handover=False,handover_time=False):
+            def select(value=None,check_retained=True,readiness=False,release=False,execution=False,handover=False,handover_time=False,handover_time_startup=False):
                 if handover and not handover_time:return previous
-                return original(value,check_retained,readiness,release,execution,handover,handover_time)
+                return original(value,check_retained,readiness,release,execution,handover,handover_time,handover_time_startup)
             with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'protected_claim_selection',side_effect=select),mock.patch.object(journey,'protected_claim_stopped',return_value=selected['context']['stopped']):
                 journey.protected_claim_selection(selected,handover=True,handover_time=True)
                 with self.assertRaisesRegex(RuntimeError,'HANDOVER_TIME_EXPLICIT_ACTION'):journey.Journey(unit4_completion=True,postproof=True,protected=True,handover=True)
@@ -350,6 +350,37 @@ class ProtectedReleaseTests(unittest.TestCase):
                             if accepted:actor.require_postproof_headroom(startup=True)
                             else:
                                 with self.assertRaises(RuntimeError):actor.require_postproof_headroom(startup=True)
+                original_time={name:(root/name).read_bytes() for name in (journey.PROTECTED_HANDOVER_TIME_SELECTION,journey.PROTECTED_HANDOVER_TIME_CLOCK,journey.PROTECTED_HANDOVER_TIME_DECISION)}
+                save(journey.PROTECTED_HANDOVER_TIME_STARTUP_STOPPED,dict(native_records=316))
+                startup_decision=dict(decision,schema='cec-swaps-s08-protected-claim-handover-time-startup-owner-decision-v1',
+                    handover_time_startup_execution=True,new_independent_user_reply=False,continuation_authorization_quote=decision['allowance_approval_quote'])
+                startup_decision.update({key:journey.sha(root/name) for key,name in journey.PROTECTED_HANDOVER_TIME_STARTUP_LINEAGE.items()})
+                save(journey.PROTECTED_HANDOVER_TIME_STARTUP_DECISION,startup_decision)
+                startup_files=dict(files)
+                for name in (*journey.PROTECTED_HANDOVER_TIME_STARTUP_LINEAGE.values(),journey.PROTECTED_HANDOVER_TIME_STARTUP_DECISION):startup_files[name]=journey.sha(root/name)
+                startup=dict(selected,handover_time_startup_execution=True,
+                    time_owner_decision_sha256=journey.sha(root/journey.PROTECTED_HANDOVER_TIME_STARTUP_DECISION),
+                    **{key:startup_decision[key] for key in journey.PROTECTED_HANDOVER_TIME_STARTUP_JOINS if key!='time_owner_decision_sha256'})
+                startup['roles']=dict(selected['roles'],wallet_test=dict(path='/objects/startup-sdk',sha256_hex='startup-sdk'))
+                startup['context']=dict(selected['context'],handover_time_startup_execution=True,stopped=dict(native_records=316),
+                    stopped_state_file=journey.PROTECTED_HANDOVER_TIME_STARTUP_STOPPED,retained_files=startup_files)
+                save(journey.PROTECTED_HANDOVER_TIME_STARTUP_SELECTION,startup)
+                with mock.patch.object(journey,'protected_claim_stopped',return_value=startup['context']['stopped']):
+                    journey.protected_claim_selection(startup,handover=True,handover_time=True,handover_time_startup=True)
+                    with self.assertRaisesRegex(RuntimeError,'TIME_STARTUP_EXPLICIT_ACTION'):journey.Journey(unit4_completion=True,postproof=True,protected=True,handover=True,handover_time=True)
+                    save(journey.PROTECTED_HANDOVER_TIME_STARTUP_DECISION,dict(startup_decision,new_independent_user_reply=True))
+                    with self.assertRaises(RuntimeError):journey.protected_claim_decision(handover=True,handover_time=True,handover_time_startup=True)
+                    save(journey.PROTECTED_HANDOVER_TIME_STARTUP_DECISION,dict(startup_decision,continuation_authorization_quote='different quote'))
+                    with self.assertRaises(RuntimeError):journey.protected_claim_decision(handover=True,handover_time=True,handover_time_startup=True)
+                    save(journey.PROTECTED_HANDOVER_TIME_STARTUP_DECISION,startup_decision)
+                    startup_clock=journey.start_protected_claim(startup)
+                    self.assertTrue(startup_clock['handover_time_startup_execution'])
+                    self.assertEqual(startup_clock['previous_time_clock_sha256'],journey.sha(root/journey.PROTECTED_HANDOVER_TIME_CLOCK))
+                    self.assertEqual(startup_clock['budget_seconds'],9000)
+                    self.assertEqual(journey.selected_service_parent(),startup_clock)
+                    with self.assertRaises(RuntimeError):journey.start_protected_claim(startup)
+                    with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(dict(startup_clock,previous_time_selection_sha256='00'*32))
+                for name,raw in original_time.items():self.assertEqual((root/name).read_bytes(),raw)
             for name,raw in before.items():self.assertEqual((root/name).read_bytes(),raw)
             self.assertFalse((root/journey.PREVIOUS_HANDOVER_USED).exists())
             self.assertFalse((root/journey.PROTECTED_HANDOVER_TIME_QUERY).exists())
@@ -384,6 +415,108 @@ class ProtectedReleaseTests(unittest.TestCase):
         self.assertEqual(journey.protected_handover_preopen_deadlines(10000*second,3399*second),(3400*second,3700*second))
         with self.assertRaises(RuntimeError):journey.protected_handover_preopen_deadlines(10000*second,3400*second)
         with self.assertRaises(RuntimeError):journey.protected_handover_preopen_deadlines(10000*second,3500*second)
+
+
+    def test_skewed_cold_nodes_start_own_engines_then_adopt_exact_processes(self):
+        lab=journey.module('s08_virtual_adoption_lab',journey.C/'scripts/cec-lab')
+        for fail_last in (False,True):
+            with self.subTest(fail_last=fail_last),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);native=root/'native';native.mkdir()
+                (native/'processes.json').write_text('{}')
+                (native/'cpu-envelope.json').write_text('{"selected_cpus":[0]}')
+                stopped=dict(native_records=0,process_records_sha256=journey.sha(native/'processes.json'))
+                now=[0.0];events=[]
+                ready={'v000':210.0,'v001':1.0,'v002':350.0 if not fail_last else 10**6,'v003':121.0}
+                class Run:
+                    path=native;_context=None;_swaps_s08=True
+                    manifest=dict(validators=[dict(operator_id=f'v{n:03}',abci_address=f'127.0.0.1:{32000+n}') for n in range(4)])
+                    def __init__(self):self.records=[];self.engine_started={};self.stopped=[]
+                    def __getattr__(self,name):
+                        if name.startswith(('_dpos_','_nam_','_swaps_')):return False
+                        raise AttributeError(name)
+                    def lock(self):return journey.contextlib.nullcontext()
+                    def require_reference_signing(self):events.append(('reference',now[0]))
+                    def enforce_workload_envelope(self):pass
+                    def native_preflight(self,operator):events.append(('preflight',operator['operator_id'],now[0]))
+                    def _prepare_s28_node(self,records):pass
+                    def _prepare_p7_node(self,records):pass
+                    def processes(self):return self.records
+                    def latest(self,records,operator,kind):return next((v for v in reversed(records) if v['operator']==operator and v['kind']==kind),None)
+                    def check_process(self,row):
+                        if row.get('terminal'):return False
+                        return row['kind']!='node' or now[0]<=ready[row['operator']]+90 or row['operator'] in self.engine_started
+                    def spawn(self,operator,kind,records):
+                        name=operator['operator_id'];old=self.latest(records,name,kind)
+                        if old is not None and self.check_process(old):return old
+                        self.require_reference_signing()
+                        if kind=='engine':
+                            self.native_preflight(operator)
+                            assert ready[name]<=now[0]<ready[name]+90
+                            self.engine_started[name]=now[0]
+                        row=dict(operator=name,kind=kind,pid=100+len(records),start_ticks=str(len(records)),boot_id='virtual')
+                        records.append(row);events.append(('spawn',kind,name,now[0]));return row
+                    def status(self):return dict(ready=len(self.engine_started)==4)
+                    def terminate(self,row):row['terminal']='STOPPED';self.stopped.append(row['pid'])
+                    def save_processes(self,records):pass
+                    def stop(self):
+                        for row in sorted(self.records,key=lambda r:r['kind']!='engine'):self.terminate(row)
+                run=Run()
+                def connect(address,timeout):
+                    name=f'v{address[1]-32000:03}'
+                    if now[0]<ready[name]:raise OSError('cold reopening')
+                    return journey.contextlib.nullcontext()
+                def sleep(seconds):now[0]+=seconds
+                engines=[]
+                with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'protected_handover_time_selected',return_value=True),mock.patch.object(journey.time,'monotonic',side_effect=lambda:now[0]),mock.patch.object(journey.time,'monotonic_ns',side_effect=lambda:int(now[0]*10**9)),mock.patch.object(journey.time,'sleep',side_effect=sleep),mock.patch.object(journey.socket,'create_connection',side_effect=connect),mock.patch.object(lab,'envelope_process_tasks'):
+                    if fail_last:
+                        try:
+                            with self.assertRaisesRegex(RuntimeError,'PREOPEN_DEADLINE'):
+                                journey.preopen_protected_readiness_nodes(run,stopped,10000*10**9,preopen_deadline_ns=500*10**9,engine_records=engines)
+                        finally:run.stop()
+                        self.assertEqual(len(run.records),7)
+                        self.assertEqual(set(run.stopped),{row['pid'] for row in run.records})
+                        self.assertTrue(all(not run.check_process(row) for row in run.records))
+                    else:
+                        nodes=journey.preopen_protected_readiness_nodes(run,stopped,10000*10**9,preopen_deadline_ns=500*10**9,engine_records=engines)
+                        self.assertGreater(max(ready.values())-min(ready.values()),90)
+                        self.assertEqual([row['operator'] for row in engines],['v001','v003','v000','v002'])
+                        self.assertTrue(all(0<=run.engine_started[name]-ready[name]<1 for name in ready))
+                        original={(r['operator'],r['kind'],r['pid'],r['start_ticks']) for r in run.records}
+                        self.assertTrue(lab.Run.start(run)['ready'])
+                        self.assertEqual(original,{(r['operator'],r['kind'],r['pid'],r['start_ticks']) for r in run.records})
+                        journey.require_protected_readiness_adoption(run,stopped,nodes,expected_engines=engines)
+                        current=next(i for i,r in enumerate(run.records) if r['kind']=='engine')
+                        run.records[current]=dict(run.records[current],pid=999)
+                        with self.assertRaises(RuntimeError):journey.require_protected_readiness_adoption(run,stopped,nodes,expected_engines=engines)
+                        run.stop()
+
+
+    def test_descendant_unobserved_exit_requires_current_absence_and_preserves_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/'native').mkdir()
+            def save(name,value):
+                (root/name).write_bytes(journey.base.encoded(value))
+            cleanup=dict(scope='S08-C2R',cleanup_finished_monotonic_ns=1,native_stop_complete=True,
+                cleanup_overrun_seconds=0,success=False,original_parent_deadline_ns=123,owned_children=[])
+            save('cleanup-test.json',cleanup)
+            save(journey.C2R_SUPPLEMENT,dict(deadline_monotonic_ns=123))
+            save(journey.C2R_FINAL_STATE,dict(stopped=dict(native_records=152,cleanup_file='cleanup-test.json',
+                cleanup_sha256=journey.sha(root/'cleanup-test.json'),closed_ports=[32000]),all_recorded_owned_pids_absent=[]))
+            rows=[dict(pid=8000000+n,terminal='STOPPED_PIDFD_EXIT_OBSERVED') for n in range(152)]
+            rows.append(dict(pid=8000152,terminal='NOT_RUNNING_EXIT_UNOBSERVED'))
+            class Probe:
+                def __enter__(self):return self
+                def __exit__(self,*args):pass
+                def settimeout(self,value):pass
+                def connect_ex(self,address):return 111
+            with mock.patch.object(journey.socket,'socket',return_value=Probe()):
+                save('native/processes.json',dict(processes=rows))
+                self.assertEqual(journey.c2r_stopped(root,initial=False)['native_records'],153)
+                self.assertEqual(journey.read(root/'native/processes.json')['processes'][-1]['terminal'],'NOT_RUNNING_EXIT_UNOBSERVED')
+                rows[-1]['pid']=journey.os.getpid();save('native/processes.json',dict(processes=rows))
+                with self.assertRaisesRegex(RuntimeError,'CURRENT_PROCESS_SOCKET_OWNERSHIP'):journey.c2r_stopped(root,initial=False)
+                rows[-1]['pid']=8000152;rows[0]['terminal']='NOT_RUNNING_EXIT_UNOBSERVED';save('native/processes.json',dict(processes=rows))
+                with self.assertRaisesRegex(RuntimeError,'ACTUAL_STOPPED_INVENTORY'):journey.c2r_stopped(root,initial=False)
 
 
 if __name__ == '__main__':

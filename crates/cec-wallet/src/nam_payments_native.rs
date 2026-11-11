@@ -347,6 +347,8 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
     Ok(correction["roles"].clone())
 }
 
+const PROTECTED_HANDOVER_TIME_STARTUP_SELECTION: &str =
+    "s08-protected-claim-handover-time-startup-selection.json";
 const PROTECTED_HANDOVER_TIME_SELECTION: &str = "s08-protected-claim-handover-time-selection.json";
 const PROTECTED_HANDOVER_SELECTION: &str = "s08-protected-claim-handover-selection.json";
 const PROTECTED_CLAIM_SELECTION: &str = "s08-protected-claim-selection.json";
@@ -357,9 +359,18 @@ const PROTECTED_READINESS_SELECTION: &str = "s08-protected-claim-readiness-selec
 const PROTECTED_CLAIM_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_SELECTION";
 const PROTECTED_CLOCK_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK";
 
-fn protected_handover_time_selected(root: &Path) -> bool {
+fn protected_handover_time_startup_selected(root: &Path) -> bool {
     std::env::var_os(PROTECTED_CLAIM_ENV).as_deref()
-        == Some(root.join(PROTECTED_HANDOVER_TIME_SELECTION).as_os_str())
+        == Some(
+            root.join(PROTECTED_HANDOVER_TIME_STARTUP_SELECTION)
+                .as_os_str(),
+        )
+}
+
+fn protected_handover_time_selected(root: &Path) -> bool {
+    protected_handover_time_startup_selected(root)
+        || std::env::var_os(PROTECTED_CLAIM_ENV).as_deref()
+            == Some(root.join(PROTECTED_HANDOVER_TIME_SELECTION).as_os_str())
 }
 
 fn protected_handover_selected(root: &Path) -> bool {
@@ -383,7 +394,9 @@ fn protected_claim_clock_for_selection(root: &Path, selection: &Path) -> Option<
     use crate::pndr_owner_backend::claim_continuation::{
         S08_PROTECTED_CLOCK, S08_READINESS_CLOCK, S08_RELEASE_CLOCK, S08_RELEASE_EXECUTION_CLOCK,
     };
-    if selection == root.join(PROTECTED_HANDOVER_TIME_SELECTION) {
+    if selection == root.join(PROTECTED_HANDOVER_TIME_STARTUP_SELECTION) {
+        Some(crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_TIME_STARTUP_CLOCK)
+    } else if selection == root.join(PROTECTED_HANDOVER_TIME_SELECTION) {
         Some(crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_TIME_CLOCK)
     } else if selection == root.join(PROTECTED_HANDOVER_SELECTION) {
         Some(crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_CLOCK)
@@ -418,7 +431,10 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
     let execution = protected_release_execution_selected(root);
     let handover = protected_handover_selected(root);
     let handover_time = protected_handover_time_selected(root);
-    let path = root.join(if handover_time {
+    let time_startup = protected_handover_time_startup_selected(root);
+    let path = root.join(if time_startup {
+        PROTECTED_HANDOVER_TIME_STARTUP_SELECTION
+    } else if handover_time {
         PROTECTED_HANDOVER_TIME_SELECTION
     } else if handover {
         PROTECTED_HANDOVER_SELECTION
@@ -481,6 +497,8 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             && (context["handover_successor"] == true) == handover
             && (selected["handover_time_amendment"] == true) == handover_time
             && (context["handover_time_amendment"] == true) == handover_time
+            && (selected["handover_time_startup_execution"] == true) == time_startup
+            && (context["handover_time_startup_execution"] == true) == time_startup
             && context["root"] == selected["root"]
             && context["restored_owner"] == cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT,
         "S08_PROTECTED_SELECTED_EXACT_ORIGINAL",
@@ -512,7 +530,9 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "stopped_state_sha256",
-            if handover_time {
+            if time_startup {
+                "protected-claim-handover-time-startup-stopped-state.json"
+            } else if handover_time {
                 "protected-claim-handover-headroom-stopped-state.json"
             } else if handover {
                 "protected-claim-handover-stopped-state.json"
@@ -542,7 +562,9 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "time_owner_decision_sha256",
-            if handover_time {
+            if time_startup {
+                "protected-claim-handover-time-startup-owner-decision.json"
+            } else if handover_time {
                 "protected-claim-handover-time-owner-decision.json"
             } else if handover {
                 "protected-claim-handover-owner-decision.json"
@@ -728,6 +750,55 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             "S08_UNUSED_HANDOVER_EXPLICIT_ALLOWANCE",
         )?;
     }
+    if time_startup {
+        for (field, file) in [
+            (
+                "previous_time_selection_sha256",
+                PROTECTED_HANDOVER_TIME_SELECTION,
+            ),
+            (
+                "previous_time_clock_sha256",
+                crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_TIME_CLOCK,
+            ),
+            (
+                "previous_time_owner_decision_sha256",
+                "protected-claim-handover-time-owner-decision.json",
+            ),
+        ] {
+            need(
+                selected[field] == hex::encode(Sha256::digest(read(&root.join(file), 1 << 20)?)),
+                "S08_TIME_STARTUP_PREDECESSORS",
+            )?;
+        }
+        let continuing: Value = ck(
+            serde_json::from_slice(&read(
+                &root.join("protected-claim-handover-time-startup-owner-decision.json"),
+                1 << 20,
+            )?),
+            "S08_TIME_STARTUP_DECISION",
+        )?;
+        let original: Value = ck(
+            serde_json::from_slice(&read(
+                &root.join("protected-claim-handover-time-owner-decision.json"),
+                1 << 20,
+            )?),
+            "S08_TIME_STARTUP_ORIGINAL_DECISION",
+        )?;
+        need(
+            continuing["schema"]
+                == "cec-swaps-s08-protected-claim-handover-time-startup-owner-decision-v1"
+                && continuing["new_independent_user_reply"] == false
+                && continuing["budget_seconds"] == 9000
+                && continuing["action_seconds"] == 8400
+                && continuing["cleanup_reserve_seconds"] == 600
+                && continuing["continuation_authorization_quote"]
+                    == original["allowance_approval_quote"]
+                && ["allowance_approval_quote", "allowance_approval_question"]
+                    .iter()
+                    .all(|field| continuing[*field] == original[*field]),
+            "S08_TIME_STARTUP_CONTINUING_AUTHORIZATION",
+        )?;
+    }
     Ok((raw, selected))
 }
 
@@ -738,6 +809,7 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
     let execution = protected_release_execution_selected(root);
     let handover = protected_handover_selected(root);
     let handover_time = protected_handover_time_selected(root);
+    let time_startup = protected_handover_time_startup_selected(root);
     let path = root.join(protected_claim_clock_file(root)?);
     need(
         std::env::var_os(PROTECTED_CLOCK_ENV).as_deref() == Some(path.as_os_str()),
@@ -752,7 +824,8 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
             && (current["release_successor"] == true) == release
             && (current["release_execution_successor"] == true) == execution
             && (current["handover_successor"] == true) == handover
-            && (current["handover_time_amendment"] == true) == handover_time,
+            && (current["handover_time_amendment"] == true) == handover_time
+            && (current["handover_time_startup_execution"] == true) == time_startup,
         "S08_PROTECTED_SELECTED_CLOCK",
     )?;
     for field in [
@@ -824,6 +897,18 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
             )?;
         }
     }
+    if time_startup {
+        for field in [
+            "previous_time_selection_sha256",
+            "previous_time_clock_sha256",
+            "previous_time_owner_decision_sha256",
+        ] {
+            need(
+                current[field] == selected[field] && current[field].is_string(),
+                "S08_TIME_STARTUP_CLOCK_LINEAGE",
+            )?;
+        }
+    }
     let marker = ck(
         serde_json::from_slice(&read(&root.join("original-owner-offline.json"), 262144)?),
         "S08_PROTECTED_SOURCE_DENIAL",
@@ -866,7 +951,9 @@ fn select_swaps_s08_protected_claim_workers(root: &Path, roles: &mut Value) -> C
     let (_, selected) = swaps_s08_protected_claim_selection(root)?;
     let prior: Value = ck(
         serde_json::from_slice(&read(
-            &root.join(if protected_handover_time_selected(root) {
+            &root.join(if protected_handover_time_startup_selected(root) {
+                PROTECTED_HANDOVER_TIME_SELECTION
+            } else if protected_handover_time_selected(root) {
                 PROTECTED_HANDOVER_SELECTION
             } else if protected_handover_selected(root) {
                 PROTECTED_RELEASE_EXECUTION_SELECTION
@@ -8722,6 +8809,22 @@ fn native_ready_swaps_s08_selected_completion_parent(
                     == (context["handover_time_amendment"] == true)
                 && (selection["handover_time_amendment"] == true)
                     == (supplement["handover_time_amendment"] == true)
+                && (selection["handover_time_startup_execution"] == true)
+                    == (context["handover_time_startup_execution"] == true)
+                && (selection["handover_time_startup_execution"] == true)
+                    == (supplement["handover_time_startup_execution"] == true)
+                && (selection["handover_time_startup_execution"] != true
+                    || (selection["handover_time_amendment"] == true
+                        && [
+                            "previous_time_selection_sha256",
+                            "previous_time_clock_sha256",
+                            "previous_time_owner_decision_sha256",
+                        ]
+                        .iter()
+                        .all(|field| {
+                            supplement[*field].is_string()
+                                && supplement[*field] == selection[*field]
+                        })))
                 && (selection["handover_time_amendment"] != true
                     || (selection["handover_successor"] == true
                         && [
@@ -9392,6 +9495,42 @@ fn s08_protected_release_clock_is_separate_and_preserves_protected_scope() {
         let mut crossed = time.clone();
         crossed.as_object_mut().unwrap().remove(field);
         assert!(!check(&time_selection, &crossed));
+    }
+    assert_eq!(
+        protected_claim_clock_for_selection(
+            Path::new(root),
+            &Path::new(root).join(PROTECTED_HANDOVER_TIME_STARTUP_SELECTION)
+        ),
+        Some(crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_TIME_STARTUP_CLOCK)
+    );
+    let mut startup_selection = time_selection.clone();
+    let mut startup = time.clone();
+    startup_selection["handover_time_startup_execution"] = json!(true);
+    startup_selection["context"]["handover_time_startup_execution"] = json!(true);
+    startup["handover_time_startup_execution"] = json!(true);
+    for (index, field) in [
+        "previous_time_selection_sha256",
+        "previous_time_clock_sha256",
+        "previous_time_owner_decision_sha256",
+    ]
+    .iter()
+    .enumerate()
+    {
+        startup_selection[*field] = json!(format!("{:02x}", index + 31).repeat(32));
+        startup[*field] = startup_selection[*field].clone();
+    }
+    assert!(check(&startup_selection, &startup));
+    assert!(!check(&startup_selection, &time));
+    assert!(!check(&time_selection, &startup));
+    for field in [
+        "handover_time_startup_execution",
+        "previous_time_selection_sha256",
+        "previous_time_clock_sha256",
+        "previous_time_owner_decision_sha256",
+    ] {
+        let mut crossed = startup.clone();
+        crossed.as_object_mut().unwrap().remove(field);
+        assert!(!check(&startup_selection, &crossed));
     }
 }
 
