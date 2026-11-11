@@ -4,30 +4,66 @@
 P4 startup prefix, F1 replay repair/stopped evidence and F2 completion**. Three
 ordinary services reopened, matched F2 before engines, resumed to fresh C3/signed
 H4, stopped cleanly, and passed strict S2/S3 plus final private comparisons. See
-[the F2 phase amendment/result](#p4-f2-readiness-live-and-stopped-verification).
-Earlier FAIL/BLOCKED/NOT_RUN statements below remain historical. Whole-slice
-qualification and public activation are unchanged.
+[the F2 phase amendment/result](#p4-f2-readiness-live-and-stopped-verification)
+and its [owning report](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md).
+The [S11 current map](dpos-s11-entry.md) links P1/P2/P3/P4/F1/F2/P5 evidence.
+Earlier FAIL/BLOCKED/NOT_RUN statements below retain their historical scope;
+they do not compete with the combined P4 result.
 
-**P4-F1 amendment/result:** explicit `--reopen-native-history ABS_DIR` is now
-allowed only for retained operational opening. Retained Stage replay with the
-captured F2 signed history succeeded while live ledgers kept RPC. Full P4
-acceptance remains **BLOCKED** after the one-use F1 allowance expired before
-actual service reopening/C3/H4. See [F1](#p4-f1-explicit-retained-history-amendment).
-The P3/P4 paragraphs below preserve their original dated contracts and results.
+## Current interface and source map
 
-**P4 implementation update:** the explicit route is implemented, but retained
-ordinary-node reopening is **BLOCKED** by the unchanged live-RPC verifier during
-writer replay. See [the P4 result](#p4-implementation-and-retained-reopen-blocker).
-The P3 construction and prospective-work-order statements below remain dated
-historical evidence, not a claim that P4 acceptance passed.
+The implemented candidate-feature `cec-abci-node --dpos-operational-entry` mode
+requires all nine original valued options, once each:
+`--genesis`, `--genesis-sha256`, `--config-hash`, `--native-helper`, `--profile`,
+`--store`, `--identity`, `--listen`, and `--engine-rpc`. The five path options are
+nonempty absolute paths; genesis is canonical `<home>/config/genesis.json`.
+The two hashes are independently selected full 32-byte lowercase hex pins, and
+both endpoints are numeric loopback with nonzero ports (RPC uses HTTP).
 
-**S11-P3 construction, 2026-11-11. The interface below is prospective, NOT_RUN.**
+`--create` optionally selects pristine creation with a separately provisioned
+original identity. Retained opening may instead select
+`--reopen-native-history ABS_DIR`, a nonempty absolute existing directory;
+create/history are mutually exclusive, and history cannot replace any of the
+nine required values. Duplicate, unknown, missing, malformed or mixed-mode inputs
+refuse. Opening without either create or history retains its existing behavior;
+history is an explicit dependency, never a hidden RPC-failure fallback.
+
+| Current source / boundary | Implemented responsibility |
+| --- | --- |
+| [cli.rs](../crates/cec-abci/src/cli.rs): `NodeOptions::{validate_operational_entry,load_genesis,load_writer,application,execute}`, `operational_entry_writer_limits` | Exact feature/mode/options/context checks, live operational loader, guarded create or retained open, operational application and ordinary transport. Fixed resources remain 2/64/4096/68,719,476,736. |
+| [genesis.rs](../crates/cec-abci/src/genesis.rs): `load_operational_entry`; [lib.rs](../crates/cec-ledger/src/lib.rs): `Ledger::{replay_history_verifier,check_replay_history_verifier}` | Independent profile/native/config pins and live RPC verifier. An explicit history directory derives a checked per-opening replay dependency from that same authenticated verifier. |
+| [writer.rs](../crates/cec-store/src/writer.rs): `open_nam_with_limits_and_replay_history` | Explicit history is used only for retained Stage verification. Live ledgers and prepared checkpoints retain RPC; no verifier replacement, fallback or persistent verification cache. |
+| [application.rs](../crates/cec-abci/src/application.rs), [application_operational_entry.rs](../crates/cec-abci/src/application_operational_entry.rs) | Existing operational application, current context/helper/RPC checks and writer-owned projection publication. Query facts join complete construction facts; no new financial/resource-status API. |
+| [s11_stopped_history_capture_test.go](../tools/engine-guard/s11_stopped_history_capture_test.go), [dpos-s11-retained-reopen.py](../scripts/dpos-s11-retained-reopen.py) | Accepted test-only history producer and bounded retained controller. A production stopped-history exporter is the separate prospective S12-P1 gap. |
+
+F2's live phase took **38.691187 seconds**; committed/signing maxima were [4,4,4].
+Native exits were zero and all owned groups/helper descendants reaped. Expected
+idle-app SIGTERM does not establish Rust graceful signal draining. Signed H3
+authenticates S(2), signed H4 named S(3); final private S4 was retained-Stage-derived,
+not independently authenticated by H4. F2 reused the F1 node with matching
+production inputs and rebuilt its fixture/changed the controller. The existing
+common-floor inspector sufficed; no unequal-floor adapter was demonstrated.
+
+P5 reconciles documentation/source inventory and constructs exactly one
+prospective [S12-P1 single-home stopped-history exporter](dpos-s12-entry.md).
+Implementation and all executable S12 checks are NOT_RUN; a new Codex session
+and subsequent instruction are required. No service allowance is renewed.
+OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED; jail/unjail and
+Treasury payout disabled; OPEN-22 partial and OPEN-23 real distribution policy
+separate. Whole S07–S11/testnet remain unqualified.
+
+**Historical S11-P3 construction, 2026-11-11.** The following sections through
+“Construction boundary” retain the original prospective interface/work order and
+its executable NOT_RUN scope; P4/F1/F2 subsequently implemented/completed the
+selected route as recorded above.
 Baseline source `5114c87b9405c67e3dc50f20aca9665dfe9c797c`, support
 `d430a22af10d108a7bf8f4c8d0451ea4cd5c2b8f`. P3 changes documentation only.
 It selects one ordinary-node route for the already-defined closed service;
 the implementation requires a subsequent S11-P4 instruction. S12 has no scope.
 
 ## Evidence and actual integration gap
+
+**Historical P3 inventory (2026-11-11), before the ordinary CLI route existed.**
 
 [S11 entry](dpos-s11-entry.md) retains separate accepted audits. P1's six library
 checks include one genuine fixture; its node-process NOT_RUN is unchanged. P2's
@@ -53,7 +89,7 @@ false; it did not demonstrate restarting the ordinary CEC service. Its F+1
 private-decision case is component DATA, not its native L=F history. Reuse these
 results without replaying rotation, handover or shutdown campaigns.
 
-| Owning source / symbols | Present behavior and required integration |
+| Owning source / symbols at P3 | Historical behavior and then-required integration |
 | --- | --- |
 | [cli.rs](../crates/cec-abci/src/cli.rs): `NamProfileFiles::load_application`, `NodeOptions::{load_genesis,load_writer,application,execute}` | No-authorization load uses Original and refuses staking; permit dispatch has no operational route. Writer rejects `dpos_s07_core()`; ordinary staking selects `new_dpos_i5`. Add only the explicit branch below. |
 | [genesis.rs](../crates/cec-abci/src/genesis.rs): `load_operational_entry`, `audit_operational_entry`, `load_operational_entry_component` | Live loader attaches `EvidenceVerifier::from_pinned_rpc`; audit attaches none; component attaches history. Only the live loader can supply this service. |
@@ -66,6 +102,8 @@ results without replaying rotation, handover or shutdown campaigns.
 | [provider.go](../tools/engine-guard/provider.go), [operational_entry.go](../tools/engine-guard/operational_entry.go), [sync_lifecycle.go](../tools/engine-guard/sync_lifecycle.go) | Guard binds custody/config, joins committed projection/native history, gates each signature and owns native quiesce/stop/wait/close. |
 
 ## Exact prospective interface
+
+**Historical P3 proposal (2026-11-11); current amended interface is above.**
 
 Select a single new boolean `--dpos-operational-entry`, available only in a build
 with existing `pndr-local-network-candidate`. A build without that feature refuses
@@ -122,6 +160,9 @@ change is selected; `network_admission_allowed()` stays false.
 
 ## Validation order and effects
 
+**Historical P3 work order (2026-11-11).** F1 later adds the explicit retained
+Stage-only history source; the current source map states its trust boundary.
+
 1. Parse and revalidate the exact mode, feature availability, hashes, required
    paths, create combination and both local endpoints. Refuse these cheap errors
    before deriving artifacts, opening private state, creating anything or binding
@@ -155,6 +196,8 @@ its binding size check. This is not same-FD input handling, candidate O_NOFOLLOW
 an atomic snapshot, rollback protection or physical-fault qualification.
 
 ## Identity, creation and retained opening
+
+**Historical P3 contract (2026-11-11).**
 
 Provision separately with the existing `ProvisionedIdentity::provision`/managed
 fixture mechanism before genesis roster construction. Service startup never calls
@@ -201,6 +244,8 @@ exact retries and failure poisoning. Public replay supplies authenticated public
 facts and cannot replace private CEC or native signing history.
 
 ## Fixed local resources and prelaunch decision
+
+**Historical P3 selection and preflight construction (2026-11-11).**
 
 Select one maintained CLI-local policy function, prospectively
 `operational_entry_writer_limits()`, shared by create and open:
@@ -263,6 +308,8 @@ free-disk capacity; ordinary disk errors retain durable failure behavior.
 
 ## Service, guard and provenance lifecycle
 
+**Historical P3 lifecycle/work order (2026-11-11).**
+
 The application holds the writer and pinned live evidence source. RPC supplies
 bytes under finalized native anchors; it cannot appoint authority or substitute
 history. The existing application admits only its checked operational Rotate
@@ -315,6 +362,9 @@ quote source pins. Reuse matching artifacts/caches; a changed node needs its own
 actual provenance. Never overwrite an in-use executable or relabel old evidence.
 
 ## Prospective S11-P4 work order — NOT_RUN
+
+**Historical P3 work order (2026-11-11), before P4/F1/F2 execution.** The NOT_RUN
+label here belongs to P3 construction, not current combined P4 acceptance.
 
 **Execute only after a subsequent instruction.** Implement the exact interface,
 ordering, fixed local resource policy and lifecycle above. Primary ownership:
@@ -396,6 +446,8 @@ its impact, not bypassed or silently widened.
 
 ## Construction boundary
 
+**Historical P3 endpoint (2026-11-11).**
+
 P3's result is documentation/source-inventory and construction only; every P4
 executable check above remains **NOT_RUN**. Simplification removes a proposed
 duplicate service implementation: reuse the existing operational constructor and
@@ -409,6 +461,11 @@ distribution policy remains separate. Whole S07–S11/testnet remain unqualified
 P3 stops before S11-P4 execution and S12.
 
 ## P4 implementation and retained-reopen blocker
+
+**Historical original P4 attempt (2026-11-11), before F1 repair/F2 completion.**
+BLOCKED/NOT_RUN below describe that attempt's endpoint. Its
+[owning report](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/SUMMARY.md)
+is unchanged.
 
 P4's subsequent instruction selected the work order above. The candidate-feature
 CLI now implements the exact nine-value `--dpos-operational-entry` route and sole
@@ -477,6 +534,11 @@ P4 stops at this read-only dependency blocker, before S11-P5/S12.
 
 ## P4-F1 explicit retained-history amendment
 
+**Historical F1 attempt (2026-11-11), before F2 completion.** The amendment remains
+implemented; BLOCKED/NOT_RUN below retain F1's original endpoint. Its
+[owning report](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-01.md)
+preserves receipt/test mistakes and the cleanup overrun.
+
 The subsequent F1 instruction narrowly lifts P3/P4's dependency restriction for
 ledger/store replay-source plumbing and this ordinary CLI input. All nine
 original options remain individually required. Retained open may additionally
@@ -540,6 +602,8 @@ nonqualification remain; stop before S11-P5/S12.
 
 ## P4-F2 readiness, live and stopped verification
 
+**F2 completion (2026-11-11): PASS across original P4/F1/F2 prefixes.**
+
 The subsequent F2 instruction separates offline readiness, one live-service window
 and finite stopped verification. It does not renew P4/F1 clocks or change the
 retained-history/RPC-source contract. The explicit controller entry is
@@ -600,4 +664,5 @@ handover, rotation, transaction or owner action ran. See support
 accounting, timing, review and publication. P4/F1 failures, including reconstructed
 slot-3 arithmetic and F1's timeout, remain unchanged in their original reports.
 All open gates, whole S07–S11/testnet nonqualification and pathname/rollback/
-physical-fault limitations remain. P4-F2 stops before S11-P5/S12.
+physical-fault limitations remain. F2's dated stop was before S11-P5/S12; the
+current P5 construction boundary is stated above.

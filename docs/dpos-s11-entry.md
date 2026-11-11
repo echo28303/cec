@@ -4,19 +4,42 @@
 implementation in a new S11 session after S10-P3 construction. The
 [S10 handoff](dpos-s10-entry.md) and dated P3 report retain their original
 construction-only NOT_RUN scope. This command grants no public-network or signer
-activation. The subsequent owner instruction selects the separate
+activation. A later owner instruction selected the separate
 [S11-P2 native-genesis consumer](#s11-p2-closed-native-genesis-audit) below.
 
-Current map (2026-11-11): P1 is raw-NAM library evidence; P2 adds actual-node
-native-genesis audit evidence, including its preserved first assertion FAIL and
-corrected same-fixture PASS. S08's operational service ran through its fixture;
-ordinary CLI service startup/reopen remains NOT_RUN. The
-[S11-P3 local service-entry contract](dpos-s11-local-service-entry.md) settles one
-explicit prospective route, original-identity create/open rules, local resources
-and exactly one bounded S11-P4 work order. P3 is documentation/source-inventory
-and construction only; implementation requires a subsequent instruction. Neither
-the audits nor this construction qualify whole S11 or select S12.
-The dated P2 execution stopped before P3/S12. Current P3 stops before P4/S12.
+Current map (2026-11-11, P5 reconciliation): **bounded closed ordinary-service
+P4 acceptance is PASS across the original P4 startup prefix, F1 replay repair/
+stopped evidence and F2 completion**. The owning reports retain each attempt's
+actual scope and failures; the detailed contracts below remain dated history.
+
+| Part | Accepted scope and owning report |
+| --- | --- |
+| [P1](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P1/SUMMARY.md) | Implemented raw-NAM DPoS genesis audit; six focused library checks, including one genuine fixture. Its actual-node stdout/exit check remains historically NOT_RUN. |
+| [P2](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P2/SUMMARY.md) | Implemented closed native-genesis audit; actual node success and eleven refusals within six focused checks using one genuine fixture. First assertion FAIL and corrected same-fixture PASS are preserved. |
+| [P3](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P3/SUMMARY.md) | Documentation/source-inventory construction of the ordinary service route; its original executable NOT_RUN status is historical. |
+| [P4 original](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/SUMMARY.md) | Implemented route, focused checks and actual startup to F2; retained reopening originally BLOCKED by live RPC. Umask/collector-horizon failures and reconstructed slot-3 arithmetic remain. |
+| [P4-F1](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-01.md) | Replay-only history repair, genuine stopped F2 stores/certificates and writer opens with live RPC retained. Allowance expired before actual services: original BLOCKED, corrected test mistakes and 300.003468-second cleanup overrun remain. |
+| [P4-F2](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md) | Completes selected P4 acceptance across those prefixes: actual retained services, before-engine join, fresh C3/signed H4, orderly shutdown, strict S2/S3 and named-checkpoint comparisons. |
+| [P5](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S11-P5/SUMMARY.md) | Documentation/source inventory and one prospective [S12-P1 stopped-history exporter contract](dpos-s12-entry.md); successor implementation and executable checks are NOT_RUN. S12 requires a new Codex session and subsequent instruction. |
+
+The [current service interface and source map](dpos-s11-local-service-entry.md#current-interface-and-source-map)
+describes the implemented route. F2's service phase took **38.691187 seconds**;
+final committed floors and private signing maxima were [4,4,4]. Native exits were
+zero and owned groups/helper descendants were reaped. Idle apps exited by expected
+SIGTERM; this does not establish Rust graceful signal draining. There was no
+transaction, rotation, payment, owner action or financial handover. Computed
+readiness was true; normal issuance/reward changes reconciled at named heights.
+
+Signed H3 authenticates S(2), signed H4 authenticates named S(3), and final private
+S4 was derived by retained Stage replay; H4 does not independently authenticate
+S4. Actual F2 Query facts plus identical guard/projection joined the complete
+construction facts, without a new runtime financial/resource API. F2 reused the
+F1 node with matching production inputs and rebuilt the fixture/changed the
+controller. The common-floor inspector sufficed; no unequal-floor adapter was
+implemented or demonstrated. OPEN-10/20/21 remain open, L01 observation-only,
+Z1/Z2 UNRESOLVED; jail/unjail and Treasury payout disabled; OPEN-22 partial and
+OPEN-23 real distribution policy separate. Whole S07–S11/testnet remain
+unqualified. P5 stops before S11-P6/S12 execution.
 
 ## Outcome, source and ownership
 
@@ -211,6 +234,8 @@ wallet spendability or authority to run a signer.
 
 ## Selected S11-P1 evidence
 
+**Dated S11-P1 result (2026-11-11).**
+
 **PASS at focused library scope:** three new DATA/parser/file-boundary tests,
 two existing S07 CLI regression tests, and one fresh genuine offline fixture test
 (6 tests passed, zero failures). The genuine case uses the actual parser, existing
@@ -396,7 +421,10 @@ Treasury payout disabled. Whole S07–S11/testnet remain unqualified. No native
 network, signed replay, provider/wallet campaign, main merge or public activation
 is selected. P2's dated stop boundary was before S11-P3/S12.
 
-P4 subsequently implemented the explicit ordinary-node route described in the
+## Historical P4 original result — 2026-11-11
+
+This paragraph records the original attempt's endpoint, before F1/F2 completion
+in the current map above. P4 implemented the explicit ordinary-node route in the
 [service contract](dpos-s11-local-service-entry.md#p4-implementation-and-retained-reopen-blocker).
 Focused checks, held-slot resource preflight and actual three-node creation
 through F=2 are evidenced. Retained reopening is **BLOCKED**: unchanged writer
@@ -408,6 +436,9 @@ Neither accepted audit is changed or promoted to operational readiness. P4 stops
 before S11-P5/S12 and whole-slice nonqualification remains.
 
 
+## Historical P4-F1 result — 2026-11-11
+
+This paragraph records F1's endpoint before F2, not current combined acceptance.
 P4-F1 explicitly adds retained-only `--reopen-native-history`, using the same
 pinned native verifier only for authenticated Stage replay while every live
 ledger/prepared checkpoint keeps RPC. On the original F2 instance, stopped stores
@@ -419,13 +450,17 @@ C3/H4 and strict S2/S3 remain NOT_RUN. See the
 Original P4 failures and reconstructed slot-3 wording remain historical evidence.
 
 
+## P4-F2 completion — 2026-11-11
+
 P4-F2 completed the bounded closed ordinary-service case across the original P4
 startup prefix and F1 replay repair/stopped evidence. Offline corrected refusals
-and full construction passed before one 38.691-second service window. Three
+and full construction passed before one 38.691187-second service window. Three
 actual services reopened at F2; fresh C3/signed H4, zero native exits, complete
 reaping, strict S2/S3 and named-C3/final private comparisons passed. Final floors
 and signing maxima were all 4; all captured 1–4 tails were transaction-free.
 See the [F2 phase amendment/result](dpos-s11-local-service-entry.md#p4-f2-readiness-live-and-stopped-verification)
 and support `reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md`. Historical P4/F1 failures
 remain intact; this closes P4's selected acceptance, not broader gates or whole
-S07–S11/testnet qualification. Stop before S11-P5/S12.
+S07–S11/testnet qualification. Its dated stop was before S11-P5/S12. The subsequent
+P5 instruction selects documentation and the prospective [S12-P1 contract](dpos-s12-entry.md)
+only; S12 execution remains NOT_RUN pending a new session and next instruction.
