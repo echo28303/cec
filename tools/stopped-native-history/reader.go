@@ -461,6 +461,17 @@ func s12OriginalSets(c *s12CaptureStore, p *operationalProjection, height int64)
 	if e != nil {
 		return e
 	}
+	return s12AuthoritySets(c, keys, height)
+}
+
+func s13EffectiveSets(c *s12CaptureStore, keys operationalKeys, height int64) error {
+	if keys.effective < 1 || keys.effective > height || height > s12MaxHeight {
+		return errors.New("S13_EFFECTIVE_AUTHORITY")
+	}
+	return s12AuthoritySets(c, keys, height)
+}
+
+func s12AuthoritySets(c *s12CaptureStore, keys operationalKeys, height int64) error {
 	for h := int64(1); h <= height+2; h++ {
 		vals, e := c.state.LoadValidators(h)
 		if e != nil {
@@ -468,6 +479,19 @@ func s12OriginalSets(c *s12CaptureStore, p *operationalProjection, height int64)
 		}
 		if e = captureOriginalSet(keys, vals, h); e != nil {
 			return e
+		}
+		// Eligibility alone allows subsets. The selected effective transition must
+		// actually contain its successor, at positive power, in native V(E).
+		if h == keys.effective {
+			present := false
+			for _, v := range vals.Validators {
+				if hex.EncodeToString(v.PubKey.Bytes()) == keys.next {
+					present = true
+				}
+			}
+			if !present {
+				return errors.New("S13_EFFECTIVE_SUCCESSOR_ABSENT")
+			}
 		}
 	}
 	return nil

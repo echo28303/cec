@@ -1,13 +1,43 @@
 # DPoS S13-P1: effective single-rotation native-history export
 
-**Prospective S13-P1 work order, constructed by S12-P2 on 2026-11-11.**
-Implementation, builds, focused DATA tests, candidate availability and every
-executable check below are **NOT_RUN**. S13 requires a **new Codex session and
-subsequent instruction**. This document grants no runtime or campaign allowance.
-It selects exactly one prospective extension: an explicit mode of the existing
-`cec-dpos-export-native-history` for one original stopped slot home after its
-one authorized successor rotation is effective. There is no new executable,
-verifier, service, custody reader or recovery framework.
+**Implemented and demonstrated 2026-11-11: S13-P1 PASS at bounded native-closure scope.**
+The explicit effective-single-rotation mode of `cec-dpos-export-native-history`
+exported the historical P7 original stopped home at actual **F10**, A2/M5/E7.
+The unchanged pinned observer verified that closure, consumed the required
+`validators-7.json`, and refused both a missing transition response and altered
+key/power membership on disposable public copies. The original eleven-option
+v1 lane remains intact. No successor private custody, writer or validator was
+opened or started. This is native closure, not authenticated private S(F),
+signing recovery, financial completion or testnet qualification.
+
+This contract was constructed by S12-P2 and executed in the new S13 session
+from accepted source `ea56f697df648c78677c7600b9f1f4dc516772d9` / support
+`9be9b10efff68727a980429c039480e6b38fb7bc`. See the
+[S13-P1 report](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S13-P1/SUMMARY.md)
+for exact evidence, provenance, retained checker failures and remaining gates.
+There is no new executable, verifier, service, custody reader or recovery framework.
+
+## Demonstrated build and usage
+
+The CLI below remains the maintained invocation. Its expected pins must come
+from the original independently retained run/acceptance records. Omitting
+`--effective-rotation-id` selects only the original unrotated v1 lane.
+
+```sh
+python3 -B scripts/stopped-native-history-build.py --name NEW_BUILD_NAME --support /absolute/cec-support --shared-build-root /reviewed/cec --test-filter '^TestS1[23]' --timeout-seconds 600
+```
+
+Use a fresh build name. The completed `s13-p1-exporter-01` receipt selects build
+`16692a644166f6edf8e68b2e4c84233f8dfbcf95d783c8cb53465e7003dd2634`, exporter
+SHA256 `e6d268eb24d79ec4d9a6ff11eef8ca15dac1bdd0e95dd8da16f01231a14a179f`.
+It freezes actual current inputs, not the historical guard/observer build.
+Seventeen focused exporter DATA groups and the existing legacy-reader DATA
+check passed; one bounded independent review completed before native export.
+The one genuine export produced 32 closure files / 72,213 bytes. Its 1,510-byte
+observer frame was decoded separately from the complete export manifest.
+The original P1 cryptographic/protection coverage was reused; no S12 campaign
+was repeated. Owned processes are stopped and original ownership returned.
+**Stop before S13-P2/S14, public activation or a testnet campaign.**
 
 Construction baselines are source `14c169c5127744a422295064e872d5561f96bf03` and
 support `1353100cb000c54b7365fd10280ddde3fc3c4590`. The
@@ -209,7 +239,7 @@ metadata, signing records or request bytes are exported.
 
 Keep the existing sorted filename/u32-name-length/u64-file-length/raw-SHA256
 `closure_sha256` definition covering **all** closure files, excluding report.
-`exporter_sha256` identifies the actual future executable, with the existing
+`exporter_sha256` identifies the actual selected executable, with the existing
 256 MiB self-image read bound, independently checked against new frozen provenance.
 Zero exit writes identical report/newline bytes to file and stdout, at most
 64 KiB including newline. Usage/refusal exits 2, timeout 124; bounded stderr at
@@ -217,9 +247,9 @@ most 16 KiB, no success stdout on normal refusal. Late stdout/flush/cleanup erro
 remain nonzero even if a report exists. A report remains public DATA, not a pin,
 credential, launch grant, private-state/recovery or S(F) proof.
 
-## Narrow implementation and build ownership — NOT_RUN
+## Implementation and build ownership
 
-| Existing owner | Selected future change/reuse |
+| Existing owner | Selected change/reuse |
 | --- | --- |
 | [main.go](../tools/stopped-native-history/main.go): `s12Parse`, `s12Snapshot`, `s12Prefix`, `s12Validate`, `s12Export`, `s12Finish` | Explicit twelve-option mode and versioned report; retain eleven-option original-only branch and bounded original context. Separate mode-specific rotation checks; no guard/service dispatch. |
 | [reader.go](../tools/stopped-native-history/reader.go): `s12OriginalSets`, `captureOriginalSet`, `s12ScheduledSets`, `captureVerifiedPair`, `s12CaptureOpen`, `Close` | Reuse the checked per-height set primitive with the selected rotation's keys, preserve default refusal and shared protections/joins. No duplicate reader. |
@@ -239,10 +269,10 @@ relabelled. Use pinned Go 1.27.1/native commit
 offline `-mod=readonly -trimpath`, package/CPU budget 2, one build owner and at
 most 600s per command including owned cleanup. Follow
 [test-efficiency.md](test-efficiency.md); reuse compatible caches and P1 coverage.
-No Rust/native campaign or new role is needed. All builds/checks remain NOT_RUN
-until the later instruction selects implementation.
+No Rust/native campaign or new role is needed. The dated execution above records the selected checks; a new build is not
+authority for another retained-home invocation or campaign.
 
-## Minimal future evidence and precise stop — NOT_RUN
+## Bounded evidence and precise stop
 
 Use focused disposable DATA to cover new-mode parsing/mixing, independent ID/
 context/signature mismatch, absent/pending/unemitted/future/invalid chronology,
@@ -259,18 +289,17 @@ independent pins, expected request ID and exact final same tip/seen commit. The
 provides **historical candidate** `joined-p7-01`: A2/M5/E7, intermediate restart
 F8/L8, then C9/signed H10. Neither 8 nor 10 is a freshly verified final store/
 state/projection tip. P2 performs no candidate census or private-state access.
-If required original source/pins/provenance are unavailable or ineligible later,
+If required original source/pins/provenance are unavailable or ineligible,
 finish independent implementation and report genuine integration BLOCKED. Do not
 create a replacement rotation/chain/key/proof, repair/migrate state, reopen a
 writer or start services to manufacture evidence. P7's first financial handover
 remains incomplete and `financial_ready=false`; export neither completes it nor
 requires a new financial-readiness experiment.
 
-The subsequent instruction may select this one successful genuine export and
-unchanged observer consumption from that original stopped home, plus the two
-required public-copy refusals below. Use a fresh private export and the fixed
+S13-P1 selected one successful genuine export and unchanged observer consumption
+from that original stopped home, plus the two required public-copy refusals below. Use a fresh private export and the fixed
 invocation bounds; preserve any failed attempt. Corrected read-only rechecks need
-a diagnosed cause, fresh output and the same ceilings under that instruction's
+a diagnosed cause, fresh output and the same ceilings under the current task's
 authority; no unbounded retry or new campaign follows from this document.
 
 ```text
@@ -302,16 +331,17 @@ nonzero with no successful authenticated result. Preserve success/failures and
 leave the native source and original exported output unchanged. These two DATA
 refusals exercise consumer dependency checking, not a new native attempt.
 
-Completion would mean this one mode implemented, focused checks passing and the
+Completion means this one mode implemented, focused checks passing and the
 one genuine rotated original-home closure/observer integration plus required
-transition-response refusals demonstrated. It would still prove native closure
+transition-response refusals demonstrated. The completed S13-P1 proves native closure
 only: header F authenticates its prior AppHash, not private S(F), signing-custody
-health, financial completion or fresh consensus. Publish a concise S13-P1 report
-and separate source/support commits only under the subsequent instruction.
+health, financial completion or fresh consensus. The S13-P1 report and separate source/support topic commits record that bounded
+result; they grant no successor execution.
 
-S12-P2 stops before S12-P3/S13 execution. OPEN-10/20/21 remain open;
+S12-P2 historically stopped before S13 execution. S13-P1 now stops before
+S13-P2/S14 or any activation/qualification campaign. OPEN-10/20/21 remain open;
 L01 observation-only; Z1/Z2 UNRESOLVED; jail/unjail and Treasury payout disabled;
-OPEN-22 partial; OPEN-23 real-distribution policy separate. Whole S07–S12/testnet
+OPEN-22 partial; OPEN-23 real-distribution policy separate. Whole S07–S13/testnet
 remain unqualified. No rollout, recovery-root, economic, trust-distribution or
-public-activation decision is selected. Every S13 executable item above is
-NOT_RUN until a new S13 session and subsequent instruction.
+public-activation decision is selected. The dated result above applies only to S13-P1; broader qualification remains
+NOT_RUN/unqualified.

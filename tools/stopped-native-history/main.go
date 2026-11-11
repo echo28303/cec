@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,10 +21,11 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
-const s12Usage = "cec-dpos-export-native-history --home ABS_HOME --guard-dir ABS_GUARD --output ABS_NEW_DIRECTORY --height F --run-id HEX16 --genesis-sha256 HEX32 --config-hash HEX32 --profile-hash HEX32 --native-config-sha256 HEX32 --provision-receipt ABS_RECEIPT --provision-receipt-sha256 HEX32\n"
+const s12Usage = "cec-dpos-export-native-history --home ABS_HOME --guard-dir ABS_GUARD --output ABS_NEW_DIRECTORY --height F --run-id HEX16 --genesis-sha256 HEX32 --config-hash HEX32 --profile-hash HEX32 --native-config-sha256 HEX32 --provision-receipt ABS_RECEIPT --provision-receipt-sha256 HEX32 [--effective-rotation-id NONZERO_HEX32]\n"
 const s12Scope = "native closure only; tip header does not authenticate its post-state"
 
 type s12Options struct {
+	EffectiveRotationID                                        string
 	Home, Guard, Output, Receipt                               string
 	Height                                                     int64
 	RunID, Genesis, Config, Profile, NativeConfig, ReceiptHash string
@@ -34,8 +36,11 @@ func s12Parse(args []string) (s12Options, error) {
 	fields := map[string]*string{"--home": &o.Home, "--guard-dir": &o.Guard, "--output": &o.Output, "--provision-receipt": &o.Receipt, "--run-id": &o.RunID, "--genesis-sha256": &o.Genesis, "--config-hash": &o.Config, "--profile-hash": &o.Profile, "--native-config-sha256": &o.NativeConfig, "--provision-receipt-sha256": &o.ReceiptHash}
 	var height string
 	fields["--height"] = &height
-	if len(args) != 22 {
+	if len(args) != 22 && len(args) != 24 {
 		return o, errors.New("S12_OPTIONS")
+	}
+	if len(args) == 24 {
+		fields["--effective-rotation-id"] = &o.EffectiveRotationID
 	}
 	seen := map[string]bool{}
 	for i := 0; i < len(args); i += 2 {
@@ -45,6 +50,12 @@ func s12Parse(args []string) (s12Options, error) {
 		}
 		seen[args[i]] = true
 		*target = args[i+1]
+	}
+	if len(seen) != len(fields) {
+		return o, errors.New("S12_OPTIONS")
+	}
+	if len(args) == 24 && (!lowerHex(o.EffectiveRotationID, 32) || o.EffectiveRotationID == strings.Repeat("0", 64)) {
+		return o, errors.New("S13_ROTATION_PIN")
 	}
 	h, e := strconv.ParseInt(height, 10, 64)
 	if e != nil || h < 1 || h > 2048 || strconv.FormatInt(h, 10) != height {
@@ -253,6 +264,12 @@ func s12Snapshot(o s12Options, deadline time.Time) (s12Context, error) {
 			if sha(raw) != o.NativeConfig {
 				return c, errors.New("S12_NATIVE_CONFIG_PIN")
 			}
+		case 2:
+			if o.EffectiveRotationID != "" {
+				if e := s13OperationShape(raw); e != nil {
+					return c, e
+				}
+			}
 		case 3:
 			var receipt struct {
 				Schema    string `json:"schema"`
@@ -298,14 +315,32 @@ func s12Validate(c *s12CaptureStore, o s12Options, ctx s12Context) (*types.Genes
 	}
 	d, e := readDposP3Descriptor(gen, o.Config)
 	p, pe := readOperationalProjection(o.Home)
-	if e != nil || pe != nil || p.matchContext(gen, d, ctx.bound) != nil || p.Height != o.Height || p.Terminal || p.Rotation != nil {
+	if e != nil || pe != nil || p.matchContext(gen, d, ctx.bound) != nil || p.Height != o.Height || p.Terminal {
 		return nil, p, errors.New("S12_PROJECTION")
+	}
+	// The original lane keeps its unconditional rotation refusal. Only the
+	// explicit independently pinned lane can select checked successor authority.
+	var keys operationalKeys
+	if o.EffectiveRotationID == "" {
+		if p.Rotation != nil {
+			return nil, p, errors.New("S12_PROJECTION")
+		}
+	} else {
+		keys, e = s13Rotation(p, o, ctx.id.PublicKey)
+		if e != nil {
+			return nil, p, e
+		}
 	}
 	st, e := c.state.Load()
 	if e != nil || st.LastBlockHeight != o.Height || st.ChainID != p.ChainID || st.InitialHeight != 1 || !reflect.DeepEqual(st.ConsensusParams, *gen.ConsensusParams) || p.AppHashHex != hex.EncodeToString(st.AppHash) || c.blocks.Height() != o.Height || c.blocks.Base() != 1 {
 		return nil, p, errors.New("S12_SAME_TIP")
 	}
-	if e = s12OriginalSets(c, &p, o.Height); e != nil {
+	if o.EffectiveRotationID == "" {
+		e = s12OriginalSets(c, &p, o.Height)
+	} else {
+		e = s13EffectiveSets(c, keys, o.Height)
+	}
+	if e != nil {
 		return nil, p, e
 	}
 	if e = s12ScheduledSets(c, st); e != nil {
@@ -322,6 +357,50 @@ func s12Validate(c *s12CaptureStore, o s12Options, ctx s12Context) (*types.Genes
 		return nil, p, errors.New("S12_OPERATIONAL_JOIN")
 	}
 	return gen, p, nil
+}
+
+// Go's uint32 decoder maps absent/null to zero. Preserve legitimate index zero
+// but require an actual integer in the new lane's existing public receipt.
+func s13OperationShape(raw []byte) error {
+	var shape struct {
+		Rotation *struct {
+			Operation *uint32 `json:"accepted_operation"`
+		} `json:"rotation"`
+	}
+	if json.Unmarshal(raw, &shape) != nil || shape.Rotation == nil || shape.Rotation.Operation == nil {
+		return errors.New("S13_ROTATION_OPERATION")
+	}
+	return nil
+}
+
+// Select authority only through the maintained CECROT01 verifier. Bound the
+// projection before keys() so its M+2 arithmetic is inside the export domain.
+func s13Rotation(p operationalProjection, o s12Options, original string) (operationalKeys, error) {
+	var empty operationalKeys
+	r := p.Rotation
+	if p.Terminal || p.Height != o.Height || p.Height < 1 || p.Height > s12MaxHeight ||
+		!lowerHex(o.EffectiveRotationID, 32) || o.EffectiveRotationID == strings.Repeat("0", 64) || r == nil || r.IDHex != o.EffectiveRotationID ||
+		r.EmittedHeight == nil || r.EffectiveHeight == nil {
+		return empty, errors.New("S13_EFFECTIVE_ROTATION")
+	}
+	keys, e := p.keys()
+	if e != nil {
+		return empty, e
+	}
+	if keys.old != original || keys.effective < 1 || keys.effective > p.Height ||
+		*r.EffectiveHeight != keys.effective {
+		return empty, errors.New("S13_ORIGINAL_SLOT_ROTATION")
+	}
+	// keys() checked the pool/old-key pair and both signatures. Require that
+	// pair to be this selected original slot, not a rotation of another slot.
+	raw, _ := hex.DecodeString(r.RequestHex)
+	pool := hex.EncodeToString(raw[168:200])
+	for _, m := range p.Roster {
+		if m.ConsensusHex == original && m.PoolHex == pool {
+			return keys, nil
+		}
+	}
+	return empty, errors.New("S13_ORIGINAL_SLOT_POOL")
 }
 
 type s12Report struct {
@@ -347,6 +426,20 @@ type s12Report struct {
 	Exporter     string `json:"exporter_sha256"`
 }
 
+// Embedding preserves the original twenty ordered fields and their types.
+// This separate closed value never adds fields to the v1 lane.
+type s13Report struct {
+	s12Report
+	Mode              string `json:"mode"`
+	RotationID        string `json:"rotation_id_hex"`
+	RotationPool      string `json:"rotation_pool_hex"`
+	Successor         string `json:"successor_consensus_key_hex"`
+	AcceptedHeight    int64  `json:"rotation_accepted_height"`
+	AcceptedOperation uint32 `json:"rotation_accepted_operation"`
+	EmittedHeight     int64  `json:"rotation_emitted_height"`
+	EffectiveHeight   int64  `json:"rotation_effective_height"`
+}
+
 func s12Image() (string, error) {
 	f, e := os.Open("/proc/self/exe")
 	if e != nil {
@@ -360,7 +453,7 @@ func s12Image() (string, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
-func s12Finish(directory string, r s12Report, out io.Writer, deadline time.Time) error {
+func s12Finish(directory string, r any, out io.Writer, deadline time.Time) error {
 	if e := s12CheckTime(deadline); e != nil {
 		return e
 	}
@@ -517,6 +610,14 @@ func s12Export(o s12Options, out io.Writer, start time.Time) (err error) {
 		return e
 	}
 	report := s12Report{"cec-dpos-stopped-native-history-export-v1", "DATA", s12Scope, o.RunID, o.Profile, o.Config, o.Genesis, o.NativeConfig, o.ReceiptHash, gen.ChainID, ctx.id.PublicKey, ctx.id.NodeID, o.Height, p.BlockHashHex, false, len(files), total, digest, true, image}
+	if o.EffectiveRotationID != "" {
+		r := p.Rotation // validated above, under the same unchanged-source lease
+		raw, _ := hex.DecodeString(r.RequestHex)
+		report.Schema = "cec-dpos-stopped-native-history-export-v2"
+		return s12Finish(o.Output, s13Report{report, "effective-single-rotation", r.IDHex,
+			hex.EncodeToString(raw[168:200]), hex.EncodeToString(raw[232:264]),
+			r.AcceptedHeight, r.AcceptedOperation, *r.EmittedHeight, *r.EffectiveHeight}, out, final)
+	}
 	return s12Finish(o.Output, report, out, final)
 }
 
